@@ -102,7 +102,13 @@ fn hyperlink<'a>(
         let end = start.find(['[', ']'])?;
         let dest = start[end..].strip_prefix("](")?;
         let (url, rest) = dest.split_once(')')?;
-        return Some((&start[..end], url.into(), rest));
+        // A picture is a link to it, named by its address when it has no other text.
+        let label = if end == 0 && text.starts_with('!') {
+            url
+        } else {
+            &start[..end]
+        };
+        return Some((label, transcode(url), rest));
     }
     if let Some(start) = text.strip_prefix("<https://") {
         let (_, rest) = start.split_once('>')?;
@@ -131,6 +137,10 @@ fn hyperlink<'a>(
     Some((url, target, &text[url.len()..]))
 }
 
+/// The marks of Nota's Markdown (MarkdownPipeline.cs 14-18). `^`, `++` and `==` are emphasis too,
+/// and one `~` strikes like two (MarkdownView.cs 266-274).
+const MARKS: [char; 6] = ['*', '_', '~', '^', '+', '='];
+
 #[derive(Clone, Copy, Default)]
 struct Style {
     bold: bool,
@@ -138,7 +148,7 @@ struct Style {
     strike: bool,
 }
 
-/// A run of `*`, `_` or `~` that may start or end an emphasis.
+/// A run of one of the [MARKS] that may start or end an emphasis.
 #[derive(Clone, Copy)]
 struct Mark {
     symbol: char,
@@ -169,9 +179,6 @@ impl Mark {
         if !self.opens || !closer.closes || self.symbol != closer.symbol {
             return None;
         }
-        if self.symbol == '~' {
-            return (self.count >= 2 && closer.count >= 2).then_some(2);
-        }
         let sum = self.count + closer.count;
         if (self.closes || closer.opens)
             && sum.is_multiple_of(3)
@@ -179,13 +186,92 @@ impl Mark {
         {
             return None;
         }
-        match self.count.min(closer.count) {
-            0 => None,
-            1 => Some(1),
+        match (self.symbol, self.count.min(closer.count)) {
+            (_, 0) | ('+' | '=', 1) => None,
+            (_, 1) | ('^', _) => Some(1),
             _ => Some(2),
         }
     }
 }
+
+/// The character that `&amp;`, `&#39;` or `&#x27;` at the start of `text` stands for.
+fn entity(text: &str) -> Option<(char, &str)> {
+    let (name, rest) = text.strip_prefix('&')?.split_once(';')?;
+    let c = if let Some(number) = name.strip_prefix('#') {
+        let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => (hex, 16),
+            None => (number, 10),
+        };
+        if !(1..=7).contains(&digits.len()) || !digits.chars().all(|c| c.is_digit(radix)) {
+            return None;
+        }
+        u32::from_str_radix(digits, radix)
+            .ok()
+            .and_then(char::from_u32)
+            .filter(|c| *c != '\0')
+            .unwrap_or(char::REPLACEMENT_CHARACTER)
+    } else {
+        ENTITIES.iter().find(|(known, _)| *known == name)?.1
+    };
+    Some((c, rest))
+}
+
+/// `text` with its entities replaced.
+fn transcode(text: &str) -> Cow<'_, str> {
+    let mut done = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        let (c, after) = entity(&rest[at..]).unwrap_or(('&', &rest[at + 1..]));
+        done += &rest[..at];
+        done.push(c);
+        rest = after;
+    }
+    if done.is_empty() {
+        text.into()
+    } else {
+        (done + rest).into()
+    }
+}
+
+/// The names that replies use. HTML has over 2,000, and the others stay as they are written.
+const ENTITIES: [(&str, char); 36] = [
+    ("amp", '&'),
+    ("lt", '<'),
+    ("gt", '>'),
+    ("quot", '"'),
+    ("apos", '\''),
+    ("nbsp", '\u{a0}'),
+    ("ensp", '\u{2002}'),
+    ("emsp", '\u{2003}'),
+    ("thinsp", '\u{2009}'),
+    ("ndash", '–'),
+    ("mdash", '—'),
+    ("hellip", '…'),
+    ("lsquo", '‘'),
+    ("rsquo", '’'),
+    ("ldquo", '“'),
+    ("rdquo", '”'),
+    ("laquo", '«'),
+    ("raquo", '»'),
+    ("bull", '•'),
+    ("middot", '·'),
+    ("times", '×'),
+    ("divide", '÷'),
+    ("plusmn", '±'),
+    ("deg", '°'),
+    ("micro", 'µ'),
+    ("le", '≤'),
+    ("ge", '≥'),
+    ("ne", '≠'),
+    ("larr", '←'),
+    ("uarr", '↑'),
+    ("rarr", '→'),
+    ("darr", '↓'),
+    ("harr", '↔'),
+    ("copy", '©'),
+    ("reg", '®'),
+    ("trade", '™'),
+];
 
 fn is_punctuation(c: char) -> bool {
     c.is_ascii_punctuation()
@@ -198,6 +284,7 @@ fn is_punctuation(c: char) -> bool {
 
 enum Piece<'a> {
     Text(&'a str),
+    Char(char),
     Code(&'a str),
     Link {
         label: &'a str,
@@ -231,18 +318,21 @@ fn pieces(line: &str) -> Vec<(Piece<'_>, Style)> {
         {
             pieces.push(Piece::Text(&escaped[..1]));
             text = &escaped[1..];
-        } else if matches!(first, '*' | '_' | '~') {
+        } else if let Some((c, rest)) = entity(text) {
+            pieces.push(Piece::Char(c));
+            text = rest;
+        } else if MARKS.contains(&first) {
             let rest = text.trim_start_matches(first);
             let count = text.len() - rest.len();
             marks += 1;
-            pieces.push(if marks > MAX_MARKS || (first == '~' && count < 2) {
+            pieces.push(if marks > MAX_MARKS {
                 Piece::Text(&text[..count])
             } else {
                 Piece::Mark(Mark::new(first, count, before, rest.chars().next()))
             });
             text = rest;
         } else if let Some((label, target, rest)) = hyperlink(text, before, &pieces) {
-            pieces.push(if first == '!' || !followable(&target) {
+            pieces.push(if !followable(&target) {
                 Piece::Text(label)
             } else {
                 Piece::Link { label, target }
@@ -266,7 +356,8 @@ fn pieces(line: &str) -> Vec<(Piece<'_>, Style)> {
                 .char_indices()
                 .skip(1)
                 .find(|&(i, c)| {
-                    matches!(c, '*' | '_' | '`' | '<' | '[' | '!' | '~' | '\\')
+                    matches!(c, '`' | '<' | '[' | '!' | '&' | '\\')
+                        || MARKS.contains(&c)
                         || (c == 'h' && text[i..].starts_with("https://"))
                         || (c == 'w' && text[i..].starts_with("www."))
                 })
@@ -328,6 +419,7 @@ fn plain(text: &str) -> String {
         .into_iter()
         .map(|(piece, _)| match piece {
             Piece::Text(text) | Piece::Code(text) => text.into(),
+            Piece::Char(c) => c.into(),
             Piece::Link { label, .. } => label.into(),
             Piece::Mark(mark) => mark.symbol.to_string().repeat(mark.count),
         })
@@ -378,6 +470,7 @@ pub(super) fn inline(ui: &mut Ui, line: &str, strong: bool) -> Option<String> {
             };
             match piece {
                 Piece::Text(text) => job.append(text, 0.0, format),
+                Piece::Char(c) => job.append(c.encode_utf8(&mut [0; 4]), 0.0, format),
                 Piece::Code(text) => job.append(text, 0.0, code.clone()),
                 Piece::Mark(mark) => {
                     job.append(&mark.symbol.to_string().repeat(mark.count), 0.0, format);

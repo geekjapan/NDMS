@@ -131,6 +131,11 @@ impl Sound {
         &self.kit.pads[self.pad].name
     }
 
+    /// The numbered name of the sound's file, which is the same before the files are written.
+    pub(crate) fn file_stem(self) -> String {
+        format!("{:02} {}", self.pad + 1, self.name())
+    }
+
     pub(super) fn path(self) -> Option<&'static Path> {
         self.kit.files()?.path(self.pad)
     }

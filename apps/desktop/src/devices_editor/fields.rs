@@ -18,14 +18,18 @@ use crate::{
     theme,
 };
 
+pub(super) mod parts;
 #[cfg(test)]
 mod tests;
+pub(super) mod tips;
 
 /// How a stored 0–1 value reads in the engine's own unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Unit {
     /// Linear, with a fixed number of decimals. A range below zero prints its sign.
     Range(f64, f64, &'static str, usize),
+    /// A signed range in tenths whose middle also shows its tenths: `0.0 dB`.
+    Tenths(f64, f64, &'static str),
     /// Linear, stored on whole steps.
     Steps(f64, f64, &'static str),
     Hertz(f64, f64),
@@ -41,12 +45,20 @@ pub(super) enum Unit {
     /// Percent, or off at the bottom of the range.
     Amount,
     Pan,
+    /// Where a wave starts, or free at the bottom of the range.
+    Phase,
     /// The equal-gain balance of two resonators.
     Mix,
     /// A position among this many wavetable frames.
     Frame(usize),
-    /// A linear gain in decibels.
+    /// Linear from nothing up to this much either way.
+    Either(f64, &'static str),
+    /// A linear gain that reads in decibels.
     Gain,
+    /// Seconds, or none at the bottom of the range.
+    Lag(f64, f64),
+    /// Hertz along the first range that stay inside the second.
+    Kept([f64; 2], [f64; 2]),
     /// Whole cents to either side.
     Within(f64),
     /// A MIDI key.
@@ -73,7 +85,11 @@ impl Unit {
             Self::Range(lo, hi, unit, decimals) => {
                 let scale = 10_f64.powi(decimals as i32);
                 let value = ((lo + raw * (hi - lo)) * scale).round() / scale;
-                let space = if matches!(unit, "" | "%") { "" } else { " " };
+                let space = if matches!(unit, "" | "%" | "×") {
+                    ""
+                } else {
+                    " "
+                };
                 if value == 0. && lo < 0. {
                     format!("0{space}{unit}")
                 } else if lo < 0. {
@@ -82,22 +98,27 @@ impl Unit {
                     format!("{value:.decimals$}{space}{unit}")
                 }
             }
+            Self::Tenths(lo, hi, unit) => {
+                let text = Self::Range(lo, hi, unit, 1).format(raw);
+                match text.strip_prefix('0') {
+                    Some(unit) => format!("0.0{unit}"),
+                    None => text,
+                }
+            }
             Self::Steps(lo, hi, unit) => Self::Range(lo, hi, unit, 0).format(raw),
             Self::Synced(division, ..) => division.into(),
-            Self::Hertz(lo, hi) => match ratio(lo, hi) {
-                hz if hz < 0.995 => format!("{hz:.2} Hz"),
-                hz if hz < 9.995 => format!("{hz:.1} Hz"),
-                hz if hz < 999.5 => format!("{hz:.0} Hz"),
-                hz if hz < 9_950. => format!("{:.1} kHz", hz / 1000.),
-                hz => format!("{:.0} kHz", hz / 1000.),
-            },
+            Self::Hertz(lo, hi) => hertz(ratio(lo, hi)),
+            Self::Kept([lo, hi], [least, most]) => hertz(ratio(lo, hi).clamp(least, most)),
             Self::Seconds(lo, hi) => match ratio(lo, hi) {
                 seconds if seconds < 0.9995 => format!("{:.0} ms", seconds * 1000.),
                 seconds => format!("{seconds:.2} s"),
             },
             Self::Glide(..) | Self::Amount if raw <= OFF => "off".into(),
+            Self::Lag(..) if raw <= OFF => "0 ms".into(),
             Self::Late(..) if raw < LATE => "off".into(),
-            Self::Glide(lo, hi) | Self::Late(lo, hi) => Self::Seconds(lo, hi).format(raw),
+            Self::Glide(lo, hi) | Self::Lag(lo, hi) | Self::Late(lo, hi) => {
+                Self::Seconds(lo, hi).format(raw)
+            }
             Self::Span(max, square) => {
                 match max
                     * if square {
@@ -115,10 +136,14 @@ impl Unit {
                 pan if pan < 0. => format!("L{:.0}", -pan),
                 pan => format!("R{pan:.0}"),
             },
+            Self::Phase if raw <= OFF => "free".into(),
+            Self::Phase => format!("{:.0}°", raw * 360.),
             Self::Mix => {
                 let gain = |share: f64| (200. * share).min(100.);
                 format!("{:.0} / {:.0}", gain(1. - raw), gain(raw))
             }
+            Self::Either(_, unit) if raw < 0.0005 => format!("0 {unit}"),
+            Self::Either(most, unit) => format!("±{:.1} {unit}", raw * most),
             Self::Frame(0 | 1) => "1/1".into(),
             Self::Frame(frames) => {
                 format!("{:.0}/{frames}", 1. + (raw * (frames - 1) as f64).round())
@@ -147,7 +172,9 @@ impl Unit {
         let text = text.trim();
         let ratio = |value: f64, lo: f64, hi: f64| (value.max(lo) / lo).ln() / (hi / lo).ln();
         let raw = match self {
-            Self::Range(lo, hi, unit, _) | Self::Steps(lo, hi, unit) => {
+            Self::Range(lo, hi, unit, _)
+            | Self::Steps(lo, hi, unit)
+            | Self::Tenths(lo, hi, unit) => {
                 let unit = if unit == "c" { "ct" } else { unit };
                 let cents = text.replace('¢', "ct");
                 let text = match cents.strip_suffix(['c', 'C']) {
@@ -156,11 +183,14 @@ impl Unit {
                 };
                 (number(text, unit)? - lo) / (hi - lo)
             }
-            Self::Hertz(lo, hi) | Self::Synced(_, lo, hi) => ratio(number(text, "hz")?, lo, hi),
+            Self::Hertz(lo, hi) | Self::Synced(_, lo, hi) | Self::Kept([lo, hi], _) => {
+                ratio(number(text, "hz")?, lo, hi)
+            }
             Self::Glide(..) | Self::Late(..) | Self::Amount if text.eq_ignore_ascii_case("off") => {
                 0.
             }
-            Self::Seconds(lo, hi) | Self::Glide(lo, hi) => {
+            Self::Lag(..) if number(text, "ms")? <= 0. => 0.,
+            Self::Seconds(lo, hi) | Self::Glide(lo, hi) | Self::Lag(lo, hi) => {
                 ratio(number(text, "ms")? / 1000., lo, hi)
             }
             Self::Late(lo, hi) => match number(text, "ms")? / 1000. {
@@ -172,12 +202,15 @@ impl Unit {
                 if square { raw.sqrt() } else { raw }
             }
             Self::Amount => number(text, "%")? / 100.,
+            Self::Phase if text.eq_ignore_ascii_case("free") => 0.,
+            Self::Phase => number(text, "°")? / 360.,
             Self::Pan => 0.5 + number(text, "balance")? / 200.,
             Self::Mix => {
                 let (first, second) = text.split_once('/')?;
                 let (first, second) = (number(first, "%")? / 200., number(second, "%")? / 200.);
                 if first < 0.5 { 1. - first } else { second }
             }
+            Self::Either(most, unit) => number(text.trim_start_matches('±'), unit)? / most,
             Self::Gain => {
                 let text = text.to_lowercase().replace('−', "-");
                 if matches!(text.trim_end_matches("db").trim(), "-∞" | "-inf") {
@@ -250,9 +283,20 @@ impl Unit {
     fn width(self) -> f32 {
         match self {
             Self::Mix => 72.,
-            Self::Hertz(..) => 58.,
+            Self::Hertz(..) | Self::Kept(..) => 58.,
+            Self::Regions(..) => 76.,
             _ => 52.,
         }
+    }
+}
+
+fn hertz(hz: f64) -> String {
+    match hz {
+        hz if hz < 0.995 => format!("{hz:.2} Hz"),
+        hz if hz < 9.995 => format!("{hz:.1} Hz"),
+        hz if hz < 999.5 => format!("{hz:.0} Hz"),
+        hz if hz < 9_950. => format!("{:.1} kHz", hz / 1000.),
+        hz => format!("{:.0} kHz", hz / 1000.),
     }
 }
 
@@ -321,6 +365,10 @@ impl<'a> Fields<'a> {
         self.parameter(id).map_or(0., |(_, value)| value)
     }
 
+    pub(super) fn default_value(&self, index: usize) -> f64 {
+        f64::from(self.definitions[index].default)
+    }
+
     pub(super) fn on(&self, id: &str) -> bool {
         self.value(id) >= 0.5
     }
@@ -344,6 +392,14 @@ impl<'a> Fields<'a> {
 
     fn name(&self, index: usize) -> &'static str {
         ndms_instruments::parameter_name(self.kind, index).unwrap_or(self.definitions[index].id)
+    }
+
+    /// Tells on hover what a control does, where its caption leaves that open.
+    fn explain(&self, response: Response, id: &str) -> Response {
+        match tips::parameter(self.kind, id) {
+            Some(tip) => response.on_hover_text(tip),
+            None => response,
+        }
     }
 
     /// Adds the automation and CV menu for a parameter to any control.
@@ -386,9 +442,12 @@ impl<'a> Fields<'a> {
         ui.allocate_ui_with_layout(vec2(unit.width(), height), layout, |ui| {
             ui.push_id(id, |ui| {
                 if !caption.is_empty() {
+                    let name = self.name(index);
+                    let about = tips::parameter(self.kind, id)
+                        .map_or_else(|| name.to_owned(), |tip| format!("{name}\n{tip}"));
                     let title = ui
                         .add(Label::new(theme::secondary(caption)).truncate())
-                        .on_hover_text(self.name(index));
+                        .on_hover_text(about);
                     cv_control(ui, &title, index);
                 }
                 ui.spacing_mut().interact_size.x = unit.width();
@@ -397,9 +456,18 @@ impl<'a> Fields<'a> {
         });
     }
 
-    fn field(&mut self, ui: &mut Ui, id: &str, unit: Unit, shown: f64) {
+    /// A bare number of the given width.
+    pub(super) fn number_in(&mut self, ui: &mut Ui, id: &str, unit: Unit, width: f32) {
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.x = width;
+            self.field(ui, id, unit, self.value(id));
+        });
+    }
+
+    /// Whether the pointer or the keyboard holds the number.
+    fn field(&mut self, ui: &mut Ui, id: &str, unit: Unit, shown: f64) -> bool {
         let Some((index, _)) = self.parameter(id) else {
-            return;
+            return false;
         };
         let (commit, response, touch) = Scope::new(ui, self.card.id, self.chain.session.stamp())
             .field(
@@ -408,13 +476,14 @@ impl<'a> Fields<'a> {
                 self.name(index),
                 Quantity::Card(unit),
                 shown,
-                f64::from(self.definitions[index].default),
+                self.default_value(index),
             );
         record_touch(ui, self.card, self.chain, index, touch);
         instrument_control(ui, &response, self.card, self.chain, index);
         if let Some(value) = commit {
             self.set(id, value);
         }
+        response.has_focus() || response.dragged()
     }
 
     /// Side-by-side choices spread evenly over the parameter.
@@ -435,6 +504,20 @@ impl<'a> Fields<'a> {
     }
 
     fn chip(&mut self, ui: &mut Ui, id: &str, name: &str, label: &str, stop: f64, selected: bool) {
+        if self.choice(ui, id, name, label, selected) && !selected {
+            self.set(id, stop);
+        }
+    }
+
+    /// One of several choices that share a parameter. Says whether it was clicked.
+    pub(super) fn choice(
+        &self,
+        ui: &mut Ui,
+        id: &str,
+        name: &str,
+        label: &str,
+        selected: bool,
+    ) -> bool {
         let response = ui.selectable_label(selected, label);
         if !name.is_empty() {
             response.widget_info(|| {
@@ -447,9 +530,7 @@ impl<'a> Fields<'a> {
             });
         }
         self.control(ui, &response, id);
-        if response.clicked() && !selected {
-            self.set(id, stop);
-        }
+        self.explain(response, id).clicked()
     }
 
     pub(super) fn waves(
@@ -499,6 +580,22 @@ impl<'a> Fields<'a> {
     }
 
     pub(super) fn menu(&mut self, ui: &mut Ui, id: &str, caption: &str, options: &[&str]) {
+        self.pick(ui, id, caption, options);
+    }
+
+    /// A menu that the scroll wheel also steps through.
+    pub(super) fn scrolled_menu(&mut self, ui: &mut Ui, id: &str, caption: &str, options: &[&str]) {
+        let response = self.pick(ui, id, caption, options);
+        let steps = scrolled(ui, &response);
+        if steps != 0 {
+            let last = options.len() - 1;
+            let current = (self.value(id) * last as f64).round() as usize;
+            let next = current.saturating_add_signed(-steps).min(last);
+            self.set(id, next as f64 / last as f64);
+        }
+    }
+
+    fn pick(&mut self, ui: &mut Ui, id: &str, caption: &str, options: &[&str]) -> Response {
         let last = (options.len() - 1) as f64;
         let current = (self.value(id) * last).round() as usize;
         let mut selected = current;
@@ -514,14 +611,27 @@ impl<'a> Fields<'a> {
         if selected != current {
             self.set(id, selected as f64 / last);
         }
+        response
     }
 
     pub(super) fn toggle(&mut self, ui: &mut Ui, id: &str, label: &str) {
         let mut on = self.on(id);
         let response = ui.checkbox(&mut on, label);
         self.control(ui, &response, id);
-        if response.changed() {
+        if self.explain(response, id).changed() {
             self.set(id, f64::from(on));
+        }
+    }
+
+    /// The wheels as the controller left them, or as stored while nothing plays.
+    pub(super) fn live_wheels(&self, ui: &Ui, live: Option<[f32; 2]>) -> [f64; 2] {
+        match live {
+            Some(wheels) => {
+                let refresh = std::time::Duration::from_millis(32);
+                ui.ctx().request_repaint_after(refresh);
+                wheels.map(f64::from)
+            }
+            None => ["bend", "modwheel"].map(|id| self.value(id)),
         }
     }
 
@@ -534,19 +644,31 @@ impl<'a> Fields<'a> {
         amount: f64,
         modulates: &str,
     ) {
-        let range = (1. + self.value("bendrange") * 11.).round();
+        let sampler = self.kind == super::sampler::KIND;
+        let range = if sampler {
+            self.value("bendrange") * 24.
+        } else {
+            1. + self.value("bendrange") * 11.
+        }
+        .round();
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(60.);
-                let response = wheel::show(ui, self.chain.session, route, range, pitch);
+                let (response, held) = wheel::turn(ui, self.chain.session, route, range, pitch);
                 self.control(ui, &response, "bend");
+                self.touch(ui, "bend", held);
+                if response.double_clicked() {
+                    self.set("bend", 0.5);
+                }
             });
             ui.vertical(|ui| {
                 ui.set_width(66.);
                 self.mod_wheel(ui, amount, modulates);
             });
         });
-        row(ui, |ui| self.stops(ui, "bendrange", BEND_STOPS));
+        if !sampler {
+            row(ui, |ui| self.stops(ui, "bendrange", BEND_STOPS));
+        }
     }
 
     fn mod_wheel(&mut self, ui: &mut Ui, amount: f64, modulates: &str) {
@@ -583,6 +705,36 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// Whole notches the wheel turned over a control, up being positive (WheelInput.cs). A
+/// trackpad steps once for each notch of travel. The page does not scroll meanwhile.
+pub(super) fn scrolled(ui: &Ui, response: &Response) -> isize {
+    let key = response.id.with("notches");
+    if !response.enabled() || !response.hovered() {
+        ui.data_mut(|data| data.remove::<f32>(key));
+        return 0;
+    }
+    let turned: f32 = ui.input_mut(|input| {
+        input.smooth_scroll_delta.y = 0.;
+        let turns = input.events.iter().filter_map(|event| match event {
+            egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                egui::MouseWheelUnit::Point => delta.y / 50.,
+                _ => delta.y,
+            }),
+            _ => None,
+        });
+        turns.sum()
+    });
+    let left = ui.data(|data| data.get_temp::<f32>(key).unwrap_or_default());
+    let total = if left * turned < 0. {
+        turned
+    } else {
+        left + turned
+    };
+    let steps = (total + total.signum() * 1e-3).trunc();
+    ui.data_mut(|data| data.insert_temp(key, total - steps));
+    steps as isize
+}
+
 /// A wrapping row that lines its cells up at the top.
 pub(super) fn row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.allocate_ui_with_layout(
@@ -604,12 +756,22 @@ pub(super) fn dimmed(ui: &mut Ui, dim: bool, add: impl FnOnce(&mut Ui)) {
 
 /// The card's tabs, remembered while the song stays open.
 pub(super) fn tabs(ui: &mut Ui, titles: &[&str]) -> usize {
+    tabs_with(ui, titles, |_, _| {})
+}
+
+/// Tabs followed by what the selected one holds, in a few words.
+pub(super) fn tabs_with(
+    ui: &mut Ui,
+    titles: &[&str],
+    summary: impl FnOnce(&mut Ui, usize),
+) -> usize {
     let key = ui.id().with("tab");
     let mut selected = ui.data(|data| data.get_temp::<usize>(key).unwrap_or_default());
     ui.horizontal_wrapped(|ui| {
         for (index, title) in titles.iter().enumerate() {
             ui.selectable_value(&mut selected, index, *title);
         }
+        summary(ui, selected);
     });
     ui.data_mut(|data| data.insert_temp(key, selected));
     selected

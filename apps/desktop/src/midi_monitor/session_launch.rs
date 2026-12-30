@@ -95,10 +95,10 @@ pub(super) fn label(session: &ProjectSession, target: LaunchTarget) -> String {
         .filter(|name| !name.trim().is_empty())
         .map_or_else(|| format!("Scene {}", scene + 1), str::to_owned);
     match target {
-        LaunchTarget::Scene(_) => format!("Launch · {scene_name}"),
+        LaunchTarget::Scene(_) => crate::settings::loc_format("Launch · {0}", &[&scene_name]),
         LaunchTarget::Slot { track, .. } => {
             let track = super::mapping::track_name(session, track).unwrap_or("Unnamed track");
-            format!("Launch · {track} · {scene_name}")
+            crate::settings::loc_format("Launch · {0} · {1}", &[track, &scene_name])
         }
     }
 }

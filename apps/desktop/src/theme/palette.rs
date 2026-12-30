@@ -65,11 +65,30 @@ pub(crate) fn results(ui: &mut Ui, settings_only: bool) -> egui::ScrollArea {
     let bottom = ui.ctx().content_rect().bottom() - 12.0;
     // An anchored Area remembers the previous result height, even after an
     // empty query. Allow the list to grow again, then shrink to its content.
+    // The list of Settings fits all 17 pages.
     let height = (bottom - ui.next_widget_position().y)
-        .clamp(32.0, if settings_only { 560.0 } else { 404.0 });
+        .clamp(32.0, if settings_only { 595.0 } else { 404.0 });
     egui::ScrollArea::vertical()
         .min_scrolled_height(height)
         .max_height(height)
+}
+
+/// The name of a group with a line to the right edge (Nota CommandPaletteView.Header).
+pub(crate) fn heading(ui: &mut Ui, label: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let text = egui::RichText::new(label)
+            .font(super::readable(9.0))
+            .color(role_color("TextTertiary", color(SUBTLE)));
+        ui.label(text);
+        let (_, line) = ui.allocate_space(egui::vec2(ui.available_width(), 1.0));
+        ui.painter().hline(
+            line.x_range(),
+            line.center().y,
+            Stroke::new(1.0, role_color("GraphBorder", color(LINE))),
+        );
+    });
 }
 
 pub(crate) fn selection_edge(ui: &Ui, rect: egui::Rect) {

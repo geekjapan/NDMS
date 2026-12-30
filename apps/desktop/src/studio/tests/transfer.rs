@@ -365,13 +365,13 @@ fn audio_transfer_to_a_vacant_slot_keeps_trim_gain_and_project_sample_after_reop
 }
 
 #[test]
-fn rejected_take_move_does_not_clear_destination_or_select_it() {
+fn f2228_take_slot_moves_onto_a_filled_slot_of_another_track() {
     let document = ProjectDocument::new()
         .with_manifest(json!({
             "formatVersion":39, "sceneCount":2,
             "tracks":[
                 {"type":0,"name":"Source","sessionSlots":[
-                    {"scene":0,"name":"Take","audio":{"sample":"recording.wav","takeId":3}}
+                    {"scene":0,"name":"Take","audio":{"sample":"recording.wav","active":true,"takeId":3}}
                 ]},
                 {"type":0,"name":"Destination","sessionSlots":[
                     {"scene":0,"name":"Existing","audio":{"sample":"existing.wav"}}
@@ -380,21 +380,27 @@ fn rejected_take_move_does_not_clear_destination_or_select_it() {
         }))
         .unwrap();
     let mut grid = Grid::with_document(document);
-    let stamp = grid.session().stamp();
     let before = grid.session().document().manifest().clone();
     grid.drag(
         "Take · Source · Scene 1",
         "Existing · Destination · Scene 1",
         Modifiers::NONE,
     );
+    // EngineSessionSlots.cpp:673-691 has no take or articulation refusal.
     let session = grid.session();
-    assert_eq!(session.stamp(), stamp);
-    assert_eq!(session.document().manifest(), &before);
-    assert!(!session.can_undo());
+    let after = &session.document().manifest()["tracks"];
+    assert_eq!(after[0]["sessionSlots"], json!([]));
+    assert_eq!(
+        after[1]["sessionSlots"],
+        json!([{"scene":0,"name":"Take","audio":{"sample":"recording.wav","active":true}}])
+    );
     assert_eq!(
         grid.app.studio.selected_clip_slot(session),
-        Some((session.track_id(0).unwrap(), 0))
+        Some((session.track_id(1).unwrap(), 0))
     );
+    grid.app.dispatch(Action::Undo, &grid.ctx);
+    assert_eq!(grid.session().document().manifest(), &before);
+    assert!(!grid.session().can_undo());
 }
 
 #[test]
@@ -416,4 +422,77 @@ fn master_header_selects_the_real_mixer_bus_without_editing_or_launching() {
     grid.click("Mixer · Master");
     assert!(grid.app.show_mixer);
     assert_eq!(grid.session().stamp(), stamp);
+}
+
+impl Grid {
+    fn press_heading(&mut self, label: &str, line: f32) {
+        let tree = self.frame(vec![], Modifiers::NONE);
+        let bounds = control(&tree, label).1.bounds().unwrap();
+        let pos = egui::pos2(bounds.x0 as f32 + 8., bounds.y0 as f32 + line);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(
+            vec![Event::PointerMoved(pos), button(true)],
+            Modifiers::NONE,
+        );
+        self.frame(vec![button(false)], Modifiers::NONE);
+    }
+}
+
+/// SessionView.Grid.cs 328-342: the name of a track or group renames it, every other part of
+/// a heading and the whole heading of a Return or Master opens its devices.
+#[test]
+fn f1992_session_headings_open_the_devices_by_double_click() {
+    const NAME: f32 = 7.;
+    const KIND: f32 = 21.;
+    for (label, line) in [
+        ("Keys", KIND),
+        ("Family", KIND),
+        ("Echo", NAME),
+        ("Echo", KIND),
+        ("Master", NAME),
+        ("Master", KIND),
+    ] {
+        let mut grid = Grid::with_document(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39, "sceneCount":2,
+                    "session":{"scenes":[]},
+                    "tracks":[
+                        {"type":1, "name":"Keys"},
+                        {"type":3, "name":"Family"},
+                        {"type":2, "name":"Echo"}
+                    ]
+                }))
+                .unwrap(),
+        );
+        let stamp = grid.session().stamp();
+        grid.press_heading(label, line);
+        assert!(
+            !grid.app.devices_detail_visible,
+            "{label}: one click selects"
+        );
+        grid.press_heading(label, line);
+        assert!(grid.app.devices_detail_visible, "{label} at {line}");
+        assert!(!grid.app.show_mixer, "{label} at {line}");
+        let workspace = grid.app.workspace.as_ref().unwrap();
+        if label == "Master" {
+            assert!(workspace.arrangement.master_selected);
+        } else {
+            let track = ["Keys", "Family", "Echo"]
+                .iter()
+                .position(|name| *name == label)
+                .unwrap();
+            assert_eq!(
+                workspace.selected_track(),
+                workspace.session.track_id(track),
+                "{label}"
+            );
+        }
+        assert_eq!(grid.session().stamp(), stamp);
+    }
 }

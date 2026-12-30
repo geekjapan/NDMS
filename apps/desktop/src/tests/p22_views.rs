@@ -159,7 +159,8 @@ fn exercise(warmup: usize, samples: usize) -> [Vec<Duration>; 5] {
     ui.frame(Some(widget_action(&session, "Sends for Lead", None)));
     let (mut session, _) = ui.frame(None);
     assert_mixer_send(&session, MIXER_SEND, 0.1);
-    assert_number(&session, MIXER_GAIN, 1.0, "+0.0 dB");
+    // NotaNum.cs 52 writes no sign at 0 dB.
+    assert_number(&session, MIXER_GAIN, 1.0, "0.0 dB");
     // The rows keep 58 points above the mixer, so the last one is scrolled to
     // (SessionView.cs:40, SessionView.Axis.cs:99, 111).
     let row = control(&session, "Launch Scene 1").1.bounds().unwrap();

@@ -3,11 +3,13 @@
 
 use ndms_effects::ParameterInfo;
 use ndms_midi_effects::MidiEffectKind;
-use ndms_racks::{Chain, MacroMapping, RackKind, RackState};
+use ndms_racks::{Chain, Child, MacroMapping, Payload, RackKind, RackState};
 use serde::{Deserialize, Serialize};
 
 use super::{RackEdit, SessionError, set};
-use crate::DeviceKind;
+use crate::{DeviceKind, program_authoring::CustomControls};
+
+const CUSTOM_EFFECT: i32 = 28;
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -62,7 +64,13 @@ pub enum RackMappingTarget {
     },
 }
 
-pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, SessionError> {
+/// Apply a mapping edit. `custom` gives the knobs that the source of a Custom effect declares, one
+/// bit for each slot.
+pub(super) fn apply(
+    rack: &mut RackState,
+    edit: &RackEdit,
+    custom: impl Fn(&Child) -> u64,
+) -> Result<(bool, Option<usize>), SessionError> {
     let (changed, macro_index) = match *edit {
         RackEdit::SetMacroCurve { index, curve } => {
             if index >= rack.macro_values.len() {
@@ -86,7 +94,7 @@ pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, Sessi
                 return Err(SessionError::InvalidEdit("rack macro index outside 0..8"));
             }
             let (min, max) = rack_mapping_range(min, max)?;
-            let (chain, device, parameter) = target.address(rack)?;
+            let (chain, device, parameter) = target.address(rack, custom)?;
             let changed = if let Some(existing) = rack.mappings.iter_mut().find(|entry| {
                 (entry.chain, entry.device, entry.parameter) == (chain, device, parameter)
             }) {
@@ -116,7 +124,7 @@ pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, Sessi
                 return Err(bad_mapping());
             }
             rack.mappings.remove(index);
-            return Ok(true);
+            return Ok((true, None));
         }
         RackEdit::SetMapping {
             index,
@@ -141,6 +149,56 @@ pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, Sessi
         let value = *rack.macro_values.get(macro_index).ok_or_else(bad_mapping)?;
         rack.apply_macro(macro_index, value)?;
     }
+    Ok((changed, changed.then_some(macro_index)))
+}
+
+/// Keep what a macro sends to Custom effects in their saved knobs, as Nota's applyMapping does.
+/// `RackState::apply_macro` leaves them out, because only the source of an effect names its knobs.
+pub(super) fn follow_custom(
+    document: &ndms_project::ProjectDocument,
+    manifest: &serde_json::Value,
+    rack: &mut RackState,
+    index: usize,
+) -> Result<bool, SessionError> {
+    let value = *rack.macro_values.get(index).ok_or_else(bad_mapping)?;
+    let mut changed = false;
+    let mut knobs = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for mapping in &rack.mappings {
+        let (Ok(chain), Ok(parameter)) = (
+            usize::try_from(mapping.chain),
+            u8::try_from(mapping.parameter),
+        ) else {
+            continue;
+        };
+        if mapping.macro_index != index as i32 || chain >= rack.chains.len() {
+            continue;
+        }
+        if mapping.device == -1 {
+            if let Payload::Rack(nested) = &mut rack.chains[chain].instrument.payload
+                && usize::from(parameter) < nested.macro_values.len()
+            {
+                changed |= follow_custom(document, manifest, nested, usize::from(parameter))?;
+            }
+        } else if let Ok(slot) = usize::try_from(mapping.device)
+            && let Some(child) = rack.chains[chain].effects.get(slot)
+            && child.kind == CUSTOM_EFFECT
+            && child.plugin_id.is_empty()
+        {
+            let edit = (parameter, mapping.value(value).clamp(0.0, 1.0));
+            knobs.entry((chain, slot)).or_default().push(edit);
+        }
+    }
+    for ((chain, slot), edits) in knobs {
+        let child = &mut rack.chains[chain].effects[slot];
+        // An effect whose source cannot be read keeps its knobs. The macro still moves the rest.
+        if let Ok(controls) = CustomControls::rack(document, manifest, child) {
+            let known: Vec<_> = edits
+                .into_iter()
+                .filter(|(slot, _)| controls.parameters.iter().any(|p| p.slot == *slot))
+                .collect();
+            changed |= controls.set_rack_values(child, &known)?;
+        }
+    }
     Ok(changed)
 }
 
@@ -161,7 +219,11 @@ fn new_mapping_curve(rack: &RackState, macro_index: usize) -> i32 {
 }
 
 impl RackMappingTarget {
-    fn address(self, rack: &RackState) -> Result<(i32, i32, i32), SessionError> {
+    fn address(
+        self,
+        rack: &RackState,
+        custom: impl Fn(&Child) -> u64,
+    ) -> Result<(i32, i32, i32), SessionError> {
         let (chain, device, parameter) = match self {
             Self::Selector => return Ok((-1, -3, 0)),
             Self::Hosted {
@@ -221,10 +283,12 @@ impl RackMappingTarget {
                     .effects
                     .get(slot)
                     .ok_or_else(bad_mapping)?;
-                if !child.plugin_id.is_empty()
-                    || child.payload.rack().is_some()
-                    || !DeviceKind::Audio.supports_rack_mapping_parameter(child.kind, parameter)
-                {
+                let supported = if child.kind == CUSTOM_EFFECT {
+                    parameter < 64 && custom(child) >> parameter & 1 == 1
+                } else {
+                    DeviceKind::Audio.supports_rack_mapping_parameter(child.kind, parameter)
+                };
+                if !child.plugin_id.is_empty() || child.payload.rack().is_some() || !supported {
                     return Err(bad_mapping());
                 }
                 (

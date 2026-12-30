@@ -947,6 +947,7 @@ impl Panel {
                         grain: &mut self.grain,
                         sampler: &mut self.sampler,
                         mosaic: &mut self.mosaic,
+                        playhead: 0.0,
                     },
                 );
             });

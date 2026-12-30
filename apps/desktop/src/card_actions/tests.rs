@@ -1394,6 +1394,41 @@ fn chamber_three_channel_wav_loads_its_first_pair_and_a_short_one_keeps_the_prev
     assert_eq!(session.document().manifest(), &previous);
 }
 
+#[test]
+fn a_file_dropped_on_grain_takes_its_root_from_the_name() {
+    // DeviceInsertService.cs:398-420. The Sampler keeps C4 until its Pitch page is asked.
+    let ctx = Context::default();
+    for (kind, code, name, root) in [
+        (SampleInstrumentKind::Grain, 10, "Pad_F#3.wav", 54),
+        (SampleInstrumentKind::Grain, 10, "Pad.wav", 60),
+        (SampleInstrumentKind::Sampler, 1, "Pad_F#3.wav", 60),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        write_wave(&path, audio(), 2).unwrap();
+        let document = ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 1, "instrument": {"kind": code}}]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let (stamp, target) = (
+            session.stamp(),
+            PreparedSampleTarget::Instrument { track, kind },
+        );
+        app.begin_sample_drop(&ctx, stamp, target, SampleInput::File(path))
+            .unwrap();
+        finish(&mut app, &ctx, false);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let info = session.sample_instrument_info(track, kind).unwrap();
+        assert_eq!(info.unwrap().root, root, "{name}");
+    }
+}
+
 fn chamber_state(document: &ndms_project::ProjectDocument) -> Vec<u8> {
     let row = &document.manifest()["tracks"][0]["devices"][0];
     let path = document.resolve_bundle_file(row["state"].as_str().unwrap());

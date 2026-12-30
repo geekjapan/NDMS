@@ -5,19 +5,39 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) enum Scale {
+pub(crate) enum Scale {
     Gain,
     Pan,
+    /// A pad's pan, which Nota counts to 50 on each side.
+    PadPan,
+    /// A pad's decay: 20 ms to 2 s, and no decay at the top.
+    PadDecay,
     Send,
+    /// A MIDI note by name, where C4 is 60.
+    Note,
 }
 
 impl Scale {
-    pub(super) fn format(self, value: f64) -> String {
+    pub(crate) fn format(self, value: f64) -> String {
         match self {
             Self::Gain if value <= 0.001 => "−∞ dB".into(),
-            Self::Gain => format!("{:+.1} dB", 20.0 * value.log10()).replace('-', "−"),
-            Self::Pan => {
-                let amount = (100.0 * value.abs()).round();
+            Self::Gain => {
+                let text = format!("{:+.1} dB", 20.0 * value.log10());
+                // Nothing to add or take away has no sign (NotaNum.cs 52).
+                match text.as_str() {
+                    "+0.0 dB" | "-0.0 dB" => "0.0 dB".into(),
+                    _ => text.replace('-', "−"),
+                }
+            }
+            Self::PadDecay if value >= 0.999 => "hold".into(),
+            Self::PadDecay => time_text(0.02 * 100.0_f64.powf(value)),
+            Self::Pan | Self::PadPan => {
+                let full = if matches!(self, Self::Pan) {
+                    100.0
+                } else {
+                    50.0
+                };
+                let amount = (full * value.abs()).round();
                 if amount == 0.0 {
                     "C".into()
                 } else {
@@ -25,26 +45,88 @@ impl Scale {
                 }
             }
             Self::Send => format!("{:.0}%", value * 100.0),
+            Self::Note => {
+                let note = value.round() as i32;
+                let name = NOTES[note.rem_euclid(12) as usize];
+                format!("{name}{}", note.div_euclid(12) - 1)
+            }
         }
     }
 
-    pub(super) fn parse(self, text: &str, max: f64) -> Option<f64> {
+    /// How far a drag moves the value for each point, and the digits it keeps.
+    pub(super) fn step(self) -> (f64, usize) {
+        match self {
+            Self::Note => (0.25, 0),
+            _ => (0.01, 3),
+        }
+    }
+
+    pub(crate) fn parse(self, text: &str, max: f64) -> Option<f64> {
         match self {
             Self::Gain => parse_gain(text, max, -60.0),
             Self::Pan => parse_pan(text, 100.0),
+            Self::PadPan => Some((2.0 * parse_pan(text, 100.0)?).clamp(-1.0, 1.0)),
+            Self::PadDecay => {
+                let text = clean(text);
+                if text == "hold" {
+                    return Some(1.0);
+                }
+                // A bare number is in the unit that it fits.
+                let seconds = match quantity(&text) {
+                    Some(seconds) if (0.02..=2.0).contains(&seconds) => seconds,
+                    Some(milliseconds) => milliseconds / 1000.0,
+                    None => parse_parameter_quantity(&text, "s")?,
+                };
+                Some((seconds.max(0.02) / 0.02).log(100.0).min(1.0))
+            }
             Self::Send => {
                 let text = clean(text);
                 let text = text.strip_prefix("send ").unwrap_or(&text).trim();
                 let amount = text.strip_suffix('%').unwrap_or(text);
                 Some(quantity(amount)? / 100.0)
             }
+            Self::Note => parse_note(text),
         }
+    }
+}
+
+pub(crate) const NOTES: [&str; 12] = [
+    "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+];
+
+/// A name with its octave, such as F#3 or Bb-1, or the number of the note.
+fn parse_note(text: &str) -> Option<f64> {
+    let text = clean(text);
+    let Some(letter) = text.chars().next().filter(char::is_ascii_alphabetic) else {
+        return quantity(&text);
+    };
+    let natural = [0, 2, 4, 5, 7, 9, 11]["cdefgab".find(letter)?];
+    let rest = &text[1..];
+    let (shift, octave) = if let Some(octave) = rest.strip_prefix(['#', '♯']) {
+        (1, octave)
+    } else if let Some(octave) = rest.strip_prefix(['b', '♭']) {
+        (-1, octave)
+    } else {
+        (0, rest)
+    };
+    let octave: i32 = octave.trim().parse().ok()?;
+    let note = octave.checked_add(1)?.checked_mul(12)? + natural + shift;
+    Some(f64::from(note))
+}
+
+/// NotaNum.cs 80-81.
+fn time_text(seconds: f64) -> String {
+    if seconds < 0.9995 {
+        format!("{:.0} ms", seconds * 1000.0)
+    } else {
+        format!("{seconds:.2} s")
     }
 }
 
 fn clean(text: &str) -> String {
     text.trim()
         .replace('−', "-")
+        .replace('±', "")
         .replace(',', ".")
         .to_ascii_lowercase()
 }

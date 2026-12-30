@@ -7,7 +7,7 @@ use crate::{Action, Desktop, Workspace};
 use eframe::egui::{Context, Event, Key, RawInput};
 use serde_json::json;
 
-fn fixture(tracks: Value) -> (Context, Desktop, tempfile::TempDir) {
+pub(super) fn fixture(tracks: Value) -> (Context, Desktop, tempfile::TempDir) {
     let ctx = Context::default();
     crate::theme::install_offscreen(&ctx, false);
     let root = tempfile::tempdir().unwrap();
@@ -43,7 +43,7 @@ fn frame(app: &mut Desktop, ctx: &Context, events: Vec<Event>) {
     app.recording_tick(ctx);
 }
 
-fn finish(mut app: Desktop, ctx: &Context) -> Value {
+pub(super) fn finish(mut app: Desktop, ctx: &Context) -> Value {
     app.dispatch(Action::Recording(RecordingAction::Stop), ctx);
     app.finish_take(ctx);
     let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
@@ -325,7 +325,7 @@ fn f0120_record_does_not_replace_a_missing_explicit_input_or_arm_for_session_lau
     }
 }
 
-fn until_audio(app: &mut Desktop, ctx: &Context, ready: impl Fn(&mut Desktop) -> bool) {
+pub(super) fn until_audio(app: &mut Desktop, ctx: &Context, ready: impl Fn(&mut Desktop) -> bool) {
     let until = Instant::now() + Duration::from_secs(6);
     loop {
         let workspace = app.workspace.as_mut().unwrap();
@@ -612,7 +612,7 @@ fn f0120_auto_arm_keeps_a_held_key_through_the_graph_change_and_allows_cancel() 
     }
 }
 
-fn until_rolling(app: &mut Desktop, ctx: &Context, elapsed: f64) {
+pub(super) fn until_rolling(app: &mut Desktop, ctx: &Context, elapsed: f64) {
     until_audio(app, ctx, |app| {
         let Phase::Capturing(capture) = &app.recording.phase else {
             return false;

@@ -318,8 +318,9 @@ fn resize_edges(ctx: &Context, width: f32, chrome_layer: LayerId) {
     }
 }
 
-pub(super) fn native_title(project: &str, dirty: bool) -> String {
-    format!("NDMS — {project}{}", if dirty { " *" } else { "" })
+/// The project only: unsaved changes are not part of the title (MainWindow.Files.cs 160-169).
+pub(super) fn native_title(project: &str) -> String {
+    format!("NDMS — {project}")
 }
 
 pub(super) fn mac_zoom(_ctx: &Context) {

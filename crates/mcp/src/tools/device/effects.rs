@@ -222,9 +222,16 @@ const PROFILES: &[Profile] = &[
     },
 ];
 
+pub(super) fn find(kind: DeviceKind, code: i32) -> Option<&'static Profile> {
+    (kind == DeviceKind::Audio).then(|| PROFILES.iter().find(|profile| profile.kind == code))?
+}
+
 pub(super) fn profile(device: &Resolved<'_>) -> Option<&'static Profile> {
-    (device.address.rack.is_none() && device.address.chain == DeviceKind::Audio)
-        .then(|| PROFILES.iter().find(|profile| profile.kind == device.kind))?
+    device
+        .address
+        .rack
+        .is_none()
+        .then(|| find(device.address.chain, device.kind))?
 }
 
 impl Profile {
@@ -304,21 +311,77 @@ impl Profile {
         args: &Value,
         reader: &Reader,
     ) -> Result<Vec<Command>, String> {
-        let values = args["values"]
-            .as_object()
-            .ok_or("values: expected an object")?;
+        let parsed = self.parse_values(parameters, &args["values"], Some(reader))?;
+        let mut commands: Vec<_> = parsed
+            .writes
+            .into_iter()
+            .map(|(index, value)| Command::SetDeviceParameter {
+                device: target.id,
+                index,
+                value,
+            })
+            .collect();
+        if let Some(source) = parsed.key_track {
+            commands.push(Command::SetTrackSidechain {
+                track: target.address.track,
+                device_index: usize::try_from(target.address.index).ok(),
+                source,
+                part: None,
+                tap_pre: None,
+                gain_db: None,
+            });
+        }
+        if !args["raw"].is_null() {
+            commands.extend(raw::parse(&args["raw"], parameters)?.into_iter().map(
+                |(index, value)| Command::SetDeviceParameter {
+                    device: target.id,
+                    index,
+                    value,
+                },
+            ));
+        }
+        Ok(commands)
+    }
+
+    /// Parameter writes for a detached script snapshot that has no live meters or routes.
+    pub(super) fn parameter_changes(
+        &self,
+        parameters: &[Value],
+        values: &Value,
+        raw_edits: &Value,
+    ) -> Result<Vec<(usize, f64)>, String> {
+        if !self.sets_units() {
+            return Err(format!(
+                "values: {} has no values in units; use raw",
+                self.slug
+            ));
+        }
+        let mut parsed = self.parse_values(parameters, values, None)?;
+        if parsed.key_track.is_some() {
+            return Err("values.referenceTrackId: sidechain routes require a live track".into());
+        }
+        if !raw_edits.is_null() {
+            parsed.writes.extend(raw::parse(raw_edits, parameters)?);
+        }
+        Ok(parsed.writes)
+    }
+
+    fn parse_values(
+        &self,
+        parameters: &[Value],
+        values: &Value,
+        reader: Option<&Reader>,
+    ) -> Result<ParsedValues, String> {
+        let values = values.as_object().ok_or("values: expected an object")?;
         if let Some(key) = values
             .keys()
             .find(|key| !self.fields.iter().any(|(name, ..)| key == name))
         {
             return Err(format!("values.{key}: unknown {} field", self.slug));
         }
-        let set = |index, value: f64| Command::SetDeviceParameter {
-            device: target.id,
-            index,
-            value: f64::from(value.clamp(0., 1.) as f32),
-        };
-        let mut commands = Vec::new();
+        let clamp = |value: f64| f64::from(value.clamp(0., 1.) as f32);
+        let mut writes = Vec::new();
+        let mut key_track = None;
         for &(name, index, ref field) in self.fields {
             let Some(value) = values.get(name).filter(|value| !value.is_null()) else {
                 continue;
@@ -348,12 +411,12 @@ impl Profile {
                 Ratio(low, high) => ratio(number()?, low, high),
                 Rate(sync) => {
                     let raw = ratio(number()?, 0.02, 8.);
-                    commands.push(set(sync, 0.));
+                    writes.push((sync, 0.));
                     raw
                 }
                 Division(names, sync) => {
                     let raw = choice(names, &[])?;
-                    commands.push(set(sync, 1.));
+                    writes.push((sync, 1.));
                     raw
                 }
                 Toggle => f64::from(u8::from(value.as_bool().ok_or_else(invalid)?)),
@@ -374,11 +437,15 @@ impl Profile {
                 LevelMode => {
                     let auto = choice(&["Manual", "Auto"], &[])?;
                     let was_auto = parameters[index]["value"].as_f64() >= Some(0.5);
-                    if auto == 0. && was_auto && args["values"]["manualGainDb"].is_null() {
+                    if auto == 0.
+                        && was_auto
+                        && values.get("manualGainDb").is_none_or(Value::is_null)
+                        && let Some(reader) = reader
+                    {
                         let mut scope = [0.; scope_length(18)];
                         if reader.scope(&mut scope) > LEVEL_CORRECTION {
                             let gain = tenth(f64::from(scope[LEVEL_CORRECTION]));
-                            commands.push(set(LEVEL_MANUAL_GAIN, 0.5 + gain / 48.));
+                            writes.push((LEVEL_MANUAL_GAIN, clamp(0.5 + gain / 48.)));
                         }
                     }
                     auto
@@ -391,30 +458,19 @@ impl Profile {
                                 .map_err(|_| invalid())?,
                         ),
                     };
-                    commands.push(Command::SetTrackSidechain {
-                        track: target.address.track,
-                        device_index: usize::try_from(target.address.index).ok(),
-                        source,
-                        part: None,
-                        tap_pre: None,
-                        gain_db: None,
-                    });
+                    key_track = Some(source);
                     continue;
                 }
             };
-            commands.push(set(index, raw));
+            writes.push((index, clamp(raw)));
         }
-        if !args["raw"].is_null() {
-            commands.extend(raw::parse(&args["raw"], parameters)?.into_iter().map(
-                |(index, value)| Command::SetDeviceParameter {
-                    device: target.id,
-                    index,
-                    value,
-                },
-            ));
-        }
-        Ok(commands)
+        Ok(ParsedValues { writes, key_track })
     }
+}
+
+struct ParsedValues {
+    writes: Vec<(usize, f64)>,
+    key_track: Option<Option<TrackId>>,
 }
 
 pub(super) fn readouts(

@@ -337,7 +337,7 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     ui.app.settings.current = crate::settings::Preferences::load(Some(&profile));
     assert!(ui.app.settings.current.fade_audio_on_split);
     ui.app.show_inspector = false;
-    ui.app.workspace.as_mut().unwrap().editor.controller_lanes = folded_lanes();
+    ui.app.settings.current.controller_lanes = folded_lanes();
 
     let stamp = ui.workspace().session.stamp();
     let initial = ui.frame(vec![]);
@@ -377,13 +377,7 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     let mut restarted = Harness::new(48.);
     restarted.app.settings.current = crate::settings::Preferences::load(Some(&profile));
     restarted.app.show_inspector = false;
-    restarted
-        .app
-        .workspace
-        .as_mut()
-        .unwrap()
-        .editor
-        .controller_lanes = folded_lanes();
+    restarted.app.settings.current.controller_lanes = folded_lanes();
     assert!(restarted.app.settings.current.fade_audio_on_split);
     let initial = restarted.frame(vec![]);
     let track = bounds(control(&initial, "Bus").1).center();
@@ -391,6 +385,10 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     let track_details = restarted.frame(vec![]);
     assert!(paints_text(&track_details, "Add audio effect", SCREEN));
     let clip = bounds(control(&track_details, "Phrase").1).center();
+    click(&mut restarted, clip);
+    // One click follows with the devices, a double-click opens the clip
+    // (DetailDecision.cs 20-23, MainWindow.Detail.cs 155).
+    assert!(restarted.app.devices_detail_visible && !restarted.app.editor_visible);
     click(&mut restarted, clip);
     restarted.frame(vec![]);
     restarted
@@ -436,6 +434,8 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
 #[path = "meter_track/tests.rs"]
 mod meter_track;
 
+#[path = "detail_follow_tests.rs"]
+mod detail_follow_tests;
 #[path = "track_order_tests.rs"]
 mod track_order_tests;
 
@@ -1160,6 +1160,42 @@ fn f1933_clip_menu_header_has_the_track_colour_first_and_the_kind_at_the_right()
     let menu = open(&mut ui);
     click_control(&mut ui, &menu, "Activate");
     assert_ne!(clip(&ui)["active"], false);
+}
+
+/// ArrangementView.LaneControl.cs 1367-1373.
+#[test]
+fn f0170_the_menu_of_a_looped_clip_offers_to_consolidate_its_loops() {
+    let mut ui = Harness::new(28.0);
+    let doc = ui.workspace().session.document();
+    let mut data = doc.manifest().clone();
+    data["tracks"][0]["midiClips"][0]["loop"] =
+        json!({"begin": 0, "end": 2, "offset": 0, "duration": 4});
+    let doc = doc.with_manifest(data).unwrap();
+    ui.app.replace(doc, &ui.ctx);
+    let mut shows = |clip: &str, label: &str| {
+        let shown = ui.frame(vec![]);
+        let at = bounds(control(&shown, clip).1).center();
+        let secondary = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        ui.frame(vec![Event::PointerMoved(at), secondary(true)]);
+        ui.frame(vec![secondary(false)]);
+        let menu = ui.frame(vec![]);
+        control(&menu, label);
+        let key = egui::Key::Escape;
+        ui.frame(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    };
+    shows("Phrase", "Consolidate loops");
+    shows("Alternate", "Consolidate clips");
 }
 
 #[path = "clip_edit_tests.rs"]

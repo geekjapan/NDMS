@@ -218,7 +218,7 @@ fn model(panel: &Panel<'_>, stage: usize) -> &'static str {
 
 fn oversample(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     ui.label("OVERSAMPLE")
-        .on_hover_text("Oversampling reduces aliasing during saturation");
+        .on_hover_text(loc("Oversampling reduces aliasing during saturation"));
     controls.segments(ui, panel, OVERSAMPLE, "Oversample", &RATES);
     if choice(panel.value(OVERSAMPLE), 3) == 0
         && active_stages(panel)
@@ -267,7 +267,7 @@ fn curves(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, view: &View, 
     }
     graph(ui, panel, [curve, view.stage], height);
     // Older projects carry these three (Forge.h:15-17). Nota's card has no control for them.
-    ui.collapsing("Master offsets", |ui| {
+    ui.collapsing(loc("Master offsets"), |ui| {
         number_row(ui, |ui| {
             controls.number(ui, panel, 1, ("Master tone %", "%"), BIPOLAR, 0);
             controls.number(ui, panel, 4, ("Master bias %", "%"), BIPOLAR, 0);
@@ -494,7 +494,9 @@ fn harmonics(ui: &mut Ui, scope: &[f32], view: usize) {
     let character =
         ["clean", "odd-heavy", "even-heavy", "mixed"][(scope[17 + view] as usize).min(3)];
     ui.label(format!("Harmonics · THD {thd:.1}% · {character}"))
-        .on_hover_text("Engine test sine at −6 dB. Bars are relative to the fundamental.");
+        .on_hover_text(loc(
+            "Engine test sine at −6 dB. Bars are relative to the fundamental.",
+        ));
     let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 59.0));
     if !ui.is_rect_visible(rect) || rect.width() < 16.0 {
         return;

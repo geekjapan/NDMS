@@ -751,6 +751,9 @@ impl ScriptHost {
             &mut device_budget,
             |_| None,
         );
+        for (index, device) in master_devices.0.iter_mut().flatten().enumerate() {
+            device.id = session.master_audio_device_id(index);
+        }
         for (index, track) in tracks.into_iter().flatten().enumerate() {
             let id = session
                 .track_id(index)
@@ -794,15 +797,22 @@ impl ScriptHost {
                 && let Some(rack) = rack::RackKind::capture(track)
                 && let Some(device) = session.device_id(id, ndms_session::DeviceKind::Instrument, 0)
                 && let Ok(state) = session.rack_state_with_budget(device, &mut rack_budget.reads)
-                && let Some(chains) =
+                && let Some(mut chains) =
                     rack::RackChains::capture(&state, &mut rack_chain_budget, &mut macro_budget)
             {
+                if let Some(macros) = &mut chains.macros {
+                    let document = session.document();
+                    macros.read_custom(&state, |child| {
+                        ndms_session::custom_rack_slots(document, document.manifest(), child)
+                    });
+                }
                 racks.insert(public_id, rack);
                 rack_chains.insert(public_id, chains);
-                if let Some(layout) = rack_reads::capture(&state, &mut rack_budget.layout) {
+                if let Some(mut layout) = rack_reads::capture(&state, &mut rack_budget.layout) {
+                    layout.hide_local_names(session.document().manifest());
                     rack_layouts.insert(public_id, layout);
                     if rack == rack::RackKind::Instrument
-                        && let Some(restoration) = rack_budget.capture(&state)
+                        && let Some(restoration) = rack_budget.capture(&state, &track["instrument"])
                     {
                         if state.chains[0]
                             .sampler
@@ -1050,11 +1060,9 @@ impl ScriptHost {
         let plugin_catalog =
             plugin_edits::Catalog::decode(run.request.project.shared_live.as_deref())
                 .map_err(ScriptError::Input)?;
-        if plugin_catalog.automation.is_some()
-            && plugin_catalog.current_automation(run.stamp).is_none()
-        {
+        if !plugin_catalog.is_current(run.stamp) {
             return Err(ScriptError::Input(
-                "hosted automation is not shared for this revision",
+                "plug-in parameters are not shared for this revision",
             ));
         }
         let outcome = match &run.listener_worker {
@@ -1293,12 +1301,32 @@ impl ScriptHost {
         let mut mosaic_destination = None;
         let mut multisample_presets = None;
         let mut sample_frames = 0;
-        for mut edit in output.edits {
+        let mut renders_audio = false;
+        let direct_change = matches!(run.request.mode, RunMode::Run)
+            && matches!(
+                output.declaration.as_ref().map(|tool| tool.can),
+                Some(ToolAccess::Change | ToolAccess::Destroy)
+            );
+        plugin_catalog.mark_rack_plugins(&mut project);
+        for (index, mut edit) in output.edits.into_iter().enumerate() {
+            let plugins = edit.maps_plugin(&mut project)
+                || edit.regroups_plugin(&project)
+                || edit.transfers_plugin(&project);
+            let places_plugins = direct_change
+                && run.live_publication.is_some()
+                && (output.granted_edits.iter()).all(|grant| grant.index != index);
+            if plugins && !places_plugins {
+                return Err(ScriptError::Input("edits exceed the tool capability"));
+            }
             if matches!(edit, wire::Edit::RebindMidiOutputRole { preview: true, .. }) {
                 return Err(ScriptError::Input("MIDI previews cannot make changes"));
             }
             project.sidechains.observe_edit(&edit);
-            if matches!(edit, wire::Edit::AddPluginParamAutomation { .. }) {
+            if matches!(edit, wire::Edit::AddPluginParamAutomation { .. })
+                || plugin_catalog
+                    .current_automation(run.stamp)
+                    .is_some_and(|grant| grant.covers(&project, &edit))
+            {
                 let grant = plugin_catalog
                     .current_automation(run.stamp)
                     .filter(|_| run.live_publication.is_some())
@@ -1651,27 +1679,39 @@ impl ScriptHost {
                 .stage_device_move(&mut project, &mut arrangement)
                 .map_err(ScriptError::Input)?
             {
-                commands.push(transfer.command(&ids)?);
+                let approved = match places_plugins {
+                    true => plugin_catalog.editable(),
+                    false => Default::default(),
+                };
+                commands.push(transfer.command(&ids, approved)?);
             } else if let Some((id, action)) = edit.automation_edit().map_err(ScriptError::Input)? {
                 let action =
                     action.ok_or(ScriptError::Input("unexpected no-op automation edit"))?;
                 let mut automation = std::mem::take(&mut project.automation);
-                let (key, _) = automation
+                let (staged, _) = automation
                     .stage(&project, id, Some(&action))
                     .map_err(ScriptError::Input)?;
                 project.automation = automation;
-                commands.push(Command::EditBuiltinAutomation {
-                    track: (id != 0)
-                        .then(|| track_order::resolve_track(&ids, id))
-                        .transpose()?,
-                    expected: key.ok_or(ScriptError::Input("unexpected no-op automation edit"))?,
-                    action,
-                });
+                let track = (id != 0)
+                    .then(|| track_order::resolve_track(&ids, id))
+                    .transpose()?;
+                match staged.ok_or(ScriptError::Input("unexpected no-op automation edit"))? {
+                    automation::StagedLane::Builtin(expected) => {
+                        commands.push(Command::EditBuiltinAutomation {
+                            track,
+                            expected,
+                            action,
+                        });
+                    }
+                    automation::StagedLane::Rack(address) => {
+                        commands.extend(automation::rack_lane_commands(track, address, action));
+                    }
+                }
             } else if let Some((staged, _)) = edit
                 .stage_rack_grouping(&mut project)
                 .map_err(ScriptError::Input)?
             {
-                commands.push(staged.command(&ids)?);
+                commands.push(staged.command(&ids, || plugin_catalog.editable())?);
             } else if let Some((staged, _)) = edit
                 .stage_insert_macros(&mut project)
                 .map_err(ScriptError::Input)?
@@ -1830,6 +1870,13 @@ impl ScriptHost {
                                 expected_length: length,
                             })
                         }
+                        arrangement::EditResult::Consolidated {
+                            renders_audio: renders,
+                            ..
+                        } => {
+                            renders_audio |= renders;
+                            None
+                        }
                         arrangement::EditResult::CaptureScene { at, active } => {
                             let active = active
                                 .into_iter()
@@ -1850,17 +1897,27 @@ impl ScriptHost {
                 } else {
                     None
                 };
-                commands.push(match staged_command {
+                let mut command = match staged_command {
                     Some(command) => command,
                     None => edit.command(&ids)?,
-                });
+                };
+                if let Command::ConsolidateClips { sample_rate, .. } = &mut command
+                    && let Some(source) = &run.command_source
+                {
+                    *sample_rate = source.render_sample_rate();
+                }
+                commands.push(command);
             }
             if commands.len() > MAX_EDITS {
                 return Err(ScriptError::Input("too many staged commands"));
             }
         }
         // Verifying backing WAVs and serializing rack state must stay off the UI thread.
-        let prepared = if staged_kit_pads == 0 && sample_frames == 0 && !loaded_mosaic_preset {
+        let prepared = if staged_kit_pads == 0
+            && sample_frames == 0
+            && !loaded_mosaic_preset
+            && !renders_audio
+        {
             None
         } else {
             check()?;

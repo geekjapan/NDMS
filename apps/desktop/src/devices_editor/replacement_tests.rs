@@ -373,20 +373,45 @@ fn instrument_menu_gives_rhythm_its_default_kit_in_one_undo() {
     }
 }
 
+// Nota lists Custom for every instrument (`DeviceChainView.Move.cs` 23-34). It cannot keep the
+// indexed controls, so the app asks first when there are any.
 #[test]
-fn custom_insertion_is_available_only_without_replacing_indexed_controls() {
-    for (instrument, automation, picker, custom) in [
-        (json!({"kind":-2}), json!([]), "Choose instrument", true),
-        (json!({"kind":0}), json!([]), "Choose instrument", true),
+fn custom_insertion_asks_before_it_replaces_indexed_controls() {
+    let lane =
+        json!([{"target":3,"deviceIndex":-1,"paramIndex":0,"points":[{"beat":1,"value":0.5}]}]);
+    let plugin = json!({"kind":-1,"pluginId":plugin(9, "Old").id.to_string()});
+    for (instrument, automation, picker, asks) in [
+        (json!({"kind":-2}), json!([]), "Choose instrument", None),
+        (json!({"kind":0}), json!([]), "Choose instrument", None),
         (
             json!({"kind":0}),
-            json!([{"target":3,"deviceIndex":-1,"paramIndex":0,"points":[{"beat":1,"value":0.5}]}]),
+            lane.clone(),
             "Choose instrument",
-            false,
+            Some(true),
         ),
-        (json!({"kind":6}), json!([]), "Replace instrument", false),
+        (
+            json!({"kind":6}),
+            json!([]),
+            "Replace instrument",
+            Some(false),
+        ),
+        (
+            json!({"kind":6}),
+            lane.clone(),
+            "Replace instrument",
+            Some(true),
+        ),
+        (
+            json!({"kind":3}),
+            json!([]),
+            "Replace instrument",
+            Some(false),
+        ),
+        (plugin.clone(), json!([]), "Replace instrument", Some(false)),
+        (plugin, lane, "Replace instrument", Some(true)),
     ] {
-        let session = ProjectSession::new(
+        let label = format!("{instrument} {automation}");
+        let mut session = ProjectSession::new(
             ProjectDocument::new()
                 .with_manifest(json!({
                     "formatVersion":39,
@@ -431,14 +456,55 @@ fn custom_insertion_is_available_only_without_replacing_indexed_controls() {
         );
         let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
         text_position(&shapes, "Twin");
-        let item = find_text_position(&shapes, "Custom Instrument");
-        assert_eq!(item.is_some(), custom);
-        if let Some(item) = item {
-            let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(item));
+        let item = text_position(&shapes, "Custom Instrument");
+        let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(item));
+        assert!(editor.poll_custom_action().is_none());
+        let request = device_drop::Request::take(&ctx);
+        let Some(asks) = asks else {
+            assert!(request.is_none(), "{label}");
             assert!(matches!(commands.as_slice(), [Command::InsertDevice {
                 track: target, kind: DeviceKind::Instrument, builtin_kind: 20, index: 0,
             }] if *target == track));
-            assert!(editor.poll_custom_action().is_none());
-        }
+            continue;
+        };
+        assert!(commands.is_empty(), "{label}");
+        let before = session.document().manifest().clone();
+        let plan = request
+            .expect("a request for the app")
+            .plan(&session)
+            .unwrap();
+        assert_eq!(plan.confirmation.is_some(), asks, "{label}");
+        session.apply_manual(plan.stamp, &plan.commands).unwrap();
+        let after = &session.document().manifest()["tracks"][0];
+        assert_eq!(after["instrument"]["kind"], 20, "{label}");
+        assert_eq!(after["automation"], json!([]), "{label}");
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before, "{label}");
+        assert!(!session.can_undo(), "{label}");
     }
+
+    // A Custom instrument does not offer itself again, as the other instruments.
+    let session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":20}}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor::default();
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let picker = text_position(&shapes, "Replace instrument");
+    frame(&ctx, &mut editor, &session, track, Some(picker));
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    text_position(&shapes, "External MIDI");
+    let named = |shape: &&_| {
+        find_text_position(std::slice::from_ref(*shape), "Custom Instrument").is_some()
+    };
+    assert_eq!(
+        shapes.iter().filter(named).count(),
+        1,
+        "the name of the card"
+    );
 }

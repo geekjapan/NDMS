@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Ui};
-use ndms_session::{AutomationLaneKey, Command, TrackId};
+use ndms_session::TrackId;
 
 use super::{
     Panel, auto_filter, auto_shift, beat_repeat, chamber, color, compressor, crush, delay, eq3,
@@ -11,7 +11,7 @@ use super::{
 };
 use crate::devices_editor::{
     Card, is_plugin, kind,
-    parameters::{cv_control, focus::Scope, lane_owner, units::Quantity},
+    parameters::{cv_control, effect_lane, focus::Scope, show_effect_automation, units::Quantity},
 };
 use crate::{control_automation, mixer};
 
@@ -148,24 +148,14 @@ impl Controls {
         }
     }
 
-    /// The lane of a parameter.
+    /// The lane of a parameter, also of a device in a rack.
     pub(super) fn lane<'a>(
         &self,
+        ui: &Ui,
         panel: &Panel<'a>,
         index: usize,
     ) -> Option<control_automation::Control<'a>> {
-        let (track, target) = lane_owner(self.track?, panel.card, index);
-        Some(control_automation::Control {
-            session: panel.session,
-            track,
-            key: AutomationLaneKey(2, panel.card.slot as i64, index as i64),
-            target,
-            reset: Command::SetDeviceParameter {
-                device: panel.card.id,
-                index,
-                value: f64::from(panel.info[index].default),
-            },
-        })
+        effect_lane(ui, panel.session, panel.card, index)
     }
 
     pub(super) fn automation(
@@ -177,13 +167,7 @@ impl Controls {
         entry: Option<egui::Id>,
     ) {
         cv_control(ui, response, index);
-        if let Some(control) = self.lane(panel, index) {
-            if let Some(entry) = entry {
-                control.show_with_entry(ui, response, entry);
-            } else {
-                control.show(ui, response);
-            }
-        }
+        show_effect_automation(ui, response, panel.session, panel.card, index, entry);
     }
 
     pub(super) fn number(

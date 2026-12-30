@@ -6,7 +6,7 @@ use ndms_assistant::{
     ActProposal, Cancellation, Decision, ManualHit, Mode, preview_model_act, propose_act,
     search_manual_in_language,
 };
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, DeviceKind, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::{scripting::ScriptPanel, theme};
@@ -142,6 +142,15 @@ impl AssistantPanel {
         {
             self.proposal = None;
         }
+    }
+
+    pub(crate) fn show_model_settings(
+        &mut self,
+        ui: &mut Ui,
+        recording: bool,
+        language: crate::settings::Language,
+    ) {
+        self.local.page(ui, recording, language);
     }
 
     pub(crate) fn show(
@@ -663,6 +672,7 @@ fn model_summary(
     if bpm(before) != bpm(after) {
         summary.push(format!("Tempo · {} → {} BPM", bpm(before), bpm(after)));
     }
+    transport_summary(&before["transport"], &after["transport"], &mut summary);
     for &index in track.iter().chain(created) {
         track_summary(
             index,
@@ -681,8 +691,123 @@ fn model_summary(
             name.unwrap_or("Untitled")
         ));
     }
+    // The user approves what this list says, so nothing may change without a line in it.
+    let described = track.iter().chain(created).copied().collect::<Vec<_>>();
+    other_changes(before, after, &described, &mut summary);
     summary
 }
+
+fn transport_summary(before: &Value, after: &Value, summary: &mut Vec<String>) {
+    let meter = |transport: &Value| {
+        let part = |key: &str| transport[key].as_i64().unwrap_or(4);
+        format!(
+            "{}/{}",
+            part("timeSigNumerator"),
+            part("timeSigDenominator")
+        )
+    };
+    let area = |transport: &Value| {
+        let beat = |key: &str| transport[key].as_f64().unwrap_or_default();
+        let state = if transport["loopOn"] == true {
+            "on"
+        } else {
+            "off"
+        };
+        format!(
+            "{state}, beats {} to {}",
+            beat("loopStart"),
+            beat("loopEnd")
+        )
+    };
+    let key = |transport: &Value| {
+        transport["key"]
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .unwrap_or("none")
+            .to_owned()
+    };
+    for (label, old, new) in [
+        ("Time signature", meter(before), meter(after)),
+        ("Loop", area(before), area(after)),
+        ("Project key", key(before), key(after)),
+    ] {
+        if old != new {
+            summary.push(format!("{label} · {old} → {new}"));
+        }
+    }
+}
+
+/// The names of the fields that differ, without those in `known`.
+fn changed_fields<'a>(before: &'a Value, after: &'a Value, known: &[&str]) -> Vec<&'a str> {
+    let fields = |value: &'a Value| value.as_object().into_iter().flatten();
+    let mut names = fields(before)
+        .chain(fields(after))
+        .map(|(name, _)| name.as_str())
+        .filter(|name| !known.contains(name) && before[*name] != after[*name])
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Name every change that the lines above do not describe.
+fn other_changes(before: &Value, after: &Value, described: &[usize], summary: &mut Vec<String>) {
+    let transport = changed_fields(
+        &before["transport"],
+        &after["transport"],
+        &[
+            "bpm",
+            "timeSigNumerator",
+            "timeSigDenominator",
+            "loopOn",
+            "loopStart",
+            "loopEnd",
+            "key",
+        ],
+    );
+    let project = changed_fields(before, after, &["tracks", "transport"]);
+    if !transport.is_empty() || !project.is_empty() {
+        summary.push(format!(
+            "Project also changes · {}",
+            [transport, project].concat().join(", ")
+        ));
+    }
+    let old = before["tracks"].as_array().map_or(&[][..], Vec::as_slice);
+    for (index, old) in old.iter().enumerate() {
+        let known: &[&str] = if described.contains(&index) {
+            &TRACK_FIELDS
+        } else {
+            &[]
+        };
+        let fields = changed_fields(old, &after["tracks"][index], known);
+        if !fields.is_empty() {
+            summary.push(format!(
+                "Track {} ({:?}) also changes · {}",
+                index + 1,
+                old["name"].as_str().unwrap_or("Untitled"),
+                fields.join(", ")
+            ));
+        }
+    }
+}
+
+/// The fields of a track that [track_summary] names when they change. Solo keeps the earlier mute
+/// state in `muteBeforeSolo`.
+const TRACK_FIELDS: [&str; 13] = [
+    "name",
+    "volume",
+    "pan",
+    "sends",
+    "mute",
+    "solo",
+    "muteBeforeSolo",
+    "colorIndex",
+    "midiClips",
+    "audioClips",
+    "instrument",
+    "midiEffects",
+    "devices",
+];
 
 fn track_summary(index: usize, before: &Value, after: &Value, summary: &mut Vec<String>) {
     let old_name = before["name"].as_str().unwrap_or("Untitled");
@@ -713,22 +838,127 @@ fn track_summary(index: usize, before: &Value, after: &Value, summary: &mut Vec<
             summary.push(format!("{track} {key} · {} → {}", state(old), state(new)));
         }
     }
+    let color = |value: &Value| match value["colorIndex"].as_i64() {
+        Some(color) if color >= 0 => color.to_string(),
+        _ => "none".into(),
+    };
+    if color(before) != color(after) {
+        summary.push(format!(
+            "{track} color · {} → {}",
+            color(before),
+            color(after)
+        ));
+    }
+    let rows = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    for (chain, title, old, new) in [
+        (
+            DeviceKind::Instrument,
+            "instrument",
+            vec![before["instrument"].clone()],
+            vec![after["instrument"].clone()],
+        ),
+        (
+            DeviceKind::Midi,
+            "MIDI effect",
+            rows(&before["midiEffects"]),
+            rows(&after["midiEffects"]),
+        ),
+        (
+            DeviceKind::Audio,
+            "audio effect",
+            rows(&before["devices"]),
+            rows(&after["devices"]),
+        ),
+    ] {
+        insert_summary(&track, chain, title, (&old, &new), summary);
+    }
+    for (key, title) in [("midiClips", "MIDI clip"), ("audioClips", "audio clip")] {
+        clip_summary(&track, title, &before[key], &after[key], summary);
+    }
+}
+
+/// Name the inserts that a chain gains, loses or changes.
+fn insert_summary(
+    track: &str,
+    chain: DeviceKind,
+    title: &str,
+    (before, after): (&[Value], &[Value]),
+    summary: &mut Vec<String>,
+) {
+    let field = if chain == DeviceKind::Audio {
+        "builtinKind"
+    } else {
+        "kind"
+    };
+    let name = |insert: &Value| {
+        insert[field]
+            .as_i64()
+            .and_then(|kind| i32::try_from(kind).ok())
+            .and_then(|kind| ndms_mcp::builtin_device_name(chain, kind))
+            .unwrap_or("Device")
+    };
+    for at in 0..before.len().max(after.len()) {
+        let line = match (before.get(at), after.get(at)) {
+            (None, Some(new)) => format!("{track} new {title} · {}", name(new)),
+            (Some(old), None) => format!("{track} {title} {} · {} removed", at + 1, name(old)),
+            (Some(old), Some(new)) if old != new => {
+                let on = |insert: &Value| insert["bypassed"] != true;
+                let state = |insert| if on(insert) { "on" } else { "bypassed" };
+                let subject = format!("{track} {title} {} ({})", at + 1, name(new));
+                if on(old) == on(new) {
+                    format!("{subject} · settings change")
+                } else {
+                    format!("{subject} · {} → {}", state(old), state(new))
+                }
+            }
+            _ => continue,
+        };
+        summary.push(line);
+    }
+}
+
+/// Name the clips that a track gains, loses or changes.
+fn clip_summary(
+    track: &str,
+    title: &str,
+    before: &Value,
+    after: &Value,
+    summary: &mut Vec<String>,
+) {
     let list = |value: &Value| value.as_array().map_or(0, Vec::len);
-    for clip in 0..list(&after["midiClips"]) {
-        let (old, new) = (&before["midiClips"][clip], &after["midiClips"][clip]);
+    for clip in 0..list(before).max(list(after)) {
+        let (old, new) = (&before[clip], &after[clip]);
+        if old == new {
+            continue;
+        }
+        let area = |clip: &Value| {
+            let beat = |key: &str| clip[key].as_f64().unwrap_or_default();
+            let start = beat("startBeat");
+            format!("beats {start} to {}", start + beat("lengthBeats"))
+        };
         let start = new["startBeat"].as_f64().unwrap_or_default();
+        let (had, has) = (list(&old["notes"]), list(&new["notes"]));
+        let known = summary.len();
         if old.is_null() {
-            let length = new["lengthBeats"].as_f64().unwrap_or_default();
+            summary.push(format!("{track} new {title} · {}", area(new)));
+        } else if new.is_null() {
+            summary.push(format!("{track} {title} {} removed", clip + 1));
+            continue;
+        } else if area(old) != area(new) {
             summary.push(format!(
-                "{track} new MIDI clip · beats {start} to {}",
-                start + length
+                "{track} {title} {} · {} → {}",
+                clip + 1,
+                area(old),
+                area(new)
             ));
         }
-        let (had, has) = (list(&old["notes"]), list(&new["notes"]));
         if has > had {
             summary.push(format!(
-                "{track} MIDI clip at beat {start} · {had} → {has} notes"
+                "{track} {title} at beat {start} · {had} → {has} notes"
             ));
+        }
+        if summary.len() == known {
+            summary.push(format!("{track} {title} {} · content changes", clip + 1));
         }
     }
 }

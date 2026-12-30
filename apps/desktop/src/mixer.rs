@@ -30,7 +30,10 @@ pub(crate) mod group_link;
 mod levels;
 mod midi_input;
 mod midi_routes;
+mod mini_fader;
+pub(crate) use mini_fader::master_fader;
 mod numeric;
+pub(crate) use numeric::{NOTES, Scale};
 mod sections;
 pub(crate) use numeric::{parse_gain, parse_pan, parse_parameter_quantity, select_all};
 mod stereo_map;
@@ -86,10 +89,6 @@ fn write_master_volume(ui: &Ui, stamp: Stamp, volume: f64, released: bool) {
     }
     let command = Command::SetMasterVolume { volume };
     crate::record::parameters::touch(ui.ctx(), stamp, command, released);
-}
-
-pub(crate) fn gain_text(gain: f64) -> String {
-    numeric::Scale::Gain.format(gain)
 }
 
 pub(crate) fn view_selector(ui: &mut Ui) {
@@ -184,6 +183,9 @@ fn height_id(host: egui::ViewportId) -> Id {
 const STRIPS_WIDTH: &str = "mixer-strips-width";
 const ROUTES_WIDTH: f32 = 280.;
 
+/// The least width of the separate window (MixerWindow.cs, MinWidth).
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 560.;
+
 pub(crate) fn window_width(ctx: &egui::Context, host: egui::ViewportId) -> f32 {
     let (width, routes) = ctx.data_mut(|data| {
         (
@@ -198,14 +200,14 @@ pub(crate) fn window_width(ctx: &egui::Context, host: egui::ViewportId) -> f32 {
             .get(&host)
             .and_then(|info| info.monitor_size)
             .or(input.viewport().monitor_size)
-            .map_or(f32::INFINITY, |size| size.x.max(560.))
+            .map_or(f32::INFINITY, |size| size.x.max(MIN_WINDOW_WIDTH))
     });
     let extra = if routes {
         ROUTES_WIDTH + ctx.style().spacing.item_spacing.x
     } else {
         0.
     };
-    (width.max(560.) + extra).ceil().min(limit)
+    (width.max(MIN_WINDOW_WIDTH) + extra).ceil().min(limit)
 }
 
 pub(crate) fn heights(ctx: &egui::Context, host: egui::ViewportId) -> Heights {
@@ -1235,18 +1237,52 @@ pub(crate) fn number_response_with_unit(
     name: &str,
     unit: Option<&str>,
 ) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
+    let reading = unit.map(Reading::Unit);
+    number_response_as(ui, original, range, speed, decimals, name, reading)
+}
+
+/// A number that is written and typed on a scale of its own, such as a linear gain in dB.
+pub(crate) fn scaled_response_with_touch(
+    ui: &mut Ui,
+    original: f64,
+    range: RangeInclusive<f64>,
+    scale: Scale,
+    name: &str,
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
+    let reading = Some(Reading::Scale(scale));
+    let (speed, decimals) = scale.step();
+    number_response_as(ui, original, range, speed, decimals, name, reading)
+}
+
+#[derive(Clone, Copy)]
+enum Reading<'a> {
+    Unit(&'a str),
+    Scale(Scale),
+}
+
+fn number_response_as(
+    ui: &mut Ui,
+    original: f64,
+    range: RangeInclusive<f64>,
+    speed: f64,
+    decimals: usize,
+    name: &str,
+    reading: Option<Reading<'_>>,
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
     ui.push_id(name, |ui| {
         let key = ui.id().with("number-value");
         let mut value = ui
             .data(|data| data.get_temp::<f64>(key))
             .unwrap_or(original);
         let id = ui.next_auto_id();
-        let entering = unit.is_some()
+        let entering = reading.is_some()
             || ui.memory(|memory| memory.has_focus(id) || memory.had_focus_last_frame(id));
-        let entry = entering.then(|| {
-            ui.style()
+        let entry = entering.then(|| match reading {
+            Some(Reading::Scale(scale)) => scale.format(value),
+            _ => ui
+                .style()
                 .number_formatter
-                .format(value, decimals..=decimals)
+                .format(value, decimals..=decimals),
         });
         let mut field = egui::DragValue::new(&mut value)
             .range(range.clone())
@@ -1254,11 +1290,15 @@ pub(crate) fn number_response_with_unit(
             .speed(speed)
             .fixed_decimals(decimals)
             .update_while_editing(false);
+        if let Some(Reading::Scale(scale)) = reading {
+            field = field.custom_formatter(move |value, _| scale.format(value));
+        }
         if let Some(initial) = entry.as_ref() {
             // DragValue parses its rounded label on blur, even when Tab was the only input.
             let typed = numeric::typed_text(ui, id);
             let formatter = ui.style().number_formatter.clone();
             // A field can read "off" or "−∞" at an end of its range. Typing that word sets the end.
+            let top = *range.end();
             let named_end = move |text: &str| {
                 [*range.start(), *range.end()].into_iter().find(|&end| {
                     formatter
@@ -1270,21 +1310,24 @@ pub(crate) fn number_response_with_unit(
                 if !typed && text == initial {
                     return None;
                 }
-                if let Some(unit) = unit {
-                    numeric::parse_parameter_quantity(text, unit).or_else(|| named_end(text))
-                } else {
-                    text.replace(char::is_whitespace, "")
+                match reading {
+                    Some(Reading::Unit(unit)) => {
+                        numeric::parse_parameter_quantity(text, unit).or_else(|| named_end(text))
+                    }
+                    Some(Reading::Scale(scale)) => scale.parse(text, top),
+                    None => text
+                        .replace(char::is_whitespace, "")
                         .replace('−', "-")
                         .parse::<f64>()
                         .ok()
-                        .filter(|value| value.is_finite())
+                        .filter(|value| value.is_finite()),
                 }
             });
         }
         let response = ui.add(field).on_hover_text(format!("Edit {name}"));
-        if unit.is_some()
-            && let Some(initial) = entry
-        {
+        crate::control_automation::typed_in(ui, response.id, response.id);
+        // A menu can give the field focus after DragValue has already drawn.
+        if let Some(initial) = entry {
             let id = response.id;
             let selected = id.with("unit-entry-selected");
             let starting = ui.data(|data| data.get_temp::<bool>(selected)).is_none();

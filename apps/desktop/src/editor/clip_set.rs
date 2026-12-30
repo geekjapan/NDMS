@@ -1994,35 +1994,57 @@ impl Editor {
         !self.selected_notes.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn select_note_for_test(&mut self, note: ndms_session::NoteId) {
+        self.selected_notes = [note].into();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_scale_for_test(&mut self) {
+        self.scale.enabled = true;
+    }
+
     pub(crate) fn has_out_of_scale_notes(
         &self,
         session: &ProjectSession,
         song: &Song,
-        selection: Option<Selection>,
+        clip: RollClip,
     ) -> bool {
         self.scale.enabled
-            && selection
-                .and_then(|selection| SelectedClip::resolve(session, song, selection))
-                .and_then(|target| ClipSet::new(target, self))
-                .is_some_and(|clips| {
-                    clips
-                        .unlocked_notes()
-                        .any(|member| !self.scale.contains(member.note.pitch as i32))
+            && clip
+                .open(session, song, |target| {
+                    ClipSet::new(target, self).is_some_and(|clips| {
+                        clips
+                            .unlocked_notes()
+                            .any(|member| !self.scale.contains(member.note.pitch as i32))
+                    })
                 })
+                .unwrap_or(false)
     }
 
     pub(crate) fn roll_command(
         &mut self,
         session: &ProjectSession,
         song: &Song,
-        selection: Selection,
+        clip: impl Into<RollClip>,
         id: crate::settings::Shortcut,
     ) -> Result<Vec<Command>, &'static str> {
-        use crate::settings::Shortcut::*;
         if self.dragging_notes() || self.tools.active() || self.tools.generate.active() {
             return Err("Finish the current note edit first.");
         }
-        let target = SelectedClip::resolve(session, song, selection).ok_or("Select a MIDI clip")?;
+        let clip = clip.into();
+        clip.open(session, song, |target| self.roll_edits(target, id))
+            .ok_or("Select a MIDI clip")?
+            .map(|edits| clip.commands(session, edits))
+    }
+
+    fn roll_edits(
+        &mut self,
+        target: SelectedClip<'_>,
+        id: crate::settings::Shortcut,
+    ) -> Result<Vec<Command>, &'static str> {
+        use crate::settings::Shortcut::*;
+        let session = target.session;
         let clips = ClipSet::new(target, self).ok_or("Select a MIDI clip")?;
         let mut edits = Vec::new();
         match id {

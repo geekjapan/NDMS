@@ -37,9 +37,15 @@ common.record_input	Record input
 common.sample	Sample
 common.save_preset	Save preset
 common.solo	Solo
+common.attack	Attack
+common.decay	Decay
+common.sustain	Sustain
+common.release	Release
 common.volume	Volume
 about.audio_engine	Audio engine
 about.contributors	Contributors
+about.copied	Copied
+about.copy_versions	Copy versions
 about.library	Library
 app.settings	Settings…
 arrangement.add_audio_track	Add audio track
@@ -340,6 +346,7 @@ palette.devices.flanger	Flanger
 palette.devices.phaser	Phaser
 palette.devices.chorus	Chorus
 palette.devices.color	Pitch quantizer
+session.inspector.color	Color
 palette.devices.custom	Your own effect
 palette.devices.vocoder	Vocoder
 palette.devices.shifter	Pitch shifter
@@ -397,9 +404,18 @@ preferences.ai_control_mcp	AI control (MCP)
 preferences.appearance	Appearance
 preferences.appearance_subtitle	Theme, scale, text and waveforms
 preferences.arrangement	Arrangement
+preferences.assistant.search_only_note	The Assistant answers by quoting the manual. Connect a model server — Ollama, LM Studio or any OpenAI-compatible one — to get written answers.
+preferences.assistant.subtitle	A language model behind the Assistant panel
+preferences.assistant.title	Assistant model
 preferences.assistant.tools_yes	Tools
 preferences.audio_engine_subtitle	Audio playback from disk or memory
 preferences.command_palette	Command palette
+preferences.content_folders	Content folders
+preferences.content_folders_and_version_history	Content folders and version history
+preferences.controllers.title	Controllers
+preferences.default_instrument_none	None (empty)
+preferences.default_new_instrument	Default instrument on new track
+preferences.default_new_instrument_hint	What a new instrument track starts with: Nota Volt ready to play, or an empty slot waiting for an instrument.
 preferences.detail_panel	Detail panel
 preferences.devices_settings	Devices
 preferences.double_click	Double click
@@ -410,6 +426,7 @@ preferences.gamepads	Gamepads
 preferences.general	General
 preferences.graphics	Graphics
 preferences.graphics_subtitle	How NDMS draws its windows
+preferences.graphics.method_vulkan	Vulkan (experimental)
 preferences.inputs	Inputs
 preferences.inputs_subtitle	Choose and name recording inputs
 preferences.interface_scale	Interface scale
@@ -450,6 +467,7 @@ preferences.remote	Remote
 preferences.remote_control	Remote control
 preferences.restore_defaults	Restore defaults
 preferences.sample_rate	Sample rate
+preferences.sample_folders_caption	The browser's Files tab shows every folder here. Downloaded sample packs go into the default folder. Removing a folder only takes it out of the browser — nothing on disk changes.
 preferences.scenes_across	Scenes across
 preferences.scenes_down	Scenes down
 preferences.session	Session

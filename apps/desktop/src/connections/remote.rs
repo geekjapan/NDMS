@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{
     collections::BTreeMap,
     io,
@@ -319,20 +320,20 @@ impl ListenSettings {
         ui: &mut Ui,
         read_interfaces: impl FnOnce() -> io::Result<LocalInterfaces>,
     ) {
-        let address_label = ui.label("This computer’s private IPv4 address");
+        let address_label = ui.label(loc("This computer’s private IPv4 address"));
         if self.interfaces.is_none() && self.address_choice == AddressChoice::Automatic {
             self.restore_choice(ui);
         }
-        if ui.button("Refresh local addresses").clicked() || self.interfaces.is_none() {
+        if ui.button(loc("Refresh local addresses")).clicked() || self.interfaces.is_none() {
             self.refresh_at = None;
             self.interfaces = Some(read_interfaces());
             self.address_changed = false;
             self.accepted = false;
         }
         if self.interfaces.as_ref().is_some_and(Result::is_err) {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "Could not verify local addresses. Refresh to try again.",
-            ));
+            )));
         }
         let label = |link: LocalBinding| {
             let kind = link.kind.map_or("Interface", LocalAddressKind::label);
@@ -439,7 +440,7 @@ impl ListenSettings {
         }));
         let port_changed = ui
             .horizontal(|ui| {
-                ui.label("TCP port");
+                ui.label(loc("TCP port"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.port)
                         .hint_text(crate::settings::loc("Automatic"))
@@ -483,10 +484,13 @@ impl ListenSettings {
                  Use a fixed port for a local USB forward.",
             ));
         }
-        let network = egui::CollapsingHeader::new("Private network · unencrypted HTTP")
+        let network = egui::CollapsingHeader::new(loc("Private network · unencrypted HTTP"))
             .open(std::mem::take(&mut self.reveal).then_some(true));
         let network = network.show(ui, |ui| {
-            ui.colored_label(theme::color(theme::DANGER), "Plaintext HTTP and WebSocket");
+            ui.colored_label(
+                theme::color(theme::DANGER),
+                loc("Plaintext HTTP and WebSocket"),
+            );
             ui.label(
                 "Someone who can observe or interfere with this network can read pairing codes, \
                  session tokens, project data and control messages. Start only on a network you \
@@ -876,7 +880,7 @@ impl RemotePanel {
                         ));
                     }
                 }
-                let change = ui.collapsing("Change address or port", |ui| {
+                let change = ui.collapsing(loc("Change address or port"), |ui| {
                     let running = Some((address, self.hub.is_private()));
                     let chosen =
                         self.listen
@@ -922,7 +926,7 @@ impl RemotePanel {
                     .controls(ui, session.is_some(), None, local_interfaces));
                 self.listen.refresh_suggestions(ui.ctx());
                 if session.is_none() {
-                    ui.label(theme::secondary("Open a project first."));
+                    ui.label(theme::secondary(loc("Open a project first.")));
                 }
             }
         });
@@ -978,9 +982,9 @@ impl RemotePanel {
                 &mut phones_record,
                 "Let clients with Control start recording",
             )
-            .on_hover_text(
+            .on_hover_text(loc(
                 "A take uses the inputs chosen in Recording, which can include a microphone.",
-            )
+            ))
             .changed()
         {
             action = Some(Intent::PhonesRecord(phones_record));
@@ -1034,6 +1038,15 @@ impl RemotePanel {
     fn handle(&mut self, intent: Intent) -> Result<(), String> {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if matches!(intent, Intent::StartLoopback(_) | Intent::StartPrivate(..)) {
+            #[cfg(all(
+                test,
+                any(target_os = "macos", target_os = "windows", target_os = "linux")
+            ))]
+            self.hub.set_input_clock(crate::record::stepped::host_time);
+            #[cfg(not(all(
+                test,
+                any(target_os = "macos", target_os = "windows", target_os = "linux")
+            )))]
             self.hub.set_input_clock(ndms_io::midi_host_time);
         }
         match intent {
@@ -1175,7 +1188,7 @@ fn last_connected(trusted: &TrustedDevice) -> String {
     let day = match trusted.unused_for().as_secs() / DAY {
         0 => "today".into(),
         1 => "yesterday".into(),
-        days => format!("{days} days ago"),
+        days => crate::settings::loc_format("{0} days ago", &[&days.to_string()]),
     };
     if trusted.address.is_loopback() {
         format!("Last connected {day}")
@@ -1215,9 +1228,13 @@ fn link_line(ui: &mut Ui, client: &Client, session: Option<&ProjectSession>) {
     };
     let link = match client.rtt {
         None => "Connecting…".into(),
-        Some(delay) if weak => format!("{delay} ms · weak network"),
-        Some(delay) if client.usb => format!("USB · {delay} ms · {screen}"),
-        Some(delay) => format!("{delay} ms · {screen}"),
+        Some(delay) if weak => {
+            crate::settings::loc_format("{0} ms · weak network", &[&delay.to_string()])
+        }
+        Some(delay) if client.usb => {
+            crate::settings::loc_format("USB · {0} ms · {1}", &[&delay.to_string(), screen])
+        }
+        Some(delay) => crate::settings::loc_format("{0} ms · {1}", &[&delay.to_string(), screen]),
     };
     let link = theme::secondary(link);
     ui.label(link.color(if weak {

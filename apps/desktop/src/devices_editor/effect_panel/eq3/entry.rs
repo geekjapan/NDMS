@@ -112,7 +112,7 @@ impl GraphFields {
         });
         let stamp = panel.stamp;
         let controls = Controls::new(panel);
-        let lanes = ORDER.map(|handle| controls.lane(panel, handle.index()));
+        let lanes = ORDER.map(|handle| controls.lane(ui, panel, handle.index()));
         let changed = graph_entry::show_automated(
             ui,
             &plot.response,

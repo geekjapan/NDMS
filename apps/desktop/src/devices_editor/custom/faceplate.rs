@@ -227,7 +227,7 @@ impl Editor {
             let arrange = self.selected.is_none()
                 && !parameters.is_empty()
                 && ui
-                    .button("Arrange parameters")
+                    .button(loc("Arrange parameters"))
                     .on_hover_text(loc(
                         "Replace the layout with parameter columns. Apply card to save.",
                     ))
@@ -633,7 +633,7 @@ fn design(
                     return Some(Change::Update(i, next));
                 }
             }
-            let response = ui.button("Remove control");
+            let response = ui.button(loc("Remove control"));
             if project_focus(ui, response).clicked() {
                 *selected = None;
                 Some(Change::Remove(i))

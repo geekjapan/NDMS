@@ -28,6 +28,7 @@ mod velocity;
 mod velocity_wheel;
 pub(crate) mod warp;
 
+use crate::settings::loc;
 use crate::settings::{
     Translation,
     editor_keys::{self, Scope},
@@ -54,9 +55,12 @@ use serde_json::Value;
 use crate::arrangement::{
     Arrangement, Selection, audio_split_supported, clip_document, clip_id, midi_loop,
 };
-use crate::edit_grid::{EditGrid, GridScale, GridSettings, GridTarget, PhraseBars, project_bar};
+use crate::edit_grid::{
+    EditGrid, GridScale, GridSettings, GridTarget, PhraseBars, project_bar, project_bars,
+};
 use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
 use crate::theme::{color as themed, *};
+use ndms_transport::MeterMap;
 
 const MIN_ZOOM: f64 = 6.0;
 const MAX_ZOOM: f64 = 524_288.0;
@@ -113,6 +117,8 @@ pub(crate) struct DetachedDevices<'a> {
     pub(crate) shown: &'a mut bool,
     pub(crate) label: &'a str,
     pub(crate) can_toggle: bool,
+    /// The height of the chain below the clip.
+    pub(crate) height: f32,
 }
 
 #[cfg(test)]
@@ -246,6 +252,98 @@ impl<'a> SelectedClip<'a> {
             song,
             session,
         })
+    }
+
+    fn slot(
+        session: &'a ProjectSession,
+        song: &'a Song,
+        (track, scene, clip, row): (TrackId, usize, &'a Clip, &'a Value),
+    ) -> Option<Self> {
+        let track = song.track(track)?;
+        Some(Self {
+            session_slot: Some(scene),
+            id: session.session_clip_id(track.id, scene)?,
+            clip,
+            track,
+            track_data: &session.document().manifest()["tracks"][track.number - 1],
+            data: match clip.content {
+                ClipContent::Midi(_) => row,
+                ClipContent::Audio { .. } => &row["audio"],
+            },
+            song,
+            session,
+        })
+    }
+}
+
+/// The MIDI clip that a piano roll command changes.
+#[derive(Clone, Copy)]
+pub(crate) enum RollClip {
+    Arrangement(Selection),
+    Session(TrackId, usize),
+}
+
+impl From<Selection> for RollClip {
+    fn from(selection: Selection) -> Self {
+        Self::Arrangement(selection)
+    }
+}
+
+impl RollClip {
+    pub(crate) fn id(self, session: &ProjectSession, song: &Song) -> Option<ClipId> {
+        match self {
+            Self::Arrangement(selection) => Editor::palette_target(session, song, Some(selection)),
+            Self::Session(track, scene) => crate::studio::slot_audio(session, track, scene)
+                .is_none()
+                .then(|| session.session_clip_id(track, scene))?,
+        }
+    }
+
+    fn open<R>(
+        self,
+        session: &ProjectSession,
+        song: &Song,
+        run: impl FnOnce(SelectedClip<'_>) -> R,
+    ) -> Option<R> {
+        match self {
+            Self::Arrangement(selection) => {
+                SelectedClip::resolve(session, song, selection).map(run)
+            }
+            Self::Session(track, scene) => {
+                let row = crate::studio::filled_slot(session, track, scene)?;
+                let clip = Clip::session_slot(row);
+                SelectedClip::slot(session, song, (track, scene, &clip, row)).map(run)
+            }
+        }
+    }
+
+    /// The clip edits of a Session slot go through the slot. The track edits stay as they are.
+    pub(crate) fn commands(self, session: &ProjectSession, commands: Vec<Command>) -> Vec<Command> {
+        let Self::Session(track, scene) = self else {
+            return commands;
+        };
+        let Some(clip) = session.session_clip_id(track, scene) else {
+            return Vec::new();
+        };
+        let (mut commands, edits): (Vec<_>, Vec<_>) = commands.into_iter().partition(|command| {
+            matches!(
+                command,
+                Command::EditPatternRows { .. }
+                    | Command::SetSessionSlotLength { .. }
+                    | Command::SetPianoFold { .. }
+                    | Command::SetTrackArticulationMap { .. }
+                    | Command::SetTrackMidiOffset { .. }
+            )
+        });
+        if !edits.is_empty() {
+            commands.push(Command::EditSessionClip {
+                track,
+                scene,
+                clip,
+                edits,
+            });
+        }
+        commands
     }
 }
 
@@ -518,6 +616,59 @@ impl Editor {
         self.reference_clips = clips;
     }
 
+    /// Whether this clip is the one on screen.
+    pub(crate) fn shows(
+        &self,
+        session: &ProjectSession,
+        song: &Song,
+        selection: Option<Selection>,
+    ) -> bool {
+        self.target.is_some()
+            && self.target
+                == selection.and_then(|selection| {
+                    clip_id(session, song.track(selection.track)?, selection.clip?)
+                })
+    }
+
+    /// What the docked editor shows for a selection (DetailHost.cs 57-89). A track selected
+    /// without a clip keeps the clip that is open on it. In Track mode another track opens its
+    /// first MIDI clip.
+    pub(crate) fn docked_selection(
+        &self,
+        session: &ProjectSession,
+        song: &Song,
+        arrangement: &Arrangement,
+        track_mode: bool,
+    ) -> Option<Selection> {
+        let selection = arrangement.selection;
+        if self.floating || arrangement.master_selected {
+            return selection;
+        }
+        let open = |track: &Track| {
+            let target = self.target?;
+            let clip = (0..track.clips.len())
+                .find(|&index| clip_id(session, track, index) == Some(target))?;
+            Some(Selection {
+                track: track.id,
+                clip: Some(clip),
+            })
+        };
+        match selection {
+            None => song.tracks.iter().find_map(open),
+            Some(Selection { track, clip: None }) => {
+                let row = song.track(track)?;
+                open(row)
+                    .or_else(|| {
+                        let midi = |clip: &Clip| matches!(clip.content, ClipContent::Midi(_));
+                        let clip = track_mode.then(|| row.clips.iter().position(midi))?;
+                        clip.is_some().then_some(Selection { track, clip })
+                    })
+                    .or(selection)
+            }
+            Some(_) => selection,
+        }
+    }
+
     fn find_midi_clip<'a>(
         session: &'a ProjectSession,
         song: &'a Song,
@@ -587,25 +738,8 @@ impl Editor {
         (track, scene, clip, row): (ndms_session::TrackId, usize, &Clip, &Value),
         pattern_position: Option<f64>,
     ) -> Vec<Command> {
-        let Some(id) = session.session_clip_id(track, scene) else {
+        let Some(target) = SelectedClip::slot(session, song, (track, scene, clip, row)) else {
             return Vec::new();
-        };
-        let Some(track_view) = song.track(track) else {
-            return Vec::new();
-        };
-        let data = match clip.content {
-            ClipContent::Midi(_) => row,
-            ClipContent::Audio { .. } => &row["audio"],
-        };
-        let target = SelectedClip {
-            session_slot: Some(scene),
-            id,
-            clip,
-            track: track_view,
-            track_data: &session.document().manifest()["tracks"][track_view.number - 1],
-            data,
-            song,
-            session,
         };
         let beat = if self.page == Page::Pattern {
             pattern_position.unwrap_or(-1.)
@@ -626,27 +760,7 @@ impl Editor {
             return Vec::new();
         }
         self.publish_shape_preview(ui.ctx());
-        let (track_edits, clip_edits): (Vec<_>, Vec<_>) =
-            commands.into_iter().partition(|command| {
-                matches!(
-                    command,
-                    Command::EditPatternRows { .. }
-                        | Command::SetSessionSlotLength { .. }
-                        | Command::SetPianoFold { .. }
-                        | Command::SetTrackArticulationMap { .. }
-                        | Command::SetTrackMidiOffset { .. }
-                )
-            });
-        let mut commands = track_edits;
-        if !clip_edits.is_empty() {
-            commands.push(Command::EditSessionClip {
-                track,
-                scene,
-                clip: id,
-                edits: clip_edits,
-            });
-        }
-        commands
+        RollClip::Session(track, scene).commands(session, commands)
     }
 
     #[expect(
@@ -702,7 +816,7 @@ impl Editor {
             }
             let bounds = ui.available_rect_before_wrap();
             let chain_height = if *devices.shown {
-                (bounds.height().max(0.0) * 0.36).min(236.0)
+                devices.height.min(bounds.height().max(0.0))
             } else {
                 0.0
             };
@@ -766,8 +880,8 @@ impl Editor {
             egui::Window::new(crate::settings::loc("Clip editor"))
                 .id(egui::Id::new("detached-clip-editor"))
                 .open(&mut open)
-                .default_size(vec2(900.0, 620.0))
-                .min_width(390.0)
+                .default_size(crate::workspace_ui::DETAIL_WINDOW)
+                .min_size(crate::workspace_ui::LEAST_DETAIL_WINDOW)
                 .show(ctx, content);
         } else if ctx.input(|input| input.viewport().close_requested()) {
             open = false;
@@ -880,7 +994,7 @@ impl Editor {
             requested = Some(clip);
         }
         let target = requested.or_else(|| {
-            let track = prior_track?;
+            let track = prior_track.filter(|_| self.floating)?;
             track_mode
                 .then(|| Self::find_midi_clip(session, song, track, self.multi_clip.active))?
         });
@@ -1448,7 +1562,7 @@ impl Editor {
             if ui.button(crate::settings::loc("Octave −")).clicked() {
                 editor.high = editor.high.saturating_sub(12);
             }
-            if ui.button("Octave +").clicked() {
+            if ui.button(loc("Octave +")).clicked() {
                 editor.high = editor.high.saturating_add(12).min(127);
             }
             let zoom = if editor.zoom > 0.0 {
@@ -2936,7 +3050,7 @@ impl Editor {
 
     fn edit_grid<'a>(&self, target: SelectedClip<'a>) -> EditGrid<'a> {
         EditGrid {
-            meter: &target.song.bars,
+            meter: roll_bars(target),
             settings: self.grid_settings,
             zoom: self.zoom.max(MIN_ZOOM),
             bar: f64::from(project_bar(target.session)),
@@ -4495,6 +4609,13 @@ fn roll_scrollbar(
     manual
 }
 
+fn roll_bars(target: SelectedClip<'_>) -> &MeterMap {
+    match target.session_slot {
+        Some(_) => project_bars(target.session),
+        None => &target.song.bars,
+    }
+}
+
 /// A line on a beat stands out from the finer ones (PianoRollView.cs:427-430 and 2107).
 fn step_ink(meter: &ndms_transport::MeterMap, beat: f64) -> egui::Color32 {
     let pulses = if meter.has_markers() {
@@ -4525,8 +4646,9 @@ fn draw_time_grid(
     ));
     let target = clips.active.target;
     let origin = clips.origin;
+    let meter = roll_bars(target);
     let lines = EditGrid {
-        meter: &target.song.bars,
+        meter,
         settings,
         zoom: grid.zoom,
         bar: clips.bar_beats,
@@ -4540,7 +4662,7 @@ fn draw_time_grid(
         painter.vline(
             grid.x(beat - origin),
             grid.canvas.y_range(),
-            Stroke::new(1.0, step_ink(&target.song.bars, beat)),
+            Stroke::new(1.0, step_ink(meter, beat)),
         );
     }
     let mut last_label = f32::NEG_INFINITY;
@@ -6268,6 +6390,7 @@ mod tests {
                                     shown: &mut false,
                                     label: "Devices",
                                     can_toggle: true,
+                                    height: 272.0,
                                 },
                                 |_, _, _| {}
                             )
@@ -6403,7 +6526,10 @@ mod tests {
         assert!(control(&output, "Close dock").is_some());
         assert!(control(&output, "Close window").is_none());
 
+        // The panel docks on Devices (MainWindow.DetailWindow.cs 91-103).
         frame(&mut app, vec![activate(&output, "MIDI clip")]);
+        let output = frame(&mut app, vec![]);
+        frame(&mut app, vec![activate(&output, "Clip")]);
         let output = frame(&mut app, vec![]);
         frame(&mut app, vec![activate(&output, "Float")]);
         frame(&mut app, vec![]);
@@ -6416,6 +6542,8 @@ mod tests {
                 activate(&output, "Close window"),
             ],
         );
+        let output = frame(&mut app, vec![]);
+        frame(&mut app, vec![activate(&output, "Clip")]);
         let output = frame(&mut app, vec![]);
         assert!(shows(&output, "Second / MIDI clip", 0.0));
         assert!(control(&output, "Close dock").is_some());

@@ -413,7 +413,10 @@ impl Wizard {
         files: &mut ProfileFiles,
         verify_port: impl FnOnce(&Port) -> bool,
     ) -> Option<bool> {
-        ui.label(format!("Set up {}", self.port.name));
+        ui.label(crate::settings::loc_format(
+            "Set up {0}",
+            &[&self.port.name],
+        ));
         ui.label(loc("Learn one MIDI control at a time."));
         let Some(&step) = self.steps.get(self.index) else {
             return self.show_review(ui, catalog, files, verify_port);

@@ -50,7 +50,13 @@ struct History {
     onsets: VecDeque<(f64, f32)>,
 }
 
-pub(super) fn show(ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, snapshot: Option<Snapshot>) {
+pub(super) fn show(
+    ui: &mut Ui,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    snapshot: Option<Snapshot>,
+    playhead: f64,
+) {
     let route = card.value["sidechainSource"]
         .as_u64()
         .map(|source| (source, card.value["sidechainPart"].as_i64().unwrap_or(-1)));
@@ -72,11 +78,9 @@ pub(super) fn show(ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, snapshot: Opti
     }
     let mut per_bar = 0;
     if let Some(reading) = reading {
-        let bpm = chain.session.document().manifest()["transport"]["bpm"]
-            .as_f64()
-            .unwrap_or(120.0)
-            .max(20.0);
-        let bar = 240.0 / bpm;
+        // The tempo at the playback position (FluxInstrumentCard.cs:426).
+        let bpm = chain.session.playing_bpm(playhead).unwrap_or(120.0);
+        let bar = 240.0 / bpm.max(20.0);
         if history
             .points
             .back()

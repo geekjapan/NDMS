@@ -2,6 +2,7 @@
 // Shared time-effect plots follow Nota's SpaceGraphs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, Ui};
 
 use super::super::{Panel, Plot, fraction, frequency};
@@ -228,7 +229,7 @@ pub(in super::super) fn wet_level(ui: &mut Ui, scope: &[f32]) {
         if peak > 1e-5 {
             ui.label(format!("Wet {:.1} dB", 20.0 * peak.log10()));
         } else {
-            ui.label("Wet −∞ dB");
+            ui.label(loc("Wet −∞ dB"));
         }
     }
 }

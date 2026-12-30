@@ -1120,7 +1120,9 @@ impl Preferences {
         learned
             .into_iter()
             .flatten()
-            .filter_map(|(target, range)| Some((target.song_destination()?, *range)))
+            .filter_map(move |(target, range)| {
+                Some((target.song_destination(session, hosted)?, *range))
+            })
             .chain(local)
             .chain(automatic)
     }
@@ -1300,8 +1302,8 @@ impl Binding {
             } => {
                 let target = (*target)?;
                 if target.is_hosted() {
-                    let address = target.hosted(session)?;
-                    let parameter = hosted?.mapped_parameter(address, location.parameter_name())?;
+                    let name = location.parameter_name();
+                    let (address, parameter) = target.hosted_parameter(session, hosted?, name)?;
                     Some(Destination::Hosted(address, parameter))
                 } else {
                     Some(Destination::Device(target))
@@ -1390,6 +1392,8 @@ impl LearnTarget {
             ),
             Self::Device(target) => device::Location::capture(session, *target, None)
                 .map_or_else(|| "Missing target".into(), |location| location.label()),
+            Self::Hosted(target, name) => device::Location::capture(session, *target, Some(name))
+                .map_or_else(|| "Missing target".into(), |location| location.label()),
             Self::Master => "Master volume".into(),
             Self::CueLevel => Parameter::CueLevel.label().into(),
             Self::Transport(button) => button.label().into(),
@@ -1401,17 +1405,26 @@ impl LearnTarget {
         &self,
         range: MappingRange,
         session: &ProjectSession,
+        hosted: Option<&hosted::Surfaces<'_>>,
         change: ValueChange,
         edits: &mut Edits,
     ) -> bool {
-        self.song_destination()
+        self.song_destination(session, hosted)
             .is_some_and(|target| apply(target, range, session, change, edits))
     }
 
-    fn song_destination(&self) -> Option<Destination<'static>> {
+    fn song_destination<'a>(
+        &self,
+        session: &ProjectSession,
+        hosted: Option<&hosted::Surfaces<'a>>,
+    ) -> Option<Destination<'a>> {
         Some(match *self {
             Self::Fixed(t, p) => Destination::Track(t, p),
             Self::Device(d) => Destination::Device(d),
+            Self::Hosted(target, ref name) => {
+                let (address, parameter) = target.hosted_parameter(session, hosted?, name)?;
+                Destination::Hosted(address, parameter)
+            }
             Self::CueLevel => Destination::CueLevel,
             Self::Master => Destination::Master,
             _ => return None,
@@ -1426,7 +1439,10 @@ impl Destination<'_> {
             Self::Device(d) => target == &LearnTarget::Device(d),
             Self::CueLevel => target == &LearnTarget::CueLevel,
             Self::Master => target == &LearnTarget::Master,
-            Self::Tool(_) | Self::Hosted(..) => false,
+            Self::Hosted(address, _) => {
+                matches!(target, LearnTarget::Hosted(target, _) if target.is_hosted_at(address))
+            }
+            Self::Tool(_) => false,
         }
     }
 }
@@ -1438,7 +1454,7 @@ pub(super) fn apply_pin(
     session: &ProjectSession,
     edits: &mut Edits,
 ) {
-    let Some(target) = target.song_destination() else {
+    let Some(target) = target.song_destination(session, None) else {
         return;
     };
     apply(

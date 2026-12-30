@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use ndms_session::{Command, DeviceId, DeviceKind, TrackId};
+use ndms_session::{Command, DeviceKind, PluginId, TrackId};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -15,25 +15,89 @@ use crate::{
     wire::{Edit, MAX_REQUEST},
 };
 
+/// The plug-ins that the owner lets scripts place.
+type Approved = std::sync::Arc<[(PluginId, DeviceKind)]>;
+
+const CUSTOM_AUDIO_EFFECT: i32 = 28;
+const CUSTOM_MIDI_EFFECT: i32 = 7;
+const CUSTOM_INSTRUMENT: i32 = 19;
+
+/// A transfer by position, because a device that this run has moved has a new identity.
 pub(crate) struct DeviceMove {
-    device: DeviceId,
+    source: u32,
+    chain: DeviceKind,
+    slot: usize,
     target: u32,
     index: usize,
     copy: bool,
 }
 
 impl DeviceMove {
-    pub(crate) fn command(self, ids: &[(u32, TrackId)]) -> Result<Command, ScriptError> {
-        Ok(Command::MoveDeviceToTrack {
-            device: self.device,
-            track: resolve_track(ids, self.target)?,
+    /// The session refuses every plug-in outside `approved`, in a rack or not.
+    pub(crate) fn command(
+        self,
+        ids: &[(u32, TrackId)],
+        approved: Approved,
+    ) -> Result<Command, ScriptError> {
+        let owner = |id| match id {
+            0 => Ok(TrackId::MASTER),
+            _ => resolve_track(ids, id),
+        };
+        Ok(Command::TransferApprovedDevice {
+            source: owner(self.source)?,
+            kind: self.chain,
+            slot: self.slot,
+            track: owner(self.target)?,
             index: self.index,
             copy: self.copy,
+            approved,
         })
     }
 }
 
 impl Edit {
+    /// Whether the edit moves, copies or replaces a plug-in, in a rack or not.
+    pub(crate) fn transfers_plugin(&self, project: &ProjectView) -> bool {
+        let Self::MoveDeviceToTrack {
+            track_id,
+            chain,
+            index,
+            target_track_id,
+            copy,
+            ..
+        } = *self
+        else {
+            return false;
+        };
+        let hosts = |device: &Device| {
+            device.hosted || device.rack.as_ref().is_some_and(|rack| rack.plugins)
+        };
+        let track = |id| project.tracks.iter().find(|track| track.id == id);
+        let instrument = |id| {
+            track(id).is_some_and(Track::has_plugin_instrument)
+                || (project.rack_chains.get(&id)).is_some_and(|rack| rack.plugins)
+        };
+        let effects = match chain {
+            DeviceKind::Instrument => {
+                // A move takes the source track with all its inserts away.
+                let inserts = track(track_id)
+                    .filter(|_| !copy)
+                    .is_some_and(|track| (track.audio_devices.0.iter().flatten()).any(hosts));
+                return instrument(track_id) || instrument(target_track_id) || inserts;
+            }
+            DeviceKind::Audio if track_id == 0 => &project.master_devices,
+            DeviceKind::Audio => match track(track_id) {
+                Some(track) => &track.audio_devices,
+                None => return false,
+            },
+            DeviceKind::Midi => return false,
+        };
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| effects.0.as_ref()?.get(index))
+            .is_some_and(hosts)
+    }
+
     pub(crate) fn stage_device_move(
         &self,
         project: &mut ProjectView,
@@ -50,72 +114,69 @@ impl Edit {
         else {
             return Ok(None);
         };
-        if track_id == 0 || target_track_id == 0 || track_id == target_track_id {
-            return Err("device transfer requires two different non-master tracks");
+        if track_id == target_track_id {
+            return Err("device transfer requires two different tracks");
         }
         if chain == DeviceKind::Instrument {
             return stage_instrument_move(project, arrangement, track_id, target_track_id, copy)
                 .map(Some);
         }
-        let index = usize::try_from(index).map_err(|_| "unknown source device index")?;
+        let slot = usize::try_from(index).map_err(|_| "unknown source device index")?;
         if copy {
             project.check_extra_device()?;
         }
-        let pos = |id| project.tracks.iter().position(|track| track.id == id);
-        let source = pos(track_id).ok_or("unknown trackId")?;
-        let target = pos(target_track_id).ok_or("unknown targetTrackId")?;
-        let [source, target] = project
-            .tracks
-            .get_disjoint_mut([source, target])
-            .map_err(|_| "device transfer requires two different tracks")?;
-        let source = devices(source, chain)?;
-        let target = devices(target, chain)?;
-        let selected = source.get(index).ok_or("unknown source device index")?;
-        if selected.hosted
-            || !chain.supports_builtin_effect(selected.kind)
-            || matches!(
+        let to_master = target_track_id == 0;
+        let count = effects(project, target_track_id, chain)?.len();
+        let selected = effects(project, track_id, chain)?
+            .get(slot)
+            .ok_or("unknown source device index")?;
+        let custom = !selected.hosted
+            && matches!(
                 (chain, selected.kind),
-                (DeviceKind::Audio, 5 | 28) | (DeviceKind::Midi, 6 | 7)
-            )
-        {
-            return Err("device transfer requires a supported built-in effect");
+                (DeviceKind::Audio, CUSTOM_AUDIO_EFFECT) | (DeviceKind::Midi, CUSTOM_MIDI_EFFECT)
+            );
+        if match selected.hosted {
+            true => chain == DeviceKind::Midi,
+            false => !custom && !chain.supports_builtin_effect(selected.kind),
+        } {
+            return Err("device transfer requires a supported effect");
         }
-        let device = selected
-            .id
-            .ok_or("source device has no identity in the script snapshot")?;
+        if custom && (track_id == 0 || to_master) {
+            return Err("use the desktop to move Custom devices to or from Master");
+        }
+        let device = selected.id;
+        let mut moved = if copy {
+            let mut used = project.instrument_copy_bytes;
+            let moved: Device =
+                copy_snapshot(&effects(project, track_id, chain)?[slot], &mut used)?;
+            project.instrument_copy_bytes = used;
+            moved
+        } else {
+            effects(project, track_id, chain)?.remove(slot)
+        };
+        // A plug-in and a program lose the approval that follows their identity.
+        let keeps_identity = !copy && !moved.hosted && !custom;
+        moved.id = device.filter(|_| keeps_identity);
+        moved.bypassed |= moved.hosted;
+        if let Some(rack) = &mut moved.rack {
+            // The rack edits of a run know the racks on Master by position only.
+            rack.arrive(keeps_identity && !to_master);
+        }
         let links_dropped = project.links.transfer_effect(device, copy)?;
         let insert = at_index
             .and_then(|index| usize::try_from(index).ok())
-            .filter(|&index| index <= target.len())
-            .unwrap_or(target.len());
-        project
-            .automation
-            .transfer(chain, (track_id, index), (target_track_id, insert), copy)?;
-        let moved = if copy {
-            Device {
-                id: None,
-                kind: selected.kind,
-                hosted: false,
-                name: selected.name.clone(),
-                bypassed: selected.bypassed,
-                parameters: selected.parameters.clone(),
-                preset_tag: selected.preset_tag.clone(),
-                rack: None,
-            }
-        } else {
-            source.remove(index)
-        };
-        target.insert(insert, moved);
-        let cleared = project.sidechains.transfer(
-            &project.tracks,
-            chain,
-            (track_id, index),
-            (target_track_id, insert),
-            copy,
-        )?;
+            .filter(|&index| index <= count)
+            .unwrap_or(count);
+        let (from, to) = ((track_id, slot), (target_track_id, insert));
+        project.automation.transfer(chain, from, to, copy)?;
+        effects(project, target_track_id, chain)?.insert(insert, moved);
+        project.master_layout_changed |= track_id == 0 || to_master;
+        let cleared = (project.sidechains).transfer(&project.tracks, chain, from, to, copy)?;
         Ok(Some((
             DeviceMove {
-                device,
+                source: track_id,
+                chain,
+                slot,
                 target: target_track_id,
                 index: insert,
                 copy,
@@ -128,11 +189,23 @@ impl Edit {
     }
 }
 
-fn devices(track: &mut Track, chain: DeviceKind) -> Result<&mut Vec<Device>, &'static str> {
-    let devices = match chain {
-        DeviceKind::Audio => &mut track.audio_devices,
-        DeviceKind::Midi if track.kind == "instrument" => &mut track.midi_effects,
-        _ => return Err("MIDI effects require instrument tracks"),
+fn effects(
+    project: &mut ProjectView,
+    id: u32,
+    chain: DeviceKind,
+) -> Result<&mut Vec<Device>, &'static str> {
+    let devices = match (id, chain) {
+        (0, DeviceKind::Audio) => &mut project.master_devices,
+        (0, _) => return Err("Master accepts audio effects only"),
+        _ => {
+            let track = project.tracks.iter_mut().find(|track| track.id == id);
+            let track = track.ok_or("unknown trackId")?;
+            match chain {
+                DeviceKind::Audio => &mut track.audio_devices,
+                DeviceKind::Midi if track.kind == "instrument" => &mut track.midi_effects,
+                _ => return Err("MIDI effects require instrument tracks"),
+            }
+        }
     };
     devices
         .0
@@ -155,50 +228,68 @@ fn stage_instrument_move(
         .tracks
         .get_disjoint_mut([from, to])
         .map_err(|_| "instrument transfer requires two different tracks")?;
+    let hosted = from.has_plugin_instrument();
+    let replaces_plugin = to.has_plugin_instrument();
     if from.kind != "instrument"
         || to.kind != "instrument"
-        || !from.editable_instrument
-        || (!to.editable_instrument && to.instrument_kind != -2)
-        || from.instrument_kind == 19
-        || to.instrument_kind == 19
+        || !(from.editable_instrument || hosted)
+        || !(to.editable_instrument || replaces_plugin || to.instrument_kind == -2)
     {
-        return Err("instrument transfer requires supported built-in instruments");
+        return Err("instrument transfer requires supported instruments");
     }
-    let selected = from
-        .parameter_instrument
-        .as_ref()
-        .ok_or("source instrument is unavailable")?;
-    let device = selected
-        .id
-        .ok_or("source device has no identity in the script snapshot")?;
-    let bypassed = from.instrument_off;
+    let bypassed = from.instrument_off || hosted;
     let groupable = from.groupable_instrument;
-    let kind = selected.kind;
-    project
-        .automation
-        .transfer_instrument(source, target, copy, to.instrument_kind, kind)?;
+    let kind = from.instrument_kind;
+    let old_kind = to.instrument_kind;
+    let mut instrument = if copy {
+        let budget = &mut project.instrument_copy_bytes;
+        let instrument = from.parameter_instrument.as_ref();
+        instrument
+            .map(|device| copy_snapshot::<Device>(device, budget))
+            .transpose()?
+    } else {
+        from.parameter_instrument.take()
+    };
+    if instrument.is_none() && !hosted {
+        return Err("source instrument is unavailable");
+    }
+    if let Some(instrument) = &mut instrument
+        && (copy || kind == CUSTOM_INSTRUMENT)
+    {
+        instrument.id = None;
+    }
+    // The parameter IDs of a plug-in decide which of its lanes merge, and a lane without a
+    // clear key may merge too. The session moves them all, and the view stops listing them.
+    let followed = !hosted
+        && !replaces_plugin
+        && (project.automation)
+            .transfer_instrument(source, target, copy, old_kind, kind)
+            .is_ok();
+    if !followed {
+        project.automation.invalidate(target);
+    }
     let cleared = project
         .sidechains
         .transfer_instrument(source, target, kind, bypassed)?;
     // Before the source track goes, because its links to the moved rack go with it.
     let links_dropped = project.links.transfer_instrument(source, target, copy)?;
 
-    let budget = &mut project.instrument_copy_bytes;
-    to.parameter_instrument = if copy {
-        let mut instrument: Device = copy_snapshot(selected, budget)?;
-        instrument.id = None;
-        Some(instrument)
-    } else {
-        from.parameter_instrument.take()
-    };
+    to.parameter_instrument = instrument;
+    to.hosted_instrument = None;
     to.instrument_kind = kind;
     to.instrument_off = bypassed;
-    to.editable_instrument = true;
+    to.editable_instrument = !hosted;
     to.groupable_instrument = groupable;
     to.external_midi = Default::default();
 
+    let budget = &mut project.instrument_copy_bytes;
     transfer_snapshot(&mut project.racks, source, target, copy, budget)?;
     transfer_snapshot(&mut project.rack_chains, source, target, copy, budget)?;
+    if let Some(chains) = project.rack_chains.get_mut(&target)
+        && let Some(macros) = &mut chains.macros
+    {
+        macros.forget_plugins();
+    }
     transfer_snapshot(&mut project.rack_layouts, source, target, copy, budget)?;
     transfer_snapshot(
         &mut project.instrument_restorations,
@@ -226,7 +317,9 @@ fn stage_instrument_move(
 
     Ok((
         DeviceMove {
-            device,
+            source,
+            chain: DeviceKind::Instrument,
+            slot: 0,
             target,
             index: 0,
             copy,
@@ -310,7 +403,10 @@ fn arp_transfer_receipts_follow_the_staged_device_and_local_cc_target() {
         .unwrap();
         assert_eq!(receipt["linksDropped"], dropped);
         session
-            .apply(session.stamp(), &[transfer.command(&ids).unwrap()])
+            .apply(
+                session.stamp(),
+                &[transfer.command(&ids, Approved::default()).unwrap()],
+            )
             .unwrap();
         assert_eq!(
             session.document().manifest()["tracks"][to as usize - 1]["midiEffects"][0]["ccDestDevice"],
@@ -408,7 +504,7 @@ fn arp_transfer_script_can_enable_a_control_before_reporting_detachment() {
             session.stamp(),
             &[
                 parameter.command(&ids).unwrap(),
-                transfer.command(&ids).unwrap(),
+                transfer.command(&ids, Approved::default()).unwrap(),
             ],
         )
         .unwrap();
@@ -632,7 +728,10 @@ fn f0463_staged_receipts_match_the_links_the_session_cuts() {
             .unwrap()
             .unwrap();
             session
-                .apply(session.stamp(), &[transfer.command(&ids).unwrap()])
+                .apply(
+                    session.stamp(),
+                    &[transfer.command(&ids, Approved::default()).unwrap()],
+                )
                 .unwrap();
             let done = session.last_device_transfer().unwrap();
             let links = [done.device, done.replaced]

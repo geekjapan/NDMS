@@ -207,7 +207,7 @@ pub(super) fn show(
                     ("vel", "Velocity"),
                 ],
             );
-            ui.strong("Curves");
+            ui.strong(loc("Curves"));
             if which != 2 {
                 numbers(ui, controls, &env, &[("curve", "Attack")]);
             }

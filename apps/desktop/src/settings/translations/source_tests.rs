@@ -5,7 +5,8 @@
 use super::*;
 use std::path::PathBuf;
 
-/// Texts that are known to lack one. `raw` never passes through `loc`, `open` has no wording.
+/// Texts that are known to lack one. `raw` never passes through `loc`, `open` has no wording, and
+/// `name` is a word that Nota ea4778c2 also shows without a key, with the place where it does.
 /// Read when the test runs, so that a rebuilt list needs no rebuilt test.
 const LIST: &str = "src/settings/translations/untranslated.tsv";
 /// Rebuilds the list from the sources.
@@ -52,7 +53,7 @@ const CONSTRUCTORS: &[&str] = &[
     "Window",
 ];
 /// Calls whose strings are looked up, or are never shown.
-const LOOKUPS: &[&str] = &["count", "loc", "t", "text", "tr"];
+const LOOKUPS: &[&str] = &["count", "loc", "loc_count", "loc_format", "t", "text", "tr"];
 const SILENT: &[&str] = &[
     "color",
     "contains",
@@ -380,21 +381,37 @@ fn lacking(root: &Path) -> BTreeMap<String, Vec<String>> {
     found
 }
 
+/// The list, without the places of the names.
+fn known(root: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(root.join(LIST))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let (kind, text) = (parts.next().unwrap(), parts.next().unwrap());
+            let kind = if kind == "name" { "raw" } else { kind };
+            (format!("{kind}\t{text}"), line.to_owned())
+        })
+        .collect()
+}
+
+/// A person decides what is a name, so an entry keeps that mark and no new one gets it.
 fn write_list(root: &Path) {
-    let lines: String = lacking(root)
-        .keys()
-        .map(|text| format!("{text}\n"))
+    let known = known(root);
+    let mut lines: Vec<_> = lacking(root)
+        .into_keys()
+        .map(|text| known.get(&text).cloned().unwrap_or(text) + "\n")
         .collect();
-    std::fs::write(root.join(LIST), lines).unwrap();
+    lines.sort();
+    std::fs::write(root.join(LIST), lines.concat()).unwrap();
 }
 
 /// Where a text is neither translated nor in the list, and what to do about it.
 fn unlisted(root: &Path) -> Option<String> {
-    let list = std::fs::read_to_string(root.join(LIST)).unwrap();
-    let known: BTreeSet<_> = list.lines().collect();
+    let known = known(root);
     let new: String = lacking(root)
         .into_iter()
-        .filter(|(text, _)| !known.contains(text.as_str()))
+        .filter(|(text, _)| !known.contains_key(text))
         .map(|(text, places)| format!("  {}\t{text}\n", places.join(" ")))
         .collect();
     (!new.is_empty()).then(|| {
@@ -449,6 +466,35 @@ fn f2138_new_text_is_reported_with_its_place_until_the_list_is_rebuilt() {
         assert!(report.contains(part), "{part} is not in:\n{report}");
     }
     write_list(root);
+    assert_eq!(unlisted(root), None);
+}
+
+/// Nota leaves the words of a device card in English when it writes them without a key.
+#[test]
+fn f2138_a_name_that_nota_leaves_in_english_stays_marked_as_one() {
+    let crate_root = tempfile::tempdir().unwrap();
+    let root = crate_root.path();
+    std::fs::create_dir_all(root.join("src/settings/translations")).unwrap();
+    std::fs::write(
+        root.join("src/card.rs"),
+        "fn a(ui: &mut Ui) { ui.label(\"Keytrack\"); ui.label(\"Other\"); }",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(LIST),
+        "name\tKeytrack\tMosaicInstrumentCard.cs:639\nname\tGone\tRackCard.cs:1\n",
+    )
+    .unwrap();
+    let report = unlisted(root).unwrap();
+    assert!(
+        report.contains("raw\tOther") && !report.contains("Keytrack"),
+        "{report}"
+    );
+    write_list(root);
+    assert_eq!(
+        std::fs::read_to_string(root.join(LIST)).unwrap(),
+        "name\tKeytrack\tMosaicInstrumentCard.cs:639\nraw\tOther\n"
+    );
     assert_eq!(unlisted(root), None);
 }
 

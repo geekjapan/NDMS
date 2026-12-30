@@ -14,6 +14,8 @@ mod stream;
 mod tempo_lane;
 mod wave;
 
+pub use spool::{delete_journal, journal_size};
+
 pub use capture::{
     AudioInput, CaptureStream, MidiInput, MonitorInput, MonitorOutput, Recorder, RecordingSpan,
     SessionInput, monitor_pair, open, open_arrangement_with_midi_previews, open_held_take,

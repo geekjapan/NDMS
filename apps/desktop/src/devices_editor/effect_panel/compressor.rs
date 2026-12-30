@@ -271,7 +271,7 @@ fn gain_history(ui: &mut Ui, readings: &mut meter::Readings, height: f32) {
     {
         readings.history.fill(0.);
     }
-    response.on_hover_text("Gain reduction history · Click to clear");
+    response.on_hover_text(loc("Gain reduction history · Click to clear"));
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -316,7 +316,7 @@ fn gain_history(ui: &mut Ui, readings: &mut meter::Readings, height: f32) {
 
 fn motion(ui: &mut Ui, panel: &Panel<'_>) {
     let Some(history) = panel.scope.get(HEADER..KEY) else {
-        ui.label("No live envelope");
+        ui.label(loc("No live envelope"));
         return;
     };
     let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 108.0));

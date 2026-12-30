@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, Align2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
+use super::PERCENT;
 use crate::{
     editor::note_name,
     theme::{self, AMBER, GRID, INK, LINE, MUTED, PANEL, SOLO, WELL},
@@ -32,6 +33,7 @@ pub(in crate::devices_editor) fn show(
     root: u8,
     natural: Option<f64>,
     playing: Option<f32>,
+    keytrack: Option<f64>,
 ) -> Option<u8> {
     let low = lowest(root);
     let size = vec2(ui.available_width().max(1.0), HEIGHT);
@@ -101,15 +103,41 @@ pub(in crate::devices_editor) fn show(
             );
         }
     }
-    let range = format!("{}–{}", note_name(low), note_name((low + 48).min(127)));
-    let corner = rect.left_top() + vec2(5.0, 2.0);
-    painter.text(corner, Align2::LEFT_TOP, range, theme::numeric(9.0), muted);
     let hint = "Click a key to make it the root";
-    if rect.width() > 260.0 {
-        let corner = rect.right_top() + vec2(-5.0, 2.0);
-        painter.text(corner, Align2::RIGHT_TOP, hint, theme::readable(9.0), muted);
+    let corner = rect.left_top() + vec2(5.0, 2.0);
+    if let Some(keytrack) = keytrack {
+        // SamplerViews.cs:687 and `device.sampler.range_root_keytrack`.
+        let caption = format!(
+            "range {} — {} · root {} · keytrack {}",
+            note_name(low),
+            note_name((low + 48).min(127)),
+            note_name(root),
+            PERCENT.format(keytrack)
+        );
+        let taken = painter.text(
+            corner,
+            Align2::LEFT_TOP,
+            caption,
+            theme::numeric(9.0),
+            muted,
+        );
+        let galley = painter.layout_no_wrap(hint.to_owned(), theme::readable(9.0), muted);
+        let left = rect.right() - 5.0 - galley.size().x;
+        if taken.right() + 8.0 < left {
+            painter.galley(pos2(left, rect.top() + 2.0), galley, muted);
+        }
+        response.on_hover_text(
+            "Click a key to make it the root — the key that plays the sample as recorded",
+        );
+    } else {
+        let range = format!("{}–{}", note_name(low), note_name((low + 48).min(127)));
+        painter.text(corner, Align2::LEFT_TOP, range, theme::numeric(9.0), muted);
+        if rect.width() > 260.0 {
+            let corner = rect.right_top() + vec2(-5.0, 2.0);
+            painter.text(corner, Align2::RIGHT_TOP, hint, theme::readable(9.0), muted);
+        }
+        response.on_hover_text(hint);
     }
-    response.on_hover_text(hint);
     picked
 }
 

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use eframe::egui::Ui;
 use ndms_effects::{builtin_id, builtin_parameters};
-use ndms_session::{Command, CvDevice, CvOwner, CvParameter, ProjectSession, TrackId};
+use ndms_session::{
+    Command, CvDevice, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, ProjectSession,
+    Stamp, TrackId,
+};
 use serde_json::Value;
 
+use crate::devices_editor::{device_name, registered_slug};
 use crate::mixer::number;
 use crate::song::array;
 use crate::theme::{self, PANEL};
@@ -73,23 +77,26 @@ fn show_links(
     input: &mut StudioInput,
 ) -> bool {
     let links = array(&node["cvLinks"]);
+    let resolved = resolve(ui, session, owner, links.len());
     for (index, link) in links.iter().enumerate() {
+        let resolved = resolved.get(index).and_then(Option::as_ref);
         ui.push_id((owner == CvOwner::Master, index), |ui| {
             let (target, track_name) = target_track(session, node, owner, link);
-            let source = source_name(node, link);
-            let resolved = session
-                .cv_link(owner, index)
-                .map(|(expected, mut parameter)| {
-                    if let Some(port) = port(ports, expected.target()) {
-                        parameter.name = Cow::Owned(port.name.clone());
-                    }
-                    (expected, parameter)
-                });
-            let mut destination = target_name(target, link);
-            if let Some((_, parameter)) = &resolved
+            let source = resolved
+                .and_then(|link| child_name(link.expected.source()?, &link.source.as_ref()?.name))
+                .map_or_else(
+                    || source_name(node, link),
+                    |(device, parameter)| format!("{device} {parameter}"),
+                );
+            let mut destination = resolved
+                .and_then(|link| child_name(link.expected.target(), &link.target.name))
+                .unwrap_or_else(|| target_name(target, link));
+            if let Some(link) = resolved
                 && destination.1 == UNKNOWN
             {
-                destination.1 = parameter.name.to_string();
+                let label = port(ports, link.expected.target())
+                    .map_or(&*link.target.name, |port| &port.name);
+                destination.1 = label.to_owned();
             }
             let name = format!(
                 "{source} → {track_name} / {} · {}",
@@ -104,11 +111,18 @@ fn show_links(
                     _ => "Unknown mode",
                 }));
             });
-            if let Some((expected, parameter)) = resolved {
+            if let Some(&Resolved {
+                expected,
+                target: ref parameter,
+                ..
+            }) = resolved
+            {
+                let port = port(ports, expected.target());
+                let label = port.map_or(&*parameter.name, |port| &port.name);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::secondary(format!(
                         "Depth ×  ·  {} {:.2}…{:.2}",
-                        parameter.name, parameter.minimum, parameter.maximum,
+                        label, parameter.minimum, parameter.maximum,
                     )));
                     if let Some(depth) = number(
                         ui,
@@ -116,10 +130,7 @@ fn show_links(
                         -1.0..=1.0,
                         0.01,
                         2,
-                        &format!(
-                            "CV depth from {source} to {} {}",
-                            destination.0, parameter.name
-                        ),
+                        &format!("CV depth from {source} to {} {label}", destination.0),
                     ) {
                         input.commands.push(Command::SetCvDepth {
                             owner,
@@ -140,6 +151,52 @@ fn show_links(
         });
     }
     !links.is_empty()
+}
+
+struct Resolved {
+    expected: CvLinkIdentity,
+    source: Option<CvParameterInfo>,
+    target: CvParameterInfo,
+}
+
+/// The channel's cables, read again only after an edit: a cable into a rack reads the rack.
+fn resolve(
+    ui: &Ui,
+    session: &ProjectSession,
+    owner: CvOwner,
+    count: usize,
+) -> Arc<[Option<Resolved>]> {
+    type Cached = (Stamp, CvOwner, Arc<[Option<Resolved>]>);
+    let id = ui.id().with(("cv-links", owner == CvOwner::Master));
+    let stamp = session.stamp();
+    if let Some((.., links)) = ui
+        .data(|data| data.get_temp::<Cached>(id))
+        .filter(|(at, of, _)| (*at, *of) == (stamp, owner))
+    {
+        return links;
+    }
+    let endpoints = session.cv_endpoints();
+    let links: Arc<[_]> = (0..count)
+        .map(|index| {
+            let (expected, target) = endpoints.link(owner, index)?;
+            Some(Resolved {
+                expected,
+                source: endpoints.source_info(expected),
+                target,
+            })
+        })
+        .collect();
+    ui.data_mut(|data| data.insert_temp::<Cached>(id, (stamp, owner, links.clone())));
+    links
+}
+
+/// Names a device in a rack chain. Other devices are named from their saved row.
+fn child_name(endpoint: CvParameter, parameter: &str) -> Option<(String, String)> {
+    let CvDevice::Rack { stage, kind_id, .. } = endpoint.device else {
+        return None;
+    };
+    let device = registered_slug(stage, kind_id).map_or_else(|| "Rack".into(), device_name);
+    Some((format!("Rack · {device}"), parameter.to_owned()))
 }
 
 fn target_name(node: &Value, link: &Value) -> (String, String) {

@@ -522,20 +522,18 @@ fn same_beat_points_are_resolved_before_sampling_and_the_merge_stays_editable() 
 }
 
 #[test]
-fn an_inactive_overlap_stays_silent_and_keeps_its_original_clip_and_identity() {
-    let muted = json!({"startBeat":3,"lengthBeats":1,"active":false,
+fn an_inactive_overlap_stays_silent_and_is_merged_away() {
+    let muted = json!({"name":"Muted","startBeat":3,"lengthBeats":1,"active":false,
         "notes":[{"pitch":60,"start":0.25,"length":0.25}],
         "controllers":[{"ctl":2,"beats":[0],"values":[1]}]
     });
     let mut session = fixture(json!([muted, performance()]));
-    let track = session.track_id(0).unwrap();
-    let id = session.clip_id(track, ClipKind::Midi, 0);
+    let before = session.document().manifest().clone();
     consolidate(&mut session, 2., 6.);
-    let [preserved, merged] = clips(&session) else {
-        panic!()
-    };
-    assert_eq!(*preserved, muted);
-    assert_eq!(session.clip_id(track, ClipKind::Midi, 0), id);
+    // Nota collects deactivated clips too, so the range holds one clip afterwards
+    // (ClipRangeOps.cpp:517-541 and 686-697).
+    let [merged] = clips(&session) else { panic!() };
+    assert_eq!(merged["active"], true);
     assert_eq!(merged["notes"].as_array().unwrap().len(), 1);
     assert!(
         merged["controllers"]
@@ -544,6 +542,23 @@ fn an_inactive_overlap_stays_silent_and_keeps_its_original_clip_and_identity() {
             .iter()
             .all(|lane| lane["ctl"] != 2)
     );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+
+    // Outside the range the deactivated clip keeps its own part and state.
+    let mut early = muted.clone();
+    early["startBeat"] = json!(1);
+    early["lengthBeats"] = json!(2);
+    let mut session = fixture(json!([early]));
+    consolidate(&mut session, 2., 6.);
+    let [left, merged] = clips(&session) else {
+        panic!()
+    };
+    assert_eq!(left["startBeat"].as_f64(), Some(1.));
+    assert_eq!(left["lengthBeats"].as_f64(), Some(1.));
+    assert_eq!(left["active"], false);
+    assert_eq!(merged["name"], "Muted");
+    assert_eq!(merged["notes"], json!([]));
 }
 
 #[test]
@@ -665,5 +680,42 @@ fn loop_controls_stay_dormant_until_consolidation_across_seeks_and_reload() {
         same(&plain, &render(session.document()));
         session.redo(session.stamp()).unwrap();
         same(&after, &render(session.document()));
+    }
+}
+
+// Nota keeps controller values and bends of a curve as float (MidiControllerTypes.cpp:97-113,
+// AutomationTypes.cpp:11-37), and pins the release to `b - s` (ClipRangeOps.cpp:592-594).
+#[test]
+fn cut_controller_curves_keep_the_float_values_of_the_pinned_build() {
+    let mut session = fixture(json!([
+        {"startBeat":1.6,"lengthBeats":2.9,"active":true,"controllers":[
+            {"ctl":128,"beats":[0.1,3.7],"values":[0.3,-0.4],"curves":[0.7,0.0]},
+            {"ctl":64,"beats":[0.2],"values":[1.0],"curves":[0.0]}]}
+    ]));
+    consolidate(&mut session, 1.9, 4.1);
+    let merged = clips(&session)
+        .iter()
+        .find(|clip| clip["startBeat"] == json!(1.9))
+        .unwrap();
+    let lane = |ctl: u64| {
+        let lanes = merged["controllers"].as_array().unwrap();
+        let lane = lanes.iter().find(|lane| lane["ctl"] == ctl).unwrap();
+        let numbers = |field: &str| {
+            let rows = lane[field].as_array();
+            rows.map_or(Vec::new(), |rows| {
+                rows.iter().map(|value| value.as_f64().unwrap()).collect()
+            })
+        };
+        (numbers("beats"), numbers("values"), numbers("curves"))
+    };
+    let float = |values: &[f64]| {
+        let rounded = values.iter().map(|&value| f64::from(value as f32));
+        rounded.collect::<Vec<_>>()
+    };
+    for ctl in [64, 128] {
+        let (beats, values, curves) = lane(ctl);
+        assert_eq!(values, float(&values), "{ctl}");
+        assert_eq!(curves, float(&curves), "{ctl}");
+        assert_eq!(beats.last(), Some(&(4.1 - 1.9)), "{ctl}");
     }
 }

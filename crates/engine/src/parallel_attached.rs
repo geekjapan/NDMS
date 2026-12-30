@@ -692,6 +692,48 @@ mod tests {
         assert_eq!(observer.stats(true).cache_misses, 0);
     }
 
+    /// `EngineRuntime::noteExprEvents` reads a moving curve where the host's call begins
+    /// (RenderLiveMidi.cpp:83-111), which a worker cannot know in advance.
+    #[test]
+    fn a_volt_whose_notes_move_is_rendered_in_the_host_s_calls() {
+        let volt = |bend: serde_json::Value| {
+            serde_json::json!({"type":1, "instrument":{"kind":6}, "midiClips":[{
+                "startBeat":0, "lengthBeats":4,
+                "notes":[{"pitch":57, "start":0, "length":4, "mpe":{"bend":bend}}]
+            }]})
+        };
+        let still = volt(serde_json::json!([0, 7]));
+        let moving = volt(serde_json::json!([0, 0, 1, 12]));
+        for (tracks, ahead) in [(vec![still.clone(), moving.clone()], 1), (vec![moving], 0)] {
+            let mut manifest = ProjectDocument::new().manifest().clone();
+            manifest["tracks"] = tracks.into();
+            let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+            let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+            let observer = renderer
+                .enable_device_hybrid(&doc, 0, Default::default())
+                .unwrap();
+            let mut plain = Renderer::prepare(&doc, 48_000).unwrap();
+            for call in 0..20 {
+                let mut expected = [[0.; 2]; 480];
+                plain.process(&mut expected);
+                let began = renderer.begin_device_hybrid_callback();
+                renderer.begin_device_output_callback(480);
+                let mut pcm = [[0.; 2]; 480];
+                renderer
+                    .process_device_observed(&mut pcm, None, |_, _, _| {}, |_| {})
+                    .unwrap();
+                if let Some(began) = began {
+                    renderer.finish_device_hybrid_callback(480, began);
+                    renderer.settle_ahead();
+                }
+                assert!(expected.iter().any(|frame| frame[0].abs() > 1e-4));
+                assert_eq!(pcm, expected, "call {call}");
+            }
+            let count = observer.map_or(0, |observer| observer.stats(true).anticipative_tracks);
+            assert_eq!(count, ahead);
+        }
+    }
+
     #[test]
     fn unwinding_a_monitor_retires_the_current_worker_request() {
         let doc = fixture();

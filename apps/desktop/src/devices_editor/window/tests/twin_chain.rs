@@ -122,6 +122,7 @@ impl Page {
                     grain: &mut Default::default(),
                     sampler: &mut Default::default(),
                     mosaic: &mut Default::default(),
+                    playhead: 0.0,
                 };
                 page.show(ui, PageMode::Gui, context, &mut commands, editors);
             });

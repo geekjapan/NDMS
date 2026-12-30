@@ -401,7 +401,7 @@ impl State {
             let (song, bindings) = learner.assigned(axis.control, &routing, session);
             for (target, range) in song {
                 if receiving && !captured {
-                    target.apply(range, session, axis.change, &mut edits);
+                    target.apply(range, session, routing.surface, axis.change, &mut edits);
                 }
                 if captured || axis.from_rest {
                     activity.axes.insert(axis.pad, target.song_label(session));
@@ -477,7 +477,7 @@ impl Routing<'_> {
             };
             let mut applied = false;
             for (target, range) in &hold.song {
-                applied |= target.apply(*range, session, change, edits);
+                applied |= target.apply(*range, session, self.surface, change, edits);
             }
             for binding in &hold.bindings {
                 applied |= binding.apply(session, hold.selected, self.surface, change, edits);
@@ -557,13 +557,14 @@ impl Learner<'_> {
             .map(|command| edits.launch_mappings.push(command)),
             LearnTarget::Fixed(..)
             | LearnTarget::Device(_)
+            | LearnTarget::Hosted(..)
             | LearnTarget::Master
             | LearnTarget::CueLevel
             | LearnTarget::Transport(_)
                 if self.learn_in_song =>
             {
                 self.song
-                    .learn(session, control.launch_source(), target)
+                    .learn(session, control.launch_source(), target, surface)
                     .map(|command| edits.song_mappings.push(command))
             }
             _ => self

@@ -43,6 +43,28 @@ fn bounds(output: &egui::FullOutput, label: &str) -> Rect {
     )
 }
 
+/// The Arrangement's clickable Master track header, skipping the top transport bar's Master label
+/// (which fits at 1200 px once the fader has Nota's 120 px bar, MainWindow.axaml 435).
+fn master_header(output: &egui::FullOutput) -> Pos2 {
+    let bounds = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter(|(_, node)| {
+            node.label() == Some("Master") && node.supports_action(accesskit::Action::Click)
+        })
+        .filter_map(|(_, node)| node.bounds())
+        .find(|bounds| bounds.x1 > bounds.x0 && bounds.y1 > bounds.y0)
+        .expect("missing clickable Master track header");
+    Pos2::new(
+        bounds.x0.midpoint(bounds.x1) as f32,
+        bounds.y0.midpoint(bounds.y1) as f32,
+    )
+}
+
 fn search(ctx: &Context, app: &mut Desktop, query: &str) -> egui::FullOutput {
     let frame = desktop_draw(ctx, app, Vec::new());
     let field = text_position(&frame, "Search devices").unwrap();
@@ -389,7 +411,7 @@ fn f1799_master_accepts_a_bypassed_catalog_effect_and_retains_existing_devices()
     }];
     let frame = search(&ctx, &mut app, "Fixture");
     let before = session(&app).document().manifest().clone();
-    let master = text_position(&frame, "Master").unwrap();
+    let master = master_header(&frame);
     drop(
         &ctx,
         &mut app,
@@ -525,7 +547,7 @@ fn f1799_factory_preset_drops_on_return_and_master_with_one_undo_each() {
     assert_eq!(session(&app).document().manifest(), &before);
 
     let frame = desktop_draw(&ctx, &mut app, Vec::new());
-    let master = text_position(&frame, "Master").unwrap();
+    let master = master_header(&frame);
     drop(
         &ctx,
         &mut app,
@@ -848,27 +870,27 @@ fn f0463_device_header_drag_moves_in_arrangement_and_option_copies_in_session() 
         let to = bounds(&frame, target_label).center();
         transfer_drag(&ctx, &mut app, from, to, copy);
 
-        assert_eq!(session(&app).stamp(), stamp);
-        assert!(!session(&app).can_undo());
-        let confirm = if copy { "Confirm copy" } else { "Confirm move" };
-        let heading = if copy {
-            "Copy 4 devices to track"
-        } else {
-            "Move 4 devices to track"
-        };
+        // Nota asks before the track goes and never for a copy (MainWindow.DeviceMoves.cs:68-77,
+        // 113-115).
         transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
         let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
-        assert!(
+        let heading = "Move 4 devices to track";
+        assert_eq!(
             text_position(&frame, heading).is_some(),
-            "{heading} missing after drop on {target_label}. Status: {:?}",
+            !copy,
+            "{heading} after drop on {target_label}. Status: {:?}",
             app.notice.as_ref().map(|notice| &notice.message),
         );
-        transfer_frame(
-            &ctx,
-            &mut app,
-            vec![click(&frame, confirm)],
-            Modifiers::NONE,
-        );
+        if !copy {
+            assert_eq!(session(&app).stamp(), stamp);
+            assert!(!session(&app).can_undo());
+            transfer_frame(
+                &ctx,
+                &mut app,
+                vec![click(&frame, "Confirm move")],
+                Modifiers::NONE,
+            );
+        }
 
         let landed = session(&app);
         let destination =
@@ -910,6 +932,59 @@ fn f0463_device_header_drag_moves_in_arrangement_and_option_copies_in_session() 
             );
         }
 
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        assert!(!session(&app).can_undo());
+    }
+}
+
+#[test]
+fn f0463_a_dragged_instrument_asks_only_when_clips_go_with_its_track() {
+    use egui::Modifiers;
+    // MainWindow.DeviceMoves.cs:44-51 and 106-138.
+    let clip = json!([{"startBeat":0.0,"lengthBeats":4.0,"notes":[]}]);
+    let slot = json!([{"scene":0,"lengthBeats":4.0,"notes":[]}]);
+    for (clips, slots, no_stop, copy, asks) in [
+        (json!([]), json!([]), json!([1]), false, false),
+        (clip.clone(), json!([]), json!([]), false, true),
+        (json!([]), slot, json!([]), false, true),
+        (clip, json!([]), json!([]), true, false),
+    ] {
+        let ctx = context();
+        let (mut app, ..) = track_transfer_desktop(&ctx, View::Arrangement, None);
+        let mut manifest = session(&app).document().manifest().clone();
+        manifest["tracks"][0]["midiClips"] = clips;
+        manifest["tracks"][0]["sessionSlots"] = slots;
+        manifest["tracks"][0]["sessionNoStop"] = no_stop;
+        let document = session(&app).document().with_manifest(manifest).unwrap();
+        app.replace(document, &ctx);
+        let [source, target] = [0, 1].map(|index| session(&app).track_id(index).unwrap());
+        app.dispatch(Action::SelectTrack(source), &ctx);
+        app.inspector = crate::Inspector::Devices;
+        let before = session(&app).document().manifest().clone();
+        for _ in 0..3 {
+            transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        }
+        let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        let from = text_position(&frame, "Synth").unwrap();
+        let to = bounds(&frame, "Destination arrangement lane").center();
+        transfer_drag(&ctx, &mut app, from, to, copy);
+        transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        assert_eq!(
+            text_position(&frame, "Confirm move").is_some(),
+            asks,
+            "{before}"
+        );
+        if asks {
+            assert_eq!(session(&app).document().manifest(), &before);
+            continue;
+        }
+        let landed = session(&app);
+        assert_eq!(landed.track_index(source).is_some(), copy);
+        let row = &landed.document().manifest()["tracks"][landed.track_index(target).unwrap()];
+        assert_eq!(row["instrument"], before["tracks"][0]["instrument"]);
+        assert_eq!(row["devices"], before["tracks"][1]["devices"]);
         app.dispatch(Action::Undo, &ctx);
         assert_eq!(session(&app).document().manifest(), &before);
         assert!(!session(&app).can_undo());
@@ -1197,7 +1272,7 @@ fn f0463_master_headers_move_copy_reorder_and_restore_master_in_the_dock() {
         .device_id(source, DeviceKind::Audio, 1)
         .unwrap();
     let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
-    let master = text_position(&frame, "Master").unwrap();
+    let master = master_header(&frame);
     transfer_drag(
         &ctx,
         &mut app,
@@ -1254,7 +1329,7 @@ fn f0463_master_headers_move_copy_reorder_and_restore_master_in_the_dock() {
         &ctx,
         &mut app,
         text_position(&frame, "Delay").unwrap(),
-        text_position(&frame, "Master").unwrap(),
+        master_header(&frame),
         true,
     );
     assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
@@ -1405,7 +1480,7 @@ fn f0463_browser_master_drop_still_selects_master_and_reopens_its_headers_in_ins
         &ctx,
         &mut app,
         text_position(&frame, "Master Tilt").unwrap(),
-        text_position(&frame, "Master").unwrap(),
+        master_header(&frame),
     );
     assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
     assert_eq!(
@@ -1422,7 +1497,7 @@ fn f0463_browser_master_drop_still_selects_master_and_reopens_its_headers_in_ins
         app.workspace.as_ref().unwrap().selected_track(),
         Some(track)
     );
-    let master = text_position(&frame, "Master").unwrap();
+    let master = master_header(&frame);
     desktop_draw(&ctx, &mut app, pointer(master, PRIMARY, true));
     desktop_draw(&ctx, &mut app, pointer(master, PRIMARY, false));
     let frame = desktop_draw(&ctx, &mut app, vec![]);
@@ -2092,6 +2167,108 @@ fn f1659_master_rack_chains_accept_effect_drops_and_keep_master_selected() {
     assert_eq!(session(&app).rack_state(rack).unwrap(), after);
 }
 
+#[test]
+fn f1814_custom_over_a_mapped_instrument_asks_first_and_comes_back_in_one_undo() {
+    use device_drop::{Placement, Request, Source, Target};
+    use ndms_session::{LaunchMapping, LaunchSource, SongMidiTarget};
+
+    let volt = json!({"kind":6,"params":[0.25]});
+    let lane = json!([{"target":3,"deviceIndex":-1,"paramIndex":0,
+                       "points":[{"beat":1,"value":0.5}]}]);
+    let cable = json!([{"sourceKind":0,"targetTrack":0,"targetKind":1,"device":-1,"param":0}]);
+    for (instrument, automation, cables, mapped) in [
+        (&volt, &lane, &json!([]), false),
+        (&volt, &json!([]), &cable, false),
+        (&volt, &json!([]), &json!([]), true),
+        // An untouched instrument has no settings, but something can still point at it.
+        (&json!({"kind":0}), &lane, &json!([]), false),
+        (&volt, &lane, &cable, true),
+    ] {
+        let label = format!("{instrument} {automation} {cables} {mapped}");
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[
+                {"type":1,"name":"Keys","instrument":instrument,"automation":automation},
+                {"type":0,"name":"Source","cvLinks":cables}
+            ]}),
+            Tab::Instruments,
+        );
+        let track = session(&app).track_id(0).unwrap();
+        let device = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        if mapped {
+            let learn = Command::SetSongMidiMapping {
+                target: SongMidiTarget::Device {
+                    device,
+                    parameter: 0,
+                    custom: None,
+                },
+                mapping: Some(LaunchMapping::new(LaunchSource::Cc {
+                    channel: 0,
+                    number: 21,
+                })),
+                name: "Level".into(),
+            };
+            app.dispatch(Action::Commands(vec![learn]), &ctx);
+            assert_eq!(session(&app).document().midi_map_rows().len(), 1, "{label}");
+        }
+        let stamp = session(&app).stamp();
+        let manifest = session(&app).document().manifest().clone();
+        let rows = session(&app).document().midi_map_rows().to_vec();
+        let ask = |app: &mut Desktop, answer| {
+            Source::Builtin(DeviceKind::Instrument, 20).queue(
+                &ctx,
+                session(app).stamp(),
+                Target::Track {
+                    track,
+                    scene: 0,
+                    placement: Placement::ReplaceInstrument { ask: true },
+                },
+            );
+            app.dispatch(
+                Action::BrowserDeviceDrop(Request::take(&ctx).unwrap(), false),
+                &ctx,
+            );
+            assert!(
+                matches!(app.modal, Some(crate::Modal::BrowserDeviceDrop { .. })),
+                "{label}"
+            );
+            let modal = desktop_draw(&ctx, app, Vec::new());
+            desktop_draw(&ctx, app, vec![click(&modal, answer)]);
+            assert!(app.modal.is_none(), "{label}");
+        };
+
+        ask(&mut app, "Cancel");
+        assert_eq!(session(&app).stamp(), stamp, "{label}");
+        assert_eq!(session(&app).document().manifest(), &manifest, "{label}");
+        assert_eq!(session(&app).document().midi_map_rows(), rows, "{label}");
+
+        ask(&mut app, "Replace");
+        let after = &session(&app).document().manifest()["tracks"];
+        assert_eq!(after[0]["instrument"]["kind"], 20, "{label}");
+        assert_eq!(after[0]["automation"], json!([]), "{label}");
+        assert!(
+            after[1]["cvLinks"].as_array().is_none_or(Vec::is_empty),
+            "{label}"
+        );
+        assert!(
+            session(&app).document().midi_map_rows().is_empty(),
+            "{label}"
+        );
+
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &manifest, "{label}");
+        assert_eq!(session(&app).document().midi_map_rows(), rows, "{label}");
+        assert_eq!(
+            session(&app).device_id(track, DeviceKind::Instrument, 0),
+            Some(device),
+            "{label}"
+        );
+    }
+}
+
 /// Nota inserts a plug-in effect on a chain of any rack; only a Rhythm voice and a MIDI rack
 /// refuse it (RackCardView.cs:806-816, IRackAccess.cs:76, 329, 388).
 #[test]
@@ -2453,7 +2630,7 @@ fn preset_drop_desktop(
 fn drop_preset(ctx: &Context, app: &mut Desktop, name: &str, lane: &str) {
     let frame = desktop_draw(ctx, app, Vec::new());
     let target = if lane == "Master" {
-        text_position(&frame, "Master").unwrap()
+        master_header(&frame)
     } else {
         bounds(&frame, &format!("{lane} arrangement lane")).center()
     };

@@ -3,7 +3,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::{
-    DeviceKind, Key, Modifiers, Palette, ResultItem, Ui, Usage, UsageKey, egui, split_prefix, theme,
+    DeviceKind, Key, Modifiers, Palette, ResultItem, Suggestions, Ui, Usage, UsageKey, egui,
+    semantic, split_prefix, theme,
 };
 
 const QUERY_LIMIT: usize = 256;
@@ -36,6 +37,113 @@ pub(super) fn movement(input: &mut egui::InputState) -> isize {
     0
 }
 
+/// What an item is, in the groups of a search without a filter (Nota PaletteSearch.cs 262-291).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Command,
+    Track,
+    Device,
+    Preset,
+    Modular,
+}
+
+impl Kind {
+    const EACH: usize = 5;
+
+    fn of(item: &ResultItem<'_>) -> Self {
+        match item {
+            ResultItem::Track { .. } => Self::Track,
+            ResultItem::Node { .. } => Self::Modular,
+            ResultItem::Device(entry) if entry.preset() => Self::Preset,
+            ResultItem::Device(_) => Self::Device,
+            _ => Self::Command,
+        }
+    }
+
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Command => "Commands",
+            Self::Track => "Tracks",
+            Self::Device => "Devices",
+            Self::Preset => "Presets",
+            Self::Modular => "Modular",
+        }
+    }
+}
+
+pub(super) struct Hit<'a> {
+    pub(super) group: Group,
+    pub(super) found: semantic::Match,
+    /// How often it was used, and whether it is a favorite.
+    pub(super) weight: f32,
+    pub(super) layout: bool,
+    pub(super) item: ResultItem<'a>,
+}
+
+impl Hit<'_> {
+    /// Items that cannot run here sink below the ones that can, unless the query names them.
+    fn rank(&self) -> u8 {
+        let rank = self.found.rank;
+        let sinks = rank > 0 && !self.item.enabled();
+        rank.saturating_add(if sinks { 25 } else { 0 })
+    }
+}
+
+/// Order the hits, and return each heading with the row it stands above.
+pub(super) fn arrange(
+    hits: &mut Vec<Hit<'_>>,
+    by_kind: bool,
+    suggested: &str,
+) -> Vec<(usize, String)> {
+    use std::cmp::Ordering;
+    hits.sort_by(|a, b| {
+        a.group
+            .cmp(&b.group)
+            .then_with(|| a.rank().cmp(&b.rank()))
+            .then_with(|| b.weight.total_cmp(&a.weight))
+            .then_with(|| match (&a.item, &b.item) {
+                (ResultItem::Device(left), ResultItem::Device(right)) => left.name.cmp(&right.name),
+                (ResultItem::Device(_), _) => Ordering::Greater,
+                (_, ResultItem::Device(_)) => Ordering::Less,
+                _ => Ordering::Equal,
+            })
+    });
+    let mut headings = Vec::new();
+    if by_kind {
+        // The kind of the best hit leads, but Modular nodes come before everything else.
+        let mut kinds: Vec<Kind> = Vec::new();
+        for hit in hits.iter() {
+            let kind = Kind::of(&hit.item);
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        kinds.sort_by_key(|kind| *kind != Kind::Modular);
+        let mut rest = std::mem::take(hits);
+        for kind in kinds {
+            headings.push((hits.len(), kind.heading().to_owned()));
+            let (mut same, others): (Vec<_>, Vec<_>) = rest
+                .into_iter()
+                .partition(|hit| Kind::of(&hit.item) == kind);
+            same.truncate(Kind::EACH);
+            hits.append(&mut same);
+            rest = others;
+        }
+    } else if hits.first().is_some_and(|hit| hit.group != Group::Results) {
+        let recent = hits
+            .iter()
+            .take_while(|hit| matches!(hit.group, Group::Recent(_)))
+            .count();
+        if recent > 0 {
+            headings.push((0, crate::settings::loc("Recent").to_owned()));
+        }
+        if matches!(hits.get(recent), Some(hit) if matches!(hit.group, Group::Suggested(_))) {
+            headings.push((recent, format!("Suggested · {suggested}")));
+        }
+    }
+    headings
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Group {
     Recent(usize),
@@ -44,7 +152,25 @@ pub(super) enum Group {
     Disabled,
 }
 
+impl Suggestions {
+    /// Where the palette was opened (Nota PaletteSearch.OriginLabel).
+    fn origin(self) -> &'static str {
+        match self {
+            Self::Effects(origin) => origin,
+            Self::Session => "Session",
+            Self::Piano => "Piano roll",
+            Self::Browser => "Browser",
+            Self::Arrangement | Self::NoTrack => "Arrangement",
+            Self::Other => "Modular",
+        }
+    }
+}
+
 impl Palette {
+    pub(super) fn origin(&self) -> &'static str {
+        self.suggestions.origin()
+    }
+
     // Nota PaletteTargets.Suggested. Restrict initial suggestions to the
     // existing catalog. Explicit queries still use semantic and usage ranking.
     pub(super) fn initial_group(
@@ -63,7 +189,7 @@ impl Palette {
         let priority = match self.suggestions {
             Session => &[LaunchScene, StopAll, InsertScene][..],
             Piano => &[RollQuantize, RollOctaveUp, RollOctaveDown][..],
-            Arrangement => &[EditDuplicate, EditSplit, Consolidate][..],
+            Arrangement => &[EditDuplicate, EditSplit, Consolidate, FreezeTrack][..],
             NoTrack => &[NewInstrument, NewAudio][..],
             _ => &[],
         };
@@ -86,7 +212,9 @@ impl Palette {
             Some(UsageKey::Builtin(DeviceKind::Instrument, 6)) if self.suggestions == NoTrack => {
                 Some(Group::Suggested(2))
             }
-            Some(UsageKey::Builtin(DeviceKind::Audio, kind)) if self.suggestions == Effects => {
+            Some(UsageKey::Builtin(DeviceKind::Audio, kind))
+                if matches!(self.suggestions, Effects(_)) =>
+            {
                 [1, 0, 2, 3, 17]
                     .iter()
                     .position(|id| id == kind)

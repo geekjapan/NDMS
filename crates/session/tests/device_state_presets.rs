@@ -229,6 +229,19 @@ fn effect_state_round_trips_onto_new_and_existing_devices() {
         install_master(&mut session, &patch);
         let master = &session.document().manifest()["master"]["devices"][0];
         assert_eq!(state(&session, master).as_deref(), added);
+        let captured = preset::capture_effect_state(&session, TrackId::MASTER, 0).unwrap();
+        assert_eq!(&captured[..], added.unwrap_or_default());
+        let blank = patch.clone().with_effect_state([].into()).unwrap();
+        let target = PresetTarget::InPlace {
+            track: TrackId::MASTER,
+            index: 0,
+        };
+        install(&mut session, target, &blank);
+        let master = &session.document().manifest()["master"]["devices"][0];
+        assert!(master["state"].is_null());
+        install(&mut session, target, &patch);
+        let master = &session.document().manifest()["master"]["devices"][0];
+        assert_eq!(state(&session, master).as_deref(), added);
         ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
     }
     let blank = annotations(&[]);

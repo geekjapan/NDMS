@@ -631,6 +631,8 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         };
         frame(&mut app, Arrangement);
         let stock_field = if classic { 3 } else { 4 };
+        // Classic's own table has 3 for a group (Looks.cs 64).
+        let group = if classic { 3 } else { 5 };
         let stock = frame(&mut app, Arrangement);
         let stock_clip = clip(&stock, stock_field).expect("selected Arrangement clip");
         let grid = Color32::from_rgb(0x3A, 0x3C, 0x41);
@@ -645,7 +647,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert!(!stock_beats.is_empty());
         assert!(!stock_subbeats.is_empty());
         assert!(!stock_accents.is_empty());
-        assert!(panel(&frame(&mut app, TopBar), well, 5)); // NotaTheme.axaml:770
+        assert!(panel(&frame(&mut app, TopBar), well, group)); // NotaTheme.axaml:770
 
         let templates = theme::templates();
         let mut draft = if classic {
@@ -678,7 +680,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(lines(&default_frame, own_bar, 2.0), stock_accents);
         assert_eq!(lines(&default_frame, own_beat, 1.0), stock_beats);
         assert_eq!(lines(&default_frame, own_subbeat, 1.0), stock_subbeats);
-        assert!(panel(&frame(&mut app, TopBar), own_well, 5));
+        assert!(panel(&frame(&mut app, TopBar), own_well, group));
 
         let bar = Color32::from_rgb(0xff, 0x33, 0x99);
         let mut single = draft.clone();
@@ -693,7 +695,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert!(!lines(&amended, bar, 1.0).is_empty());
         assert_eq!(lines(&amended, own_subbeat, 1.0), stock_subbeats);
         assert_eq!(clip(&amended, stock_field), Some(stock_clip));
-        assert!(panel(&frame(&mut app, TopBar), own_well, 5));
+        assert!(panel(&frame(&mut app, TopBar), own_well, group));
 
         let mut cross_look = if classic {
             templates.studio.data()
@@ -786,7 +788,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(lines(&restored, grid, 2.0), stock_accents);
         assert!(!panel(&restored, Color32::from_rgb(0x3c, 0x4f, 0x66), 6));
         assert!(panel(&frame(&mut app, Mixer), well, 2));
-        assert!(panel(&frame(&mut app, TopBar), well, 5));
+        assert!(panel(&frame(&mut app, TopBar), well, group));
         assert!(!panel(
             &frame(&mut app, DeviceRack),
             Color32::from_rgb(0x22, 0x33, 0x55),
@@ -1231,4 +1233,76 @@ fn theme_preview_reflects_the_open_workspace_without_editing_it_or_its_audio() {
     session.redo(undone).unwrap();
     assert_eq!(session.document().manifest(), &edited);
     assert_eq!(audio(&app), original);
+}
+
+/// Looks.cs 61-80: Classic brings its own corners unless the theme file has some.
+#[test]
+fn f1908_classic_corners_come_from_its_table_until_a_theme_brings_its_own() {
+    use theme::RadiusStep::*;
+    let ctx = Context::default();
+    let steps = [Card, Group, Field, Cell, ValueBar, Switch, Fine];
+    let corners = || steps.map(|step| theme::radius(step, 6));
+    let classic = [3, 3, 3, 2, 2, 2, 2];
+    theme::install_offscreen(&ctx, false);
+    assert_eq!(corners(), [6; 7]);
+    theme::install_offscreen(&ctx, true);
+    assert_eq!(corners(), classic);
+
+    let mut data = theme::Palette::StudioLight.data(true).clone();
+    data["id"] = json!("corner-fixture");
+    data["formatVersion"] = json!(2);
+    data.as_object_mut().unwrap().remove("radius");
+    let wear = |data: &serde_json::Value| {
+        let skin = ThemeDraft::parse(&data.to_string()).unwrap();
+        theme::SkinPreview::wear_user(&ctx, AppearanceLook::Classic, &skin, true).unwrap()
+    };
+    let skin = wear(&data);
+    assert_eq!(corners(), classic);
+    drop(skin);
+    data["radius"] = json!({"scale": 2.0, "steps": {"card": 9}});
+    let skin = wear(&data);
+    assert_eq!(corners(), [9, 14, 12, 10, 8, 6, 4]);
+    drop(skin);
+    assert_eq!(corners(), classic);
+
+    // A device card and a settings switch follow the table.
+    let mut app = sample_desktop(true, ThemePreviewSurface::DeviceRack);
+    let output = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120., 720.))),
+            ..Default::default()
+        },
+        |ctx| draw(&mut app, ctx, ThemePreviewSurface::DeviceRack),
+    );
+    let card = theme::role_color("SurfaceCard", theme::color(theme::PANEL));
+    assert!(
+        painted(&output, |shape| matches!(shape, Shape::Rect(r)
+            if r.fill == card && r.rect.width() > 60. && r.rect.height() > 60.
+                && r.corner_radius == egui::CornerRadius::same(3))),
+        "the device card has no corner of 3"
+    );
+    theme::install_offscreen(&ctx, false);
+    assert_eq!(corners(), [6; 7]);
+}
+
+/// DragNumber.cs 42 and 51, NotaThemeService.cs 87-93.
+#[test]
+fn f1908_numbers_that_can_be_typed_wear_the_face_of_the_readouts() {
+    let ctx = Context::default();
+    for classic in [false, true] {
+        theme::install_offscreen(&ctx, classic);
+        // The first frame loads the fonts.
+        let _ = ctx.run(RawInput::default(), |_| {});
+        let mut style = (*ctx.style()).clone();
+        for size in [None, Some(11.0), Some(9.0)] {
+            if let Some(size) = size {
+                theme::number_fields(&mut style, size);
+            }
+            let font = style.drag_value_text_style.resolve(&style);
+            assert_eq!(font.family, egui::FontFamily::Monospace);
+            let widths =
+                ctx.fonts_mut(|fonts| ['1', '8'].map(|digit| fonts.glyph_width(&font, digit)));
+            assert_eq!(widths[0] == widths[1], classic, "{classic} {widths:?}");
+        }
+    }
 }

@@ -26,7 +26,7 @@ pub(crate) const RHYTHM: i32 = 12;
 
 type TaggedPatch = (PresetPatch, (String, String));
 
-type MosaicLoad = Arc<OnceLock<Result<PreparedFactoryMosaicPreset, String>>>;
+pub(crate) type MosaicLoad = Arc<OnceLock<Result<PreparedFactoryMosaicPreset, String>>>;
 
 #[derive(Clone)]
 pub(crate) enum Source {
@@ -475,6 +475,46 @@ pub(crate) struct Plan {
     pub(crate) added: Option<(Place, Known)>,
 }
 
+/// Prepare the samples of a Mosaic sound off the UI thread. The work stops when the result is
+/// dropped. None for a source that has no samples of its own.
+pub(crate) fn load_sound(source: &Source, ctx: &Context) -> Option<MosaicLoad> {
+    match source {
+        Source::Pack(_) => {}
+        Source::Factory(row)
+            if (row.kind, row.builtin_kind) == (DeviceKind::Instrument, MOSAIC) => {}
+        _ => return None,
+    }
+    let source = source.clone();
+    let load = MosaicLoad::default();
+    let worker = Arc::downgrade(&load);
+    let repaint = ctx.clone();
+    let task = std::thread::Builder::new()
+        .name("browser-mosaic".into())
+        .spawn(move || {
+            let cancelled = || worker.strong_count() == 0;
+            let prepared = match &source {
+                Source::Pack(preset) => preset.prepare(&cancelled),
+                Source::Factory(row) => ndms_session::factory_mosaic_presets()
+                    .iter()
+                    .find(|preset| preset.name == row.name())
+                    .ok_or_else(|| "This Mosaic sound is unavailable.".to_owned())
+                    .and_then(|preset| {
+                        PreparedFactoryMosaicPreset::prepare(preset, cancelled)
+                            .map_err(|error| error.to_string())
+                    }),
+                _ => unreachable!("only a Mosaic sound is prepared"),
+            };
+            if let Some(load) = worker.upgrade() {
+                let _ = load.set(prepared);
+                repaint.request_repaint();
+            }
+        });
+    if let Err(error) = task {
+        let _ = load.set(Err(error.to_string()));
+    }
+    Some(load)
+}
+
 impl Request {
     fn queue(mut self, ctx: &Context) {
         if matches!(self.source, Source::Builtin(DeviceKind::Instrument, RHYTHM))
@@ -504,42 +544,7 @@ impl Request {
             }
             self.source = Source::Rhythm(kit);
         }
-        let sound = match &self.source {
-            Source::Pack(_) => true,
-            Source::Factory(row) => {
-                row.kind == DeviceKind::Instrument && row.builtin_kind == MOSAIC
-            }
-            _ => false,
-        };
-        if sound {
-            let source = self.source.clone();
-            let load = MosaicLoad::default();
-            let worker = Arc::downgrade(&load);
-            let repaint = ctx.clone();
-            let task = std::thread::Builder::new()
-                .name("browser-mosaic".into())
-                .spawn(move || {
-                    let cancelled = || worker.strong_count() == 0;
-                    let prepared = match &source {
-                        Source::Pack(preset) => preset.prepare(&cancelled),
-                        Source::Factory(row) => ndms_session::factory_mosaic_presets()
-                            .iter()
-                            .find(|preset| preset.name == row.name())
-                            .ok_or_else(|| "This Mosaic sound is unavailable.".to_owned())
-                            .and_then(|preset| {
-                                PreparedFactoryMosaicPreset::prepare(preset, cancelled)
-                                    .map_err(|error| error.to_string())
-                            }),
-                        _ => unreachable!("only a Mosaic sound is prepared"),
-                    };
-                    if let Some(load) = worker.upgrade() {
-                        let _ = load.set(prepared);
-                        repaint.request_repaint();
-                    }
-                });
-            if let Err(error) = task {
-                let _ = load.set(Err(error.to_string()));
-            }
+        if let Some(load) = load_sound(&self.source, ctx) {
             self.source = Source::Mosaic(Box::new(self.source), load);
         }
         ctx.data_mut(|data| data.insert_temp(REQUEST.into(), Some(self)));
@@ -661,9 +666,13 @@ impl Request {
                 created_track = Some(track);
             }
             Target::AddTrack(add) => {
-                let (track, setup) =
-                    crate::arrangement::add_track::commands(session, add, |_| None)
-                        .map_err(|error| error.to_string())?;
+                let (track, setup) = crate::arrangement::add_track::commands(
+                    session,
+                    add,
+                    Default::default(),
+                    |_| None,
+                )
+                .map_err(|error| error.to_string())?;
                 commands.extend(setup);
                 self.apply_preset(track, 0, &mut commands)?;
                 created_track = Some(track);
@@ -801,10 +810,7 @@ impl Request {
                     kind: kind as u32,
                 });
             } else {
-                if !empty
-                    && !pristine_instrument(current)
-                    && (activation || special || self.source.builtin().is_none())
-                {
+                if !empty && !pristine_instrument(current) {
                     let device = session
                         .device_id(track, DeviceKind::Instrument, 0)
                         .ok_or("The instrument no longer exists.")?;
@@ -814,10 +820,12 @@ impl Request {
             }
         }
         self.apply_preset(track, 0, commands)?;
-        let removed = commands
+        // Only a built-in instrument keeps what points at the one before it.
+        let clears = !commands
             .iter()
-            .any(|command| matches!(command, Command::RemoveDevice { .. }));
-        if replacement.map_or(activation || special, |ask| ask && removed) && !empty {
+            .any(|command| matches!(command, Command::ReplaceBuiltinInstrument { .. }));
+        let custom = self.source.builtin() == Some(20);
+        if replacement.map_or(activation || special || custom, |ask| ask && clears) && !empty {
             let preview = session
                 .preview(self.stamp, commands)
                 .map_err(|error| error.to_string())?;
@@ -826,7 +834,10 @@ impl Request {
             let before = session.document().manifest();
             let mut tracks = before["tracks"].clone();
             tracks[index]["instrument"] = after["tracks"][index]["instrument"].clone();
-            if tracks != after["tracks"] || before["master"] != after["master"] {
+            if tracks != after["tracks"]
+                || before["master"] != after["master"]
+                || session.document().midi_map_rows() != preview.document().midi_map_rows()
+            {
                 *confirmation = Some(
                     "Replace the current instrument and clear its incompatible routing or automation?",
                 );
@@ -910,6 +921,15 @@ impl Request {
                 None => (36..52).find(free).ok_or("All 16 drum pads are used."),
             }
         };
+        // Any instrument that lands on a filled pad replaces the whole pad (RackCardView.Drum.cs:802-815).
+        let mut replace_pad = |index: usize| {
+            let trigger = rack.chains[index].trigger;
+            if !(36..100).contains(&trigger) {
+                return Err("Drop onto a pad in banks C1 to C4.");
+            }
+            *confirmation = Some("Replace this drum pad, including its effects and mappings?");
+            Ok(trigger as u8)
+        };
         if let Source::Plugin(stage, plugin_id, _) = self.source {
             if let RackPlacement::Chain(index) = target.placement
                 && index >= rack.chains.len()
@@ -935,14 +955,9 @@ impl Request {
             let (chain, note) = match (target.kind, target.placement) {
                 (RackKind::Drum, RackPlacement::NewChain { pad }) => (next, Some(free_pad(pad)?)),
                 (RackKind::Drum, RackPlacement::Chain(index)) => {
-                    let trigger = rack.chains[index].trigger;
-                    if !(36..100).contains(&trigger) {
-                        return Err("Drop onto a pad in banks C1 to C4.".into());
-                    }
-                    *confirmation =
-                        Some("Replace this drum pad, including its effects and mappings?");
+                    let note = replace_pad(index)?;
                     push(RackEdit::RemoveChain { chain: index });
-                    (next - 1, Some(trigger as u8))
+                    (next - 1, Some(note))
                 }
                 _ => (next, None),
             };
@@ -971,19 +986,29 @@ impl Request {
                 }
                 (chain, 0)
             }
+            RackPlacement::Chain(chain)
+                if instrument
+                    && target.kind == RackKind::Drum
+                    && !self.source.is_preset()
+                    && chain < rack.chains.len() =>
+            {
+                let note = replace_pad(chain)?;
+                let last = rack.chains.len() - 1;
+                push(RackEdit::RemoveChain { chain });
+                push(RackEdit::AddChain {
+                    instrument_kind: Some(builtin),
+                });
+                push(RackEdit::SetChainTrigger { chain: last, note });
+                (last, 0)
+            }
             RackPlacement::Chain(chain) => {
                 let current = rack
                     .chains
                     .get(chain)
                     .ok_or("The rack chain no longer exists.")?;
                 if instrument {
-                    if !current.instrument.plugin_id.is_empty()
-                        || current.instrument.kind == 20
-                        || current.instrument.payload.rack().is_some()
-                    {
-                        return Err("Use a new chain to keep the current rack, hosted or Custom instrument.".into());
-                    }
-                    let clear_mappings = current.instrument.kind != builtin
+                    let clear_mappings = (current.instrument.kind != builtin
+                        || current.instrument.payload.rack().is_some())
                         && rack
                             .mappings
                             .iter()
@@ -996,7 +1021,10 @@ impl Request {
                             chain,
                             instrument_kind: -1,
                         });
-                    } else if current.instrument.kind >= 0 || current.sampler.is_some() {
+                    } else if current.instrument.kind >= 0
+                        || !current.instrument.plugin_id.is_empty()
+                        || current.sampler.is_some()
+                    {
                         *confirmation = Some("Replace the instrument on this rack chain?");
                     }
                     let same_preset_kind =
@@ -1314,6 +1342,8 @@ pub(crate) fn highlight(ui: &Ui, rect: Rect, insert_at: Option<f32>) {
     }
 }
 
+#[cfg(test)]
+mod chain_tests;
 #[cfg(test)]
 mod grain_tests;
 #[cfg(test)]

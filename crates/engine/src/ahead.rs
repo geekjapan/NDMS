@@ -1147,6 +1147,9 @@ impl Worker {
         while offset < frames {
             // The callback's blocks begin here. A loop's end can cut the last one.
             let end = offset + callback.min(frames - offset);
+            if let Some(midi) = &mut self.midi {
+                midi.restart_segments();
+            }
             while offset < end {
                 let segment = end - offset;
                 let mut span = segment.min(MIX_FRAMES);
@@ -1160,8 +1163,12 @@ impl Worker {
                     *left -= span;
                 }
                 self.effects.begin_segment(start, segment, control);
+                let call = self.effects.track_segment();
                 if let TrackSource::Instrument(source) = &mut self.tracks[track] {
-                    source.segment = self.effects.track_segment();
+                    source.segment = call;
+                }
+                if let Some(midi) = &mut self.midi {
+                    midi.begin_segment(start, call.end);
                 }
                 let output = &mut self.pcm[offset..offset + span];
                 let song = Song {
@@ -1203,6 +1210,9 @@ impl Worker {
                 }
                 offset += span;
                 start += span as u64;
+                if let Some(midi) = &mut self.midi {
+                    midi.finish_segments(start, &self.tempo, self.rate);
+                }
             }
         }
         self.exchange(track, strip);
@@ -1261,7 +1271,10 @@ impl Renderer {
                 TrackSource::Instrument(source) => {
                     source.renders_ahead()
                         && self.midi.as_ref().is_some_and(|midi| {
-                            !midi.is_receiver(track) && !midi.feeds(track, |_| true)
+                            !midi.is_receiver(track)
+                                && !midi.feeds(track, |_| true)
+                                && !midi.timeline.has_moves(track)
+                                && !midi.timeline.has_lanes(track)
                         })
                 }
                 // Clips alone only need the page cache.

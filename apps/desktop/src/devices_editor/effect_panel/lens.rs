@@ -2,6 +2,7 @@
 // Lens views follow Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Painter, Pos2, Rect, Stroke, Ui};
 
 use super::{
@@ -63,7 +64,10 @@ pub(super) fn show_at_height(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
             controls.toggle(ui, panel, 11, "Peak hold");
             if on(panel, 11)
                 && ui
-                    .add_enabled(panel.observer.is_some(), egui::Button::new("Reset peak"))
+                    .add_enabled(
+                        panel.observer.is_some(),
+                        egui::Button::new(loc("Reset peak")),
+                    )
                     .clicked()
             {
                 panel.device_action(1, 0, 0.);

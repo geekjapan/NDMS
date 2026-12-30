@@ -3,7 +3,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 mod menu;
-pub(in crate::midi_monitor) use menu::{controller_menu, target_item, target_menu};
+pub(in crate::midi_monitor) use menu::{
+    controller_menu, has_knob_menu, knob_menu, target_item, target_menu,
+};
 
 use ndms_session::{ControllerOverride as Change, ControllerTarget as Target};
 
@@ -12,7 +14,10 @@ use crate::midi_monitor::cue_learn::Transport;
 use crate::midi_monitor::mapping;
 use crate::midi_monitor::mapping::MappingRange;
 use crate::midi_monitor::profiles::{Address, ProfileInput, Target as Key};
-use ndms_session::{DeviceId, LaunchSource, SongMidiMapping, SongMidiTarget};
+use ndms_session::{
+    ChildMidiTarget, DeviceId, DeviceKind, LaunchSource, MidiProgram, SongMidiMapping,
+    SongMidiTarget,
+};
 
 mod phone;
 
@@ -127,6 +132,24 @@ pub(in crate::midi_monitor) fn mapping_label(
                 )
             })
             .unwrap_or_else(|| name.to_owned()),
+        SongMidiTarget::Child { device, target }
+        | SongMidiTarget::ChildProgram { device, target, .. } => {
+            let track = session
+                .song_midi_place(device)
+                .and_then(|(track, _)| track_name(session, track));
+            let place = place(target);
+            format!("{} · {place} · {name}", track.unwrap_or_default())
+        }
+        SongMidiTarget::Plugin { device, .. } => {
+            let place = session.song_midi_place(device);
+            let (track, stage) = place.unzip();
+            let track = track.and_then(|track| track_name(session, track));
+            let place = match stage {
+                Some(DeviceKind::Instrument) => "Plug-in instrument",
+                _ => "Plug-in effect",
+            };
+            format!("{} · {place} · {name}", track.unwrap_or_default())
+        }
     }
 }
 
@@ -268,13 +291,14 @@ impl Song {
             .collect();
         let previous = std::mem::take(&mut self.routes);
         if let Some(session) = session {
+            let mut racks = device::SongRacks::default();
             for row in &self.learned {
                 let m = row.mapping;
                 if matches!(m.source, LaunchSource::Phone { .. }) {
                     continue;
                 }
                 let routes = self.routes.entry(m.source).or_default();
-                let Some(target) = resolve(row, session) else {
+                let Some(target) = resolve(row, session, &mut racks) else {
                     continue;
                 };
                 if routes.iter().any(|(t, _)| *t == target) {
@@ -549,12 +573,13 @@ impl Song {
         session: &ProjectSession,
         source: LaunchSource,
         target: LearnTarget,
+        surface: Option<&hosted::Surfaces<'_>>,
     ) -> Result<Command, &'static str> {
         let button = match target {
             LearnTarget::Transport(button) => Some(button),
             _ => None,
         };
-        let command = bind(session, source, target)?;
+        let command = bind(session, source, target, surface)?;
         self.own_transport
             .extend(button.map(|button| (source, button)));
         Ok(command)
@@ -590,7 +615,11 @@ fn mixer_target(target: Target) -> Option<LearnTarget> {
     })
 }
 
-fn resolve(row: &SongMidiMapping, session: &ProjectSession) -> Option<LearnTarget> {
+fn resolve(
+    row: &SongMidiMapping,
+    session: &ProjectSession,
+    racks: &mut device::SongRacks,
+) -> Option<LearnTarget> {
     match row.target {
         SongMidiTarget::Mixer(t) => mixer_target(t),
         SongMidiTarget::Device {
@@ -604,6 +633,66 @@ fn resolve(row: &SongMidiMapping, session: &ProjectSession) -> Option<LearnTarge
             custom,
             row.parameter_id.as_deref(),
         )?)),
+        SongMidiTarget::Child { device, target } => Some(LearnTarget::Device(
+            device::Target::from_song_child(session, device, target, racks)?,
+        )),
+        SongMidiTarget::ChildProgram {
+            device,
+            target,
+            program: MidiProgram::Custom(saved),
+        } => Some(LearnTarget::Device(device::Target::from_song_custom(
+            session, device, target, saved,
+        )?)),
+        SongMidiTarget::ChildProgram {
+            device,
+            target,
+            program: MidiProgram::Plugin(plugin),
+        } => {
+            let (ChildMidiTarget::Effect { parameter, .. }
+            | ChildMidiTarget::Instrument { parameter, .. }) = target
+            else {
+                return None;
+            };
+            let target = Some(target);
+            let target =
+                device::Target::from_song_plugin(session, device, target, parameter, plugin)?;
+            Some(LearnTarget::Hosted(target, row.name.clone()))
+        }
+        SongMidiTarget::Plugin {
+            device,
+            parameter,
+            plugin,
+        } => {
+            let target =
+                device::Target::from_song_plugin(session, device, None, parameter, plugin)?;
+            Some(LearnTarget::Hosted(target, row.name.clone()))
+        }
+    }
+}
+
+/// Where a rack control sits, counted from one as on the rack.
+fn place(target: ChildMidiTarget) -> String {
+    let chain = |outer: Option<usize>, chain: usize| match outer {
+        Some(outer) => format!("Chain {} · Pad {}", outer + 1, chain + 1),
+        None => format!("Chain {}", chain + 1),
+    };
+    match target {
+        ChildMidiTarget::RackVolume | ChildMidiTarget::Macro { .. } => "Rack".into(),
+        ChildMidiTarget::ChainGain { chain: index } => format!("Rack · {}", chain(None, index)),
+        ChildMidiTarget::Effect {
+            outer,
+            chain: index,
+            slot,
+            ..
+        } => format!("Rack · {} · Effect {}", chain(outer, index), slot + 1),
+        ChildMidiTarget::Instrument {
+            outer,
+            chain: index,
+            ..
+        } => format!("Rack · {} · Instrument", chain(outer, index)),
+        ChildMidiTarget::VoiceEffect { voice, slot, .. } => {
+            format!("Rhythm · Voice {} · Effect {}", voice + 1, slot + 1)
+        }
     }
 }
 
@@ -611,8 +700,9 @@ pub(super) fn bind(
     session: &ProjectSession,
     source: LaunchSource,
     target: LearnTarget,
+    surface: Option<&hosted::Surfaces<'_>>,
 ) -> Result<Command, &'static str> {
-    let (target, name) = song_target(session, target)?;
+    let (target, name) = song_target(session, target, surface)?;
     Ok(Command::SetSongMidiMapping {
         target,
         mapping: Some(LaunchMapping::new(source)),
@@ -623,6 +713,7 @@ pub(super) fn bind(
 fn song_target(
     session: &ProjectSession,
     target: LearnTarget,
+    surfaces: Option<&hosted::Surfaces<'_>>,
 ) -> Result<(SongMidiTarget, String), &'static str> {
     Ok(match target {
         LearnTarget::Fixed(track, param) if session.track_index(track).is_some() => (
@@ -647,7 +738,18 @@ fn song_target(
         ),
         LearnTarget::Device(d) => d
             .song_target(session)
-            .ok_or("Select an available built-in or Custom device parameter.")?,
+            .ok_or("Select an available built-in or Custom device parameter. Use a rack macro for a MIDI effect in an Instrument Rack.")?,
+        LearnTarget::Hosted(target, name) => {
+            let saved = surfaces.and_then(|surfaces| {
+                let (address, parameter) = target.hosted_parameter(session, surfaces, &name)?;
+                let surface = surfaces.iter().find(|s| s.device == address.device)?;
+                let mut listed = surface.info.parameters.iter();
+                let position = listed.position(|p| p.id == address.parameter)?;
+                let target = target.song_plugin(session, position)?;
+                Some((target, parameter.name.clone()))
+            });
+            saved.ok_or("The plug-in parameter is no longer available for MIDI Learn.")?
+        }
         _ => return Err("Select a fixed track, Cue level, transport button or device parameter."),
     })
 }
@@ -666,7 +768,7 @@ impl Controller {
             egui::Checkbox::new(&mut self.song.learn, "Save MIDI Learn in song"),
         );
         if learn
-            .on_hover_text("Save fixed mixer, Cue, transport and built-in or Custom device controls with the song. Use a MIDI CC or note or a gamepad control, or grant a phone Control access in Remote.")
+            .on_hover_text("Save fixed mixer, Cue, transport, rack and device controls with the song. A plug-in follows the control while its editor is open. Use a MIDI CC or note or a gamepad control, or grant a phone Control access in Remote.")
             .changed()
         {
             self.pending = None;

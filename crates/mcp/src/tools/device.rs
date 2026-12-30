@@ -541,6 +541,8 @@ pub struct ScriptDeviceParameters {
     identity: Value,
     parameters: Vec<Value>,
     profiled: bool,
+    /// The setters in units. A snapshot has no meters, so its state stays raw.
+    units: Option<&'static effects::Profile>,
 }
 
 impl ScriptDeviceParameters {
@@ -561,18 +563,32 @@ impl ScriptDeviceParameters {
         if profiled {
             eq3::identify(&mut identity);
         }
+        let units = effects::find(kind, code);
+        if let Some(profile) = units {
+            profile.identify(&mut identity);
+        }
         Ok(Self {
             identity,
             parameters,
             profiled,
+            units,
         })
     }
 
     pub fn describe(self, offset: usize, limit: usize) -> Result<Value, String> {
         let count = self.parameters.len();
         let parameters = page_parameters(self.parameters, offset, limit)?;
+        let profile = match self.units {
+            Some(profile) => {
+                let mut profile = profile.describe();
+                profile["parts"] = json!([]);
+                profile["readouts"] = json!([]);
+                profile
+            }
+            None => json!(self.profiled.then(eq3::profile)),
+        };
         Ok(json!({
-            "identity":self.identity,"profile":self.profiled.then(eq3::profile),"parameterCount":count,
+            "identity":self.identity,"profile":profile,"parameterCount":count,
             "parameters":parameters,"skill":skill(&self.identity),
             "notes":["Raw built-in parameters"]
         }))
@@ -596,6 +612,9 @@ impl ScriptDeviceParameters {
     }
 
     pub fn parse(&self, values: &Value, raw: &Value) -> Result<Vec<(usize, f64)>, String> {
+        if let Some(profile) = self.units.filter(|_| !values.is_null()) {
+            return profile.parameter_changes(&self.parameters, values, raw);
+        }
         parameter_changes(self.profiled, &self.parameters, values, raw)
     }
 }
@@ -826,7 +845,9 @@ fn rack_queries(
     let Some((_, rack)) = find_rack(session, args)? else {
         return Ok(view.format(None));
     };
-    let mut result = view.format(Some(&RackLayout::from(&rack)));
+    let mut layout = RackLayout::from(&rack);
+    layout.hide_local_names(session.document().manifest());
+    let mut result = view.format(Some(&layout));
     if matches!(view, RackLayoutView::Instrument)
         && let Some(catalog) = host.plugin_catalog(session)
     {
@@ -1145,7 +1166,7 @@ pub(super) fn query(
 pub struct DeviceParameterEdit {
     commands: Vec<Command>,
     preview: EditPreview,
-    restart: Option<TrackId>,
+    restart: Option<(TrackId, Option<usize>)>,
 }
 
 impl DeviceParameterEdit {
@@ -1156,11 +1177,12 @@ impl DeviceParameterEdit {
         recording_beat: Option<f64>,
         lane_owned: impl FnMut(AutomationTarget) -> bool,
     ) -> Result<(), String> {
-        self.commit_with_playback(session, recording_beat, lane_owned, |_, _| (None, None))
+        self.commit_with_playback(session, recording_beat, lane_owned, |_, _, _| (None, None))
     }
 
-    /// Resolve the current Pendulum queue and pulse end at commit time. An idle
-    /// project has no running phases to restart, so it needs no pending action.
+    /// Resolve the queue and pulse end of a track's current Pendulum, or of the one in a chain
+    /// of its rack, at commit time. An idle project has no running phases to restart, so it
+    /// needs no pending action.
     pub fn commit_with_playback(
         self,
         session: &mut ProjectSession,
@@ -1169,6 +1191,7 @@ impl DeviceParameterEdit {
         playback: impl FnOnce(
             &ProjectSession,
             TrackId,
+            Option<usize>,
         ) -> (Option<ndms_effects::ActionSender>, Option<f64>),
     ) -> Result<(), String> {
         if self.preview.stamp() != session.stamp() {
@@ -1178,7 +1201,7 @@ impl DeviceParameterEdit {
         }
         let (sender, reset_end) = self
             .restart
-            .map(|track| playback(session, track))
+            .map(|(track, chain)| playback(session, track, chain))
             .unwrap_or_default();
         let mut writes = Vec::new();
         for command in self.commands {
@@ -1262,9 +1285,14 @@ pub(crate) fn edit_parameters(
     {
         return Err("This device interface requires raw parameter edits".into());
     }
+    let mut pendulum_chain = None;
     let parameters = if let Some(address) = target.address.rack {
         let rack = session.rack_state(target.id).map_err(session_error)?;
-        rack_parameters(rack_child(&rack, address)?, address)?
+        let child = rack_child(&rack, address)?;
+        if address.kind == DeviceKind::Instrument && child.kind == pendulum::KIND {
+            pendulum_chain = Some(address.chain);
+        }
+        rack_parameters(child, address)?
     } else {
         target.parameters(session.document())?
     };
@@ -1313,8 +1341,10 @@ pub(crate) fn edit_parameters(
             }
             _ => parameter_changes(target.has_eq3_profile(), &parameters, values, raw)?,
         };
-        if profile == Some(Profile::Pendulum) && pendulum::take_restart(&mut changes) {
-            restart = Some(target.address.track);
+        if (profile == Some(Profile::Pendulum) || pendulum_chain.is_some())
+            && pendulum::take_restart(&mut changes)
+        {
+            restart = Some((target.address.track, pendulum_chain));
         }
         changes
             .into_iter()
@@ -1421,6 +1451,17 @@ pub(super) fn edit(
     if name == "set_instrument_sidechain" {
         return instrument_sidechain_edit(args, session, stamp);
     }
+    let (commands, result) = commands(name, args, session)?;
+    session.apply(stamp, &commands).map_err(session_error)?;
+    Ok(result)
+}
+
+/// The commands behind an edit of a device chain, with what the tool returns for them.
+pub(super) fn commands(
+    name: &str,
+    args: &Value,
+    session: &ProjectSession,
+) -> Result<(Vec<Command>, Value), String> {
     let track = super::track_id(args)?;
     if track == TrackId::MASTER
         && !matches!(
@@ -1450,7 +1491,7 @@ pub(super) fn edit(
         }
         Ok(id)
     };
-    let (commands, result) = match name {
+    Ok(match name {
         "add_device" | "add_midi_fx" | "set_track_instrument" => {
             let builtin_kind = args["kind"]
                 .as_i64()
@@ -1543,9 +1584,7 @@ pub(super) fn edit(
             )
         }
         _ => return Err("Unsupported device edit".into()),
-    };
-    session.apply(stamp, &commands).map_err(session_error)?;
-    Ok(result)
+    })
 }
 
 fn sidechain_device<'a>(
@@ -1728,11 +1767,18 @@ const RHYTHM_PART_NAMES: [&str; 8] = [
     "8 Perc",
 ];
 
-fn rack_chain_name(chain: &ndms_racks::Chain) -> &str {
+fn rack_chain_name(session: &ProjectSession, chain: &ndms_racks::Chain) -> String {
     if chain.name.is_empty() {
-        name_for(DeviceKind::Instrument, chain.instrument.kind).unwrap_or_default()
+        name_for(DeviceKind::Instrument, chain.instrument.kind)
+            .unwrap_or_default()
+            .to_owned()
     } else {
-        &chain.name
+        ndms_session::rack_layout::shared_label(
+            session.document().manifest(),
+            &chain.name,
+            chain.trigger,
+        )
+        .unwrap_or_else(|| chain.name.clone())
     }
 }
 
@@ -1750,7 +1796,7 @@ fn source_part_name(
         .ok()?;
     rack.chains
         .get(part)
-        .map(|chain| rack_chain_name(chain).to_owned())
+        .map(|chain| rack_chain_name(session, chain))
 }
 
 fn list_sidechain_sources(session: &ProjectSession) -> Result<Value, String> {
@@ -1785,9 +1831,9 @@ fn list_sidechain_sources(session: &ProjectSession) -> Result<Value, String> {
                     let rack = session.rack_state(device).map_err(session_error)?;
                     rack.chains
                         .iter()
-                        .map(rack_chain_name)
+                        .map(|chain| rack_chain_name(session, chain))
                         .enumerate()
-                        .map(part)
+                        .map(|(index, name)| part((index, &name)))
                         .collect()
                 }
                 _ => vec![],
@@ -1895,10 +1941,25 @@ fn device_sidechain_tool_updates_part_tap_and_gain_atomically() {
     manifest["tracks"] = json!([
         {"type":0,"devices":[{"builtinKind":1,"sidechainMix":0.5},{"builtinKind":10}]},
         {"type":1,"name":"Rhythm","instrument":{"kind":12}},
+        {"type":1,"name":"Silent","instrument":{"kind":12,"bypassed":true}},
+        {"type":1,"name":"Frozen","instrument":{"kind":12},"frozenState":"synthetic"},
     ]);
     let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
     let target = session.track_id(0).unwrap();
     let source = session.track_id(1).unwrap();
+    // Parts that do not play now are still keys (EngineDeviceSidechain.cpp:51-61, F2249).
+    for (index, name) in [(2, "Silent · 1 Kick"), (3, "Frozen · 1 Kick")] {
+        let args = json!({"trackId":target,"deviceIndex":0,"sourcePart":0,
+            "sourceTrackId":session.track_id(index).unwrap()});
+        let stamp = session.stamp();
+        sidechain_edit(&args, &mut session, stamp, None).unwrap();
+        let read = sidechain_read(&args, &session, None).unwrap();
+        assert_eq!(
+            (&read["sourceName"], &read["sourcePart"]),
+            (&json!(name), &json!(0))
+        );
+        session.undo(session.stamp()).unwrap();
+    }
     let mut args = json!({"trackId":target,"deviceIndex":0,"sourceTrackId":source,
         "sourcePart":2,"tapPre":true,"gainDb":30.0});
     let stamp = session.stamp();

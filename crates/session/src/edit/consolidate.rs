@@ -21,6 +21,7 @@ const MAX_EVENTS: usize = 1_048_576;
 struct Source<'a> {
     index: usize,
     clip: &'a Value,
+    active: bool,
     start: f64,
     end: f64,
     loop_timing: Option<LoopTiming>,
@@ -30,6 +31,44 @@ struct LoopTiming {
     begin: f64,
     period: f64,
     offset: f64,
+}
+
+/// One pass of the source: it plays from `source` at `begin` to `end` beats into the clip.
+struct Pass {
+    begin: f64,
+    end: f64,
+    source: f64,
+}
+
+impl LoopTiming {
+    /// The pass containing `beat`. This is Nota's `ClipLoopRegion::occurrence`, to the last digit.
+    fn pass(&self, duration: f64, beat: f64) -> Option<Pass> {
+        if beat >= duration {
+            return None;
+        }
+        let phase = self.offset.rem_euclid(self.period);
+        let first_end = self.period - phase;
+        if beat < first_end {
+            return Some(Pass {
+                begin: 0.,
+                end: duration.min(first_end),
+                source: self.begin + phase,
+            });
+        }
+        let index = ((beat - first_end) / self.period).floor();
+        let at = |index: f64| index.mul_add(self.period, first_end);
+        let (mut begin, mut end) = (at(index), at(index + 1.));
+        if begin > beat {
+            (begin, end) = (at(index - 1.), begin);
+        } else if end <= beat {
+            (begin, end) = (end, at(index + 2.));
+        }
+        (begin <= beat && beat < end).then(|| Pass {
+            begin,
+            end: duration.min(end),
+            source: self.begin,
+        })
+    }
 }
 
 pub(super) fn apply(
@@ -63,15 +102,12 @@ pub(super) fn apply(
             validate_span(clip_start, length)?;
             let clip_end = clip_start + length;
             if clip_end > start + EDGE && clip_start < end - EDGE {
-                if !clip["active"]
-                    .as_bool()
-                    .ok_or(SessionError::MalformedField("clip.active"))?
-                {
-                    continue;
-                }
                 sources.push(Source {
                     index,
                     clip,
+                    active: clip["active"]
+                        .as_bool()
+                        .ok_or(SessionError::MalformedField("clip.active"))?,
                     start: clip_start,
                     end: clip_end,
                     loop_timing: loop_timing(clip)?,
@@ -119,24 +155,19 @@ fn merge(
     start: f64,
     end: f64,
 ) -> Result<Value, SessionError> {
-    let extra = extensions(sources[0].clip)?;
+    // A deactivated clip is cut and can give its name, but it adds no sound (ClipRangeOps.cpp:517-541).
+    let audible = || sources.iter().filter(|source| source.active);
+    let extra = extensions(audible().next().unwrap_or(&sources[0]).clip)?;
     let mut name = None;
     let mut notes = Vec::new();
     let mut events = Vec::new();
     let mut controllers = ControllerMerge::default();
     let mut volume = Vec::new();
     let mut cursor = start;
-    let has_volume = sources
-        .iter()
-        .any(|source| !items(&source.clip["volumeEnvelope"]).is_empty());
+    let has_volume = audible().any(|source| !items(&source.clip["volumeEnvelope"]).is_empty());
     let unity = |at: f64| json!({"beat":at-start,"value":1.});
     for source in sources {
         let clip = source.clip;
-        if extensions(clip)? != extra {
-            return Err(SessionError::InvalidEdit(
-                "MIDI consolidation would lose differing clip metadata",
-            ));
-        }
         if let Some(value) = clip.get("name").filter(|value| !value.is_null()) {
             let value = value
                 .as_str()
@@ -144,6 +175,14 @@ fn merge(
             if name.is_none() && !value.is_empty() {
                 name = Some(value);
             }
+        }
+        if !source.active {
+            continue;
+        }
+        if extensions(clip)? != extra {
+            return Err(SessionError::InvalidEdit(
+                "MIDI consolidation would lose differing clip metadata",
+            ));
         }
         if let Some(group) = source_id(clip)?
             && edit
@@ -167,7 +206,7 @@ fn merge(
         }
         let a = source.start.max(start);
         let b = source.end.min(end);
-        controllers.append(clip, a - source.start, b - source.start, a - start)?;
+        controllers.append(clip, source.start, start, a..b)?;
         let envelope = ClipEnvelope::read(clip, "volumeEnvelope")?;
         let volume_start = a.max(cursor);
         if has_volume && b > volume_start {
@@ -295,24 +334,16 @@ fn append_occurrences(
 ) -> Result<(), SessionError> {
     let notes = rows(source.clip, "notes")?;
     let discrete = rows(source.clip, "events")?;
-    let length = source.end - source.start;
-    let range_start = (start - source.start).max(0.);
-    let range_end = (end - source.start).min(length);
+    let length = number(source.clip, "lengthBeats", Some(0.))?;
+    let clip_end = source.end.min(end);
+    let range_end = clip_end - source.start;
     let has_left = source.start < start;
     let has_right = source.end > end;
-    let (begin, period, phase) = source
-        .loop_timing
-        .as_ref()
-        .map_or((0., length, 0.), |timing| {
-            (
-                timing.begin,
-                timing.period,
-                timing.offset.rem_euclid(timing.period),
-            )
-        });
-    let occurrences = ((range_end + phase) / period).ceil();
-    let first = (((range_start + phase) / period).floor() as usize).saturating_sub(1);
-    if (occurrences - first as f64) * (notes.len() + discrete.len()) as f64 > MAX_EVENTS as f64 {
+    let mut cursor = (start - source.start).max(0.);
+    let passes = source.loop_timing.as_ref().map_or(1., |timing| {
+        ((range_end - cursor) / timing.period).ceil() + 1.
+    });
+    if passes * (notes.len() + discrete.len()) as f64 > MAX_EVENTS as f64 {
         return Err(SessionError::InvalidEdit(
             "MIDI consolidation exceeds event limit",
         ));
@@ -359,23 +390,25 @@ fn append_occurrences(
         timings.push((onset, duration, scaled));
         seen.push(retained(onset));
     }
-    for occurrence in first..occurrences as usize {
-        let (offset, local, available) = if occurrence == 0 {
-            (phase, 0., period - phase)
-        } else {
-            (
-                0.,
-                (occurrence - 1) as f64 * period + period - phase,
-                period,
-            )
+    while cursor < range_end {
+        let pass = match &source.loop_timing {
+            Some(timing) => timing.pass(length, cursor),
+            None => Some(Pass {
+                begin: 0.,
+                end: length,
+                source: 0.,
+            }),
         };
-        if local >= range_end {
-            break;
-        }
-        let low = begin + offset;
-        let high = low + (range_end - local).min(available);
+        let Some(pass) = pass else { break };
+        cursor = pass.end;
+        // The order of these sums decides the last digit, which playback rounds down to a frame.
+        let origin = source.start + pass.begin - pass.source;
+        let source_end = pass.source + (pass.end - pass.begin);
+        let pass_end = clip_end.min(source.start + pass.end);
+        let low = pass.source;
+        let high = low + (pass.end.min(range_end) - pass.begin);
         for (event, onset, kept) in &mut timed_events {
-            let beat = source.start + local + (*onset - low);
+            let beat = source.start + pass.begin + (*onset - low);
             if !(low..=high).contains(onset)
                 || beat < start
                 || beat > end
@@ -395,9 +428,17 @@ fn append_occurrences(
         }
         for (index, (note, &(onset, duration, scaled))) in notes.iter().zip(&timings).enumerate() {
             let left = onset.max(low);
-            let right = (onset + duration).min(high);
-            let beat = (source.start + local) + (left - low);
-            if right <= left || !(start..end).contains(&beat) {
+            let beat = origin + left;
+            let duration = (origin + onset + duration).min(pass_end) - beat;
+            // A repeat may round to just before the range, or to just before a cut whose other
+            // side repeats it again.
+            let edge = if source.loop_timing.is_some() {
+                EDGE
+            } else {
+                0.
+            };
+            let last = if has_right { end - edge } else { end };
+            if onset >= source_end || duration <= 0. || beat < start - edge || beat >= last {
                 continue;
             }
             if left > onset
@@ -410,9 +451,8 @@ fn append_occurrences(
                 ));
             }
             let mut moved = note.clone();
-            let duration = right - left;
             validate_note_expression_length(note, duration)?;
-            set_number(&mut moved, "start", beat - start, 0.)?;
+            set_number(&mut moved, "start", (beat - start).max(0.), 0.)?;
             set_number(&mut moved, "length", duration, 0.)?;
             if let Some(value) = scaled {
                 set_number(&mut moved, "velocity", value, 1.)?;
@@ -424,6 +464,9 @@ fn append_occurrences(
             }
             output.push(moved);
             seen[index] = true;
+        }
+        if source.loop_timing.is_none() {
+            break;
         }
     }
     if seen.iter().any(|played| !played) || timed_events.iter().any(|(_, _, kept)| !kept) {

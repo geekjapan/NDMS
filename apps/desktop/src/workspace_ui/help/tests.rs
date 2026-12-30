@@ -219,6 +219,40 @@ fn f1982_help_about_shows_versions_and_keyboard_opens_attributions() {
     assert_eq!(tree(&closed).focus, help);
 }
 
+/// AboutWindow.cs 69-140.
+#[test]
+fn f1982_about_copies_both_versions_at_once() {
+    let mut view = DesktopView::new(Language::English, vec2(480.0, 300.0));
+    let (_, about) = view.open_help_item("Help", "About NDMS");
+    let copy = control(&about, "Copy versions");
+    let mut run = |time: f64, events| {
+        let ctx = view.ctx.clone();
+        let app = &mut view.app;
+        ctx.run(
+            RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, view.size)),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = Vec::new();
+                app.draw(ctx, &mut actions);
+                assert!(actions.is_empty());
+            },
+        )
+    };
+    let copied = run(100.0, vec![access(copy, AccessAction::Click)]);
+    assert_eq!(
+        copied.platform_output.commands,
+        [egui::OutputCommand::CopyText(format!(
+            "NDMS {VERSION} · Engine {VERSION}"
+        ))]
+    );
+    assert_eq!(control(&run(101.7, vec![]), "Copied"), copy);
+    assert_eq!(control(&run(101.9, vec![]), "Copy versions"), copy);
+}
+
 #[derive(Default)]
 struct MemoryStorage(BTreeMap<String, String>);
 
@@ -772,4 +806,45 @@ mod update_flow {
             assert!(!root.path().join("restarted").exists());
         }
     }
+}
+
+#[test]
+fn f1972_audio_settings_opens_the_audio_page_of_the_settings() {
+    let mut view = DesktopView::new(Language::English, vec2(1200.0, 800.0));
+    let ctx = view.ctx.clone();
+    view.app.dispatch(crate::Action::AudioSettings, &ctx);
+    assert!(view.app.settings.is_open());
+    view.frame(vec![]);
+    let page = view.frame(vec![]);
+    assert!(text(&page, "Stream arrangement WAVs from disk").is_some());
+    assert!(!view.app.devices.visible);
+}
+
+/// MainWindowViewModel.cs 213-223: no timer clears the text.
+#[test]
+fn f1977_a_dropout_text_stays_until_the_next_status_text() {
+    const DROPOUT: &str = "Audio dropout #1 detected.";
+    let mut view = DesktopView::new(Language::English, vec2(1200.0, 800.0));
+    let shown = |view: &mut DesktopView, time: f64, message: &str| {
+        let ctx = view.ctx.clone();
+        let output = ctx.run(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, view.size)),
+                ..Default::default()
+            },
+            |ctx| view.app.draw(ctx, &mut Vec::new()),
+        );
+        text(&output, message).is_some()
+    };
+    view.app.report_dropout(DROPOUT.into());
+    for time in [1.0, 3.9, 60.0] {
+        assert!(shown(&mut view, time, DROPOUT), "{time}");
+    }
+    view.app.status("Saved");
+    assert!(shown(&mut view, 61.0, "Saved"));
+    assert!(!shown(&mut view, 62.0, DROPOUT));
+    view.app.error("Saving failed", "disk full");
+    view.app.report_dropout(DROPOUT.into());
+    assert!(!shown(&mut view, 63.0, DROPOUT), "an error stays");
 }

@@ -3,7 +3,7 @@
 use crate::settings::loc;
 use eframe::egui::{self, Context};
 use ndms_mcp::{HostAction, HostRequest, HostRequestError, McpServer};
-use ndms_session::ProjectSession;
+use ndms_session::{ProjectSession, TrackId};
 
 use crate::browser::BrowserState;
 
@@ -114,9 +114,13 @@ impl PresetGrants {
             ndms_session::DeviceKind::Audio => format!("Audio effect {}", save.index + 1),
             ndms_session::DeviceKind::Midi => format!("MIDI effect {}", save.index + 1),
         };
-        let track = session
-            .track_index(save.track)
-            .and_then(|index| session.document().manifest()["tracks"][index]["name"].as_str());
+        let track = if save.track == TrackId::MASTER {
+            Some("Master")
+        } else {
+            session
+                .track_index(save.track)
+                .and_then(|index| session.document().manifest()["tracks"][index]["name"].as_str())
+        };
         let response = egui::Modal::new("mcp-preset-approval".into()).show(ctx, |ui| {
             ui.heading(loc("Save this Browser preset?"));
             ui.label(&save.display_name);

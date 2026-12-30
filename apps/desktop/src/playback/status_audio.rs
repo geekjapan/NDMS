@@ -27,12 +27,34 @@ enum BufferOwner {
 pub(super) struct DropoutCounter {
     baseline: u64,
     reported: u64,
-    notice_until: f64,
+    carried: u64,
+    keep: bool,
 }
 
 impl DropoutCounter {
-    fn count(&self, total: u64) -> u64 {
-        total.saturating_sub(self.baseline)
+    pub(super) fn count(&self, total: u64) -> u64 {
+        self.carried + total.saturating_sub(self.baseline)
+    }
+
+    pub(super) fn carried(&self) -> u64 {
+        self.carried
+    }
+
+    pub(super) fn carry_across_project(&mut self, current: u64) {
+        self.carried = current;
+        self.baseline = 0;
+        self.reported = 0;
+        self.keep = true;
+    }
+
+    pub(super) fn on_stream_installed(&mut self) {
+        if !std::mem::take(&mut self.keep) {
+            *self = Self::default();
+        }
+    }
+
+    pub(super) fn clear_carry(&mut self) {
+        self.keep = false;
     }
 
     fn log_new(&mut self, total: u64) -> bool {
@@ -53,10 +75,10 @@ impl DropoutCounter {
 
 #[derive(Default)]
 pub(crate) struct AudioStatus {
-    rate: Option<u32>,
+    pub(crate) rate: Option<u32>,
     callback_frames: Option<u32>,
-    requested_frames: Option<u32>,
-    dropouts: u64,
+    pub(crate) requested_frames: Option<u32>,
+    pub(crate) dropouts: u64,
     owner: BufferOwner,
     can_change: bool,
 }
@@ -65,8 +87,13 @@ impl Playback {
     pub(crate) fn audio_status(&self) -> AudioStatus {
         let mut audio = AudioStatus {
             requested_frames: self.route.settings.buffer_frames,
+            owner: route_buffer_owner(&self.route),
+            can_change: !self.preparing,
             ..AudioStatus::default()
         };
+        if route_reports_dropouts(&self.route) {
+            audio.dropouts = self.dropouts.carried();
+        }
         let Some(output) = &self.output else {
             return audio;
         };
@@ -84,42 +111,41 @@ impl Playback {
         let reports_dropouts = output.asio().is_some();
         #[cfg(all(windows, not(target_pointer_width = "64")))]
         let reports_dropouts = false;
+        // Core Audio and ASIO report dropouts, PulseAudio and ALSA do not
+        // (IAudioOutputStream.h 30, CoreAudioDriver_mac.mm 266, AsioDriver_win.cpp 143).
         #[cfg(not(windows))]
-        let reports_dropouts = true;
+        let reports_dropouts = cfg!(target_os = "macos");
         if reports_dropouts {
             audio.dropouts = self.dropouts.count(output.xrun_count());
+        } else {
+            audio.dropouts = 0;
         }
         audio.owner = buffer_owner(output);
-        audio.can_change = !self.preparing;
         audio
     }
 
     pub(crate) fn reset_dropouts(&mut self) {
+        self.dropouts.carried = 0;
+        self.dropouts.keep = false;
         if let Some(output) = &self.output {
             let total = output.xrun_count();
             self.dropouts.log_new(total);
             self.dropouts.baseline = total;
-            self.dropouts.notice_until = 0.0;
         }
     }
 
+    /// The status text for a dropout that was not reported yet.
     pub(crate) fn dropout_notice(
         &mut self,
         audio: &AudioStatus,
-        ctx: &Context,
         language: Language,
     ) -> Option<String> {
         let count = audio.dropouts;
-        if count == 0 {
+        if count <= self.dropouts.carried {
             return None;
         }
-        let now = ctx.input(|input| input.time);
-        let total = self.dropouts.baseline + count;
-        if self.dropouts.log_new(total) {
-            self.dropouts.notice_until = now + 3.0;
-            ctx.request_repaint_after(Duration::from_secs(3));
-        }
-        (now < self.dropouts.notice_until).then(|| match language {
+        let total = self.dropouts.baseline + count.saturating_sub(self.dropouts.carried);
+        self.dropouts.log_new(total).then(|| match language {
             Language::English => format!("Audio dropout #{count} detected."),
             Language::Japanese => format!("音切れが {count} 件発生しました。"),
         })
@@ -140,16 +166,53 @@ impl Playback {
         {
             return Ok(());
         }
+        self.dropouts.clear_carry();
         let mut route = self.route.clone();
         route.set_buffer_frames(frames);
         let resume = self.playing.then_some(self.beat);
-        self.connect_at(ctx, session, route, resume, NativeConnection::ChangeBuffer)?;
-        self.preferred.buffer_frames = frames;
-        if let Some(beat) = resume.filter(|_| !self.preparing) {
-            self.start_playing(tempo, beat);
+        let live = self
+            .output
+            .as_ref()
+            .is_some_and(|output| !output.status().needs_reconnect && !output.config().is_silent());
+        if live {
+            self.connect_at(ctx, session, route, resume, NativeConnection::ChangeBuffer)?;
+            self.preferred.buffer_frames = frames;
+            if let Some(beat) = resume.filter(|_| !self.preparing) {
+                self.start_playing(tempo, beat);
+            }
+        } else {
+            // MainWindowViewModel.cs 334-347: save the chosen buffer first, then try opening.
+            self.preferred.buffer_frames = frames;
+            self.route.set_buffer_frames(frames);
+            self.open_shared_output(ctx, session, route, resume)?;
+            if let Some(beat) = resume.filter(|_| !self.preparing) {
+                self.start_playing(tempo, beat);
+            }
         }
         Ok(())
     }
+}
+
+fn route_buffer_owner(_route: &OutputRoute) -> BufferOwner {
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    {
+        if asio_id(&_route.settings).is_some() {
+            return BufferOwner::Driver;
+        }
+        if _route.mode.is_exclusive() {
+            return BufferOwner::Device;
+        }
+    }
+    BufferOwner::Settings
+}
+
+fn route_reports_dropouts(_route: &OutputRoute) -> bool {
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    return asio_id(&_route.settings).is_some();
+    #[cfg(all(windows, not(target_pointer_width = "64")))]
+    return false;
+    #[cfg(not(windows))]
+    cfg!(target_os = "macos")
 }
 
 fn buffer_owner(_output: &Output) -> BufferOwner {
@@ -217,9 +280,7 @@ impl AudioStatus {
                     if recording {
                         ui.label(secondary(tr("Stop recording to change the buffer size.")));
                     } else if !self.can_change {
-                        ui.label(secondary(tr(
-                            "Connect an audio output to change the buffer size.",
-                        )));
+                        ui.label(secondary(tr("Preparing the audio graph…")));
                     }
                 }
                 BufferOwner::Device => {
@@ -241,7 +302,7 @@ impl AudioStatus {
             }
             ui.separator();
             if ui.button(tr("Audio settings…")).clicked() {
-                action = Some(Action::DeviceWindow);
+                action = Some(Action::AudioSettings);
                 ui.close();
             }
         })
@@ -251,8 +312,11 @@ impl AudioStatus {
         if self.dropouts > 0 {
             let label = match language {
                 Language::Japanese => format!("音切れ {} 件", self.dropouts),
-                Language::English if self.dropouts == 1 => "1 dropout".into(),
-                Language::English => format!("{} dropouts", self.dropouts),
+                Language::English => language.count(
+                    "{0} dropouts",
+                    "{0} dropout",
+                    usize::try_from(self.dropouts).unwrap_or(usize::MAX),
+                ),
             };
             if ui
                 .add(
@@ -378,7 +442,8 @@ mod tests {
             vec![click(node(&out, "Audio settings…").unwrap())],
             false,
         );
-        assert!(matches!(action, Some(Action::DeviceWindow)));
+        // MainWindow.AudioFormat.cs 62 and 67 open the Audio page of the settings.
+        assert!(matches!(action, Some(Action::AudioSettings)));
     }
 
     #[cfg(any(
@@ -414,7 +479,7 @@ mod tests {
                     time: Some(time),
                     ..Default::default()
                 },
-                |ctx| {
+                |_| {
                     // Simulate an overload-reporting device using the silent stream's real counter.
                     let audio = AudioStatus {
                         dropouts: playback
@@ -422,7 +487,7 @@ mod tests {
                             .count(playback.output.as_ref().unwrap().xrun_count()),
                         ..AudioStatus::default()
                     };
-                    text = playback.dropout_notice(&audio, ctx, language);
+                    text = playback.dropout_notice(&audio, language);
                 },
             );
             text
@@ -465,5 +530,174 @@ mod tests {
         assert!(output.xrun_selftest());
         assert_eq!(playback.dropouts.count(output.xrun_count()), 1);
         assert!(notice(&mut playback, 10.0, Language::English).is_some());
+    }
+
+    /// MainWindow.AudioFormat.cs 43-58 and MainWindowViewModel.cs 334-347.
+    #[test]
+    fn f1972_buffer_size_can_be_picked_without_an_output_or_on_silent_standin() {
+        let mut playback = Playback::default();
+        let status = playback.audio_status();
+        assert!(status.can_change);
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let frame = |ctx: &Context, status: &AudioStatus, events, recording| {
+            let mut action = None;
+            let out = ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(230.0, 300.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::bottom("test-status-idle").show(ctx, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            action = status.controls(ui, Language::English, recording);
+                        });
+                    });
+                },
+            );
+            (out, action)
+        };
+        frame(&ctx, &status, vec![], false);
+        let (out, _) = frame(&ctx, &status, vec![], false);
+        let format = node(&out, "Audio format").unwrap();
+        frame(&ctx, &status, vec![click(format)], false);
+        let (out, _) = frame(&ctx, &status, vec![], false);
+        let size = node(&out, "256").unwrap();
+        let (_, blocked) = frame(&ctx, &status, vec![click(size)], true);
+        assert!(blocked.is_none());
+        let (_, action) = frame(&ctx, &status, vec![click(size)], false);
+        assert!(matches!(action, Some(Action::OutputBuffer(Some(256)))));
+
+        let session = ProjectSession::new(ProjectDocument::new());
+        let tempo = TempoMap::constant(120.0).unwrap();
+        let _ = playback.change_output_buffer(&ctx, &session, &tempo, Some(256));
+        assert_eq!(playback.preferred.buffer_frames, Some(256));
+        assert_eq!(playback.route.settings.buffer_frames, Some(256));
+
+        let negotiation = Output::negotiate_silent();
+        let rate = negotiation.config().sample_rate;
+        let renderer = Renderer::prepare(&ProjectDocument::new(), rate).unwrap();
+        let mut silent = Playback {
+            output: Some(
+                negotiation
+                    .open_prepared(
+                        renderer,
+                        GraphStamp {
+                            generation: 1,
+                            revision: 0,
+                        },
+                    )
+                    .unwrap(),
+            ),
+            ..Playback::default()
+        };
+        assert!(silent.audio_status().can_change);
+        let _ = silent.change_output_buffer(&ctx, &session, &tempo, Some(128));
+        assert_eq!(silent.preferred.buffer_frames, Some(128));
+        assert_eq!(silent.route.settings.buffer_frames, Some(128));
+    }
+
+    /// MainWindowViewModel.cs 278 and DropoutCounter.cs: switching projects keeps the count,
+    /// while clicking to reset or applying audio settings clears it.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, target_pointer_width = "64")
+    ))]
+    #[test]
+    fn f1977_dropout_count_survives_project_switch_and_clears_on_audio_apply() {
+        let make_output = || {
+            let negotiation = Output::negotiate_silent();
+            let rate = negotiation.config().sample_rate;
+            let renderer = Renderer::prepare(&ProjectDocument::new(), rate).unwrap();
+            negotiation
+                .open_prepared(
+                    renderer,
+                    GraphStamp {
+                        generation: 1,
+                        revision: 0,
+                    },
+                )
+                .unwrap()
+        };
+        let mut playback = Playback {
+            output: Some(make_output()),
+            ..Playback::default()
+        };
+        assert!(playback.output.as_ref().unwrap().xrun_selftest());
+        assert!(playback.output.as_ref().unwrap().xrun_selftest());
+        assert_eq!(
+            playback
+                .dropouts
+                .count(playback.output.as_ref().unwrap().xrun_count()),
+            2
+        );
+
+        playback.replace_project();
+        assert!(playback.output.is_none());
+        assert_eq!(playback.dropouts.count(0), 2);
+
+        playback.output = Some(make_output());
+        playback.install_stream_state(
+            GraphStamp {
+                generation: 2,
+                revision: 0,
+            },
+            OutputRoute::default(),
+            Vec::new(),
+        );
+        let output = playback.output.as_ref().unwrap();
+        assert_eq!(playback.dropouts.count(output.xrun_count()), 2);
+        let audio = AudioStatus {
+            dropouts: playback.dropouts.count(output.xrun_count()),
+            ..AudioStatus::default()
+        };
+        assert_eq!(playback.dropout_notice(&audio, Language::English), None);
+
+        assert!(playback.output.as_ref().unwrap().xrun_selftest());
+        let count = playback
+            .dropouts
+            .count(playback.output.as_ref().unwrap().xrun_count());
+        assert_eq!(count, 3);
+        let audio = AudioStatus {
+            dropouts: count,
+            ..AudioStatus::default()
+        };
+        assert_eq!(
+            playback
+                .dropout_notice(&audio, Language::English)
+                .as_deref(),
+            Some("Audio dropout #3 detected.")
+        );
+
+        // Clicking the dropout indicator resets even without an output open.
+        playback.replace_project();
+        playback.reset_dropouts();
+        assert_eq!(playback.dropouts.count(0), 0);
+
+        // An audio settings change resets the counter on the next stream.
+        playback.output = Some(make_output());
+        assert!(playback.output.as_ref().unwrap().xrun_selftest());
+        playback.replace_project();
+        let ctx = Context::default();
+        let session = ProjectSession::new(ProjectDocument::new());
+        let tempo = TempoMap::constant(120.0).unwrap();
+        let _ = playback.change_output_buffer(&ctx, &session, &tempo, Some(512));
+        playback.output = Some(make_output());
+        playback.install_stream_state(
+            GraphStamp {
+                generation: 3,
+                revision: 0,
+            },
+            OutputRoute::default(),
+            Vec::new(),
+        );
+        assert_eq!(
+            playback
+                .dropouts
+                .count(playback.output.as_ref().unwrap().xrun_count()),
+            0
+        );
     }
 }

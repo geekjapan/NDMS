@@ -186,8 +186,11 @@ impl Audio {
         } else {
             None
         };
-        if self.pattern != pattern {
-            self.pattern = pattern;
+        // An edit of a running preview keeps the place in the bar, and the next click has the new
+        // pattern (Nota RenderSessionAndMonitor.cpp 590-606).
+        let continues = (self.pattern.zip(pattern)).is_some_and(|(old, new)| old.0 == new.0);
+        self.pattern = pattern;
+        if !continues {
             self.phase = 0.0;
             self.last = None;
             self.voice = ClickVoice::default();

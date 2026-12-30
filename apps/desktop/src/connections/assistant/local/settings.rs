@@ -280,6 +280,28 @@ impl LocalPanel {
         }
     }
 
+    /// The same connection on its page in Settings (PreferencesWindow.Assistant.cs). Nota
+    /// connects by itself when the page opens. Here nothing is sent before the user asks.
+    pub(in crate::connections::assistant) fn page(
+        &mut self,
+        ui: &mut Ui,
+        recording: bool,
+        language: crate::settings::Language,
+    ) {
+        self.poll_connection(ui.ctx(), recording);
+        if self.enabled {
+            self.connection(ui, recording);
+        } else {
+            ui.label(theme::secondary(language.text(
+                "The Assistant answers by quoting the manual. Connect a model server — Ollama, LM Studio or any OpenAI-compatible one — to get written answers.",
+            )));
+            self.settings(ui, recording);
+        }
+        if let Some(status) = self.status {
+            ui.label(theme::secondary(status));
+        }
+    }
+
     /// Where the server is, the permission it needs and its API key.
     fn server_ui(&mut self, ui: &mut Ui, address: &ModelAddress) {
         if address.on_this_computer() {

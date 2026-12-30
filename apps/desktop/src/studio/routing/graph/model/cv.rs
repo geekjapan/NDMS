@@ -4,19 +4,19 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use ndms_session::{CvDevice, CvLinkIdentity, CvOwner, DeviceKind, ProjectSession, TrackId};
+use ndms_session::{CvDevice, CvEndpoints, CvLinkIdentity, CvOwner, ProjectSession, TrackId};
 use serde_json::Value;
 
 use crate::studio::cv::port;
 
-use super::{Graph, Jack, Node, NodeId, Strip, Wire, array, index};
+use super::{Graph, Jack, Node, NodeId, Strip, Wire, array, racks};
 
 #[derive(Clone)]
 pub(in crate::studio::routing::graph) struct CvLink {
     pub(in crate::studio::routing::graph) owner: CvOwner,
     pub(in crate::studio::routing::graph) index: usize,
     pub(in crate::studio::routing::graph) identity: CvLinkIdentity,
-    pub(in crate::studio::routing::graph) source: Option<&'static str>,
+    pub(in crate::studio::routing::graph) source: Option<Cow<'static, str>>,
     pub(in crate::studio::routing::graph) target: Cow<'static, str>,
     pub(in crate::studio::routing::graph) depth: f64,
     pub(in crate::studio::routing::graph) mode: u8,
@@ -24,7 +24,7 @@ pub(in crate::studio::routing::graph) struct CvLink {
 
 impl CvLink {
     pub(in crate::studio::routing::graph) fn source_name(&self, source: &Node) -> String {
-        match self.source {
+        match &self.source {
             Some(parameter) => format!("{} · {parameter}", source.title),
             None => source.title.clone(),
         }
@@ -42,6 +42,7 @@ impl Graph {
         strips: &[Strip<'_>],
         master: &Value,
     ) {
+        let endpoints = session.cv_endpoints();
         for node in &mut self.nodes {
             let device = match node.id {
                 NodeId::Device(id) => CvDevice::Track { id },
@@ -54,14 +55,17 @@ impl Graph {
                     };
                     CvDevice::Master { index, kind_id }
                 }
-                _ => continue,
+                _ => match self.cv_devices.remove(&node.id) {
+                    Some(device) => device,
+                    None => continue,
+                },
             };
             if (self.cv_ports.get(&device)).is_some_and(|ports| !ports.is_empty())
-                || session.cv_parameters(device).next().is_some()
+                || !endpoints.targets(device).is_empty()
             {
                 self.cv_devices.insert(node.id, device);
                 node.inputs.push(Jack::Cv);
-                if session.cv_source_parameters(device).next().is_some() {
+                if !endpoints.sources(device).is_empty() {
                     node.outputs.push(Jack::Cv);
                 }
             }
@@ -155,7 +159,7 @@ impl Graph {
             let owner = track.map_or(CvOwner::Master, |track| CvOwner::Track { track });
             for (index, entry) in array(&channel["cvLinks"]).iter().enumerate() {
                 if let Some((from, to, mut link)) =
-                    cv_route(session, track, channel, owner, index, entry)
+                    cv_route(session, &endpoints, (track, owner), index, entry)
                     && let (Some(&from_index), Some(&to_index)) = (nodes.get(&from), nodes.get(&to))
                 {
                     if !self.nodes[from_index].outputs.contains(&Jack::Cv) {
@@ -186,25 +190,17 @@ fn modulator_id(value: &Value) -> Option<i32> {
 
 fn cv_route(
     session: &ProjectSession,
-    track: Option<TrackId>,
-    channel: &Value,
-    owner: CvOwner,
+    endpoints: &CvEndpoints<'_>,
+    (track, owner): (Option<TrackId>, CvOwner),
     row: usize,
     entry: &Value,
 ) -> Option<(NodeId, NodeId, CvLink)> {
-    let (identity, target) = session.cv_link(owner, row)?;
-    let device = |track, slot| match track {
-        Some(track) => session
-            .device_id(track, DeviceKind::Audio, slot)
-            .map(NodeId::Device),
-        None => Some(NodeId::MasterDevice(slot)),
-    };
-    let (from, source) = if entry["sourceKind"].as_i64() == Some(1) {
-        let slot = index(&entry["sourceDevice"])?;
-        let kind = u32::try_from(channel["devices"].get(slot)?["builtinKind"].as_u64()?).ok()?;
-        let parameter =
-            ndms_effects::builtin_parameters(kind)?.get(index(&entry["sourceParam"])?)?;
-        (device(track, slot)?, Some(parameter.name))
+    let (identity, target) = endpoints.link(owner, row)?;
+    let (from, source) = if let Some(source) = identity.source() {
+        (
+            racks::cv_node(session, source.device),
+            Some(endpoints.source_info(identity)?.name),
+        )
     } else {
         let id = if entry["source"].is_null() {
             0
@@ -213,13 +209,9 @@ fn cv_route(
         };
         (NodeId::Modulator(track, id), None)
     };
-    let to = match identity.target().device {
-        CvDevice::Track { id } => NodeId::Device(id),
-        CvDevice::Master { index, .. } => NodeId::MasterDevice(index),
-    };
     Some((
         from,
-        to,
+        racks::cv_node(session, identity.target().device),
         CvLink {
             owner,
             index: row,

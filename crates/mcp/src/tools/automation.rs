@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Automation wire names adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use crate::automation_controls::AutomationPublication;
+use crate::automation_controls::{ApprovedHostedAutomation, AutomationPublication};
 use ndms_session::{
     AutomationBreakpoint, AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit, Command,
     DeviceKind, ProjectSession, Stamp, TrackId, builtin_instrument_parameter_index,
@@ -215,14 +215,20 @@ fn insert_lane(
     Ok(json!(index))
 }
 
-fn add_instrument_lane(
+pub(crate) fn add_instrument_lane(
     args: &Value,
     session: &mut ProjectSession,
     stamp: Stamp,
+    granted: Option<&AutomationPublication>,
 ) -> Result<Value, String> {
     let (track, node) = track_at(session, args)?;
     if !node["instrument"]["pluginId"].is_null() {
-        return Err("Hosted instrument parameter automation requires its plugin host".into());
+        let grant = granted
+            .and_then(|grant| grant.hosted(session, Some(track), None))
+            .ok_or("Hosted instrument parameter automation requires its plugin host")?;
+        let (target, index) = granted_lane(grant, node, None, &args["paramId"])
+            .ok_or("Unknown hosted parameter ID")?;
+        return insert_lane(target, index, session, stamp);
     }
     let kind = instrument_kind(node).ok_or("The track has no editable built-in instrument")?;
     let parameter_id = args["paramId"].as_str().unwrap_or_default();
@@ -248,9 +254,6 @@ pub(super) fn edit(
 ) -> Result<Value, String> {
     if name == "add_automation_lane" {
         return add_lane(args, session, stamp);
-    }
-    if name == "add_instrument_param_automation" {
-        return add_instrument_lane(args, session, stamp);
     }
     if name == "remove_automation_lane" {
         let (track, owner) = lane_owner(args, session)?;
@@ -280,28 +283,42 @@ pub(crate) fn add_hosted_lane(
     let Ok(slot) = index(args, "deviceIndex") else {
         return Ok(json!(-1));
     };
-    let Some(entry) = grant.hosted(session, track, slot) else {
-        return Ok(json!(-1));
-    };
-    let Some(parameter) = entry.parameter_number(&args["paramId"]) else {
-        return Ok(json!(-1));
-    };
-    let Some(target) = entry.target(parameter) else {
+    let Some(entry) = grant.hosted(session, track, Some(slot)) else {
         return Ok(json!(-1));
     };
     let (_, owner) = lane_owner(args, session)?;
+    let Some((target, index)) = granted_lane(entry, owner, Some(slot), &args["paramId"]) else {
+        return Ok(json!(-1));
+    };
+    insert_lane(target, index, session, stamp)
+}
+
+/// The target of a shared parameter and the index of its lane.
+fn granted_lane(
+    grant: &ApprovedHostedAutomation,
+    owner: &Value,
+    slot: Option<usize>,
+    id: &Value,
+) -> Option<(AutomationTarget, usize)> {
+    let parameter = grant.parameter_number(id)?;
+    let target = grant.target(parameter)?;
+    let device = slot.map_or(-1, |slot| slot as i64);
     let all = items(&owner["automation"]);
     let index = all
         .iter()
         .position(|lane| {
             lane["target"] == 3
-                && lane["deviceIndex"].as_u64() == Some(slot as u64)
+                && lane["deviceIndex"].as_i64().unwrap_or(-1) == device
                 && lane["chain"].is_null()
-                && lane["slot"].is_null()
-                && entry.parameter_number(&lane["pluginParamId"]) == Some(parameter)
+                && (lane["slot"].is_null() || lane["slot"] == -1)
+                && grant.parameter_number(&lane["pluginParamId"]) == Some(parameter)
         })
         .unwrap_or(all.len());
-    insert_lane(target, index, session, stamp)
+    Some((target, index))
+}
+
+fn read_points(args: &Value) -> Result<Vec<AutomationBreakpoint>, &'static str> {
+    Vec::deserialize(&args["points"]).map_err(|_| "Each point needs beat, value and curve numbers")
 }
 
 pub(crate) fn set_points(
@@ -312,13 +329,29 @@ pub(crate) fn set_points(
 ) -> Result<Value, String> {
     let (track, owner) = lane_owner(args, session)?;
     let lane = get_lane(args, owner)?;
+    // A lane of a device in a rack goes by its index: EngineAutomationWrite.cpp:708-743.
+    if lane["chain"].as_i64().is_some_and(|chain| chain >= 0) {
+        let command = Command::ReplaceLanePoints {
+            track,
+            index: index(args, "laneIndex")?,
+            expected: None,
+            points: read_points(args)?,
+        };
+        session.apply(stamp, &[command]).map_err(session_error)?;
+        return Ok(Value::Null);
+    }
     let AutomationLaneKey(kind, device, parameter) = lane_key(owner, lane)?;
     let hosted = if kind == 3 {
-        let slot =
-            usize::try_from(device).map_err(|_| "This hosted automation address is unavailable")?;
+        let slot = match device {
+            -1 => None,
+            _ => Some(
+                usize::try_from(device)
+                    .map_err(|_| "This hosted automation address is unavailable")?,
+            ),
+        };
         let grant = granted
             .and_then(|grant| grant.hosted(session, track, slot))
-            .ok_or("The owner has not shared this hosted effect's parameter automation")?;
+            .ok_or("The owner has not shared this parameter's automation")?;
         Some((slot, grant))
     } else {
         None
@@ -331,8 +364,7 @@ pub(crate) fn set_points(
     } else {
         resolve_target(session, track, kind, device, parameter)?
     };
-    let mut points = Vec::<AutomationBreakpoint>::deserialize(&args["points"])
-        .map_err(|_| "Each point needs beat, value and curve numbers")?;
+    let mut points = read_points(args)?;
     if target == AutomationTarget::Tempo {
         for point in &mut points {
             point.beat = point.beat.max(0.);

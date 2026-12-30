@@ -11,7 +11,8 @@ use crate::curves::overrides::ManualTarget;
 use crate::identity::{DevicePosition, items};
 use crate::{
     AutomationTarget, BuiltinDeviceEdit, Command, DeviceId, DeviceKind, EditPreview, History,
-    ProjectSession, RackEdit, SessionError, Snapshot, Stamp, TrackId, device, rack_edit, routing,
+    ProjectSession, RackEdit, SessionError, Snapshot, Stamp, TrackId, device, mod_wheel, rack_edit,
+    routing,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub(super) enum LiveMix {
     Tempo,
     Meter,
     Loop,
+    ModWheel(TrackId),
     Metronome,
     Monitor(TrackId),
     LaunchQuant,
@@ -220,7 +222,7 @@ impl LiveMix {
             // The source is a manifest position, so [RecordSource] follows the track instead.
             Self::Input(_) => &["inputChannels", "inputFirst", "inputWidth"],
             Self::MasterVolume => &["masterVolume"],
-            Self::Send(..) | Self::Device(..) | Self::Played(_) => &[],
+            Self::Send(..) | Self::ModWheel(_) | Self::Device(..) | Self::Played(_) => &[],
         }
     }
 
@@ -234,6 +236,7 @@ impl LiveMix {
             | Self::Pan(track)
             | Self::Name(track)
             | Self::Color(track)
+            | Self::ModWheel(track)
             | Self::Monitor(track)
             | Self::Input(track)
             | Self::Device(track, ..) => track,
@@ -326,6 +329,9 @@ impl LiveMix {
     }
 
     fn unchanged(self, before: &Snapshot, other: &Snapshot) -> bool {
+        if let Self::ModWheel(track) = self {
+            return mod_wheel::unchanged(before, other, track);
+        }
         if matches!(self, Self::Device(..)) {
             let value = self.device_value(before);
             return value.is_some() && value == self.device_value(other);
@@ -503,7 +509,7 @@ impl ProjectSession {
         self.commit_preview(preview)
     }
 
-    fn commit_live_mix(
+    pub(super) fn commit_live_mix(
         &mut self,
         mut preview: EditPreview,
         controls: &[LiveMix],
@@ -651,7 +657,7 @@ impl Snapshot {
         let mut manifest = document.manifest().clone();
         let mut connections = Vec::new();
         for &control in mix {
-            if matches!(control, LiveMix::Device(..)) {
+            if matches!(control, LiveMix::ModWheel(_) | LiveMix::Device(..)) {
                 continue;
             }
             let row = control.row(live)?;
@@ -740,6 +746,6 @@ impl Snapshot {
                 kept = preview.snapshot;
             }
         }
-        Ok(kept)
+        mod_wheel::keep(kept, live, mix)
     }
 }

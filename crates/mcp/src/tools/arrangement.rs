@@ -7,7 +7,7 @@ use ndms_session::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{clip_at, items, number, session_error, track_at, track_id};
+use super::{at_least, clip_at, items, number, session_error, track_at, track_id};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -244,14 +244,19 @@ fn consolidate_clips(
         .collect::<Result<Vec<_>, String>>()?;
     before.sort_unstable_by_key(|(position, _, _)| *position);
     before.dedup_by_key(|(position, _, _)| *position);
+    let start_beat = at_least(&args["startBeat"], 0.);
+    let end_beat = number(&args["endBeat"], f64::NAN);
+    if end_beat <= start_beat + 1e-9 {
+        return Ok(json!([]));
+    }
     session
         .apply(
             stamp,
             &[Command::ConsolidateClips {
                 tracks,
                 sample_rate,
-                start_beat: number(&args["startBeat"], f64::NAN),
-                end_beat: number(&args["endBeat"], f64::NAN),
+                start_beat,
+                end_beat,
             }],
         )
         .map_err(session_error)?;

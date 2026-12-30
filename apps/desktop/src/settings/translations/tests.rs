@@ -123,7 +123,35 @@ fn translation_pack_preview_cancel_apply_reload_and_remove() {
 
     let mut store = Store::default();
     eframe::set_value(&mut store, "preferences", &settings.current);
-    std::fs::write(&source, "Changed after import").unwrap();
+    // InstalledLanguages.cs 80-97: each start reads the file in place. While it cannot be read,
+    // the language runs in English and the page says why.
+    for broken in [
+        "Changed after import".to_owned(),
+        FRENCH.replace("fr-ca", "de"),
+    ] {
+        std::fs::write(&source, broken).unwrap();
+        let mut settings = Settings {
+            current: Preferences::load(Some(&store)),
+            ..Settings::default()
+        };
+        assert_eq!(settings.current.translation().text("File"), "File");
+        settings.open();
+        settings.page = Page::Language;
+        frame(&mut settings, vec![]);
+        let page = frame(&mut settings, vec![]);
+        let nodes = page.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes.iter().any(|(_, node)| {
+            node.label()
+                .or(node.value())
+                .is_some_and(|text| text.starts_with("Could not load translation. "))
+        }));
+        // What this start saves still leads to the file.
+        eframe::set_value(&mut store, "preferences", &settings.current);
+    }
+    std::fs::write(&source, FRENCH.replace("Fichier de test", "Dossier")).unwrap();
+    let edited = Preferences::load(Some(&store));
+    assert_eq!(edited.translation().text("File"), "Dossier");
+    std::fs::write(&source, FRENCH).unwrap();
     let current = Preferences::load(Some(&store));
     assert_eq!(current.translation().text("File"), "Fichier de test");
     assert_eq!(current.translation().manual_folder(), "fr/");
@@ -152,6 +180,7 @@ fn translation_pack_preview_cancel_apply_reload_and_remove() {
     settings.remember_startup_translation();
     settings.open();
     settings.page = Page::Language;
+    std::fs::write(&source, "Changed after import").unwrap();
     assert!(
         settings
             .draft
@@ -664,9 +693,13 @@ fn f2138_the_names_of_devices_have_no_translation() {
         .map(crate::devices_editor::device_name)
         .collect();
     assert!(names.len() > 20);
-    // A script device shows the name that its author gave it. The Browser also writes the category
+    // A script device shows the name that its author gave it, and "Color" heads the colors of a
+    // tag, which Nota's caption for that device does not describe. The Browser writes the category
     // and the kind of a device, which Nota translates (DeviceCategories.cs, BuiltinDeviceCatalog.cs).
-    for name in names.into_iter().filter(|name| name != "Custom") {
+    for name in names
+        .into_iter()
+        .filter(|name| name != "Custom" && name != "Color")
+    {
         let keys: Vec<_> = references()
             .filter(|entry| entry.label == name)
             .map(|entry| entry.key)
@@ -679,6 +712,54 @@ fn f2138_the_names_of_devices_have_no_translation() {
             !keys.is_empty() || Language::Japanese.builtin_text(&name) == name,
             "{name}"
         );
+    }
+}
+
+/// Nota has several keys whose last word is the same. A label only follows the one that names the
+/// same thing (texts of ea4778c2: "Nota Remote", "Press Loop.", "Lock bar", "→ Master").
+#[test]
+fn f2138_a_label_does_not_follow_a_key_with_another_meaning() {
+    let others = [
+        ("about.remote", "Remote"),
+        ("controllers.setup.loop", "Loop"),
+        ("controllers.setup.save", "Save"),
+        ("controllers.menu.reset", "Reset"),
+        ("midi.randomize.bar", "Bar"),
+        ("mixer.master", "Master"),
+        ("assistant.chats.untitled", "Untitled"),
+        ("device.eq.match.ready", "Ready"),
+        ("device.shifter.hold", "HOLD"),
+        ("scripts.can.read", "Read"),
+        ("articulations.manager.order", "Order"),
+        ("preferences.theme_registry.installed", "Installed"),
+        ("keys.scope.devices", "Devices"),
+    ];
+    let strings: serde_json::Map<_, _> = others
+        .iter()
+        .map(|(key, _)| ((*key).to_owned(), "autre sens".into()))
+        .collect();
+    let tr = synthetic_language(strings.into(), "one_is_1");
+    for (key, label) in others {
+        assert_eq!(tr.text(label), label, "{key}");
+    }
+    let tr = synthetic_language(
+        serde_json::json!({
+            "session.mixer.send": "Départ", "preferences.outputs_main": "Principale",
+            "midi.generators.accents": "Accents (fr)",
+            "metronome.sounds_hint": "Un court fichier audio.",
+        }),
+        "one_is_1",
+    );
+    for (label, text) in [
+        ("Send", "Départ"),
+        ("Main", "Principale"),
+        ("Accents", "Accents (fr)"),
+        (
+            "A short audio file, up to 2 seconds.",
+            "Un court fichier audio.",
+        ),
+    ] {
+        assert_eq!(tr.text(label), text);
     }
 }
 

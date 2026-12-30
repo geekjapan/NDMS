@@ -35,6 +35,79 @@ pub(super) struct Lane {
 }
 
 impl Owner<'_> {
+    /// The lane device index of a rack whose chains hold audio effects.
+    pub(super) fn audio_rack_host(&self, rack: DeviceId) -> Option<i64> {
+        let track = self.id().unwrap_or(TrackId::MASTER);
+        let id = |stage, slot| self.session.device_id(track, stage, slot);
+        if self.id().is_some() && id(DeviceKind::Instrument, 0) == Some(rack) {
+            return Some(-1);
+        }
+        (0..array(&self.node["devices"]).len())
+            .find(|&slot| id(DeviceKind::Audio, slot) == Some(rack))
+            .map(|slot| slot as i64)
+    }
+
+    /// Built-in effects of the rack's own chains, as FromMidiTarget reaches them.
+    pub(super) fn rack_effect_controls(
+        &self,
+        stage: DeviceKind,
+        slot: usize,
+        choices: &mut Vec<(LaneKey, Control)>,
+    ) {
+        let (node, host) = match stage {
+            DeviceKind::Instrument => (&self.node["instrument"], -1),
+            DeviceKind::Audio => (&self.node["devices"][slot], slot as i64),
+            DeviceKind::Midi => return,
+        };
+        let track = self.id().unwrap_or(TrackId::MASTER);
+        let (Some((kind, state)), Some(rack)) = (
+            custom_devices::rack_input(stage, node),
+            self.session.device_id(track, stage, slot),
+        ) else {
+            return;
+        };
+        let Ok(state) = ndms_racks::read_state(self.session.document(), kind, Some(state)) else {
+            return;
+        };
+        for (chain, branch) in state.chains.iter().enumerate() {
+            for (slot, child) in branch.effects.iter().enumerate() {
+                let Some(info) = u32::try_from(child.kind)
+                    .ok()
+                    .filter(|_| child.kind != 28)
+                    .and_then(ndms_effects::builtin_parameters)
+                else {
+                    continue;
+                };
+                let slug = crate::devices_editor::registered_slug(DeviceKind::Audio, child.kind);
+                let title = slug.map_or_else(String::new, crate::devices_editor::device_name);
+                for (param, name, current, levels) in
+                    crate::devices_editor::rack_effect_parameters(child)
+                {
+                    let range = [info[param].minimum, info[param].maximum].map(f64::from);
+                    choices.push((
+                        custom_devices::rack_effect_key(host, chain, slot, param).into(),
+                        Control {
+                            place: format!("Chain {} · {title} {} · ", chain + 1, slot + 1),
+                            name,
+                            lane: AutomationLane {
+                                target: AutomationTarget::RackAudio {
+                                    rack,
+                                    chain,
+                                    slot,
+                                    param,
+                                },
+                                device_lane: None,
+                                range,
+                                current: current.clamp(range[0], range[1]),
+                                levels,
+                            },
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
     /// A rack's own parameters are its macros, under their numbers (RackCore.h:396).
     pub(super) fn macros(
         &self,

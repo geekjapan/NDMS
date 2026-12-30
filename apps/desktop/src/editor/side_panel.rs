@@ -19,7 +19,7 @@ pub(crate) struct Preferences {
     pub(crate) track_mode: bool,
     pub(super) articulation_colours: bool,
     pub(super) hear: bool,
-    pub(super) wheel_quarters: u8,
+    pub(crate) wheel_quarters: u8,
     pub(super) expand_notes: bool,
     pub(super) quantize_step: usize,
     pub(super) quantize_triplet: bool,

@@ -400,6 +400,13 @@ pub enum AutomationTarget {
         slot: usize,
         param: usize,
     },
+    /// A built-in effect in a chain of a track's or the master's own rack.
+    RackAudio {
+        rack: DeviceId,
+        chain: usize,
+        slot: usize,
+        param: usize,
+    },
     MasterVolume,
     MasterPan,
     MasterDevice {
@@ -655,6 +662,11 @@ pub enum Command {
         kind: TrackKind,
         name: String,
     },
+    /// An instrument track whose slot waits for an instrument.
+    #[serde(skip)]
+    CreateReservedEmptyInstrumentTrack {
+        reservation: TrackReservation,
+    },
     #[serde(skip)]
     CreateReservedInstrumentTrack {
         reservation: TrackReservation,
@@ -689,6 +701,14 @@ pub enum Command {
         track: TrackId,
         start_beat: f64,
         length_beats: f64,
+    },
+    /// A MIDI clip that carries the name of what it came from. Local authoring only.
+    #[serde(skip)]
+    CreateNamedMidiClip {
+        track: TrackId,
+        start_beat: f64,
+        length_beats: f64,
+        name: String,
     },
     ConsolidateClips {
         tracks: Vec<TrackId>,
@@ -1275,6 +1295,18 @@ pub enum Command {
         index: usize,
         copy: bool,
     },
+    /// A script's transfer, by position. The devices need new playback approval, and a
+    /// plug-in has to be in `approved`, the ones that the owner lets scripts place.
+    #[serde(skip)]
+    TransferApprovedDevice {
+        source: TrackId,
+        kind: DeviceKind,
+        slot: usize,
+        track: TrackId,
+        index: usize,
+        copy: bool,
+        approved: std::sync::Arc<[(crate::PluginId, DeviceKind)]>,
+    },
     /// Local card transfer, including unavailable plug-ins and dormant Custom state.
     #[serde(skip)]
     TransferDeviceCard {
@@ -1429,6 +1461,15 @@ pub enum Command {
         index: usize,
         points: Vec<crate::AutomationBreakpoint>,
     },
+    /// Replace the points of a saved lane of a device in a rack, which has no target of its own.
+    /// `expected` is the address from [`crate::saved_lane_address`].
+    #[serde(skip)]
+    ReplaceLanePoints {
+        track: Option<TrackId>,
+        index: usize,
+        expected: Option<[i64; 5]>,
+        points: Vec<crate::AutomationBreakpoint>,
+    },
     SetAutomationPoint {
         target: AutomationTarget,
         beat: f64,
@@ -1537,12 +1578,15 @@ pub enum Command {
         midi: (i32, i32),
         instrument: bool,
         effects: (i32, i32),
+        /// The plug-ins that the run may hold, beside Custom audio effects. None allows neither.
+        approved: Option<std::sync::Arc<[(crate::PluginId, DeviceKind)]>>,
     },
     #[serde(skip)]
     UngroupRack {
         track: Option<TrackId>,
         family: crate::rack_layout::GroupFamily,
         index: usize,
+        approved: Option<std::sync::Arc<[(crate::PluginId, DeviceKind)]>>,
     },
     #[serde(skip)]
     EditInsertRack {

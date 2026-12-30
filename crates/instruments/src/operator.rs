@@ -200,7 +200,6 @@ pub(crate) struct Operator {
     pitch_preview: Option<f32>,
     bend_range: f32,
     mod_wheel: f32,
-    initial_mod_wheel: f32,
     mod_preview: Option<(f32, usize)>,
     filter_key_track: f64,
     velocity_level: f64,
@@ -263,7 +262,6 @@ impl Operator {
             pitch_preview: None,
             bend_range,
             mod_wheel: p[45],
-            initial_mod_wheel: p[45],
             mod_preview: None,
             filter_key_track: p[46].into(),
             velocity_level: p[47].into(),
@@ -417,10 +415,7 @@ impl VoiceEngine for Operator {
             42 => self.mono = value >= 0.5,
             43 => self.manual_bend = value,
             44 => self.bend_range = (1. + v * 11.).round() as f32,
-            45 => {
-                self.mod_wheel = value;
-                self.initial_mod_wheel = value;
-            }
+            45 => self.mod_wheel = value,
             46 => self.filter_key_track = v,
             47 => self.velocity_level = v,
             48..=59 => {
@@ -619,7 +614,6 @@ impl VoiceEngine for Operator {
         self.voices = [Voice::default(); 12];
         self.global = [0.0; 3];
         self.last_frequency = 0.0;
-        self.mod_wheel = self.initial_mod_wheel;
     }
 
     fn tail_frames(&self) -> u64 {

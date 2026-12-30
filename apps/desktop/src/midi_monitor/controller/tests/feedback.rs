@@ -896,6 +896,7 @@ fn song_motor_and_ring_use_decoded_pin_values_and_yield_to_learned_components() 
                     Parameter::Solo
                 },
             ),
+            None,
         )
         .unwrap()
     };

@@ -314,12 +314,14 @@ impl AfterExit {
     fn finish(self, cli_safe_graphics: bool) -> std::io::Result<()> {
         let restart = if let Some((settings, project)) = self.restart {
             let project = project.map(std::path::absolute).transpose()?;
-            Some(startup::restart_command(
+            let mut command = startup::restart_command(
                 std::env::current_exe()?,
                 project,
                 cli_safe_graphics,
                 settings,
-            ))
+            );
+            settings::graphics::clear_restart_override(&mut command);
+            Some(command)
         } else {
             None
         };
@@ -608,6 +610,7 @@ enum Action {
     Rename,
     RenameTrack(TrackId),
     DeviceWindow,
+    AudioSettings,
     OutputBuffer(Option<u32>),
     ResetDropouts,
     Recovery,
@@ -641,6 +644,8 @@ enum View {
 struct Notice {
     message: String,
     error: bool,
+    /// Reports an audio dropout.
+    dropout: bool,
 }
 
 struct ExportDraft {
@@ -751,6 +756,8 @@ struct Desktop {
     downloads_visible: bool,
     editor_visible: bool,
     devices_detail_visible: bool,
+    /// The closed bottom panel comes back on the Clip or Pattern tab.
+    detail_reopens_clip: bool,
     clip_maximized: bool,
     focus_clip_toggle: bool,
     view: View,
@@ -778,6 +785,9 @@ struct Desktop {
     palette_return_focus: Option<egui::Id>,
     palette_undo: Option<palette::UndoNotice>,
     palette_kit: Option<palette::PendingKit>,
+    palette_sound: Option<palette::PendingSound>,
+    /// What's New or About in a window of its own.
+    help_window: Option<workspace_ui::help::Dialog>,
     detached: bool,
     show_mixer: bool,
     show_inspector: bool,
@@ -1000,6 +1010,7 @@ impl Desktop {
             analysis_visible: false,
             editor_visible: false,
             devices_detail_visible: false,
+            detail_reopens_clip: false,
             clip_maximized: false,
             focus_clip_toggle: false,
             view: View::Arrangement,
@@ -1027,6 +1038,8 @@ impl Desktop {
             palette_return_focus: None,
             palette_undo: None,
             palette_kit: None,
+            palette_sound: None,
+            help_window: None,
             detached: false,
             show_mixer: true,
             show_inspector: true,
@@ -1075,7 +1088,20 @@ impl Desktop {
         self.notice = Some(Notice {
             message: message.into(),
             error: false,
+            dropout: false,
         });
+    }
+
+    /// The text stays until the next one replaces it (MainWindowViewModel.cs 213-223). An
+    /// error stays.
+    fn report_dropout(&mut self, message: String) {
+        if self.notice.as_ref().is_none_or(|notice| !notice.error) {
+            self.notice = Some(Notice {
+                message,
+                error: false,
+                dropout: true,
+            });
+        }
     }
 
     /// Says in the status line that a command does nothing until the take is finished.
@@ -1093,6 +1119,7 @@ impl Desktop {
         self.notice = Some(Notice {
             message: format!("{task}. {error}"),
             error: true,
+            dropout: false,
         });
     }
 
@@ -1150,6 +1177,7 @@ impl Desktop {
         self.assistant.project_opened(&document);
         self.editor_visible = false;
         self.devices_detail_visible = false;
+        self.detail_reopens_clip = false;
         self.clip_maximized = false;
         self.focus_clip_toggle = false;
         self.view = View::Arrangement;
@@ -1350,7 +1378,10 @@ impl Desktop {
                 }
                 self.restore_custom_approvals();
                 match history {
-                    Ok(()) => self.status(format!("Opened {}", files::title(&project.path))),
+                    Ok(()) => self.status(settings::loc_format(
+                        "Opened {0}",
+                        &[&files::title(&project.path)],
+                    )),
                     Err(error) => {
                         self.error("Opened project, but could not read version history", error)
                     }
@@ -1512,13 +1543,17 @@ impl Desktop {
     }
 
     fn finish_note_placement(&mut self, ctx: &Context) -> bool {
+        let open = self.roll_clip();
         let Some(workspace) = &mut self.workspace else {
             return true;
         };
         let stamp = workspace.session.stamp();
-        let notes = workspace.editor.settle_note_placement(stamp);
+        let mut notes = workspace.editor.settle_note_placement(stamp);
         if notes.is_empty() {
             return true;
+        }
+        if let Some(open) = open {
+            notes = open.commands(&workspace.session, notes);
         }
         let mut applied = false;
         self.edit(ctx, |session| {
@@ -2061,7 +2096,7 @@ impl Desktop {
                     workspace.session.document().warnings().len()
                 ));
                 let title = files::title(&path);
-                let mut message = format!("Saved {title}");
+                let mut message = settings::loc_format("Saved {0}", &[&title]);
                 for warning in workspace.session.document().warnings() {
                     if warning.contains(": missing plug-in ID.") {
                         message.push_str(" · ");
@@ -2102,6 +2137,7 @@ impl Desktop {
                         path.display()
                     ),
                     error: true,
+                    dropout: false,
                 });
                 false
             }
@@ -2732,7 +2768,7 @@ impl Desktop {
         draft: &ExportDraft,
         request: Option<&ndms_mcp::HostRequest>,
     ) -> Option<PathBuf> {
-        let workspace = self.workspace.as_ref()?;
+        self.workspace.as_ref()?;
         if self.operation_modal_active() {
             return None;
         }
@@ -2745,7 +2781,8 @@ impl Desktop {
                 language.text("Export mix"),
                 &match request.map(ndms_mcp::HostRequest::action) {
                     Some(ndms_mcp::HostAction::Export(spec)) => spec.mix_title().to_owned(),
-                    _ => workspace.title(),
+                    // MainWindow.Files.cs 93. Another export does not suggest another name.
+                    _ => "Nota Export".to_owned(),
                 },
                 draft.options.format.extension(),
                 parent,
@@ -2964,6 +3001,11 @@ impl Desktop {
             self.revision_changed(ctx);
         }
         let can_play = self.play_ready();
+        if let Some(workspace) = &mut self.workspace {
+            // A script run takes this with its project snapshot and renders at it.
+            let rate = self.playback.active_render_sample_rate();
+            workspace.session.set_render_sample_rate(rate);
+        }
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &mut self.workspace) else {
             return;
         };
@@ -3048,10 +3090,10 @@ impl Desktop {
                             session,
                             writing.then_some(playback.beat),
                             |target| parameter_recording.owns(stamp, target),
-                            |session, track| {
+                            |session, track, chain| {
                                 let sender = playback
                                     .continuing_meters(session)
-                                    .and_then(|m| m.instrument_actions(session, track).cloned());
+                                    .and_then(|m| m.actions(session, track, chain).cloned());
                                 let end = writing.then(|| {
                                     let rate = playback
                                         .active_render_sample_rate()
@@ -3406,14 +3448,28 @@ impl Desktop {
     }
 
     fn show_selection_detail(&mut self, detail: arrangement::SelectionDetail, ctx: &Context) {
-        let explicit = !matches!(detail, arrangement::SelectionDetail::Follow);
-        if !explicit && !self.settings.current.open_detail_on_select {
-            return;
-        }
         let Some(workspace) = &mut self.workspace else {
             return;
         };
-        let Some(selection) = workspace.arrangement.selection else {
+        let selection = workspace.arrangement.selection;
+        if selection.is_none() && !workspace.arrangement.master_selected {
+            return;
+        }
+        if matches!(detail, arrangement::SelectionDetail::Follow) {
+            // An open editor follows by itself. Every other panel shows the devices, and a
+            // closed one opens only with the setting (DetailDecision.cs 20-23).
+            if !self.editor_visible && !workspace.editor.is_floating() {
+                self.detail_reopens_clip = false;
+                if self.devices_detail_visible || self.settings.current.open_detail_on_select {
+                    self.show_devices_detail();
+                    ctx.request_repaint();
+                }
+            }
+            return;
+        }
+        let Some(selection) = selection else {
+            self.show_devices_detail();
+            ctx.request_repaint();
             return;
         };
         if self.view == View::Arrangement
@@ -3427,30 +3483,28 @@ impl Desktop {
             self.editor_visible = true;
             self.devices_detail_visible = false;
         } else if selection.clip.is_some() {
-            if explicit {
-                workspace.editor.select_detail_tab(false);
-                let together = matches!(detail, arrangement::SelectionDetail::OpenSelectedMidi);
-                if together {
-                    self.settings.current.clip_panel.track_mode = false;
-                }
-                if !self.settings.current.clip_panel.track_mode {
-                    let additional = workspace
-                        .arrangement
-                        .additional_midi_selections(&workspace.session, &workspace.song);
-                    if let Some(id) = editor::Editor::palette_target(
-                        &workspace.session,
-                        &workspace.song,
-                        Some(selection),
-                    ) {
-                        workspace
-                            .editor
-                            .open_arrangement_clips((id, selection), additional);
-                    }
+            workspace.editor.select_detail_tab(false);
+            let together = matches!(detail, arrangement::SelectionDetail::OpenSelectedMidi);
+            if together {
+                self.settings.current.clip_panel.track_mode = false;
+            }
+            if !self.settings.current.clip_panel.track_mode {
+                let additional = workspace
+                    .arrangement
+                    .additional_midi_selections(&workspace.session, &workspace.song);
+                if let Some(id) = editor::Editor::palette_target(
+                    &workspace.session,
+                    &workspace.song,
+                    Some(selection),
+                ) {
+                    workspace
+                        .editor
+                        .open_arrangement_clips((id, selection), additional);
                 }
             }
             self.editor_visible = true;
             self.devices_detail_visible = false;
-        } else if explicit || !self.editor_visible && !workspace.editor.is_floating() {
+        } else {
             self.show_devices_detail();
         }
         ctx.request_repaint();
@@ -3784,6 +3838,7 @@ impl Desktop {
                     | Action::ToggleFollowPlayhead
                     | Action::ToggleFullscreen
                     | Action::DeviceWindow
+                    | Action::AudioSettings
                     | Action::ResetDropouts
             )
         {
@@ -3828,7 +3883,13 @@ impl Desktop {
                     && !self.settings.is_open()
                     && !self.operation_modal_active()
                 {
-                    self.modal = Some(Modal::Help(dialog));
+                    // The start screen keeps the notes over it (MainWindow.Welcome.cs 43).
+                    if self.show_welcome || ctx.embed_viewports() {
+                        self.modal = Some(Modal::Help(dialog));
+                    } else {
+                        dialog.acknowledge(&mut self.settings.current.last_seen_version);
+                        workspace_ui::help::Dialog::replace(&mut self.help_window, dialog);
+                    }
                     ctx.request_repaint();
                 }
             }
@@ -4362,22 +4423,13 @@ impl Desktop {
             Action::Grid(id, host) => self.step_grid(ctx, host, id),
             Action::WindowCommand(id) => self.window_command(id, ctx),
             Action::RollCommand(stamp, clip, id) => {
-                if self.view != View::Arrangement || self.waits_for_recording() {
+                if self.waits_for_recording() || self.roll_target() != Some((stamp, clip)) {
                     return;
                 }
-                let Some(ws) = &mut self.workspace else {
+                let Some((open, ws)) = self.roll_clip().zip(self.workspace.as_mut()) else {
                     return;
                 };
-                let Some(selection) = ws.arrangement.selection else {
-                    return;
-                };
-                if ws.session.stamp() != stamp
-                    || editor::Editor::palette_target(&ws.session, &ws.song, Some(selection))
-                        != Some(clip)
-                {
-                    return;
-                }
-                let result = ws.editor.roll_command(&ws.session, &ws.song, selection, id);
+                let result = ws.editor.roll_command(&ws.session, &ws.song, open, id);
                 let stamp = if id == settings::Shortcut::RollQuantize && result.is_ok() {
                     if !self.finish_note_placement(ctx) {
                         return;
@@ -4393,9 +4445,7 @@ impl Desktop {
                     {
                         self.status("No selected notes need quantizing.")
                     }
-                    Ok(commands) if commands.is_empty() => {
-                        self.show_selection_detail(arrangement::SelectionDetail::Open, ctx)
-                    }
+                    Ok(commands) if commands.is_empty() => self.show_roll_clip(ctx),
                     Ok(commands) => self.dispatch(Action::PanelCommands(stamp, commands), ctx),
                     Err(reason) => self.status(reason),
                 }
@@ -4801,7 +4851,8 @@ impl Desktop {
                     self.status("The project changed before the track could be added.");
                     return;
                 }
-                if add.kind == arrangement::add_track::NewTrack::RHYTHM {
+                use arrangement::add_track::{self, NewTrack, StartingInstrument};
+                if add.kind == NewTrack::RHYTHM {
                     use browser::device_drop::{RHYTHM, Source, Target};
                     // The kit is prepared off the UI thread and comes with the track in one edit.
                     Source::Builtin(ndms_session::DeviceKind::Instrument, RHYTHM).queue(
@@ -4811,7 +4862,8 @@ impl Desktop {
                     );
                     return;
                 }
-                let result = arrangement::add_track::commands(&workspace.session, add, |id| {
+                let starting = self.settings.current.starting_instrument;
+                let result = add_track::commands(&workspace.session, add, starting, |id| {
                     self.settings
                         .current
                         .plugin_visibility
@@ -4834,6 +4886,10 @@ impl Desktop {
                     && workspace.session.track_index(track).is_some()
                 {
                     workspace.arrangement.select_added_track(track);
+                    if add.kind == NewTrack::Default && starting == StartingInstrument::None {
+                        let text = "Empty instrument track. Drop or pick an instrument.";
+                        self.status(self.settings.current.ui_language().text(text));
+                    }
                 }
             }
             Action::ToggleTempoRecording => {
@@ -4897,19 +4953,28 @@ impl Desktop {
             Action::ControllerCommands(mut commands) => {
                 // Remembering a MIDI binding never grants permission to change a
                 // custom program. Check again at dispatch, including after reopen.
-                commands.retain(|command| match *command {
-                    Command::SetCustomDeviceParameter {
-                        device,
-                        parameter_id,
-                        ..
-                    } => self.workspace.as_ref().is_some_and(|workspace| {
-                        self.playback.allows_custom_controller_parameter(
-                            &workspace.session,
+                commands.retain(|command| {
+                    let session = self.workspace.as_ref().map(|w| &w.session);
+                    let playback = &self.playback;
+                    if let Some((rack, control, _)) = command.custom_rack_parameter() {
+                        return session.is_some_and(|session| {
+                            playback.allows_custom_rack_controller_parameter(session, rack, control)
+                        });
+                    }
+                    match *command {
+                        Command::SetCustomDeviceParameter {
                             device,
                             parameter_id,
-                        )
-                    }),
-                    _ => true,
+                            ..
+                        } => session.is_some_and(|session| {
+                            playback.allows_custom_controller_parameter(
+                                session,
+                                device,
+                                parameter_id,
+                            )
+                        }),
+                        _ => true,
+                    }
                 });
                 self.follow_controller(&commands, ctx);
                 let commands = self.controller_parameter_commands(commands);
@@ -5162,12 +5227,21 @@ impl Desktop {
                 if let Some(workspace) = &mut self.workspace
                     && workspace.session.track_index(track).is_some()
                 {
+                    // A filled slot on the track that is already selected brings back its own
+                    // editor (DetailDecision.cs 34-50).
+                    let slot = self.view == View::Session
+                        && workspace.selected_track() == Some(track)
+                        && self
+                            .studio
+                            .selected_clip_slot(&workspace.session)
+                            .is_some_and(|(selected, _)| selected == track);
                     workspace.arrangement.select(track);
                     if self.view == View::Session && self.studio.follow_track(Some(track)) {
                         workspace.editor.cancel_gestures();
                         ctx.request_repaint();
                     }
                     self.show_selection_detail(arrangement::SelectionDetail::Follow, ctx);
+                    self.detail_reopens_clip |= slot;
                 }
             }
             Action::EditCustomScript(stamp, device) => {
@@ -5231,8 +5305,8 @@ impl Desktop {
                     workspace.arrangement.select_master();
                     if self.view == View::Session && self.studio.follow_track(None) {
                         workspace.editor.cancel_gestures();
-                        ctx.request_repaint();
                     }
+                    self.show_selection_detail(arrangement::SelectionDetail::Follow, ctx);
                     ctx.request_repaint();
                 }
             }
@@ -5268,6 +5342,9 @@ impl Desktop {
                 }
             }
             Action::DeviceWindow => self.devices.open(),
+            Action::AudioSettings => self
+                .settings
+                .open_page(settings::Page::Connection(settings::ConnectionPage::Audio)),
             Action::OutputBuffer(frames) => {
                 if self.recording.busy() {
                     self.status("Finish recording before changing the audio output.");
@@ -5593,6 +5670,7 @@ impl Desktop {
             self.palette_kit = None;
             self.error("Could not import audio or apply a library action", error);
         }
+        self.finish_palette_sound(ctx);
     }
 
     fn suspend_remote(&mut self) {
@@ -6072,6 +6150,7 @@ impl Desktop {
             self.status(message);
         }
         self.keep_scene_clock(ctx);
+        self.keep_mod_wheels(ctx);
         self.keep_played_parameters(ctx);
         if was_playing && !self.playback.playing {
             self.finish_transport_automation(ctx);
@@ -6082,9 +6161,14 @@ impl Desktop {
                 Some(earlier) if error => Notice {
                     message: format!("{} {message}", earlier.message),
                     error,
+                    dropout: false,
                 },
                 Some(earlier) if earlier.error => earlier,
-                _ => Notice { message, error },
+                _ => Notice {
+                    message,
+                    error,
+                    dropout: false,
+                },
             });
         }
         self.recording.sync_asio_input(self.playback.asio_input());
@@ -7133,6 +7217,7 @@ impl WindowApp for Desktop {
             self.device_editor
                 .sync_hosted_loading(ctx, session, &mut self.playback);
         }
+        self.device_editor.playhead = self.playback.beat;
         let recording_after_typing = self.tick(ctx);
         if self.exit_approved {
             return;
@@ -7170,7 +7255,7 @@ impl WindowApp for Desktop {
         let project = self
             .path()
             .map_or_else(|| language.text("Untitled").to_owned(), files::title);
-        let title = window_chrome::native_title(&project, self.dirty());
+        let title = window_chrome::native_title(&project);
         if title != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.title = title;

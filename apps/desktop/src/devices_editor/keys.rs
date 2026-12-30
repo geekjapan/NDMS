@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Pickup visualization and interaction follow Nota at ea4778c2.
 
+use crate::settings::loc;
 use eframe::egui::{
     self, Align2, FontId, Painter, PointerButton, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
 };
@@ -171,8 +172,9 @@ impl Panel<'_> {
             let mut values = [symmetry, distance];
             let (bounds, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
             let plot = bounds.shrink(PADDING);
-            let response = response
-                .on_hover_text("Drag horizontally for symmetry and vertically for distance");
+            let response = response.on_hover_text(loc(
+                "Drag horizontally for symmetry and vertically for distance",
+            ));
             let id = ui.id().with("pickup-drag");
             let frame = ui.ctx().cumulative_frame_nr();
             let primary = PointerButton::Primary;

@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use crate::{SessionError, identity::items};
+use crate::SessionError;
 
 /// Install a fresh built-in or clear the instrument (-2) after caller-side authorization.
 pub fn replace_instrument_row(
@@ -36,18 +36,18 @@ pub(super) fn install_instrument(
             "invalid built-in instrument replacement",
         ));
     }
-    if kind != -2
-        && matches!(track["instrument"]["kind"].as_i64(), Some(3 | 4))
-        && uses_instrument_rack_routes(manifest, source)
-    {
-        return Err(SessionError::InvalidEdit(
-            "instrument rack has routed children",
-        ));
-    }
+    let was_rack = matches!(track["instrument"]["kind"].as_i64(), Some(3 | 4));
     retire_parts(manifest, source);
     // As in DeviceOps, replacement keeps indexed controls. Only removal clears them.
     if kind == -2 {
         clear_instrument_controls(manifest, source, true);
+    } else if was_rack {
+        // Nota leaves these links on the retired chains (EngineDevices.cpp:796). Here they are
+        // addressed by position and would drive the chains of the next rack.
+        clear_rack_child_routes(manifest, source, false);
+        if !instrument["state"].is_null() {
+            clear_lanes(manifest, source, false);
+        }
     }
     manifest["tracks"][source]["instrument"] = instrument;
     Ok(())
@@ -113,40 +113,26 @@ fn rack_cc_destination(row: &Value, host: &str, chain: &str) -> bool {
     row[chain].as_u64().is_some() && instrument_rack_host(&row[host])
 }
 
-fn uses_instrument_rack_routes(manifest: &Value, source: usize) -> bool {
-    let track = &manifest["tracks"][source];
-    items(&track["nestedSidechains"])
-        .iter()
-        .any(|route| instrument_rack_host(&route["host"]) && route["source"].as_u64().is_some())
-        || items(&track["midiEffects"]).iter().any(|row| {
-            row["kind"].as_i64() == Some(0)
-                && rack_cc_destination(row, "ccDestDevice", "ccDestChain")
-        })
-        || items(&track["nestedCcRoutes"]).iter().any(|route| {
-            instrument_rack_host(&route["host"])
-                || rack_cc_destination(route, "destDevice", "destChain")
-        })
-        || items(&manifest["tracks"])
-            .iter()
-            .enumerate()
-            .map(|(index, track)| (Some(index), track))
-            .chain([(None, &manifest["master"])])
-            .any(|(owner, bus)| {
-                items(&bus["cvLinks"])
-                    .iter()
-                    .any(|link| instrument_cv_link(link, owner, source, false))
-            })
-}
-
 /// Rack child links always go. `direct` also clears controls on the instrument itself.
 pub(super) fn clear_instrument_controls(manifest: &mut Value, source: usize, direct: bool) {
-    let track = &mut manifest["tracks"][source];
-    if let Some(lanes) = track.get_mut("automation").and_then(Value::as_array_mut) {
+    clear_lanes(manifest, source, direct);
+    clear_rack_child_routes(manifest, source, direct);
+}
+
+fn clear_lanes(manifest: &mut Value, source: usize, direct: bool) {
+    if let Some(lanes) = manifest["tracks"][source]
+        .get_mut("automation")
+        .and_then(Value::as_array_mut)
+    {
         lanes.retain(|lane| {
             !super::automation_targets_instrument_slot(lane)
                 || !direct && lane["chain"].as_u64().is_none()
         });
     }
+}
+
+fn clear_rack_child_routes(manifest: &mut Value, source: usize, direct: bool) {
+    let track = &mut manifest["tracks"][source];
     if let Some(routes) = track
         .get_mut("nestedSidechains")
         .and_then(Value::as_array_mut)

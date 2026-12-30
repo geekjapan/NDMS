@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Catalog edit contracts adapted from Nota DAW Team and contributors (2026).
 
-use ndms_session::{Command, PluginId, TrackId, TrackKind, TrackReservation};
+use ndms_session::{Command, DeviceKind, PluginId, TrackId, TrackKind, TrackReservation};
 use serde::Deserialize;
 #[cfg(feature = "worker")]
 use serde_json::Value;
@@ -16,6 +16,9 @@ use crate::{
 };
 
 mod automation;
+mod mapping;
+
+pub(crate) use mapping::MacroChild;
 
 pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
     ("add_plugin_effect", &["trackId", "catalogIndex"]),
@@ -48,12 +51,14 @@ struct SharedCatalog {
     plugin_project_edits: bool,
     plugins: Option<Vec<SharedRow>>,
     plugin_automation: Option<automation::Publication>,
+    rack_plugins: Option<mapping::Publication>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Catalog {
     entries: Vec<Entry>,
     pub(crate) automation: Option<automation::Publication>,
+    rack_plugins: Option<mapping::Publication>,
 }
 
 impl Catalog {
@@ -95,7 +100,37 @@ impl Catalog {
         Ok(Self {
             entries,
             automation: snapshot.plugin_automation,
+            rack_plugins: snapshot.rack_plugins,
         })
+    }
+
+    /// The plug-ins that the owner lets scripts place in this project.
+    pub(crate) fn editable(&self) -> std::sync::Arc<[(PluginId, DeviceKind)]> {
+        let kind = |entry: &Entry| match entry.instrument {
+            true => DeviceKind::Instrument,
+            false => DeviceKind::Audio,
+        };
+        self.entries
+            .iter()
+            .map(|entry| (entry.id, kind(entry)))
+            .collect()
+    }
+
+    /// Whether every place that this catalog names was read at `stamp`.
+    pub(crate) fn is_current(&self, stamp: ndms_session::Stamp) -> bool {
+        let automation = self.automation.as_ref().map(|shared| shared.stamp);
+        let rack_plugins = self.rack_plugins.as_ref().map(|shared| shared.stamp);
+        [automation, rack_plugins]
+            .into_iter()
+            .flatten()
+            .all(|shared| shared == stamp)
+    }
+
+    /// Open the shared plug-ins in the project's racks to macro mappings.
+    pub(crate) fn mark_rack_plugins(&self, project: &mut ProjectView) {
+        if let Some(shared) = &self.rack_plugins {
+            shared.mark(project);
+        }
     }
 
     pub(crate) fn current_automation(
@@ -110,7 +145,10 @@ impl Catalog {
     #[cfg(feature = "worker")]
     pub(crate) fn enables(&self, operation: &str) -> bool {
         if operation == "add_plugin_param_automation" {
-            return self.automation.is_some();
+            return self
+                .automation
+                .as_ref()
+                .is_some_and(automation::Publication::has_effects);
         }
         let instrument = operation != "add_plugin_effect";
         self.entries
@@ -237,7 +275,7 @@ fn set_instrument_view(project: &mut ProjectView, index: usize, replaces_existin
     row.instrument_off = true;
     row.external_midi = Default::default();
     row.editable_instrument = false;
-    row.groupable_instrument = false;
+    row.groupable_instrument = true;
     row.parameter_instrument = None;
 }
 

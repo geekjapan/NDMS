@@ -68,7 +68,7 @@ fn a_held_wheel_bends_the_instrument_of_its_track() {
                     preview.update(ctx, Some(&mut control), Some(session), true);
                 });
                 assert!(edits.is_empty(), "kind {kind}: {edits:?}");
-                let value = slider(&nodes).numeric_value().unwrap() / 16_384.0;
+                let value = slider(&nodes).numeric_value().unwrap();
                 if step == 1 {
                     position = value;
                 } else if turn.is_some() && step == 3 {

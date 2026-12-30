@@ -330,7 +330,9 @@ fn rejected_batches_preserve_the_project_and_redo_even_when_caught() {
         "let n = notes(512); for(let i=0;i<140;i++) n=[n]; nota.add_notes({...clip,notes:n})",
         "const laneIndex=nota.add_automation_lane({trackId,target:'pan'}); nota.set_automation_points({trackId,laneIndex,points:[{beat:0,value:0,curve:'no'}]})",
         "nota.set_device_params({device:{track:trackId,chain:'instrument'},raw:[{index:9999,value:0.5}]})",
-        "nota.consolidate_clips({trackIds:[0],startBeat:0,endBeat:4})",
+        // Nota skips unknown track ids in consolidate_clips (ClipRangeOps.cpp:678-683,
+        // MidiTools.cs:118-126), so test a rejected range instead.
+        "nota.consolidate_clips({trackIds:[trackId],startBeat:0,endBeat:1e9})",
         "nota.rename_track({trackId,name:5})",
     ] {
         let body = format!("nota.set_tempo({{bpm:133}}); try {{ {action}; }} catch {{}}");

@@ -232,8 +232,10 @@ impl ModularHeaders<'_> {
                 .window_actions
                 .push(crate::Action::TrackFreeze(session.stamp(), edit, tracks));
         }
-        if result.selection_detail.is_some() {
-            ui.ctx().request_repaint();
+        if let Some(detail) = result.selection_detail {
+            input
+                .window_actions
+                .push(crate::Action::ShowSelectionDetail(detail));
         }
         hovered
     }

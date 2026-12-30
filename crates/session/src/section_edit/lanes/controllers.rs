@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use super::{JOIN_EPSILON, Point, SessionError, array, piece_curve, value_at};
+use super::{JOIN_EPSILON, Point, SessionError, around, array, cut_curve, shape};
 
 fn controller_number(lane: &Value) -> Result<u64, SessionError> {
     if !lane.is_object() {
@@ -33,13 +33,44 @@ fn normalize(points: &mut Vec<Point<'_>>) {
     });
 }
 
-fn slice(
-    lane: &Value,
-    ctl: u64,
-    from: f64,
-    to: f64,
-    release: bool,
-) -> Result<Vec<Point<'static>>, SessionError> {
+/// A controller curve cut at beats of its own. Nota works on floats here (AutomationTypes.cpp:11-37),
+/// while the points themselves keep the digits they were stored with.
+struct Curve<'p, 'a> {
+    points: &'p [Point<'a>],
+    switch: bool,
+}
+
+impl Curve<'_, '_> {
+    fn value(&self, beat: f64) -> f64 {
+        around(self.points, beat).unwrap_or_else(|[left, right]| {
+            if self.switch {
+                return left.value;
+            }
+            let (from, to) = (left.value as f32, right.value as f32);
+            let t = (beat - left.beat) / (right.beat - left.beat);
+            let shape = shape(t, f64::from(left.curve as f32));
+            f64::from((f64::from(from) + f64::from(to - from) * shape) as f32)
+        })
+    }
+
+    fn piece(&self, from: f64, to: f64) -> f64 {
+        cut_curve(self.points, from, to, |curve, fraction| {
+            if fraction == 1. {
+                curve
+            } else {
+                f64::from((f64::from(curve as f32) * fraction) as f32)
+            }
+        })
+    }
+}
+
+/// The points a clip keeps between two beats, and whether it holds a pedal or the wheel at the end.
+struct Slice {
+    points: Vec<Point<'static>>,
+    held: bool,
+}
+
+fn slice(lane: &Value, ctl: u64, from: f64, to: f64) -> Result<Slice, SessionError> {
     let beats = array(&lane["beats"], "controller beats")?;
     let values = array(&lane["values"], "controller values")?;
     let curves = array(&lane["curves"], "controller curves")?;
@@ -75,16 +106,25 @@ fn slice(
         .collect::<Result<Vec<_>, SessionError>>()?;
     normalize(&mut points);
     let Some(first) = points.first() else {
-        return Ok(Vec::new());
+        return Ok(Slice {
+            points: Vec::new(),
+            held: false,
+        });
     };
-    let switch = matches!(ctl, 64..=69);
+    let curve = Curve {
+        points: &points,
+        switch: matches!(ctl, 64..=69),
+    };
+    let switch = curve.switch;
+    let held = (switch || ctl == 128) && to >= first.beat;
+    let mut last_at = from;
     let mut out = Vec::new();
     if from >= first.beat {
         out.push(Point {
             row: None,
             beat: 0.,
-            value: value_at(&points, from, switch),
-            curve: piece_curve(&points, from, to),
+            value: curve.value(from),
+            curve: curve.piece(from, to),
         });
     }
     for point in points
@@ -95,15 +135,16 @@ fn slice(
             beat: point.beat - from,
             ..*point
         });
+        last_at = point.beat;
     }
-    let end_value = value_at(&points, to, switch);
+    let end_value = curve.value(to);
     if !switch
         && points
             .windows(2)
             .any(|pair| pair[0].beat < to && pair[1].beat > from && pair[0].value != pair[1].value)
     {
         if let Some(last) = out.last_mut() {
-            last.curve = piece_curve(&points, from + last.beat, to);
+            last.curve = curve.piece(last_at, to);
         }
         out.push(Point {
             row: None,
@@ -112,15 +153,10 @@ fn slice(
             curve: 0.,
         });
     }
-    if release && (switch || ctl == 128) && to >= first.beat && end_value != 0. {
-        out.push(Point {
-            row: None,
-            beat: to - from,
-            value: 0.,
-            curve: 0.,
-        });
-    }
-    Ok(out)
+    Ok(Slice {
+        points: out,
+        held: held && end_value != 0.,
+    })
 }
 
 fn write_points(lane: &mut Value, points: &[Point<'_>], has_curves: bool) {
@@ -139,7 +175,7 @@ pub(crate) fn slice_controllers(clip: &mut Value, from: f64, to: f64) -> Result<
         .as_array_mut()
         .ok_or(SessionError::MalformedField("controllers"))?;
     for lane in lanes.iter_mut() {
-        let points = slice(lane, controller_number(lane)?, from, to, false)?;
+        let points = slice(lane, controller_number(lane)?, from, to)?.points;
         write_points(lane, &points, lane.get("curves").is_some());
     }
     lanes.retain(|lane| {
@@ -166,10 +202,11 @@ impl ControllerMerge {
     pub(crate) fn append(
         &mut self,
         clip: &Value,
-        from: f64,
-        to: f64,
-        shift: f64,
+        origin: f64,
+        start: f64,
+        window: std::ops::Range<f64>,
     ) -> Result<(), SessionError> {
+        let (from, to) = (window.start - origin, window.end - origin);
         for lane in array(&clip["controllers"], "controllers")? {
             let ctl = controller_number(lane)?;
             let channel = match &lane["channel"] {
@@ -207,9 +244,20 @@ impl ControllerMerge {
             }
             joined.channel = joined.channel.or(channel);
             joined.has_curves |= !lane["curves"].is_null();
-            for mut point in slice(lane, ctl, from, to, true)? {
-                point.beat += shift;
-                joined.points.push(point);
+            let slice = slice(lane, ctl, from, to)?;
+            joined
+                .points
+                .extend(slice.points.into_iter().map(|point| Point {
+                    beat: point.beat + (window.start - start),
+                    ..point
+                }));
+            if slice.held {
+                joined.points.push(Point {
+                    row: None,
+                    beat: window.end - start,
+                    value: 0.,
+                    curve: 0.,
+                });
             }
         }
         Ok(())

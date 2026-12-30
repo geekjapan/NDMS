@@ -252,19 +252,41 @@ impl Approvals {
         id: DeviceId,
         parameter: u32,
     ) -> bool {
-        let Some(grant) = self.active.get(&GrantKey::Track(id)) else {
-            return false;
+        self.allows_controller(session, GrantKey::Track(id), |p| p.id == parameter)
+    }
+
+    pub(crate) fn allows_rack_controller_parameter(
+        &self,
+        session: &ProjectSession,
+        rack: DeviceId,
+        control: ndms_session::RackCustomParameter,
+    ) -> bool {
+        let path = ndms_racks::HostedEffectAddress {
+            drum: control.outer_chain,
+            chain: control.chain,
+            slot: control.slot,
         };
-        let super::Target::Track(device) = grant.review.target else {
+        self.allows_controller(session, GrantKey::RackTrack(rack, path), |p| {
+            p.slot == control.parameter
+        })
+    }
+
+    fn allows_controller(
+        &self,
+        session: &ProjectSession,
+        key: GrantKey,
+        parameter: impl Fn(&ndms_custom::Parameter) -> bool,
+    ) -> bool {
+        let Some(grant) = self.active.get(&key) else {
             return false;
         };
         grant.source_stamp == session.stamp()
-            && grant.program.parameters().iter().any(|p| p.id == parameter)
+            && grant.program.parameters().iter().any(parameter)
             // An approved device can still be waiting for its first renderer
             // while stopped. Only the untrusted fault closes the grant here.
             && grant.telemetry.fault().0 != 3
             && grant.review.matches(session)
-            && Review::controller_parameters(session, device)
+            && Review::controller_parameters(session, grant.review.target)
                 .is_some_and(|controls| controls.binding == grant.key.binding)
     }
 }
@@ -276,12 +298,20 @@ pub(crate) fn rack_key(host: i64, control: ndms_session::RackCustomParameter) ->
     let host = control.outer_chain.map_or(host, |chain| {
         i64::from(ndms_racks::grouping::DRUM_BASE) - chain as i64
     });
+    rack_effect_key(host, control.chain, control.slot, control.parameter.into())
+}
+
+/// One parameter of an effect in a rack chain. Each component fits 16 bits.
+pub(crate) fn rack_effect_key(
+    host: i64,
+    chain: usize,
+    slot: usize,
+    parameter: usize,
+) -> AutomationLaneKey {
     AutomationLaneKey(
         RACK_TARGET,
         host,
-        ((control.chain as i64) << 24)
-            | ((control.slot as i64) << 8)
-            | i64::from(control.parameter),
+        ((chain as i64) << 32) | ((slot as i64) << 16) | parameter as i64,
     )
 }
 
@@ -289,16 +319,11 @@ pub(crate) fn rack_lane(lane: &serde_json::Value) -> Option<AutomationLaneKey> {
     if lane["target"] != 2 || !lane["pluginParamId"].is_null() {
         return None;
     }
-    let chain = u16::try_from(lane["chain"].as_u64()?).ok()?;
-    let slot = u16::try_from(lane["slot"].as_u64()?).ok()?;
-    let parameter = u8::try_from(lane["paramIndex"].as_u64()?).ok()?;
-    Some(rack_key(
+    let component = |name: &str| Some(usize::from(u16::try_from(lane[name].as_u64()?).ok()?));
+    Some(rack_effect_key(
         lane["deviceIndex"].as_i64().unwrap_or(-1),
-        ndms_session::RackCustomParameter {
-            outer_chain: None,
-            chain: chain.into(),
-            slot: slot.into(),
-            parameter,
-        },
+        component("chain")?,
+        component("slot")?,
+        component("paramIndex")?,
     ))
 }

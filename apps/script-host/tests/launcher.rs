@@ -20,7 +20,7 @@ use ndms_project::ProjectDocument;
 use ndms_scripts::{
     Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun, review_bundle_script,
 };
-use ndms_session::{ProjectSession, SessionError};
+use ndms_session::ProjectSession;
 use serde_json::{Value, json};
 
 fn fixture(tracks: Value) -> (ScriptHost, ProjectSession) {
@@ -221,10 +221,6 @@ fn copy_and_clear_keep_the_worker_and_authoritative_host_guards() {
             "destroy",
             "nota.copy_session_slot({srcTrackId:a,srcScene:0,dstTrackId:audio,dstScene:1})",
         ),
-        (
-            "destroy",
-            "nota.copy_session_slot({srcTrackId:a,srcScene:0,dstTrackId:b,dstScene:1})",
-        ),
     ] {
         let source = format!(
             "tool({{can:'{authority}',run() {{
@@ -239,20 +235,51 @@ fn copy_and_clear_keep_the_worker_and_authoritative_host_guards() {
             refused(&source, |source| stage(&host, &session, source, &cancel));
             continue;
         }
-        if edit.contains("dstTrackId:b") {
-            assert!(matches!(
-                result,
-                Err(ScriptError::Session(SessionError::InvalidEdit(
-                    "destination track has a different articulation map"
-                )))
-            ));
-        } else {
-            assert!(matches!(result, Err(ScriptError::Rejected(_))));
-        }
+        assert!(matches!(result, Err(ScriptError::Rejected(_))));
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
         assert!(!session.can_undo());
     }
+}
+
+#[test]
+fn f2228_copy_replaces_a_filled_slot_on_a_track_with_another_articulation_map() {
+    // EngineSessionSlots.cpp:673-691
+    let (host, mut session) = fixture(json!([
+        {"type":1,"articulationMap":{"articulations":[{"id":1},{"id":2}]},
+         "sessionSlots":[{"scene":0,"name":"Lead","lengthBeats":2,
+            "notes":[{"pitch":72,"start":0,"length":1,"velocity":1,"articulation":2}]}]},
+        {"type":1,"articulationMap":{"articulations":[{"id":1}]},
+         "sessionSlots":[{"scene":1,"name":"Old","lengthBeats":4,"notes":[]}]}
+    ]));
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:'destroy',run() {
+            const [{id:a},{id:b}] = nota.get_overview().tracks;
+            const copy = nota.copy_session_slot({srcTrackId:a,srcScene:0,dstTrackId:b,dstScene:1});
+            return {copy,notes:nota.get_session_notes({trackId:b,scene:1}),view:nota.get_session()};
+        }})
+    "#;
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    assert_eq!(result.result["copy"], true);
+    assert_eq!(result.result["notes"][0]["pitch"], 72);
+    let slots = result.result["view"]["filledSlots"].as_array().unwrap();
+    assert_eq!(slots.len(), 2);
+    assert!(slots.iter().all(|slot| slot["name"] == "Lead"));
+    let after = &session.document().manifest()["tracks"][1];
+    assert_eq!(after["sessionSlots"].as_array().unwrap().len(), 1);
+    assert_eq!(after["sessionSlots"][0]["notes"][0]["articulation"], 2);
+    assert_eq!(
+        after["articulationMap"],
+        before["tracks"][1]["articulationMap"]
+    );
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
 }
 
 #[test]

@@ -256,7 +256,8 @@ fn f2112_right_browser_and_bottom_stack_preserve_working_edges() {
     assert_eq!(clip.left(), 0.0);
     assert_eq!(clip.right(), view.size.x);
     assert_eq!(mixer.x_range(), clip.x_range());
-    assert!(browser.center().x > view.size.x - 300.0);
+    // The browser opens at 344 (BodyLayout.cs 25).
+    assert!(browser.center().x > view.size.x - 350.0);
     let right_rail = rect(&view.frame(Vec::new()), "Track inspector").unwrap();
     assert!(right_rail.left() > view.size.x - 80.0);
     assert!(browser.bottom() <= mixer.center().y);
@@ -623,7 +624,8 @@ fn check_xl_dock(master: bool) {
 
     const XL: &str = "Reset XL editor height";
     let mut view = Harness::new(Preferences::default());
-    view.size.y = 1140.0;
+    // The XL panel keeps at least 180 of its 460 points (DeviceChainView.Xl.cs 29).
+    view.size.y = 1340.0;
     view.app.settings.current.dock_sizes.clip = Some(280.0);
     view.app.show_devices_detail();
     if master {
@@ -667,12 +669,12 @@ fn check_xl_dock(master: bool) {
     let default = view.edge(XL).center();
     view.drag(XL, vec2(0.0, 80.0), vec2(0.0, 1.0));
     let resized = view.edge(XL).center();
-    assert!(resized.y > default.y + 70.0);
+    assert!(resized.y > default.y + 70.0, "{default} {resized}");
     view.size.y = 510.0;
     let short = view.edge(XL);
     assert!(short.top() > 0.0 && short.bottom() < view.size.y);
     assert!(view.edge("Close dock").bottom() < view.size.y);
-    view.size.y = 1140.0;
+    view.size.y = 1340.0;
     assert_eq!(view.edge(XL).center(), resized);
     assert_eq!(view.app.settings.current.dock_sizes.clip, Some(280.0));
 
@@ -1620,7 +1622,8 @@ fn mixer_window_limit_includes_the_visible_detail_and_resets_on_close() {
     let small = view.frame(vec![]);
     let clip = rect(&small, CLIP).unwrap().center().y;
     let mixer = rect(&small, MIXER).unwrap().center().y;
-    assert!(clip > mixer && view.size.y - 31. - clip >= super::super::detail::Tab::MIN_HEIGHT);
+    // The piano roll keeps its 300 points (MainWindow.Detail.cs 148 and 1742-1769).
+    assert!(clip > mixer && view.size.y - 31. - clip >= 300.);
     assert_eq!(view.app.settings.current.dock_sizes.clip, None);
     view.context.set_zoom_factor(1.25);
     let zoomed = view.frame(vec![]);
@@ -2060,4 +2063,38 @@ fn f0383_map_compact_and_routes_restore_from_egui_memory() {
         .find(|(_, node)| node.label() == Some("Compact"))
         .unwrap();
     assert_eq!(compact.1.toggled(), Some(accesskit::Toggled::True));
+}
+
+#[test]
+fn f2011_the_browser_opens_at_the_pinned_width_and_narrows_to_its_minimum() {
+    // BodyLayout.cs 25-26 and 146.
+    let mut view = Harness::new(Preferences::default());
+    assert_eq!(view.edge(BROWSER).center().x, 344.);
+    view.drag(BROWSER, vec2(-300., 0.), vec2(-1., 0.));
+    assert_eq!(view.edge(BROWSER).center().x, 160.);
+    view.reset(BROWSER, vec2(-1., 0.));
+    assert_eq!(view.edge(BROWSER).center().x, 344.);
+    view.app.settings.current.dock_placement.browser = BrowserSide::Right;
+    assert_eq!(view.edge(BROWSER).center().x, view.size.x - 344.);
+    view.drag(BROWSER, vec2(300., 0.), vec2(1., 0.));
+    assert_eq!(view.edge(BROWSER).center().x, view.size.x - 160.);
+}
+
+#[test]
+fn f2011_the_midi_editor_keeps_more_room_than_the_other_tabs() {
+    // MainWindow.Detail.cs 148: 300 for the piano roll and 120 for every other content.
+    let mut view = Harness::new(Preferences::default());
+    view.app.show_mixer = false;
+    view.app.editor_visible = true;
+    let height = |view: &mut Harness| view.size.y - 31. - view.edge(CLIP).center().y;
+    view.activate("Pattern");
+    view.drag(CLIP, vec2(0., 600.), vec2(0., 1.));
+    assert_eq!(height(&mut view), 120.);
+    view.activate("Clip");
+    assert_eq!(height(&mut view), 300.);
+    view.activate("Pattern");
+    assert_eq!(height(&mut view), 120., "the chosen height is kept");
+    view.activate("Clip");
+    view.drag(CLIP, vec2(0., 600.), vec2(0., 1.));
+    assert_eq!(height(&mut view), 300.);
 }

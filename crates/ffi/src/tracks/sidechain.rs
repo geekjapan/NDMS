@@ -362,7 +362,7 @@ pub unsafe extern "C" fn nota_routing_sidechain(
 }
 
 #[test]
-fn replacing_a_rack_with_a_part_route_rejects_the_missing_destination() {
+fn replacing_a_rack_takes_the_routes_of_its_children_along() {
     use crate::{
         devices::{nota_track_clear_instrument, nota_track_set_builtin_instrument},
         history::{nota_engine_can_undo, nota_engine_clear_undo_history, nota_engine_undo},
@@ -401,14 +401,18 @@ fn replacing_a_rack_with_a_part_route_rejects_the_missing_destination() {
         );
     };
     render();
+    // Nota swaps the instrument without a check (EngineDevices.cpp:768-800).
     for kind in [3, 0] {
         assert_eq!(
             nota_track_set_builtin_instrument(engine, rack, kind),
-            NotaResult::InvalidArg
+            NotaResult::Ok
         );
+        assert_ne!(nota_track_instrument_id(engine, rack), original);
+        render();
+        assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+        assert_eq!(nota_engine_can_undo(engine), 0);
         assert_eq!(nota_track_instrument_id(engine, rack), original);
         assert_eq!(nota_rack_chain_device_count(engine, rack, 0), 1);
-        assert_eq!(nota_engine_can_undo(engine), 0);
         render();
     }
     assert_eq!(nota_track_clear_instrument(engine, rack), NotaResult::Ok);

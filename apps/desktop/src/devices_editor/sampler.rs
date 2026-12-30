@@ -9,16 +9,25 @@ use std::{
 };
 
 use eframe::egui::{self, ComboBox, DragValue, Ui};
-use ndms_instruments::{SamplerLoopMode, SamplerPlayback, SamplerProgram, SamplerSlicePolicy};
+use ndms_instruments::{
+    SamplerLoopMode, SamplerPlayback, SamplerProgram, SamplerSlicePolicy, detect_root,
+};
 use ndms_racks::EmbeddedSample;
 use ndms_session::{Command, DeviceId, SampleInstrumentKind, SessionNote, Stamp};
 
 use super::{
-    Card, Chain, envelope, filter_graph,
-    parameters::{Parameter, child_touch, held_slider, instrument_control, record_touch},
+    Card, Chain, envelope,
+    fields::{
+        BIPOLAR, Fields, PERCENT, Unit, dimmed,
+        parts::{root_key, step},
+        row, tabs_with, tips,
+    },
+    filter_graph,
+    parameters::{Parameter, child_touch, graph_entry},
     sample_selector,
+    volt::wheel,
 };
-use crate::theme;
+use crate::{editor::note_name, theme};
 
 pub(super) mod keyboard;
 mod modulation;
@@ -32,6 +41,16 @@ use source::{Input, Sample, Source};
 use wave::{Bounds, Change, MARKERS, Wave};
 
 pub(super) const KIND: i32 = 1;
+
+const ATTACK: Unit = Unit::Seconds(0.0005, 4.0);
+const RELEASE: Unit = Unit::Seconds(0.002, 6.0);
+const DECIBELS: Unit = Unit::Tenths(-24.0, 24.0, "dB");
+const OCTAVES: Unit = Unit::Tenths(-6.0, 6.0, "oct");
+const PRESSURE: Unit = Unit::Tenths(-4.0, 4.0, "oct");
+const LOOPS: [&str; 4] = ["Off", "Fwd", "Ping", "Rev"];
+const FILTERS: [&str; 5] = ["Off", "LP", "HP", "BP", "Notch"];
+const WHEELS: f32 = 134.0;
+const RAIL: f32 = 190.0;
 
 #[derive(Clone)]
 pub(crate) struct FileDrop {
@@ -116,14 +135,18 @@ pub(super) enum Target<'a> {
     Track {
         live: Option<(&'a [f32], f64, &'a [f32])>,
         lfo: Option<ndms_instruments::LfoPlayback>,
+        wheels: Option<[f32; 2]>,
         actions: Option<&'a ndms_effects::ActionSender>,
+        playhead: f64,
     },
     Rack {
         sample: &'a RackSample,
         scope: &'a [f32],
         lfo: Option<ndms_instruments::LfoPlayback>,
-        actions: Option<&'a ndms_effects::ActionSender>,
+        wheels: Option<[f32; 2]>,
         position: Option<f32>,
+        actions: Option<&'a ndms_effects::ActionSender>,
+        pitch_wheel: Option<wheel::Route<'a>>,
         destination: &'a ndms_session::PreparedSampleTarget,
     },
 }
@@ -136,10 +159,31 @@ impl<'a> Target<'a> {
         }
     }
 
+    /// What the playing instrument publishes: the voices, their note and cutoff, the mod wheel.
     fn scope(self) -> &'a [f32] {
         match self {
             Self::Track { live, .. } => live.map_or(&[], |(scope, ..)| scope),
             Self::Rack { scope, .. } => scope,
+        }
+    }
+
+    /// A value of the loudest voice, which reads below zero while nothing sounds.
+    fn sounding(self, index: usize) -> Option<f32> {
+        self.scope()
+            .get(index)
+            .copied()
+            .filter(|value| *value >= 0.)
+    }
+
+    fn actions(self) -> Option<&'a ndms_effects::ActionSender> {
+        match self {
+            Self::Track { actions, .. } | Self::Rack { actions, .. } => actions,
+        }
+    }
+
+    fn lfo(self) -> Option<ndms_instruments::LfoPlayback> {
+        match self {
+            Self::Track { lfo, .. } | Self::Rack { lfo, .. } => lfo,
         }
     }
 
@@ -149,16 +193,6 @@ impl<'a> Target<'a> {
             Self::Rack { position, .. } => position,
         }
     }
-}
-
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Tab {
-    #[default]
-    Sample,
-    Pitch,
-    Envelope,
-    Filter,
-    Mod,
 }
 
 impl Editor {
@@ -198,10 +232,8 @@ impl Editor {
             }
         };
         let mut program = original.clone();
-        let controls = Controls {
-            card,
-            chain,
-            params,
+        let Some(mut fields) = Fields::new(card, chain, params, commands) else {
+            return;
         };
         let owner = match target {
             Target::Rack {
@@ -216,228 +248,31 @@ impl Editor {
             _ => egui::Id::new(card.id),
         };
         let panel = ui.push_id(("nota-sampler", stamp.generation, owner), |ui| {
-            let tab_id = ui.id().with("tab");
-            let mut tab = ui.data(|data| data.get_temp::<Tab>(tab_id).unwrap_or_default());
-            ui.horizontal_wrapped(|ui| {
-                for (page, label) in [
-                    (Tab::Sample, "Sample"),
-                    (Tab::Pitch, "Pitch"),
-                    (Tab::Envelope, "Env"),
-                    (Tab::Filter, "Filter"),
-                    (Tab::Mod, "Mod"),
-                ] {
-                    ui.selectable_value(&mut tab, page, label);
-                }
-            });
-            ui.data_mut(|data| data.insert_temp(tab_id, tab));
-
-            let reference = card.value["sampler"]["sample"].as_str().unwrap_or_default();
-            let input = match target {
-                Target::Track { .. } => {
-                    if tab == Tab::Sample {
-                        sample_selector(ui, card, chain.tracks, commands);
-                    }
-                    (!reference.is_empty())
-                        .then_some(Input::Project(chain.session.document(), reference))
-                }
-                Target::Rack {
-                    sample,
-                    destination,
-                    ..
-                } => {
-                    if tab == Tab::Sample {
-                        ui.label(if sample.embedded.is_some() {
-                            "Sample · Embedded sample"
-                        } else {
-                            "No sample"
-                        });
-                        project_clip_selector(ui, chain, destination);
-                    }
-                    sample.embedded.as_ref().map(Input::Embedded)
-                }
-            };
-            if let Some(input) = input {
-                match self.source.get(ui.ctx(), stamp.generation, input) {
-                    Some(Ok(sample)) => {
-                        ui.push_id(reference, |ui| {
-                            let frames = sample.frames();
-                            let bounds =
-                                Bounds::new(MARKERS.map(|(_, i)| controls.value(i)), frames);
-                            let next =
-                                slicing::update(ui, chain.session, sample, &mut program, bounds);
-                            controls.set_bounds(commands, bounds, next, frames);
-                            if tab == Tab::Sample {
-                                sample_page(
-                                    ui,
-                                    sample,
-                                    &mut program,
-                                    controls,
-                                    commands,
-                                    target,
-                                    next,
-                                );
-                            } else if sample.pending.is_some() {
-                                ui.small(loc("Analyzing…"));
-                            }
-                        });
-                    }
-                    Some(Err(error)) if tab == Tab::Sample => {
-                        let text = format!("Waveform unavailable · {error}");
-                        page_without_sample(ui, &program, controls, target, &text);
-                    }
-                    None if tab == Tab::Sample => {
-                        page_without_sample(ui, &program, controls, target, "Loading waveform…");
-                    }
-                    _ => {}
-                }
-            }
-            match tab {
-                Tab::Sample => {
-                    controls.sliders(
-                        ui,
-                        commands,
-                        &[("Gain", 21), ("Vel → Start", 60), ("Random Start", 61)],
-                    );
-                }
-                Tab::Pitch => {
-                    root_keyboard(ui, card, chain, commands, target.scope());
-                    controls.sliders(
-                        ui,
-                        commands,
-                        &[
-                            ("Transpose", 2),
-                            ("Detune", 3),
-                            ("Keytrack", 23),
-                            ("Bend range", 45),
-                            ("Pitch attack", 38),
-                            ("Pitch decay", 39),
-                            ("Pitch envelope", 40),
-                        ],
-                    );
-                }
-                Tab::Envelope => {
-                    envelope::show(ui, card, chain, params, commands, target.scope());
-                    controls.sliders(
-                        ui,
-                        commands,
-                        &[
-                            ("Attack", 10),
-                            ("Decay", 11),
-                            ("Sustain", 12),
-                            ("Release", 13),
-                            ("Decay curve", 27),
-                            ("Release curve", 28),
-                        ],
-                    );
-                }
-                Tab::Filter => {
-                    let live = filter_graph::Live {
-                        spectrum: target.live().map(|(_, rate, audio)| (rate, audio)),
-                        scope: target.scope(),
-                    };
-                    filter_graph::show(ui, card, chain, params, commands, live);
-                    controls.choice(ui, commands, "Filter type", 14, &["Off", "LP", "HP", "BP"]);
-                    ui.horizontal_wrapped(|ui| {
-                        controls.flag(ui, commands, "Notch", 58);
-                        controls.flag(ui, commands, "24 dB/oct", 57);
-                        controls.flag(ui, commands, "Env → Cutoff", 24);
+            ui.spacing_mut().interact_size = egui::vec2(0.0, 18.0);
+            let width = ui.available_width().min(760.0);
+            ui.set_width(width);
+            if width >= 600.0 {
+                let gap = ui.spacing().item_spacing.x;
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(WHEELS);
+                        wheels(ui, &mut fields, target);
                     });
-                    controls.sliders(
-                        ui,
-                        commands,
-                        &[
-                            ("Cutoff", 15),
-                            ("Resonance", 16),
-                            ("Drive", 41),
-                            ("Keytrack", 19),
-                            ("Vel → Cutoff", 59),
-                            ("Env depth", 25),
-                            ("Filter attack", 53),
-                            ("Filter decay", 54),
-                            ("Filter sustain", 55),
-                            ("Filter release", 56),
-                            ("Pressure → Cutoff", 50),
-                            ("Slide → Cutoff", 52),
-                        ],
-                    );
-                }
-                Tab::Mod => {
-                    let (Target::Track { lfo, .. } | Target::Rack { lfo, .. }) = target;
-                    modulation::show(ui, chain, controls, lfo);
-                    controls.sliders(
-                        ui,
-                        commands,
-                        &[
-                            ("Pitch attack", 38),
-                            ("Pitch decay", 39),
-                            ("Pitch envelope", 40),
-                        ],
-                    );
-                    controls.choice(ui, commands, "LFO shape", 32, &modulation::SHAPES);
-                    ui.horizontal_wrapped(|ui| {
-                        controls.flag(ui, commands, "Tempo sync", 31);
-                        controls.flag(ui, commands, "Retrigger", 33);
+                    ui.vertical(|ui| {
+                        ui.set_width(width - WHEELS - RAIL - 2.0 * gap);
+                        sound(ui, &mut self.source, &mut fields, &mut program, target);
                     });
-                    if controls.value(31) >= 0.5 {
-                        controls.choice(ui, commands, "LFO division", 30, &modulation::DIVISIONS);
-                    } else {
-                        controls.sliders(ui, commands, &[("LFO rate", 30)]);
-                    }
-                    controls.sliders(
-                        ui,
-                        commands,
-                        &[
-                            ("LFO → Pitch", 34),
-                            ("LFO → Cutoff", 35),
-                            ("LFO → Volume", 36),
-                            ("LFO → Pan", 37),
-                            ("Wheel → LFO", 47),
-                            ("Pressure → Level", 51),
-                            ("Spread", 42),
-                            ("Pan random", 43),
-                        ],
-                    );
-                }
+                    ui.vertical(|ui| {
+                        ui.set_width(RAIL);
+                        rail(ui, &mut fields, &mut program);
+                    });
+                });
+            } else {
+                sound(ui, &mut self.source, &mut fields, &mut program, target);
+                ui.separator();
+                wheels(ui, &mut fields, target);
+                rail(ui, &mut fields, &mut program);
             }
-
-            ui.collapsing("Voices and output", |ui| {
-                controls.choice(ui, commands, "Voice mode", 17, &["Poly", "Mono", "Choke"]);
-                if controls.value(17) < 0.25 {
-                    let max = if program.playback == SamplerPlayback::Repitch {
-                        16
-                    } else {
-                        4
-                    };
-                    let mut voice_limit = program.voice_limit.min(max);
-                    if integer(ui, "Polyphony", &mut voice_limit, 1..=max) {
-                        program.voice_limit = voice_limit;
-                    }
-                }
-                controls.flag(ui, commands, "Sustain pedal", 49);
-                controls.sliders(
-                    ui,
-                    commands,
-                    &[
-                        ("Level", 0),
-                        ("Pan", 1),
-                        ("Glide", 22),
-                        ("Output", 26),
-                        ("Vel → Volume", 20),
-                    ],
-                );
-            });
-            ui.collapsing(loc("Wheels"), |ui| {
-                controls.sliders(
-                    ui,
-                    commands,
-                    &[
-                        ("Pitch bend", 44),
-                        ("Mod wheel", 46),
-                        ("Wheel → LFO", 47),
-                        ("Wheel → Cutoff", 48),
-                    ],
-                );
-            });
         });
         let destination = match target {
             Target::Track { .. } => ndms_session::PreparedSampleTarget::Instrument {
@@ -446,6 +281,7 @@ impl Editor {
             },
             Target::Rack { destination, .. } => destination.clone(),
         };
+        let commands = fields.commands;
         FileDrop::drop_on(ui, panel.response.rect, stamp, destination);
         if program != *original {
             commands.push(Command::SetSamplerProgram {
@@ -454,6 +290,332 @@ impl Editor {
             });
         }
     }
+}
+
+fn sound(
+    ui: &mut Ui,
+    source: &mut Source,
+    fields: &mut Fields<'_>,
+    program: &mut SamplerProgram,
+    target: Target<'_>,
+) {
+    let (card, chain) = (fields.card, fields.chain);
+    let stamp = chain.session.stamp();
+    let titles = ["Sample", "Pitch", "Env", "Filter", "Mod"];
+    let tab = tabs_with(ui, &titles, |ui, tab| {
+        ui.label(theme::secondary(summary(fields, program, tab)));
+    });
+    ui.separator();
+    let reference = card.value["sampler"]["sample"].as_str().unwrap_or_default();
+    let input = match target {
+        Target::Track { .. } => {
+            if tab == 0 {
+                sample_selector(ui, card, chain.tracks, fields.commands);
+            }
+            (!reference.is_empty()).then_some(Input::Project(chain.session.document(), reference))
+        }
+        Target::Rack {
+            sample,
+            destination,
+            ..
+        } => {
+            if tab == 0 {
+                ui.label(if sample.embedded.is_some() {
+                    "Sample · Embedded sample"
+                } else {
+                    "No sample"
+                });
+                project_clip_selector(ui, chain, destination);
+            }
+            sample.embedded.as_ref().map(Input::Embedded)
+        }
+    };
+    if let Some(input) = input {
+        match source.get(ui.ctx(), stamp.generation, input) {
+            Some(Ok(sample)) => {
+                ui.push_id(reference, |ui| {
+                    let frames = sample.frames();
+                    let stored = MARKERS.map(|(_, i)| fields.params[i].value());
+                    let bounds = Bounds::new(stored, frames);
+                    let next = slicing::update(ui, chain.session, sample, program, bounds);
+                    set_bounds(fields, bounds, next, frames);
+                    if tab == 0 {
+                        sample_page(ui, sample, program, fields, target, next);
+                    } else if sample.pending.is_some() {
+                        ui.small(loc("Analyzing…"));
+                    }
+                });
+            }
+            Some(Err(error)) if tab == 0 => {
+                let text = format!("Waveform unavailable · {error}");
+                page_without_sample(ui, program, fields, target, &text);
+            }
+            None if tab == 0 => {
+                page_without_sample(ui, program, fields, target, "Loading waveform…");
+            }
+            _ => {}
+        }
+    }
+    match tab {
+        0 => {}
+        1 => pitch_page(ui, fields, target),
+        2 => envelope_page(ui, fields, target),
+        3 => filter_page(ui, fields, target),
+        _ => modulation::show(ui, fields, target),
+    }
+}
+
+/// The controller moves the Mod Wheel control itself (SamplerVoices.cpp:15), so the wheel
+/// follows it.
+fn wheels(ui: &mut Ui, fields: &mut Fields<'_>, target: Target<'_>) {
+    let (live, route) = match target {
+        Target::Track { wheels, .. } => (
+            wheels,
+            Some(wheel::Route::Track(fields.chain.track, fields.card.id)),
+        ),
+        Target::Rack {
+            wheels,
+            pitch_wheel,
+            ..
+        } => (wheels, pitch_wheel),
+    };
+    let [bend, amount] = fields.live_wheels(ui, live);
+    let bend = wheel::Pitch::Added(bend);
+    let modulates = "Mod wheel · opens the LFO and the cutoff as far as Wheel says";
+    fields.wheels(ui, route, bend, amount, modulates);
+}
+
+fn rail(ui: &mut Ui, fields: &mut Fields<'_>, program: &mut SamplerProgram) {
+    let repitch = program.playback == SamplerPlayback::Repitch;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::strong("Voices", 12.0));
+        fields.chips(ui, "voicemode", "Voice", &["Poly", "Mono", "Choke"]);
+    });
+    if step(fields.value("voicemode"), 3) == 0 {
+        let max = if repitch { 16 } else { 4 };
+        let mut voice_limit = program.voice_limit.min(max);
+        if integer(ui, "Polyphony", &mut voice_limit, 1..=max) {
+            program.voice_limit = voice_limit;
+        }
+    }
+    row(ui, |ui| {
+        fields.number(ui, "volume", "Level", Unit::Gain);
+        fields.number(ui, "pan", "Pan", Unit::Pan);
+        dimmed(ui, !repitch || program.sliced, |ui| {
+            fields.number(ui, "glide", "Glide", Unit::Lag(0.001, 2.0));
+        });
+    });
+    fields.toggle(ui, "pedal", "Sustain pedal");
+    ui.label(theme::strong("Output", 12.0));
+    row(ui, |ui| {
+        fields.number(ui, "output", "Volume", PERCENT);
+        fields.number(ui, "velamount", "Vel → Vol", PERCENT);
+    });
+}
+
+/// What the open tab holds, in a few words.
+fn summary(fields: &Fields<'_>, program: &SamplerProgram, tab: usize) -> String {
+    let read = |id: &str, unit: Unit| unit.format(fields.value(id));
+    match tab {
+        0 => {
+            let mode = if program.sliced {
+                "sliced"
+            } else {
+                match program.playback {
+                    SamplerPlayback::Repitch => return String::new(),
+                    SamplerPlayback::Stretch => "stretch",
+                    SamplerPlayback::Sync => "sync",
+                }
+            };
+            if program.source_bpm > 0.0 {
+                format!("{mode} · {:.1} BPM", program.source_bpm)
+            } else {
+                mode.into()
+            }
+        }
+        1 => {
+            let root = root_of(fields);
+            format!(
+                "root {} · keytrack {}",
+                note_name(root),
+                read("pitchtrack", PERCENT)
+            )
+        }
+        3 => match filter_kind(fields) {
+            0 => "off · the sample passes untouched".into(),
+            kind => format!(
+                "{} {} dB/oct · {} · reso {}",
+                FILTERS[kind],
+                if fields.on("filterslope") { 24 } else { 12 },
+                read("cutoff", filter_graph::SAMPLER),
+                read("resonance", PERCENT)
+            ),
+        },
+        _ => String::new(),
+    }
+}
+
+/// The name that the sample was brought in with, or that of its file.
+fn sample_name(sampler: &serde_json::Value) -> &str {
+    let file = || {
+        let reference = Path::new(sampler["sample"].as_str()?);
+        reference.file_name()?.to_str()
+    };
+    let prepared = sampler["ndmsPreparedSample"]["name"].as_str();
+    prepared.or_else(file).unwrap_or_default()
+}
+
+fn root_of(fields: &Fields<'_>) -> u8 {
+    let root = fields.card.value["sampler"]["rootNote"].as_u64();
+    root.unwrap_or(60).min(127) as u8
+}
+
+fn pitch_page(ui: &mut Ui, fields: &mut Fields<'_>, target: Target<'_>) {
+    let root = root_of(fields);
+    let name = sample_name(&fields.card.value["sampler"]);
+    // The key that plays the sample at its own pitch.
+    let track = fields.value("pitchtrack");
+    let shift = (fields.value("transpose") - 0.5) * 48. + (fields.value("detune") - 0.5);
+    let natural = (track >= 0.01).then(|| (f64::from(root) - shift / track).round());
+    let playing = target.sounding(4).map(f32::round);
+    let mut next = keyboard::show(ui, root, natural, playing, Some(track));
+    row(ui, |ui| {
+        let semitones = Unit::Range(-24.0, 24.0, "st", 0);
+        fields.number(ui, "transpose", "Transpose", semitones);
+        fields.number(ui, "detune", "Detune", Unit::Range(-50.0, 50.0, "c", 0));
+        fields.number(ui, "pitchtrack", "Keytrack", PERCENT);
+        fields.number(ui, "bendrange", "Bend range", Unit::Steps(0.0, 24.0, "st"));
+        root_key(ui, fields, SampleInstrumentKind::Sampler, root, name);
+    });
+    let named = detect_root(name);
+    let help = match named {
+        Some(note) => format!("The file's name makes {} the root", note_name(note)),
+        None => "The file's name holds no note such as C4, F#3 or Eb2".into(),
+    };
+    let detect = egui::Button::new("Detect from file name").selected(named == Some(root));
+    let detect = ui.add_enabled(named.is_some(), detect);
+    if detect
+        .on_hover_text(&help)
+        .on_disabled_hover_text(&help)
+        .clicked()
+    {
+        next = named;
+    }
+    if let Some(root) = next.filter(|&note| note != root) {
+        fields.commands.push(Command::SetSampleRoot {
+            track: fields.chain.track,
+            kind: SampleInstrumentKind::Sampler,
+            root,
+        });
+    }
+}
+
+fn envelope_page(ui: &mut Ui, fields: &mut Fields<'_>, target: Target<'_>) {
+    envelope::show(
+        ui,
+        fields.card,
+        fields.chain,
+        fields.params,
+        fields.commands,
+        target.scope(),
+    );
+    row(ui, |ui| {
+        fields.number(ui, "attack", "Attack", ATTACK);
+        fields.number(ui, "decay", "Decay", RELEASE);
+        fields.number(ui, "sustain", "Sustain", Unit::Gain);
+        fields.number(ui, "release", "Release", RELEASE);
+        fields.number(ui, "dcurve", "Decay curve", BIPOLAR);
+        fields.number(ui, "rcurve", "Rel curve", BIPOLAR);
+        fields.number(ui, "pressurelevel", "Press → Level", PERCENT);
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::secondary("Curve"));
+        fields.chips(ui, "envexp", "Envelope", &["Lin", "Exp"]);
+        velocity_switch(ui, fields);
+    });
+}
+
+/// Velocity off and back on at the depth it had.
+fn velocity_switch(ui: &mut Ui, fields: &mut Fields<'_>) {
+    let key = ui.id().with("velocity-depth");
+    let amount = fields.value("velamount");
+    let mut on = amount > 0.005;
+    if on {
+        ui.data_mut(|data| data.insert_temp(key, amount));
+    }
+    let response = ui
+        .checkbox(&mut on, "Velocity → Volume")
+        .on_hover_text("Velocity sets the level · Vel → Vol says how much");
+    fields.control(ui, &response, "velamount");
+    if response.changed() {
+        let depth = ui.data(|data| data.get_temp::<f64>(key)).unwrap_or(1.0);
+        fields.set("velamount", if on { depth } else { 0.0 });
+    }
+}
+
+/// Off, low, high, band or notch. The notch is a switch of its own over the other four.
+fn filter_kind(fields: &Fields<'_>) -> usize {
+    if fields.on("filternotch") {
+        4
+    } else {
+        step(fields.value("filtertype"), 4)
+    }
+}
+
+fn filter_page(ui: &mut Ui, fields: &mut Fields<'_>, target: Target<'_>) {
+    let kind = filter_kind(fields);
+    let live = filter_graph::Live {
+        spectrum: target.live().map(|(_, rate, audio)| (rate, audio)),
+        scope: target.scope(),
+    };
+    filter_graph::show(
+        ui,
+        fields.card,
+        fields.chain,
+        fields.params,
+        fields.commands,
+        live,
+    );
+    ui.horizontal_wrapped(|ui| {
+        for (index, label) in FILTERS.into_iter().enumerate() {
+            let id = if index == 4 {
+                "filternotch"
+            } else {
+                "filtertype"
+            };
+            if fields.choice(ui, id, "Filter", label, index == kind) {
+                fields.set("filternotch", f64::from(index == 4));
+                if index < 4 {
+                    fields.set("filtertype", index as f64 / 3.0);
+                }
+            }
+        }
+        fields.chips(ui, "filterslope", "Filter", &["12 dB", "24 dB"]);
+        fields.toggle(ui, "envcutoff", "Env → Cutoff");
+    });
+    let off = kind == 0;
+    let still = off || !fields.on("envcutoff");
+    row(ui, |ui| {
+        dimmed(ui, off, |ui| {
+            fields.number(ui, "cutoff", "Cutoff", filter_graph::SAMPLER);
+            fields.number(ui, "resonance", "Reso", PERCENT);
+            fields.number(ui, "filterdrive", "Drive", Unit::Range(0.0, 24.0, "dB", 1));
+            fields.number(ui, "keytrack", "Keytrack", PERCENT);
+            fields.number(ui, "wheelcutoff", "Wheel", OCTAVES);
+            fields.number(ui, "velfilter", "Velocity", OCTAVES);
+            fields.number(ui, "mpepressure", "Pressure", PRESSURE);
+            fields.number(ui, "mpeslide", "Slide", PRESSURE);
+        });
+    });
+    row(ui, |ui| {
+        dimmed(ui, still, |ui| {
+            fields.number(ui, "envamount", "Env", OCTAVES);
+            fields.number(ui, "fattack", "Attack", ATTACK);
+            fields.number(ui, "fdecay", "Decay", RELEASE);
+            fields.number(ui, "fsustain", "Sustain", Unit::Gain);
+            fields.number(ui, "frelease", "Release", RELEASE);
+        });
+    });
 }
 
 fn project_clip_selector(
@@ -504,7 +666,7 @@ fn project_clip_selector(
         .peekable();
     ui.add_enabled_ui(clips.peek().is_some(), |ui| {
         ComboBox::from_id_salt("rack-sampler-source")
-            .selected_text("Choose project clip")
+            .selected_text(loc("Choose project clip"))
             .width(ui.available_width().min(185.0))
             .height(220.0)
             .show_ui(ui, |ui| {
@@ -524,99 +686,54 @@ fn project_clip_selector(
     });
 }
 
-#[derive(Clone, Copy)]
-struct Controls<'a> {
-    card: Card<'a>,
-    chain: Chain<'a>,
-    params: &'a [Parameter],
+/// Store a marker on the exact frame it was put on.
+fn set_marker(fields: &mut Fields<'_>, index: usize, value: f64) {
+    if fields.params[index].value() != value {
+        fields.commands.push(Command::SetDeviceParameter {
+            device: fields.card.id,
+            index,
+            value,
+        });
+    }
 }
 
-impl Controls<'_> {
-    fn value(self, index: usize) -> f64 {
-        self.params[index].value()
-    }
-
-    fn set(self, commands: &mut Vec<Command>, index: usize, value: f64) {
-        if self.value(index) != value {
-            commands.push(Command::SetDeviceParameter {
-                device: self.card.id,
-                index,
-                value,
-            });
+/// Range and loop points held on the waveform or in a field.
+fn hold_bounds(ui: &Ui, fields: &Fields<'_>, saved: Bounds, held: Bounds, frames: usize) {
+    for (i, &(_, index)) in MARKERS.iter().enumerate() {
+        if saved.0[i] != held.0[i] {
+            let value = held.0[i] as f64 / frames as f64;
+            child_touch(ui, fields.card, fields.chain, index, value);
         }
     }
+}
 
-    fn sliders(self, ui: &mut Ui, commands: &mut Vec<Command>, entries: &[(&str, usize)]) {
-        for &(label, index) in entries {
-            let stamp = self.chain.session.stamp();
-            let (changed, response, touch) = ui
-                .scope(|ui| {
-                    ui.spacing_mut().slider_width =
-                        (ui.available_width() * 0.48).clamp(35.0, 100.0);
-                    let label = ui.label(label);
-                    held_slider(ui, stamp, self.value(index), |ui, value| {
-                        ui.add(egui::Slider::new(value, 0.0..=1.0))
-                            .labelled_by(label.id)
-                    })
-                })
-                .inner;
-            instrument_control(ui, &response, self.card, self.chain, index);
-            record_touch(ui, self.card, self.chain, index, touch);
-            if let Some(value) = changed {
-                self.set(commands, index, value);
-            }
+fn set_bounds(fields: &mut Fields<'_>, previous: Bounds, next: Bounds, frames: usize) {
+    for (i, &(_, index)) in MARKERS.iter().enumerate() {
+        if previous.0[i] != next.0[i] {
+            set_marker(fields, index, next.0[i] as f64 / frames as f64);
         }
     }
+}
 
-    fn flag(self, ui: &mut Ui, commands: &mut Vec<Command>, label: &str, index: usize) {
-        let mut on = self.value(index) >= 0.5;
-        if ui.checkbox(&mut on, label).changed() {
-            self.set(commands, index, f64::from(on));
-        }
-    }
+/// The label of a setting, which tells on hover what it does.
+fn setting(ui: &mut Ui, label: &str) -> egui::Response {
+    explained(ui.label(label), label)
+}
 
-    fn choice(
-        self,
-        ui: &mut Ui,
-        commands: &mut Vec<Command>,
-        label: &str,
-        index: usize,
-        choices: &[&str],
-    ) {
-        let steps = (choices.len() - 1) as f64;
-        let mut current = (self.value(index) * steps).round() as usize;
-        if choose(ui, label, &mut current, choices) {
-            self.set(commands, index, current as f64 / steps);
-        }
+fn explained(response: egui::Response, label: &str) -> egui::Response {
+    match tips::setting(label) {
+        Some(tip) => response.on_hover_text(tip),
+        None => response,
     }
+}
 
-    /// Range and loop points held on the waveform or in a field.
-    fn hold_bounds(self, ui: &Ui, saved: Bounds, held: Bounds, frames: usize) {
-        for (i, &(_, index)) in MARKERS.iter().enumerate() {
-            if saved.0[i] != held.0[i] {
-                let value = held.0[i] as f64 / frames as f64;
-                child_touch(ui, self.card, self.chain, index, value);
-            }
-        }
-    }
-
-    fn set_bounds(
-        self,
-        commands: &mut Vec<Command>,
-        previous: Bounds,
-        next: Bounds,
-        frames: usize,
-    ) {
-        for (i, &(_, index)) in MARKERS.iter().enumerate() {
-            if previous.0[i] != next.0[i] {
-                self.set(commands, index, next.0[i] as f64 / frames as f64);
-            }
-        }
-    }
+/// A button that tells on hover what it does.
+fn action(ui: &mut Ui, label: &'static str) -> bool {
+    explained(ui.button(loc(label)), label).clicked()
 }
 
 fn choose(ui: &mut Ui, label: &str, selected: &mut usize, choices: &[&str]) -> bool {
-    let label = ui.label(label);
+    let label = setting(ui, label);
     ComboBox::from_id_salt(label.id)
         .width(ui.available_width().min(116.0))
         .truncate()
@@ -632,7 +749,7 @@ fn integer(
     range: std::ops::RangeInclusive<usize>,
 ) -> bool {
     ui.horizontal_wrapped(|ui| {
-        let label = ui.label(label);
+        let label = setting(ui, label);
         ui.add(
             DragValue::new(value)
                 .range(range)
@@ -652,7 +769,7 @@ fn number(
     suffix: &str,
 ) -> bool {
     ui.horizontal_wrapped(|ui| {
-        let label = ui.label(label);
+        let label = setting(ui, label);
         ui.add(
             DragValue::new(value)
                 .range(range)
@@ -671,17 +788,20 @@ fn number(
 fn page_without_sample(
     ui: &mut Ui,
     program: &SamplerProgram,
-    controls: Controls<'_>,
+    fields: &mut Fields<'_>,
     target: Target<'_>,
     text: &str,
 ) {
     let mut sample = Sample::silent();
-    let bounds = Bounds::new(MARKERS.map(|(_, i)| controls.value(i)), sample.frames());
+    let stored = MARKERS.map(|(_, i)| fields.params[i].value());
+    let bounds = Bounds::new(stored, sample.frames());
+    let before = fields.commands.len();
     let page = ui.push_id("no-sample", |ui| {
         ui.disable();
-        let (program, commands) = (&mut program.clone(), &mut Vec::new());
-        sample_page(ui, &mut sample, program, controls, commands, target, bounds);
+        let mut draft = program.clone();
+        sample_page(ui, &mut sample, &mut draft, fields, target, bounds);
     });
+    fields.commands.truncate(before);
     let size = egui::vec2(page.response.rect.width(), wave::HEIGHT);
     let graph = egui::Rect::from_min_size(page.response.rect.min, size);
     let layout = egui::Layout::centered_and_justified(egui::Direction::TopDown);
@@ -693,12 +813,11 @@ fn sample_page(
     ui: &mut Ui,
     sample: &mut Sample,
     program: &mut SamplerProgram,
-    controls: Controls<'_>,
-    commands: &mut Vec<Command>,
+    fields: &mut Fields<'_>,
     target: Target<'_>,
     bounds: Bounds,
 ) {
-    let chain = controls.chain;
+    let chain = fields.chain;
     let stamp = chain.session.stamp();
     let tempo = chain.session.document().manifest()["transport"]["bpm"]
         .as_f64()
@@ -706,7 +825,9 @@ fn sample_page(
     let n = sample.frames();
     let mut next = bounds;
     let warped = !program.sliced && program.playback != SamplerPlayback::Repitch;
-    let looping = !program.sliced && !warped && controls.value(7) >= 0.25;
+    let loop_mode = step(fields.value("loopmode"), 3);
+    let looping = !program.sliced && !warped && loop_mode > 0;
+    let root = root_of(fields);
     if let Some(change) = wave::show(
         ui,
         stamp,
@@ -714,18 +835,25 @@ fn sample_page(
             sample,
             bounds,
             looping,
-            crossfade: if controls.value(7) < 0.75 {
-                controls.value(18) * 0.2
+            crossfade: if loop_mode < 2 {
+                fields.value("loopxfade") * 0.2
             } else {
                 0.0
             },
+            device: fields.card.id,
+            caption: format!(
+                "{} · {:.2} s · root {}",
+                Unit::Hertz(1.0, 1_000_000.0).format(sample.rate().ln() / 1e6_f64.ln()),
+                n as f64 / sample.rate(),
+                note_name(root)
+            ),
             slices: program.sliced.then_some(program),
             warps: warped.then_some(program.warp_markers()),
             playhead: target.position(),
         },
     ) {
         match change {
-            Change::Held(value) => controls.hold_bounds(ui, bounds, value, n),
+            Change::Held(value) => hold_bounds(ui, fields, bounds, value, n),
             Change::Bounds(value) => next = value,
             Change::InsertCut(frame) => add_cut(program, bounds, frame),
             Change::Cut { index, frame } => edit_cut(program, bounds, index, frame),
@@ -733,37 +861,27 @@ fn sample_page(
             Change::InsertWarp(frame) => insert_wave_warp(program, frame, sample.rate()),
             Change::RemoveWarp(index) => remove_warp(program, index),
             Change::Audition(frame) => {
-                if let Target::Track {
-                    actions: Some(actions),
-                    ..
-                }
-                | Target::Rack {
-                    actions: Some(actions),
-                    ..
-                } = target
+                if let Some(actions) = target.actions()
                     && let Some((note, _)) = program
                         .slice_regions(bounds.0[0]..bounds.0[1])
                         .find(|(_, region)| region.contains(&frame))
                     && !actions.enqueue(1, i32::from(note), 1.)
                 {
-                    ui.label("Sampler preview queue is busy");
+                    ui.label(loc("Sampler preview queue is busy"));
                 }
             }
         }
     }
     ui.horizontal_wrapped(|ui| {
-        if ui.button(loc("Snap to zero")).clicked() {
+        if action(ui, "Snap to zero") {
             for marker in 0..4 {
                 let frame = sample.snap(next.0[marker], next.limits(marker, n));
                 next = next.at(marker, frame, n);
             }
         }
-        if ui
-            .add_enabled(
-                sample.trim.is_some(),
-                egui::Button::new(loc("Trim silence")),
-            )
-            .clicked()
+        let trim = "Trim silence";
+        let button = ui.add_enabled(sample.trim.is_some(), egui::Button::new(loc(trim)));
+        if explained(button, trim).clicked()
             && let Some([a, b]) = sample.trim
         {
             next = next.with_range(a, b);
@@ -771,39 +889,56 @@ fn sample_page(
     });
     next = sample.window.range_fields(ui, next, n);
     if let Some(held) = sample.window.draft {
-        controls.hold_bounds(ui, bounds, held, n);
+        hold_bounds(ui, fields, bounds, held, n);
     }
-    controls.flag(ui, commands, "Reverse", 6);
+    fields.toggle(ui, "reverse", "Reverse");
     next = slicing::show(ui, stamp, sample, program, bounds, next);
-    controls.set_bounds(commands, bounds, next, n);
+    set_bounds(fields, bounds, next, n);
     if program.playback != SamplerPlayback::Repitch {
         warp_editor(ui, program, n, sample.rate(), tempo);
     }
     if program.sliced {
-        if matches!(target, Target::Track { .. }) {
-            slice_export(ui, chain, commands, sample, program, next);
+        if let Target::Track { playhead, .. } = target {
+            slice_export(ui, chain, fields.commands, sample, program, next, playhead);
         }
         slice_editor(ui, program, next);
-    } else if program.playback == SamplerPlayback::Repitch {
-        let reverse = controls.value(6) >= 0.5;
-        let loop_mode = (controls.value(7) * 2.0).round() as usize;
-        let mut choice = if loop_mode == 1 && reverse {
-            3
-        } else {
-            loop_mode
-        };
-        if choose(ui, "Loop", &mut choice, &["Off", "Fwd", "Ping", "Rev"]) {
-            let normalized = [0.0, 0.5, 1.0, 0.5][choice];
-            controls.set(commands, 7, normalized);
-            if choice != 0 {
-                controls.set(commands, 6, f64::from(choice == 3));
-                for (i, &(_, index)) in MARKERS.iter().enumerate() {
-                    controls.set(commands, index, next.0[i] as f64 / n as f64);
-                }
-            }
-        }
-        controls.sliders(ui, commands, &[("Crossfade", 18)]);
+        row(ui, |ui| fields.number(ui, "gain", "Gain", DECIBELS));
+        return;
     }
+    let choice = if loop_mode == 1 && fields.on("reverse") {
+        3
+    } else {
+        loop_mode
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::secondary("Loop"));
+        dimmed(ui, warped, |ui| {
+            ui.add_enabled_ui(!warped, |ui| {
+                for (index, label) in LOOPS.into_iter().enumerate() {
+                    if fields.choice(ui, "loopmode", "Loop", label, index == choice) {
+                        fields.set("loopmode", [0.0, 0.5, 1.0, 0.5][index]);
+                        fields.set("reverse", f64::from(index == 3));
+                        if index > 0 {
+                            for (i, &(_, marker)) in MARKERS.iter().enumerate() {
+                                set_marker(fields, marker, next.0[i] as f64 / n as f64);
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    });
+    row(ui, |ui| {
+        dimmed(ui, warped || choice != 1, |ui| {
+            let blend = Unit::Range(0.0, 200.0, "ms", 0);
+            ui.add_enabled_ui(!warped, |ui| {
+                fields.number(ui, "loopxfade", "Crossfade", blend);
+            });
+        });
+        fields.number(ui, "gain", "Gain", DECIBELS);
+        fields.number(ui, "velstart", "Vel → Start", BIPOLAR);
+        fields.number(ui, "randstart", "Random start", PERCENT);
+    });
 }
 
 fn slice_editor(ui: &mut Ui, program: &mut SamplerProgram, bounds: Bounds) {
@@ -837,16 +972,16 @@ fn slice_editor(ui: &mut Ui, program: &mut SamplerProgram, bounds: Bounds) {
         program.first_note = note as u8;
     }
     ui.small(
-        "Click to audition on a Sampler track. Double-click to add or remove a cut. Drag a cut to move it.",
+        loc("Click to audition on a Sampler track. Double-click to add or remove a cut. Drag a cut to move it."),
     );
-    ui.collapsing("Slice frames", |ui| {
+    ui.collapsing(loc("Slice frames"), |ui| {
         let id = ui.id().with("new-slice-frame");
         let mut frame = ui
             .data(|data| data.get_temp::<usize>(id))
             .unwrap_or(a.midpoint(b))
             .clamp(a, b);
         integer(ui, "New cut", &mut frame, a..=b);
-        if ui.button("Add cut").clicked() {
+        if ui.button(loc("Add cut")).clicked() {
             add_cut(program, bounds, frame);
         }
         ui.data_mut(|data| data.insert_temp(id, frame));
@@ -879,22 +1014,22 @@ fn slice_export(
     sample: &Sample,
     program: &SamplerProgram,
     bounds: Bounds,
+    playhead: f64,
 ) {
     let clips = super::array(&chain.node["midiClips"]);
-    let default_beat = clips
-        .iter()
-        .filter_map(|clip| Some(clip["startBeat"].as_f64()? + clip["lengthBeats"].as_f64()?))
-        .fold(0.0, f64::max);
+    let name = sample_name(&chain.node["instrument"]["sampler"]).to_owned();
+    // At the playhead, as SamplerSlicePanel.cs:410 does, until another place is typed.
     let id = ui.id().with("sampler-export-beat");
-    let mut beat = ui
-        .data(|data| data.get_temp::<f64>(id))
-        .unwrap_or(default_beat);
-    number(ui, "Export at beat", &mut beat, 0.0..=100_000.0, "");
+    let typed = ui.data(|data| data.get_temp::<Option<f64>>(id).flatten());
+    let mut beat = typed.unwrap_or(playhead);
+    if number(ui, "Export at beat", &mut beat, 0.0..=100_000.0, "") {
+        ui.data_mut(|data| data.insert_temp(id, Some(beat)));
+    }
     let (midi, rack) = ui
         .horizontal_wrapped(|ui| {
             (
-                ui.button("Create MIDI clip").clicked(),
-                ui.button("Slice to Drum Rack").clicked(),
+                action(ui, "Create MIDI clip"),
+                action(ui, "Slice to Drum Rack"),
             )
         })
         .inner;
@@ -933,10 +1068,20 @@ fn slice_export(
                 }
             })
             .collect();
-        commands.push(Command::CreateMidiClip {
-            track: chain.track,
-            start_beat: beat,
-            length_beats: offset(b),
+        let (track, start_beat, length_beats) = (chain.track, beat, offset(b));
+        commands.push(if name.trim().is_empty() {
+            Command::CreateMidiClip {
+                track,
+                start_beat,
+                length_beats,
+            }
+        } else {
+            Command::CreateNamedMidiClip {
+                track,
+                start_beat,
+                length_beats,
+                name,
+            }
         });
         commands.push(Command::AppendMidiNotes {
             track: chain.track,
@@ -944,7 +1089,6 @@ fn slice_export(
             notes,
         });
     }
-    ui.data_mut(|data| data.insert_temp(id, beat));
 }
 
 fn set_cuts(program: &mut SamplerProgram, bounds: Bounds, cuts: Vec<i64>) {
@@ -1034,7 +1178,7 @@ fn warp_editor(ui: &mut Ui, program: &mut SamplerProgram, frames: usize, rate: f
     } else {
         tempo.clamp(20.0, 400.0)
     };
-    ui.collapsing("Warp markers", |ui| {
+    ui.collapsing(loc("Warp markers"), |ui| {
         let markers = program.warp_markers().to_vec();
         let id = ui.id().with("new-warp-marker");
         let (mut position, mut beat) = ui
@@ -1150,98 +1294,4 @@ fn move_warp(program: &mut SamplerProgram, frames: usize, index: usize, frame: u
         markers[index][0] = frame.clamp(low, high) as f64;
         program.set_warp_markers(markers);
     }
-}
-
-fn root_keyboard(
-    ui: &mut Ui,
-    card: Card<'_>,
-    chain: Chain<'_>,
-    commands: &mut Vec<Command>,
-    scope: &[f32],
-) {
-    let sounding = scope.get(4).filter(|note| **note >= 0.0);
-    let sounding = sounding.map(|note| note.round() as usize);
-    let sampler = &card.value["sampler"];
-    let mut root = sampler["rootNote"].as_u64().unwrap_or(60).min(127) as usize;
-    let committed = root;
-    let keys = (root / 12).saturating_sub(1) * 12..=((root / 12 + 2) * 12 - 1).min(127);
-    ui.horizontal_wrapped(|ui| {
-        for note in keys {
-            let mut name = egui::RichText::new(note_name(note));
-            if sounding == Some(note) {
-                name = name.color(theme::color(theme::GREEN)).underline();
-            }
-            if ui
-                .selectable_label(root == note, name)
-                .on_hover_text(format!("Set root to {}", note_name(note)))
-                .clicked()
-            {
-                root = note;
-            }
-        }
-    });
-    integer(ui, "Root MIDI note", &mut root, 0..=127);
-    let inferred = sampler["sample"].as_str().and_then(detect_root);
-    if ui
-        .add_enabled(
-            inferred.is_some(),
-            egui::Button::new(loc("Detect from file name")),
-        )
-        .clicked()
-        && let Some(note) = inferred
-    {
-        root = note;
-    }
-    if root != committed {
-        commands.push(Command::SetSampleRoot {
-            track: chain.track,
-            kind: SampleInstrumentKind::Sampler,
-            root: root as u8,
-        });
-    }
-}
-
-fn note_name(note: usize) -> String {
-    const NAMES: [&str; 12] = [
-        "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
-    ];
-    format!("{}{}", NAMES[note % 12], note as i32 / 12 - 1)
-}
-
-fn detect_root(reference: &str) -> Option<usize> {
-    let name = Path::new(reference.rsplit(['/', '\\']).next()?)
-        .file_stem()?
-        .to_str()?;
-    let mut result = None;
-    for (index, letter) in name.char_indices() {
-        if name[..index].ends_with(|c: char| c.is_ascii_alphanumeric()) {
-            continue;
-        }
-        let pitch = match letter.to_ascii_lowercase() {
-            'c' => 0,
-            'd' => 2,
-            'e' => 4,
-            'f' => 5,
-            'g' => 7,
-            'a' => 9,
-            'b' => 11,
-            _ => continue,
-        };
-        let rest = &name[index + letter.len_utf8()..];
-        let (pitch, rest) = match rest.chars().next() {
-            Some('#' | '♯') => (pitch + 1, &rest[rest.chars().next()?.len_utf8()..]),
-            Some('b' | '♭') => (pitch - 1, &rest[rest.chars().next()?.len_utf8()..]),
-            _ => (pitch, rest),
-        };
-        let (sign, rest) = rest.strip_prefix('-').map_or((1, rest), |rest| (-1, rest));
-        if let [digit @ b'0'..=b'9', trailing @ ..] = rest.as_bytes()
-            && !trailing.first().is_some_and(u8::is_ascii_digit)
-        {
-            let note = (sign * i32::from(digit - b'0') + 1) * 12 + pitch;
-            if (0..=127).contains(&note) {
-                result = Some(note as usize);
-            }
-        }
-    }
-    result
 }

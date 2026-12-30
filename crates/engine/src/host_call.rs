@@ -59,7 +59,7 @@ impl HostCall {
         let samples_per_beat = if last > first {
             (self.end - self.start) as f64 / (last - first)
         } else {
-            60.0 * rate / tempo.bpm_at(first)
+            60.0 * rate / tempo.clock_bpm(first)
         };
         (first, samples_per_beat)
     }
@@ -68,7 +68,7 @@ impl HostCall {
     pub(crate) fn clock(self, tempo: &TempoMap, rate: f64, frame: u64) -> (f64, f64) {
         if !tempo.has_tempo_lane() {
             let beat = tempo.frame_to_beat(frame, rate);
-            return (beat, tempo.bpm_at(beat));
+            return (beat, tempo.clock_bpm(beat));
         }
         let (first, samples_per_beat) = self.line(tempo, rate);
         (

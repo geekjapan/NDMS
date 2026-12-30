@@ -237,7 +237,7 @@ pub(super) fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, compact: Option<&Contro
             controls.number(ui, panel, 6, ("Amount %", "%"), PERCENT, 0);
             controls.number(ui, panel, 8, ("Width %", "%"), Scale::Linear(200., 0.), 0);
             if mode == 2 {
-                ui.label("Dry/wet · wet only");
+                ui.label(loc("Dry/wet · wet only"));
             } else {
                 controls.number(ui, panel, 10, ("Dry/wet %", "%"), PERCENT, 0);
             }
@@ -256,7 +256,7 @@ pub(super) fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, compact: Option<&Contro
             }
             CHORUS.large(ui, panel, &controls, dials);
             if mode == 1 {
-                ui.label("Offset · 3 × 120°");
+                ui.label(loc("Offset · 3 × 120°"));
             }
             readings
         },
@@ -284,7 +284,7 @@ pub(super) fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, compact: Option<&Contro
             }
             panel.dials(ui, &dials);
             if mode == 2 {
-                ui.label("Dry/wet · wet only");
+                ui.label(loc("Dry/wet · wet only"));
             }
             readings.show(ui);
         },

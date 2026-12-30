@@ -363,7 +363,7 @@ impl Panel<'_> {
                 meters::voices(ui, live.scope, self.value("polyphony"));
             }
             Center::Filter => {
-                ui.label(theme::secondary("4-pole LP · 24 dB/oct"));
+                ui.label(theme::secondary(loc("4-pole LP · 24 dB/oct")));
                 filter_graph::show(
                     ui,
                     self.card,
@@ -401,7 +401,7 @@ impl Panel<'_> {
 
     fn oscillators(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(theme::secondary("Vintage drift"));
+            ui.label(theme::secondary(loc("Vintage drift")));
             self.slider(ui, "drift", true);
             self.reroll(ui);
         });
@@ -506,7 +506,7 @@ impl Panel<'_> {
             self.field(ui, "lfoamt", "Amount");
         });
         ui.separator();
-        ui.label(theme::strong("Wheel Mod", 12.));
+        ui.label(theme::strong(loc("Wheel Mod"), 12.));
         ui.horizontal_wrapped(|ui| {
             for (id, label) in [
                 ("wmfreqa", "Freq A"),

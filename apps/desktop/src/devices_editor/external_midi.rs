@@ -98,7 +98,7 @@ fn channel_label(channel: u8) -> String {
     if channel == 0 {
         "Keep channels (MPE)".into()
     } else {
-        format!("Channel {channel}")
+        crate::settings::loc_format("Channel {0}", &[&channel.to_string()])
     }
 }
 
@@ -134,7 +134,7 @@ impl Editor {
             })
         };
         let width = ui.available_width().min(196.);
-        let field = ui.label(theme::secondary("MIDI output"));
+        let field = ui.label(theme::secondary(loc("MIDI output")));
         ComboBox::from_id_salt("external-midi-output")
             .selected_text(&label)
             .width(width)
@@ -208,7 +208,7 @@ impl Editor {
                 .on_hover_text(port);
         }
         if output.is_empty() {
-            ui.label(theme::secondary("No output assigned"));
+            ui.label(theme::secondary(loc("No output assigned")));
         } else if let Ok(id) = output.parse::<i32>()
             && id.to_string() == output
             && id != 0
@@ -240,12 +240,12 @@ impl Editor {
         let checkbox = egui::Checkbox::new(&mut enabled, "Enable port for project");
         let response = ui
             .add_enabled(status.enabled || present && !self.busy, checkbox)
-            .on_hover_text(
+            .on_hover_text(loc(
                 "Allow all tracks routed to this port to send MIDI until the project closes.",
-            )
-            .on_disabled_hover_text(
+            ))
+            .on_disabled_hover_text(loc(
                 "Connect the output and stop playback and recording to enable it.",
-            );
+            ));
         if response.changed() {
             self.request = Some((chain.session.stamp(), id, enabled));
             ui.ctx().request_repaint();

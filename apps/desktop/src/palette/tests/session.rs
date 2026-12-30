@@ -280,3 +280,192 @@ fn f2154_session_selection_yields_to_focus_outside_the_grid() {
         ))]
     ));
 }
+
+// MainWindow.Palette.cs 225-233: a track is selected where the user is, and Master shows its
+// devices. The words that find them come from PaletteProviders.cs 41-66.
+#[test]
+fn f1880_picking_a_track_keeps_the_session_view_and_master_opens_its_devices() {
+    let ctx = Context::default();
+    let mut app = grid(&ctx);
+    app.show_mixer = false;
+    app.devices_detail_visible = false;
+    let session = &app.workspace.as_ref().unwrap().session;
+    let [second, bus] = [1, 2].map(|index| session.track_id(index));
+    for (query, row, track) in [
+        ("@second", "Second   ·   Audio", second),
+        ("@aux", "Reverb   ·   Return", bus),
+        ("@bus", "Reverb   ·   Return", bus),
+        ("@send", "Reverb   ·   Return", bus),
+        ("@output", "Master   ·   Track", None),
+        ("@main", "Master   ·   Track", None),
+    ] {
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text(query.into())]);
+        node(&nodes, row);
+        let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(actions.len(), 1, "{query}");
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+        let workspace = app.workspace.as_ref().unwrap();
+        assert_eq!(workspace.selected_track(), track, "{query}");
+        assert_eq!(workspace.arrangement.master_selected, track.is_none());
+        assert_eq!(app.devices_detail_visible, track.is_none(), "{query}");
+        assert!(app.view == View::Session, "{query}");
+        assert!(!app.show_mixer, "{query}");
+    }
+}
+
+// PaletteTargets.cs 97.
+#[test]
+fn f1880_an_empty_search_in_the_arrangement_suggests_freezing_the_track() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    open(&mut app, &ctx);
+    let palette = app.palette.as_ref().unwrap();
+    let group = |id| {
+        let command = super::super::PaletteCommand::Standard(id);
+        let item = super::super::ResultItem::Command {
+            command,
+            name: "",
+            category: "",
+            aliases: "",
+            enabled: true,
+            disabled_reason: None,
+            shortcut: String::new(),
+        };
+        let key = item.usage_key(palette.generation);
+        palette.initial_group(&item, key.as_ref(), &Default::default())
+    };
+    use crate::settings::Shortcut::*;
+    for (index, id) in [EditDuplicate, EditSplit, Consolidate, FreezeTrack]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(group(id) == Some(super::super::search::Group::Suggested(index)));
+    }
+}
+
+/// The labels on screen from top to bottom.
+fn labels(nodes: &[(NodeId, Node)]) -> Vec<&str> {
+    let mut found: Vec<_> = nodes
+        .iter()
+        .filter_map(|(_, node)| Some((node.bounds()?.y0, node.label().or(node.value())?)))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().map(|(_, label)| label).collect()
+}
+
+fn rows<'a>(nodes: &'a [(NodeId, Node)], ending: &str) -> Vec<&'a str> {
+    let ending = format!("   ·   {ending}");
+    let mut found = labels(nodes);
+    found.retain(|label| label.contains(&ending));
+    found
+}
+
+// PaletteSearch.cs 365-390: an empty query shows Recent and what suits the context, nothing more.
+#[test]
+fn f1880_an_empty_search_lists_only_recent_and_suggested_items() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let workspace = app.workspace.as_mut().unwrap();
+    workspace.arrangement.selection = Some(crate::arrangement::Selection {
+        track: workspace.session.track_id(0).unwrap(),
+        clip: Some(0),
+    });
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    let shown = labels(&nodes);
+    assert!(shown.contains(&"Suggested · Arrangement"), "{shown:?}");
+    let found = |name: &str| shown.iter().any(|label| label.starts_with(name));
+    assert!(found("Duplicate clips   ·   "), "{shown:?}");
+    for other in ["Undo   ·   ", "Tap tempo   ·   ", "Randomize   ·   "] {
+        assert!(!found(other), "{other}");
+    }
+
+    // A type filter alone still lists that type.
+    let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text(">".into())]);
+    assert!(
+        labels(&nodes)
+            .iter()
+            .any(|label| label.starts_with("Tap tempo   ·   "))
+    );
+    assert!(
+        !labels(&nodes)
+            .iter()
+            .any(|label| label.starts_with("Suggested"))
+    );
+}
+
+// PaletteSearch.cs 33-34 and 262-291: groups by kind, the best first, five rows in each.
+#[test]
+fn f1880_a_search_groups_its_results_by_kind_with_five_in_each() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("reverb".into())]);
+    let heading = |name: &str| {
+        nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label().or(node.value()) == Some(name)
+                    && node.role() == egui::accesskit::Role::Label
+            })
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("Missing heading {name}"))
+            .y0
+    };
+    assert_eq!(rows(&nodes, "Factory preset").len(), 5);
+    assert!(rows(&nodes, "Audio effect").len() <= 5);
+    let device = nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label()
+                .is_some_and(|label| label.starts_with("Chamber   ·   "))
+        })
+        .and_then(|(_, node)| node.bounds())
+        .unwrap();
+    assert!(heading("Devices") < device.y0 && device.y0 < heading("Presets"));
+
+    // One kind stays one list.
+    app.palette.as_mut().unwrap().query = "#reverb".into();
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    assert!(rows(&nodes, "Factory preset").len() > 5);
+    assert!(!labels(&nodes).contains(&"Presets"));
+}
+
+// PaletteSearch.cs 239 adds 0.2 for a favorite, PaletteItem.cs 105 the meaning of a user tag.
+#[test]
+fn f1880_favorites_come_first_and_a_user_tag_finds_its_devices() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    open(&mut app, &ctx);
+    let first = |app: &mut Desktop, query: &str| {
+        app.palette.as_mut().unwrap().query = query.into();
+        let (nodes, _) = frame(app, &ctx, vec![]);
+        rows(&nodes, "Audio effect")
+            .iter()
+            .map(|row| row.to_string())
+            .collect::<Vec<_>>()
+    };
+    let before = first(&mut app, "+auto");
+    let last = before.last().unwrap().clone();
+    assert!(before.len() > 1 && before[0] != last, "{before:?}");
+    assert!(
+        !first(&mut app, "+lofi")
+            .iter()
+            .any(|row| row.starts_with("Utility"))
+    );
+
+    app.browser
+        .palette_mark_fixture("audio:auto-shift", "audio:utility", "Lofi");
+    assert!(
+        first(&mut app, "+auto")[0].starts_with("Auto Shift"),
+        "{before:?}"
+    );
+    assert!(
+        first(&mut app, "+lofi")
+            .iter()
+            .any(|row| row.starts_with("Utility"))
+    );
+}

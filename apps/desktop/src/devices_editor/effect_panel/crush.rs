@@ -96,7 +96,7 @@ fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
         controls.toggle(ui, panel, 12, "DC filter");
     });
     let Some(header) = panel.scope.get(..HEADER) else {
-        ui.label("No live signal");
+        ui.label(loc("No live signal"));
         return;
     };
     let level = |db: f32| {
@@ -507,7 +507,7 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
             levels,
             inks,
         );
-        ui.label("200 Hz test sine");
+        ui.label(loc("200 Hz test sine"));
     }
 }
 

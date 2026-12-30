@@ -198,3 +198,56 @@ fn pentad_poly_allocation_sustain_and_transport_jump() {
     synth.render(&mut frames);
     assert_eq!(frames, [[0.0; 2]; 192]);
 }
+
+/// Pentad.cpp:486-506: a change of mode releases the keys, and fewer voices fade the rest. The
+/// note a stolen voice waits for still starts when its fade ends (Pentad.cpp:745-751).
+#[test]
+fn a_waiting_note_outlasts_a_change_of_voice_mode_and_of_the_voice_count() {
+    let doc = ProjectDocument::new();
+    let make = |polyphony: f32| {
+        let mut params = PARAMETERS.map(|parameter| parameter.default);
+        params[Param::Alloc as usize] = 1.0;
+        params[Param::Polyphony as usize] = polyphony;
+        let params = params.map(f32::to_le_bytes);
+        Pentad::prepare(&doc, &Value::Null, Some(params.as_flattened()), 48_000.0).unwrap()
+    };
+    for mode in [0.5, 1.0] {
+        let mut synth = make(0.0);
+        for pitch in 60..67 {
+            synth.event(&on(pitch));
+        }
+        let waiting = |synth: &Pentad, voice: usize| {
+            let pending = synth.voices[voice].pending;
+            pending.map(|(note, _)| note.pitch)
+        };
+        assert_eq!(
+            [0, 1].map(|voice| waiting(&synth, voice)),
+            [Some(65), Some(66)]
+        );
+        synth.set_automated_parameter(Param::VoiceMode as usize, mode);
+        synth.render(&mut [[0.0; 2]; 512]);
+        for (voice, pitch) in [(0, 65), (1, 66)] {
+            assert_eq!(synth.voices[voice].note.pitch, pitch);
+            assert!(synth.voices[voice].gate, "{pitch}");
+        }
+        assert!(synth.voices[2..5].iter().all(|voice| !voice.gate));
+        // Its own key still ends it, also outside the group the new mode plays.
+        for pitch in [65, 66] {
+            synth.event(&off(pitch));
+        }
+        assert!(synth.voices.iter().all(|voice| !voice.gate));
+    }
+
+    let mut synth = make(0.5);
+    for pitch in (60..70).chain(60..65).chain([75]) {
+        synth.event(&on(pitch));
+    }
+    assert_eq!(synth.voices[5].pending.unwrap().0.pitch, 75);
+    synth.set_automated_parameter(Param::Polyphony as usize, 0.0);
+    synth.render(&mut [[0.0; 2]; 512]);
+    assert_eq!(synth.voices[5].note.pitch, 75);
+    assert!(synth.voices[5].gate);
+    assert!(synth.voices[6..10].iter().all(|voice| !voice.gate));
+    synth.event(&off(75));
+    assert!(!synth.voices[5].gate);
+}

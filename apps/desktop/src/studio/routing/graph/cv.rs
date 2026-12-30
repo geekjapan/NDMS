@@ -10,7 +10,7 @@ use ndms_session::{
 
 use super::model::{CvLink, Graph, Jack, Node, NodeId, Port, Wire};
 use super::{Language, Strip, StudioInput, modulate};
-use crate::studio::cv::{CvPort, port};
+use crate::studio::cv::port;
 
 #[derive(Clone, Copy)]
 pub(super) enum Patch {
@@ -99,13 +99,17 @@ fn entry_name(
     format!("{name} ({copy})")
 }
 
-fn plugin_info(port: &CvPort) -> CvParameterInfo {
-    CvParameterInfo {
-        name: port.name.clone().into(),
-        minimum: 0.0,
-        maximum: 1.0,
-        default: 0.0,
-    }
+fn saved(
+    session: &ProjectSession,
+    devices: &[(CvDevice, Option<String>)],
+    pick: Pick,
+) -> Vec<Vec<(usize, CvParameterInfo)>> {
+    let endpoints = session.cv_endpoints();
+    let ports = |&(device, _): &_| match pick {
+        Pick::Source(_) | Pick::SourceOf(_) => endpoints.sources(device),
+        Pick::Target(_) => endpoints.targets(device),
+    };
+    devices.iter().map(ports).collect()
 }
 
 pub(super) fn owner(track: Option<TrackId>) -> CvOwner {
@@ -135,6 +139,8 @@ enum Pick {
 struct Picker {
     pick: Pick,
     devices: Vec<(CvDevice, Option<String>)>,
+    /// What each device saves, read when the picker opens. An edit to the song closes it.
+    saved: Option<Vec<Vec<(usize, CvParameterInfo)>>>,
     title: String,
     query: String,
     selected: usize,
@@ -209,6 +215,7 @@ impl Editor {
                 self.picker = Some(Picker {
                     pick: Pick::SourceOf(target),
                     devices,
+                    saved: None,
                     title: node.title.clone(),
                     query: String::new(),
                     selected: 0,
@@ -297,6 +304,7 @@ impl Editor {
         self.picker = Some(Picker {
             pick,
             devices: vec![(device, None)],
+            saved: None,
             title: title.to_owned(),
             query: String::new(),
             selected: 0,
@@ -318,6 +326,7 @@ impl Editor {
         self.picker = Some(Picker {
             pick: Pick::Target(patch),
             devices,
+            saved: None,
             title: strip.name.clone(),
             query: String::new(),
             selected: 0,
@@ -528,13 +537,17 @@ impl Editor {
                 }
                 let query = picker.query.trim().to_lowercase();
                 let mut parameters = Vec::new();
-                for (group, (device, title)) in picker.devices.iter().enumerate() {
+                let (devices, pick) = (&picker.devices, picker.pick);
+                let saved = picker
+                    .saved
+                    .get_or_insert_with(|| saved(session, devices, pick));
+                for (group, ((device, title), saved)) in devices.iter().zip(saved).enumerate() {
                     let titled = title
                         .as_ref()
                         .is_some_and(|title| title.to_lowercase().contains(&query));
                     let mut seen = HashMap::new();
-                    let append = |(parameter, info): (usize, CvParameterInfo)| {
-                        let name = entry_name(&info.name, parameter, &mut seen, language);
+                    let append = |(parameter, name): (usize, &str)| {
+                        let name = entry_name(name, parameter, &mut seen, language);
                         if query.is_empty() || titled || name.to_lowercase().contains(&query) {
                             parameters.push((
                                 group,
@@ -546,24 +559,31 @@ impl Editor {
                             ));
                         }
                     };
-                    match picker.pick {
-                        Pick::Source(_) => session.cv_source_parameters(*device).for_each(append),
-                        Pick::SourceOf(target) => session
-                            .cv_source_parameters(*device)
-                            .filter(|&(parameter, _)| {
+                    match pick {
+                        Pick::Source(_) => saved
+                            .iter()
+                            .map(|(parameter, info)| (*parameter, &*info.name))
+                            .for_each(append),
+                        Pick::SourceOf(target) => saved
+                            .iter()
+                            .filter(|&&(parameter, _)| {
                                 target
                                     != CvParameter {
                                         device: *device,
                                         parameter,
                                     }
                             })
+                            .map(|(parameter, info)| (*parameter, &*info.name))
                             .for_each(append),
                         Pick::Target(_) => match graph.cv_ports.get(device) {
                             Some(ports) => ports
                                 .iter()
-                                .map(|port| (port.index, plugin_info(port)))
+                                .map(|port| (port.index, port.name.as_str()))
                                 .for_each(append),
-                            None => session.cv_parameters(*device).for_each(append),
+                            None => saved
+                                .iter()
+                                .map(|(parameter, info)| (*parameter, &*info.name))
+                                .for_each(append),
                         },
                     }
                 }

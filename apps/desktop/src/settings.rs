@@ -25,13 +25,16 @@ pub(crate) mod storage;
 mod translations;
 pub(crate) mod updates;
 pub(crate) use clip_keys::pressed;
-pub(crate) use translations::{Translation, loc};
+pub(crate) use translations::{Translation, loc, loc_count, loc_format};
 #[cfg(test)]
 mod user_theme_tests;
 use keys::{FUNCTION_KEYS, is_chord, is_pressed, take_presses};
 use shortcuts::Slot;
 
-use crate::{editor::EnvelopeCommand, scripting::PaletteTool, theme};
+use crate::{
+    arrangement::add_track::StartingInstrument, editor::EnvelopeCommand, scripting::PaletteTool,
+    theme,
+};
 
 const MAX_PERFORMANCE_MIDI_INPUTS: usize = 16;
 
@@ -872,6 +875,7 @@ impl Language {
             "Dock device editor" => "デバイスエディターをドックに戻す",
             "MIDI clip" => "MIDI クリップ",
             "Audio clip" => "オーディオクリップ",
+            "{0} clips" => "{0} 個のクリップ",
             "Clip name" => "クリップの名前",
             "Loop settings…" => "ループの設定…",
             "Reset loop offset" => "ループの開始位置をリセット",
@@ -1065,6 +1069,8 @@ impl Language {
             "What's New" => "新着情報",
             "Changelog source" => "変更履歴の原文",
             "Contributors" => "貢献者",
+            "Copy versions" => "バージョンをコピー",
+            "Copied" => "コピーしました",
             "Third-party notices" => "第三者ソフトウェアの告知",
             "Desktop version" => "デスクトップ版",
             "NDMS Rust engine" => "NDMS Rust エンジン",
@@ -1322,6 +1328,11 @@ impl Language {
             "Adjust the value, Shift for fine control" => "値を調整、Shift で微調整",
             "Type a value" => "値を入力",
             "Reset to default" => "初期値に戻す",
+            "Parameter" => "パラメーター",
+            "Attack" => "アタック",
+            "Decay" => "ディケイ",
+            "Sustain" => "サステイン",
+            "Release" => "リリース",
             "Type or reset its value" => "値を入力、または初期値に戻す",
             "Set it, cancel it or move to the next value" => "確定、取り消し、または次の値へ移動",
             "Clear the route" => "接続を消去",
@@ -1468,6 +1479,8 @@ impl Language {
             "Renderer details unavailable" => "描画器の詳細を取得できません",
             "Rendering" => "描画方式",
             "Checking graphics adapters…" => "描画アダプターを確認中…",
+            "Vulkan (experimental)" => "Vulkan（試験的）",
+            "With OpenGL, both use vertical sync." => "OpenGL では、どちらも垂直同期になります。",
             "Graphics card" => "グラフィックスカード",
             "Power saving" => "省電力",
             "High performance" => "高パフォーマンス",
@@ -1538,6 +1551,14 @@ impl Language {
                 "トラックやクリップを選択したときに詳細パネルを開く"
             }
             "Fade audio clips when splitting" => "音声クリップの分割位置にフェードを追加",
+            "Default instrument on new track" => "新しいトラックの既定の音源",
+            "None (empty)" => "なし（空）",
+            "Empty instrument track. Drop or pick an instrument." => {
+                "空の音源トラックです。音源をドロップするか選んでください。"
+            }
+            "What a new instrument track starts with: Nota Volt ready to play, or an empty slot waiting for an instrument." => {
+                "新しい音源トラックの始め方です。すぐ演奏できる Nota Volt を入れるか、音源を選ぶまで空にしておきます。"
+            }
             "Maximum render workers" => "レンダリングの補助スレッド上限",
             "Off" => "オフ",
             "Auto adds workers when independent effects exceed the audio buffer time." => {
@@ -1817,6 +1838,7 @@ impl Language {
             "Browser: Edit path" => "ブラウザーでパスを編集",
             "Your tools" => "自分のツール",
             "Velocity wheel" => "ベロシティのホイール操作",
+            "Step" => "ステップ",
             "Wheel up lowers velocity" => "上に回すとベロシティを下げる",
             "Hold Shift and scroll over a piano roll note." => {
                 "ピアノロールのノート上で Shift キーを押しながらホイールを回します。"
@@ -1877,7 +1899,7 @@ impl Language {
             "Group tracks" => "トラックをグループ化",
             "Ungroup" => "グループ解除",
             "Remove from group" => "グループから外す",
-            "{count} tracks" => "{count} トラック",
+            "{0} tracks" => "{0} トラック",
             "Show in Modular" => "モジュラーで表示",
             "Record input" => "録音入力",
             "Collapse browser" => "ブラウザーを折りたたむ",
@@ -2608,9 +2630,7 @@ impl Language {
             "Piano roll, arrangement, Session and the detail panel" => {
                 "ピアノロール、アレンジ、セッション、詳細パネル"
             }
-            "Project version history and where files are kept" => {
-                "プロジェクトの版履歴とファイルの保存先"
-            }
+            "Content folders and version history" => "コンテンツのフォルダーと版履歴",
             "Where NDMS keeps its files" => "NDMS のファイルの保存先",
             "No folder is available, so nothing is kept between launches." => {
                 "使えるフォルダーがないため、次の起動まで何も残りません。"
@@ -2628,6 +2648,8 @@ impl Language {
             }
             "Choose and name recording inputs" => "録音入力の選択と名前の設定",
             "MIDI input ports and per-note expression" => "MIDI 入力ポートとノートごとの表現",
+            "Controllers" => "コントローラー",
+            "Open profiles folder" => "プロファイルフォルダーを開く",
             "Play notes or drive mapped controls" => "ノートの演奏や割り当てた操作",
             "Plug-in folders, scanning and visibility" => "プラグインのフォルダー、スキャン、表示",
             "Phones and tablets on this network" => {
@@ -2637,6 +2659,11 @@ impl Language {
             "Remote control" => "リモート操作",
             "Remote" => "リモート",
             "AI control (MCP)" => "AI 操作 (MCP)",
+            "Assistant model" => "アシスタントのモデル",
+            "A language model behind the Assistant panel" => "アシスタントパネルで使う言語モデル",
+            "The Assistant answers by quoting the manual. Connect a model server — Ollama, LM Studio or any OpenAI-compatible one — to get written answers." => {
+                "アシスタントはマニュアルを引用して答えます。文章で答えさせるには、Ollama、LM Studio などの OpenAI 互換サーバーに接続してください。"
+            }
             "Copy MCP client JSON" => "MCP クライアント設定 JSON をコピー",
             "Start the server to copy the automatically selected port." => {
                 "自動選択されたポートをコピーするにはサーバーを起動してください。"
@@ -2655,11 +2682,11 @@ impl Language {
                 "リモートは有効です。開いてスマートフォンを登録してください。"
             }
             "1 phone connected" => "スマートフォン 1 台が接続中",
-            "{count} phones connected" => "スマートフォン {count} 台が接続中",
+            "{0} phones connected" => "スマートフォン {0} 台が接続中",
             "Played from a phone by {names}" => "スマートフォンで演奏中: {names}",
             "Cancelling…" => "キャンセル中…",
             "Freeze track" => "トラックをフリーズ",
-            "Freeze {count} tracks" => "{count} トラックをフリーズ",
+            "Freeze {0} tracks" => "{0} トラックをフリーズ",
             "Live freeze" => "ライブフリーズ",
             "Confirm linked tracks" => "リンクされたトラックを確認",
             "This older project linked tracks by position. Check both tracks before continuing." => {
@@ -2710,7 +2737,7 @@ impl Language {
             "Track live frozen" => "トラックをライブフリーズしました",
             "Track re-frozen" => "トラックを再フリーズしました",
             "Unfreeze track" => "トラックのフリーズを解除",
-            "Unfreeze {count} tracks" => "{count} トラックのフリーズを解除",
+            "Unfreeze {0} tracks" => "{0} トラックのフリーズを解除",
             "Frozen" => "フリーズ済み",
             "Tracks frozen" => "トラックをフリーズしました",
             "Tracks unfrozen" => "トラックのフリーズを解除しました",
@@ -3019,6 +3046,7 @@ pub struct Preferences {
     pub(crate) piano_roll_velocity_wheel_reversed: bool,
     pub(crate) detached_clip_show_devices: bool,
     pub fade_audio_on_split: bool,
+    pub(crate) starting_instrument: StartingInstrument,
     pub open_detail_on_select: bool,
     pub(crate) detail_tab_text: bool,
     pub(crate) show_menu_bar: bool,
@@ -3109,6 +3137,7 @@ impl Default for Preferences {
             piano_roll_velocity_wheel_reversed: false,
             detached_clip_show_devices: true,
             fade_audio_on_split: true,
+            starting_instrument: StartingInstrument::default(),
             open_detail_on_select: false,
             detail_tab_text: false,
             show_menu_bar: false,
@@ -3355,6 +3384,7 @@ impl Preferences {
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
         prefs.translations.normalize(&mut prefs.language);
+        prefs.translations.reread_local_files();
         prefs.render_workers = prefs.render_workers.map(|count| count.min(64));
         prefs.normalize_midi_input_priority();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
@@ -3708,7 +3738,12 @@ pub(crate) enum ConnectionPage {
     Gamepads,
     Remote,
     Mcp,
+    Assistant,
     Downloads,
+    /// The sample folders and the projects folder, on the Library page.
+    Folders,
+    /// The MIDI controller and its profile, on the MIDI page.
+    Controllers,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -3744,6 +3779,7 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
         &[
             Page::Connection(ConnectionPage::Remote),
             Page::Connection(ConnectionPage::Mcp),
+            Page::Connection(ConnectionPage::Assistant),
         ],
     ),
     ("Plug-ins", &[Page::Plugins]),
@@ -3757,9 +3793,9 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
             Page::Language,
             Page::Editing,
             Page::Library,
-            Page::Updates,
-            Page::Connections,
             Page::Shortcuts,
+            Page::Connections,
+            Page::Updates,
         ],
     ),
 ];
@@ -3776,11 +3812,9 @@ impl Page {
                 "Piano roll, arrangement, Session and the detail panel",
                 '✏',
             ),
-            Self::Library => (
-                "Library",
-                "Project version history and where files are kept",
-                '☰',
-            ),
+            Self::Library | Self::Connection(ConnectionPage::Folders) => {
+                ("Library", "Content folders and version history", '☰')
+            }
             Self::Updates => ("Updates", "Check for new versions of NDMS", '↻'),
             Self::Connections => ("Connections", "GitHub for public theme submissions", '↗'),
             Self::Shortcuts => ("Shortcuts", "Customize keyboard shortcuts", '⌨'),
@@ -3795,7 +3829,9 @@ impl Page {
             Self::Connection(ConnectionPage::Inputs) => {
                 ("Inputs", "Choose and name recording inputs", '◎')
             }
-            Self::Midi => ("MIDI", "MIDI input ports and per-note expression", '♫'),
+            Self::Midi | Self::Connection(ConnectionPage::Controllers) => {
+                ("MIDI", "MIDI input ports and per-note expression", '♫')
+            }
             Self::Connection(ConnectionPage::Gamepads) => {
                 ("Gamepads", "Play notes or drive mapped controls", '🎮')
             }
@@ -3806,6 +3842,11 @@ impl Page {
             Self::Connection(ConnectionPage::Mcp) => {
                 ("AI control (MCP)", "Let an AI assistant work in NDMS", '⚡')
             }
+            Self::Connection(ConnectionPage::Assistant) => (
+                "Assistant model",
+                "A language model behind the Assistant panel",
+                '💬',
+            ),
             Self::Connection(ConnectionPage::Downloads) => (
                 "Downloads",
                 "Plug-ins, sample packs, themes and skills",
@@ -3954,6 +3995,13 @@ impl Page {
                     &mut draft.fade_audio_on_split,
                     tr("Fade audio clips when splitting"),
                 );
+                ui.horizontal(|ui| {
+                    ui.label(tr("Default instrument on new track"));
+                    for (choice, label) in StartingInstrument::ALL {
+                        ui.selectable_value(&mut draft.starting_instrument, choice, tr(label));
+                    }
+                });
+                ui.small(tr("What a new instrument track starts with: Nota Volt ready to play, or an empty slot waiting for an instrument."));
                 settings_switch(
                     ui,
                     &mut draft.show_welcome_on_startup,
@@ -3966,6 +4014,8 @@ impl Page {
                 );
             }
             Page::Library => {
+                connection_panel(ConnectionPage::Folders, ui, draft);
+                ui.separator();
                 settings_switch(
                     ui,
                     &mut draft.record_version_history,
@@ -3980,6 +4030,20 @@ impl Page {
                     &mut draft.piano_roll_velocity_wheel_reversed,
                     tr("Wheel up lowers velocity"),
                 );
+                // PreferencesWindow.cs 1330-1365
+                let step = &mut draft.clip_panel.wheel_quarters;
+                let amount = |quarters: u8| match quarters {
+                    0 => tr("Off").to_owned(),
+                    quarters => format!("{}×", f64::from(quarters) / 4.0),
+                };
+                egui::ComboBox::from_label(tr("Step"))
+                    .width(150.0)
+                    .selected_text(amount(*step))
+                    .show_ui(ui, |ui| {
+                        for quarters in 0..=8 {
+                            ui.selectable_value(step, quarters, amount(quarters));
+                        }
+                    });
                 ui.small(tr("Hold Shift and scroll over a piano roll note."));
                 ui.separator();
                 shortcut_editor.show(ui, draft, tools);
@@ -4215,7 +4279,6 @@ fn midi_input_choices(
 ) -> bool {
     let language = draft.ui_language();
     let tr = |s| language.text(s);
-    ui.separator();
     ui.strong(tr("Performance MIDI inputs"));
     ui.small(tr("Connect audio output to play armed instrument tracks."));
     ui.small(tr("Connection status shows live playback."));
@@ -4552,7 +4615,7 @@ impl Settings {
 
     pub(crate) fn graphics_recovery_notice(&self) -> Option<&'static str> {
         self.graphics
-            .recovery_notice()
+            .startup_notice()
             .map(|message| self.current.ui_language().text(message))
     }
 
@@ -4695,6 +4758,10 @@ impl Settings {
                 self.page,
                 Page::Connection(ConnectionPage::Audio | ConnectionPage::Outputs)
             )
+    }
+
+    pub(crate) fn showing_library(&self) -> bool {
+        self.is_open() && self.page == Page::Library
     }
 
     pub(crate) fn showing_shortcuts(&self) -> bool {
@@ -5067,6 +5134,18 @@ impl Settings {
                                     &mut draft.show_graphics_fps,
                                 );
                             } else {
+                                // PreferencesWindow.cs 732: inputs, controllers, then MPE.
+                                if self.page == Page::Midi {
+                                    refresh_midi = midi_input_choices(
+                                        ui,
+                                        draft,
+                                        &self.performance_midi_connections,
+                                    );
+                                    ui.separator();
+                                    ui.strong(tr("Controllers"));
+                                    connection_panel(ConnectionPage::Controllers, ui, draft);
+                                    ui.separator();
+                                }
                                 self.page.show(
                                     ui,
                                     draft,
@@ -5086,13 +5165,6 @@ impl Settings {
                                         &translation,
                                         self.plugin_scan_root.as_deref(),
                                         &mut self.storage_error,
-                                    );
-                                }
-                                if self.page == Page::Midi {
-                                    refresh_midi = midi_input_choices(
-                                        ui,
-                                        draft,
-                                        &self.performance_midi_connections,
                                     );
                                 }
                             }
@@ -5211,6 +5283,8 @@ impl Settings {
                 setup.normalize();
                 !setup.is_empty()
             });
+            let mut clip_panel = self.current.clip_panel;
+            clip_panel.wheel_quarters = draft.clip_panel.wheel_quarters;
             if draft.plugin_scan_paths != self.current.plugin_scan_paths {
                 self.browser_scans = plugin_scan::Editor::default();
             }
@@ -5218,7 +5292,7 @@ impl Settings {
                 mcp_listener: self.current.mcp_listener.take(),
                 remote_listener: self.current.remote_listener,
                 last_update_check: self.current.last_update_check,
-                clip_panel: self.current.clip_panel,
+                clip_panel,
                 clip_tools: self.current.clip_tools,
                 dock_sizes: std::mem::take(&mut self.current.dock_sizes),
                 recent_instruments: std::mem::take(&mut self.current.recent_instruments),
@@ -5326,6 +5400,8 @@ mod tests {
                 "Remote control",
                 "Remote",
                 "AI control (MCP)",
+                // PreferencesWindow.cs:86.
+                "Assistant model",
                 "Plug-ins",
                 "Plug-ins",
                 // Nota.App/PreferencesWindow.cs:91-94 puts Downloads between these groups.
@@ -5338,9 +5414,10 @@ mod tests {
                 "Language",
                 "Editing",
                 "Library",
-                "Updates",
-                "Connections",
+                // PreferencesWindow.cs:104-106.
                 "Shortcuts",
+                "Connections",
+                "Updates",
             ],
         );
     }
@@ -5395,18 +5472,19 @@ mod tests {
             .iter()
             .map(|(_, pages)| pages.len())
             .sum();
-        let mut visited_connections = false;
+        // PreferencesWindow.cs:103-106 lists Library, Shortcuts, Connections and Updates.
+        let mut visited_library = false;
         for _ in 0..=pages {
             if update.focus == shortcut {
                 break;
             }
             update = frame(&mut settings, Some(Key::Tab));
-            visited_connections |= update
+            visited_library |= update
                 .nodes
                 .iter()
-                .any(|(id, node)| *id == update.focus && node.label() == Some("接続"));
+                .any(|(id, node)| *id == update.focus && node.label() == Some("ライブラリ"));
         }
-        assert!(visited_connections);
+        assert!(visited_library);
         assert_eq!(update.focus, shortcut);
         let focused = frame(&mut settings, None);
         let bounds = |id| {
@@ -5690,6 +5768,76 @@ mod tests {
         eframe::set_value(&mut storage, "preferences", &settings.current);
         let saved = Preferences::load(Some(&storage));
         assert!(saved.piano_roll_velocity_wheel_reversed && saved.classic);
+    }
+
+    /// PreferencesWindow.cs 1330-1365: Off, then quarters up to twice.
+    #[test]
+    fn f1984_velocity_wheel_step_applies_from_shortcuts_and_keeps_the_clip_panel() {
+        use egui::{Event, RawInput, accesskit};
+        let mut storage = Store("(classic:true)".into());
+        let mut settings = Settings {
+            current: Preferences::load(Some(&storage)),
+            ..Settings::default()
+        };
+        settings.current.clip_panel.track_mode = true;
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, true);
+        let frame = |settings: &mut Settings, events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    settings.show(ctx, true, &[], &[], None, |_, _, _| ());
+                },
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        let press = |settings: &mut Settings, tree: &accesskit::TreeUpdate, label: &str| {
+            let named =
+                |node: &accesskit::Node| node.label() == Some(label) || node.value() == Some(label);
+            let (target, _) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| named(node) && node.supports_action(accesskit::Action::Click))
+                .unwrap_or_else(|| panic!("missing {label}"));
+            let click = Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: *target,
+                data: None,
+            });
+            frame(settings, vec![click]);
+            frame(settings, vec![])
+        };
+        settings.open_shortcuts();
+        frame(&mut settings, vec![]);
+        let tree = frame(&mut settings, vec![]);
+        let choices = press(&mut settings, &tree, "1×");
+        for amount in [
+            "Off", "0.25×", "0.5×", "0.75×", "1.25×", "1.5×", "1.75×", "2×",
+        ] {
+            assert!(
+                choices
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(amount)),
+                "{amount}"
+            );
+        }
+        let tree = press(&mut settings, &choices, "1.75×");
+        assert_eq!(settings.preview().clip_panel.wheel_quarters, 7);
+        assert_eq!(settings.current.clip_panel.wheel_quarters, 4);
+        press(&mut settings, &tree, "Apply");
+        assert_eq!(settings.current.clip_panel.wheel_quarters, 7);
+        assert!(settings.current.clip_panel.track_mode);
+        eframe::set_value(&mut storage, "preferences", &settings.current);
+        let saved = Preferences::load(Some(&storage));
+        assert_eq!(saved.clip_panel.wheel_quarters, 7);
+        assert!(saved.clip_panel.track_mode && saved.classic);
     }
 
     #[test]

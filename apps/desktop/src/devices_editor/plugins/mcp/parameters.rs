@@ -29,11 +29,15 @@ impl crate::devices_editor::DeviceEditor {
         playback: &crate::playback::Playback,
         catalog: &mut [ApprovedPlugin],
     ) {
+        let loaded = playback.rack_hosted_parameters(session);
         let mut share = |device, plugin, approved: Option<&ApprovedBinary>| {
             if let Some(entry) = catalog.iter_mut().find(|entry| entry.id() == plugin)
                 && same_binary(approved, self.plugins.binaries.approved(plugin))
             {
                 entry.share_parameters(device);
+                if let Some(parameters) = loaded.get(&device) {
+                    entry.share_parameter_count(device, parameters.len());
+                }
             }
         };
         for ((_, device, plugin), approved) in playback.track_hosted_approvals(session) {

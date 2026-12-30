@@ -2,6 +2,7 @@
 // Utility graph and controls adapted from Nota UtilityViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::f64::consts::PI;
 
 use eframe::egui::{self, Align2, Painter, Pos2, Rect, Shape, Stroke, Ui};
@@ -24,7 +25,7 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
         controls.number(ui, panel, 1, ("Balance %", "balance"), PERCENT, 0);
         controls
             .number(ui, panel, 4, ("Mono Hz", "hz"), Scale::Native, 0)
-            .on_hover_text("Cutoff for Mono Below");
+            .on_hover_text(loc("Cutoff for Mono Below"));
     });
 }
 

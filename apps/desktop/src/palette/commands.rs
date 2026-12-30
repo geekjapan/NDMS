@@ -165,6 +165,7 @@ impl Shortcut {
             GamepadSettings => Page::Connection(ConnectionPage::Gamepads),
             RemoteSettings => Page::Connection(ConnectionPage::Remote),
             McpSettings => Page::Connection(ConnectionPage::Mcp),
+            AssistantSettings => Page::Connection(ConnectionPage::Assistant),
             PluginSettings => Page::Plugins,
             LibrarySettings => Page::Library,
             ConnectionsSettings => Page::Connections,
@@ -207,17 +208,14 @@ impl Desktop {
         Ok(match id {
             RollFold | RollFitNotes | RollRandomize | RollQuantize | RollOctaveUp
             | RollOctaveDown | RollRemoveOutOfScale => {
-                if self.view != View::Arrangement {
-                    return Err("Select a MIDI clip in Arrangement first.");
-                }
-                let clip = Editor::palette_target(session, &workspace.song, arrangement.selection)
+                let (open, (_, clip)) = self
+                    .roll_clip()
+                    .zip(self.roll_target())
                     .ok_or("Select a MIDI clip")?;
                 if id == RollRemoveOutOfScale
-                    && !workspace.editor.has_out_of_scale_notes(
-                        session,
-                        &workspace.song,
-                        arrangement.selection,
-                    )
+                    && !workspace
+                        .editor
+                        .has_out_of_scale_notes(session, &workspace.song, open)
                 {
                     return Err("No editable notes outside the active scale.");
                 }
@@ -412,7 +410,6 @@ impl Desktop {
             OutputSettings => Action::DeviceWindow,
             ConnectPhone => Action::OpenRemote,
             ToggleAssistant => Action::ToggleAssistant,
-            AssistantSettings => Action::OpenAssistant,
             Follow => Action::ToggleFollowPlayhead,
             History if self.path().is_some() => Action::History,
             History => return Err("Save this project first."),

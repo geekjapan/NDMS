@@ -192,7 +192,7 @@ fn f1748_earlier_scans_fill_the_categories_but_a_review_comes_before_use() {
 
     studio.press(REVERB);
     studio.wait("the earlier scan", |studio| studio.shows("Suite Hall"));
-    assert!(studio.shows("Review required"));
+    assert!(studio.shows("VST3 · Studio Fixture · Review required"));
     assert!(!studio.shows("Suite Network"));
     studio.press("Other");
     assert!(studio.shows("Suite Network"));
@@ -509,7 +509,7 @@ fn f1748_a_long_list_lays_out_only_the_rows_in_view() {
     let library = root.path().join("many.so");
     fs::write(&library, b"synthetic").unwrap();
     let title = |n: u32| format!("Wide {n:03}");
-    let name = |n: u32| format!("{} Review required", title(n));
+    let name = |n: u32| format!("{} VST2 · Studio Fixture · Review required", title(n));
     let listed: Vec<_> = (0..300)
         .map(|n| plugin(PluginId::Vst2(n + 1), &title(n), false, Some("Fx|Reverb")))
         .collect();

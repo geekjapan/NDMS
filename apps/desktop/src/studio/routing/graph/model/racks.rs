@@ -6,6 +6,7 @@ use ndms_racks::{
     Child, RackKind, RackReadBudget, RackState,
     grouping::{DRUM_BASE, MIDI_BASE},
 };
+use ndms_session::CvDevice;
 use serde_json::Value;
 
 use crate::song::array;
@@ -28,6 +29,20 @@ impl RackHost {
             Self::Master(slot) => NodeId::MasterDevice(slot),
         }
     }
+
+    fn of(session: &ProjectSession, rack: DeviceId) -> Self {
+        (0..)
+            .map_while(|slot| session.master_audio_device_id(slot))
+            .position(|id| id == rack)
+            .map_or(Self::Device(rack), Self::Master)
+    }
+
+    fn device(self, session: &ProjectSession) -> Option<DeviceId> {
+        match self {
+            Self::Device(id) => Some(id),
+            Self::Master(slot) => session.master_audio_device_id(slot),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -38,6 +53,29 @@ pub(in crate::studio::routing::graph) enum RackPart {
     Audio(usize, usize),
     End(usize),
     Output,
+}
+
+/// The node that draws a CV endpoint.
+pub(super) fn cv_node(session: &ProjectSession, device: CvDevice) -> NodeId {
+    match device {
+        CvDevice::Track { id } => NodeId::Device(id),
+        CvDevice::Master { index, .. } => NodeId::MasterDevice(index),
+        CvDevice::Rack {
+            rack,
+            outer,
+            chain,
+            stage,
+            slot,
+            ..
+        } => {
+            let part = match stage {
+                DeviceKind::Midi => RackPart::Midi(chain, slot),
+                DeviceKind::Instrument => RackPart::Instrument(chain),
+                DeviceKind::Audio => RackPart::Audio(chain, slot),
+            };
+            NodeId::Rack(RackHost::of(session, rack), outer, part)
+        }
+    }
 }
 
 pub(super) struct Reader<'a> {
@@ -182,12 +220,14 @@ impl<'a> Reader<'a> {
                 "Repeat notes".into()
             }
         } else if instrument {
-            format!("Gain {:.0}%", rack.volume * 100.)
+            crate::settings::loc_format("Gain {0}%", &[&format!("{:.0}", rack.volume * 100.)])
         } else {
-            format!(
-                "Wet {:.0}% · Gain {:.0}%",
-                rack.dry_wet * 100.,
-                rack.volume * 100.
+            crate::settings::loc_format(
+                "Wet {0}% · Gain {1}%",
+                &[
+                    &format!("{:.0}", rack.dry_wet * 100.),
+                    &format!("{:.0}", rack.volume * 100.),
+                ],
             )
         };
         graph.rack_details.insert(output.id, detail);
@@ -217,6 +257,7 @@ impl<'a> Reader<'a> {
         for (c, chain) in rack.chains.iter().enumerate() {
             self.row += 1;
             let mut row = Row {
+                rack: path.root.device(self.session),
                 path,
                 index: c,
                 row: self.row,
@@ -235,7 +276,10 @@ impl<'a> Reader<'a> {
                 previous,
             );
             let mut detail = if rack.kind == RackKind::Audio {
-                format!("Select {}–{}", chain.select[0], chain.select[1])
+                crate::settings::loc_format(
+                    "Select {0}–{1}",
+                    &[&chain.select[0].to_string(), &chain.select[1].to_string()],
+                )
             } else {
                 format!(
                     "Key {}–{} · Vel {}–{}",
@@ -314,6 +358,7 @@ impl Path {
 }
 
 struct Row {
+    rack: Option<DeviceId>,
     path: Path,
     index: usize,
     row: usize,
@@ -338,8 +383,28 @@ impl Row {
                 .map_or_else(|| format!("Device {}", child.kind), device_name)
         };
         let id = self.node(graph, part, name, signal, from);
+        if let Some(rack) = self.rack {
+            let slot = match part {
+                RackPart::Midi(_, slot) | RackPart::Audio(_, slot) => slot,
+                _ => 0,
+            };
+            let device = CvDevice::Rack {
+                rack,
+                outer: self.path.drum,
+                chain: self.index,
+                stage,
+                slot,
+                kind_id: if child.plugin_id.is_empty() {
+                    child.kind
+                } else {
+                    -1
+                },
+            };
+            graph.cv_devices.insert(id, device);
+        }
         if stage == DeviceKind::Audio {
-            let parts = child.kind == -1
+            let parts = !child.plugin_id.is_empty()
+                || child.kind == -1
                 || DeviceKind::builtin_sidechain_part(child.kind, |i| child.params.get(i).copied());
             graph.rack_effects.insert(id, (child.kind, parts));
             if child.plugin_id.is_empty() {

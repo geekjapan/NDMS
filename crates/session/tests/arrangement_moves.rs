@@ -257,3 +257,24 @@ fn f2213_a_step_between_abutting_clips_moves_with_both() {
         json!([{"beat":20.0,"value":0.25},{"beat":20.0,"value":0.75}])
     );
 }
+
+#[test]
+fn f2213_a_clip_moved_in_place_still_cuts_its_neighbour() {
+    // moveClip carves before it compares the start, and moves no point (ClipArrangementOps.cpp:101-121).
+    let mut session = session(json!([{
+        "type":1,
+        "midiClips":[
+            {"name":"A","startBeat":0,"lengthBeats":4,"notes":[]},
+            {"name":"B","startBeat":2,"lengthBeats":4,"notes":[]}
+        ],
+        "automation":[{"target":0,"points":[{"beat":1,"value":0.25},{"beat":3,"value":0.75}]}]
+    }]));
+    let lanes = track(&session)["automation"].clone();
+    let command = move_to(&session, 0, 0.);
+    session.apply(session.stamp(), &[command]).unwrap();
+    assert_eq!(
+        spans(&session, "midiClips"),
+        [("B".to_owned(), 4., 2.), ("A".to_owned(), 0., 4.)]
+    );
+    assert_eq!(track(&session)["automation"], lanes);
+}

@@ -105,7 +105,7 @@ pub(super) fn voice(
                     });
                     if let Some(saved) = saved {
                         if !saved.is_empty() {
-                            ui.weak("User presets");
+                            ui.weak(loc("User presets"));
                             for (name, patch) in saved.iter() {
                                 if ui.selectable_label(false, name).clicked() {
                                     ui.close();

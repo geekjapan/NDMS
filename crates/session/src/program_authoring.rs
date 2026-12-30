@@ -352,6 +352,22 @@ pub(crate) fn rack_source(
     Ok(true)
 }
 
+/// The knobs of a Custom effect in a rack, one bit for each slot. Zero when its source cannot be
+/// read. Reading them approves and runs nothing.
+pub fn custom_rack_slots(
+    document: &ProjectDocument,
+    manifest: &Value,
+    child: &ndms_racks::Child,
+) -> u64 {
+    CustomControls::rack(document, manifest, child).map_or(0, |controls| {
+        controls
+            .parameters
+            .iter()
+            .filter(|parameter| parameter.slot < 64)
+            .fold(0, |slots, parameter| slots | 1 << parameter.slot)
+    })
+}
+
 fn custom_child_bytes(child: &ndms_racks::Child) -> Result<&[u8], SessionError> {
     child
         .payload
@@ -436,24 +452,38 @@ impl CustomControls {
         slot: u8,
         value: f32,
     ) -> Result<bool, SessionError> {
-        if !(0.0..=1.0).contains(&value) {
-            return Err(SessionError::InvalidEdit(
-                "invalid normalized custom rack parameter",
-            ));
+        self.set_rack_values(child, &[(slot, value)])
+    }
+
+    pub fn set_rack_values(
+        &self,
+        child: &mut ndms_racks::Child,
+        edits: &[(u8, f32)],
+    ) -> Result<bool, SessionError> {
+        let mut values = self.saved.values().to_vec();
+        let mut changed = false;
+        for &(slot, value) in edits {
+            if !(0.0..=1.0).contains(&value) {
+                return Err(SessionError::InvalidEdit(
+                    "invalid normalized custom rack parameter",
+                ));
+            }
+            changed |= self.rack_value(child, slot)? != value;
+            let id = self.parameters.iter().find(|p| p.slot == slot).unwrap().id;
+            if let Some((_, v)) = values.iter_mut().find(|(key, _)| *key == id) {
+                *v = value;
+            } else {
+                values.push((id, value));
+            }
         }
-        if self.rack_value(child, slot)? == value {
+        if !changed {
             return Ok(false);
         }
-        let id = self.parameters.iter().find(|p| p.slot == slot).unwrap().id;
-        let mut values = self.saved.values().to_vec();
-        if let Some((_, v)) = values.iter_mut().find(|(key, _)| *key == id) {
-            *v = value;
-        } else {
-            values.push((id, value));
-        }
         let next = SavedState::from_parts(*self.saved.source_fingerprint(), values, None)?;
-        if let Some(param) = child.params.get_mut(slot as usize) {
-            *param = value;
+        for &(slot, value) in edits {
+            if let Some(param) = child.params.get_mut(slot as usize) {
+                *param = value;
+            }
         }
         child.payload = ndms_racks::Payload::Bytes(next.to_bytes());
         Ok(true)

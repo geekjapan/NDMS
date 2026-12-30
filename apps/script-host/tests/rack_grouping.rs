@@ -83,11 +83,12 @@ fn mixed_runs_update_staged_devices_and_automation_in_one_undo() {
         "#,
         json!({"trackId":track}),
     );
+    // list_automation shows the lanes in a rack too (AutomationTools.cs:38-50).
     assert_eq!(
         reply,
         json!({
             "group":{"rackType":"instrument","index":-1},
-            "count":2,"inside":[[1,true]],"whileGrouped":[[1,0]],
+            "count":2,"inside":[[1,true]],"whileGrouped":[[0,-1],[1,0],[2,-1]],
             "ungroup":{"restored":4,"macrosDropped":false,"chainMixDropped":true},
             "after":[[0,0],[1,2],[2,1]],"effects":[4,1,2],"midi":[[0,false],[1,true]],
             "points":[{"beat":2,"value":3,"curve":0}]

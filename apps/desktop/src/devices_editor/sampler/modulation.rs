@@ -4,18 +4,51 @@
 
 use eframe::egui::{Align2, Color32, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 
-use super::{Chain, Controls};
+use super::{ATTACK, Fields, KIND, OCTAVES, PERCENT, RELEASE, Target, Unit, dimmed, row};
 use crate::theme::{self, MUTED, WELL, role};
 
-pub(super) const SHAPES: [&str; 5] = ["Sine", "Tri", "Saw", "Sqr", "S&H"];
-pub(super) const DIVISIONS: [&str; 8] = ["2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"];
+const SHAPES: [&str; 5] = ["Sine", "Tri", "Saw", "Sqr", "S&H"];
+const RATE: Unit = Unit::Hertz(0.05, 30.0);
+const DIVISIONS: [&str; 8] = ["2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"];
 
-pub(super) fn show(
-    ui: &mut Ui,
-    chain: Chain<'_>,
-    controls: Controls<'_>,
-    live: Option<ndms_instruments::LfoPlayback>,
-) {
+pub(super) fn show(ui: &mut Ui, fields: &mut Fields<'_>, target: Target<'_>) {
+    preview(ui, fields, target.lfo());
+    let synced = fields.on("lfosync");
+    ui.horizontal_wrapped(|ui| {
+        fields.chips(ui, "lfoshape", "LFO", &SHAPES);
+        fields.toggle(ui, "lfosync", "Sync");
+        fields.toggle(ui, "lforetrig", "Retrig");
+    });
+    row(ui, |ui| {
+        if synced {
+            fields.scrolled_menu(ui, "lforate", "Rate", &DIVISIONS);
+        } else {
+            fields.number(ui, "lforate", "Rate", RATE);
+        }
+        fields.number(ui, "lfopitch", "→ Pitch", Unit::Range(-24.0, 24.0, "st", 1));
+        fields.number(ui, "lfocutoff", "→ Cutoff", OCTAVES);
+        fields.number(ui, "lfovol", "→ Volume", PERCENT);
+        fields.number(ui, "lfopan", "→ Pan", PERCENT);
+        fields.number(ui, "wheellfo", "Wheel", PERCENT);
+    });
+    row(ui, |ui| {
+        fields.number(
+            ui,
+            "penvamt",
+            "Pitch env",
+            Unit::Range(-48.0, 48.0, "st", 1),
+        );
+        // Its times say nothing while the envelope moves no pitch.
+        dimmed(ui, (fields.value("penvamt") - 0.5).abs() < 0.005, |ui| {
+            fields.number(ui, "penvatt", "Attack", ATTACK);
+            fields.number(ui, "penvdec", "Decay", RELEASE);
+        });
+        fields.number(ui, "panrandom", "Random pan", PERCENT);
+        fields.number(ui, "spread", "Key spread", PERCENT);
+    });
+}
+
+fn preview(ui: &mut Ui, fields: &Fields<'_>, live: Option<ndms_instruments::LfoPlayback>) {
     let width = ui.available_width().max(1.);
     let stacked = width < 330.;
     let (rect, _) = ui.allocate_exact_size(
@@ -57,11 +90,11 @@ pub(super) fn show(
         );
         (painter, plot)
     };
-    let shape = SHAPES[(controls.value(32) * 4.).round() as usize];
-    let rate = if controls.value(31) >= 0.5 {
-        DIVISIONS[(controls.value(30) * 7.).round() as usize].to_owned()
+    let shape = SHAPES[(fields.value("lfoshape") * 4.).round() as usize];
+    let rate = if fields.on("lfosync") {
+        DIVISIONS[(fields.value("lforate") * 7.).round() as usize].to_owned()
     } else {
-        format!("{:.2} Hz", 0.05 * 600_f64.powf(controls.value(30)))
+        RATE.format(fields.value("lforate"))
     };
     let (painter, plot) = graph(lfo, &format!("LFO · {shape}"), &rate, role("Teal"));
     painter.vline(
@@ -70,11 +103,11 @@ pub(super) fn show(
         Stroke::new(1., role("VizGrid")),
     );
     // Use effective controls for both rack and track previews without opening the state file on repaint.
-    let params: Vec<_> = controls.params.iter().map(|param| param.value()).collect();
-    let instrument = serde_json::json!({"kind":super::KIND,"sampler":{"params":params}});
+    let params: Vec<_> = fields.params.iter().map(|param| param.value()).collect();
+    let instrument = serde_json::json!({"kind":KIND,"sampler":{"params":params}});
     let mut samples = [0.; 128];
     if let Ok((count, position)) = ndms_instruments::instrument_lfo_preview(
-        chain.session.document(),
+        fields.chain.session.document(),
         &instrument,
         None,
         [0; 3],
@@ -107,7 +140,7 @@ pub(super) fn show(
         }
     }
 
-    let amount = (controls.value(40) - 0.5) * 96.;
+    let amount = (fields.value("penvamt") - 0.5) * 96.;
     let label = if amount.abs() < 0.05 {
         "0 st".to_owned()
     } else {
@@ -121,8 +154,8 @@ pub(super) fn show(
     });
     let (painter, plot) = graph(pitch, "Pitch env", &label, color);
     // The time controls already store the logarithmic fractions used by the graph.
-    let attack = controls.value(38).clamp(0.04, 0.9) as f32 * 0.45;
-    let decay = controls.value(39).clamp(0.05, 0.95) as f32 * 0.5;
+    let attack = fields.value("penvatt").clamp(0.04, 0.9) as f32 * 0.45;
+    let decay = fields.value("penvdec").clamp(0.05, 0.95) as f32 * 0.5;
     let base = plot.left_center();
     let peak = base
         + vec2(
@@ -140,12 +173,14 @@ pub(super) fn show(
         vec![base, peak, end, plot.right_center()],
         Stroke::new(1.5, ink),
     ));
-    let attack_ms = 0.5 * 8000_f64.powf(controls.value(38));
-    let decay_ms = 2. * 3000_f64.powf(controls.value(39));
     painter.text(
         pitch.center_bottom() - vec2(0., 2.),
         Align2::CENTER_BOTTOM,
-        format!("A {attack_ms:.1} ms · D {decay_ms:.1} ms"),
+        format!(
+            "A {} · D {}",
+            ATTACK.format(fields.value("penvatt")),
+            RELEASE.format(fields.value("penvdec"))
+        ),
         theme::numeric(10.),
         theme::color(MUTED),
     );

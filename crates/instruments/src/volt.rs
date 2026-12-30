@@ -736,6 +736,10 @@ impl VoiceEngine for Volt {
         Some(&mut self.pitch_preview)
     }
 
+    fn wheels(&self) -> Option<[f32; 2]> {
+        Some([self.params[P::Bend as usize], self.mod_wheel])
+    }
+
     fn synth_scope(&self) -> Option<SynthScope> {
         Some(SynthScope::EnvelopePair(self.envelope_trace))
     }
@@ -905,7 +909,6 @@ impl VoiceEngine for Volt {
     fn reset(&mut self) {
         self.clear_notes();
         self.last_pitch = 0.0;
-        self.mod_wheel = self.params[P::ModWheel as usize];
         self.lfo_states = [Phase::default(); 2];
         self.vibrato_phase = 0.0;
         self.rng = RNG_SEED;

@@ -3,6 +3,8 @@
 mod freeze_links;
 pub use freeze_links::{FREEZE_LINKS_SIDECAR, LEGACY_FREEZE_REVISION};
 mod json;
+mod local_names;
+pub use local_names::{is_local_name, mark_local_name};
 mod locked_file;
 pub use locked_file::LockedFile;
 mod midi_geometry;

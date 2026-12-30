@@ -421,6 +421,68 @@ fn f1273_browser_drag_replaces_only_the_confirmed_card_and_checks_the_stamp() {
 }
 
 #[test]
+fn f1631_a_factory_sound_replaces_the_program_at_once_and_keeps_the_card() {
+    use crate::browser::kit_samples::{Drag, Sound};
+
+    let sound = Sound::find(std::path::Path::new("Nota Kits/Volta/Kick.wav")).unwrap();
+    let mut h = Harness::new();
+    let before = h.session.document().manifest().clone();
+    let release = |h: &mut Harness, stamp| {
+        let point = plot(&h.render()).center();
+        h.frame(vec![Event::PointerMoved(point), button(point, true)]);
+        egui::DragAndDrop::set_payload(&h.ctx, Drag { sound, stamp });
+        h.frame(vec![button(point, false)]);
+    };
+    let stamp = h.session.stamp();
+    release(
+        &mut h,
+        Stamp {
+            revision: stamp.revision + 1,
+            ..stamp
+        },
+    );
+    text_position(&h.render().shapes, "Load files…");
+
+    release(&mut h, stamp);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let commands = loop {
+        let commands = h.frame(vec![]).1;
+        if !commands.is_empty() {
+            break commands;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(commands.len(), 1);
+    assert!(h.frame(vec![]).1.is_empty(), "loaded once");
+    h.session.apply(stamp, &commands).unwrap();
+    assert_eq!(h.session.stamp().revision, stamp.revision + 1);
+    let [zone] = &h.zones()[..] else {
+        panic!("one zone")
+    };
+    assert_eq!(
+        (zone.root, zone.keys, zone.velocities),
+        (60, [0, 127], [0, 127])
+    );
+    let layout = h.session.mosaic_layout(h.track).unwrap();
+    assert_eq!(layout.name, "01 Kick");
+    assert_eq!(layout.source_kind, "sample");
+    let instrument =
+        |h: &Harness| h.session.document().manifest()["tracks"][0]["instrument"].clone();
+    assert_eq!(
+        instrument(&h)["params"],
+        before["tracks"][0]["instrument"]["params"]
+    );
+    assert!(
+        rendered_pcm(h.session.document())
+            .iter()
+            .any(|frame| frame[0].abs() > 0.01)
+    );
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.session.document().manifest(), &before);
+}
+
+#[test]
 fn f1273_overlapping_cc_layers_can_be_selected_in_both_directions() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("Layered.sfz");

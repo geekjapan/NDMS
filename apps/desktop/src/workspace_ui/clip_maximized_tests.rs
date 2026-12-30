@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 const EXPAND: &str = "Clip editor fills the window";
 const RESTORE: &str = "Restore split view";
+const CLIP_TAB: &str = "Clip";
 const SPLIT_CONTROLS: [&str; 4] = [
     "Arrangement",
     "Reset browser width",
@@ -92,9 +93,14 @@ impl Harness {
     }
 
     fn click(&mut self, tree: &TreeUpdate, label: &str) -> TreeUpdate {
-        let target = node(tree, label)
-            .unwrap_or_else(|| panic!("missing {label}"))
-            .0;
+        let (target, _) = *tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label().or(node.value()) == Some(label)
+                    && node.supports_action(accesskit::Action::Click)
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
         self.frame(vec![Event::AccessKitActionRequest(
             accesskit::ActionRequest {
                 action: accesskit::Action::Click,
@@ -178,8 +184,9 @@ fn header_menu_and_shortcut_keep_the_pattern_selection_and_restore_the_split() {
         Some("Keys / First")
     );
     assert!(node(&restored, "Compact").is_some());
+    // Each tab has its own least height (MainWindow.Detail.cs 148).
     for label in &SPLIT_CONTROLS[1..] {
-        assert_eq!(bounds(&split, label), bounds(&restored, label));
+        assert_eq!(bounds(&pattern, label), bounds(&restored, label));
     }
 
     harness.frame(vec![maximize_key(true)]);
@@ -362,6 +369,8 @@ fn f2003_session_menu_and_alternate_key_round_trip_the_clip() {
     }]);
     let docked = h.frame(vec![]);
     assert!(node(&docked, "Dock clip editor").is_none());
+    // The panel docks on Devices; the clip is on its tab (MainWindow.DetailWindow.cs 91-103).
+    let docked = h.click(&docked, CLIP_TAB);
     assert!(node(&docked, "Keys / Session only").is_some());
     assert!(!h.app.workspace.as_ref().unwrap().session.can_undo());
 }
@@ -540,4 +549,55 @@ fn f2008_assistant_stays_beside_the_filled_editor_and_guides_restore_what_they_n
     let ws = h.app.workspace.as_ref().unwrap();
     assert_eq!(ws.session.stamp(), before);
     assert_eq!(ws.arrangement.selection.unwrap().clip, Some(0));
+}
+
+/// MainWindow.Detail.cs 1616-1617: the editor on screen decides, not the view or the selection.
+#[test]
+fn f2008_the_editor_fills_the_window_from_modular_and_without_a_selected_clip() {
+    let mut h = Harness::new();
+    h.app.view = View::Modular;
+    h.frame(vec![]);
+    let tree = h.frame(vec![]);
+    assert_eq!(
+        node(&tree, "Open clips").unwrap().1.value(),
+        Some("Keys / First")
+    );
+    let full = h.click(&tree, EXPAND);
+    assert!(node(&full, RESTORE).is_some());
+    assert!(node(&full, "Reset browser width").is_none());
+    let split = h.shortcut();
+    assert!(node(&split, "Reset browser width").is_some());
+    let full = h.shortcut();
+    assert!(node(&full, RESTORE).is_some());
+    h.app.view = View::Arrangement;
+    let full = h.frame(vec![]);
+    assert!(
+        node(&full, RESTORE).is_some(),
+        "another view keeps the fill"
+    );
+
+    for track_mode in [false, true] {
+        let mut h = Harness::new();
+        h.app.settings.current.clip_panel.track_mode = track_mode;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let track = h
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .track_id(0)
+            .unwrap();
+        let ctx = h.ctx.clone();
+        h.app.dispatch(Action::SelectTrack(track), &ctx);
+        let tree = h.frame(vec![]);
+        assert!(node(&tree, EXPAND).is_some(), "track mode: {track_mode}");
+        assert!(node(&h.shortcut(), RESTORE).is_some());
+        let generation = h.app.workspace.as_ref().unwrap().session.stamp().generation;
+        h.app.dispatch(Action::SelectMixerMaster(generation), &ctx);
+        h.frame(vec![]);
+        let empty = h.frame(vec![]);
+        assert!(node(&empty, RESTORE).is_none() && node(&empty, EXPAND).is_none());
+    }
 }

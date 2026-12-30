@@ -91,6 +91,7 @@ pub(crate) struct StudioInput {
     pub(crate) session_grid: Option<SessionGridOrientation>,
     pub(crate) session_inspector: Option<bool>,
     pub(crate) open_mixer: bool,
+    pub(crate) open_devices: bool,
     pub(crate) window_actions: Vec<crate::Action>,
     pub(crate) modular_palette: Option<crate::palette::ModularTarget>,
     pub(crate) clip_detail: Option<SessionClipDetail>,
@@ -186,7 +187,11 @@ pub(super) fn slot_audio(session: &ProjectSession, track: TrackId, scene: usize)
     audio.is_object().then_some(audio)
 }
 
-fn filled_slot(session: &ProjectSession, track: TrackId, scene: usize) -> Option<&Value> {
+pub(super) fn filled_slot(
+    session: &ProjectSession,
+    track: TrackId,
+    scene: usize,
+) -> Option<&Value> {
     let track = session.track_index(track)?;
     let slots = &session.document().manifest()["tracks"][track]["sessionSlots"];
     array(slots)

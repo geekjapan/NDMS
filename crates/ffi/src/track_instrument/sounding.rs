@@ -149,7 +149,13 @@ pub unsafe extern "C" fn nota_track_instrument_scope(
             return 0;
         };
         let mut initialized = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
-        let capacity = (capacity as usize).min(initialized.len());
+        // NDMS shows the Bass wheels after the four values that Nota publishes here.
+        let published = if kind == Some(7) {
+            4
+        } else {
+            initialized.len()
+        };
+        let capacity = (capacity as usize).min(published);
         let count = readback.scope(index, &mut initialized[..capacity]);
         if kind == Some(super::RHYTHM) && count > 2 {
             initialized[2] = engine.rhythm_revision(index) as f32;

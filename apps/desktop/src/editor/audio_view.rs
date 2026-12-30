@@ -680,7 +680,7 @@ impl Handle {
     }
 }
 
-pub(super) fn clear_empty_curves(mut adsr: ClipAdsr) -> ClipAdsr {
+pub(crate) fn clear_empty_curves(mut adsr: ClipAdsr) -> ClipAdsr {
     if adsr.attack == 0.0 {
         adsr.attack_curve = 0.0;
     }
@@ -848,7 +848,10 @@ pub(crate) fn adsr_interaction(
         response.interact_pointer_pos().or(response.hover_pos())
     };
     result.hot = pointer.and_then(|pos| frame.hit(pos, a, alt, double));
-    if let Some(hot) = result.hot.filter(|_| double) {
+    if let Some(hot) = result
+        .hot
+        .filter(|hot| double && (!alt || matches!(hot, Handle::Bend(_))))
+    {
         let next = reset(hot, a);
         result.preview = next;
         result.commit = (next != authored).then_some(next);

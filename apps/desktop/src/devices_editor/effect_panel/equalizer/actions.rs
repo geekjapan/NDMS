@@ -120,7 +120,7 @@ pub(super) fn menu(
     for (name, first) in [("Split mid / side", 1), ("Split L / R", 3)] {
         if ui
             .add_enabled(free.is_some(), egui::Button::new(name))
-            .on_disabled_hover_text("Select an active band and leave one band off to split")
+            .on_disabled_hover_text(loc("Select an active band and leave one band off to split"))
             .clicked()
             && let Some(dst) = free
         {

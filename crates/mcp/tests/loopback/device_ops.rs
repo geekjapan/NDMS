@@ -501,3 +501,74 @@ fn nested_drum_effect_address_edits_only_the_selected_rack() {
         assert_eq!(top["chains"][1]["instrumentKind"], 4);
     });
 }
+
+#[test]
+fn f1647_plugins_group_and_ungroup_only_with_project_edits_and_a_current_catalog_entry() {
+    use super::device_transfer::{FX, SYNTH, publish};
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"instrument":{"kind":-1,"pluginId":SYNTH,"pluginName":"Keys"},
+         "midiEffects":[{"kind":0}],
+         "devices":[{"builtinKind":-1,"pluginId":FX,"pluginName":"Wide"},{"builtinKind":28}]}
+    ]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let before = session.document().manifest().clone();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("devices,plugins").unwrap()).unwrap();
+    let group = json!({
+        "trackId":track,"midiFirst":0,"midiCount":1,"withInstrument":true,"fxFirst":0,"fxCount":2
+    });
+    let ungroup = json!({"trackId":track,"chain":"instrument"});
+    let refuse =
+        |server: &mut McpServer, session: &mut ProjectSession, name: &str, args: &Value| {
+            let stamp = session.stamp();
+            owner(server, session, |client| {
+                let reply = client.tool(name, args.clone(), None);
+                assert_eq!(reply["result"]["isError"], true, "{reply}");
+            });
+            assert_eq!(session.stamp(), stamp);
+        };
+    let denied = [
+        (vec![(FX, false), (SYNTH, true)], false),
+        (vec![(FX, false)], true),
+        (vec![(SYNTH, true)], true),
+        (vec![(FX, false), (SYNTH, false)], true),
+    ];
+    refuse(&mut server, &mut session, "group_devices", &group);
+    for (catalog, edit_project) in &denied {
+        publish(&mut server, &session, catalog, *edit_project);
+        refuse(&mut server, &mut session, "group_devices", &group);
+    }
+    publish(&mut server, &session, &[(FX, false), (SYNTH, true)], true);
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(
+            result(&client.tool("group_devices", group.clone(), None)),
+            json!({"rackType":"instrument","index":-1})
+        );
+    });
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let chain = &session.rack_state(rack).unwrap().chains[0];
+    assert_eq!(chain.name, "");
+    assert_eq!(chain.instrument.plugin_id, SYNTH.to_string());
+    assert!(chain.effects[1].bypassed);
+    for (catalog, edit_project) in &denied {
+        publish(&mut server, &session, catalog, *edit_project);
+        refuse(&mut server, &mut session, "ungroup_rack", &ungroup);
+    }
+    publish(&mut server, &session, &[(FX, false), (SYNTH, true)], true);
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(
+            result(&client.tool("ungroup_rack", ungroup.clone(), None)),
+            json!({"restored":4,"macrosDropped":false,"chainMixDropped":false})
+        );
+    });
+    let row = &session.document().manifest()["tracks"][0];
+    assert_eq!(row["instrument"]["pluginName"], "Keys");
+    assert_eq!(row["devices"][0]["pluginName"], "Wide");
+    assert_ne!(row["devices"][1]["bypassed"], true);
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}

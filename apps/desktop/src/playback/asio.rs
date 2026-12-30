@@ -73,6 +73,7 @@ impl Playback {
         session: &ProjectSession,
         selection: Selection,
     ) -> Result<(), String> {
+        self.dropouts.clear_carry();
         let resume = self.playing.then_some(self.beat);
         let saved = Driver::from(&selection);
         let pairs = self.output_pairs.entry(saved.device_id()).or_default();

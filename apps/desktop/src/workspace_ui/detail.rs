@@ -12,8 +12,26 @@ pub(super) enum Tab {
     Clip,
 }
 
+/// The size of the panel in its own window (DetailWindow.cs).
+pub(crate) const WINDOW: [f32; 2] = [900., 760.];
+pub(crate) const LEAST_WINDOW: [f32; 2] = [520., 400.];
+/// Two insets and one device card (DeviceChainView.Xl.cs 112-115).
+pub(super) const CHAIN_HEIGHT: f32 = 272.;
+/// The device cards with the least XL panel, 180 (DeviceChainView.Xl.cs 41-43).
+pub(super) const LEAST_XL_HEIGHT: f32 = 485.;
+/// The tab row above the chain and its line.
+pub(super) const DEVICES_HEADER: f32 = 33.;
+
 impl Tab {
-    pub(super) const MIN_HEIGHT: f32 = 178.0;
+    /// The piano roll needs its toolbar, lanes and a few rows of notes
+    /// (MainWindow.Detail.cs 145-148).
+    pub(super) fn least_height(self, midi: bool) -> f32 {
+        if self == Self::Clip && midi {
+            300.0
+        } else {
+            120.0
+        }
+    }
 
     pub(super) fn default_height(self) -> f32 {
         match self {

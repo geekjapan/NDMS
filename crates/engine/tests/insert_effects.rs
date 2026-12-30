@@ -60,12 +60,16 @@ fn bundle(manifest: Value, samples: &[(&str, &[Frame])]) -> (TempDir, ProjectDoc
 }
 
 fn compare_paths(doc: &ProjectDocument, frames: usize) -> Vec<Frame> {
+    compare_paths_in(doc, frames, 257)
+}
+
+fn compare_paths_in(doc: &ProjectDocument, frames: usize, call: usize) -> Vec<Frame> {
     let mut engine = Renderer::prepare(doc, RATE).unwrap();
     let offline = engine.render(frames, 128).unwrap().frames;
     engine.seek(0);
     let mut realtime = vec![[f32::NAN; 2]; frames];
     HEAP_OPS.set(Some(0));
-    for block in realtime.chunks_mut(257) {
+    for block in realtime.chunks_mut(call) {
         engine.process(block);
     }
     let heap_ops = HEAP_OPS.replace(None);
@@ -1611,7 +1615,9 @@ fn shutter_pattern_out_pans_an_earlier_insert_at_control_boundaries() {
         }),
         &[("level.wav", &frames)],
     );
-    let wet = compare_paths(&doc, frames.len());
+    // A host call reads the live output again (RenderBlockLoop.cpp:535-575 and
+    // EngineModulationApply.cpp:23-41), so only calls that end on the control grid agree.
+    let wet = compare_paths_in(&doc, frames.len(), 256);
     let mut manifest = doc.manifest().clone();
     manifest["tracks"][0]["cvLinks"] = json!([]);
     let dry = compare_paths(&doc.with_manifest(manifest.clone()).unwrap(), frames.len());
@@ -1630,6 +1636,36 @@ fn shutter_pattern_out_pans_an_earlier_insert_at_control_boundaries() {
         compare_paths(&doc.with_manifest(manifest).unwrap(), frames.len()),
         dry
     );
+}
+
+// Shutter.cpp:441 publishes the output as it renders, and EngineModulationApply.cpp:23-41 reads it
+// where each segment begins: at a host call as well as on the 64-frame control grid.
+#[test]
+fn shutter_output_is_read_again_where_a_host_call_begins() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39, "bpm":120, "tracks":[{
+            "type":0,"devices":[{"builtinKind":4}, shutter_map()],
+            "cvLinks":[{"sourceKind":1,"sourceDevice":1,"sourceParam":27,
+                         "device":0,"param":1,"base":-1.0}]
+        }]}))
+        .unwrap();
+    let mut engine = Renderer::prepare(&doc, RATE).unwrap();
+    let insert = ndms_engine::EffectId {
+        node: ndms_engine::NodeId::Track(0),
+        slot: Some(1),
+    };
+    let mut moved = 0;
+    for call in 0..20 {
+        let output = engine.cv_audio_parameter(insert, None, 27).unwrap();
+        let held = engine.cv_parameter_observers().next().unwrap().get();
+        engine.process(&mut [[0.0; 2]; 50]);
+        let value = engine.cv_parameter_observers().next().unwrap().get();
+        if call * 50 / 64 == (call * 50 + 49) / 64 && call > 0 {
+            assert_eq!(value, Some(2.0 * output - 1.0), "call {call}");
+            moved += usize::from(value != held);
+        }
+    }
+    assert!(moved > 2, "the output moved in {moved} calls");
 }
 
 #[test]
@@ -1660,7 +1696,8 @@ fn shutter_output_follows_all_automated_steps_across_tracks_and_master() {
         }),
         &[("level.wav", &frames)],
     );
-    let audio = compare_paths(&doc, frames.len());
+    // Calls end on the control grid, where the live output is read in any case.
+    let audio = compare_paths_in(&doc, frames.len(), 256);
     for step in 0..32 {
         let [left, right] = audio[step * 750 + 500];
         if step % 2 == 0 {

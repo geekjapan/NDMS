@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, TryRecvError},
+};
 use std::time::Duration;
 
 use eframe::egui::{self, Ui};
@@ -11,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{
     Card, Chain, builtin_kind, device_name, mosaic,
-    parameters::{Parameter, parameter_groups, parameters},
+    parameters::{Parameter, parameters, rack_parameter_groups},
     registered_slug, sampler,
     window::{ChildAddress as WindowChild, ChildOpen, DockControls, rack_child_open_controls},
 };
@@ -61,7 +64,6 @@ pub(super) struct RackInspector {
 pub(super) struct RackSurface<'a> {
     pub(super) dock: Option<DockControls>,
     pub(super) meters: Option<&'a crate::playback::DeviceMeters>,
-    pub(super) drum_audition: bool,
     pub(super) plugins: &'a [ndms_plugins::PluginDescriptor],
     #[cfg(any(
         target_os = "macos",
@@ -221,7 +223,9 @@ impl RackInspector {
                     .filter(|dock| dock.restoring_child())
                     .map(|dock| (key, dock));
                 ui.spinner();
-                ui.label(theme::secondary("Reading saved rack…"));
+                ui.label(theme::secondary(crate::settings::loc(
+                    "Reading saved rack…",
+                )));
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
             }
         }
@@ -416,6 +420,8 @@ struct ChildDetails {
     rack: Option<RackDetails>,
     address: Option<ChildAddress>,
     parameters: Result<Vec<Parameter>, String>,
+    /// Kind and parameters in the form a track device has them.
+    value: Arc<Value>,
     bypassed: bool,
     may_activate: bool,
     custom: bool,
@@ -498,7 +504,7 @@ impl RackDetails {
         let readback = edit.readback(ui);
         self.controls.show(ui, &self.chains, edit);
         if self.chains.is_empty() {
-            ui.label(theme::secondary("No chains."));
+            ui.label(theme::secondary(crate::settings::loc("No chains.")));
         }
         for (index, chain) in self.chains.iter().enumerate() {
             let level = readback
@@ -631,15 +637,25 @@ impl RackDetails {
                     }
                     match &child.parameters {
                         Ok(params) => {
-                            let audition = Some(edit.audition(index, address.kind, address.slot));
-                            parameter_groups(ui, params, None, audition, |parameter, value| {
-                                edit.apply(RackEdit::SetDeviceParameter {
-                                    chain: index,
-                                    kind: address.kind,
-                                    slot: address.slot,
-                                    index: parameter,
-                                    value,
-                                });
+                            let session = edit.session();
+                            let audition = edit.audition(index, address.kind, address.slot);
+                            let scope = edit.child(index, address, child.value.clone());
+                            scope.scope(ui, |ui| {
+                                rack_parameter_groups(
+                                    ui,
+                                    session,
+                                    params,
+                                    audition,
+                                    |parameter, value| {
+                                        edit.apply(RackEdit::SetDeviceParameter {
+                                            chain: index,
+                                            kind: address.kind,
+                                            slot: address.slot,
+                                            index: parameter,
+                                            value,
+                                        });
+                                    },
+                                );
                             });
                         }
                         Err(error) => {
@@ -692,7 +708,7 @@ impl RackDetails {
             });
         }
         if chain.devices.is_empty() {
-            ui.label(theme::secondary("No devices."));
+            ui.label(theme::secondary(crate::settings::loc("No devices.")));
         }
     }
 }
@@ -731,7 +747,9 @@ fn child_actions(
                 !bypassed || child.may_activate,
                 egui::Checkbox::new(&mut bypassed, "Bypass device"),
             )
-            .on_disabled_hover_text("This device cannot be activated from the rack inspector.")
+            .on_disabled_hover_text(crate::settings::loc(
+                "This device cannot be activated from the rack inspector.",
+            ))
             .changed()
         {
             edit.apply(RackEdit::SetChildBypass {
@@ -762,7 +780,7 @@ fn child_actions(
         if ui
             .add_enabled(
                 count < authoring::CHILD_LIMIT,
-                egui::Button::new("Duplicate device"),
+                egui::Button::new(crate::settings::loc("Duplicate device")),
             )
             .clicked()
         {
@@ -882,8 +900,17 @@ fn child_device(
         can_copy: ndms_session::DeviceSnapshot::supports_rack_child(stage, child),
         rack: rack.map(RackDetails::from_state),
         address,
+        value: Arc::new(child_node(child, stage)),
         parameters,
     }
+}
+
+fn child_node(child: &Child, stage: DeviceKind) -> Value {
+    let values = (stage == DeviceKind::Midi)
+        .then(|| child_midi_values(child).ok())
+        .flatten();
+    let params = values.as_deref().unwrap_or(&child.params);
+    json!({"kind": child.kind, "builtinKind": child.kind, "params": params})
 }
 
 /// The device's own name, without its state.

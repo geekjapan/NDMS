@@ -212,6 +212,9 @@ const MAX_MIDI_EFFECTS: usize = 1024;
 pub(crate) struct RackChains {
     pub(crate) midi: Vec<Vec<ChainMidiEffect>>,
     pub(crate) macros: Option<InstrumentMacros>,
+    /// Whether a plug-in was anywhere in the rack when the run started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) plugins: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -251,6 +254,7 @@ impl RackChains {
                 })
                 .collect(),
             macros: InstrumentMacros::capture(rack, macro_budget),
+            plugins: crate::effect_rack::has_plugin(rack),
         })
     }
 
@@ -314,6 +318,7 @@ impl Edit {
         let RackChains {
             midi: chains,
             macros,
+            ..
         } = project
             .rack_chains
             .get_mut(&track_id)

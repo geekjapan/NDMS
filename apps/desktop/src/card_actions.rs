@@ -98,10 +98,22 @@ fn insert_row(session: &ProjectSession, effect: EffectId) -> &serde_json::Value 
 }
 
 fn decode_sample(path: &Path) -> Result<PreparedAudio, String> {
-    let input = ndms_import::decode_preview(path, usize::MAX, || false)
+    decode_sample_within(path, usize::MAX)
+}
+
+fn decode_sample_within(path: &Path, max_frames: usize) -> Result<PreparedAudio, String> {
+    let input = ndms_import::decode_preview(path, max_frames, || false)
         .map_err(|error| error.to_string())?;
     PreparedAudio::stage(Arc::new(input.audio), input.metadata.channels)
         .map_err(|error| error.to_string())
+}
+
+/// The root that the file's name gives, or C4.
+fn grain_root(path: &Path) -> u8 {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(ndms_instruments::detect_root)
+        .unwrap_or(60)
 }
 
 fn load_sample(assignment: PreparedSampleAssignment, path: &Path) -> Result<EditPreview, String> {
@@ -354,8 +366,16 @@ impl Desktop {
                 if self.browser.importing_audio() {
                     return Err("Another audio file is still being processed.".into());
                 }
+                // DeviceInsertService.cs:398-417
+                let root = match &target {
+                    PreparedSampleTarget::Instrument {
+                        kind: SampleInstrumentKind::Grain,
+                        ..
+                    } => grain_root(&path),
+                    _ => 60,
+                };
                 let assignment = session
-                    .prepare_sample_assignment(stamp, target, 60, "Sample 1")
+                    .prepare_sample_assignment(stamp, target, root, "Sample 1")
                     .map_err(|error| error.to_string())?;
                 Box::new(move || load_sample(assignment, &path))
             }
@@ -396,9 +416,11 @@ impl Desktop {
         let stamp = drop.source.stamp;
         let sound = drop.source.sound;
         let rack_sample = self.rack_sample_target(session, &drop.target)?;
+        let label = drop.target.sample_label();
         let assignment = session
-            .prepare_sample_assignment(stamp, drop.target, sound.note(), "Sample 1")
-            .map_err(|error| error.to_string())?;
+            .prepare_sample_assignment(stamp, drop.target, sound.note(), &label)
+            .map_err(|error| error.to_string())?
+            .with_pad_name(ndms_session::PadName::Known(sound.file_stem()));
         self.start_card_job(ctx, false, move || {
             let (edit, _) = assignment
                 .prepare(sound.prepare()?)
@@ -569,11 +591,7 @@ impl Desktop {
         self.check_card_job()?;
         match (kind, target.request) {
             (10, EffectRequest::LoadGrain(path)) => {
-                let root = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(ndms_instruments::detect_root)
-                    .unwrap_or(60);
+                let root = grain_root(&path);
                 // The approved display label keeps local filenames out of shareable projects.
                 let assignment = session
                     .prepare_sample_assignment(

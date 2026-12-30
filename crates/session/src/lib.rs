@@ -16,6 +16,7 @@ mod curves;
 pub use curves::builtin::{
     AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_AUTOMATION_EDIT_POINTS,
     MAX_BUILTIN_AUTOMATION_POINTS, automation_tempo_at, builtin_instrument_parameter_index,
+    sorted_lane_points,
 };
 use curves::overrides::ManualTarget;
 pub use curves::{ParameterCheckpoint, RecordedParameters};
@@ -37,6 +38,7 @@ mod identity;
 mod launch_mapping;
 pub mod live_freeze;
 mod live_mix;
+mod mod_wheel;
 use curves::caught::KeptParameters;
 pub use launch_mapping::{LaunchMapping, LaunchSource, LaunchTarget};
 use live_mix::LiveMix;
@@ -44,7 +46,10 @@ pub use live_mix::{ListenerEdit, ListenerTarget, MixerStep};
 mod midi_import;
 pub use midi_import::{MidiImportTarget, MidiImportWork, PreparedMidiImport, read_midi_audition};
 mod song_midi;
-pub use song_midi::{CustomMidiParameter, SongMidiMapping, SongMidiTarget};
+pub use song_midi::{
+    ChildMidiTarget, CustomMidiParameter, MidiProgram, PluginMidiParameter, SongMidiMapping,
+    SongMidiTarget,
+};
 mod midi_input;
 pub use midi_input::{MidiInputPort, MidiInputRouting};
 mod midi_output_role;
@@ -63,7 +68,7 @@ pub use mosaic_authoring::{
 };
 mod note_journal;
 mod prepared_sample;
-pub use prepared_sample::{PreparedSampleInfo, PreparedSampleTarget};
+pub use prepared_sample::{PadName, PadSample, PreparedSampleInfo, PreparedSampleTarget};
 mod played;
 pub use played::{MidiEffectAddress, RackMidiEffect};
 mod program_authoring;
@@ -109,7 +114,7 @@ pub use command::{
     ExpressionDimension, HostedEffect, NoteLiltEdit, NoteSnapshot, RecordInput, SessionNote,
     TrackKind, TrackOutput, WarpMarker,
 };
-pub use curves::RackCustomParameter;
+pub use curves::{RackCustomParameter, saved_lane_address};
 pub use device::rhythm::{
     RackRhythm, RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
     RhythmMacroTarget, RhythmRow, RhythmState, RhythmStep, ScriptRhythmControls,
@@ -126,11 +131,15 @@ pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;
 pub use ndms_project::{PatternRow, PatternRowEdit, PatternScale, PatternTrack};
 pub use ndms_racks::MacroMapping as RackMacroMapping;
-pub use program_authoring::{ScriptAsset, ScriptAssetKind};
+pub use ndms_transport::TempoMap;
+pub use program_authoring::{ScriptAsset, ScriptAssetKind, custom_rack_slots};
 pub use properties::Section;
 pub use rack_edit::children::{RackChildAddress, RackChildId};
-pub use rack_edit::hosted::{RackEffectPosition, RackHostedAddress, RackHostedPosition};
+pub use rack_edit::hosted::{
+    RackEffectPosition, RackHostedAddress, RackHostedPosition, RackPluginPlace,
+};
 pub use rack_edit::{NOT_A_RACK, parse_rack_midi_note};
+pub use rack_grouping::cards::restore_grouped_card;
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
 };
@@ -140,8 +149,8 @@ pub use session_scenes::{
     SessionTimeSignature,
 };
 pub use studio::{
-    CvDevice, CvEdit, CvInput, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, CvRouteRef,
-    CvRouteSource, ModulatorField,
+    CvDevice, CvEdit, CvEndpoints, CvInput, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo,
+    CvRouteRef, CvRouteSource, ModulatorField,
 };
 
 use std::collections::{HashMap, VecDeque};
@@ -310,6 +319,7 @@ pub struct ProjectSession {
     preview_group: Option<UndoGroup>,
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<ManualTarget>,
+    render_sample_rate: Option<u32>,
     direct_parameters: Vec<rack_edit::direct::DirectParameter>,
     last_controller_edit: Option<Stamp>,
     kept_device_automation_at: Option<Stamp>,
@@ -478,10 +488,30 @@ pub struct PreparedSampleAssignment {
     target: PreparedSampleTarget,
     root: u8,
     published_name: String,
+    pad_name: Option<PadName>,
     manual_automation: std::collections::HashSet<ManualTarget>,
 }
 
 impl PreparedSampleAssignment {
+    /// Name the Drum Rack pad after its sample. Other targets keep the published label.
+    pub fn with_pad_name(mut self, name: PadName) -> Self {
+        self.pad_name = Some(name);
+        self
+    }
+
+    /// Load a drop of several samples onto pads of the target's rack, as one edit.
+    pub fn prepare_named_pads(self, samples: Vec<PadSample>) -> Result<EditPreview, SessionError> {
+        let mut preview = self.snapshot.build_preview(
+            self.expected,
+            |candidate| prepared_sample::assign_pads(candidate, &self.target, &samples).map(drop),
+            false,
+        )?;
+        preview
+            .prepared_samples
+            .extend(samples.into_iter().map(|sample| sample.audio));
+        Ok(preview)
+    }
+
     /// Validate the staged WAV and build the complete, stamp-bound candidate.
     pub fn prepare(self, asset: PreparedAudio) -> Result<(EditPreview, TrackId), SessionError> {
         self.prepare_with_sampler_program(asset, None)
@@ -534,12 +564,13 @@ impl PreparedSampleAssignment {
                     }
                     _ => None,
                 };
-                track = Some(prepared_sample::assign(
+                track = Some(prepared_sample::assign_named(
                     candidate,
                     self.target,
                     asset.clone(),
                     self.root,
                     &self.published_name,
+                    self.pad_name.as_ref(),
                 )?);
                 if let Some(select) = select {
                     device::apply(candidate, &select)?;
@@ -660,6 +691,7 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
+            render_sample_rate: None,
             direct_parameters: Vec::new(),
             last_controller_edit: None,
             kept_device_automation_at: None,
@@ -686,6 +718,7 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: self.piano_folds.clone(),
             manual_automation,
+            render_sample_rate: self.render_sample_rate,
             direct_parameters: self.direct_parameters.clone(),
             last_controller_edit: None,
             kept_device_automation_at: None,
@@ -926,6 +959,7 @@ impl ProjectSession {
             target,
             root,
             published_name: published_name.to_owned(),
+            pad_name: None,
             manual_automation: self.manual_automation.clone(),
         })
     }
@@ -1178,7 +1212,13 @@ impl ProjectSession {
             current: self.current.clone(),
             stamp: self.stamp,
             manual_automation: self.manual_automation.clone(),
+            render_sample_rate: self.render_sample_rate,
         }
+    }
+
+    /// The rate of the running audio device, at which a worker renders new audio.
+    pub fn set_render_sample_rate(&mut self, rate: Option<u32>) {
+        self.render_sample_rate = rate;
     }
 
     /// Capture a stamp-bound snapshot to render the consolidation on a worker.
@@ -1681,9 +1721,14 @@ pub struct CommandSnapshot {
     current: Snapshot,
     stamp: Stamp,
     manual_automation: std::collections::HashSet<ManualTarget>,
+    render_sample_rate: Option<u32>,
 }
 
 impl CommandSnapshot {
+    pub fn render_sample_rate(&self) -> u32 {
+        self.render_sample_rate.unwrap_or(48_000)
+    }
+
     pub fn preview(self, commands: &[Command]) -> Result<EditPreview, SessionError> {
         self.current
             .preview_commands(self.stamp, commands, &self.manual_automation)
@@ -1700,6 +1745,7 @@ impl Snapshot {
         let mut reserved = std::collections::HashSet::new();
         for command in commands {
             if let Command::CreateReservedTrack { reservation, .. }
+            | Command::CreateReservedEmptyInstrumentTrack { reservation }
             | Command::CreateReservedInstrumentTrack { reservation, .. }
             | Command::CreateReservedHostedInstrumentTrack { reservation, .. }
             | Command::CreateReservedFactoryKitTrack { reservation, .. }

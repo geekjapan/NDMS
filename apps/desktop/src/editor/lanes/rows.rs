@@ -259,25 +259,17 @@ impl<'a> Owner<'a> {
                 slot,
                 param,
             }),
+            AutomationTarget::RackAudio {
+                rack,
+                chain,
+                slot,
+                param,
+            } => {
+                let host = self.audio_rack_host(rack)?;
+                Some(custom_devices::rack_effect_key(host, chain, slot, param).into())
+            }
             AutomationTarget::RackCustom { rack, control } => {
-                let host = if let Some(track) = self.id()
-                    && self.session.device_id(track, DeviceKind::Instrument, 0) == Some(rack)
-                {
-                    -1
-                } else {
-                    array(&self.node["devices"])
-                        .iter()
-                        .enumerate()
-                        .position(|(slot, _)| {
-                            (match self.id() {
-                                Some(track) => {
-                                    self.session.device_id(track, DeviceKind::Audio, slot)
-                                }
-                                None => self.session.master_audio_device_id(slot),
-                            }) == Some(rack)
-                        })? as i64
-                };
-                Some(custom_devices::rack_key(host, control).into())
+                Some(custom_devices::rack_key(self.audio_rack_host(rack)?, control).into())
             }
             AutomationTarget::Device { device, param } => {
                 let track = self.id()?;
@@ -913,6 +905,7 @@ impl Row {
         }
         let mut choices: Vec<_> = owner.controls(kind, slot).collect();
         owner.rack_midi_controls(kind, slot, &mut choices);
+        owner.rack_effect_controls(kind, slot, &mut choices);
         choices.sort_by_cached_key(|(key, _)| !owner.automated(*key));
         &self
             .devices
@@ -1337,6 +1330,7 @@ impl ArrangementLanes {
                 control.lane.target,
                 AutomationTarget::Device { .. }
                     | AutomationTarget::MasterDevice { .. }
+                    | AutomationTarget::RackAudio { .. }
                     | AutomationTarget::RackCustom { .. }
                     | AutomationTarget::RackMidi { .. }
                     | AutomationTarget::HostedDevice { .. }

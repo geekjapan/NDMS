@@ -175,7 +175,7 @@ fn copying_a_midi_effect_appends_with_a_new_identity_and_leaves_automation() {
 }
 
 #[test]
-fn unsupported_addresses_and_hidden_affected_lanes_reject_even_if_caught() {
+fn unsupported_addresses_reject_even_if_caught() {
     let host = host();
     let cancel = Cancellation::default();
     let session = session(json!([
@@ -186,12 +186,22 @@ fn unsupported_addresses_and_hidden_affected_lanes_reject_even_if_caught() {
         {"type":0,"devices":[{"builtinKind":4}]}
     ]));
     let before = session.document().manifest().clone();
+    let move_with = |args: &str| {
+        let source = format!(
+            r#"tool({{can:'change',run() {{
+                const [trackId,targetTrackId,empty] = nota.get_overview().tracks.map(t=>t.id);
+                nota.add_device({{trackId:empty,kind:4}});
+                try {{ nota.move_device_to_track({args}); }} catch (e) {{}}
+            }}}});"#
+        );
+        stage(&host, &session, &source, &cancel)
+    };
+    // The owner has not let scripts place plug-ins.
+    assert!(matches!(
+        move_with("{trackId,chain:'audio',index:1,targetTrackId}"),
+        Err(ScriptError::Input(_))
+    ));
     for args in [
-        "{trackId,chain:'audio',index:0,targetTrackId}",
-        "{trackId,chain:'audio',index:0,targetTrackId,atIndex:0,copy:true}",
-        "{trackId,chain:'audio',index:1,targetTrackId}",
-        "{trackId,chain:'audio',index:2,targetTrackId}",
-        "{trackId,chain:'audio',index:3,targetTrackId}",
         "{trackId,chain:'audio',index:4,targetTrackId}",
         "{trackId,chain:'audio',index:-1,targetTrackId}",
         "{trackId,chain:'audio',index:0,targetTrackId:trackId}",
@@ -199,7 +209,6 @@ fn unsupported_addresses_and_hidden_affected_lanes_reject_even_if_caught() {
         "{trackId,chain:'audio',index:0,targetTrackId:99999}",
         "{trackId:targetTrackId,chain:'instrument',index:0,targetTrackId:trackId}",
         "{trackId:targetTrackId,chain:'midi',index:0,targetTrackId:trackId}",
-        "{trackId:empty,chain:'audio',index:added,targetTrackId}",
     ] {
         let source = format!(
             r#"tool({{can:'change',run() {{
@@ -212,6 +221,176 @@ fn unsupported_addresses_and_hidden_affected_lanes_reject_even_if_caught() {
     }
     assert_eq!(session.document().manifest(), &before);
     assert!(!session.can_undo());
+}
+
+// CatalogBridge.cs:124-171 gives a script the MCP tool, which takes racks, Custom effects,
+// devices of the same run and Master, with every lane (EngineDeviceTransfer.cpp:79-232).
+#[test]
+fn f2209_a_script_moves_any_effect_with_its_lanes_and_uses_master() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut seed = session(json!([
+        {"type":0,"devices":[{"builtinKind":4},{"builtinKind":5},{"builtinKind":28}]},
+        {"type":0,"devices":[{"builtinKind":1}]}
+    ]));
+    let owner = seed.track_id(0).unwrap();
+    let rack = seed.device_id(owner, DeviceKind::Audio, 1).unwrap();
+    let edits = [
+        RackEdit::AddChain {
+            instrument_kind: None,
+        },
+        RackEdit::AddChild {
+            chain: 0,
+            kind: DeviceKind::Audio,
+            builtin_kind: 4,
+        },
+    ];
+    let edits = edits.map(|edit| Command::EditRack { rack, edit });
+    seed.apply(seed.stamp(), &edits).unwrap();
+    let mut manifest = seed.document().manifest().clone();
+    let points = json!([{"beat":1.0,"value":0.5}]);
+    manifest["tracks"][0]["automation"] = json!([
+        {"target":2,"deviceIndex":1,"chain":0,"slot":0,"paramIndex":0,"points":points},
+        {"target":2,"deviceIndex":0,"paramIndex":0,"points":points},
+    ]);
+    // The lane that playback skips moves up with its device.
+    manifest["tracks"][1]["automation"] =
+        json!([{"target":2,"deviceIndex":0,"paramIndex":0,"points":[],"suppressRead":true}]);
+    let document = seed.document().clone().with_manifest(manifest).unwrap();
+    let mut session = ProjectSession::new(document);
+    let from = session.track_id(0).unwrap();
+    let to = session.track_id(1).unwrap();
+    let rack = session.device_id(from, DeviceKind::Audio, 1).unwrap();
+    let before = session.document().manifest().clone();
+    let read = r#"
+        const [from,to] = nota.get_overview().tracks.map(t=>t.id);
+        const read = () => [from,to,0].map(trackId => [
+            nota.list_devices({trackId}), nota.list_automation({trackId}),
+            nota.list_devices({trackId}).map(d => d.builtinKind === 5
+                ? nota.get_effect_rack({trackId,deviceIndex:d.index}).chains.length : null),
+        ]);
+    "#;
+    for steps in [
+        "move(from,1,to,0)",
+        "move(from,2,to,-1)",
+        "move(from,2,to,0,true)",
+        "move(from,1,0,0)",
+        "move(from,1,0,0), move(from,0,0,0), move(0,1,to,0)",
+        "nota.add_device({trackId:from,kind:4}), move(from,3,0,-1), move(0,0,to,0)",
+    ] {
+        let source = format!(
+            r#"tool({{can:'change',run() {{ {read}
+                const move = (trackId,index,targetTrackId,atIndex,copy=false) =>
+                    nota.move_device_to_track({{trackId,chain:'audio',index,targetTrackId,atIndex,copy}});
+                const reports = [{steps}];
+                return [reports.at(-1), read()];
+            }}}});"#
+        );
+        let staged = stage(&host, &session, &source, &cancel).unwrap();
+        let result = host.commit(&mut session, staged, &cancel).unwrap();
+        assert_eq!(result.result[0]["linksDropped"], false, "{steps}");
+        let listed = format!("tool({{can:'read',run() {{ {read} return read(); }}}});");
+        let listed = stage(&host, &session, &listed, &cancel).unwrap();
+        let listed = host.commit(&mut session, listed, &cancel).unwrap().result;
+        assert_eq!(result.result[1], listed, "{steps}");
+        if steps == "move(from,1,to,0)" {
+            let track = &session.document().manifest()["tracks"][1];
+            assert_eq!(track["devices"][0], before["tracks"][0]["devices"][1]);
+            assert_eq!(session.device_id(to, DeviceKind::Audio, 0), Some(rack));
+            let lanes = track["automation"].as_array().unwrap();
+            assert_eq!(lanes[0]["deviceIndex"], 1);
+            assert_eq!(
+                [&lanes[1]["deviceIndex"], &lanes[1]["chain"]],
+                [&json!(0), &json!(0)]
+            );
+            assert_eq!(lanes[1]["points"], points);
+        }
+        session.undo(result.stamp).unwrap();
+        assert_eq!(session.document().manifest(), &before, "{steps}");
+    }
+    assert!(!session.can_undo());
+}
+
+// A script reads its receipt before the session makes the edit, so the two must agree.
+#[test]
+fn f2209_the_receipt_of_a_moved_rack_or_custom_effect_matches_what_the_session_cuts() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let link = |fields: Value| {
+        let mut link = json!({"sourceKind":0,"targetTrack":-1,"targetKind":0,"device":0,"param":0});
+        for (name, value) in fields.as_object().unwrap() {
+            link[name] = value.clone();
+        }
+        json!({"cvLinks":[link]})
+    };
+    let child = json!({"targetChain":0,"targetSlot":0});
+    let key =
+        |source: i32| json!({"nestedSidechains":[{"host":0,"chain":0,"slot":0,"source":source}]});
+    for (custom, extra, to_master) in [
+        (false, json!({}), false),
+        (false, link(json!({})), false),
+        (false, link(child.clone()), false),
+        (false, link(child), true),
+        (false, key(1), false),
+        (false, key(2), false),
+        (false, key(2), true),
+        (true, json!({}), false),
+        (true, link(json!({})), false),
+    ] {
+        for copy in [false, true] {
+            let kind = if custom { 28 } else { 5 };
+            let mut seed = session(json!([
+                {"type":0,"devices":[{"builtinKind":kind}]}, {"type":0}, {"type":0}
+            ]));
+            if !custom {
+                let track = seed.track_id(0).unwrap();
+                let rack = seed.device_id(track, DeviceKind::Audio, 0).unwrap();
+                let edits = [
+                    RackEdit::AddChain {
+                        instrument_kind: None,
+                    },
+                    RackEdit::AddChild {
+                        chain: 0,
+                        kind: DeviceKind::Audio,
+                        builtin_kind: 1,
+                    },
+                ];
+                let edits = edits.map(|edit| Command::EditRack { rack, edit });
+                seed.apply(seed.stamp(), &edits).unwrap();
+            }
+            let mut manifest = seed.document().manifest().clone();
+            for (name, value) in extra.as_object().unwrap() {
+                manifest["tracks"][0][name] = value.clone();
+            }
+            let document = seed.document().clone().with_manifest(manifest).unwrap();
+            let mut session = ProjectSession::new(document);
+            let source = format!(
+                r#"tool({{can:'change',run() {{
+                    const [trackId,other] = nota.get_overview().tracks.map(t=>t.id);
+                    const targetTrackId = {to_master} ? 0 : other;
+                    return nota.move_device_to_track({{trackId,chain:'audio',index:0,targetTrackId,copy:{copy}}});
+                }}}});"#
+            );
+            let case = format!("custom {custom}, {extra}, Master {to_master}, copy {copy}");
+            let staged = stage(&host, &session, &source, &cancel)
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            let receipt = host.commit(&mut session, staged, &cancel).unwrap().result;
+            let done = session.last_device_transfer().unwrap();
+            let cut = [done.device, done.replaced];
+            assert_eq!(
+                receipt,
+                json!({
+                    "index": 0,
+                    "sidechainCleared": cut.iter().any(|cut| cut.sidechains > 0),
+                    "linksDropped": cut.iter().any(|cut| cut.cv + cut.cc > 0),
+                    "sourceTrackRemoved": done.source_track_removed,
+                }),
+                "{case}"
+            );
+            let linked = extra["cvLinks"].is_array();
+            assert_eq!(receipt["linksDropped"], linked && !copy, "{case}");
+        }
+    }
 }
 
 const MOVE: &str = r#"
@@ -617,29 +796,6 @@ fn instrument_transfers_stay_atomic_on_capability_and_snapshot_rejections() {
             json!({"type":1,"instrument":{"kind":6},"frozenState":"synthetic"}),
             false,
         ),
-        (
-            "destroy",
-            normal.clone(),
-            json!({"type":1,"instrument":{"kind":19}}),
-            true,
-        ),
-        (
-            "destroy",
-            json!({"type":1,"instrument":{"kind":6},"automation":[
-                {"target":2,"deviceIndex":-1,"paramIndex":0,"suppressRead":true,"points":[]}
-            ]}),
-            normal.clone(),
-            false,
-        ),
-        (
-            "destroy",
-            json!({"type":1,"instrument":{"kind":6},"automation":[
-                {"target":2,"deviceIndex":-1,"paramIndex":0,"points":[]},
-                {"target":2,"deviceIndex":-1,"paramIndex":0,"points":[]}
-            ]}),
-            normal,
-            false,
-        ),
     ] {
         let session = session(json!([first, second]));
         let before = session.document().manifest().clone();
@@ -657,6 +813,81 @@ fn instrument_transfers_stay_atomic_on_capability_and_snapshot_rejections() {
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
         assert!(!session.can_undo());
+    }
+}
+
+// EngineDeviceTransfer.cpp:119-120, 207-246 takes the lanes of the instrument as they are, and
+// any instrument may be replaced.
+#[test]
+fn f2209_an_instrument_moves_with_suppressed_lanes_and_replaces_a_custom_one() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let lane = |value: f64, suppressed: bool| {
+        json!({"target":3,"deviceIndex":-1,"pluginParamId":"volume",
+            "points":[{"beat":1.0,"value":value}],"suppressRead":suppressed})
+    };
+    let volt = |lanes: Value| json!({"type":1,"instrument":{"kind":6},"automation":lanes});
+    let source = |copy: bool| {
+        format!(
+            r#"tool({{can:'destroy',run() {{
+                const [trackId,targetTrackId] = nota.get_overview().tracks.map(t=>t.id);
+                nota.move_device_to_track({{trackId,chain:'instrument',index:0,targetTrackId,copy:{copy}}});
+                return nota.get_overview().tracks.map(t=>t.instrumentKind);
+            }}}});"#
+        )
+    };
+    for (first, second, copy, kinds) in [
+        (
+            volt(json!([])),
+            json!({"type":1,"instrument":{"kind":19}}),
+            true,
+            json!([6, 6]),
+        ),
+        (
+            volt(json!([])),
+            json!({"type":1,"instrument":{"kind":19}}),
+            false,
+            json!([6]),
+        ),
+        (
+            json!({"type":1,"instrument":{"kind":19}}),
+            volt(json!([])),
+            false,
+            json!([19]),
+        ),
+        (
+            volt(json!([lane(0.5, true)])),
+            volt(json!([])),
+            false,
+            json!([6]),
+        ),
+        (
+            volt(json!([lane(0.25, false), lane(0.5, false)])),
+            volt(json!([])),
+            false,
+            json!([6]),
+        ),
+    ] {
+        let mut session = session(json!([first, second]));
+        let before = session.document().manifest().clone();
+        let staged = stage(&host, &session, &source(copy), &cancel).unwrap();
+        let result = host
+            .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+            .unwrap();
+        assert_eq!(result.result, kinds);
+        let tracks = session.document().manifest()["tracks"].as_array().unwrap();
+        if first["automation"]
+            .as_array()
+            .is_some_and(|lanes| !lanes.is_empty())
+        {
+            // A second lane for the same parameter takes the place of the first.
+            let lanes = tracks[0]["automation"].as_array().unwrap();
+            assert_eq!(lanes.len(), 1, "{first}");
+            assert_eq!(lanes[0]["points"], json!([{"beat":1.0,"value":0.5}]));
+            assert_ne!(lanes[0]["suppressRead"], true);
+        }
+        session.undo(result.stamp).unwrap();
+        assert_eq!(session.document().manifest(), &before);
     }
 }
 

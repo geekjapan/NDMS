@@ -1580,7 +1580,7 @@ impl GridControls<'_> {
             && let Some(drop) =
                 crate::devices_editor::factory_kits::KitDrop::take(ui, rect, self.stamp, track)
         {
-            self.input.kit_drop = Some(drop);
+            self.input.kit_drop = Some(drop.on_column());
         }
     }
 
@@ -2324,7 +2324,7 @@ impl GridControls<'_> {
     }
 
     fn master_header(&mut self, ui: &mut Ui, width: f32) {
-        let header = column_header(
+        let (header, _) = column_header(
             ui,
             width,
             self.track_menu.language.text("Master"),
@@ -2343,9 +2343,7 @@ impl GridControls<'_> {
         }
         if header.clicked() {
             self.input.select_master = true;
-        }
-        if header.double_clicked() {
-            self.input.open_mixer = true;
+            self.input.open_devices = crate::workspace_ui::pointer_double_click(&header);
         }
         header.context_menu(|ui| {
             let master = self.track_menu.language.text("Master");
@@ -2749,14 +2747,14 @@ fn show_slot(
     let launch = runtime.launch.as_ref().ok();
     let another_recording = runtime.session_recording;
     let slot = track.slots.get(&scene);
-    if slot.is_none() && track.armed && track.kind.editable() {
-        let recording = launch.and_then(|launch| {
-            launch
-                .recording_slots
-                .iter()
-                .copied()
-                .find(|&(target, row, _)| target == track.id && row == scene)
-        });
+    let recording = launch.and_then(|launch| {
+        launch
+            .recording_slots
+            .iter()
+            .copied()
+            .find(|&(target, row, _)| target == track.id && row == scene)
+    });
+    if recording.is_some() || slot.is_none() && track.armed && track.kind.editable() {
         let (label, button_state) = match recording {
             Some((_, _, true)) => ("Cancel recording · Queued", LaunchState::Queued),
             Some(_) => ("Stop recording", LaunchState::Active),
@@ -2779,7 +2777,11 @@ fn show_slot(
             label.to_owned(),
             (button_state, fill, edge),
             recording.is_some() || able,
-            "Record into this armed slot at the Session launch boundary.",
+            if track.armed {
+                "Record into this armed slot at the Session launch boundary."
+            } else {
+                "Stop recording into this Session slot."
+            },
             (
                 stamp,
                 ndms_session::LaunchTarget::Slot {
@@ -3007,7 +3009,8 @@ fn paint_lines<const N: usize>(
     }
 }
 
-fn column_header(ui: &mut Ui, width: f32, title: &str, detail: &str) -> Response {
+/// A column heading and the place of its name.
+fn column_header(ui: &mut Ui, width: f32, title: &str, detail: &str) -> (Response, Rect) {
     let header = ui
         .add_sized([width.max(1.), 28.], Button::new("").truncate())
         .on_hover_text(format!("{title} · {detail}"));
@@ -3017,17 +3020,29 @@ fn column_header(ui: &mut Ui, width: f32, title: &str, detail: &str) -> Response
     ui.ctx()
         .accesskit_node_builder(header.id, |node| node.set_description(detail));
     let bounds = header.rect.shrink2(egui::vec2(4., 1.));
+    let mut name = Rect::NOTHING;
     if bounds.is_positive() && ui.is_rect_visible(bounds) {
-        paint_lines(
-            ui,
-            bounds,
-            [
-                (title, theme::display(11.), theme::color(theme::INK), 0.),
-                (detail, theme::readable(9.), theme::color(MUTED), 12.),
-            ],
-        );
+        let painter = ui
+            .painter()
+            .with_clip_rect(bounds.intersect(ui.clip_rect()));
+        for (text, font, ink, y) in [
+            (title, theme::display(11.), theme::color(theme::INK), 0.),
+            (detail, theme::readable(9.), theme::color(MUTED), 12.),
+        ] {
+            let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, ink);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(bounds.width().max(0.));
+            let galley = painter.layout_job(job);
+            let place = bounds.min + egui::vec2(0., y);
+            if y == 0. {
+                name = Rect::from_min_max(
+                    place,
+                    egui::pos2(bounds.max.x, place.y + galley.size().y.max(13.)),
+                );
+            }
+            painter.galley(place, galley, ink);
+        }
     }
-    header
+    (header, name)
 }
 
 fn show_track(
@@ -3093,12 +3108,20 @@ fn show_track(
         detail.push_str(" · ");
         detail.push_str(&parent.name);
     }
-    let header = column_header(ui, header_width, &track.name, &detail);
+    let (header, name) = column_header(ui, header_width, &track.name, &detail);
     mark_color(ui, &header, track.effective_color);
+    let on_name = track.kind != TrackKind::Return
+        && header
+            .interact_pointer_pos()
+            .is_some_and(|pointer| name.contains(pointer));
+    let double = crate::workspace_ui::pointer_double_click(&header);
     if header.clicked() {
         input.select_track = Some(track.id);
+        // The name of a track or group is left to its own double-click
+        // (SessionView.Grid.cs 328-342).
+        input.open_devices = double && !on_name;
     }
-    if crate::workspace_ui::pointer_double_click(&header) && track.kind != TrackKind::Return {
+    if double && on_name {
         input.track_navigation = Some((
             track.id,
             crate::arrangement::add_track::TrackNavigation::Rename,

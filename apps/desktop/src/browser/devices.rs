@@ -250,7 +250,7 @@ pub(super) struct Preferences {
     favorites_first: bool,
     favorites: BTreeSet<String>,
     #[serde(flatten)]
-    tags: tags::Library,
+    pub(super) tags: tags::Library,
 }
 
 impl Default for Preferences {
@@ -413,6 +413,52 @@ pub(super) fn builtin_tag(stage: DeviceKind, name: &str) -> Option<&'static str>
         .map(|row| row.detail)
 }
 
+fn key_prefix(stage: DeviceKind) -> &'static str {
+    match stage {
+        DeviceKind::Instrument => "instrument",
+        DeviceKind::Audio => "audio",
+        DeviceKind::Midi => "midi",
+    }
+}
+
+/// The key that favorites and tags of a device are saved under.
+pub(crate) fn device_key(
+    stage: DeviceKind,
+    builtin: i32,
+    plugin: Option<PluginId>,
+) -> Option<String> {
+    if let Some(id) = plugin {
+        return Some(format!("plugin:{id}"));
+    }
+    let slug = match (stage, builtin) {
+        (DeviceKind::Instrument, 19) => "external-midi",
+        _ => crate::devices_editor::registered_slug(stage, builtin)?,
+    };
+    Some(format!("{}:{slug}", key_prefix(stage)))
+}
+
+impl Preferences {
+    /// Each device with a favorite star or tags: its key, the star and the tag titles.
+    pub(super) fn marks(&self) -> impl Iterator<Item = (&str, bool, Vec<&str>)> {
+        let keys: BTreeSet<&str> = self
+            .favorites
+            .iter()
+            .map(String::as_str)
+            .chain(self.tags.tagged())
+            .collect();
+        keys.into_iter().map(|key| {
+            let titles = self.tags.assigned_tags(key).map(|(title, _)| title);
+            (key, self.favorites.contains(key), titles.collect())
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_fixture(&mut self, favorite: &str, tagged: &str, title: &str) {
+        self.favorites.insert(favorite.into());
+        self.tags.tag_fixture(tagged, title);
+    }
+}
+
 /// The words of BuiltinDeviceCatalog.cs 40-215 (`palette.devices.*`), in sentence case.
 fn builtin_type(slug: &str) -> &'static str {
     match slug {
@@ -475,10 +521,11 @@ fn catalog(
     plugins: &[PluginDescriptor],
     unreviewed: &[PluginDescriptor],
 ) -> Vec<Row> {
-    let (categories, prefix) = match stage {
-        DeviceKind::Instrument => (INSTRUMENTS, "instrument"),
-        DeviceKind::Audio => (AUDIO, "audio"),
-        DeviceKind::Midi => (MIDI, "midi"),
+    let prefix = key_prefix(stage);
+    let categories = match stage {
+        DeviceKind::Instrument => INSTRUMENTS,
+        DeviceKind::Audio => AUDIO,
+        DeviceKind::Midi => MIDI,
     };
     let mut rows: Vec<_> = available_devices(stage)
         .into_iter()
@@ -1463,14 +1510,7 @@ fn device_row(
             // The words that the row shows in the view.
             let label = match stage {
                 DeviceKind::Audio | DeviceKind::Midi if options.type_tags => {
-                    format!(
-                        "{name} {}",
-                        if row.unreviewed {
-                            review
-                        } else {
-                            detail.as_str()
-                        }
-                    )
+                    format!("{name} {detail}")
                 }
                 _ => name.clone(),
             };

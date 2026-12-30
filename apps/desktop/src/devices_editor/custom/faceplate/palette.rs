@@ -27,10 +27,10 @@ pub(super) fn show(
         ui.add(egui::Label::new(&text).truncate())
             .on_hover_text(text);
     }
-    ui.collapsing("Add control", |ui| {
+    ui.collapsing(loc("Add control"), |ui| {
         ui.add(
             egui::TextEdit::singleline(query)
-                .hint_text("Find controls or parameters")
+                .hint_text(loc("Find controls or parameters"))
                 .desired_width(ui.available_width()),
         );
         let filter = query.trim().to_lowercase();
@@ -48,7 +48,7 @@ pub(super) fn show(
                 );
                 let response = project_focus(ui, response)
                     .on_hover_cursor(egui::CursorIcon::Grab)
-                    .on_hover_text("Click to add or drag onto the card");
+                    .on_hover_text(loc("Click to add or drag onto the card"));
                 let drop = if response.clicked() {
                     None
                 } else if response.drag_stopped_by(egui::PointerButton::Primary) {

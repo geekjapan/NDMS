@@ -4,9 +4,10 @@
 use std::collections::BTreeMap;
 
 use ndms_session::{
-    AutomationBreakpoint, AutomationLaneKey, DeviceKind, ProjectSession, TrackId,
-    automation_targets_instrument_slot,
-    rack_layout::{RackAddress, automation_address, set_automation_address},
+    AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, Command, DeviceKind,
+    ProjectSession, RackReadBudget, TrackId, automation_targets_instrument_slot,
+    rack_layout::{GroupFamily, RackAddress, automation_address, set_automation_address},
+    saved_lane_address,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,6 +33,9 @@ struct Lane {
     key: Option<AutomationLaneKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hidden: Option<[i64; 5]>,
+    /// The device behind a hidden address, when the lane takes points by its index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rack: Option<RackLane>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     removed_with_instrument: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,6 +43,56 @@ struct Lane {
     concealed: bool,
     count: usize,
     points: Option<Vec<AutomationBreakpoint>>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct RackLane {
+    range: (f64, f64),
+    overridden: bool,
+}
+
+impl Lane {
+    /// Give the effect that the lane controls, itself or in its rack, another place.
+    fn renumber<T>(
+        &mut self,
+        family: GroupFamily,
+        place: impl Fn(usize) -> (usize, T),
+    ) -> Option<T> {
+        let Some([target, device, parameter, chain, slot]) = self.hidden else {
+            return renumber_key(self.key.as_mut()?, family, place);
+        };
+        let mut node = serde_json::json!({
+            "target": target, "deviceIndex": device, "paramIndex": parameter,
+            "chain": chain, "slot": slot,
+        });
+        let address = automation_address(&node).filter(|address| address.family == family)?;
+        let (index, result) = place(address.index);
+        set_automation_address(&mut node, RackAddress { index, ..address });
+        self.hidden = hidden_address(&node, None);
+        Some(result)
+    }
+}
+
+fn renumber_key<T>(
+    key: &mut AutomationLaneKey,
+    family: GroupFamily,
+    place: impl Fn(usize) -> (usize, T),
+) -> Option<T> {
+    let of_family = match family {
+        GroupFamily::Effect => matches!(key.0, 2 | 3),
+        GroupFamily::Midi => key.0 == 4,
+        GroupFamily::Instrument => false,
+    };
+    let index = usize::try_from(key.1).ok().filter(|_| of_family)?;
+    let (index, result) = place(index);
+    key.1 = index as i64;
+    Some(result)
+}
+
+/// What the commit has to find at the lane's index.
+pub(crate) enum StagedLane {
+    Builtin(AutomationLaneKey),
+    Rack([i64; 5]),
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -56,10 +110,10 @@ impl AutomationView {
     pub(crate) fn stage_hosted(
         &mut self,
         track: u32,
-        slot: usize,
+        slot: Option<usize>,
         parameter: u32,
     ) -> Result<(usize, bool), &'static str> {
-        let key = AutomationLaneKey(3, slot as i64, -1);
+        let key = AutomationLaneKey(3, slot.map_or(-1, |slot| slot as i64), -1);
         let owner = self.owner(track)?;
         let mut matching = owner.lanes.iter().enumerate().filter(|(_, lane)| {
             matches!(lane.key, Some(AutomationLaneKey(3, device, _)) if device == key.1)
@@ -96,7 +150,8 @@ impl AutomationView {
         owner.lanes.push(Lane {
             key: Some(key),
             hidden: None,
-            removed_with_instrument: false,
+            rack: None,
+            removed_with_instrument: slot.is_none(),
             hosted_parameter: Some(HostedParameter {
                 id: parameter,
                 suppressed: false,
@@ -144,9 +199,12 @@ impl AutomationView {
         }
     }
 
+    /// `ranges` are the ones of the lanes before the grouping, by index. A lane keeps its
+    /// range when its device enters a rack.
     pub(crate) fn remap_rack_grouping(
         &mut self,
         id: u32,
+        ranges: &[Option<(f64, f64)>],
         map: impl Fn(RackAddress) -> Option<RackAddress>,
     ) {
         let Some(Some(owner)) = self.owners.get_mut(&id) else {
@@ -163,7 +221,9 @@ impl AutomationView {
                 true
             })
         };
+        let mut ranges = ranges.iter().copied();
         owner.lanes.retain_mut(|lane| {
+            let range = ranges.next().flatten();
             let mut node = if let Some([target, device, parameter, chain, slot]) = lane.hidden {
                 serde_json::json!({"target":target, "deviceIndex":device, "paramIndex":parameter, "chain":chain, "slot":slot})
             } else if let Some(AutomationLaneKey(target, device, parameter)) = lane.key {
@@ -179,7 +239,14 @@ impl AutomationView {
                 lane.removed_with_instrument = automation_targets_instrument_slot(&node);
             }
             lane.key = AutomationLaneKey::from_lane(&node);
+            let grouped = lane.hidden.is_none();
             lane.hidden = hidden_address(&node, lane.key);
+            if grouped || lane.hidden.is_none() {
+                lane.rack = range.filter(|_| lane.hidden.is_some()).map(|range| RackLane {
+                    range,
+                    overridden: false,
+                });
+            }
             true
         });
         owner.overridden.retain_mut(|key| {
@@ -198,6 +265,7 @@ impl AutomationView {
         });
     }
 
+    /// The lanes of a moved effect and of its rack go along, as in EngineDeviceTransfer.cpp.
     pub(crate) fn transfer(
         &mut self,
         kind: DeviceKind,
@@ -206,81 +274,41 @@ impl AutomationView {
         copy: bool,
     ) -> Result<(), &'static str> {
         let family = match kind {
-            DeviceKind::Audio => ndms_session::rack_layout::GroupFamily::Effect,
-            DeviceKind::Midi => ndms_session::rack_layout::GroupFamily::Midi,
+            DeviceKind::Audio => GroupFamily::Effect,
+            DeviceKind::Midi => GroupFamily::Midi,
             DeviceKind::Instrument => return Err("effect transfer requires an effect chain"),
         };
-        let flat = |AutomationLaneKey(target, index, _)| {
-            let index = usize::try_from(index).ok()?;
-            matches!(
-                (kind, target),
-                (DeviceKind::Audio, 2 | 3) | (DeviceKind::Midi, 4)
-            )
-            .then_some(index)
-        };
-        let guard = |owner: &Owner, first| {
-            for lane in &owner.lanes {
-                let affected = if let Some([target, index, param, chain, slot]) = lane.hidden {
-                    automation_address(&serde_json::json!({
-                        "target": target, "deviceIndex": index, "paramIndex": param,
-                        "chain": chain, "slot": slot,
-                    }))
-                    .is_some_and(|address| address.family == family && address.index >= first)
-                } else {
-                    lane.key.and_then(flat).is_some_and(|index| index >= first)
-                };
-                if affected && (lane.hidden.is_some() || lane.concealed || lane.points.is_none()) {
-                    return Err("device transfer would affect hidden automation");
-                }
-            }
-            Ok(())
-        };
-        guard(self.owner(target)?, to)?;
-        let mut lanes = Vec::new();
-        let mut overrides = Vec::new();
+        self.owner(target)?;
+        let mut moved = Owner::default();
         if !copy {
-            guard(self.owner(source)?, from)?;
-            let owner = self
-                .owners
-                .get_mut(&source)
-                .and_then(Option::as_mut)
-                .unwrap();
-            let mut extract = |key: &mut AutomationLaneKey| {
-                let Some(index) = flat(*key) else {
-                    return false;
-                };
-                if index == from {
-                    key.1 = to as i64;
-                    true
-                } else {
-                    key.1 -= i64::from(index > from);
-                    false
-                }
+            self.owner(source)?;
+            let owner = self.owners.get_mut(&source).unwrap().as_mut().unwrap();
+            // The chain closes behind the effect that leaves.
+            let leaves = |index: usize| match index == from {
+                true => (to, true),
+                false => (index - usize::from(index > from), false),
             };
-            lanes.extend(
-                owner
-                    .lanes
-                    .extract_if(.., |lane| lane.key.as_mut().is_some_and(&mut extract)),
+            moved.lanes.extend(
+                (owner.lanes).extract_if(.., |lane| lane.renumber(family, leaves) == Some(true)),
             );
-            overrides.extend(owner.overridden.extract_if(.., extract));
-        }
-        let owner = self
-            .owners
-            .get_mut(&target)
-            .and_then(Option::as_mut)
-            .unwrap();
-        for key in owner
-            .lanes
-            .iter_mut()
-            .filter_map(|lane| lane.key.as_mut())
-            .chain(&mut owner.overridden)
-        {
-            if flat(*key).is_some_and(|index| index >= to) {
-                key.1 += 1;
+            moved.overridden.extend(
+                (owner.overridden)
+                    .extract_if(.., |key| renumber_key(key, family, leaves) == Some(true)),
+            );
+            for parameter in (moved.lanes.iter_mut()).filter_map(|l| l.hosted_parameter.as_mut()) {
+                parameter.suppressed = false;
             }
         }
-        owner.lanes.extend(lanes);
-        owner.overridden.extend(overrides);
+        let owner = self.owners.get_mut(&target).unwrap().as_mut().unwrap();
+        let opens = |index: usize| (index + usize::from(index >= to), ());
+        for lane in &mut owner.lanes {
+            lane.renumber(family, opens);
+        }
+        for key in &mut owner.overridden {
+            renumber_key(key, family, opens);
+        }
+        owner.lanes.extend(moved.lanes);
+        owner.overridden.extend(moved.overridden);
         Ok(())
     }
 
@@ -395,6 +423,7 @@ impl AutomationView {
         let mut lane_budget = MAX_LANES;
         let mut point_budget = MAX_POINTS;
         let mut hidden_points = Vec::new();
+        let mut rack_budget = RackReadBudget::default();
         let mut owners: BTreeMap<_, _> = owners
             .into_iter()
             .map(|(id, track, node)| {
@@ -414,6 +443,7 @@ impl AutomationView {
                         .take(lanes.len())
                         .collect()
                 };
+                let mut ranges = session.rack_lane_ranges(track, &mut rack_budget);
                 let mut owner = Owner::default();
                 for (index, lane) in lanes.iter().enumerate() {
                     let hosted_parameter = (|| {
@@ -423,10 +453,12 @@ impl AutomationView {
                         {
                             return None;
                         }
-                        let slot = lane["deviceIndex"].as_i64()?;
-                        let plugin = node["devices"]
-                            .get(usize::try_from(slot).ok()?)?
-                            .get("pluginId")?;
+                        let slot = lane["deviceIndex"].as_i64().unwrap_or(-1);
+                        let device = match slot {
+                            -1 => &node["instrument"],
+                            _ => node["devices"].get(usize::try_from(slot).ok()?)?,
+                        };
+                        let plugin = device.get("pluginId")?;
                         let id = serde_json::from_value::<ndms_session::PluginId>(plugin.clone())
                             .ok()?
                             .automation_parameter_number(lane["pluginParamId"].as_str()?)?;
@@ -443,13 +475,20 @@ impl AutomationView {
                         .map(|(key, _)| *key)
                         .or_else(|| AutomationLaneKey::builtin(node, lane));
                     let hidden = hidden_address(lane, key);
+                    let rack = ranges
+                        .remove(&index)
+                        .filter(|_| hidden.is_some())
+                        .map(|range| RackLane {
+                            range,
+                            overridden: overridden.contains(&index),
+                        });
                     let concealed = !AutomationLaneKey::editable(node, lane)
                         || key.is_some_and(|key| key.owner_range(node, id == 0).is_err());
                     let count = lane["points"].as_array().map_or(0, Vec::len);
                     let points = if key.is_some() && !concealed {
                         capture_points(&lane["points"], &mut point_budget)
                     } else {
-                        if hidden.is_some() && !concealed {
+                        if hidden.is_some() && (!concealed || rack.is_some()) {
                             hidden_points.push((id, index, &lane["points"]));
                         }
                         None
@@ -460,6 +499,7 @@ impl AutomationView {
                     owner.lanes.push(Lane {
                         key,
                         hidden,
+                        rack,
                         hosted_parameter: hosted_parameter.map(|(_, parameter)| parameter),
                         removed_with_instrument: automation_targets_instrument_slot(lane),
                         concealed,
@@ -502,7 +542,9 @@ impl AutomationView {
         if (to[0] - from[0]).abs() <= 1e-9 || from[1] - from[0] <= 1e-6 {
             return;
         }
-        let unknown = |lane: &Lane| !lane.concealed && lane.count > 0 && lane.points.is_none();
+        let unknown = |lane: &Lane| {
+            (!lane.concealed || lane.rack.is_some()) && lane.count > 0 && lane.points.is_none()
+        };
         if owner.lanes.iter().any(unknown) {
             return self.invalidate(moved.track);
         }
@@ -519,7 +561,7 @@ impl AutomationView {
             }
             points.retain(|point| !within(point.beat, to));
             for point in &mut lifted {
-                point.beat = (to[0] + (point.beat - from[0])).clamp(to[0], to[1]);
+                point.beat = to[0] + (point.beat - from[0]).max(0.);
             }
             points.append(&mut lifted);
             points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
@@ -552,19 +594,34 @@ fn hidden_address(lane: &Value, key: Option<AutomationLaneKey>) -> Option<[i64; 
     if key.is_some() {
         return None;
     }
-    automation_address(lane)?;
-    Some([
-        lane["target"].as_i64()?,
-        lane["deviceIndex"].as_i64().unwrap_or(-1),
-        lane["paramIndex"].as_i64().unwrap_or(-1),
-        lane["chain"].as_i64().unwrap_or(-1),
-        lane["slot"].as_i64().unwrap_or(0),
-    ])
+    saved_lane_address(lane)
+}
+
+pub(crate) fn rack_lane_commands(
+    track: Option<TrackId>,
+    address: [i64; 5],
+    edit: BuiltinAutomationEdit,
+) -> Vec<Command> {
+    let replace = |index, points| Command::ReplaceLanePoints {
+        track,
+        index,
+        expected: Some(address),
+        points,
+    };
+    match edit {
+        BuiltinAutomationEdit::Replace { index, points } => vec![replace(index, points)],
+        // The first command checks that the index still names this lane.
+        BuiltinAutomationEdit::Remove { index } => vec![
+            replace(index, Vec::new()),
+            Command::RemoveAutomationLane { track, index },
+        ],
+        _ => unreachable!("a script cannot add a lane in a rack"),
+    }
 }
 
 mod editing {
     use crate::project_view::ProjectView;
-    use ndms_session::{BuiltinAutomationEdit, MAX_AUTOMATION_EDIT_POINTS, SessionError};
+    use ndms_session::{MAX_AUTOMATION_EDIT_POINTS, SessionError, sorted_lane_points};
     use serde_json::json;
 
     use super::*;
@@ -587,7 +644,7 @@ mod editing {
                 let lane = owner
                     .lanes
                     .get(index)
-                    .filter(|lane| visible(lane).is_some())
+                    .filter(|lane| lane.rack.is_some() || visible(lane).is_some())
                     .ok_or("automation lane is unavailable")?;
                 return lane
                     .points
@@ -596,6 +653,15 @@ mod editing {
                     .ok_or("automation points exceed the snapshot limit");
             }
             Ok(json!(owner.lanes.iter().enumerate().filter_map(|(index, lane)| {
+                if let (Some([kind, device, parameter, ..]), Some(rack)) = (lane.hidden, &lane.rack) {
+                    let target = match kind {
+                        2 => "device_param",
+                        3 => "plugin_param",
+                        _ => "midi_param",
+                    };
+                    return Some(json!({"index":index,"target":target,"deviceIndex":device,"paramIndex":parameter,
+                        "pointCount":lane.count,"controller":null,"overridden":rack.overridden}));
+                }
                 let AutomationLaneKey(kind, device, parameter) = visible(lane)?;
                 let target = match kind {
                     0 => "volume",
@@ -662,12 +728,31 @@ mod editing {
             project: &ProjectView,
             id: u32,
             edit: Option<&BuiltinAutomationEdit>,
-        ) -> Result<(Option<AutomationLaneKey>, Value), &'static str> {
+        ) -> Result<(Option<StagedLane>, Value), &'static str> {
             project.automation_track(id)?;
             let Some(edit) = edit else {
                 return Ok((None, json!(-1)));
             };
             let owner = self.owner(id)?;
+            if let BuiltinAutomationEdit::Remove { index }
+            | BuiltinAutomationEdit::Replace { index, .. } = edit
+                && let Some(lane) = owner.lanes.get(*index)
+                && let (Some(address), Some(rack)) = (lane.hidden, &lane.rack)
+            {
+                if let BuiltinAutomationEdit::Replace { points, .. } = edit {
+                    let points = sorted_lane_points(points, rack.range).map_err(reason)?;
+                    self.replace_points(id, *index, points)?;
+                } else {
+                    self.owners
+                        .get_mut(&id)
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .lanes
+                        .remove(*index);
+                }
+                return Ok((Some(StagedLane::Rack(address)), Value::Null));
+            }
             let key = match edit {
                 BuiltinAutomationEdit::Add {
                     key: AutomationLaneKey(0, ..),
@@ -719,13 +804,14 @@ mod editing {
                     owner.lanes.push(Lane {
                         key: Some(key),
                         hidden: None,
+                        rack: None,
                         removed_with_instrument: instrument_parameter.is_some(),
                         hosted_parameter: None,
                         concealed: false,
                         count: 0,
                         points: Some(Vec::new()),
                     });
-                    Ok((Some(key), json!(index)))
+                    Ok((Some(StagedLane::Builtin(key)), json!(index)))
                 }
                 BuiltinAutomationEdit::Remove { index } => {
                     self.owners
@@ -735,29 +821,41 @@ mod editing {
                         .unwrap()
                         .lanes
                         .remove(*index);
-                    Ok((Some(key), Value::Null))
+                    Ok((Some(StagedLane::Builtin(key)), Value::Null))
                 }
                 BuiltinAutomationEdit::Replace { index, points } => {
-                    let lane = &owner.lanes[*index];
-                    if lane.count > MAX_AUTOMATION_EDIT_POINTS || lane.points.is_none() {
-                        return Err("existing automation points exceed the edit or snapshot limit");
-                    }
-                    let total = owners
-                        .flat_map(|owner| &owner.lanes)
-                        .filter_map(|lane| lane.points.as_ref())
-                        .map(Vec::len)
-                        .sum::<usize>();
-                    if total - lane.count + points.len() > MAX_POINTS {
-                        return Err("automation point snapshot limit reached");
-                    }
                     let points = key.sorted_points(points, range).map_err(reason)?;
-                    let lane =
-                        &mut self.owners.get_mut(&id).unwrap().as_mut().unwrap().lanes[*index];
-                    lane.count = points.len();
-                    lane.points = Some(points);
-                    Ok((Some(key), Value::Null))
+                    self.replace_points(id, *index, points)?;
+                    Ok((Some(StagedLane::Builtin(key)), Value::Null))
                 }
             }
+        }
+
+        fn replace_points(
+            &mut self,
+            id: u32,
+            index: usize,
+            points: Vec<AutomationBreakpoint>,
+        ) -> Result<(), &'static str> {
+            let lane = &self.owner(id)?.lanes[index];
+            if lane.count > MAX_AUTOMATION_EDIT_POINTS || lane.points.is_none() {
+                return Err("existing automation points exceed the edit or snapshot limit");
+            }
+            let total = self
+                .owners
+                .values()
+                .filter_map(Option::as_ref)
+                .flat_map(|owner| &owner.lanes)
+                .filter_map(|lane| lane.points.as_ref())
+                .map(Vec::len)
+                .sum::<usize>();
+            if total - lane.count + points.len() > MAX_POINTS {
+                return Err("automation point snapshot limit reached");
+            }
+            let lane = &mut self.owners.get_mut(&id).unwrap().as_mut().unwrap().lanes[index];
+            lane.count = points.len();
+            lane.points = Some(points);
+            Ok(())
         }
 
         #[cfg(feature = "worker")]
@@ -769,6 +867,17 @@ mod editing {
                 .iter()
                 .any(|lane| lane.key == Some(key) && lane.count > 0);
             Some((active, owner.overridden.contains(&key)))
+        }
+    }
+
+    impl ProjectView {
+        /// The value ranges of a track's visible lanes, by index.
+        pub(crate) fn lane_ranges(&self, id: u32) -> Vec<Option<(f64, f64)>> {
+            let Ok(owner) = self.automation.owner(id) else {
+                return Vec::new();
+            };
+            let range = |lane: &Lane| range(self, id, lane.key.filter(|_| !lane.concealed)?).ok();
+            owner.lanes.iter().map(range).collect()
         }
     }
 

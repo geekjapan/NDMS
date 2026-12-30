@@ -136,7 +136,7 @@ pub(super) fn show(
                     controls.toggle(ui, 22, "Restart on first note");
                     let reset = ui.add_enabled(
                         actions.is_some() || recording,
-                        egui::Button::new("Reset phase"),
+                        egui::Button::new(crate::settings::loc("Reset phase")),
                     );
                     instrument_control(ui, &reset, card, chain, 25);
                     if reset.clicked() {
@@ -213,7 +213,10 @@ pub(super) fn show(
                         };
                         controls.set(20, value);
                     }
-                    if ui.button("Reset spread and scale").clicked() {
+                    if ui
+                        .button(crate::settings::loc("Reset spread and scale"))
+                        .clicked()
+                    {
                         controls.reset(&[8, 13, 19, 20, 23, 24], recording);
                     }
                 });

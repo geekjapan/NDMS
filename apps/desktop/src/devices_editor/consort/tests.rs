@@ -366,6 +366,47 @@ fn consort_overlay_displays_all_points_reports_capacity_and_clears_in_one_undo()
 }
 
 #[test]
+fn the_open_patch_bay_covers_the_card_until_it_is_closed() {
+    // ConsortInstrumentCard.cs:923 and 1034-1040.
+    let mut harness = Harness::new(940.0);
+    let shown = |output: &egui::FullOutput, label: &str| {
+        editor::find_text_position(&output.shapes, label).is_some()
+    };
+    let (card, _) = harness.frame(vec![]);
+    let top = position(&card, "Osc · Mix").y;
+    for close in ["Close", "Escape"] {
+        harness.click(&card, "Expand");
+        let (open, _) = harness.frame(vec![]);
+        for behind in ["Osc · Mix", "Voice / Output", "Sequencer", "Expand"] {
+            assert!(!shown(&open, behind), "{behind}");
+        }
+        let field = position(&open, "○ VCA in");
+        assert!((0.0..940.0).contains(&field.x), "{field:?}");
+        assert!(position(&open, "Patch bay").y <= top + 20.0);
+        if close == "Escape" {
+            harness.frame(vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        } else {
+            harness.click(&open, close);
+        }
+        let (card, _) = harness.frame(vec![]);
+        assert!(shown(&card, "Osc · Mix"), "{close}");
+        assert!(!shown(&card, "○ VCA in"), "{close}");
+    }
+    harness.click(&card, "Expand");
+    let (open, _) = harness.frame(vec![]);
+    harness.click(&open, "Matrix");
+    let (matrix, _) = harness.frame(vec![]);
+    position(&matrix, "Src → dst");
+    assert!(shown(&matrix, "Osc · Mix"));
+}
+
+#[test]
 fn consort_keyboard_and_accesskit_can_wire_jacks_and_keep_automation_addressable() {
     use egui::accesskit::{Action, ActionRequest};
     use ndms_session::{AutomationLaneKey, BuiltinAutomationEdit};
@@ -748,6 +789,71 @@ fn consort_cable_double_click_resets_only_depth_and_alt_still_types() {
     let (_, edits) = h.frame(alt_click(position(&strip, "+50%")));
     assert!(edits.is_empty());
     position(&h.frame(vec![]).0, "Apply depth");
+}
+
+/// ConsortViews.cs 672-692: every cell, patched or empty, has the same menu.
+#[test]
+fn f2014_every_consort_matrix_cell_types_and_clears_from_its_menu() {
+    let mut h = Harness::new(620.);
+    h.seed(&[("c1src", 1. / 63.), ("c1dst", 4. / 63.), ("c1amt", 0.35)]);
+    let before = instrument_values(&h.session);
+    let (summary, _) = h.frame(vec![]);
+    h.click(&summary, "Matrix");
+    let choose = |h: &mut Harness, cell: &str, item: &str| {
+        let (matrix, _) = h.frame(vec![]);
+        let at = position(&matrix, cell);
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![Event::PointerMoved(at), press(true), press(false)]);
+        let (menu, _) = h.frame(vec![]);
+        position(&menu, "Clear");
+        h.click(&menu, item).1
+    };
+    let type_in = |h: &mut Harness, text: &str| {
+        let (panel, _) = h.frame(vec![]);
+        let apply = position(&panel, "Apply depth");
+        let number = panel
+            .shapes
+            .chunks(1)
+            .filter_map(|shape| editor::find_text_position(shape, "0%"))
+            .min_by(|a, b| a.distance(apply).total_cmp(&b.distance(apply)))
+            .unwrap();
+        h.frame(vec![
+            Event::PointerMoved(number),
+            pointer(number, true),
+            pointer(number, false),
+        ]);
+        let (panel, _) = h.frame(vec![Event::Text(text.into())]);
+        h.click(&panel, "Apply depth").1
+    };
+
+    // An empty cell reads 0 %. The unchanged number makes no cable, another one does.
+    assert!(choose(&mut h, "·", "Type value…").is_empty());
+    let (panel, _) = h.frame(vec![]);
+    assert!(h.click(&panel, "Apply depth").1.is_empty());
+    assert!(choose(&mut h, "·", "Clear").is_empty());
+    assert!(choose(&mut h, "·", "Type value…").is_empty());
+    let edits = type_in(&mut h, "-40");
+    h.apply(&edits);
+    let typed = instrument_values(&h.session);
+    assert_eq!(slot(&typed, 1), slot(&before, 1));
+    assert_eq!(slot(&typed, 2)[2], 0.3);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&h.session), before);
+
+    assert!(choose(&mut h, "-30%", "Type value…").is_empty());
+    let (panel, _) = h.frame(vec![]);
+    position(&panel, "Apply depth");
+    h.click(&panel, "Cancel");
+    let edits = choose(&mut h, "-30%", "Clear");
+    h.apply(&edits);
+    assert_eq!(slot(&instrument_values(&h.session), 1), [0., 0., 0.75]);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&h.session), before);
 }
 
 #[test]

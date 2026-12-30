@@ -269,9 +269,6 @@ impl Desktop {
                 {
                     self.show_devices_detail();
                     let ws = self.workspace.as_ref().unwrap();
-                    if ws.editor.is_floating() {
-                        self.settings.current.detached_clip_show_devices = true;
-                    }
                     let track = ws.selected_track().unwrap();
                     if matches!(anchor, "ui:detail.freeze" | "ui:detail.live-freeze")
                         && (!crate::freeze::Edit::entries(&ws.session, track)
@@ -353,9 +350,6 @@ impl Desktop {
                     {
                         self.show_devices_detail();
                         let ws = self.workspace.as_ref().unwrap();
-                        if ws.editor.is_floating() {
-                            self.settings.current.detached_clip_show_devices = true;
-                        }
                         if self
                             .device_editor
                             .reveal_manual_device(&ws.session, track, stage, id)

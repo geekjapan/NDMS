@@ -100,7 +100,7 @@ impl Panel<'_> {
         });
         let stamp = self.stamp;
         let controls = Controls::new(self);
-        let lanes = fields.map(|(index, _)| controls.lane(self, index));
+        let lanes = fields.map(|(index, _)| controls.lane(ui, self, index));
         let changed = graph_entry::show_automated(
             ui,
             &plot.response,

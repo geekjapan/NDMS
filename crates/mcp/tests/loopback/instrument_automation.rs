@@ -443,3 +443,103 @@ fn rhythm_pad_region_and_macro_automation_use_the_same_ids_as_the_card() {
     ndms_engine::Renderer::render_audition(doc, 48000, &mut audio, || false).unwrap();
     assert!(audio.iter().flatten().all(|sample| *sample == 0.));
 }
+
+/// AutomationTools.cs:60-62 passes only the index to EngineAutomationWrite.cpp:708-743.
+#[test]
+fn f2215_points_of_rack_child_lanes_go_by_the_lane_index() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    let child = |kind| Child {
+        kind,
+        ..Child::default()
+    };
+    let mut document = ProjectDocument::new();
+    let mut store = |kind, chain| {
+        let mut rack = RackState::empty(kind);
+        rack.chains.push(chain);
+        let (next, state) = document.with_plugin_state(&rack.encode().unwrap()).unwrap();
+        document = next;
+        state
+    };
+    let instrument = store(
+        RackKind::Instrument,
+        Chain {
+            instrument: child(0),
+            midi: vec![child(2)],
+            effects: vec![
+                child(4),
+                Child {
+                    plugin_id: "77".into(),
+                    bypassed: true,
+                    ..child(-1)
+                },
+            ],
+            ..Chain::default()
+        },
+    );
+    let effects = store(
+        RackKind::Audio,
+        Chain {
+            effects: vec![child(4)],
+            ..Chain::default()
+        },
+    );
+    let mut session = ProjectSession::new(
+        document
+            .with_manifest(json!({"formatVersion":39,"tracks":[
+                {"type":1,"instrument":{"kind":3,"state":instrument},"automation":[
+                    {"target":4,"deviceIndex":-1,"chain":0,"slot":-1000,"paramIndex":2,"points":[]},
+                    {"target":3,"deviceIndex":-1,"chain":0,"slot":-1,"paramIndex":-1,
+                     "pluginParamId":"cutoff","points":[]},
+                    {"target":2,"deviceIndex":-1,"chain":0,"slot":0,"paramIndex":0,"points":[]},
+                    {"target":3,"deviceIndex":-1,"chain":0,"slot":1,"paramIndex":-1,
+                     "pluginParamId":"41","points":[]}
+                ]},
+                {"type":0,"devices":[{"builtinKind":5,"state":effects}],"automation":[
+                    {"target":2,"deviceIndex":0,"chain":0,"slot":0,"paramIndex":0,"points":[]}
+                ]}
+            ],"master":{"devices":[{"builtinKind":5,"state":effects}],"automation":[
+                {"target":2,"deviceIndex":0,"chain":0,"slot":0,"paramIndex":0,"points":[]}
+            ]}}))
+            .unwrap(),
+    );
+    let tracks = [
+        json!(session.track_id(0).unwrap()),
+        json!(session.track_id(1).unwrap()),
+        json!(0),
+    ];
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        for (track, lanes) in tracks.iter().zip([3, 1, 1]) {
+            let list = || call("list_automation", json!({"trackId":track}));
+            for lane in 0..lanes {
+                let mut expected = list();
+                let points = json!([
+                    {"beat":4.,"value":1.,"curve":0.},{"beat":0.,"value":0.,"curve":0.},
+                    {"beat":2.,"value":0.25,"curve":0.},{"beat":2.,"value":0.75,"curve":0.}
+                ]);
+                let at = json!({"trackId":track,"laneIndex":lane});
+                let read = || call("get_automation_points", at.clone());
+                call(
+                    "set_automation_points",
+                    json!({"trackId":track,"laneIndex":lane,"points":points}),
+                );
+                let sorted = json!([points[1], points[2], points[3], points[0]]);
+                assert_eq!(read(), sorted);
+                expected[lane]["pointCount"] = json!(4);
+                assert_eq!(list(), expected);
+                assert_eq!(call("undo", json!({})), true);
+                assert_eq!(read(), json!([]));
+                assert_eq!(call("redo", json!({})), true);
+                assert_eq!(read(), sorted);
+            }
+        }
+        // The same numbers without a chain are another lane.
+        let flat = json!({"trackId":tracks[2],"target":"pan"});
+        assert_eq!(call("add_automation_lane", flat), 1);
+        let args = json!({"trackId":tracks[0],"laneIndex":3,"points":[]});
+        let plugin = client.tool("set_automation_points", args, None);
+        assert_eq!(plugin["result"]["isError"], true);
+    });
+}

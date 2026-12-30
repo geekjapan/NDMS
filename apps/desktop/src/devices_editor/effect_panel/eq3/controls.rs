@@ -276,7 +276,7 @@ fn gain(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, offset: f64, knob: boo
         },
     );
     response.widget_info(|| egui::WidgetInfo::slider(response.enabled(), db, format!("{name} dB")));
-    let lanes = [Controls::new(panel).lane(panel, index)];
+    let lanes = [Controls::new(panel).lane(ui, panel, index)];
     graph_entry::show_automated(
         ui,
         &response,

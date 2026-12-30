@@ -48,12 +48,12 @@ impl Roles {
         }
         let dialog = egui::Modal::new(egui::Id::new("external-midi-roles")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 50.).clamp(250., 480.));
-            ui.heading("MIDI output roles");
+            ui.heading(loc("MIDI output roles"));
             if busy {
-                ui.label("Stop playback and recording to rebind a role.");
+                ui.label(loc("Stop playback and recording to rebind a role."));
             }
             if roles.is_empty() {
-                ui.weak("No project output roles");
+                ui.weak(loc("No project output roles"));
             }
             ScrollArea::vertical()
                 .max_height((ctx.content_rect().height() - 180.).clamp(125., 360.))
@@ -90,7 +90,7 @@ impl Roles {
                     }
                 });
             ui.horizontal(|ui| {
-                if ui.button("Add role").clicked()
+                if ui.button(loc("Add role")).clicked()
                     && let Ok(id) = chain.session.new_midi_output_role_id()
                 {
                     let name = (1..)
@@ -121,7 +121,7 @@ impl Roles {
                         .char_limit(40)
                         .desired_width(160.),
                 );
-                if ui.button("Save name").clicked() {
+                if ui.button(loc("Save name")).clicked() {
                     push(
                         commands,
                         RoleEdit::Rename {

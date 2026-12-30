@@ -202,7 +202,6 @@ pub(super) fn velocity(ui: &mut Ui, panel: &Panel<'_>) {
     } else {
         Vec::new()
     };
-
     let mut t_curve = [0.0; VELOCITY_SAMPLES];
     let mut t_top = [0.0; VELOCITY_SAMPLES];
     let mut t_bot = [0.0; VELOCITY_SAMPLES];
@@ -285,7 +284,7 @@ pub(super) fn velocity(ui: &mut Ui, panel: &Panel<'_>) {
             .request_repaint_after(std::time::Duration::from_millis(16));
     }
 
-    ui.label("Transfer · input → output velocity");
+    ui.label(crate::settings::loc("Transfer · input → output velocity"));
     let (well, painter) = plot(ui, if panel.mini { 78.0 } else { 128.0 }, Sense::hover());
     let r = well.rect.shrink(4.0);
     grid(&painter, r, 4, 4, line);
@@ -440,7 +439,7 @@ pub(super) fn length(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
     let text_ink = ui.visuals().text_color();
     let weak_ink = ui.visuals().weak_text_color();
     let bypassed = panel.card.value["bypassed"].as_bool().unwrap_or(false);
-    ui.label("Gate · input / output");
+    ui.label(crate::settings::loc("Gate · input / output"));
     let (well, painter) = plot(ui, if panel.mini { 70.0 } else { 115.0 }, Sense::hover());
     let full = well
         .rect
@@ -614,7 +613,7 @@ pub(super) fn length(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
             panel.scope[5]
         ));
     } else {
-        ui.label("Gate preview");
+        ui.label(crate::settings::loc("Gate preview"));
     }
 }
 
@@ -653,7 +652,7 @@ pub(super) fn random(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) -> i32 {
             panel.scope[12]
         )
     } else {
-        "Random output preview · waiting for MIDI".to_owned()
+        crate::settings::loc("Random output preview · waiting for MIDI").to_owned()
     };
     if panel.on(9) {
         let tr = crate::settings::Translation::shared(ui.ctx());

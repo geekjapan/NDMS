@@ -112,7 +112,10 @@ impl Panel<'_> {
         if sustained > 0 {
             ui.small(format!("{sustained} held by pedal"));
         } else if active > held {
-            ui.small(format!("{} ringing out", active - held));
+            ui.small(crate::settings::loc_format(
+                "{0} ringing out",
+                &[&(active - held).to_string()],
+            ));
         }
     }
 }

@@ -593,16 +593,10 @@ fn remap_in_place(
             Ok(true)
         })?;
         if owner == edited {
-            if drum_host_index(host).is_none() {
-                keep_links(bus, "automation", |item| {
-                    if let Some(chain) = option_index(item, "chain")?
-                        && int(item, "deviceIndex", -1)? == host
-                    {
-                        return change_index(item, "chain", chain, map);
-                    }
-                    Ok(true)
-                })?;
-            }
+            keep_links(bus, "automation", |item| {
+                let path = (int(item, "deviceIndex", -1)?, option_index(item, "chain")?);
+                remap_rack_path(item, path, ("deviceIndex", "chain"), host, map)
+            })?;
             keep_links(bus, "nestedCcRoutes", |item| {
                 let route = cc_route(item)?;
                 if route.host == host && !change_index(item, "chain", route.chain, map)? {
@@ -861,20 +855,16 @@ fn remap_children_in_place(
         }
         let bus = get_bus_mut(manifest, owner)?;
         if owner == edited {
-            if drum_host_index(host).is_none() {
-                keep_links(bus, "automation", |item| {
-                    if let Some(lane_chain) = option_index(item, "chain")?
-                        && lane_chain == chain
-                        && int(item, "deviceIndex", -1)? == host
-                    {
-                        let slot = int(item, "slot", 0)?;
-                        return remap_child_slot(
-                            item, "chain", "slot", slot, is_midi, map, transfer,
-                        );
-                    }
-                    Ok(true)
-                })?;
-            }
+            keep_links(bus, "automation", |item| {
+                if let Some(lane_chain) = option_index(item, "chain")?
+                    && lane_chain == chain
+                    && int(item, "deviceIndex", -1)? == host
+                {
+                    let slot = int(item, "slot", 0)?;
+                    return remap_child_slot(item, "chain", "slot", slot, is_midi, map, transfer);
+                }
+                Ok(true)
+            })?;
             if !is_midi {
                 keep_links(bus, "nestedSidechains", |item| {
                     let route = sidechain(item)?;

@@ -311,6 +311,7 @@ impl AudioConsolidation {
 
 impl ProjectSession {
     /// Capture an exact arrangement clip and destination for an atomic sample assignment.
+    /// A note in the clip's name becomes the root of a Grain.
     pub fn prepare_clip_sample(
         &self,
         stamp: Stamp,
@@ -322,6 +323,13 @@ impl ProjectSession {
         let project_only = matches!(target, PreparedSampleTarget::RackSamplerPopup { .. });
         let position = self.audio_clip_position(clip, project_only)?;
         let document = Arc::clone(&self.current.document);
+        let grain = matches!(
+            target,
+            PreparedSampleTarget::Instrument {
+                kind: SampleInstrumentKind::Grain,
+                ..
+            }
+        );
         let tempo = self.playback_tempo()?;
         let sampler = match &target {
             PreparedSampleTarget::Instrument {
@@ -332,7 +340,23 @@ impl ProjectSession {
                 .zip(self.track_index(*track)),
             _ => None,
         };
-        let assignment = self.prepare_sample_assignment(stamp, target, 60, "Sample 1")?;
+        // The sample is called after its clip, or its track (ArrangementView.LaneControl.cs:937-951).
+        let track = &document.manifest()["tracks"][position.track];
+        let row = if position.session {
+            &track["sessionSlots"][position.index]["audio"]
+        } else {
+            &track["audioClips"][position.index]
+        };
+        let name = [&row["name"], &track["name"]]
+            .into_iter()
+            .filter_map(|name| name.as_str())
+            .map(str::trim)
+            .find(|name| !name.is_empty())
+            .unwrap_or("Clip");
+        let label = target.sample_label();
+        let mut assignment = self
+            .prepare_sample_assignment(stamp, target, 60, &label)?
+            .with_pad_name(crate::PadName::Known(name.to_owned()));
         Ok(move || {
             let ClipMaterial {
                 row,
@@ -349,6 +373,9 @@ impl ProjectSession {
                     geometry,
                     warp.as_ref().map(WarpRequest::total_beats),
                 )?;
+                if grain && let Some(root) = row["name"].as_str().and_then(clip_root) {
+                    assignment.root = root;
+                }
                 let asset = input.clip_sample(&[SampleRegion::Pcm(region)], reversed)?;
                 return assignment.prepare(asset).map(|(preview, _)| preview);
             };
@@ -510,6 +537,10 @@ impl ClipMaterial {
     }
 }
 
+/// Nota names the exported file after the clip and reads that (DeviceInsertService.cs:417).
+fn clip_root(name: &str) -> Option<u8> {
+    ndms_instruments::detect_root(&format!("{name}.wav"))
+}
 // ClipAudioExport applies a proportional crop only when warp is active.
 fn sampler_source_region(
     row: &Value,

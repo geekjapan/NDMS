@@ -286,12 +286,6 @@ impl Startup {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => startup.invalid = true,
             }
-            if !safe
-                && startup.saved != Options::default()
-                && startup.rejected() == Some(startup.saved)
-            {
-                startup.mode = Mode::Recovered;
-            }
         }
         startup
     }
@@ -482,16 +476,14 @@ impl Startup {
 
         eprintln!("Could not initialize the saved graphics settings: {error}");
         crate::daily_log::error("Could not initialize the saved graphics settings");
-        if let Some(file) = self.failure_file() {
-            match write_json(&file, self.saved) {
-                Ok(()) => pending.complete(),
-                Err(error) => eprintln!("Could not save the graphics startup failure: {error}"),
-            }
-        }
-        drop(pending);
         if app_started || self.uses_cpu() {
+            // No frame was drawn. The marker stays, so the next start goes back to Automatic
+            // (GraphicsStartup.cs 62-72).
             return Err(error);
         }
+        // The next method draws in this start, and the next start tries the saved one again
+        // (GraphicsStartup.cs 73-78 and 107).
+        pending.complete();
         #[cfg(windows)]
         if self.saved.rendering == Rendering::Angle {
             // The native ANGLE loop and eframe cannot share winit's event loop.
@@ -510,9 +502,6 @@ impl Startup {
             return;
         };
         let result = Pending::lock(root).and_then(|lock| {
-            if self.rejected() == Some(self.saved) {
-                return Ok((Mode::Recovered, None));
-            }
             let pending = Pending::begin(root, lock, self.saved)?;
             let mode = if pending.is_some() {
                 Mode::Saved
@@ -536,17 +525,6 @@ impl Startup {
         }
     }
 
-    fn failure_file(&self) -> Option<PathBuf> {
-        self.file
-            .as_ref()
-            .map(|file| file.with_file_name("graphics-failed.json"))
-    }
-
-    fn rejected(&self) -> Option<Options> {
-        let bytes = fs::read(self.failure_file()?).ok()?;
-        serde_json::from_slice(&bytes).ok()
-    }
-
     fn save(&self, options: Options) -> io::Result<()> {
         let file = self.file.as_deref().ok_or(io::ErrorKind::NotFound)?;
         let previous = match fs::read(file) {
@@ -556,21 +534,14 @@ impl Startup {
         };
         write_preferences(file, options, previous.as_deref())?;
         let root = file.parent().ok_or(io::ErrorKind::NotFound)?;
-        let records = [
-            root.join(Pending::FILE_NAME),
-            file.with_file_name("graphics-failed.json"),
-        ];
-        if records.iter().any(|record| record.exists())
+        let marker = root.join(Pending::FILE_NAME);
+        if marker.exists()
             && let Ok(_lock) = Pending::lock(root)
+            && Pending::read(&marker).ok().flatten() == Some(options)
+            && let Err(error) = fs::remove_file(marker)
+            && error.kind() != io::ErrorKind::NotFound
         {
-            for record in records {
-                if Pending::read(&record).ok().flatten() == Some(options)
-                    && let Err(error) = fs::remove_file(record)
-                    && error.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(error);
-                }
-            }
+            return Err(error);
         }
         Ok(())
     }
@@ -762,7 +733,14 @@ impl Graphics {
         self.startup.invalid
     }
 
-    pub(super) fn recovery_notice(&self) -> Option<&'static str> {
+    /// The notice for the main window. A method that fell back is told on this page alone
+    /// (MainWindow.Recovery.cs 123-133).
+    pub(super) fn startup_notice(&self) -> Option<&'static str> {
+        self.recovery_notice()
+            .filter(|_| self.startup.mode != Mode::Recovered)
+    }
+
+    fn recovery_notice(&self) -> Option<&'static str> {
         match self.startup.mode {
             Mode::Recovered => Some(RECOVERY_NOTICE),
             Mode::Interrupted => Some(INTERRUPTION_NOTICE),
@@ -864,10 +842,10 @@ impl Graphics {
                 (Rendering::Metal, "Metal"),
                 (Rendering::Egl, "EGL"),
                 (Rendering::Glx, "GLX"),
-                (Rendering::Vulkan, "Vulkan"),
+                (Rendering::Vulkan, "Vulkan (experimental)"),
             ] {
                 if has(method) {
-                    ui.radio_value(&mut options.rendering, method, label);
+                    ui.radio_value(&mut options.rendering, method, tr(label));
                 }
             }
             if cfg!(windows) {
@@ -889,23 +867,8 @@ impl Graphics {
             if adapters.is_none() {
                 ui.small(tr("Checking graphics adapters…"));
             }
-            if cfg!(windows) && adapters.is_some_and(|a| a.can_choose_card) {
-                ui.separator();
-                ui.strong(tr("Graphics card"));
-                ui.add_enabled_ui(options.rendering.allows_card(), |ui| {
-                    ui.radio_value(&mut options.card, Card::Automatic, tr("Automatic"));
-                    ui.radio_value(&mut options.card, Card::PowerSaving, tr("Power saving"));
-                    ui.radio_value(
-                        &mut options.card,
-                        Card::HighPerformance,
-                        tr("High performance"),
-                    );
-                });
-                if !options.rendering.allows_card() {
-                    ui.small(tr(
-                        "Graphics card selection requires Automatic, ANGLE or Direct3D 12.",
-                    ));
-                }
+            if cfg!(windows) {
+                card_choice(ui, options, language);
             }
         });
         ui.separator();
@@ -930,20 +893,8 @@ impl Graphics {
                     Presentation::Immediate,
                     tr("Immediate"),
                 );
-                if cfg!(windows)
-                    && options.rendering != Rendering::Wgl
-                    && (options.rendering != Rendering::Automatic || has(Rendering::Direct3D))
-                {
-                    ui.radio_value(
-                        &mut options.presentation,
-                        Presentation::LowLatency,
-                        tr("Low latency"),
-                    );
-                    ui.radio_value(
-                        &mut options.presentation,
-                        Presentation::Compatibility,
-                        tr("Compatibility"),
-                    );
+                if cfg!(windows) {
+                    windows_presentation(ui, options, language);
                 }
             },
         );
@@ -952,6 +903,42 @@ impl Graphics {
         ));
         ui.separator();
         ui.checkbox(show_fps, tr("Show desktop frame rate"));
+    }
+}
+
+/// Windows always offers the card, whatever it finds (PreferencesWindow.Graphics.cs 77-91).
+fn card_choice(ui: &mut egui::Ui, options: &mut Options, language: Language) {
+    let tr = |text: &'static str| language.text(text);
+    ui.separator();
+    ui.strong(tr("Graphics card"));
+    ui.add_enabled_ui(options.rendering.allows_card(), |ui| {
+        ui.radio_value(&mut options.card, Card::Automatic, tr("Automatic"));
+        ui.radio_value(&mut options.card, Card::PowerSaving, tr("Power saving"));
+        ui.radio_value(
+            &mut options.card,
+            Card::HighPerformance,
+            tr("High performance"),
+        );
+    });
+    if !options.rendering.allows_card() {
+        ui.small(tr(
+            "Graphics card selection requires Automatic, ANGLE or Direct3D 12.",
+        ));
+    }
+}
+
+/// Windows offers both for every rendering method (PreferencesWindow.Graphics.cs 93-109).
+fn windows_presentation(ui: &mut egui::Ui, options: &mut Options, language: Language) {
+    let tr = |text: &'static str| language.text(text);
+    let presentation = &mut options.presentation;
+    ui.radio_value(presentation, Presentation::LowLatency, tr("Low latency"));
+    ui.radio_value(
+        presentation,
+        Presentation::Compatibility,
+        tr("Compatibility"),
+    );
+    if options.rendering == Rendering::Wgl {
+        ui.small(tr("With OpenGL, both use vertical sync."));
     }
 }
 
@@ -1150,9 +1137,12 @@ mod tests {
         );
         assert_eq!(fs::read(file).unwrap(), saved);
         assert!(!root.path().join(Pending::FILE_NAME).exists());
+        // GraphicsStartup.cs 73-78: the next start begins with the saved method again.
         assert_eq!(
-            Startup::load(Some(root.path()), false).effective(),
-            Options::default()
+            Startup::load(Some(root.path()), false)
+                .effective()
+                .rendering,
+            Rendering::Vulkan
         );
     }
 
@@ -1185,12 +1175,11 @@ mod tests {
         assert!(!settings_nodes(&without_adapters).any(|(_, node)| {
             matches!(
                 node.label(),
-                Some("EGL" | "GLX" | "Vulkan" | "Metal" | "Graphics card")
-            )
+                Some("EGL" | "GLX" | "Metal" | "Graphics card")
+            ) || node.label().is_some_and(|label| label.contains("Vulkan"))
         }));
         settings.graphics.adapters = Probe::Ready(adapters::Adapters {
             methods: vec![Rendering::Egl, Rendering::Glx, Rendering::Vulkan],
-            ..Default::default()
         });
         let view = settings_frame(&ctx, &mut settings, vec![]);
         assert!(settings_nodes(&view).any(|(_, node)| node.label() == Some("GLX")));
@@ -1199,7 +1188,8 @@ mod tests {
         assert!(!root.path().join("graphics.json").exists());
         settings.open_graphics();
         let view = settings_frame(&ctx, &mut settings, vec![]);
-        let view = settings_click(&ctx, &mut settings, &view, "Vulkan");
+        // en.json 6550 and PreferencesWindow.Graphics.cs 182
+        let view = settings_click(&ctx, &mut settings, &view, "Vulkan (experimental)");
         settings_click(&ctx, &mut settings, &view, "Apply and restart");
         assert_eq!(
             settings.take_settings_restart(),
@@ -1211,6 +1201,45 @@ mod tests {
             native(&settings.graphics.startup).renderer,
             eframe::Renderer::Glow
         );
+    }
+
+    #[test]
+    fn f2119_windows_offers_the_card_and_both_presentations_for_every_method() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install_offscreen(&ctx, false);
+        for rendering in [
+            Rendering::Automatic,
+            Rendering::Angle,
+            Rendering::Direct3D,
+            Rendering::Vulkan,
+            Rendering::Wgl,
+        ] {
+            let mut options = Options {
+                rendering,
+                card: Card::PowerSaving,
+                presentation: Presentation::LowLatency,
+            };
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    card_choice(ui, &mut options, Language::English);
+                    windows_presentation(ui, &mut options, Language::English);
+                });
+            });
+            let find = |label: &str| {
+                let (_, node) = settings_nodes(&output)
+                    .find(|(_, node)| node.label() == Some(label))
+                    .unwrap_or_else(|| panic!("{rendering:?}: {label}"));
+                (node.is_disabled(), node.toggled())
+            };
+            let on = Some(egui::accesskit::Toggled::True);
+            let off = Some(egui::accesskit::Toggled::False);
+            let card_off = matches!(rendering, Rendering::Vulkan | Rendering::Wgl);
+            assert_eq!(find("Power saving"), (card_off, on), "{rendering:?}");
+            assert_eq!(find("High performance"), (card_off, off), "{rendering:?}");
+            assert_eq!(find("Low latency"), (false, on), "{rendering:?}");
+            assert_eq!(find("Compatibility"), (false, off), "{rendering:?}");
+        }
     }
 
     #[test]
@@ -1269,25 +1298,26 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("graphics.json");
         fs::write(&file, br#""immediate""#).unwrap();
-        let mut presentations = Vec::new();
-        Startup::load(Some(root.path()), false)
-            .launch(|attempt, app_started| {
-                presentations.push(native(&attempt).vsync);
-                if native(&attempt).vsync {
-                    *app_started = true;
-                    Ok(())
-                } else {
-                    Err(rejected_open_gl())
-                }
-            })
-            .unwrap();
-        assert_eq!(presentations, [false, true]);
-        assert_eq!(fs::read(&file).unwrap(), br#""immediate""#);
-        assert!(native(&Startup::load(Some(root.path()), false)).vsync);
-
-        assert!(!root.path().join("graphics-start.pending").exists());
-        let receipt = root.path().join("graphics-failed.json");
-        let recorded_failure = fs::read(&receipt).unwrap();
+        let mut fallen_back = None;
+        // GraphicsStartup.cs 73-78 and 107: every start tries the saved method first.
+        for _ in 0..2 {
+            let mut presentations = Vec::new();
+            Startup::load(Some(root.path()), false)
+                .launch(|attempt, app_started| {
+                    presentations.push(native(&attempt).vsync);
+                    if native(&attempt).vsync {
+                        *app_started = true;
+                        fallen_back = Some(attempt);
+                        Ok(())
+                    } else {
+                        Err(rejected_open_gl())
+                    }
+                })
+                .unwrap();
+            assert_eq!(presentations, [false, true]);
+            assert_eq!(fs::read(&file).unwrap(), br#""immediate""#);
+            assert!(!root.path().join("graphics-start.pending").exists());
+        }
         let mut attempts = 0;
         assert!(
             Startup::load(Some(root.path()), true)
@@ -1299,14 +1329,14 @@ mod tests {
                 .is_err()
         );
         assert_eq!(attempts, 1);
-        assert_eq!(fs::read(&receipt).unwrap(), recorded_failure);
 
         let ctx = Context::default();
         ctx.enable_accesskit();
         crate::theme::install_offscreen(&ctx, false);
         let mut settings = Settings::default();
-        settings.graphics.startup = Startup::load(Some(root.path()), false);
+        settings.graphics.startup = fallen_back.unwrap();
         settings.current.graphics_options = settings.graphics.startup.saved;
+        assert_eq!(settings.graphics_recovery_notice(), None);
         settings.open_graphics();
         let view = settings_frame(&ctx, &mut settings, vec![]);
         assert!(
@@ -1344,8 +1374,22 @@ mod tests {
             .unwrap_err();
         assert_eq!(attempts, [(Rendering::Software, false)]);
         assert_eq!(fs::read(file).unwrap(), saved);
-        let next = Startup::load(Some(root.path()), false);
-        assert_eq!(next.effective(), Options::default());
+        next_start_is_automatic(root.path());
+    }
+
+    /// GraphicsStartup.cs 62-72: no frame was drawn, so the next start is Automatic.
+    fn next_start_is_automatic(root: &Path) {
+        let mut modes = Vec::new();
+        Startup::load(Some(root), false)
+            .launch(|attempt, _| {
+                modes.push((attempt.mode, attempt.effective()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(modes, [(Mode::Interrupted, Options::default())]);
+        assert!(!root.join(Pending::FILE_NAME).exists());
+        let next = Startup::load(Some(root), false);
+        assert_eq!((next.saved, next.mode), (Options::default(), Mode::Saved));
     }
 
     #[test]
@@ -1658,8 +1702,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(attempts, 1);
-        assert_eq!(Startup::load(Some(path), false).mode, Mode::Recovered);
-        assert!(!path.join("graphics-start.pending").exists());
+        next_start_is_automatic(path);
     }
 
     fn settings_frame(ctx: &Context, settings: &mut Settings, events: Vec<Event>) -> FullOutput {

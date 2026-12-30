@@ -359,6 +359,12 @@ fn f2254_plugin_presets_apply_only_under_the_current_matching_approval() {
 
     server.set_plugin_catalog(current, approved(EFFECT, SYNTH), full);
     owner(&mut server, &mut session, |client| {
+        // 0 is the Master here (masterTrackId), and Nota's FindById accepts its Master
+        // (TrackCollection.cs:54-58). Missing or unknown ids name no track (PresetStore.cs:20).
+        assert_eq!(
+            result(&apply(client, &paths[0], json!(-1), &json!(stamp))),
+            "Select a track first."
+        );
         for nowhere in [json!(null), json!(9999)] {
             let refused = apply(client, &paths[0], nowhere, &json!(stamp));
             assert_ne!(refused["result"]["content"][0]["text"], "\"\"", "{refused}");
@@ -617,4 +623,142 @@ fn factory_presets_and_their_state_reach_the_master_effects() {
 
 fn read_state(document: &ProjectDocument, reference: &str) -> Vec<u8> {
     std::fs::read(document.resolve_bundle_file(reference).unwrap()).unwrap()
+}
+
+#[test]
+fn f2254_presets_apply_to_master_and_an_omitted_target_selects_no_track() {
+    use ndms_mcp::{ApprovedPlugin, PluginPermissions};
+    use ndms_session::{PluginId, TrackId};
+
+    const EFFECT: PluginId = PluginId::Vst2(0x2345);
+    let hosted = UserPreset::plugin(
+        "Quiet effect".into(),
+        DeviceKind::Audio,
+        EFFECT,
+        vec![0, 7, 255].into(),
+    )
+    .unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("library,devices,plugins").unwrap())
+            .unwrap();
+    server.set_user_presets(Some(&[hosted]));
+    let approve = |server: &mut McpServer, session: &ProjectSession| {
+        let plugin = ApprovedPlugin::new(EFFECT, "Fixture FX".into(), false, 1).unwrap();
+        let permissions = PluginPermissions {
+            edit_project: true,
+            saved_state: true,
+            editors: false,
+        };
+        server.set_plugin_catalog(session.stamp().generation, Some(vec![plugin]), permissions);
+    };
+    let original = session.document().manifest().clone();
+    owner(&mut server, &mut session, |client| {
+        let call = |tool, args| result(&client.tool(tool, args, None));
+        let listing = call("list_factory_presets", json!({}));
+        let presets = listing.as_array().unwrap();
+        let find = |kind: i32, midi: bool| {
+            let preset = presets.iter().find(|preset| {
+                preset["builtinKind"] == kind
+                    && preset["isInstrument"] == false
+                    && preset["isMidiEffect"] == midi
+            });
+            preset.unwrap()["id"].clone()
+        };
+        let (gain, midi) = (find(4, false), find(1, true));
+        let stamp = recent(&client.tool("get_overview", json!({}), None)).clone();
+        for (tool, args, warning) in [
+            // PresetTools.cs:49-50.
+            (
+                "apply_factory_preset",
+                json!({"id":gain}),
+                "Select a track first.",
+            ),
+            (
+                "apply_factory_preset",
+                json!({"id":gain,"targetTrackId":-1}),
+                "Select a track first.",
+            ),
+            (
+                "apply_factory_preset",
+                json!({"id":gain,"targetTrackId":999}),
+                "Select a track first.",
+            ),
+            // PresetTools.cs:58.
+            (
+                "apply_factory_preset_in_place",
+                json!({"id":gain,"trackId":999,"deviceIndex":0}),
+                "Track not found.",
+            ),
+            (
+                "apply_factory_preset_in_place",
+                json!({"id":gain,"trackId":0,"deviceIndex":0}),
+                "device not found",
+            ),
+        ] {
+            let refused = client.tool(tool, args, None);
+            assert!(
+                result(&refused).as_str().unwrap().contains(warning),
+                "{refused}"
+            );
+            assert_eq!(recent(&refused), &stamp);
+        }
+        let refused = client.tool(
+            "apply_factory_preset",
+            json!({"id":midi,"targetTrackId":0}),
+            None,
+        );
+        assert!(
+            result(&refused).as_str().unwrap().contains("audio effects"),
+            "{refused}"
+        );
+        let path = call("list_user_presets", json!({}))[0]["path"].clone();
+        let refused = client.tool(
+            "apply_user_preset",
+            json!({"path":path,"targetTrackId":0}),
+            None,
+        );
+        assert!(
+            result(&refused)
+                .as_str()
+                .unwrap()
+                .contains("has not shared"),
+            "{refused}"
+        );
+        assert_eq!(recent(&refused), &stamp);
+
+        let state = || call("read_preset_state", json!({"trackId":0,"deviceIndex":0}));
+        let untagged = json!({"id":"","name":"","modified":false});
+        assert_eq!(
+            call("apply_factory_preset", json!({"id":gain,"targetTrackId":0})),
+            ""
+        );
+        assert_eq!(
+            call("list_devices", json!({"trackId":0}))[0]["builtinKind"],
+            4
+        );
+        assert_eq!(state(), untagged);
+        let args = json!({"id":gain,"trackId":0,"deviceIndex":0});
+        assert_eq!(call("apply_factory_preset_in_place", args), "");
+        assert_eq!(
+            (&state()["id"], &state()["modified"]),
+            (&gain, &json!(false))
+        );
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(state(), untagged);
+    });
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+
+    approve(&mut server, &session);
+    owner(&mut server, &mut session, |client| {
+        let path = result(&client.tool("list_user_presets", json!({}), None))[0]["path"].clone();
+        let args = json!({"path":path,"targetTrackId":0});
+        assert_eq!(result(&client.tool("apply_user_preset", args, None)), "");
+    });
+    let device = session.master_audio_device_id(0).unwrap();
+    let (slot, node) = session
+        .hosted_device(TrackId::MASTER, device, EFFECT)
+        .unwrap();
+    assert_eq!((slot, &node["bypassed"]), (Some(0), &json!(true)));
 }

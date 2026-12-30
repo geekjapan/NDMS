@@ -423,6 +423,14 @@ impl<'a> Candidate<'a> {
                 kind,
                 name,
             } => self.create_track_with_id(*kind, name, Some(reservation.id()))?,
+            CreateReservedEmptyInstrumentTrack { reservation } => {
+                let id = reservation.id();
+                let name = TrackKind::DEFAULT_INSTRUMENT_NAME;
+                self.create_track_with_id(TrackKind::Instrument, name, Some(id))?;
+                let track = self.track_index(id)?;
+                self.tracks_mut()?[track]["instrument"] = json!({ "kind": -2 });
+                self.ids.0[track].instrument = None;
+            }
             CreateReservedInstrumentTrack { reservation, kind } => {
                 if !DeviceKind::supports_builtin_instrument(*kind) {
                     return Err(SessionError::InvalidEdit("instrument kind is unavailable"));
@@ -541,6 +549,24 @@ impl<'a> Candidate<'a> {
                 self.insert_clip(track, ClipKind::Midi, json!({
                     "startBeat": start_beat, "lengthBeats": length_beats, "active": true, "notes": []
                 }))?;
+            }
+            CreateNamedMidiClip {
+                track,
+                start_beat,
+                length_beats,
+                name,
+            } => {
+                validate_span(*start_beat, *length_beats)?;
+                validate_name(name)?;
+                let track = self.track_index(*track)?;
+                self.insert_clip(
+                    track,
+                    ClipKind::Midi,
+                    json!({
+                        "startBeat": start_beat, "lengthBeats": length_beats, "active": true,
+                        "name": name, "notes": []
+                    }),
+                )?;
             }
             CreateAudioClip {
                 track,
@@ -990,6 +1016,7 @@ impl<'a> Candidate<'a> {
             | MoveMasterDeviceCard { .. }
             | MoveDeviceToTrack { .. }
             | TransferDeviceCard { .. }
+            | TransferApprovedDevice { .. }
             | PasteDeviceClipboard { .. }
             | RemoveDevice { .. }
             | ApplyDevicePreset { .. }
@@ -1022,6 +1049,12 @@ impl<'a> Candidate<'a> {
                 index,
                 points,
             } => crate::curves::replace_automation(self, *target, *index, points)?,
+            ReplaceLanePoints {
+                track,
+                index,
+                expected,
+                points,
+            } => crate::curves::replace_lane_points(self, *track, *index, *expected, points)?,
             SetAutomationPoint {
                 target,
                 beat,
@@ -1099,15 +1132,21 @@ impl<'a> Candidate<'a> {
                 midi,
                 instrument,
                 effects,
+                approved,
             } => {
-                self.group_devices(*track, *midi, *instrument, *effects, Scope::Builtins)?;
+                let permits = Scope::listed(approved);
+                let scope = Scope::of(approved, &permits);
+                self.group_devices(*track, *midi, *instrument, *effects, scope)?;
             }
             UngroupRack {
                 track,
                 family,
                 index,
+                approved,
             } => {
-                self.ungroup_rack(*track, *family, *index, Scope::Builtins)?;
+                let permits = Scope::listed(approved);
+                let scope = Scope::of(approved, &permits);
+                self.ungroup_rack(*track, *family, *index, scope)?;
             }
             EditInsertRack {
                 track,

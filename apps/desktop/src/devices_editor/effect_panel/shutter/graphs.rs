@@ -2,6 +2,7 @@
 // Adapted from Nota ShutterViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, FontId, Painter, Pos2, Rect, Shape, Stroke, Ui};
 
 use super::{
@@ -42,7 +43,7 @@ pub(super) fn signal_actions(ui: &mut Ui, panel: &mut Panel<'_>, freeze_id: egui
             live || frozen,
             egui::Button::new(if frozen { "Frozen" } else { "Live" }),
         )
-        .on_hover_text("Freeze or resume the Signal graph")
+        .on_hover_text(loc("Freeze or resume the Signal graph"))
         .clicked()
     {
         ui.data_mut(|d| {
@@ -60,11 +61,11 @@ pub(super) fn signal_actions(ui: &mut Ui, panel: &mut Panel<'_>, freeze_id: egui
             .width(ui.available_width().min(78.0))
             .truncate()
             .show_index(ui, &mut selected, WINDOW_NAMES.len(), |i| WINDOW_NAMES[i])
-            .on_hover_text("Signal history window");
+            .on_hover_text(loc("Signal history window"));
         if selected != index {
             panel.device_action(1, selected as i32, 0.0);
         }
-        if ui.button("Reset meters").clicked() {
+        if ui.button(loc("Reset meters")).clicked() {
             panel.device_action(0, 0, 0.0);
         }
     }
@@ -249,7 +250,7 @@ fn db(value: f32) -> String {
 pub(super) fn meters(ui: &mut Ui, panel: &Panel<'_>) {
     let scope = panel.scope;
     let Some(data) = scope.get(..19).filter(|data| data[10] > 0.0) else {
-        ui.label("Detector idle");
+        ui.label(loc("Detector idle"));
         return;
     };
     let duck = panel.value(MODE) >= 0.5;

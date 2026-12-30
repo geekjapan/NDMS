@@ -229,7 +229,7 @@ fn f0317_right_click_modulates_edits_and_removes_on_track_and_master() {
             .is_empty()
     );
     graph.frame(&session, vec![]);
-    right_click(&mut graph, &session, "Cutoff");
+    right_click(&mut graph, &session, "Filter 1 Freq");
     assert!(!graph.has("Modulate with LFO 1"));
     assert!(!graph.has("Modulate from a parameter…"));
 

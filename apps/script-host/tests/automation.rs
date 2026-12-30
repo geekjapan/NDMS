@@ -494,3 +494,119 @@ fn script_reenables_only_selected_builtin_automation_at_commit() {
         assert!(!session.can_undo());
     }
 }
+
+/// CatalogBridge.cs gives scripts the MCP tools, which go by the lane index alone:
+/// AutomationTools.cs:38-62 and 116-117.
+#[test]
+fn f2215_scripts_read_write_and_remove_lanes_of_devices_in_racks() {
+    use ndms_session::rack_layout::{Chain, Child, RackKind, RackState};
+
+    let child = |kind| Child {
+        kind,
+        ..Child::default()
+    };
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: child(0),
+        midi: vec![child(2)],
+        effects: vec![
+            child(4),
+            Child {
+                plugin_id: "77".into(),
+                bypassed: true,
+                ..child(-1)
+            },
+        ],
+        ..Chain::default()
+    });
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    let points = json!([{"beat":1.0,"value":0.5,"curve":0.0}]);
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":3,"state":state},"automation":[
+        {"target":4,"deviceIndex":-1,"chain":0,"slot":-1000,"paramIndex":2,"points":points},
+        {"target":3,"deviceIndex":-1,"chain":0,"slot":1,"paramIndex":-1,"pluginParamId":"41","points":points},
+        {"target":3,"deviceIndex":-1,"chain":0,"slot":-1,"paramIndex":-1,"pluginParamId":"cutoff","points":points},
+        {"target":2,"deviceIndex":-1,"chain":0,"slot":0,"paramIndex":0,"suppressRead":true,"points":points},
+        {"target":2,"deviceIndex":-1,"chain":0,"slot":0,"paramIndex":0,"points":[]},
+        {"target":0,"points":[]}
+    ]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let host = host();
+    let cancel = Cancellation::default();
+    let staged = stage(
+        &host,
+        &session,
+        r#"
+        tool({can:"destroy",run() {
+            const trackId=nota.get_overview().tracks[0].id;
+            const list=()=>nota.list_automation({trackId})
+                .map(r=>[r.index,r.target,r.deviceIndex,r.paramIndex,r.pointCount]);
+            const read=laneIndex=>nota.get_automation_points({trackId,laneIndex});
+            const denied=[1,3].every(laneIndex=>{ try { read(laneIndex); return false; } catch { return true; } });
+            const first=list(), saved=read(2);
+            nota.set_automation_points({trackId,laneIndex:2,points:[
+                {beat:4,value:1,curve:0},{beat:0,value:0,curve:0},
+                {beat:2,value:0.25,curve:0},{beat:2,value:0.75,curve:0}
+            ]});
+            const written=read(2);
+            nota.remove_automation_lane({trackId,laneIndex:0});
+            return {denied,first,saved,written,last:list()};
+        }})
+    "#,
+        &cancel,
+    )
+    .unwrap();
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    let written = json!([
+        {"beat":0,"value":0,"curve":0},{"beat":2,"value":0.25,"curve":0},
+        {"beat":2,"value":0.75,"curve":0},{"beat":4,"value":1,"curve":0}
+    ]);
+    assert_eq!(
+        result.result,
+        json!({
+            "denied":true,
+            "first":[[0,"midi_param",-1,2,1],[2,"plugin_param",-1,-1,1],
+                     [4,"device_param",-1,0,0],[5,"volume",-1,-1,0]],
+            "saved":[{"beat":1,"value":0.5,"curve":0}],
+            "written":written,
+            "last":[[1,"plugin_param",-1,-1,4],[3,"device_param",-1,0,0],[4,"volume",-1,-1,0]],
+        })
+    );
+    let mut expected = before["tracks"][0]["automation"]
+        .as_array()
+        .unwrap()
+        .clone();
+    expected.remove(0);
+    expected[1]["points"] = json!([
+        {"beat":0.0,"value":0.0,"curve":0.0},{"beat":2.0,"value":0.25,"curve":0.0},
+        {"beat":2.0,"value":0.75,"curve":0.0},{"beat":4.0,"value":1.0,"curve":0.0}
+    ]);
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"],
+        json!(expected)
+    );
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+
+    for bad in [
+        "nota.set_automation_points({trackId,laneIndex:0,points:[{beat:0,value:99,curve:0}]})",
+        "nota.set_automation_points({trackId,laneIndex:1,points:[]})",
+        "nota.remove_automation_lane({trackId,laneIndex:1})",
+        "nota.set_automation_points({trackId,laneIndex:3,points:[]})",
+        "nota.remove_automation_lane({trackId,laneIndex:3})",
+    ] {
+        let source = format!(
+            r#"tool({{can:"destroy",run() {{
+                const trackId=nota.get_overview().tracks[0].id;
+                try {{ {bad}; }} catch {{}}
+            }}}})"#
+        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
+    }
+}

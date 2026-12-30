@@ -195,13 +195,13 @@ fn layers(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>, status: egui::Id
     if panel.observer.is_none() {
         transport::show(ui, panel, stored, false);
         let Some(saved) = stored.saved else {
-            ui.weak("No recorded layers");
+            ui.weak(crate::settings::loc("No recorded layers"));
             return;
         };
         match saved::preview(ui, panel, saved) {
             saved::Preview::Ready(loop_) => {
                 if loop_.layers.is_empty() {
-                    ui.weak("No recorded layers");
+                    ui.weak(crate::settings::loc("No recorded layers"));
                     return;
                 }
                 if ui.button(crate::settings::loc("Clear")).clicked() {
@@ -227,23 +227,23 @@ fn layers(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>, status: egui::Id
                 }
             }
             saved::Preview::Loading => {
-                ui.weak("Reading saved waveforms…");
+                ui.weak(crate::settings::loc("Reading saved waveforms…"));
             }
             saved::Preview::Unavailable => {
-                ui.weak("Saved waveforms unavailable");
+                ui.weak(crate::settings::loc("Saved waveforms unavailable"));
             }
         }
         return;
     }
 
     let Some(scope) = panel.scope.get(..35) else {
-        ui.weak("Waiting for Strata");
+        ui.weak(crate::settings::loc("Waiting for Strata"));
         return;
     };
     let count = (scope[3] as usize).min(LAYERS);
     transport::show(ui, panel, stored, false);
     if count == 0 {
-        ui.weak("No recorded layers");
+        ui.weak(crate::settings::loc("No recorded layers"));
         return;
     }
 
@@ -285,7 +285,10 @@ fn layers(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>, status: egui::Id
 }
 
 fn export_loop(ui: &mut Ui, panel: &mut Panel<'_>, source: Source<'_>, status: egui::Id) {
-    if ui.button("Export loop as WAV").clicked() {
+    if ui
+        .button(crate::settings::loc("Export loop as WAV"))
+        .clicked()
+    {
         if let Some(prepare) = saved::prepare_mix(panel, source) {
             ui.data_mut(|d| d.remove::<(Stamp, &'static str)>(status));
             panel.export_wave_prepared("Nota Strata loop.wav", prepare);
@@ -313,8 +316,14 @@ fn draw_layer(
     ui.push_id(("strata-layer", index), |ui| {
         let heading = ui.horizontal_wrapped(|ui| {
             let label = ui.add(
-                egui::Label::new(RichText::new(format!("Layer {}", index + 1)).strong())
-                    .sense(Sense::click()),
+                egui::Label::new(
+                    RichText::new(crate::settings::loc_format(
+                        "Layer {0}",
+                        &[&(index + 1).to_string()],
+                    ))
+                    .strong(),
+                )
+                .sense(Sense::click()),
             );
             // StrataDeviceBody.cs:556
             let state = if layer.recording {

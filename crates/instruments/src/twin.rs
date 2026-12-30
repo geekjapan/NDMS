@@ -1615,7 +1615,6 @@ impl VoiceEngine for Twin {
     fn reset(&mut self) {
         self.silence();
         self.sequence.reset();
-        self.mod_wheel = 0.0;
         self.initialized = false;
     }
 

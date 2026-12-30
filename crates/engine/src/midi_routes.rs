@@ -178,7 +178,7 @@ impl MidiRoutes {
                 owners.pedals.extend(
                     old.pedals
                         .iter()
-                        .filter(|(source, _)| inputs.contains(source))
+                        .filter(|pedal| inputs.contains(&pedal.source))
                         .copied(),
                 );
             }
@@ -527,13 +527,36 @@ impl RoutedNote {
     }
 }
 
+/// Whole pedals keep their MIDI form.
+fn pedal_event(controller: u8, value: f32) -> MidiEventKind {
+    match value {
+        0.0 => MidiEventKind::ControlChange {
+            controller,
+            value: 0,
+        },
+        1.0 => MidiEventKind::ControlChange {
+            controller,
+            value: 127,
+        },
+        _ => MidiEventKind::controller(controller, value),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pedal {
+    source: usize,
+    controller: u8,
+    value: f32,
+}
+
 struct NoteOwners {
     opening: Vec<MidiEvent>,
     disconnected_pitches: u128,
     disconnected_dimensions: [u8; 128],
     published: [[Option<usize>; 3]; 128],
     held: Vec<RoutedNote>,
-    pedals: Vec<(usize, u8)>,
+    /// What each source last did with each pedal, the latest move at the end.
+    pedals: Vec<Pedal>,
     next: u64,
     external: bool,
     wire_note_releases: bool,
@@ -662,24 +685,26 @@ impl NoteOwners {
                 value,
                 ..
             } => {
-                let owner = (source, controller);
-                let prior = self.pedals.iter().position(|held| *held == owner);
-                if value >= 0.5 {
-                    if prior.is_some() {
-                        return !self.external || push_bounded(merged, event);
-                    }
-                    let already_held = self.pedals.iter().any(|&(_, cc)| cc == controller);
-                    if !push_bounded(&mut self.pedals, owner) {
-                        return false;
-                    }
-                    (!self.external && already_held) || push_bounded(merged, event)
-                } else {
-                    if let Some(index) = prior {
-                        self.pedals.swap_remove(index);
-                    }
-                    (!self.external && self.pedals.iter().any(|&(_, cc)| cc == controller))
-                        || push_bounded(merged, event)
+                let before = self.pedal(controller);
+                (self.pedals)
+                    .retain(|pedal| (pedal.source, pedal.controller) != (source, controller));
+                let pedal = Pedal {
+                    source,
+                    controller,
+                    value,
+                };
+                if !push_bounded(&mut self.pedals, pedal) {
+                    return false;
                 }
+                if self.external {
+                    return push_bounded(merged, event);
+                }
+                let next = self.pedal(controller);
+                if next >= 0.5 && next == before {
+                    return true;
+                }
+                event.kind = pedal_event(controller, next);
+                push_bounded(merged, event)
             }
             MidiEventKind::AllNotesOff => {
                 let mut pitches = [false; 128];
@@ -697,22 +722,24 @@ impl NoteOwners {
                     self.held.retain(|note| note.held);
                 }
                 for controller in [64, 66, 67] {
-                    let Some(index) = self
-                        .pedals
-                        .iter()
-                        .position(|owner| *owner == (source, controller))
+                    let before = self.pedal(controller);
+                    let Some(index) = (self.pedals.iter())
+                        .position(|pedal| (pedal.source, pedal.controller) == (source, controller))
                     else {
                         continue;
                     };
-                    self.pedals.swap_remove(index);
-                    if (self.external || !self.pedals.iter().any(|&(_, cc)| cc == controller))
+                    let left = self.pedals.remove(index).value;
+                    let next = self.pedal(controller);
+                    let release = if self.external {
+                        (left >= 0.5).then_some(0.0)
+                    } else {
+                        (next != before).then_some(next)
+                    };
+                    if let Some(value) = release
                         && !push_bounded(
                             merged,
                             MidiEvent {
-                                kind: MidiEventKind::ControlChange {
-                                    controller,
-                                    value: 0,
-                                },
+                                kind: pedal_event(controller, value),
                                 ..event
                             },
                         )
@@ -771,6 +798,17 @@ impl NoteOwners {
                 true
             }
             _ => push_bounded(merged, event),
+        }
+    }
+
+    /// What the receiver hears of a pedal. Any source holds the sustain down, and the last move
+    /// decides the others (MidiFanIn.h:212-223).
+    fn pedal(&self, controller: u8) -> f32 {
+        let mut moves = (self.pedals.iter()).filter(|pedal| pedal.controller == controller);
+        if controller == 64 {
+            f32::from(u8::from(moves.any(|pedal| pedal.value >= 0.5)))
+        } else {
+            moves.next_back().map_or(0.0, |pedal| pedal.value)
         }
     }
 
@@ -912,6 +950,46 @@ mod tests {
                 value: 0
             }
         );
+    }
+
+    /// MidiFanIn.h:212-262.
+    #[test]
+    fn soft_and_sostenuto_follow_the_last_move_and_sustain_every_source() {
+        let heard = |controller, moves: &[(usize, Option<f32>)]| {
+            let mut owners = NoteOwners::new(8, 3).unwrap();
+            let mut merged = Vec::with_capacity(16);
+            for &(source, value) in moves {
+                let kind = value.map_or(MidiEventKind::AllNotesOff, |value| {
+                    MidiEventKind::controller(controller, value)
+                });
+                let event = MidiEvent {
+                    frame_offset: 0,
+                    track: source,
+                    role: 0,
+                    channel: 0,
+                    kind,
+                };
+                assert!(owners.apply(source, event, None, &mut merged));
+            }
+            let value = |event: &MidiEvent| match event.kind.with_normalized_controller() {
+                MidiEventKind::Controller { value, .. } => value,
+                kind => panic!("{kind:?}"),
+            };
+            merged.iter().map(value).collect::<Vec<_>>()
+        };
+        let (down, up, panic) = (Some(1.0), Some(0.0), None);
+        let crossed = [(0, down), (1, down), (0, up), (1, up)];
+        assert_eq!(heard(64, &crossed), [1.0, 0.0]);
+        // Half a pedal is a whole one once tracks are merged.
+        assert_eq!(heard(64, &[(0, Some(0.75)), (1, Some(0.25))]), [1.0]);
+        for controller in [66, 67] {
+            assert_eq!(heard(controller, &crossed[..3]), [1.0, 0.0]);
+            let halves = [(0, Some(0.75)), (1, Some(0.6))];
+            assert_eq!(heard(controller, &halves), [0.75, 0.6]);
+            // A source that goes leaves the last move of the others.
+            let gone = [(0, Some(0.75)), (1, down), (1, panic)];
+            assert_eq!(heard(controller, &gone), [0.75, 1.0, 0.75]);
+        }
     }
 
     #[test]

@@ -55,6 +55,8 @@ pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
 mod remote;
 #[cfg(test)]
 pub(crate) use remote::preview_mix;
+mod mod_wheels;
+pub(crate) mod routed_midi;
 mod routing_edit;
 #[cfg(all(test, target_os = "linux"))]
 mod sample_rate_tests;
@@ -589,6 +591,10 @@ impl DeviceMeters {
         reader.lfo_playback(index, 0, 0)
     }
 
+    pub(crate) fn wheels(&self, session: &ProjectSession, track: TrackId) -> Option<[f32; 2]> {
+        self.instrument_scope(session, track)?.wheels()
+    }
+
     /// The sample rate of the observed graph.
     pub(crate) fn rate(&self) -> f64 {
         self.rate
@@ -601,6 +607,20 @@ impl DeviceMeters {
     ) -> Option<&ndms_effects::ActionSender> {
         let (index, reader) = self.instrument_reader(session, track)?;
         reader.instrument_actions(index)
+    }
+
+    /// The queue of a track's instrument, or of the one in a chain of its rack.
+    pub(crate) fn actions(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        chain: Option<usize>,
+    ) -> Option<&ndms_effects::ActionSender> {
+        let Some(chain) = chain else {
+            return self.instrument_actions(session, track);
+        };
+        let rack = self.rack(session, track, ndms_engine::RackAddress::Instrument)?;
+        rack.instrument_actions(chain)
     }
 
     pub(crate) fn pitch_wheel(
@@ -974,6 +994,7 @@ pub struct Playback {
     midi_input: midi_input::Inputs,
     piano_preview: piano_preview::PianoPreview,
     remote_input: remote::Input,
+    routed_midi: routed_midi::RoutedMidiHub,
     held_keys: held_keys::HeldKeys,
     rolling_since: Option<u64>,
     output: Option<Output>,
@@ -1084,6 +1105,7 @@ pub struct Playback {
     pub(crate) superseded_strata: Option<SessionRequestId>,
     scene_snapshot: Option<scene_capture::Pending>,
     scene_clock: Option<scene_clock::Pending>,
+    mod_wheels: mod_wheels::Moved,
     count_in: Option<recording::SlotCountIn>,
     device_action: Option<device_actions::Pending>,
     slots: BTreeMap<usize, SlotState>,
@@ -2144,6 +2166,7 @@ impl Playback {
         session: &ProjectSession,
         route: OutputRoute,
     ) -> Result<(), String> {
+        self.dropouts.clear_carry();
         let preference = device_settings::Preference::native(&route);
         let resume = self.playing.then_some(self.beat);
         self.output_notice = None;
@@ -2513,7 +2536,7 @@ impl Playback {
     ) {
         let route = self.output_opened(route);
         self.transport_changed();
-        self.dropouts = Default::default();
+        self.dropouts.on_stream_installed();
         if let Some(output) = &self.output {
             crate::daily_log::info(format_args!(
                 "Engine started · {:.0}\u{2009}Hz",
@@ -2823,6 +2846,13 @@ impl Playback {
 
     pub fn replace_project(&mut self) {
         self.stop_at(0.0);
+        let current = self
+            .output
+            .as_ref()
+            .map_or(self.dropouts.carried(), |output| {
+                self.dropouts.count(output.xrun_count())
+            });
+        self.dropouts.carry_across_project(current);
         self.tempo_held = false;
         self.tempo_released = false;
         self.arriving_tempo = None;
@@ -3089,6 +3119,7 @@ impl Playback {
         session: &ProjectSession,
         mut change: GraphChange,
     ) -> bool {
+        self.routed_midi.follow(session);
         if self.cancel_custom_replacement("The project changed before the device could switch.") {
             self.custom_permissions_changed(Some(session));
         }
@@ -3869,6 +3900,7 @@ impl Playback {
         recording: RecordingActivity,
         mut on_launch: impl FnMut(StudioPlayback),
     ) {
+        self.routed_midi.follow(session);
         let hold_hosted_attach =
             recording.transport || recording.strata || self.arrangement_bus_recording;
         if self.external_midi.graph_dirty
@@ -3951,6 +3983,7 @@ impl Playback {
         if let Some(clock) = output.control().take_scene_clock() {
             scene_clock::Pending::add(&mut self.scene_clock, clock, session);
         }
+        self.mod_wheels.collect(output.control(), session);
         if self
             .routing_release
             .as_ref()

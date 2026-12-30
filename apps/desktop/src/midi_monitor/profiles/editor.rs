@@ -38,6 +38,7 @@ impl AddedCommand {
         Some(Declaration {
             role: f.role,
             encoder: Encoder::Absolute,
+            pad: false,
         })
     }
 }
@@ -206,8 +207,12 @@ fn needs_confirmation(address: Address) -> bool {
 impl Role {
     pub(super) fn label(self) -> String {
         match self {
-            Self::Fader(index) => format!("Fader {}", index + 1),
-            Self::Knob(index) => format!("Knob {}", index + 1),
+            Self::Fader(index) => {
+                crate::settings::loc_format("Fader {0}", &[&(index + 1).to_string()])
+            }
+            Self::Knob(index) => {
+                crate::settings::loc_format("Knob {0}", &[&(index + 1).to_string()])
+            }
             Self::MasterFader => "Master fader".into(),
             Self::Bank(direction) if direction < 0 => "Previous bank".into(),
             Self::Bank(_) => "Next bank".into(),
@@ -320,7 +325,14 @@ impl Editor {
             for role in halves {
                 if !self.rows.iter().any(|(_, known)| covers(known.role, role)) {
                     let encoder = Encoder::Absolute;
-                    self.rows.push((None, Declaration { role, encoder }));
+                    self.rows.push((
+                        None,
+                        Declaration {
+                            role,
+                            encoder,
+                            pad: false,
+                        },
+                    ));
                     self.assigned.push(None);
                 }
             }
@@ -448,7 +460,14 @@ impl Editor {
             }) {
                 self.assigned[index] = Some(address);
             } else {
-                self.rows.push((None, Declaration { role, encoder }));
+                self.rows.push((
+                    None,
+                    Declaration {
+                        role,
+                        encoder,
+                        pad: false,
+                    },
+                ));
                 self.assigned.push(Some(address));
             }
         }
@@ -575,7 +594,7 @@ impl Editor {
         address: Address,
         detected: Option<Encoder>,
     ) -> Result<(), &'static str> {
-        let Declaration { role, encoder } = &mut self.rows[self.selected].1;
+        let Declaration { role, encoder, .. } = &mut self.rows[self.selected].1;
         let detected = match address {
             Address::Plain(Control { kind: Kind::Cc, .. }) => detected.unwrap_or(Encoder::Absolute),
             Address::Plain(_) => return Err("Move a fader or knob for this function."),
@@ -683,7 +702,14 @@ impl Editor {
                 self.reveal = true;
                 if known.is_none() {
                     let encoder = Encoder::Absolute;
-                    self.rows.push((None, Declaration { role, encoder }));
+                    self.rows.push((
+                        None,
+                        Declaration {
+                            role,
+                            encoder,
+                            pad: false,
+                        },
+                    ));
                     self.assigned.push(None);
                 }
                 self.capture = Some(Capture::new(ndms_io::midi_host_time()));

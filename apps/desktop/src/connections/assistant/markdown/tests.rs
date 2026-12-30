@@ -134,6 +134,7 @@ struct Page {
     stripes: Vec<egui::Rect>,
     italic: Vec<String>,
     strong: Vec<String>,
+    struck: Vec<String>,
     links: Vec<String>,
 }
 
@@ -165,6 +166,7 @@ impl Page {
             stripes: vec![],
             italic: vec![],
             strong: vec![],
+            struck: vec![],
             links: output
                 .platform_output
                 .accesskit_update
@@ -191,6 +193,9 @@ impl Page {
             page.texts.push((job.text.clone(), place));
             for span in &job.sections {
                 let words = job.text[span.byte_range.clone()].to_owned();
+                if span.format.strikethrough.width > 0.0 {
+                    page.struck.push(words.clone());
+                }
                 if span.format.italics {
                     page.italic.push(words);
                 } else if span.format.font_id.size == 14.0 {
@@ -300,6 +305,67 @@ fn emphasis_follows_word_edges() {
         text,
         "soft loud both a b c file_name_here 2 * 3 * 4 open and snake_case"
     );
+}
+
+// MarkdownPipeline.cs 14-18 turns these marks on, and MarkdownView.cs 266-274 styles them.
+#[test]
+fn f2024_replies_style_the_extra_marks_of_nota_markdown() {
+    let page = Page::new(
+        "a^up^ H~2~O ~~gone~~ ++new++ ==key== C++ and C++, 1 + 2 == 3, ~5 dB, x+=1, +one+ =two= \\^3\\^",
+    );
+    assert_eq!(page.italic, ["up"]);
+    assert_eq!(page.struck, ["2", "gone"]);
+    assert_eq!(page.strong, ["new", "key"]);
+    assert_eq!(
+        page.words().concat(),
+        "aup H2O gone new key C++ and C++, 1 + 2 == 3, ~5 dB, x+=1, +one+ =two= ^3^"
+    );
+}
+
+#[test]
+fn f2024_replies_show_the_characters_that_html_entities_stand_for() {
+    let page = Page::new(
+        "Q&amp;A &lt;b&gt; &#39;x&#x27; 5&nbsp;dB &rarr; &#0; &unknown; AT&T & Co; `&amp;` \\&amp; \
+         [A&amp;B](https://example.org/?a=1&amp;b=2)",
+    );
+    assert_eq!(
+        page.words().concat().trim_end(),
+        "Q&A <b> 'x' 5\u{a0}dB → \u{fffd} &unknown; AT&T & Co; &amp; &amp; A&B"
+    );
+    assert_eq!(
+        inline::targets("[A](https://example.org/?a=1&amp;b=2) [B](java&#115;cript:x)"),
+        ["https://example.org/?a=1&b=2"]
+    );
+}
+
+#[test]
+fn f2024_an_underlined_line_is_a_heading_and_a_hard_break_starts_a_line() {
+    let page = Page::new(
+        "Mix\nbus\n===\nLevels\n---\ntext\n\n---\n\n- item\n===\n\none  \ntwo\\\nthree\nfour\\\\\nfive",
+    );
+    assert_eq!(page.strong, ["Mix bus", "Levels"]);
+    assert_eq!(
+        page.words(),
+        [
+            "Mix bus",
+            "Levels",
+            "text",
+            "•",
+            "item",
+            "===",
+            "one\ntwo\nthree four\\ five"
+        ]
+    );
+}
+
+#[test]
+fn f2024_a_picture_in_a_reply_is_a_link_to_it() {
+    let mut page = Page::new(
+        "![Wave](https://example.org/w.png) ![](https://example.org/v.png) ![No](file:///tmp/a.png)",
+    );
+    page.links.sort_unstable();
+    assert_eq!(page.links, ["Wave", "https://example.org/v.png"]);
+    assert!(page.words().concat().ends_with("No"));
 }
 
 #[test]

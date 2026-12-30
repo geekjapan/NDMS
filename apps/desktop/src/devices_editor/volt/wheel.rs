@@ -16,7 +16,8 @@ use crate::devices_editor::{
 };
 
 const REQUEST: &str = "ndms.volt.pitch-wheel";
-const CENTER: u16 = 8192;
+/// The wheel rests halfway along its 0..1 travel, as in Nota's PerformWheel.
+const CENTER: f64 = 0.5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Target {
@@ -66,14 +67,11 @@ struct Request {
     stamp: Stamp,
     destination: Destination,
     frame: u64,
-    value: u16,
+    value: f64,
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::devices_editor) enum Pitch {
-    Volt {
-        inline: bool,
-    },
     /// Rests where the patch stores its bend.
     Stored(f64),
     /// Rests there too, on an instrument that adds MIDI bend to the stored one.
@@ -102,46 +100,31 @@ pub(in crate::devices_editor) fn bend(
     }
 }
 
-pub(in crate::devices_editor) fn show(
-    ui: &mut Ui,
-    session: &ProjectSession,
-    route: Option<Route<'_>>,
-    range: f64,
-    pitch: Pitch,
-) -> egui::Response {
-    turn(ui, session, route, range, pitch).0
-}
-
 /// The wheel with the bend it is held at, and the bend it springs back to when it is let go.
-fn turn(
+pub(in crate::devices_editor) fn turn(
     ui: &mut Ui,
     session: &ProjectSession,
     route: Option<Route<'_>>,
     range: f64,
     pitch: Pitch,
 ) -> (egui::Response, Option<(f64, bool)>) {
-    let (inline, resting) = match pitch {
-        Pitch::Volt { inline } => (inline, CENTER),
-        Pitch::Stored(bend) | Pitch::Added(bend) => {
-            (true, (bend * 16_384.0).round().clamp(0.0, 16_383.0) as u16)
-        }
-    };
+    let (Pitch::Stored(resting) | Pitch::Added(resting)) = pitch;
     let key = ui.id().with("volt-pitch-wheel");
     let stamp = session.stamp();
     let active = ui
-        .data(|data| data.get_temp::<(Stamp, u16)>(key))
+        .data(|data| data.get_temp::<(Stamp, f64)>(key))
         .filter(|(started, _)| *started == stamp);
     let mut value = active.map_or(resting, |(_, value)| value);
-    ui.spacing_mut().slider_width = if inline { 54.0 } else { 98.0 };
+    ui.spacing_mut().slider_width = 54.0;
     let response = ui
         .add_enabled(
             route.is_some(),
-            egui::Slider::new(&mut value, 0..=16_383)
+            egui::Slider::new(&mut value, 0.0..=1.0)
                 .vertical()
                 .show_value(false),
         )
-        .on_hover_text("Pitch bend · Returns to center")
-        .on_disabled_hover_text("Pitch follows rack MIDI");
+        .on_hover_text(loc("Pitch bend · Returns to center"))
+        .on_disabled_hover_text(loc("Pitch follows rack MIDI"));
     // This spring-loaded wheel follows a held pointer or key, not a stored slider value.
     ui.ctx().accesskit_node_builder(response.id, |node| {
         use egui::accesskit::Action;
@@ -186,9 +169,7 @@ fn turn(
             destination: route.destination(stamp.generation),
             frame: ui.ctx().cumulative_frame_nr_for(ViewportId::ROOT),
             value: match (pitch, route) {
-                (Pitch::Added(_), Route::Track(..)) => {
-                    (value + CENTER).saturating_sub(resting).min(16_383)
-                }
+                (Pitch::Added(_), Route::Track(..)) => (value + CENTER - resting).clamp(0.0, 1.0),
                 _ => value,
             },
         };
@@ -196,20 +177,20 @@ fn turn(
             data.insert_temp(key, (stamp, value));
             data.insert_temp(Id::new(REQUEST), request);
         });
-        Some((f64::from(value) / 16_384.0, false))
+        Some((value, false))
     } else {
-        ui.data_mut(|data| data.remove::<(Stamp, u16)>(key));
+        ui.data_mut(|data| data.remove::<(Stamp, f64)>(key));
         value = resting;
-        active.map(|_| (0.5, true))
+        active.map(|_| (CENTER, true))
     };
-    let semitones = (f64::from(value) / f64::from(CENTER) - 1.0) * range;
-    let readout = if !matches!(pitch, Pitch::Volt { .. }) && semitones.abs() < 0.05 {
+    let semitones = (value - CENTER) * 2.0 * range;
+    let readout = if semitones.abs() < 0.05 {
         format!("±{range:.0} st")
     } else {
-        format!("{semitones:+.1} st")
+        format!("{semitones:+.1} st").replace('-', "−")
     };
     response.widget_info(|| {
-        let mut info = egui::WidgetInfo::slider(true, f64::from(value), "Pitch bend");
+        let mut info = egui::WidgetInfo::slider(true, value, "Pitch bend");
         info.current_text_value = Some(readout.clone());
         info
     });
@@ -220,7 +201,7 @@ fn turn(
 
 #[derive(Default)]
 pub(crate) struct VoltBendPreview {
-    held: Option<(Target, u16, GraphStamp)>,
+    held: Option<(Target, f64, GraphStamp)>,
     rack: Option<HeldWheel>,
 }
 
@@ -273,7 +254,7 @@ impl VoltBendPreview {
             _ => (None, None),
         };
         if let Some((wheel, value)) = rack_request {
-            wheel.set(value);
+            wheel.set(value as f32);
             if self.rack.as_ref().is_none_or(|held| held.0 != wheel) {
                 self.rack = Some(HeldWheel(wheel));
             }
@@ -300,7 +281,7 @@ impl VoltBendPreview {
     }
 }
 
-fn send(control: &mut Control, graph: GraphStamp, track: usize, value: u16, ctx: &Context) -> bool {
+fn send(control: &mut Control, graph: GraphStamp, track: usize, value: f64, ctx: &Context) -> bool {
     if control.requested_stamp() != graph {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
         return false;
@@ -312,7 +293,7 @@ fn send(control: &mut Control, graph: GraphStamp, track: usize, value: u16, ctx:
             track,
             role: 0,
             channel: 0,
-            kind: MidiEventKind::PitchBend { value },
+            kind: MidiEventKind::controller(128, value as f32 * 2.0 - 1.0),
         })],
     ) {
         Ok(()) | Err(LiveMidiSubmitError::Closed) => true,
@@ -367,7 +348,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        bounds = show(ui, &session, route, 2.0, Pitch::Volt { inline: false }).rect;
+                        bounds = turn(ui, &session, route, 2.0, Pitch::Added(0.5)).0.rect;
                     });
                     preview.update(ctx, Some(&mut control), Some(&session), true);
                 },
@@ -401,6 +382,13 @@ mod tests {
                 .1
                 .is_some_and(|value| value > 0.5)
         );
+        assert_eq!(frame(true, vec![button(top, false)]).1, Some(0.0));
+        // PerformWheel.cs:107 clamps the wheel to 0..1, so both ends reach the whole range.
+        frame(true, vec![Event::PointerMoved(top), button(top, true)]);
+        for (y, value) in [(-50.0, 1.0), (400.0, -1.0)] {
+            let past = egui::pos2(top.x, y);
+            assert_eq!(frame(true, vec![Event::PointerMoved(past)]).1, Some(value));
+        }
         assert_eq!(frame(true, vec![button(top, false)]).1, Some(0.0));
         assert_eq!(session.stamp(), stamp);
     }

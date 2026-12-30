@@ -18,7 +18,7 @@ impl Controller {
         if matches!(target, LearnTarget::Transport(_)) {
             return None;
         }
-        song_target(session, target).ok()
+        song_target(session, target, None).ok()
     }
 }
 
@@ -88,6 +88,7 @@ impl crate::midi_monitor::Monitor {
             return vec![];
         }
         let mut commands = Vec::new();
+        let mut racks = device::SongRacks::default();
         for movement in moves {
             if let Some(binding) = movement.default {
                 commands.extend(binding.command(movement.value));
@@ -103,7 +104,7 @@ impl crate::midi_monitor::Monitor {
                     max: m.max,
                     invert: m.invert,
                 };
-                if let Some(target) = resolve(row, session)
+                if let Some(target) = resolve(row, session, &mut racks)
                     && let Some(command) =
                         target.phone_command(session, range.apply(movement.value))
                 {

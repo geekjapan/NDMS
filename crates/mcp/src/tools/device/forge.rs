@@ -112,11 +112,11 @@ pub(super) fn profile() -> Value {
         ("masterTonePercent", "number"),
         ("masterBiasPercent", "number"),
         ("masterWidthPercent", "number"),
-        ("stages", "array"),
+        ("stages", "object[]"),
         ("thdPercent", "number"),
         ("flavor", "string"),
-        ("harmonicsDb", "array"),
-        ("transferCurve", "array"),
+        ("harmonicsDb", "number[]"),
+        ("transferCurve", "number[]"),
         ("inputPeakDb", "number"),
         ("outputPeakDb", "number"),
         ("inputRmsDb", "number"),
@@ -152,7 +152,7 @@ pub(super) fn changes(
             let index = args["partIndex"]
                 .as_u64()
                 .filter(|n| (1..=3).contains(n))
-                .ok_or("partIndex: expected stage 1..3")?;
+                .ok_or("stage must be 1, 2 or 3")?;
             Some(index as usize - 1)
         }
         _ => return Err("Expected part 'stage' and partIndex 1..3".into()),
@@ -215,7 +215,7 @@ pub(super) fn changes(
                 Oversampling => {
                     let factor = value.as_i64().ok_or_else(invalid)?;
                     let step = [1, 2, 4, 8].iter().position(|&option| option == factor);
-                    step.ok_or_else(|| format!("values.{name}: expected 1, 2, 4 or 8"))? as f64 / 3.
+                    step.ok_or_else(|| format!("{name} must be 1, 2, 4 or 8"))? as f64 / 3.
                 }
             };
             edits.push((index, f64::from(raw.clamp(0., 1.) as f32)));

@@ -1063,12 +1063,15 @@ fn controller_lane_previews_bend_held_notes_in_the_arrangement_and_in_session() 
         pcm
     };
     let bent = json!([{"beat":0,"value":-0.75}]);
+    // Nota reads a lane at block start and returns the pre-step value at the exact beat of an
+    // interior step (AutomationTypes.cpp:11-26), so place the reference edges just before the swap.
+    let edge = |block: usize| beat(block) - 1e-6;
     // The first point of an empty lane gives the wheel back when the drag is cancelled.
     for (rest, before) in [(0.25, json!([{"beat":0,"value":0.25}])), (0.0, json!([]))] {
         let steps = json!([
-            {"beat":0,"value":rest}, {"beat":beat(drag),"value":rest},
-            {"beat":beat(drag),"value":-0.75}, {"beat":beat(back),"value":-0.75},
-            {"beat":beat(back),"value":rest}
+            {"beat":0,"value":rest}, {"beat":edge(drag),"value":rest},
+            {"beat":edge(drag),"value":-0.75}, {"beat":edge(back),"value":-0.75},
+            {"beat":edge(back),"value":rest}
         ]);
         for session in [false, true] {
             let still = run(session, before.clone(), None);

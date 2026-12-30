@@ -19,7 +19,7 @@ impl eframe::Storage for Store {
     fn flush(&mut self) {}
 }
 
-fn click(output: &FullOutput, label: &str) -> Event {
+pub(super) fn click(output: &FullOutput, label: &str) -> Event {
     let target = output
         .platform_output
         .accesskit_update
@@ -36,7 +36,7 @@ fn click(output: &FullOutput, label: &str) -> Event {
     })
 }
 
-fn frame(app: &mut Desktop, ctx: &Context, events: Vec<Event>) -> FullOutput {
+pub(super) fn frame(app: &mut Desktop, ctx: &Context, events: Vec<Event>) -> FullOutput {
     ctx.run(
         RawInput {
             events,

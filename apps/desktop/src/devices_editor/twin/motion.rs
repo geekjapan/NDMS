@@ -123,7 +123,7 @@ pub(super) fn show(
         {
             armed = !armed;
         }
-        if ui.button("Clear lane").clicked() {
+        if ui.button(crate::settings::loc("Clear lane")).clicked() {
             commit = Some(Edit::ClearMotion(lane));
         }
     });
@@ -169,7 +169,7 @@ pub(super) fn show(
             }
             if let Some(v) = current.values[usize::from(step)] {
                 ui.label(format!("{:.1}%", v * 100.));
-                if ui.button("Erase step").clicked() {
+                if ui.button(crate::settings::loc("Erase step")).clicked() {
                     commit = Some(Edit::MotionValue {
                         lane,
                         step,
@@ -202,7 +202,10 @@ pub(super) fn show(
         }
         ui.data_mut(|d| d.insert_temp(record_id(), Some(rec)));
     } else if armed {
-        ui.colored_label(theme::color(theme::WARNING), "Motion recorder unavailable");
+        ui.colored_label(
+            theme::color(theme::WARNING),
+            crate::settings::loc("Motion recorder unavailable"),
+        );
     }
     if let Some(change) = commit {
         controls.edit(TwinEdit::Sequence { pattern, change });

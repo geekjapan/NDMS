@@ -155,8 +155,28 @@ impl Bench {
         }
     }
 
+    /// Where the button with this name is. Text can repeat it, such as a wheel's heading.
+    fn button(&mut self, name: &str) -> Rect {
+        self.shapes();
+        let nodes = self.run(vec![]).0.platform_output.accesskit_update;
+        let nodes = nodes.unwrap().nodes;
+        let mut buttons = nodes.iter().filter(|(_, node)| {
+            node.role() == egui::accesskit::Role::Button && node.label() == Some(name)
+        });
+        let bounds = buttons.next().unwrap().1.bounds().unwrap();
+        assert!(buttons.next().is_none(), "two buttons are named {name}");
+        Rect::from_min_max(
+            egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+            egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+        )
+    }
+
     fn click(&mut self, label: &str) -> Vec<Command> {
         let pos = text_position(&self.shapes(), label);
+        self.click_at(pos)
+    }
+
+    fn click_at(&mut self, pos: egui::Pos2) -> Vec<Command> {
         let button = |pressed| Event::PointerButton {
             pos,
             pressed,
@@ -799,8 +819,12 @@ fn sampler_and_mosaic_windows_mark_the_note_and_cutoff_of_their_own_voice() {
     let filter = |bench: &mut Bench| find_text_position(&bench.shapes(), "live").is_some();
     let page = |pitch| {
         let mut bench = instrument_window(1, true, pitch);
-        bench.click("Pitch");
-        let [keys, _] = around(&mut bench, "C3");
+        let tab = bench.button("Pitch");
+        bench.click_at(tab.center());
+        let keyboard = bench.button("Root key C4");
+        let mut keys = bench.shapes();
+        keys.retain(|shape| keyboard.contains(shape.shape.visual_bounding_rect().center()));
+        let keys: String = keys.iter().map(|shape| describe(&shape.shape)).collect();
         bench.click("Filter");
         (keys, filter(&mut bench))
     };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
 use ndms_session::Stamp;
 
@@ -38,11 +39,15 @@ pub(super) fn show(
         egui::vec2(ui.available_width(), HEIGHT),
         Sense::click_and_drag(),
     );
-    let response = response.on_hover_text(
+    let response = response.on_hover_text(loc(
         "Drag to blend the four timbres. Option-click to type X and Y. Double-click to reset.",
-    );
+    ));
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Other, response.enabled(), "Vector pad")
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Other,
+            response.enabled(),
+            loc("Vector pad"),
+        )
     });
     let plot = bounds.shrink(INSET);
     let key = response.id.with("gesture");
@@ -93,7 +98,8 @@ pub(super) fn show(
         draw(ui, bounds, plot, display, effective, active);
     }
 
-    let unit = Quantity::Linear(0., 100., "%", 1);
+    // Whole percent (FluxInstrumentCard.cs:175-176). With tenths, 100 beside 100 left the card.
+    let unit = Quantity::Linear(0., 100., "%", 0);
     let labels = ["Vector X", "Vector Y"];
     graph_entry::instrument_pad(
         ui,
@@ -121,13 +127,18 @@ pub(super) fn show(
                 next[axis] = Some(value);
             }
         }
-        if ui.button("Reset vector").clicked() {
+        if ui.button(loc("Reset vector")).clicked() {
             next = std::array::from_fn(|i| {
                 (defaults[i] as f32 != origin[i] as f32).then_some(defaults[i])
             });
         }
     });
     next
+}
+
+/// Whether the point sounds away from where it was left.
+pub(super) fn drifts(base: [f64; 2], effective: [f32; 2]) -> bool {
+    (0..2).any(|axis| (f64::from(effective[axis]) - base[axis]).abs() > 0.012)
 }
 
 fn draw(
@@ -174,12 +185,7 @@ fn draw(
         )
     };
     let base_at = at(base.map(|value| value as f32));
-    if let Some(effective) = effective.filter(|value| {
-        (f64::from(value[0]) - base[0])
-            .abs()
-            .max((f64::from(value[1]) - base[1]).abs())
-            > 0.012
-    }) {
+    if let Some(effective) = effective.filter(|&value| drifts(base, value)) {
         let ghost = at(effective);
         let d = ghost - base_at;
         let bend = base_at + d * 0.5 + egui::vec2(-d.y, d.x) * 0.36;

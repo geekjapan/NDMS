@@ -423,6 +423,33 @@ impl Slot {
         self.restore_stop_button(track)
     }
 
+    /// Puts what a take recorded into the clip that the slot holds, which keeps its name,
+    /// colour, launch settings and loop (EngineRecordingAudio.cpp:258-276).
+    pub(crate) fn record_over(
+        self,
+        edit: &mut Candidate<'_>,
+        mut take: Value,
+    ) -> Result<(), SessionError> {
+        let index = self.existing(edit)?;
+        let row = &mut edit.manifest["tracks"][self.track][SLOTS][index];
+        for key in ["lengthBeats", "audio", "notes", "controllers", "events"] {
+            if let Some(value) = take.get_mut(key) {
+                row[key] = value.take();
+            }
+        }
+        let recorded = ClipIdentity::from_clip(row);
+        let held = &mut edit.ids.0[self.track].slots[index];
+        if self.kind == ClipKind::Audio {
+            *held = recorded;
+        } else {
+            // Recorded notes follow the ones that the clip held.
+            let kept = held.notes.len().min(recorded.notes.len());
+            held.notes.truncate(kept);
+            held.notes.extend(&recorded.notes[kept..]);
+        }
+        Ok(())
+    }
+
     fn remove(self, edit: &mut Candidate<'_>) -> Result<(), SessionError> {
         let index = self.existing(edit)?;
         let track = &mut edit.manifest["tracks"][self.track];
@@ -457,16 +484,18 @@ fn copy_slot(
         return Ok(());
     }
 
-    let clip = &edit.manifest["tracks"][source.track][SLOTS][from];
-    if source.track != target.track {
-        ensure_same_articulations(edit, clip, source.track, target.track)?;
-        if !clip["audio"]["takeId"].is_null() && clip["audio"]["takeId"].as_u64() != Some(0) {
-            return Err(SessionError::InvalidEdit(
-                "session audio take cannot change tracks",
-            ));
-        }
+    // EngineSessionSlots.cpp:673-691: the content replaces a filled destination
+    // and keeps its articulation ids, which the destination's own map resolves.
+    let mut clip = edit.manifest["tracks"][source.track][SLOTS][from].clone();
+    if source.track != target.track
+        && let Some(audio) = clip.get_mut("audio").and_then(Value::as_object_mut)
+    {
+        // A take number only names a take of its own track.
+        audio.remove("takeId");
     }
-    let clip = clip.clone();
+    if target.index(edit)?.is_some() {
+        target.remove(edit)?;
+    }
     target.insert(edit, clip)?;
     if moving {
         source.remove(edit)?;

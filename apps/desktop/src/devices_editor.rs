@@ -37,10 +37,13 @@ pub(crate) mod factory_kits;
 mod fields;
 pub(crate) mod filter_graph;
 mod flux;
+mod following;
 mod grain;
 mod master;
 mod parameters;
-pub(crate) use parameters::{automation_parameters, graph_entry, instrument_level_name};
+pub(crate) use parameters::{
+    automation_parameters, graph_entry, instrument_level_name, rack_effect_parameters,
+};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use parameters::{
     learnable_effect_parameters, learnable_parameters, surface_parameters,
@@ -240,6 +243,10 @@ pub(crate) struct DeviceEditor {
     mosaic: mosaic::Editor,
     external: external_midi::Editor,
     pub(crate) device_meters: Option<crate::playback::DeviceMeters>,
+    /// Where the song stands, in beats.
+    pub(crate) playhead: f64,
+    /// The beat that an instrument's controls show their lanes at.
+    followed: f64,
     pub(crate) rack_plugin_visibility: crate::settings::plugin_visibility::Visibility,
     grain: grain::Editor,
     automation_support: BTreeMap<DeviceId, AutomationSupport>,
@@ -1164,7 +1171,7 @@ impl DeviceEditor {
             InstrumentMenu::Insert => ("Choose instrument", None, true),
             InstrumentMenu::Choose { custom } => ("Choose instrument", Some(0), custom),
             InstrumentMenu::Replace { current } => ("Replace instrument", Some(current), false),
-            InstrumentMenu::Swap => ("Replace instrument", None, false),
+            InstrumentMenu::Swap { current } => ("Replace instrument", Some(current), false),
         };
         let source = instrument_picker(
             ui,
@@ -1172,15 +1179,14 @@ impl DeviceEditor {
             [(EXTERNAL_MIDI_KIND, "external-midi")]
                 .into_iter()
                 .chain(available_devices(DeviceKind::Instrument))
-                .filter(|(kind, _)| {
-                    !matches!(menu, InstrumentMenu::Replace { current } if *kind == current)
-                        && (*kind != 20 || custom)
-                }),
+                .filter(|(kind, _)| Some(*kind) != current),
             || self.instrument_plugins(stamp.generation),
         )?;
         let kind = match source {
             device_drop::Source::Builtin(_, kind)
-                if kind != device_drop::RHYTHM && !matches!(menu, InstrumentMenu::Swap) =>
+                if kind != device_drop::RHYTHM
+                    && (kind != 20 || custom)
+                    && !matches!(menu, InstrumentMenu::Swap { .. }) =>
             {
                 kind
             }
@@ -1268,6 +1274,9 @@ impl DeviceEditor {
             if let Some((_, other)) = &mut self.other_instrument {
                 other.aurora.finish_imports(&mut available, commands);
             }
+            if !commands.is_empty() {
+                ui.ctx().request_repaint();
+            }
         }
         let Some((track, (node, name))) =
             selected_track.and_then(|track| Some((track, device_owner(session, track)?)))
@@ -1302,7 +1311,7 @@ impl DeviceEditor {
         let stacked = row::is_narrow(ui);
         let row = row::CARD_HEIGHT + 2.0 * row::GAP;
         // A window too short for the panel and the row scrolls (DeviceChainView.cs:171-180).
-        ScrollArea::vertical()
+        let view = ScrollArea::vertical()
             .id_salt("device-view")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1342,6 +1351,15 @@ impl DeviceEditor {
                 };
                 self.show_row(ui, chain, row, commands);
             });
+        // A kit released on none of the cards' own targets loads into the shown track.
+        if let Some(drop) = factory_kits::KitDrop::take(
+            ui,
+            view.inner_rect,
+            session.stamp(),
+            (track != TrackId::MASTER).then_some(track),
+        ) {
+            drop.enqueue(ui.ctx(), session);
+        }
         self.retain_aurora(session, track);
         // The selected rack stays in front for the shortcuts and the assistant.
         if let Some(rack) = cards
@@ -1369,6 +1387,50 @@ impl DeviceEditor {
             return;
         }
         self.aurora.retain(session.stamp(), Some(track), instrument);
+    }
+
+    /// The voices that sound now, at the end of a docked card's title: DeviceChainView.Shell.cs
+    /// 226-236. The instruments left out count theirs on the card itself.
+    fn voice_count(&self, ui: &Ui, card: Card<'_>, chain: Chain<'_>, title: &egui::Response) {
+        let Some(kind) = kind(card).filter(|kind| {
+            let counted = [sampler::KIND, volt::KIND, bass::KIND, aurora::KIND].contains(kind);
+            counted && card.stage == DeviceKind::Instrument && !is_plugin(card)
+        }) else {
+            return;
+        };
+        let meters = self.device_meters.as_ref();
+        let Some(active) = meters.and_then(|m| m.active_voices(chain.session, chain.track)) else {
+            return;
+        };
+        let mono = || {
+            let cached = self.instrument_values.as_ref()?;
+            let values = cached.values.as_ref()?.as_ref().ok()?;
+            let registration = ndms_instruments::REGISTRATIONS
+                .iter()
+                .find(|entry| entry.kind == kind)?;
+            let index = registration
+                .parameters
+                .iter()
+                .position(|p| p.id == "mono")?;
+            Some(*values.get(index)? > 0.5)
+        };
+        let text = if kind == sampler::KIND {
+            active.to_string()
+        } else if mono() == Some(true) {
+            "mono".into()
+        } else {
+            format!("{active}/16")
+        };
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+        // A narrow title is all name.
+        if title.rect.width() >= 240.0 {
+            let ink = theme::color(theme::MUTED);
+            let count = ui.painter().layout_no_wrap(text, theme::numeric(10.0), ink);
+            let inset = egui::vec2(count.size().x + 8.0, count.size().y / 2.0);
+            ui.painter()
+                .galley(title.rect.right_center() - inset, count, ink);
+        }
     }
 
     /// The card of the separate window.
@@ -1488,6 +1550,9 @@ impl DeviceEditor {
                 } else {
                     self.card_header(ui, card, chain, header, commands)
                 };
+                if !in_window && !folded {
+                    self.voice_count(ui, card, chain, &title);
+                }
                 if edit.remove {
                     self.remove_cards(chain, &[card], commands);
                 }
@@ -1932,7 +1997,6 @@ impl DeviceEditor {
                 racks::RackSurface {
                     dock,
                     meters: self.device_meters.as_ref(),
-                    drum_audition: !in_window,
                     plugins: &plugins,
                     plugin_visibility: &self.rack_plugin_visibility,
                     #[cfg(any(
@@ -1998,7 +2062,7 @@ impl DeviceEditor {
             sidechain::card(ui, chain.session, chain.track, card, commands);
         }
         if card.stage == DeviceKind::Instrument && kind(card) == Some(11) {
-            let label = ui.label(theme::secondary("React source"));
+            let label = ui.label(theme::secondary(loc("React source")));
             commands.extend(sidechain::instrument(
                 ui,
                 chain.session,
@@ -2036,6 +2100,11 @@ impl DeviceEditor {
         match parameters(card.stage, card.value, instrument) {
             Ok(mut params) if !params.is_empty() => {
                 ui.separator();
+                if card.stage == DeviceKind::Instrument
+                    && let Some(kind) = kind(card)
+                {
+                    self.follow_lanes(ui, chain, kind, &mut params);
+                }
                 if card.stage == DeviceKind::Audio {
                     let live = self
                         .device_meters
@@ -2103,6 +2172,10 @@ impl DeviceEditor {
                         meters.read(chain.session, chain.track, &mut scope, &mut audio)
                     });
                     let observed = live.map_or(&[][..], |(scope, _, _)| scope);
+                    let wheels = self
+                        .device_meters
+                        .as_ref()
+                        .and_then(|meters| meters.wheels(chain.session, chain.track));
                     let voices = self
                         .device_meters
                         .as_ref()
@@ -2134,9 +2207,11 @@ impl DeviceEditor {
                                 lfo: self.device_meters.as_ref().and_then(|meters| {
                                     meters.sampler_lfo(chain.session, chain.track)
                                 }),
+                                wheels,
                                 actions: self.device_meters.as_ref().and_then(|meters| {
                                     meters.instrument_actions(chain.session, chain.track)
                                 }),
+                                playhead: self.playhead,
                             },
                         ),
                         Some(aurora::KIND) => {
@@ -2146,12 +2221,13 @@ impl DeviceEditor {
                                 chain,
                                 &params,
                                 commands,
-                                aurora::Source::Track(live, track_wheel),
+                                aurora::Source::Track(live, wheels, track_wheel),
                             );
                         }
                         Some(volt::KIND) => {
                             let live = volt::Live {
                                 scope: observed,
+                                wheels,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
                                 pitch_wheel: track_wheel,
                             };
@@ -2160,6 +2236,7 @@ impl DeviceEditor {
                         Some(bass::KIND) => {
                             let live = volt::Live {
                                 scope: observed,
+                                wheels,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
                                 pitch_wheel: track_wheel,
                             };
@@ -2177,6 +2254,7 @@ impl DeviceEditor {
                             commands,
                             volt::Live {
                                 scope: observed,
+                                wheels,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
                                 pitch_wheel: track_wheel,
                             },
@@ -2230,6 +2308,7 @@ impl DeviceEditor {
                             commands,
                             volt::Live {
                                 scope: observed,
+                                wheels,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
                                 pitch_wheel: track_wheel,
                             },
@@ -2241,7 +2320,7 @@ impl DeviceEditor {
                             &params,
                             commands,
                             live.map(|(values, _, _)| values),
-                            true,
+                            (true, self.playhead),
                         ),
                         Some(keys::KIND) => {
                             keys::show(ui, card, chain, &params, commands, observed)
@@ -2498,7 +2577,9 @@ enum InstrumentMenu {
         current: i32,
     },
     /// A plug-in or Custom instrument, which is removed before the next one goes in.
-    Swap,
+    Swap {
+        current: i32,
+    },
 }
 
 fn instrument_menu(
@@ -2513,7 +2594,12 @@ fn instrument_menu(
         return None;
     }
     if !instrument["pluginId"].is_null() || instrument["kind"].as_i64() == Some(20) {
-        return Some(InstrumentMenu::Swap);
+        let current = if instrument["pluginId"].is_null() {
+            20
+        } else {
+            -1
+        };
+        return Some(InstrumentMenu::Swap { current });
     }
     if instrument.is_null() || instrument["kind"].as_i64() == Some(-2) {
         return Some(InstrumentMenu::Insert);
@@ -2534,7 +2620,8 @@ fn instrument_menu(
             .preview(session.stamp(), &[insert])
             .is_ok_and(|preview| {
                 let after = preview.document().manifest();
-                manifest["master"] == after["master"]
+                session.document().midi_map_rows() == preview.document().midi_map_rows()
+                    && manifest["master"] == after["master"]
                     && array(&manifest["tracks"])
                         .iter()
                         .zip(array(&after["tracks"]))
@@ -2931,14 +3018,14 @@ fn sample_selector(ui: &mut Ui, card: Card<'_>, tracks: &[Value], commands: &mut
         });
     if choices.is_empty() {
         if current.is_empty() {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "Drop audio here from the browser or a file manager.",
-            ));
+            )));
         }
         return;
     }
     ComboBox::from_id_salt("sampler-source")
-        .selected_text("Choose project sample")
+        .selected_text(loc("Choose project sample"))
         .width(ui.available_width().min(185.0))
         .height(220.0)
         .show_ui(ui, |ui| {

@@ -876,6 +876,220 @@ fn f1659_loaded_plugins_offer_their_parameters_to_the_macros_of_every_rack() {
     }
 }
 
+/// Open Macro 1 of the drum rack's Macro page and click an item of its map menu.
+fn map_on_pads(
+    ctx: &egui::Context,
+    session: &ProjectSession,
+    track: TrackId,
+    rack: DeviceId,
+    item: &str,
+) -> (DeviceEditor, Vec<Command>) {
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, session, track);
+    for label in ["Macro", "Macro 1", "Map macro"] {
+        assert!(click(ctx, &mut editor, session, track, label).is_empty());
+    }
+    let edits = click(ctx, &mut editor, session, track, item);
+    (editor, edits)
+}
+
+#[test]
+fn f1621_one_choice_maps_a_macro_to_every_pad_and_to_every_pad_with_an_effect() {
+    // RackCardView.Drum.cs:1046-1091.
+    let mut state = RackState::empty(RackKind::Drum);
+    let utility = || ndms_racks::Child {
+        kind: 4,
+        ..Default::default()
+    };
+    for (trigger, name, effects) in [
+        (40, "Late", vec![utility(), utility()]),
+        (-1, "Loose", vec![utility()]),
+        (36, "First", vec![]),
+        (38, "Middle", vec![utility()]),
+    ] {
+        state.chains.push(ndms_racks::Chain {
+            name: name.into(),
+            trigger,
+            effects,
+            ..Default::default()
+        });
+    }
+    state.macro_values[0] = 0.5;
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":4,"state":reference}}
+        ]}))
+        .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let before = session.rack_state(rack).unwrap();
+    let mapped = |session: &ProjectSession| {
+        let mut rows: Vec<_> = session
+            .rack_state(rack)
+            .unwrap()
+            .mappings
+            .iter()
+            .map(|m| (m.macro_index, m.chain, m.device, m.parameter, m.min, m.max))
+            .collect();
+        rows.sort_by_key(|row| (row.2, row.3, row.1));
+        rows
+    };
+    for (item, device, parameter, chains, range) in [
+        ("All 3 pads • Gain", -2, 0, vec![0, 2, 3], (0.0, 1.0)),
+        ("All 3 pads • Pad tune", -2, 2, vec![0, 2, 3], (-12.0, 12.0)),
+        (
+            "Every Utility (2 pads) • Gain",
+            0,
+            0,
+            vec![0, 3],
+            (-24.0, 24.0),
+        ),
+    ] {
+        let ctx = test_context();
+        let (_, edits) = map_on_pads(&ctx, &session, track, rack, item);
+        apply(&mut session, &edits);
+        let expected: Vec<_> = chains
+            .iter()
+            .map(|&chain| (0, chain, device, parameter, range.0, range.1))
+            .collect();
+        assert_eq!(mapped(&session), expected, "{item}");
+        if parameter == 0 && device == -2 {
+            let after = session.rack_state(rack).unwrap();
+            assert_eq!(after.chains[2].gain, 0.5);
+            assert_eq!(after.chains[1].gain, before.chains[1].gain);
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(
+            session.rack_state(rack).unwrap(),
+            before,
+            "one step: {item}"
+        );
+    }
+
+    // A pad on this macro takes the group's range. One on another macro asks first and keeps it.
+    let pad_gain = |macro_index, chain| Command::EditRack {
+        rack,
+        edit: RackEdit::AddMapping {
+            macro_index,
+            target: RackMappingTarget::ChainMix {
+                chain,
+                parameter: ndms_session::RackMixParameter::Gain,
+            },
+            min: 0.2,
+            max: 0.4,
+        },
+    };
+    apply(&mut session, &[pad_gain(0, 2)]);
+    let ctx = test_context();
+    let (_, edits) = map_on_pads(&ctx, &session, track, rack, "All 3 pads • Gain");
+    apply(&mut session, &edits);
+    let all = [0, 2, 3].map(|chain| (0, chain, -2, 0, 0.0, 1.0));
+    assert_eq!(mapped(&session), all);
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+
+    apply(&mut session, &[pad_gain(3, 2)]);
+    let stamp = session.stamp();
+    let ctx = test_context();
+    let (mut editor, edits) = map_on_pads(&ctx, &session, track, rack, "All 3 pads • Gain");
+    assert!(edits.is_empty());
+    let edits = click(&ctx, &mut editor, &session, track, "Confirm reassign");
+    assert_eq!(session.stamp(), stamp);
+    apply(&mut session, &edits);
+    let mut kept = all;
+    kept[1] = (0, 2, -2, 0, 0.2, 0.4);
+    assert_eq!(mapped(&session), kept);
+}
+
+#[test]
+fn f1659_the_knobs_of_a_custom_effect_can_be_mapped_before_approval() {
+    // RackCardView.cs:744-764 lists them, and RackCard.Chains.cs:807-897 picks them on the card.
+    let ctx = test_context();
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    apply(
+        &mut session,
+        &[Command::EditRack {
+            rack,
+            edit: RackEdit::AddChild {
+                chain: 0,
+                kind: DeviceKind::Audio,
+                builtin_kind: 28,
+            },
+        }],
+    );
+    let slot = session.rack_state(rack).unwrap().chains[0].effects.len() - 1;
+    let title = format!("Chain 1 • Custom Audio Effect {} • gain", slot + 1);
+    let before = session.rack_state(rack).unwrap();
+    let expected = RackMappingTarget::Audio {
+        chain: 0,
+        slot,
+        parameter: 0,
+    };
+    let mapped = |commands: &[Command]| match commands {
+        [
+            Command::EditRack {
+                edit:
+                    RackEdit::AddMapping {
+                        macro_index: 0,
+                        target,
+                        min,
+                        max,
+                    },
+                ..
+            },
+        ] => (*target, *min as f32, *max as f32),
+        other => panic!("{other:?}"),
+    };
+
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1", "Map macro"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let edits = click(&ctx, &mut editor, &session, track, &title);
+    assert_eq!(mapped(&edits), (expected, 0.0, 1.0));
+    assert!(editor.poll_custom_action().is_none());
+    apply(&mut session, &edits);
+    let after = session.rack_state(rack).unwrap();
+    assert_eq!(after.mappings.len(), 1);
+
+    load(&mut editor, &session, track);
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    assert!(find_text_position(&shapes, &title).is_some());
+    assert!(find_text_position(&shapes, "Saved target (0, 0, 0)").is_none());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+
+    // On the card, a pick sweeps 30 % around the value that the knob holds.
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1", "Map", "Chain 1", "Custom Audio Effect"] {
+        assert!(
+            click(&ctx, &mut editor, &session, track, label).is_empty(),
+            "{label}"
+        );
+    }
+    let edits = click(&ctx, &mut editor, &session, track, &title);
+    let (target, min, max) = mapped(&edits);
+    assert_eq!((target, max), (expected, 1.0));
+    assert!((min - 0.7).abs() < 1e-6, "{min}");
+    assert!(editor.poll_custom_action().is_none());
+}
+
 /// RackCard.Macros.cs:95 binds MIDI Learn to the macro knob on the card itself.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[test]

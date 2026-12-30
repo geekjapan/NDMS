@@ -528,7 +528,7 @@ impl PluginInspector {
                 ui.ctx().request_repaint();
             }
         }
-        if approved.is_some() && ui.button("Revoke processing approval").clicked() {
+        if approved.is_some() && ui.button(loc("Revoke processing approval")).clicked() {
             request.enabled = false;
             self.rack_request = Some((request, None));
             ui.ctx().request_repaint();
@@ -1062,7 +1062,7 @@ impl PluginInspector {
         self.binaries
             .catalog(ui, session, track, index, visibility, commands);
         #[cfg(target_os = "macos")]
-        ui.collapsing("Apple Lowpass (Audio Unit)", |ui| {
+        ui.collapsing(loc("Apple Lowpass (Audio Unit)"), |ui| {
             if ui
                 .add_enabled(self.scan.is_none(), egui::Button::new("Scan Apple Lowpass"))
                 .clicked()
@@ -1278,8 +1278,8 @@ impl PluginInspector {
                 }
                 let needs_state = !card.value["state"].is_string();
                 let parameters = (view.full || facts.is_none() || needs_state)
-                    && ui.button("Load plug-in parameters")
-                    .on_hover_text("Start the approved plug-in to read its parameters without enabling audio processing.")
+                    && ui.button(loc("Load plug-in parameters"))
+                    .on_hover_text(loc("Start the approved plug-in to read its parameters without enabling audio processing."))
                     .clicked();
                 let native = supports_native_editor(plugin)
                     && open_editor_button(ui, self.pending_open.is_none());
@@ -1431,7 +1431,7 @@ impl PluginInspector {
                         && !keep
                         && matches!(editor.target.saved, SavedState::Insert(_))
                     {
-                        ui.small("To save a card picture on X11, close the editor and enable capture before reopening it.");
+                        ui.small(loc("To save a card picture on X11, close the editor and enable capture before reopening it."));
                     }
                     let window_command = match editor.phase {
                         Phase::EditorOpen => Some((

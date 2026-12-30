@@ -310,21 +310,6 @@ fn copy_move_and_clear_are_atomic_and_preserve_slot_location_settings() {
     assert_eq!(current["tracks"][0]["sessionSlots"], json!([slot]));
     assert_eq!(current["tracks"][1]["sessionSlots"], json!([copy]));
     let stamp = session.stamp();
-    assert!(
-        session
-            .apply(
-                stamp,
-                &[Command::CopySessionSlot {
-                    source_track,
-                    source_scene: 0,
-                    track,
-                    scene: 2,
-                    move_slot: true,
-                }]
-            )
-            .is_err()
-    );
-    assert_eq!(manifest(&session), &current);
     assert_eq!(
         session
             .apply(
@@ -343,7 +328,7 @@ fn copy_move_and_clear_are_atomic_and_preserve_slot_location_settings() {
     apply(
         &mut session,
         &[
-            Command::ClearSessionSlot { track, scene: 2 },
+            // EngineSessionSlots.cpp:673-691 replaces a filled destination.
             Command::CopySessionSlot {
                 source_track,
                 source_scene: 0,
@@ -888,9 +873,9 @@ fn session_lilt_state_follows_the_selected_note_through_bypass_and_undo() {
 
 #[test]
 fn failed_slot_replacement_retains_both_clips_their_ids_and_redo() {
+    // A different kind is what EngineSessionSlots.cpp:676 refuses.
     let mut session = fixture(json!([
-        {"type":1,"articulationMap":{"articulations":[{"id":1}]},
-         "sessionSlots":[{"scene":0,"notes":[{"pitch":60,"length":1,"articulation":1}]}]},
+        {"type":0,"sessionSlots":[{"scene":0,"audio":{"sample":"a.wav"}}]},
         {"type":1,"sessionSlots":[{"scene":2,"name":"Preserve","notes":[]}]}
     ]));
     let source_track = session.track_id(0).unwrap();
@@ -925,6 +910,130 @@ fn failed_slot_replacement_retains_both_clips_their_ids_and_redo() {
     }
     session.redo(stamp).unwrap();
     assert!(session.session_clip_id(track, 2).is_none());
+}
+
+#[test]
+fn f2228_slot_copy_keeps_articulation_ids_across_different_maps() {
+    // EngineSessionSlots.cpp:673-691: ids are copied as they are, no map changes.
+    let map = |ids: &[u16]| {
+        json!({"format":"nota-articulation-map","version":1,"defaultArticulationId":1,
+            "articulations": ids.iter().map(|id| json!({"id":id})).collect::<Vec<_>>()})
+    };
+    for (target_map, move_slot) in [
+        (map(&[1]), false),
+        (map(&[1]), true),
+        (Value::Null, false),
+        (Value::Null, true),
+    ] {
+        let notes = json!([
+            {"pitch":60,"length":1,"articulation":2},
+            {"pitch":62,"start":1,"length":1,"articulation":1}
+        ]);
+        let mut session = fixture(json!([
+            {"type":1,"articulationMap":map(&[1,2]),"sessionSlots":[
+                {"scene":0,"name":"Lead","lengthBeats":2,"notes":notes}]},
+            {"type":1,"articulationMap":target_map,
+             "sessionTakeLengths":[{"scene":1,"mode":1}],
+             "sessionSlots":[{"scene":1,"name":"Old","notes":[]}]}
+        ]));
+        let before = manifest(&session).clone();
+        let copy = Command::CopySessionSlot {
+            source_track: session.track_id(0).unwrap(),
+            source_scene: 0,
+            track: session.track_id(1).unwrap(),
+            scene: 1,
+            move_slot,
+        };
+        apply(&mut session, &[copy]);
+        let after = manifest(&session);
+        let slots = after["tracks"][1]["sessionSlots"].as_array().unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0]["name"], "Lead");
+        assert_eq!(slots[0]["notes"], notes);
+        for (index, track) in before["tracks"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(
+                after["tracks"][index]["articulationMap"],
+                track["articulationMap"]
+            );
+        }
+        assert_eq!(
+            after["tracks"][1]["sessionTakeLengths"],
+            before["tracks"][1]["sessionTakeLengths"]
+        );
+        let kept = after["tracks"][0]["sessionSlots"].as_array().unwrap();
+        assert_eq!(kept.is_empty(), move_slot);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(manifest(&session), &before);
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn f2228_audio_slot_copy_drops_a_take_number_of_the_other_track() {
+    // A slot's take id has no effect in Nota and is never stored for one
+    // (ProjectService.cs:449-465).
+    let mut session = fixture(json!([
+        {"type":0,"takes":[{"id":3}],"sessionSlots":[
+            {"scene":0,"audio":{"sample":"a.wav","active":true,"gain":0.5,"takeId":3}}]},
+        {"type":0}
+    ]));
+    let source_track = session.track_id(0).unwrap();
+    for track in [session.track_id(1).unwrap(), source_track] {
+        apply(
+            &mut session,
+            &[Command::CopySessionSlot {
+                source_track,
+                source_scene: 0,
+                track,
+                scene: 1,
+                move_slot: false,
+            }],
+        );
+    }
+    let tracks = &manifest(&session)["tracks"];
+    assert_eq!(
+        tracks[1]["sessionSlots"],
+        json!([{"scene":1,"audio":{"sample":"a.wav","active":true,"gain":0.5}}])
+    );
+    assert!(tracks[1]["takes"].is_null());
+    assert_eq!(tracks[0]["sessionSlots"][0]["audio"]["takeId"], 3);
+    assert_eq!(tracks[0]["sessionSlots"][1]["audio"]["takeId"], 3);
+}
+
+#[test]
+fn f2228_slot_copy_onto_a_filled_slot_earlier_in_the_same_track() {
+    for move_slot in [false, true] {
+        let mut session = fixture(json!([{"type":1,"sessionSlots":[
+            {"scene":1,"name":"Old","notes":[]},
+            {"scene":0,"name":"Lead","notes":[{"pitch":60,"length":1}]},
+            {"scene":3,"name":"Other","notes":[]}
+        ]}]));
+        let track = session.track_id(0).unwrap();
+        let other = session.session_clip_id(track, 3).unwrap();
+        apply(
+            &mut session,
+            &[Command::CopySessionSlot {
+                source_track: track,
+                source_scene: 0,
+                track,
+                scene: 1,
+                move_slot,
+            }],
+        );
+        let slots = manifest(&session)["tracks"][0]["sessionSlots"]
+            .as_array()
+            .unwrap();
+        let named = |scene: u64| {
+            slots
+                .iter()
+                .find(|slot| slot["scene"] == scene)
+                .map(|slot| slot["name"].as_str().unwrap())
+        };
+        assert_eq!(named(1), Some("Lead"));
+        assert_eq!(named(3), Some("Other"));
+        assert_eq!(named(0), (!move_slot).then_some("Lead"));
+        assert_eq!(session.session_clip_id(track, 3), Some(other));
+    }
 }
 
 #[test]

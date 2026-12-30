@@ -3,6 +3,7 @@
 // KeysInstrumentCard and KeysTremView at ea4778c2.
 
 use super::*;
+use crate::settings::loc;
 use egui::{Align, Layout, RichText, pos2, vec2};
 use ndms_instruments::keys_authoring::{CABINETS, DIVISIONS};
 
@@ -49,7 +50,7 @@ impl Panel<'_> {
                 });
                 self.section(ui, chorus, "Chorus", Some("choruson"), |this, ui| {
                     this.knob(ui, "chorusmix", "Mix", PERCENT);
-                    ui.small("2× BBD");
+                    ui.small(loc("2× BBD"));
                 });
                 self.section(ui, cabinet, "Cabinet", None, |this, ui| {
                     this.choices(ui, "cab", &CABINETS);

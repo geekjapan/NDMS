@@ -24,7 +24,7 @@ use crate::{
         aurora, device_name,
         effect_panel::preview::Audition,
         grain, mosaic,
-        parameters::{Parameter, parameter_groups, parameters},
+        parameters::{Parameter, parameters, rack_child::RackChild, rack_parameter_groups},
         registered_slug, rhythm, sampler, sidechain, twin,
     },
     settings::Language,
@@ -263,6 +263,7 @@ pub(super) struct Editors<'a> {
     pub(super) grain: &'a mut grain::Editor,
     pub(super) sampler: &'a mut sampler::Editor,
     pub(super) mosaic: &'a mut mosaic::Editor,
+    pub(super) playhead: f64,
 }
 
 pub(super) struct Page {
@@ -278,7 +279,7 @@ pub(super) struct Page {
     panel: Option<NativePanel>,
     params: Result<Vec<Parameter>, String>,
     generic: Option<Vec<Parameter>>,
-    value: Value,
+    value: Arc<Value>,
 }
 
 impl Page {
@@ -289,6 +290,22 @@ impl Page {
     }
 
     pub(super) fn show(
+        &self,
+        ui: &mut Ui,
+        mode: PageMode,
+        context: Context<'_>,
+        commands: &mut Vec<Command>,
+        editors: Editors<'_>,
+    ) {
+        let child = context.address.rack_child(&context, self);
+        let draw = |ui: &mut Ui| self.show_page(ui, mode, context, commands, editors);
+        match child {
+            Some(child) => child.scope(ui, draw),
+            None => draw(ui),
+        }
+    }
+
+    fn show_page(
         &self,
         ui: &mut Ui,
         mode: PageMode,
@@ -313,7 +330,7 @@ impl Page {
                 let params = self.generic.as_deref().unwrap_or(params);
                 let audition = address.audition(parent, chain);
                 ui.push_id(chain.session.stamp().revision, |ui| {
-                    parameter_groups(ui, params, None, Some(audition), |index, value| {
+                    rack_parameter_groups(ui, chain.session, params, audition, |index, value| {
                         let values = vec![(index, value as f32)];
                         if matches!(self.panel, Some(NativePanel::Sampler(_))) {
                             address.write_sampler(parent, None, None, values, commands);
@@ -322,7 +339,7 @@ impl Page {
                         }
                     });
                     if params.is_empty() {
-                        ui.label(theme::secondary("No editable parameters."));
+                        ui.label(theme::secondary(loc("No editable parameters.")));
                     }
                 });
             }
@@ -498,6 +515,7 @@ impl Page {
                 let mut values = [0.; ndms_instruments::GRAIN_SCOPE_VALUES];
                 let count = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut values));
                 let scope = &values[..count];
+                let wheels = rack.and_then(|(rack, i)| rack.wheels(i));
                 let actions = rack.and_then(|(rack, i)| rack.instrument_actions(i));
                 let rate = rack.and(meters).map(crate::playback::DeviceMeters::rate);
                 // A rack instrument has no output tap, so its spectra stay empty.
@@ -531,9 +549,13 @@ impl Page {
                                     scope,
                                     lfo: rack
                                         .and_then(|(rack, chain)| rack.lfo_playback(chain, 0, 0)),
+                                    wheels,
                                     actions,
                                     position: rack
                                         .and_then(|(rack, chain)| rack.sampler_position(chain)),
+                                    pitch_wheel: rack
+                                        .and_then(|(rack, chain)| rack.pitch_wheel(chain))
+                                        .map(volt::wheel::Route::Rack),
                                     destination: &destination,
                                 },
                             );
@@ -554,6 +576,7 @@ impl Page {
                                 aurora::Source::Rack(
                                     bytes,
                                     scope,
+                                    wheels,
                                     rack.and_then(|(rack, i)| rack.pitch_wheel(i))
                                         .map(volt::wheel::Route::Rack),
                                 ),
@@ -563,6 +586,7 @@ impl Page {
                     volt::KIND => {
                         let live = volt::Live {
                             scope,
+                            wheels,
                             spectrum: None,
                             pitch_wheel: rack
                                 .and_then(|(rack, i)| rack.pitch_wheel(i))
@@ -573,6 +597,7 @@ impl Page {
                     bass::KIND => {
                         let live = volt::Live {
                             scope,
+                            wheels,
                             spectrum: None,
                             pitch_wheel: rack
                                 .and_then(|(rack, i)| rack.pitch_wheel(i))
@@ -585,7 +610,11 @@ impl Page {
                         pendulum::show(ui, card, chain, params, &mut edits, live, actions);
                     }
                     grain::KIND => {
-                        let source = grain::Source::Rack(scope, rate);
+                        let source = grain::Source::Rack {
+                            sampler: address.grain_sample(parent),
+                            scope,
+                            rate,
+                        };
                         editors
                             .grain
                             .show(ui, card, chain, params, source, &mut edits);
@@ -597,7 +626,7 @@ impl Page {
                         params,
                         &mut edits,
                         rack.map(|_| scope),
-                        false,
+                        (false, editors.playhead),
                     ),
                     operator::KIND => {
                         let wheel = rack
@@ -628,6 +657,7 @@ impl Page {
                             &mut edits,
                             volt::Live {
                                 scope,
+                                wheels,
                                 spectrum: None,
                                 pitch_wheel: rack
                                     .and_then(|(rack, i)| rack.pitch_wheel(i))
@@ -638,6 +668,7 @@ impl Page {
                     consort::KIND => {
                         let live = volt::Live {
                             scope,
+                            wheels,
                             spectrum: None,
                             pitch_wheel: rack
                                 .and_then(|(rack, i)| rack.pitch_wheel(i))
@@ -876,6 +907,51 @@ impl Page {
 }
 
 impl ChildAddress {
+    fn rack_child(self, context: &Context<'_>, page: &Page) -> Option<RackChild> {
+        use ndms_racks::grouping::{DRUM_BASE, MIDI_BASE};
+        let Self::Rack {
+            outer_chain,
+            chain,
+            stage,
+            slot,
+        } = self
+        else {
+            return None;
+        };
+        let host = match (context.parent.stage, outer_chain) {
+            (DeviceKind::Instrument, None) => -1,
+            (DeviceKind::Instrument, Some(outer)) => DRUM_BASE - outer as i32,
+            (DeviceKind::Audio, _) => context.parent.slot as i32,
+            (DeviceKind::Midi, _) => MIDI_BASE - context.parent.slot as i32,
+        };
+        Some(RackChild {
+            track: context.chain.track,
+            rack: context.parent.id,
+            host,
+            chain,
+            stage,
+            slot,
+            value: page.value.clone(),
+        })
+    }
+
+    /// The rack's row for the sample that its Grain plays, or null for the built-in pad.
+    fn grain_sample(self, parent: Card<'_>) -> &Value {
+        let Self::Rack {
+            outer_chain, chain, ..
+        } = self
+        else {
+            return &Value::Null;
+        };
+        let host = outer_chain.map_or(-1, |outer| ndms_racks::grouping::DRUM_BASE - outer as i32);
+        parent.value["rackGrainSamples"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["deviceIndex"] == host && row["chain"] == chain)
+            .unwrap_or(&Value::Null)
+    }
+
     fn in_session(self) -> RackChildAddress {
         match self {
             Self::Rack {
@@ -1195,7 +1271,7 @@ impl ChildAddress {
             panel,
             params,
             generic,
-            value,
+            value: Arc::new(value),
         })
     }
 

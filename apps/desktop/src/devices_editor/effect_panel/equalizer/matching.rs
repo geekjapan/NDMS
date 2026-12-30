@@ -146,14 +146,14 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, view: usize) {
                     state.capture = None;
                     shared.reference = Some((pink(source.as_ref()), "Pink −4.5 dB/oct"));
                 }
-                if ui.button("Reset match").clicked() {
+                if ui.button(loc("Reset match")).clicked() {
                     state = State::default();
                     shared = Shared::default();
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut shared.adaptive, "Adaptive fit");
-                ui.checkbox(&mut shared.preview, "Reference preview");
+                ui.checkbox(&mut shared.adaptive, loc("Adaptive fit"));
+                ui.checkbox(&mut shared.preview, loc("Reference preview"));
                 ui.add(
                     egui::DragValue::new(&mut shared.amount)
                         .range(0.0..=2.0)
@@ -209,10 +209,10 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, view: usize) {
         ui.label(format!("{source} · {target}"));
     };
     if view == VIEW_XL {
-        ui.label("EQ Match");
+        ui.label(loc("EQ Match"));
         content(ui);
     } else {
-        ui.collapsing("EQ Match", content);
+        ui.collapsing(loc("EQ Match"), content);
     }
     ui.data_mut(|d| {
         d.insert_temp(id, state);

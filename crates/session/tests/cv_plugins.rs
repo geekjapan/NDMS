@@ -259,3 +259,137 @@ fn a_cable_reaches_the_named_knobs_of_each_custom_device() {
         assert!(session.cv_link(owner(&session), 0).is_some());
     }
 }
+
+#[test]
+fn a_cable_reaches_the_named_knobs_of_a_custom_effect_in_a_rack() {
+    use std::sync::Arc;
+
+    use ndms_session::{RackEdit, preset::CustomPreset};
+
+    let source = "export default device({params:{gain:percent(50),level:number(1,0,4)},\
+                  process(l,r){return [l*gain*level,r*gain*level];}});";
+    let mut source_session = song(json!({"tracks":[{"type":0}]}));
+    let source_track = source_session.track_id(0).unwrap();
+    assert!(apply(
+        &mut source_session,
+        Command::InsertCustomDevice {
+            track: Some(source_track),
+            kind: DeviceKind::Audio,
+            index: 0,
+            source: source.into(),
+            samples: vec![],
+        },
+    ));
+    let preset = Arc::new(
+        CustomPreset::capture(&source_session, source_track, DeviceKind::Audio, 0).unwrap(),
+    );
+
+    let mut session = song(json!({"tracks":[{
+        "type":1, "instrument":{"kind":6}, "modulators":[{"id":1,"kind":4}]
+    }]}));
+    let track = session.track_id(0).unwrap();
+    assert!(apply(
+        &mut session,
+        Command::InsertDevice {
+            track,
+            kind: DeviceKind::Audio,
+            builtin_kind: 5,
+            index: 0,
+        },
+    ));
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    for edit in [
+        RackEdit::AddChain {
+            instrument_kind: None,
+        },
+        RackEdit::AddCustomPreset { chain: 0, preset },
+    ] {
+        assert!(apply(&mut session, Command::EditRack { rack, edit }));
+    }
+    let child = CvDevice::Rack {
+        rack,
+        outer: None,
+        chain: 0,
+        stage: DeviceKind::Audio,
+        slot: 0,
+        kind_id: 28,
+    };
+    let ports: Vec<_> = session.cv_parameters(child).collect();
+    let names: Vec<_> = ports.iter().map(|(_, info)| &*info.name).collect();
+    assert_eq!(names, ["gain", "level"]);
+    assert!(
+        ports
+            .iter()
+            .all(|(_, info)| (info.minimum, info.maximum) == (0.0, 1.0))
+    );
+    assert_eq!(session.cv_source_parameters(child).count(), 0);
+
+    // Connecting with base: None uses the rack Custom effect's initial knob value.
+    let command = connect(
+        &session,
+        CvParameter {
+            device: child,
+            parameter: ports[1].0,
+        },
+        None,
+    );
+    assert!(apply(&mut session, command));
+    assert_eq!(
+        links(&session)[0],
+        json!({
+            "source": 1,
+            "targetTrack": -1,
+            "device": 0,
+            "targetChain": 0,
+            "targetSlot": 0,
+            "param": 1,
+            "base": 0.25
+        })
+    );
+    let (link, info) = session.cv_link(owner(&session), 0).unwrap();
+    assert_eq!((link.target().parameter, &*info.name), (1, "level"));
+
+    // Editing a knob value updates the base recorded for a new cable on that knob.
+    assert!(apply(
+        &mut session,
+        Command::EditRack {
+            rack,
+            edit: RackEdit::SetCustomParameter {
+                chain: 0,
+                slot: 0,
+                parameter: 0,
+                normalized: 0.75,
+            },
+        },
+    ));
+    let command = connect(
+        &session,
+        CvParameter {
+            device: child,
+            parameter: ports[0].0,
+        },
+        None,
+    );
+    assert!(apply(&mut session, command));
+    assert_eq!(links(&session)[1]["base"], 0.75);
+    assert_eq!(
+        &*session.cv_link(owner(&session), 1).unwrap().1.name,
+        "gain"
+    );
+
+    // Unused knob slots are rejected.
+    let unused = (0..64)
+        .find(|slot| ports.iter().all(|(port, _)| port != slot))
+        .unwrap();
+    for parameter in [unused, 64] {
+        let command = connect(
+            &session,
+            CvParameter {
+                device: child,
+                parameter,
+            },
+            None,
+        );
+        assert!(!apply(&mut session, command));
+    }
+}

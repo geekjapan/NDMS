@@ -11,7 +11,11 @@ use ndms_session::{
     preset::{PresetTag, PresetTarget, factory_catalog},
 };
 
-use super::{Card, Chain, parameters::Parameter};
+use super::{
+    Card, Chain,
+    fields::{self, Fields, PERCENT, Unit},
+    parameters::Parameter,
+};
 use crate::theme;
 
 mod react;
@@ -23,6 +27,13 @@ mod tests;
 pub(super) const KIND: i32 = 11;
 const TARGETS: &[&str] = &["Filter", "Pitch", "Space", "Vector"];
 const RATES: &[&str] = &["1/1", "1/2", "1/4", "1/8", "1/8T", "1/16"];
+const AGE: Unit = Unit::Regions(&[
+    (0.119_999, "clean"),
+    (0.449_999, "vintage"),
+    (0.779_999, "worn"),
+    (1., "broken"),
+]);
+const ENV: Unit = Unit::Regions(&[(0.399_999, "pad"), (0.599_999, "pad→pluck"), (1., "pluck")]);
 
 pub(super) fn show(
     ui: &mut Ui,
@@ -31,7 +42,7 @@ pub(super) fn show(
     params: &[Parameter],
     commands: &mut Vec<Command>,
     live: Option<&[f32]>,
-    header: bool,
+    (header, playhead): (bool, f64),
 ) {
     let Some(registration) = ndms_instruments::REGISTRATIONS
         .iter()
@@ -54,13 +65,6 @@ pub(super) fn show(
     if live.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
-    let mut edit = |index, value| {
-        commands.push(Command::SetDeviceParameter {
-            device: card.id,
-            index,
-            value,
-        })
-    };
     let next = vector::show(
         ui,
         card,
@@ -71,58 +75,69 @@ pub(super) fn show(
     );
     for ((index, _), change) in [x, y].into_iter().zip(next) {
         if let Some(value) = change {
-            edit(index, value);
+            commands.push(Command::SetDeviceParameter {
+                device: card.id,
+                index,
+                value,
+            });
         }
     }
-
-    react::show(ui, card, chain, live);
-
-    let number = |ui: &mut Ui, id, label, edit: &mut dyn FnMut(usize, f64)| {
-        if let Some((index, _)) = parameter(id) {
-            ui.horizontal_wrapped(|ui| {
-                if let (Some(value), ..) =
-                    super::parameters::instrument_number(ui, card, chain, &params[index], label)
-                {
-                    edit(index, value);
-                }
-                ui.label(theme::secondary(label));
-            });
-        }
+    let Some(mut fields) = Fields::new(card, chain, params, commands) else {
+        return;
     };
-    let choice = |ui: &mut Ui, id, label, options: &[&str], edit: &mut dyn FnMut(usize, f64)| {
-        if let Some((index, value)) = parameter(id) {
-            let last = (options.len() - 1) as f64;
-            let current = (value * last).round() as usize;
-            let mut selected = current;
-            ui.horizontal_wrapped(|ui| {
-                let label = ui.label(theme::secondary(label));
-                ComboBox::from_id_salt(id)
-                    .width(ui.available_width().min(96.0))
-                    .truncate()
-                    .show_index(ui, &mut selected, options.len(), |i| options[i])
-                    .labelled_by(label.id);
-            });
-            if selected != current {
-                edit(index, selected as f64 / last);
-            }
-        }
-    };
-    number(ui, "listen", "Listen", &mut edit);
-    choice(ui, "target", "React target", TARGETS, &mut edit);
+    // FluxInstrumentCard.cs:183-199,327-333
+    let assigned = card.value["sidechainSource"].as_u64().is_some();
+    let target = (fields.value("target") * 3.0).round() as usize;
+    let drifts = |snapshot: react::Snapshot| vector::drifts([x.1, y.1], snapshot.vector);
+    ui.label(theme::secondary(if assigned && target == 3 {
+        "dashed — where the reaction pulls"
+    } else if live.is_some_and(drifts) {
+        "dashed — where motion drifts"
+    } else {
+        "four timbres · drag the point"
+    }));
+
+    react::show(ui, card, chain, live, playhead);
+    fields::dimmed(ui, !assigned, |ui| {
+        fields::row(ui, |ui| {
+            fields.number(ui, "listen", "Listen", PERCENT);
+            fields.menu(ui, "target", "React target", TARGETS);
+        });
+        ui.label(theme::secondary("Target — what the reaction drives"));
+        ui.label(theme::secondary(match target {
+            _ if !assigned => "→ assign a source to turn the reaction on",
+            0 => "→ the sidechain opens the filter",
+            1 => "→ the sidechain bends the pitch up",
+            2 => "→ the sidechain swells the space",
+            _ => "→ the sidechain drags the vector in rhythm",
+        }));
+    });
+
     ui.strong(loc("Macros"));
-    number(ui, "age", "Age", &mut edit);
-    number(ui, "motion", "Motion", &mut edit);
-    choice(ui, "motrate", "Motion rate", RATES, &mut edit);
-    for (id, label) in [
-        ("filter", "Filter"),
-        ("env", "Env"),
-        ("space", "Space"),
-        ("glide", "Glide"),
-        ("tune", "Tune"),
-        ("gain", "Volume"),
-    ] {
-        number(ui, id, label, &mut edit);
-    }
+    fields::row(ui, |ui| {
+        fields.number(ui, "age", "Age", AGE);
+        fields.number(ui, "motion", "Motion", PERCENT);
+        fields.menu(ui, "motrate", "Motion rate", RATES);
+        fields.number(ui, "filter", "Filter", cutoff(x.1, y.1));
+        fields.number(ui, "env", "Env", ENV);
+        fields.number(ui, "space", "Space", PERCENT);
+    });
+    fields::row(ui, |ui| {
+        fields.number(ui, "glide", "Glide", Unit::Glide(0.005, 0.6));
+        fields.number(ui, "tune", "Tune", Unit::Range(-50., 50., "ct", 0));
+        fields.number(ui, "gain", "Volume", PERCENT);
+    });
+}
+
+/// What the Filter macro opens to while the vector stands here. Each corner of the pad brings
+/// its own cutoff and brightness (FluxInstrumentCard.cs:47-58).
+fn cutoff(x: f64, y: f64) -> Unit {
+    const WORLDS: [[f64; 2]; 4] = [[0.42, 0.20], [0.88, 0.95], [0.38, 0.10], [0.55, 0.55]];
+    let weights = [(1. - x) * (1. - y), x * (1. - y), (1. - x) * y, x * y];
+    let blend = |part: usize| -> f64 { (0..4).map(|i| WORLDS[i][part] * weights[i]).sum() };
+    let middle = blend(0) * 0.55 + blend(1) * 0.18;
+    let hz = |position: f64| 50. * 360_f64.powf(position);
+    Unit::Kept([hz(middle - 0.45), hz(middle + 0.45)], [hz(0.02), hz(0.99)])
 }
 
 fn presets(

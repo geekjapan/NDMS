@@ -8,7 +8,11 @@ use ndms_session::Command;
 
 use super::{
     Card, Chain, envelope,
-    fields::{BIPOLAR, Fields, PERCENT, Unit, Wave, dimmed, row, tabs},
+    fields::{
+        BIPOLAR, Fields, PERCENT, Unit, Wave, dimmed,
+        parts::{mix, step},
+        row, tabs_with,
+    },
     filter_graph,
     parameters::Parameter,
     volt::{Live, wheel},
@@ -45,14 +49,8 @@ pub(super) fn show(
         return;
     };
     // The voice scope follows incoming MIDI, so the wheels move with the controller.
-    let [pitch, amount] = match live.scope.get(4..6) {
-        Some(&[pitch, amount]) => {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(32));
-            [pitch, amount].map(f64::from)
-        }
-        _ => [fields.value("bend"), fields.value("modwheel")],
-    };
+    let wheels = live.scope.get(4..6).and_then(|pair| pair.try_into().ok());
+    let [pitch, amount] = fields.live_wheels(ui, wheels);
     let generation = chain.session.stamp().generation;
     ui.push_id(("bass", card.id, generation), |ui| {
         let width = ui.available_width().min(700.0);
@@ -92,11 +90,31 @@ pub(super) fn show(
 }
 
 fn sound(ui: &mut Ui, fields: &mut Fields<'_>, live: &Live<'_>) {
-    if tabs(ui, &["Signal", "Mod"]) == 0 {
+    let tab = tabs_with(ui, &["Signal", "Mod"], |ui, tab| {
+        ui.label(theme::secondary(summary(fields, tab)));
+    });
+    if tab == 0 {
         signal(ui, fields, live.spectrum);
     } else {
         modulation(ui, fields, live.scope);
     }
+}
+
+/// What the open tab holds, in a few words.
+fn summary(fields: &Fields<'_>, tab: usize) -> String {
+    let named = |id: &str, names: &[&'static str]| names[step(fields.value(id), names.len())];
+    if tab == 1 {
+        let wave = named("lfowave", &["sin", "tri", "saw", "sqr", "s&h"]);
+        return format!("amp · flt · lfo {wave}");
+    }
+    format!(
+        "{} · {} {} · {} {}",
+        named("oscshape", &["sine", "tri", "saw", "pulse"]),
+        named("subwave", &["sine", "square", "tri"]),
+        named("suboctave", &["−1", "−2"]),
+        named("filtype", &["LP", "HP", "BP", "Notch"]),
+        named("filslope", &["12", "24"]),
+    )
 }
 
 fn signal(ui: &mut Ui, fields: &mut Fields<'_>, spectrum: Option<(f64, &[f32])>) {
@@ -122,13 +140,7 @@ fn signal(ui: &mut Ui, fields: &mut Fields<'_>, spectrum: Option<(f64, &[f32])>)
     });
     row(ui, |ui| {
         fields.number(ui, "sublevel", "Level", PERCENT);
-        let sum = fields.value("osclevel") + fields.value("sublevel");
-        ui.label(theme::secondary(if sum <= 0.001 {
-            "Mix silent".to_owned()
-        } else {
-            format!("Mix {:.1} dB", 20.0 * sum.min(1.0).log10()).replace('-', "−")
-        }))
-        .on_hover_text("Oscillator and sub level together");
+        mix(ui, &["osclevel", "sublevel"].map(|id| fields.value(id)));
     });
     ui.separator();
     filter_graph::show(

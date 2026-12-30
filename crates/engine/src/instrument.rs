@@ -6,8 +6,8 @@ use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
 use ndms_clip::Clip;
 use ndms_midi::{
-    MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline, SessionAudioSegment, SessionAudioSource,
-    SessionClock, SessionMeter,
+    MAX_SEGMENT_FRAMES, MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline, SessionAudioSegment,
+    SessionAudioSource, SessionClock, SessionMeter, TrackLanes, insert_in_order,
 };
 use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiCall};
 use ndms_mixer::Automation;
@@ -153,6 +153,16 @@ impl PlayedInstrument {
             release_ahead: false,
             missed_from: None,
         }
+    }
+
+    /// Carry the sounding instrument over, then drop what only the old lanes had set.
+    pub(crate) fn continue_unchanged(&mut self, previous: &mut Self) -> bool {
+        if !self.instrument.continue_unchanged(&mut previous.instrument) {
+            return false;
+        }
+        self.automation
+            .release_effects_from(&previous.automation, &mut self.instrument);
+        true
     }
 
     /// Whether the track's own notes and parameters fix its sound. MIDI effects
@@ -456,7 +466,7 @@ impl PlayedInstrument {
         }
         let clock = |frame| {
             let beat = tempo.beat_at_sample(frame as f64, rate);
-            (beat, tempo.bpm_at(beat))
+            (beat, tempo.clock_bpm(beat))
         };
         let mut cursor = 0;
         for (offset, frame) in frames.iter_mut().enumerate() {
@@ -526,12 +536,92 @@ const _: () = {
 #[derive(Default)]
 pub struct RoutedMidiCapture {
     pub events: Vec<RoutedMidiEvent>,
+    /// `(wrap, frame, track)` for each source whose Session slot changed during the capture.
+    pub slot_resets: Vec<(usize, u64, usize)>,
     pub wraps: usize,
+    /// Frames rendered since the events were last taken. Each event's offset counts from there.
+    pub frames: u32,
+    /// Whether a source's events were dropped. Only a capture of source wires drops any.
+    pub lost: bool,
+    /// Whether every clip started over. Notes and controllers it still holds are sent again.
+    pub restarted: bool,
+    source_wires: bool,
 }
 
 impl RoutedMidiCapture {
     pub fn enabled(&self) -> bool {
         self.events.capacity() != 0
+    }
+
+    pub(crate) fn reserve(&mut self, capacity: usize) -> Result<(), RenderError> {
+        self.events
+            .try_reserve_exact(capacity)
+            .map_err(|_| RenderError::MidiCapacity)?;
+        self.slot_resets
+            .try_reserve_exact(PLAYER_EVENTS)
+            .map_err(|_| RenderError::MidiCapacity)?;
+        Ok(())
+    }
+
+    pub(crate) fn follow_source_wires(&mut self) {
+        self.source_wires = true;
+    }
+
+    /// Forget what was taken and keep the reserved buffer.
+    pub fn clear(&mut self) {
+        self.events.clear();
+        self.slot_resets.clear();
+        self.wraps = 0;
+        self.frames = 0;
+        self.lost = false;
+    }
+
+    fn push_slot_reset(&mut self, start: u64, frame_offset: u32, track: usize) -> bool {
+        let frame = start.saturating_add(u64::from(frame_offset));
+        let mut kept = push_bounded(&mut self.slot_resets, (self.wraps, frame, track));
+        if self.source_wires {
+            let event = MidiEvent {
+                frame_offset,
+                track,
+                role: 0,
+                channel: 0,
+                kind: MidiEventKind::AllNotesOff,
+            };
+            kept &= self.push(start, None, event);
+        } else {
+            self.lost |= !kept;
+        }
+        kept || self.source_wires
+    }
+
+    /// Whether a source's own wire carries this event into the capture.
+    fn takes(&self, kind: MidiEventKind) -> bool {
+        matches!(
+            kind,
+            MidiEventKind::NoteOn { .. }
+                | MidiEventKind::NoteOff { .. }
+                | MidiEventKind::Expression { .. }
+                | MidiEventKind::AllNotesOff
+        ) || self.source_wires
+            && matches!(
+                kind.with_normalized_controller(),
+                MidiEventKind::Controller { .. }
+            )
+    }
+
+    fn push(&mut self, start: u64, destination: Option<usize>, event: MidiEvent) -> bool {
+        let captured = RoutedMidiEvent::new(
+            start + u64::from(event.frame_offset),
+            self.wraps,
+            destination,
+            MidiEvent {
+                frame_offset: self.frames.saturating_add(event.frame_offset),
+                ..event
+            },
+        );
+        let kept = push_bounded(&mut self.events, captured);
+        self.lost |= !kept;
+        kept || self.source_wires
     }
 }
 
@@ -567,6 +657,8 @@ pub(crate) struct MidiRender {
     // Whether this block records routed MIDI.
     capturing: bool,
     pub(crate) routed_capture: TrackCell<RoutedMidiCapture>,
+    lanes: Vec<TrackCell<TrackLanes>>,
+    segments: Segments,
 }
 
 /// Event buffers for one track at a time. Every rendering thread has its own.
@@ -576,6 +668,8 @@ pub(crate) struct MidiScratch {
     output: Vec<MidiEvent>,
     intermediate: Vec<MidiEvent>,
     merged: Vec<MidiEvent>,
+    /// Where the calls around the frames being prepared begin.
+    calls: Vec<u64>,
 }
 
 impl MidiScratch {
@@ -584,12 +678,14 @@ impl MidiScratch {
         output: usize,
         intermediate: usize,
         merged: usize,
+        calls: usize,
     ) -> Result<Self, RenderError> {
         Ok(Self {
             input: allocated(input)?,
             output: allocated(output)?,
             intermediate: allocated(intermediate)?,
             merged: allocated(merged)?,
+            calls: allocated(calls)?,
         })
     }
 
@@ -600,13 +696,53 @@ impl MidiScratch {
             self.output.capacity(),
             self.intermediate.capacity(),
             self.merged.capacity(),
+            self.calls.capacity(),
         )
+    }
+}
+
+/// Where the calls Nota renders in one piece begin. It reads controller lanes and moving note
+/// expression there.
+#[derive(Default)]
+struct Segments {
+    /// The beginning of the call that the last rendered frame lies in.
+    current: u64,
+    /// The next beginning, or none if the next rendered frame is one.
+    next: Option<u64>,
+    end: u64,
+}
+
+impl Segments {
+    fn after(&self, frame: u64, tempo: &TempoMap, rate: f64) -> u64 {
+        let longest = frame.saturating_add(MAX_SEGMENT_FRAMES);
+        let call = HostCall {
+            start: frame,
+            end: self.end.min(longest),
+        };
+        call.around(Some((tempo, rate)), frame, 1).end
+    }
+
+    /// List the call under way at `start` and those that begin before `end`.
+    fn list(&self, start: u64, end: u64, tempo: &TempoMap, rate: f64, calls: &mut Vec<u64>) {
+        calls.clear();
+        calls.push(self.current);
+        let mut next = self.next;
+        while let Some(frame) = next.filter(|&frame| frame < end) {
+            if frame <= start {
+                calls.clear();
+            }
+            if !push_bounded(calls, frame) {
+                break;
+            }
+            next = Some(self.after(frame, tempo, rate));
+        }
     }
 }
 
 pub(crate) fn input_capacity(
     timeline: &MidiTimeline,
     loop_releases: Option<&[MidiEvent]>,
+    extra_lanes: usize,
 ) -> Result<usize, RenderError> {
     let seam_capacity = loop_releases
         .unwrap_or_default()
@@ -622,7 +758,9 @@ pub(crate) fn input_capacity(
             // A live retrigger can also close its previous voice.
             2 * LIVE_MIDI_CAPACITY
                 + MAX_LOADING_REPLAY_EVENTS
-                + seam_capacity.max(PREVIEW_RELEASE_EVENTS_PER_TRACK),
+                + seam_capacity.max(PREVIEW_RELEASE_EVENTS_PER_TRACK)
+                + timeline.max_lane_events(MIX_FRAMES as u32, extra_lanes)
+                + timeline.max_moves(MIX_FRAMES as u32),
         )
         .ok_or(RenderError::MidiCapacity)
 }
@@ -637,7 +775,7 @@ impl MidiRender {
         (sources, loop_releases): (Vec<Vec<usize>>, Option<Vec<MidiEvent>>),
         key_sources: impl Iterator<Item = usize>,
     ) -> Result<Self, RenderError> {
-        let input = input_capacity(&timeline, loop_releases.as_deref())?;
+        let input = input_capacity(&timeline, loop_releases.as_deref(), 1)?;
         let preview_capacity = timeline.fits_arrangement_chase(
             MIX_FRAMES as u32 + 2,
             loop_releases.as_ref().map_or(0, Vec::len),
@@ -686,12 +824,82 @@ impl MidiRender {
                 output,
                 if staged { output } else { 0 },
                 routes.as_ref().map_or(0, MidiRoutes::merged_capacity),
+                MIX_FRAMES + 1,
             )?,
             live: LiveMidi::new(tracks)?,
             routes,
             capturing: false,
             routed_capture: TrackCell::new(RoutedMidiCapture::default()),
+            lanes: (0..tracks.len())
+                .map(|_| TrackCell::new(TrackLanes::default()))
+                .collect(),
+            segments: Segments::default(),
         })
+    }
+
+    /// Render up to `end` as one call of Nota's, or as the rest of the call already begun.
+    pub(crate) fn begin_segment(&mut self, start: u64, end: u64) {
+        self.segments.end = end;
+        self.segments.next.get_or_insert(start);
+    }
+
+    /// Pass the call beginnings before `end`, once every track has rendered up to it.
+    pub(crate) fn finish_segments(&mut self, end: u64, tempo: &TempoMap, rate: f64) {
+        while let Some(frame) = self.segments.next.filter(|&frame| frame < end) {
+            self.segments.current = frame;
+            self.segments.next = Some(self.segments.after(frame, tempo, rate));
+        }
+    }
+
+    /// The host calls again, or the playhead moved: the next frame begins a call.
+    pub(crate) fn restart_segments(&mut self) {
+        self.segments.next = None;
+    }
+
+    /// The instruments let go of their controllers, so every lane has to send its value again.
+    pub(crate) fn forget_lanes(&mut self) {
+        for lane in &mut self.lanes {
+            lane.get_mut().forget();
+        }
+        self.restart_segments();
+    }
+
+    fn beat_at(&self, start: u64, frame: u64, tempo: &TempoMap, rate: f64) -> f64 {
+        let offset = (frame - start) as usize;
+        let point = self.clocks().iter().rfind(|point| point.offset <= offset);
+        match point.filter(|_| !tempo.has_tempo_lane()) {
+            Some(point) => point.beat + (offset - point.offset) as f64 * point.bpm / (60.0 * rate),
+            None => tempo.beat_at_sample(frame as f64, rate),
+        }
+    }
+
+    /// Add the values of the track's controller lanes at each call that begins in these frames.
+    ///
+    /// # Safety
+    /// The caller must render `track` alone.
+    unsafe fn send_lanes(
+        &self,
+        calls: &[u64],
+        input: &mut Vec<MidiEvent>,
+        track: usize,
+        start: u64,
+        tempo: &TempoMap,
+        rate: f64,
+    ) -> bool {
+        // SAFETY: guaranteed by the caller.
+        let lane = unsafe { self.lanes[track].write() };
+        for &frame in calls {
+            if frame >= start {
+                let at = (
+                    (frame - start) as u32,
+                    self.beat_at(start, frame, tempo, rate),
+                );
+                if !lane.send(&self.timeline, track, at, input) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// A renderer for the same tracks on the look-ahead worker, which borrows the
@@ -857,6 +1065,7 @@ impl MidiRender {
             return true;
         }
         self.live.reset(false);
+        self.forget_lanes();
         if let Some(routes) = &mut self.routes {
             routes.reset(false);
         }
@@ -894,6 +1103,9 @@ impl MidiRender {
                 releases.insert(end, event);
             }
         });
+        for (track, lane) in self.lanes.iter_mut().enumerate() {
+            lane.get_mut().drop_removed(&self.timeline, track);
+        }
         true
     }
 
@@ -974,6 +1186,7 @@ impl MidiRender {
 
     pub fn seek(&mut self, frame: u64, phase: f64, preserve_live: bool, release: bool) {
         self.live.reset(release);
+        self.forget_lanes();
         if let Some(routes) = &mut self.routes {
             routes.reset(preserve_live);
         }
@@ -995,11 +1208,28 @@ impl MidiRender {
         }
     }
 
+    /// Report that a source starts over while others play their slots on.
+    pub(crate) fn end_source(&mut self, frame: u64, track: usize) {
+        let capture = self.routed_capture.get_mut();
+        if capture.enabled() {
+            let kind = MidiEventKind::AllNotesOff;
+            let event = MidiEvent {
+                frame_offset: 0,
+                track,
+                role: 0,
+                channel: 0,
+                kind,
+            };
+            capture.push(frame, None, event);
+        }
+    }
+
     pub(crate) fn seek_session(&mut self, frame: u64, phase: f64) -> bool {
         if self.mode != Schedule::Session || !self.player.has_session_source() {
             return false;
         }
         self.player.seek_session_with_phase(frame, phase);
+        self.forget_lanes();
         true
     }
 
@@ -1240,13 +1470,18 @@ impl MidiRender {
 
     pub fn schedule(
         &mut self,
-        start: u64,
-        frames: u32,
+        (start, frames): (u64, u32),
+        tempo: &TempoMap,
+        rate: f64,
         emit: &mut impl crate::SessionObserver,
     ) -> bool {
         if !self.uses_player() {
             return true;
         }
+        let end = start.saturating_add(u64::from(frames));
+        self.segments
+            .list(start, end, tempo, rate, &mut self.scratch.calls);
+        self.player.set_calls(&self.scratch.calls);
         let Self {
             timeline,
             player,
@@ -1259,8 +1494,11 @@ impl MidiRender {
             audio,
             loop_releases,
             seam,
+            routes,
+            routed_capture,
             ..
         } = self;
+        let routed_capture = routed_capture.get_mut();
         ordered.clear();
         clocks.clear();
         transitions.clear();
@@ -1287,16 +1525,28 @@ impl MidiRender {
             },
             |change, capture| {
                 if change.started || change.frame_offset != 0 || !*dispatched_stops {
+                    let frame = start.saturating_add(u64::from(change.frame_offset));
                     transition_overflow |= !push_bounded(
                         transitions,
                         SessionTransition {
                             track: change.track,
                             scene: change.scene,
-                            frame: start.saturating_add(u64::from(change.frame_offset)),
+                            frame,
                             started: change.started,
                             capture,
                         },
                     );
+                    if routed_capture.enabled()
+                        && routes
+                            .as_ref()
+                            .is_some_and(|routes| routes.feeds(change.track, |_| true))
+                    {
+                        transition_overflow |= !routed_capture.push_slot_reset(
+                            start,
+                            change.frame_offset,
+                            change.track,
+                        );
+                    }
                 }
             },
             |clock| {
@@ -1620,11 +1870,14 @@ impl MidiRender {
             input,
             output,
             intermediate,
+            calls,
             ..
         } = scratch;
         let mut overflow = false;
         input.clear();
         instrument.next_event = u64::MAX;
+        let end = start.saturating_add(frames as u64);
+        self.segments.list(start, end, tempo, rate, calls);
         // Notes that ended while the strip was silent end now. Held ones sound on, and
         // like in Nota the ones that began there stay out.
         let mut release = std::mem::take(&mut instrument.release_ahead);
@@ -1674,6 +1927,8 @@ impl MidiRender {
             {
                 overflow |= !push_bounded(input, event);
             }
+            // SAFETY: the caller renders this track alone.
+            unsafe { self.lanes[track].write() }.observe(&self.timeline, track, input);
         }
         if self.live.parked.is_some() {
             // The transport is stopped. Only the live input runs through this graph.
@@ -1728,10 +1983,19 @@ impl MidiRender {
                     }
                 },
             );
+            let moves = self.timeline.has_moves(track);
+            let phase = tempo.sample_phase();
+            if moves {
+                let window = start..end;
+                self.timeline
+                    .arrangement_moves(track, calls, window, phase, |event| {
+                        let event = self.timeline.playback_event(event);
+                        overflow |= !insert_in_order(input, event);
+                    });
+            }
             if matches!(instrument.instrument, TrackInstrument::Rack(..))
                 && instrument.chain.is_empty()
             {
-                let end = start.saturating_add(frames as u64);
                 self.timeline.arrangement_track_events_with_phase(
                     track,
                     end,
@@ -1744,10 +2008,30 @@ impl MidiRender {
                         }
                     },
                 );
+                let ahead = end.saturating_add(ndms_effects::RAMP_FRAMES as u64);
+                let ahead = end..ahead.min(self.segments.end);
+                if moves && !ahead.is_empty() {
+                    self.segments.list(end, ahead.end, tempo, rate, calls);
+                    self.timeline
+                        .arrangement_moves(track, calls, ahead, phase, |event| {
+                            let frame = end + u64::from(event.frame_offset);
+                            instrument.next_event = instrument.next_event.min(frame);
+                        });
+                    self.segments.list(start, end, tempo, rate, calls);
+                }
             }
+        }
+        let has_lanes = self.live.parked.is_none() && self.timeline.has_lanes(track);
+        if has_lanes {
+            // SAFETY: the caller renders this track alone.
+            overflow |= !unsafe { self.send_lanes(calls, input, track, start, tempo, rate) };
         }
         if overflow || !self.live.merge(input, track, start) {
             return None;
+        }
+        if has_lanes {
+            // SAFETY: the caller renders this track alone.
+            unsafe { self.lanes[track].write() }.observe(&self.timeline, track, input);
         }
         if let Some(activity) = activity
             && input.iter().any(is_activity_event)
@@ -1833,24 +2117,10 @@ impl MidiRender {
             ) {
                 own.extend_from_slice(events);
                 if capture.enabled() {
-                    for &event in own.iter().filter(|event| {
-                        matches!(
-                            event.kind,
-                            MidiEventKind::NoteOn { .. }
-                                | MidiEventKind::NoteOff { .. }
-                                | MidiEventKind::Expression { .. }
-                                | MidiEventKind::AllNotesOff
-                        )
-                    }) {
-                        valid &= push_bounded(
-                            &mut capture.events,
-                            RoutedMidiEvent::new(
-                                start + u64::from(event.frame_offset),
-                                capture.wraps,
-                                None,
-                                event,
-                            ),
-                        );
+                    for &event in own.iter() {
+                        if capture.takes(event.kind) {
+                            valid &= capture.push(start, None, event);
+                        }
                     }
                 }
             } else {
@@ -1861,7 +2131,7 @@ impl MidiRender {
         keys.capture_scales(tracks, frames);
         self.routes = Some(routes);
         self.return_scratch(scratch);
-        self.capturing = capture.enabled();
+        self.capturing = capture.enabled() && !capture.source_wires;
         *self.routed_capture.get_mut() = capture;
         valid
     }
@@ -1926,15 +2196,7 @@ impl MidiRender {
                             MidiEventKind::Controller { .. }
                         )
                     }) {
-                        if !push_bounded(
-                            &mut capture.events,
-                            RoutedMidiEvent::new(
-                                start + u64::from(event.frame_offset),
-                                capture.wraps,
-                                Some(track),
-                                event,
-                            ),
-                        ) {
+                        if !capture.push(start, Some(track), event) {
                             return None;
                         }
                     }

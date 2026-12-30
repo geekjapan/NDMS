@@ -303,6 +303,9 @@ impl Sidechains {
     pub(crate) fn replace_instrument(&mut self, id: u32, kind: i64, bypassed: bool) {
         self.retire_parts(id);
         if let Some(input) = self.tracks.get_mut(&id) {
+            if matches!(input.kind, 3 | 4) {
+                input.nested.retain(|(host, _)| !instrument_host(*host));
+            }
             input.set_instrument(kind, bypassed);
         }
     }
@@ -399,6 +402,13 @@ impl Sidechains {
         }
     }
 
+    fn input_mut(&mut self, id: u32) -> Option<&mut Input> {
+        match id {
+            0 => self.master.as_mut(),
+            _ => self.tracks.get_mut(&id),
+        }
+    }
+
     pub(crate) fn transfer(
         &mut self,
         tracks: &[crate::project_view::Track],
@@ -420,7 +430,7 @@ impl Sidechains {
             DeviceKind::Midi => -1000 - index as i64,
             _ => index as i64,
         };
-        let source = self.tracks.get_mut(&source).ok_or("unknown trackId")?;
+        let source = self.input_mut(source).ok_or("unknown trackId")?;
         let mut effect = if kind == DeviceKind::Audio {
             let effect = source
                 .effects
@@ -459,10 +469,7 @@ impl Sidechains {
             cleared |= key.source == Some(target);
             key.remove_source(target);
         };
-        let destination = self
-            .tracks
-            .get_mut(&target)
-            .ok_or("unknown targetTrackId")?;
+        let destination = self.input_mut(target).ok_or("unknown targetTrackId")?;
         if let Some(ref mut effect) = effect {
             clear(&mut effect.key);
         }
@@ -515,7 +522,7 @@ impl Sidechains {
             cleared |= key.source == Some(target);
             key.remove_source(target);
         }
-        self.replace_instrument(target, i64::from(kind as u32), false);
+        self.replace_instrument(target, i64::from(kind), false);
         let destination = self.tracks.get_mut(&target).unwrap();
         destination.instrument = key;
         destination.bypassed = bypassed;
@@ -602,12 +609,10 @@ impl Sidechains {
             }
             let input = view.tracks.get(&source).ok_or("unknown sourceTrackId")?;
             if change.key.part >= 0
-                && (input.frozen
-                    || input.bypassed
-                    || change.key.part as usize
-                        >= input.part_count(project.rack_layouts.get(&source))?)
+                && change.key.part as usize
+                    >= input.part_count(project.rack_layouts.get(&source))?
             {
-                return Err("source has no playable instrument part at that index");
+                return Err("source has no instrument part at that index");
             }
         }
         let input = view

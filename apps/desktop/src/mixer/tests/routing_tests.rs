@@ -422,6 +422,9 @@ fn check_return_export(solo: bool) {
                 dock.app.tick_export(&dock.ctx);
                 std::thread::sleep(Duration::from_millis(2));
             }
+            if mode == files::ExportMode::Mix {
+                assert_eq!(files::TEST_SUGGESTION.take(), "Nota Export.wav");
+            }
             let file = match mode {
                 files::ExportMode::Mix => target,
                 files::ExportMode::Stems => target.join("01 Audio 11.wav"),
@@ -927,8 +930,7 @@ fn f0418_cue_strip_shows_click_sources_and_its_own_stereo_peak_hold() {
             true_peak: [0.25, 0.125],
         };
         let first = frame(true, Some(loud), vec![]);
-        assert!(has_text(&first, "Click"));
-        assert!(has_text(&first, "Guide, Room"));
+        assert!(has_text(&first, "Guide, Room + click"));
         assert!(has_text(&first, "5 (mono) · Synthetic"));
         let meter = control(&first, cue).1;
         let details = meter.value().unwrap();
@@ -942,7 +944,7 @@ fn f0418_cue_strip_shows_click_sources_and_its_own_stereo_peak_hold() {
         );
         let silent = Some(MixerLevel::default());
         let second = frame(false, silent, vec![]);
-        assert!(!has_text(&second, "Click"));
+        assert!(has_text(&second, "Guide, Room"));
         assert!(
             control(&second, cue)
                 .1

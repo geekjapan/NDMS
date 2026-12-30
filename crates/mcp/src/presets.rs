@@ -62,6 +62,9 @@ pub(crate) fn apply_factory(
     let patch = preset.patch(in_place).ok_or(UNKNOWN)?;
     let (target, tag) = if in_place {
         let track = tools::track_id(args)?;
+        if !has_devices(session, track) {
+            return Ok(json!("Track not found."));
+        }
         let (surface, index) = read_address(device_index(args)?, preset.kind == DeviceKind::Midi);
         if surface != preset.kind {
             return Ok(json!("Preset needs a matching built-in device."));
@@ -71,7 +74,7 @@ pub(crate) fn apply_factory(
             Some((preset.id.clone(), preset.name().into())),
         )
     } else {
-        let Some(target) = append_target(preset.kind, args) else {
+        let Some(target) = append_target(preset.kind, args, session) else {
             return Ok(json!("Select a track first."));
         };
         (target, None)
@@ -130,16 +133,21 @@ fn apply_all(session: &mut ProjectSession, stamp: Stamp, commands: &[Command]) -
     }
 }
 
-fn append_target(kind: DeviceKind, args: &Value) -> Option<PresetTarget> {
+fn has_devices(session: &ProjectSession, track: TrackId) -> bool {
+    track == TrackId::MASTER || session.track_index(track).is_some()
+}
+
+/// Any id of an existing track or the Master, as TrackCollection.FindById takes (54-58).
+/// The Master is masterTrackId, which is 1000000 in Nota (Types.h:10) and passes the check for a
+/// positive id (PresetStore.cs:19). Here it is 0.
+fn append_target(kind: DeviceKind, args: &Value, session: &ProjectSession) -> Option<PresetTarget> {
     if kind == DeviceKind::Instrument {
-        Some(PresetTarget::NewTrack)
-    } else {
-        // The original finds the Master under the ID that it publishes (TrackCollection.cs:54-58).
-        // Here that ID is 0, `masterTrackId` in the overview. A missing ID names no track.
-        serde_json::from_value(args["targetTrackId"].clone())
-            .ok()
-            .map(PresetTarget::Append)
+        return Some(PresetTarget::NewTrack);
     }
+    serde_json::from_value(args["targetTrackId"].clone())
+        .ok()
+        .filter(|&track| has_devices(session, track))
+        .map(PresetTarget::Append)
 }
 
 fn device_index(args: &Value) -> Result<i32, String> {
@@ -354,7 +362,7 @@ impl UserPresets {
         let Some(preset) = args["path"].as_str().and_then(|path| self.resolve(path)) else {
             return json!(UNKNOWN_USER);
         };
-        let Some(target) = append_target(preset.kind(), args) else {
+        let Some(target) = append_target(preset.kind(), args, session) else {
             return json!("Select a track first.");
         };
         let command = match &preset.sound {

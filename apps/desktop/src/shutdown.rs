@@ -174,7 +174,7 @@ impl Desktop {
     pub(super) fn autosave_result(
         &mut self,
         result: Result<bool, ndms_history::HistoryError>,
-        task: &str,
+        task: &'static str,
     ) {
         match result {
             Ok(_) => self.shutdown.resolved("autosave"),

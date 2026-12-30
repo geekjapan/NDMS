@@ -3,7 +3,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
-use crate::devices_editor::{RackChild, registered_slug, stage_values, surface_parameters};
+use crate::devices_editor::{
+    RackChild, builtin_kind, registered_slug, stage_values, surface_parameters,
+};
+use crate::midi_monitor::PageParameter;
 use ndms_session::{AutomationTarget, DeviceId, DeviceKind};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -429,33 +432,53 @@ pub(super) struct Parameter {
     focused: bool,
 }
 
+/// The device parameter a card control edits, when the control still names that device.
+pub(super) fn device_parameter<'a>(
+    control: &crate::control_automation::Control<'a>,
+) -> Option<PageParameter<'a>> {
+    let AutomationTarget::Device { device, param } = control.target else {
+        return None;
+    };
+    let (kind, slot, index) = control.key.device()?;
+    let session = control.session;
+    let (track, stage, _) = session.song_midi_device(device)?;
+    if index != param || kind != stage || session.device_id(track, stage, slot) != Some(device) {
+        return None;
+    }
+    let node = &session.document().manifest()["tracks"][session.track_index(track)?];
+    Some(PageParameter {
+        session,
+        device: Some(device),
+        stage,
+        node: stage_values(node, stage).get(slot)?,
+        index,
+    })
+}
+
 impl Parameter {
     pub(super) fn new(
-        control: &crate::control_automation::Control<'_>,
+        parameter: &PageParameter<'_>,
         layout: &Layout,
         focus: Option<(DeviceId, usize)>,
     ) -> Option<Self> {
-        let AutomationTarget::Device { device, param } = control.target else {
-            return None;
-        };
-        let (kind, slot, index) = control.key.device()?;
-        let session = control.session;
-        let (track, stage, code) = session.song_midi_device(device)?;
-        if index != param || kind != stage || session.device_id(track, stage, slot) != Some(device)
-        {
-            return None;
-        }
-        let key = type_key(kind, code)?;
-        let node = &session.document().manifest()["tracks"][session.track_index(track)?];
-        let device_node = stage_values(node, kind).get(slot)?;
-        let params = surface_parameters(session.document(), kind, device_node);
+        let PageParameter {
+            session,
+            device,
+            stage,
+            node,
+            index: param,
+        } = *parameter;
+        // A track without an instrument record plays the default synth.
+        let code = builtin_kind(stage, node).or((stage == DeviceKind::Instrument).then_some(0))?;
+        let key = type_key(stage, code)?;
+        let params = surface_parameters(session.document(), stage, node);
         let name = &params.iter().find(|(i, _)| *i == param)?.1;
         let repeated = params.iter().filter(|(_, n)| n == name).count() != 1;
         if repeated && ids(&key).is_empty() {
             return None;
         }
         let pages = layout.pages(&key, &params);
-        let current = focus.filter(|(id, _)| *id == device);
+        let current = focus.filter(|(id, _)| device == Some(*id));
         let page = current.map_or(0, |(_, page)| page.min(pages.len() - 1));
         Some(Self {
             edited: layout.edited(&key).is_some(),
@@ -508,7 +531,10 @@ impl Parameter {
         let mut bound = false;
         for (index, name) in params.iter().enumerate() {
             if self.focused && available[index] && self.holds(name) {
-                ui.label(format!("Knob {}", index + 1));
+                ui.label(crate::settings::loc_format(
+                    "Knob {0}",
+                    &[&(index + 1).to_string()],
+                ));
                 bound = true;
             }
         }
@@ -517,9 +543,10 @@ impl Parameter {
         } else if ui.button(crate::settings::loc("Unbind")).clicked() {
             edit = Some(self.place(None));
         }
-        ui.menu_button("Bind to", |ui| {
+        ui.menu_button(crate::settings::loc("Bind to"), |ui| {
             for (index, enabled) in available.into_iter().enumerate() {
-                let mut label = format!("Knob {}", index + 1);
+                let mut label =
+                    crate::settings::loc_format("Knob {0}", &[&(index + 1).to_string()]);
                 if let Some((_, name)) = params.get(index).and_then(|slot| self.on(slot)) {
                     label.push_str(" — ");
                     label.push_str(name);

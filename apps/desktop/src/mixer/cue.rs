@@ -126,12 +126,19 @@ pub(super) fn strip(
                 [one, two] => format!("{one}, {two}"),
                 _ => format!("{} cued tracks", sources.len()),
             };
-            ui.add(egui::Label::new(secondary(source_label)).truncate())
-                .on_hover_text(sources.join(", "));
-
+            // One line for all that Cue plays (MixerView.Cue.cs:68-82).
+            let mut names = sources.join(", ");
+            let mut heard = source_label;
             if monitor.click {
-                ui.label(secondary(loc("Click")));
+                names = if names.is_empty() {
+                    "Click".into()
+                } else {
+                    format!("{names}, click")
+                };
+                heard.push_str(" + click");
             }
+            ui.add(egui::Label::new(secondary(heard)).truncate())
+                .on_hover_text(names);
 
             let stamp = session.stamp();
             let label = ui.label(secondary(loc("Cue gain")));

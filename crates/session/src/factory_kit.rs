@@ -29,11 +29,22 @@ pub enum FactoryKitDestination {
     Existing(TrackId),
 }
 
+/// Where a kit goes in the Instrument Rack of an existing track.
+#[derive(Clone, Copy)]
+enum RackSlot {
+    /// The Drum Rack that a chain already holds.
+    Nested(usize),
+    /// A new Drum Rack in place of a chain's instrument.
+    Replace(usize),
+    /// A new Drum Rack on a chain after the others.
+    Append,
+}
+
 pub struct FactoryKitWork {
     snapshot: crate::Snapshot,
     stamp: Stamp,
     destination: FactoryKitDestination,
-    nested: Option<(DeviceId, usize)>,
+    rack: Option<(DeviceId, RackSlot)>,
     starter_clip: bool,
 }
 
@@ -334,7 +345,7 @@ impl ProjectSession {
             snapshot: self.current.clone(),
             stamp,
             destination,
-            nested: None,
+            rack: None,
             starter_clip: false,
         })
     }
@@ -346,6 +357,29 @@ impl ProjectSession {
         rack: DeviceId,
         outer_chain: usize,
     ) -> Result<FactoryKitWork, SessionError> {
+        self.rack_kit(stamp, track, rack, RackSlot::Nested(outer_chain))
+    }
+
+    /// A kit as a nested Drum Rack: in place of the chain's instrument, or on a new chain.
+    /// Everything else on the chain stays (RackCard.Chains.cs:383-474).
+    pub fn prepare_rack_chain_factory_kit(
+        &self,
+        stamp: Stamp,
+        track: TrackId,
+        rack: DeviceId,
+        chain: Option<usize>,
+    ) -> Result<FactoryKitWork, SessionError> {
+        let slot = chain.map_or(RackSlot::Append, RackSlot::Replace);
+        self.rack_kit(stamp, track, rack, slot)
+    }
+
+    fn rack_kit(
+        &self,
+        stamp: Stamp,
+        track: TrackId,
+        rack: DeviceId,
+        slot: RackSlot,
+    ) -> Result<FactoryKitWork, SessionError> {
         self.check_stamp(stamp)?;
         if self.device_id(track, DeviceKind::Instrument, 0) != Some(rack) {
             return Err(SessionError::InvalidEdit("unknown nested drum rack owner"));
@@ -354,7 +388,7 @@ impl ProjectSession {
             snapshot: self.current.clone(),
             stamp,
             destination: FactoryKitDestination::Existing(track),
-            nested: Some((rack, outer_chain)),
+            rack: Some((rack, slot)),
             starter_clip: false,
         })
     }
@@ -406,11 +440,12 @@ impl FactoryKitWork {
                         track
                     }
                 };
-                count = if let Some((rack, outer_chain)) = self.nested {
+                count = if let Some((rack, slot)) = self.rack {
+                    let chain = open_rack_slot(candidate, rack, slot)?;
                     install_rack(
                         candidate,
                         rack,
-                        Some(outer_chain),
+                        Some(chain),
                         recipe.0,
                         &prepared.samples,
                         false,
@@ -430,6 +465,40 @@ impl FactoryKitWork {
             pads: count,
         })
     }
+}
+
+/// The chain that holds an empty Drum Rack for the kit, or the one it already has.
+fn open_rack_slot(
+    candidate: &mut Candidate<'_>,
+    rack: DeviceId,
+    slot: RackSlot,
+) -> Result<usize, SessionError> {
+    let (chain, edit) = match slot {
+        RackSlot::Nested(chain) => return Ok(chain),
+        RackSlot::Replace(chain) => (
+            chain,
+            crate::RackEdit::SetChainInstrument {
+                chain,
+                instrument_kind: 4,
+            },
+        ),
+        RackSlot::Append => {
+            let position = device::position(candidate, rack)?;
+            let state = rack_edit::read_at(
+                &candidate.document,
+                device::get(candidate, position),
+                position,
+            )?;
+            (
+                state.chains.len(),
+                crate::RackEdit::AddChain {
+                    instrument_kind: Some(4),
+                },
+            )
+        }
+    };
+    crate::rack_transactions::apply(candidate, rack, None, &edit)?;
+    Ok(chain)
 }
 
 fn install_rack(
@@ -478,15 +547,16 @@ fn install_rack(
             "factory kit replacement would disconnect rack automation or routing",
         ));
     }
-    if outer_chain.is_none() {
-        candidate.sync_track_sidecars()?;
-        crate::rack_transactions::midi_learn::remap_chains(
-            candidate.document.to_mut(),
-            position.track,
-            host,
-            &vec![None; state.chains.len()],
-        )?;
-    }
+    candidate.sync_track_sidecars()?;
+    crate::rack_transactions::midi_learn::remap_chains(
+        candidate.document.to_mut(),
+        &crate::song_midi::RackScope {
+            track: position.track,
+            host: -1,
+            outer: outer_chain,
+        },
+        &vec![None; state.chains.len()],
+    )?;
     configure_rack(state, kit)?;
     for ((chain, pad), asset) in state.chains.iter_mut().zip(&kit.pads).zip(samples) {
         let audio = asset.audio();

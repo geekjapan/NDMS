@@ -2,6 +2,7 @@
 // Horizontal peak meters follow Nota MeterBar at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use crate::theme::{DANGER, GREEN, WARNING, color as themed, role, role_color};
 use eframe::egui::{self, Rect, Sense, Ui};
 
@@ -22,7 +23,7 @@ pub(super) fn meter(ui: &mut Ui, label: &str, levels: Option<[f32; 2]>) {
         if response.clicked() || levels.is_none() {
             hold = db;
         }
-        response.on_hover_text("Click to clear peak hold");
+        response.on_hover_text(loc("Click to clear peak hold"));
         let zones = [
             (-60., -6., role_color("MeterSafe", themed(GREEN))),
             (-6., 0., role_color("MeterHot", themed(WARNING))),

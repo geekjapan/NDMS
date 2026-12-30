@@ -5,9 +5,11 @@ use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use crate::{
-    ExpressionDimension, MidiError, MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline,
-    SessionMeter, SlotChange,
+    ExpressionDimension, LaneOutput, MAX_BLOCK_EVENTS, MidiError, MidiEvent, MidiEventKind,
+    MidiPlayer, MidiTimeline, SessionMeter, SlotChange,
 };
+
+mod moves;
 
 fn timeline(tracks: Value, session: Value) -> MidiTimeline {
     prepare_fixture(tracks, session, 1000)
@@ -24,17 +26,58 @@ fn prepare_fixture(tracks: Value, session: Value, sample_rate: impl Into<f64>) -
     MidiTimeline::prepare(&doc, &map, sample_rate).unwrap()
 }
 
+/// Play the arrangement in host calls of `block` frames. As in Nota, a call ends early at a tempo
+/// change (RenderBlockLoop.cpp:578-590) and reads controller lanes and moving expression where it
+/// begins.
 fn arrangement(timeline: &MidiTimeline, block: u32) -> Vec<(u64, MidiEvent)> {
+    arrangement_in_pieces(timeline, block, block)
+}
+
+/// Prepare each host call in pieces of at most `piece` frames.
+fn arrangement_in_pieces(timeline: &MidiTimeline, block: u32, piece: u32) -> Vec<(u64, MidiEvent)> {
+    let mut lanes = LaneOutput::new(timeline.tracks.len());
+    let changes = timeline.tempo.change_beats();
+    let changes: Vec<_> = changes
+        .map(|beat| timeline.tempo.beat_to_frame(beat, timeline.sample_rate))
+        .collect();
     let mut out = Vec::new();
     let mut start = 0;
+    let mut call = 0;
+    let mut call_end = 0;
     while start < timeline.duration_frames() {
-        timeline.arrangement_events(start, block, |mut event| {
-            let frame = start + u64::from(event.frame_offset);
-            event.frame_offset = 0;
-            out.push((frame, event));
-        });
-        start += u64::from(block);
+        if start == call_end {
+            call_end += u64::from(block);
+            call = start;
+        }
+        if changes.contains(&start) {
+            call = start;
+        }
+        let change = changes.iter().copied().find(|&frame| frame > start);
+        let end = change.map_or(call_end, |frame| frame.min(call_end));
+        let end = end.min(start + u64::from(piece));
+        let beat = timeline.tempo.frame_to_beat(start, timeline.sample_rate);
+        for track in 0..timeline.tracks.len() {
+            let mut events = Vec::with_capacity(MAX_BLOCK_EVENTS);
+            let frames = (end - start) as u32;
+            timeline.arrangement_track_events(track, start, frames, |event| events.push(event));
+            timeline.arrangement_moves(track, &[call], start..end, 0.0, |event| {
+                assert!(crate::insert_in_order(&mut events, event));
+            });
+            assert!(start != call || lanes.send(timeline, track, (0, beat), &mut events));
+            lanes.observe(timeline, track, &events);
+            for mut event in events {
+                let frame = start + u64::from(event.frame_offset);
+                event.frame_offset = 0;
+                event.kind = match event.kind {
+                    MidiEventKind::ArticulationAction { action, .. } => action.as_midi(),
+                    kind => kind,
+                };
+                out.push((frame, event));
+            }
+        }
+        start = end;
     }
+    out.sort_by_key(|&(frame, _)| frame);
     out
 }
 
@@ -299,7 +342,7 @@ fn track_lanes_follow_same_sample_notes() {
         Value::Null,
     );
     let at = |frame| -> Vec<_> {
-        arrangement(&midi, 64)
+        arrangement(&midi, 50)
             .into_iter()
             .filter_map(|(at, event)| (at == frame).then_some(event.kind))
             .collect()
@@ -412,7 +455,8 @@ fn note_expression_is_independent_of_point_density_and_chases_at_seek() {
     let sparse = prepare(1);
     let dense = prepare(1024);
     let events = arrangement(&sparse, 373);
-    let dense_events = arrangement(&dense, 256);
+    // Both are read on the grid of the same calls (RenderLiveMidi.cpp:83-111).
+    let dense_events = arrangement_in_pieces(&dense, 373, 256);
     assert_eq!(events.len(), dense_events.len());
     for (sparse_event, dense_event) in events.iter().zip(dense_events) {
         assert_eq!(*sparse_event, dense_event);
@@ -464,7 +508,8 @@ fn controller_pickup_role_articulation_and_polyphonic_expression() {
         Value::Null,
     );
     let events = arrangement(&midi, 127);
-    assert_eq!(events, arrangement(&midi, 64));
+    // The host calls set the grid of moving expression (RenderLiveMidi.cpp:83-111).
+    assert_eq!(events, arrangement_in_pieces(&midi, 127, 64));
     assert!(
         events
             .iter()
@@ -598,6 +643,8 @@ fn scene_replacement_cancellation_and_arrangement_chase() {
 
 type Timed<T> = Vec<(u64, T)>;
 
+/// Play in pieces of `block` frames of host calls of 1000. Moving expression is read where the
+/// host calls begin (RenderLiveMidi.cpp:83-111).
 fn session(timeline: &MidiTimeline, block: u32) -> (Timed<MidiEvent>, Timed<SlotChange>) {
     let mut player = timeline.new_player();
     player.queue_scene(timeline, 0).unwrap();
@@ -606,6 +653,8 @@ fn session(timeline: &MidiTimeline, block: u32) -> (Timed<MidiEvent>, Timed<Slot
     while player.position() < 2500 {
         let frame = player.position();
         let count = block.min((2500 - frame) as u32);
+        let calls = frame / 1000..(frame + u64::from(count)).div_ceil(1000);
+        player.set_calls(&calls.map(|call| call * 1000).collect::<Vec<_>>());
         player
             .process_with_changes(
                 timeline,
@@ -731,14 +780,23 @@ fn tempo_map_and_track_automation_share_the_same_clock() {
             _ => None,
         })
         .collect();
-    assert_eq!(sustain, [(0, 127), (500, 0)]);
+    // Nota reads the lane where each 31-frame call begins, and again at the tempo change.
+    let expected: Vec<_> = (0..17)
+        .map(|call| 31 * call)
+        .chain([500])
+        .map(|frame| (frame, (127.0 * (1.0 - frame as f64 / 500.0)).round() as u8))
+        .collect();
+    assert_eq!(sustain, expected);
     let n = notes(&events);
     assert_eq!((n[0].0, n[1].0), (1000, 1500));
     let mut track = Vec::new();
     midi.arrangement_track_events(0, 500, 1000, |event| track.push(event));
-    assert_eq!(track.len(), 2);
-    assert_eq!(track[0].frame_offset, 0);
-    assert_eq!(track[1].frame_offset, 500);
+    let mut lanes = vec![track[0]];
+    lanes.reserve(1);
+    assert!(LaneOutput::new(1).send(&midi, 0, (0, 1.0), &mut lanes));
+    assert_eq!(lanes.len(), 2);
+    assert_eq!(lanes[0].frame_offset, 0);
+    assert_eq!(lanes[1].frame_offset, 500);
     assert_eq!(midi.arrangement_max_track_events(500), 1);
     assert_eq!(midi.arrangement_max_track_events(501), 2);
 }
@@ -1581,6 +1639,42 @@ fn session_loop_seam_starts_waiting_slot_and_keeps_its_note_through_next_wrap() 
 }
 
 #[test]
+fn f2228_slot_note_with_an_unknown_articulation_uses_the_default_entry() {
+    // ArticulationTable.cpp:71-74, which a slot copied to another track relies on.
+    use crate::ArticulationAction::KeyOn;
+    for (default, expected) in [(Some(1), Some(24)), (None, None)] {
+        let mut map = json!({
+            "format":"nota-articulation-map","version":1,"articulations":[
+                {"id":1,"actions":[{"kind":"keyswitch","data1":24,"data2":100}]}
+            ]
+        });
+        if let Some(default) = default {
+            map["defaultArticulationId"] = json!(default);
+        }
+        let midi = timeline(
+            json!([{"type":1,"articulationMap":map,"sessionSlots":[{"scene":0,"lengthBeats":4,
+                "notes":[{"pitch":67,"start":0,"length":1,"articulation":9}]}]}]),
+            json!({"launchQuant":0}),
+        );
+        let mut player = midi.new_player();
+        player.queue_slot(&midi, 0, 0).unwrap();
+        let mut keyswitch = None;
+        player
+            .process(&midi, 10, |event| {
+                if let MidiEventKind::ArticulationAction {
+                    action: KeyOn { pitch, .. },
+                    ..
+                } = event.kind
+                {
+                    keyswitch = Some(pitch);
+                }
+            })
+            .unwrap();
+        assert_eq!(keyswitch, expected);
+    }
+}
+
+#[test]
 fn short_wraps_release_and_replay_only_arrangement_switches_without_allocating() {
     use crate::ArticulationAction::{KeyOff, KeyOn};
     let map = json!({
@@ -1813,6 +1907,126 @@ fn recorded_note_edges_truncate_like_nota() {
         let expected = [(22, true, 60), (recorded, true, 61)];
         assert_eq!(note_edges(&indexed), expected);
         assert_eq!(note_edges(&played), expected);
+    }
+}
+
+/// Play a track in blocks, from prepared events and through a player.
+fn played(midi: &MidiTimeline, block: u32, frames: u64) -> [Vec<(u64, MidiEvent)>; 2] {
+    let mut player = midi.new_player();
+    let mut out = [Vec::new(), Vec::new()];
+    for start in (0..frames).step_by(block as usize) {
+        midi.arrangement_track_events(0, start, block, |event| {
+            out[0].push((start + u64::from(event.frame_offset), event));
+        });
+        player
+            .process(midi, block, |event| {
+                out[1].push((start + u64::from(event.frame_offset), event));
+            })
+            .unwrap();
+    }
+    out
+}
+
+/// Clips whose edges fall between samples, at 22050.5 samples per beat.
+fn fractional_clips() -> MidiTimeline {
+    prepare_fixture(
+        json!([{"type":1,"midiClips":[
+            {"startBeat":0.1,"lengthBeats":2.2,"notes":[
+                {"pitch":60,"start":0.3,"length":0.45},
+                {"pitch":62,"start":1.0 / 3.0,"length":0.7}
+            ],"controllers":[
+                {"ctl":1,"beats":[0.1,0.103,0.11,0.112],"values":[0.2_f32,0.8_f32,0.8_f32,0.1_f32]},
+                {"ctl":64,"beats":[0.2,0.70001],"values":[1,0]}
+            ]},
+            {"startBeat":2.5,"lengthBeats":1.1,
+             "loop":{"begin":0.1,"end":0.1 + 1.0 / 3.0,"offset":0.2},"notes":[
+                {"pitch":65,"start":0.15,"length":0.2},{"pitch":67,"start":0.35,"length":0.3}
+            ]}
+        ]}]),
+        Value::Null,
+        44_101,
+    )
+}
+
+// The frames come from the pinned build's gatherInstrumentNotes (RenderMidiAndSynth.cpp:101-240).
+#[test]
+fn arrangement_notes_sound_on_the_frames_of_the_pinned_build() {
+    let merged = prepare_fixture(
+        json!([{"type":1,"midiClips":[{"startBeat":1,"lengthBeats":3.5,"notes":[
+            {"pitch":64,"start":1.85,"length":1.499_999_999_999_999_6}
+        ]}]}]),
+        Value::Null,
+        48_000,
+    );
+    let split = [
+        (8820, true, 60),
+        (9555, true, 62),
+        (18742, false, 60),
+        (24990, false, 62),
+        (55126, true, 65),
+        (56228, false, 65),
+        (56228, true, 67),
+        (58066, false, 67),
+        (59168, true, 65),
+        (63578, false, 65),
+        (63578, true, 67),
+        (65416, false, 67),
+        (66519, true, 65),
+        (70929, false, 65),
+        (70929, true, 67),
+        (72766, false, 67),
+        (73869, true, 65),
+        (78279, false, 65),
+        (78279, true, 67),
+        (79381, false, 67),
+    ];
+    for block in [23, 256, 4096] {
+        for events in played(&merged, block, 126_000) {
+            assert_eq!(
+                note_edges(&events),
+                [(68400, true, 64), (104_399, false, 64)]
+            );
+        }
+        for events in played(&fractional_clips(), block, 90_000) {
+            assert_eq!(note_edges(&events), split);
+        }
+    }
+}
+
+// The values come from the pinned build's clipCtlEvents (RenderLiveMidi.cpp:113-161). It sends a
+// value again on each 64-frame step of a call in which the curve moves anywhere, while NDMS sends
+// it only on the steps that move, so the two agree on every change.
+#[test]
+fn clip_controllers_sound_on_the_frames_of_the_pinned_build() {
+    for block in [23, 256, 4096] {
+        for events in played(&fractional_clips(), block, 90_000) {
+            let values = |ctl| -> Vec<_> {
+                events
+                    .iter()
+                    .filter_map(|(frame, event)| match event.kind {
+                        MidiEventKind::Controller {
+                            controller, value, ..
+                        } if controller == ctl => Some((*frame, value.to_bits())),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            assert_eq!(values(64), [(6615, 1.0f32.to_bits()), (17640, 0)]);
+            let wheel = values(1);
+            let mut changes = wheel.clone();
+            changes.dedup_by_key(|&mut (_, value)| value);
+            assert_eq!(
+                changes,
+                [
+                    (4410, 0.2f32.to_bits()),
+                    (4445, 1_057_242_206),
+                    (4476, 0.8f32.to_bits()),
+                    (4637, 1_060_294_791),
+                    (4674, 0.1f32.to_bits()),
+                ]
+            );
+            assert!(wheel.len() < 9, "{wheel:?}");
+        }
     }
 }
 
@@ -2172,4 +2386,53 @@ fn bend_route_packing_matches_nota_channel_range_and_cc_limits() {
     for invalid in [0, 1, 32 + 17, 97 << 5, (121 << 12) + 65, u32::MAX] {
         assert_eq!(BendRoute::from_packed(invalid), None);
     }
+}
+
+/// EngineSession.cpp:556-584 launches the clip that a MIDI take adds to, on the clip's own
+/// quantum. The recorded audio of a slot stays silent under its new take (:510-515).
+#[test]
+fn f2228_a_take_over_a_clip_plays_a_midi_slot_and_silences_an_audio_track() {
+    let note = json!([{"pitch": 60, "start": 0, "length": 1}]);
+    let midi = timeline(
+        json!([
+            {"type": 1, "sessionSlots": [
+                {"scene": 0, "lengthBeats": 4, "notes": note},
+                {"scene": 1, "lengthBeats": 4, "quant": 1, "legato": true, "notes": note}
+            ]},
+            {"type": 1}
+        ]),
+        json!({"launchQuant": 4}),
+    );
+    let onsets = |scene, immediate| {
+        let mut player = midi.new_player();
+        player.sync_arrangement(500); // Beat 1.
+        let at = player.queue_empty_recording(&midi, 0, scene, immediate)?;
+        let mut onsets = Vec::new();
+        player
+            .process(&midi, 3_000, |event| {
+                if matches!(event.kind, MidiEventKind::NoteOn { .. }) {
+                    onsets.push(500 + u64::from(event.frame_offset));
+                }
+            })
+            .unwrap();
+        Ok::<_, MidiError>((at, onsets))
+    };
+    assert_eq!(onsets(0, false).unwrap(), (2_000, vec![2_000]));
+    assert_eq!(onsets(0, true).unwrap(), (500, vec![500, 2_500]));
+    // The clip's own quantum of one beat, which is this frame.
+    assert_eq!(onsets(1, false).unwrap(), (500, vec![500, 2_500]));
+
+    // A legato clip starts at its first beat, where the take counts from.
+    let mut player = midi.new_player();
+    player.queue_slot_immediate(&midi, 0, 0).unwrap();
+    player.process(&midi, 750, |_| {}).unwrap();
+    player.queue_empty_recording(&midi, 0, 1, true).unwrap();
+    player.process(&midi, 1, |_| {}).unwrap();
+    assert_eq!(player.active_slot(&midi, 0), Some((1, 1.5)));
+    assert!(player.active_slot_position(&midi, 0).unwrap() < 0.01);
+
+    let mut player = midi.new_player();
+    player.queue_empty_recording(&midi, 1, 0, true).unwrap();
+    player.process(&midi, 100, |_| {}).unwrap();
+    assert_eq!(player.active_slot(&midi, 1), None);
 }

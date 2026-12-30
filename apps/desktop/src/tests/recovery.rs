@@ -1807,3 +1807,59 @@ fn a_damaged_device_is_named_when_the_song_opens_and_the_song_still_plays()
     assert_eq!(app.workspace.as_ref().unwrap().issue_count(), 2);
     Ok(())
 }
+
+#[test]
+fn f0109_a_press_on_the_bars_only_closes_the_welcome_screen() {
+    let ctx = desktop_context();
+    let click = |pos| egui::RawInput {
+        events: std::iter::once(Event::PointerMoved(pos))
+            .chain([true, false].map(|pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }))
+            .collect(),
+        ..Default::default()
+    };
+    let mut app = Desktop::initialize(&ctx, Vec::new(), None, None, Default::default());
+    app.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    app.show_welcome = true;
+    desktop_frame(&ctx, &mut app, Default::default());
+    let shown = desktop_frame(&ctx, &mut app, Default::default());
+    let middle = ctx.available_rect();
+    let update = shown.platform_output.accesskit_update.as_ref().unwrap();
+    let buttons: Vec<_> = update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == egui::accesskit::Role::Button && !node.is_disabled())
+        .filter_map(|(_, node)| node.bounds())
+        .map(|at| egui::pos2((at.x0 + at.x1) as f32 / 2.0, (at.y0 + at.y1) as f32 / 2.0))
+        .filter(|at| !middle.contains(*at))
+        .collect();
+    assert!(buttons.iter().any(|at| at.y < middle.top()));
+    assert!(buttons.iter().any(|at| at.y > middle.bottom()));
+    let revision = app.workspace.as_ref().unwrap().session.stamp();
+    app.modal = Some(Modal::Recovery);
+    desktop_frame(&ctx, &mut app, Default::default());
+    let empty = egui::pos2(720.0, (middle.bottom() + 1000.0) / 2.0);
+    desktop_frame(&ctx, &mut app, click(empty));
+    assert!(app.show_welcome, "a dialog keeps the welcome screen");
+    app.modal = None;
+    for at in buttons.into_iter().chain([empty]) {
+        app.show_welcome = true;
+        desktop_frame(&ctx, &mut app, Default::default());
+        desktop_frame(&ctx, &mut app, Default::default());
+        desktop_frame(&ctx, &mut app, click(at));
+        assert!(!app.show_welcome, "{at:?}");
+        desktop_frame(&ctx, &mut app, Default::default());
+        assert!(
+            !egui::Popup::is_any_open(&ctx)
+                && app.modal.is_none()
+                && app.palette.is_none()
+                && !app.settings.is_open()
+                && app.workspace.as_ref().unwrap().session.stamp() == revision,
+            "{at:?} did more than close the welcome screen"
+        );
+    }
+}

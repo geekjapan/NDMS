@@ -531,7 +531,7 @@ fn f1880_remove_out_of_scale_honours_scale_and_locks_and_undoes_linked_notes_tog
     let before = roll.session.document().manifest().clone();
     let available = |r: &Roll| {
         r.editor
-            .has_out_of_scale_notes(&r.session, &song, Some(r.selection))
+            .has_out_of_scale_notes(&r.session, &song, r.selection.into())
     };
     let remove = |r: &mut Roll| {
         r.editor

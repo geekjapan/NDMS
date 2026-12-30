@@ -1782,6 +1782,7 @@ fn f0897_pad_voice_and_slot_use_the_trim_without_baking_in_pitch() {
     let ctx = Context::default();
     let (temp, mut app) = project_with(&ctx, |manifest| {
         let clip = &mut manifest["tracks"][0]["audioClips"][0];
+        clip["name"] = json!("Break");
         clip["pitchSemitones"] = json!(12);
         clip["reversed"] = json!(false);
         manifest["tracks"][1]["instrument"]["kind"] = json!(12);
@@ -1832,6 +1833,7 @@ fn f0897_pad_voice_and_slot_use_the_trim_without_baking_in_pitch() {
         .unwrap();
     let state = s.rack_state(rack).unwrap();
     let pad = state.chains.iter().find(|c| c.trigger == 48).unwrap();
+    assert_eq!(pad.name, "Break");
     let sample = pad.sampler.as_ref().unwrap();
     assert_eq!(sample.frames, 12000);
     assert_eq!(&sample.samples[..2], &[0.5, -0.125]);

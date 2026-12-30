@@ -134,11 +134,13 @@ impl RackControls {
                 note_name(note)
             ));
         } else if has_notes {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(crate::settings::loc(
                 "Hover the keyboard to probe at velocity 100.",
-            ));
+            )));
         } else if !select_mode {
-            ui.label(theme::secondary("Ranges apply in Select mode."));
+            ui.label(theme::secondary(crate::settings::loc(
+                "Ranges apply in Select mode.",
+            )));
         } else if !follow_input {
             ui.label(format!(
                 "Selector {} · {names}",

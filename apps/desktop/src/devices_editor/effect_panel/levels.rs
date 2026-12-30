@@ -786,7 +786,7 @@ fn level_card(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bo
         }
         controls.segments(ui, panel, 1, "Scale", &["Mom", "Short", "Integ"]);
         if bypassed {
-            ui.label("Bypass");
+            ui.label(loc("Bypass"));
         } else if !read || scope[18] < 0.5 {
             ui.label(loc("Waiting for signal"));
         } else {
@@ -942,7 +942,7 @@ fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool)
                 center: bounds.center(),
                 initial: format!("{gain:+.1} dB"),
             };
-            let lanes = [Controls::new(panel).lane(panel, 9)];
+            let lanes = [Controls::new(panel).lane(ui, panel, 9)];
             let changed = graph_entry::show_automated(
                 ui,
                 &plot.response,

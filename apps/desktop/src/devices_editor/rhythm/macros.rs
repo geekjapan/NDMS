@@ -108,7 +108,7 @@ pub(super) fn show(
                 });
             ui.data_mut(|data| data.insert_temp(id, group));
             egui::ComboBox::from_id_salt(("map", group.label()))
-                .selected_text("Add mapping")
+                .selected_text(loc("Add mapping"))
                 .width(150.)
                 .height(340.)
                 .truncate()
@@ -179,17 +179,17 @@ fn rename(ui: &mut Ui, stamp: Stamp, slot: &RhythmMacro, edit: &mut impl FnMut(R
     let response = ui.add(
         egui::TextEdit::singleline(&mut name)
             .desired_width(112.)
-            .hint_text("Macro name"),
+            .hint_text(loc("Macro name")),
     );
     let valid = name.trim().len() <= 32;
     let commit = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
         || ui
-            .add_enabled(valid, egui::Button::new("Apply name"))
+            .add_enabled(valid, egui::Button::new(loc("Apply name")))
             .clicked();
     let cancel = ui.button(loc("Cancel")).clicked()
         || ui.input(|input| input.key_pressed(egui::Key::Escape));
     if !valid {
-        ui.label(theme::secondary("Use at most 32 UTF-8 bytes"));
+        ui.label(theme::secondary(loc("Use at most 32 UTF-8 bytes")));
     }
     if cancel || commit && valid {
         ui.data_mut(|data| data.remove::<String>(id));

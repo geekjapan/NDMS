@@ -411,7 +411,9 @@ impl Arrangement {
                                 output.track_navigation = Some((TrackId::MASTER, rename));
                             }
                         });
-                        let selected = master.clicked();
+                        let selected = master
+                            .clicked()
+                            .then(|| SelectionDetail::from_click(&master));
                         let (_, toggle) = ui.allocate_space(vec2(21., 20.));
                         self.lane_switch(ui, None, toggle, session, "Master");
                         selected
@@ -441,9 +443,9 @@ impl Arrangement {
             )
             .inner;
         self.master_levels(ui, header, (line, bounds), session, mixer, playing, output);
-        if selected {
+        if selected.is_some() {
             self.select_master();
-            output.selection_detail = Some(SelectionDetail::Follow);
+            output.selection_detail = selected;
         }
         target
     }

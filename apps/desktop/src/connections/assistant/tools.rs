@@ -35,8 +35,12 @@ fn in_scope(tool: &ToolDescriptor, mode: Mode, device: Option<Device>) -> bool {
         return true;
     }
     let fields = &tool.schema["properties"];
+    let device_edit = matches!(
+        tool.name.as_str(),
+        "set_device_bypass" | "set_midi_fx_bypass"
+    );
     (mode == Mode::Act || fields.get("trackId").is_none())
-        && (device.is_some() || fields.get("device").is_none())
+        && (device.is_some() || fields.get("device").is_none() && !device_edit)
 }
 
 /// Built-in reads and edit previews need no click. Nothing leaves this computer and nothing
@@ -592,8 +596,8 @@ impl Call {
                         session,
                         None,
                         |_| false,
-                        |session, track| {
-                            let sender = meters.and_then(|m| m.instrument_actions(session, track));
+                        |session, track, chain| {
+                            let sender = meters.and_then(|m| m.actions(session, track, chain));
                             (sender.cloned(), None)
                         },
                     )?;
@@ -683,7 +687,13 @@ impl Call {
             return Ok(None);
         }
         if !self.tool.read_only {
-            let commands = tools.assistant_edits(name, args, session, &self.scope())?;
+            let commands = tools.assistant_edits(
+                name,
+                args,
+                session,
+                &self.scope(),
+                self.run.offer.device.map(|device| device.id),
+            )?;
             let proposal = propose_act(
                 Mode::Act,
                 session,

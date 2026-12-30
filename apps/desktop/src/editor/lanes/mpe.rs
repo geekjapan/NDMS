@@ -147,7 +147,8 @@ impl<'a> Lane<'a> {
         let painter = ui.painter().with_clip_rect(self.area);
         painter.rect_filled(self.area, 2., themed(WELL));
         let grid = self.grid;
-        let lines = editor.edit_grid(clips.active.target).lines(
+        let edit_grid = editor.edit_grid(clips.active.target);
+        let lines = edit_grid.lines(
             clips.origin + grid.first,
             clips.origin + grid.beat(self.area.right()),
             PhraseBars::Off,
@@ -156,7 +157,7 @@ impl<'a> Lane<'a> {
             painter.vline(
                 grid.x(beat - clips.origin),
                 self.area.y_range(),
-                Stroke::new(1., step_ink(&clips.active.target.song.bars, beat)),
+                Stroke::new(1., step_ink(edit_grid.meter, beat)),
             );
         }
         for (_, beat) in lines.bars {

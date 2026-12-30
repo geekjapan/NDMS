@@ -159,7 +159,9 @@ fn f0152_palette_shortcut_and_transport_menu_restart_only_an_active_take() {
 
         if matches!(entry, Entry::Palette) {
             frame(&mut app, &ctx, palette(), false);
-            let output = frame(&mut app, &ctx, vec![], false);
+            // An empty query shows only Recent and Suggested (PaletteSearch.cs:365-390);
+            // the `>` command filter lists every available command.
+            let output = frame(&mut app, &ctx, vec![Event::Text(">".into())], false);
             let tree = output.platform_output.accesskit_update.unwrap();
             assert!(tree.nodes.iter().all(|(_, node)| {
                 node.label()

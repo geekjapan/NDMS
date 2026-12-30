@@ -189,7 +189,7 @@ pub(super) fn band(
             if view == VIEW_XL {
                 timing(ui, panel, selected);
             } else {
-                ui.collapsing("Band timing", |ui| timing(ui, panel, selected));
+                ui.collapsing(loc("Band timing"), |ui| timing(ui, panel, selected));
             }
             if panel.value(83) >= 0.5
                 && band.on
@@ -296,7 +296,7 @@ pub(super) fn engine(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: u
     if view == VIEW_XL {
         engine(ui, panel);
     } else {
-        ui.collapsing("Engine", |ui| engine(ui, panel));
+        ui.collapsing(loc("Engine"), |ui| engine(ui, panel));
     }
 }
 

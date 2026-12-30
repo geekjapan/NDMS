@@ -13,10 +13,15 @@ use ndms_session::{
 
 use crate::browser::device_drop::{self, RackPlacement, RackTarget};
 use crate::control_automation::Control;
+use crate::mixer::{self, Scale};
 use crate::settings::plugin_visibility::{Format, Visibility};
-use crate::{control_automation, mixer, theme};
+use crate::{control_automation, theme};
 
-use super::super::{Audition, Card, available_devices, device_name, rack_kind, sidechain};
+use super::super::factory_kits::KitDrop;
+use super::super::{
+    Audition, Card, available_devices, device_name,
+    parameters::rack_child::RackChild as AutomationRackChild, rack_kind, sidechain,
+};
 use super::{ChainDetails, RackChild, RackPlace};
 
 mod custom;
@@ -67,7 +72,9 @@ impl ConfirmRackEdit {
         let dialog = egui::Modal::new(egui::Id::new("confirm-rack-edit")).show(context, |ui| {
             ui.set_max_width(360.0);
             ui.heading(format!("{} {}?", self.verb, self.subject));
-            ui.label("Linked settings may be removed. You can undo this edit.");
+            ui.label(loc(
+                "Linked settings may be removed. You can undo this edit.",
+            ));
             ui.horizontal(|ui| {
                 let cancel = ui.button(loc("Cancel")).clicked();
                 let confirm = ui
@@ -96,7 +103,6 @@ pub(super) struct RackEditor<'a> {
     pub(super) place: Option<RackPlace>,
     /// A Drum Rack and a rack inside a rack take no selection.
     pub(super) selectable: bool,
-    drum_audition: bool,
     meters: Option<&'a crate::playback::DeviceMeters>,
     #[cfg(any(
         target_os = "macos",
@@ -238,6 +244,28 @@ impl<'a> RackEditor<'a> {
         self.rack
     }
 
+    pub(super) fn session(&self) -> &'a ProjectSession {
+        self.session
+    }
+
+    /// Names one of this rack's children for the controls drawn inside its scope.
+    pub(super) fn child(
+        &self,
+        chain: usize,
+        address: super::ChildAddress,
+        value: std::sync::Arc<serde_json::Value>,
+    ) -> AutomationRackChild {
+        AutomationRackChild {
+            track: self.track,
+            rack: self.rack,
+            host: self.host_index(),
+            chain,
+            stage: address.kind,
+            slot: address.slot,
+            value,
+        }
+    }
+
     pub(super) fn select(&mut self, place: RackPlace) {
         if self.selectable {
             self.place = Some(place);
@@ -247,7 +275,6 @@ impl<'a> RackEditor<'a> {
     pub(super) fn is_selected(&self, chain: usize, stage: DeviceKind, slot: usize) -> bool {
         self.place == Some(RackPlace::Device { chain, stage, slot })
     }
-
     pub(super) fn audition(&self, chain: usize, kind: DeviceKind, slot: usize) -> Audition {
         let held = match kind {
             DeviceKind::Audio => Audition::rack_child(
@@ -352,6 +379,18 @@ impl<'a> RackEditor<'a> {
             None,
             None,
         );
+        if self.outer_chain.is_none()
+            && kind != RackKind::Drum
+            && let Some(drop) = KitDrop::take(ui, rect, self.stamp, Some(self.track))
+        {
+            let chain = match placement {
+                RackPlacement::Chain(chain) => Some(chain),
+                RackPlacement::NewChain { .. } => None,
+            };
+            drop.load_chain(ui.ctx(), kind, self.track, self.rack, chain);
+        } else {
+            KitDrop::swallow(ui, rect);
+        }
     }
 
     pub(super) fn new(
@@ -375,7 +414,6 @@ impl<'a> RackEditor<'a> {
             mapping: None,
             place: None,
             selectable: rack_kind(card) != Some(RackKind::Drum),
-            drum_audition: surface.drum_audition,
             meters: surface.meters,
             #[cfg(any(
                 target_os = "macos",
@@ -404,7 +442,6 @@ impl<'a> RackEditor<'a> {
             mapping: None,
             place: None,
             selectable: false,
-            drum_audition: false,
             meters: self.meters,
             #[cfg(any(
                 target_os = "macos",
@@ -640,9 +677,9 @@ impl RackControls {
                 let add = ui
                     .add_enabled(
                         chains.len() < chain_limit(self.kind),
-                        egui::Button::new("Add chain"),
+                        egui::Button::new(loc("Add chain")),
                     )
-                    .on_disabled_hover_text("Rack chain capacity reached.");
+                    .on_disabled_hover_text(loc("Rack chain capacity reached."));
                 if add.enabled() {
                     edit.browser_drop(
                         ui,
@@ -677,7 +714,7 @@ impl RackControls {
     }
 
     fn settings(&self, ui: &mut Ui, edit: &mut RackEditor<'_>) {
-        ui.collapsing("Rack settings", |ui| {
+        ui.collapsing(loc("Rack settings"), |ui| {
             if matches!(self.kind, RackKind::Audio | RackKind::Midi) {
                 let modes = [(0, "Parallel"), (1, "Series"), (2, "Select")];
                 let modes = modes
@@ -700,7 +737,7 @@ impl RackControls {
             }
             if self.kind != RackKind::Midi {
                 let held = edit.held(RackControl::Volume);
-                let gain = scalar(ui, "Rack gain", self.gain, 0.0..=4.0, held, |volume| {
+                let gain = Scaled::gain("Rack gain", self.gain).show(ui, held, |volume| {
                     edit.apply(RackEdit::SetRackGain { volume });
                 });
                 edit.controller_menu(&gain, ControllerTarget::RackGain);
@@ -854,7 +891,7 @@ impl ChainControls {
         self.insertion(ui, kind, display, chain, edit);
         let row = chain_row_id(edit.device(), chain);
         let asked = ui.data(|data| data.get_temp(rename_key())) == Some(row);
-        egui::CollapsingHeader::new("Chain settings")
+        egui::CollapsingHeader::new(loc("Chain settings"))
             .open(asked.then_some(true))
             .show(ui, |ui| {
                 self.mix(ui, kind, chain, edit);
@@ -914,7 +951,7 @@ impl ChainControls {
                     edit.apply(set);
                 }
             }
-            if self.has_instrument && ui.button("Remove chain instrument").clicked() {
+            if self.has_instrument && ui.button(loc("Remove chain instrument")).clicked() {
                 edit.remove(
                     format!("{display} instrument"),
                     RackEdit::SetChainInstrument {
@@ -972,14 +1009,13 @@ impl ChainControls {
                 )
                 .clicked()
             {
-                edit.apply(RackEdit::DuplicateChain {
-                    chain,
-                    index: count,
-                });
+                // The copy follows its source, so a series rack keeps its order (RackCore.cpp:289).
+                let index = chain + 1;
+                edit.apply(RackEdit::DuplicateChain { chain, index });
                 if kind == RackKind::Drum
                     && let Some(note) = target
                 {
-                    edit.apply(RackEdit::SetChainTrigger { chain: count, note });
+                    edit.apply(RackEdit::SetChainTrigger { chain: index, note });
                 }
             }
             let label = if kind == RackKind::Drum {
@@ -992,7 +1028,7 @@ impl ChainControls {
                     kind != RackKind::Midi || count > 1,
                     egui::Button::new(label),
                 )
-                .on_disabled_hover_text("A MIDI Effect Rack needs at least one chain.")
+                .on_disabled_hover_text(loc("A MIDI Effect Rack needs at least one chain."))
                 .clicked()
             {
                 edit.remove(display.into(), RackEdit::RemoveChain { chain });
@@ -1003,15 +1039,20 @@ impl ChainControls {
     fn mix(&self, ui: &mut Ui, kind: RackKind, chain: usize, edit: &mut RackEditor<'_>) {
         let midi = kind == RackKind::Midi;
         let mut mix = Mix::default();
-        let (label, value, max, control) = if midi {
-            let control = RackControl::VelocityScale(chain);
-            ("Velocity scale", self.velocity_scale, 2.0, control)
+        let (volume, control) = if midi {
+            let scale = Scaled {
+                label: "Velocity scale",
+                value: self.velocity_scale,
+                range: 0.0..=2.0,
+                scale: Scale::Send,
+                reset: 1.0,
+            };
+            (scale, RackControl::VelocityScale(chain))
         } else {
-            ("Chain gain", self.gain, 4.0, RackControl::Gain(chain))
+            let gain = Scaled::gain("Chain gain", self.gain);
+            (gain, RackControl::Gain(chain))
         };
-        let gain = scalar(ui, label, value, 0.0..=max, edit.held(control), |volume| {
-            mix.volume = Some(volume)
-        });
+        let gain = volume.show(ui, edit.held(control), |volume| mix.volume = Some(volume));
         if !midi {
             edit.controller_menu(&gain, |rack| ControllerTarget::ChainGain(rack, chain));
         }
@@ -1027,9 +1068,19 @@ impl ChainControls {
             );
         } else {
             let held = edit.held(RackControl::Pan(chain));
-            scalar(ui, "Chain pan", self.pan, -1.0..=1.0, held, |pan| {
-                mix.pan = Some(pan)
-            });
+            let pan = Scaled {
+                label: "Chain pan",
+                value: self.pan,
+                range: -1.0..=1.0,
+                // RackCardView.Drum.cs 880 and RackCard.RightPanel.cs 60-61.
+                scale: if kind == RackKind::Drum {
+                    Scale::PadPan
+                } else {
+                    Scale::Pan
+                },
+                reset: 0.0,
+            };
+            pan.show(ui, held, |pan| mix.pan = Some(pan));
         }
         ui.horizontal_wrapped(|ui| {
             for (solo, label, value, change) in [
@@ -1090,7 +1141,14 @@ impl ChainControls {
             });
         });
         let held = edit.held(RackControl::Decay(chain));
-        scalar(ui, "Pad decay", self.decay, 0.0..=1.0, held, |decay| {
+        let decay = Scaled {
+            label: "Pad decay",
+            value: self.decay,
+            range: 0.0..=1.0,
+            scale: Scale::PadDecay,
+            reset: 1.0,
+        };
+        decay.show(ui, held, |decay| {
             edit.apply(RackEdit::SetChainPad {
                 chain,
                 choke: None,
@@ -1193,10 +1251,10 @@ fn rack_plugin_menu(ui: &mut Ui, edit: &RackEditor<'_>, kind: RackKind, chain: u
             .collect();
         plugins.sort_by(|left, right| left.name.cmp(&right.name));
         if plugins.is_empty() {
-            ui.label("No approved effect plug-ins available.");
+            ui.label(loc("No approved effect plug-ins available."));
             return;
         }
-        ui.label("Rack plug-ins are added bypassed.");
+        ui.label(loc("Rack plug-ins are added bypassed."));
         egui::ScrollArea::vertical()
             .max_height(240.0)
             .show(ui, |ui| {
@@ -1376,6 +1434,52 @@ fn indexed_scalar(
         response
     })
     .inner
+}
+
+/// The top of a volume in Nota's racks, +6 dB (RackCardView.Drum.cs 877-878).
+const LOUDEST: f64 = 1.995_262_314_968_879_5;
+
+/// A value that is written and typed on a scale of its own. A double-click on its name resets it.
+struct Scaled {
+    label: &'static str,
+    value: f32,
+    range: RangeInclusive<f64>,
+    scale: Scale,
+    reset: f64,
+}
+
+impl Scaled {
+    fn gain(label: &'static str, value: f32) -> Self {
+        Self {
+            label,
+            value,
+            range: 0.0..=LOUDEST,
+            scale: Scale::Gain,
+            reset: 1.0,
+        }
+    }
+
+    fn show(self, ui: &mut Ui, held: Audition, set: impl FnOnce(f64)) -> egui::Response {
+        let value = f64::from(self.value);
+        ui.horizontal_wrapped(|ui| {
+            let name = egui::Label::new(theme::secondary(self.label)).sense(egui::Sense::click());
+            let reset = crate::workspace_ui::pointer_double_click(&ui.add(name));
+            let (range, scale) = (self.range, self.scale);
+            let (changed, response, touch) =
+                mixer::scaled_response_with_touch(ui, value, range, scale, self.label);
+            let changed = if held.follow(&response, 0, touch) {
+                changed
+            } else {
+                None
+            };
+            let reset = (reset && value != self.reset).then_some(self.reset);
+            if let Some(value) = changed.or(reset) {
+                set(value);
+            }
+            response
+        })
+        .inner
+    }
 }
 
 fn integer(

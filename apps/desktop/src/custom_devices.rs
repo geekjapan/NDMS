@@ -2,7 +2,7 @@
 
 mod bundle;
 mod controller;
-pub(crate) use controller::{RACK_TARGET, rack_key, rack_lane};
+pub(crate) use controller::{RACK_TARGET, rack_effect_key, rack_key, rack_lane};
 mod diagnostics;
 pub(crate) mod export;
 pub(crate) use bundle::{MISSING_SOURCE, SOURCE_LIMIT, open_regular, read_bounded};
@@ -18,7 +18,7 @@ mod source_share;
 pub(crate) mod starter;
 pub(crate) use replacement::{ApprovedReplacement, ReplacementReview, source_edit};
 pub(crate) use review_targets::{
-    RackOwner, ReviewLocation, ReviewLocation as Target, ReviewTarget, rack_controls,
+    RackOwner, ReviewLocation, ReviewLocation as Target, ReviewTarget, rack_controls, rack_input,
 };
 pub(crate) use source_share::ReviewedAudioSource;
 

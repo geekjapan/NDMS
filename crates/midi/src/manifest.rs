@@ -221,6 +221,7 @@ pub(crate) fn parse(
         has_articulations: false,
         arrangement_tracks: Vec::new(),
         arrangement_notes: vec![None; bend_routes.len()],
+        moving: Vec::new(),
         session_lengths: vec![0.0; bend_routes.len()],
         bend_routes,
         edit: Default::default(),

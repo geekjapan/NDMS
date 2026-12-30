@@ -153,7 +153,7 @@ fn carrier_track(
                     crate::theme::track_color(crate::song::track_palette_index(tracks, index));
                 ui.colored_label(color, "●");
             }
-            ui.label("Carrier track")
+            ui.label(loc("Carrier track"))
         })
         .inner;
     let Some(change) = sidechain::picker(

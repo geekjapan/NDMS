@@ -1151,6 +1151,10 @@ impl VoiceEngine for Aurora {
         }
     }
 
+    fn wheels(&self) -> Option<[f32; 2]> {
+        Some([self.params[Bend], self.mod_wheel])
+    }
+
     fn synth_scope(&self) -> Option<SynthScope> {
         let [serial1, serial2] = self.table_serials.map(|serial| (serial & 0xFF_FFFF) as f32);
         let mut values = [
@@ -1299,7 +1303,6 @@ impl VoiceEngine for Aurora {
             lfo.anchor(0.0);
         }
         self.rng = RNG_SEED;
-        self.mod_wheel = self.params[ModWheel];
     }
 
     fn tail_frames(&self) -> u64 {

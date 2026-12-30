@@ -6,23 +6,43 @@ use std::borrow::Cow;
 use serde_json::Value;
 
 use ndms_racks::{
-    RackError, RackKind,
+    Child, RackError, RackKind,
     grouping::{self, Family, Run, Ungrouped},
     links::LinkOwner,
 };
 
 use crate::{
-    DeviceId, DeviceKind, ProjectSession, SessionError, Stamp, TrackId,
+    DeviceId, DeviceKind, PluginId, ProjectSession, SessionError, Stamp, TrackId,
     device::{Location, bus_mut},
     edit::Candidate,
 };
 
 pub(crate) mod cards;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Scope {
+#[derive(Clone, Copy)]
+pub(crate) enum Scope<'a> {
     Builtins,
     DeviceCards,
+    /// Remote edits. The caller authorizes each plug-in by ID and role.
+    Approved(&'a dyn Fn(PluginId, DeviceKind) -> bool),
+}
+
+type Approved = Option<std::sync::Arc<[(PluginId, DeviceKind)]>>;
+
+impl<'a> Scope<'a> {
+    pub(crate) fn listed(approved: &Approved) -> impl Fn(PluginId, DeviceKind) -> bool {
+        move |plugin, kind| (approved.iter()).any(|listed| listed.contains(&(plugin, kind)))
+    }
+
+    pub(crate) fn of(
+        approved: &Approved,
+        permits: &'a dyn Fn(PluginId, DeviceKind) -> bool,
+    ) -> Self {
+        match approved {
+            Some(_) => Self::Approved(permits),
+            None => Self::Builtins,
+        }
+    }
 }
 
 impl ProjectSession {
@@ -34,13 +54,39 @@ impl ProjectSession {
         instrument: bool,
         effects: (i32, i32),
     ) -> Result<(RackKind, usize), SessionError> {
+        self.group_in_scope(stamp, track, midi, instrument, effects, Scope::Builtins)
+    }
+
+    /// Group with plug-ins and Custom audio effects. Every device in the run gets a new
+    /// identity, so its playback needs fresh approval inside the rack.
+    pub fn group_approved_devices(
+        &mut self,
+        stamp: Stamp,
+        track: Option<TrackId>,
+        midi: (i32, i32),
+        instrument: bool,
+        effects: (i32, i32),
+        approved: impl Fn(PluginId, DeviceKind) -> bool,
+    ) -> Result<(RackKind, usize), SessionError> {
+        let scope = Scope::Approved(&approved);
+        self.group_in_scope(stamp, track, midi, instrument, effects, scope)
+    }
+
+    fn group_in_scope(
+        &mut self,
+        stamp: Stamp,
+        track: Option<TrackId>,
+        midi: (i32, i32),
+        instrument: bool,
+        effects: (i32, i32),
+        scope: Scope,
+    ) -> Result<(RackKind, usize), SessionError> {
         self.check_stamp(stamp)?;
         let mut receipt = None;
         let preview = self.build_preview(
             stamp,
             |edit| {
-                receipt =
-                    Some(edit.group_devices(track, midi, instrument, effects, Scope::Builtins)?);
+                receipt = Some(edit.group_devices(track, midi, instrument, effects, scope)?);
                 Ok(())
             },
             false,
@@ -70,12 +116,36 @@ impl ProjectSession {
         family: Family,
         index: usize,
     ) -> Result<Ungrouped, SessionError> {
+        self.ungroup_in_scope(stamp, track, family, index, Scope::Builtins)
+    }
+
+    /// The counterpart of [`Self::group_approved_devices`]. The restored devices need
+    /// fresh playback approval too.
+    pub fn ungroup_approved_rack(
+        &mut self,
+        stamp: Stamp,
+        track: Option<TrackId>,
+        family: Family,
+        index: usize,
+        approved: impl Fn(PluginId, DeviceKind) -> bool,
+    ) -> Result<Ungrouped, SessionError> {
+        self.ungroup_in_scope(stamp, track, family, index, Scope::Approved(&approved))
+    }
+
+    fn ungroup_in_scope(
+        &mut self,
+        stamp: Stamp,
+        track: Option<TrackId>,
+        family: Family,
+        index: usize,
+        scope: Scope,
+    ) -> Result<Ungrouped, SessionError> {
         self.check_stamp(stamp)?;
         let mut receipt = None;
         let preview = self.build_preview(
             stamp,
             |edit| {
-                receipt = Some(edit.ungroup_rack(track, family, index, Scope::Builtins)?);
+                receipt = Some(edit.ungroup_rack(track, family, index, scope)?);
                 Ok(())
             },
             false,
@@ -97,20 +167,38 @@ impl Candidate<'_> {
         let owner = self.rack_owner(track, scope)?;
         let plan = grouping::plan_group(&self.manifest, owner, midi, instrument, effects)?;
         let node = bus(&self.manifest, owner);
-        if scope == Scope::Builtins
-            && (crate::identity::items(&node["devices"])[plan.effects.first..plan.effects.end()]
-                .iter()
-                .any(unavailable_effect)
-                || instrument && unavailable_instrument(&node["instrument"]))
-        {
-            return Err(SessionError::InvalidEdit(
-                "use the desktop to regroup hosted or Custom devices",
-            ));
+        let effects =
+            &crate::identity::items(&node["devices"])[plan.effects.first..plan.effects.end()];
+        let mut plugins = effects
+            .iter()
+            .map(|row| (row, DeviceKind::Audio))
+            .chain(instrument.then_some((&node["instrument"], DeviceKind::Instrument)));
+        match scope {
+            Scope::Builtins
+                if effects.iter().any(unavailable_effect)
+                    || instrument && unavailable_instrument(&node["instrument"]) =>
+            {
+                return Err(SessionError::InvalidEdit(
+                    "use the desktop to regroup hosted or Custom devices",
+                ));
+            }
+            Scope::Approved(approved) => {
+                plugins.try_for_each(|(row, kind)| match crate::hosted::id(row)? {
+                    Some(plugin)
+                        if !crate::hosted::supports(row, kind, plugin)
+                            || !approved(plugin, kind) =>
+                    {
+                        Err(unapproved())
+                    }
+                    _ => Ok(()),
+                })?;
+            }
+            _ => (),
         }
-        let saved = if scope == Scope::DeviceCards {
-            cards::wrap(bus_mut(&mut self.manifest, owner), plan)?
-        } else {
+        let saved = if matches!(scope, Scope::Builtins) {
             Value::Null
+        } else {
+            cards::wrap(bus_mut(&mut self.manifest, owner), plan)?
         };
         self.document = Cow::Owned(grouping::group_with_budget(
             &self.document,
@@ -226,22 +314,32 @@ impl Candidate<'_> {
             Some(budget) => budget.read(&self.document, kind, state)?,
             None => ndms_racks::read_state(&self.document, kind, state)?,
         };
-        if scope == Scope::Builtins
-            && let [chain] = rack.chains.as_slice()
-            && (chain
-                .effects
-                .iter()
-                .any(|child| !child.plugin_id.is_empty() || child.kind == 28)
-                || !chain.instrument.plugin_id.is_empty())
-        {
-            return Err(SessionError::InvalidEdit(
-                "use the desktop to ungroup hosted or Custom devices",
-            ));
+        if let [chain] = rack.chains.as_slice() {
+            let mut children = (chain.effects.iter())
+                .map(|child| (child, DeviceKind::Audio))
+                .chain([(&chain.instrument, DeviceKind::Instrument)]);
+            match scope {
+                Scope::Builtins
+                    if children.any(|(child, kind)| {
+                        !child.plugin_id.is_empty() || kind == DeviceKind::Audio && child.kind == 28
+                    }) =>
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "use the desktop to ungroup hosted or Custom devices",
+                    ));
+                }
+                Scope::Approved(approved)
+                    if !children.all(|(child, kind)| permitted(child, kind, approved)) =>
+                {
+                    return Err(unapproved());
+                }
+                _ => (),
+            }
         }
-        let saved = if scope == Scope::DeviceCards {
-            row[cards::FIELD].clone()
-        } else {
+        let saved = if matches!(scope, Scope::Builtins) {
             Value::Null
+        } else {
+            row[cards::FIELD].clone()
         };
         let (document, result) = grouping::ungroup(
             &self.document,
@@ -312,11 +410,13 @@ impl Candidate<'_> {
     fn rack_owner(&self, track: Option<TrackId>, scope: Scope) -> Result<LinkOwner, SessionError> {
         let track = match track {
             None => return Ok(LinkOwner::Master),
-            Some(TrackId::MASTER) if scope == Scope::DeviceCards => return Ok(LinkOwner::Master),
+            Some(TrackId::MASTER) if matches!(scope, Scope::DeviceCards) => {
+                return Ok(LinkOwner::Master);
+            }
             Some(track) => self.track_index(track)?,
         };
         let frozen = &self.manifest["tracks"][track]["frozenState"];
-        if scope == Scope::DeviceCards && !frozen.is_null() && frozen != "" {
+        if matches!(scope, Scope::DeviceCards) && !frozen.is_null() && frozen != "" {
             return Err(SessionError::InvalidEdit(
                 "cannot regroup devices on a frozen track",
             ));
@@ -344,6 +444,23 @@ pub(crate) fn bus(manifest: &Value, owner: LinkOwner) -> &Value {
         LinkOwner::Master => &manifest["master"],
         LinkOwner::Track(track) => &manifest["tracks"][track],
     }
+}
+
+fn permitted(
+    child: &Child,
+    kind: DeviceKind,
+    approved: &dyn Fn(PluginId, DeviceKind) -> bool,
+) -> bool {
+    child.plugin_id.is_empty()
+        || child.kind == -1
+            && child.payload.bytes().is_some()
+            && (child.plugin_id.parse()).is_ok_and(|plugin| approved(plugin, kind))
+}
+
+fn unapproved() -> SessionError {
+    SessionError::InvalidEdit(
+        "device grouping needs project edit permission for every affected plug-in",
+    )
 }
 
 fn unavailable_effect(row: &Value) -> bool {
@@ -384,6 +501,7 @@ mod tests {
             midi: (-1, 0),
             instrument,
             effects,
+            approved: None,
         }
     }
 
@@ -469,6 +587,7 @@ mod tests {
             track: Some(track),
             family: Family::Effect,
             index: 0,
+            approved: None,
         };
         let once = [group.clone(), ungroup.clone()];
         let twice = [group.clone(), ungroup.clone(), group, ungroup];

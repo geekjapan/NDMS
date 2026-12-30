@@ -93,7 +93,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>, small: 
             ui.strong(format!("−{:.0}", s[30]));
             ui.colored_label(caption, loc("Count-in"));
         } else if mode == 1 {
-            ui.colored_label(caption, "Recording first loop");
+            ui.colored_label(caption, loc("Recording first loop"));
         } else if total > 0 {
             let beat = ((phase * total as f32) as u32).min(total - 1);
             ui.strong(format!("{}.{}", beat / beats + 1, beat % beats + 1));

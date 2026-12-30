@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     browser::device_drop,
-    settings::Language,
+    settings::{Language, loc},
     theme::{self, AMBER, LINE, PANEL, SUBTLE, role_color},
 };
 
@@ -535,7 +535,7 @@ impl DeviceEditor {
             }
             response = response
                 .on_hover_text(format!("Bypass {name}"))
-                .on_disabled_hover_text("Plug-in playback requires explicit activation.");
+                .on_disabled_hover_text(loc("Plug-in playback requires explicit activation."));
             response.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::WidgetType::Checkbox,

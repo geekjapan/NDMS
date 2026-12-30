@@ -384,8 +384,16 @@ fn f1028_a_drag_back_to_the_saved_value_leaves_that_value() {
         cards.button(at, true);
         cards.frame(vec![Event::PointerMoved(at + vec2(0., -30.))]);
         cards.frame(vec![Event::PointerMoved(at + vec2(0., -30.))]);
-        cards.frame(vec![Event::PointerMoved(at)]);
-        cards.button(at, false);
+        // Instrument controls follow their lane at the playhead (DeviceChainView.cs:340-345,
+        // TwinInstrumentCard.cs:195), so Twin morph starts at `caught` (0.5) and must be dragged
+        // down to 0.0 to reach its saved value `before`.
+        let back = if card == "Twin morph" {
+            at + vec2(0., 200.)
+        } else {
+            at
+        };
+        cards.frame(vec![Event::PointerMoved(back)]);
+        cards.button(back, false);
         assert!(cards.session().has_automation_overrides(), "{card}");
         assert!(before != caught, "{card}");
         assert_eq!(value(&cards), before, "{card}");

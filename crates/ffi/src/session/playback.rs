@@ -189,6 +189,12 @@ pub extern "C" fn nota_session_back_to_arrangement(engine: *mut NotaEngine) -> N
                 .return_to_arrangement_with_session_changes(|event| transitions.push(event));
             for transition in &transitions {
                 crate::recording::session_transition(engine, transition);
+                crate::recording::routed::slot_changed(
+                    engine,
+                    transition.track,
+                    transition.frame,
+                    engine.playing(),
+                );
             }
         }
         Ok(())
@@ -313,6 +319,12 @@ pub extern "C" fn nota_session_track_back_to_arrangement(
             .map_err(|_| INVALID)?;
         for transition in &transitions {
             crate::recording::session_transition(engine, transition);
+            crate::recording::routed::slot_changed(
+                engine,
+                transition.track,
+                transition.frame,
+                engine.playing(),
+            );
         }
         Ok(())
     })

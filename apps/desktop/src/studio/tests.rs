@@ -1061,6 +1061,40 @@ fn session_slot_length_and_loop_are_saved_in_one_undo_step() {
 }
 
 #[test]
+fn f2228_a_recording_slot_of_an_unarmed_track_stops_from_its_cell() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"sceneCount":1,
+            "tracks":[{"type":1,"name":"Synthetic"}]
+        }))
+        .unwrap();
+    let session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    ctx.enable_accesskit();
+    let mut panel = StudioState::default();
+    let runtime = StudioRuntime {
+        launch: Ok(StudioLaunch {
+            slots: Some(StudioSlots::default()),
+            recording_slots: vec![(track, 0, false)],
+            ..StudioLaunch::default()
+        }),
+        session_recording: true,
+        connectable: false,
+    };
+    let (_, tree) = frame(&ctx, vec![], |ui| {
+        panel.show_session(ui, &session, &runtime, TRACK_MENU)
+    });
+    let (stop, _) = control(&tree, "Stop recording into this Session slot.");
+    let (clicked, _) = frame(&ctx, activate(stop), |ui| {
+        panel.show_session(ui, &session, &runtime, TRACK_MENU)
+    });
+    assert_eq!(clicked.stop_slot_recording, Some(track));
+    assert!(clicked.record_slot.is_none());
+}
+
+#[test]
 fn slot_editor_saves_legato_and_velocity_and_keeps_an_untouched_amount() {
     let mut session = session();
     let track = session.track_id(0).unwrap();

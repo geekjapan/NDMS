@@ -478,6 +478,9 @@ impl Desktop {
         );
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let mapped = crate::midi_monitor::GamepadActivity::default();
+        let recorded = self.workspace.as_ref().map_or_else(Vec::new, |workspace| {
+            self.recording.slot_tracks(&workspace.session)
+        });
         let route = self
             .workspace
             .as_ref()
@@ -485,7 +488,7 @@ impl Desktop {
             .map(|w| gamepad::Route {
                 project: stamp(&w.session),
                 live: self.playback.gamepad_graph(&w.session),
-                tracks: armed_tracks(&w.session).collect(),
+                tracks: live_tracks(&w.session, &recorded).collect(),
                 take: take.clone(),
             });
         let now = host_time();
@@ -525,12 +528,13 @@ impl Desktop {
         if let Some(workspace) = ready {
             let pending = self.recording.pending_arms(&workspace.session);
             let tracks = keyboard_tracks(&workspace.session, |index, armed| {
-                workspace
-                    .session
-                    .track_id(index)
-                    .and_then(|track| pending.as_ref()?.get(&track))
-                    .copied()
-                    .unwrap_or(armed)
+                recorded.contains(&index)
+                    || workspace
+                        .session
+                        .track_id(index)
+                        .and_then(|track| pending.as_ref()?.get(&track))
+                        .copied()
+                        .unwrap_or(armed)
             });
             joined = typing.change_arms(output.live.as_mut(), tracks.collect());
         }
@@ -630,7 +634,7 @@ impl Desktop {
             && self.recording.accepts_live_input()
             && let Some(workspace) = &self.workspace
         {
-            for track in armed_tracks(&workspace.session) {
+            for track in live_tracks(&workspace.session, &recorded) {
                 for &kind in &typing.key_events {
                     self.recording.record_virtual_midi(
                         now,
@@ -703,6 +707,13 @@ impl Desktop {
 
 fn armed_tracks(session: &ndms_session::ProjectSession) -> impl Iterator<Item = usize> + '_ {
     keyboard_tracks(session, |_, armed| armed)
+}
+
+fn live_tracks<'a>(
+    session: &'a ndms_session::ProjectSession,
+    recorded: &'a [usize],
+) -> impl Iterator<Item = usize> + 'a {
+    keyboard_tracks(session, |index, armed| armed || recorded.contains(&index))
 }
 
 fn keyboard_tracks<'a>(

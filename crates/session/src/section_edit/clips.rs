@@ -319,30 +319,6 @@ impl Media<'_> {
             .map_err(|_| SessionError::MalformedField("retainedTiming"))
     }
 
-    pub(crate) fn arrangement_rounding_seconds(
-        &self,
-        slice: &Value,
-        span: &ArrangementClip,
-        from: f64,
-        to: f64,
-    ) -> f64 {
-        let Some(audio) = &span.audio else {
-            return 0.;
-        };
-        if (from == span.start && to == span.end)
-            || audio.warp.is_some()
-            || audio.retained
-            || !slice["loop"].is_null()
-        {
-            return 0.;
-        }
-        let clock = self.playback.unwrap_or(&self.tempo);
-        let rate = audio.source.rate;
-        let actual_seconds = slice["lengthFrames"].as_u64().unwrap_or(0) as f64 / rate;
-        let requested_seconds = clock.seconds_at(to) - clock.seconds_at(from);
-        (requested_seconds - actual_seconds).clamp(0., 1. / rate)
-    }
-
     pub(crate) fn arrangement_clip(
         &mut self,
         clip: &Value,

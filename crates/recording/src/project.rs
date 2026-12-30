@@ -97,8 +97,14 @@ impl Recording {
                 if route.track != plan.track_index || !selected.audio.is_empty() {
                     return Err(RecordingError::Data("Session MIDI target"));
                 }
-                // EngineRecordingMidi.cpp:245-265 rounds the slot and keeps all that was played.
-                let frame_count = selected.frame_count;
+                // EngineRecordingMidi.cpp:245-265 rounds the slot and keeps all that was played;
+                // an overdub with a record length stops at its stop frame (EngineSession.cpp:541).
+                let frame_count = match plan.overdub_length().and_then(|_| tempo.stop_frame(plan)) {
+                    Some(stop) => selected
+                        .frame_count
+                        .min(stop.saturating_sub(plan.start_frame)),
+                    None => selected.frame_count,
+                };
                 // Automation follows the playhead. The slot's notes keep its own beats.
                 let (playhead, slot) = Timeline::slot(tempo, plan.rate);
                 let span = Take {
@@ -130,7 +136,6 @@ impl Recording {
                         }
                         _ => None,
                     });
-                let mut clip = json!({"notes":[]});
                 let mut placement = fold_midi(
                     &mut MidiFold::default(),
                     events,
@@ -142,7 +147,22 @@ impl Recording {
                     .controllers
                     .retain(|&(_, controller), _| !written.contains(&controller));
                 let audible = !placement.notes.is_empty();
-                placement.add_to_clip(&mut clip, 0.0, &slot, None)?;
+                let clip = if let Some(length) = plan.overdub_length() {
+                    // RecordingMidiFold.cpp:202-216 leaves the clip as it is when nothing was played.
+                    if placement.is_empty() && written.is_empty() {
+                        return Err(RecordingError::Empty);
+                    }
+                    let mut clip = plan
+                        .held_clip(session)
+                        .cloned()
+                        .ok_or(RecordingError::Data("Session slot is empty"))?;
+                    placement.overdub(&mut clip, length, &slot)?;
+                    clip
+                } else {
+                    let mut clip = json!({"notes":[]});
+                    placement.add_to_clip(&mut clip, 0.0, &slot, None)?;
+                    clip
+                };
                 (SessionTakeMaterial::Midi { clip }, audible)
             }
         };
@@ -1901,11 +1921,80 @@ impl MidiPlacement {
     }
 }
 
+impl MidiPlacement {
+    /// Adds every lap of a take to a looped clip, as RecordingMidiFold.cpp:226-252 folds it.
+    fn overdub(
+        &self,
+        clip: &mut Value,
+        length: f64,
+        timeline: &Timeline,
+    ) -> Result<(), RecordingError> {
+        for note in &self.notes {
+            let mut note = note.clone();
+            let [start, held] = ["start", "length"].map(|key| {
+                note[key]
+                    .as_f64()
+                    .expect("recorded note")
+                    .rem_euclid(length)
+            });
+            note["start"] = json!(start);
+            note["length"] = json!(if held > 0.0 { held } else { 0.1 });
+            array(&mut clip["notes"])?.push(note);
+        }
+        for event in &self.events {
+            let mut event = event.clone();
+            let beat = event["beat"].as_f64().expect("recorded event beat");
+            event["beat"] = json!(beat.rem_euclid(length));
+            array(&mut clip["events"])?.push(event);
+        }
+        if self.controllers.is_empty() {
+            return Ok(());
+        }
+        // Each lap replaces the span of the curves that it moved, over the lap before it.
+        let first_beat = timeline.beat(self.start_frame);
+        let end = self.start_frame + self.frame_count;
+        let mut start = self.start_frame;
+        for lap in 1_u32.. {
+            let next = timeline
+                .map
+                .beat_to_frame(first_beat + f64::from(lap) * length, timeline.rate)
+                .clamp(start + 1, end.max(start + 1));
+            let from = i128::from(start - self.start_frame);
+            let to = i128::from(next - self.start_frame);
+            let controllers = self
+                .controllers
+                .iter()
+                .map(|(&key, points)| {
+                    let points = points
+                        .range(from..to)
+                        .map(|(&frame, &value)| (frame - from, value))
+                        .collect();
+                    (key, points)
+                })
+                .collect();
+            MidiPlacement {
+                controllers,
+                start_frame: start,
+                frame_count: next - start,
+                ..MidiPlacement::default()
+            }
+            .add_to_clip(clip, 0.0, timeline, None)?;
+            if next >= end {
+                break;
+            }
+            start = next;
+        }
+        Ok(())
+    }
+}
+
 struct Held {
     start: i128,
     velocity: f32,
     articulation: Option<u16>,
     expression: [Vec<f64>; 3],
+    /// The part before the wrap is a note of the last pass.
+    continued: bool,
 }
 
 #[derive(Default)]
@@ -2033,14 +2122,17 @@ fn fold_midi(
         match event {
             MidiEventKind::NoteOn { note_id, pitch, velocity } => {
                 let key = (channel, pitch, note_id);
-                let note = Held { start: frame, velocity, articulation: articulation[usize::from(channel)], expression: Default::default() };
+                let note = Held { start: frame, velocity, articulation: articulation[usize::from(channel)], expression: Default::default(), continued: false };
                 if let Some(previous) = held.insert(key, note) {
                     finish(&mut placement.notes, key, previous, frame, 0);
                 }
             }
             MidiEventKind::NoteOff { note_id, pitch, velocity } => {
                 let key = (channel, pitch, note_id);
-                if let Some(note) = held.remove(&key) {
+                // A continuation that ends where it starts ended with the last pass.
+                if let Some(note) = held.remove(&key)
+                    && !(note.continued && frame == note.start)
+                {
                     // Two edges can share the capture clock's last sample.
                     let end = if frame == note.start {
                         (frame + 1).min(i128::from(take.frame_count))
@@ -2055,8 +2147,10 @@ fn fold_midi(
                     if key.0 != channel {
                         return true;
                     }
-                    let owned = Held { start: note.start, velocity: note.velocity, articulation: note.articulation, expression: std::mem::take(&mut note.expression) };
-                    finish(&mut placement.notes, key, owned, frame, 0);
+                    if !(note.continued && frame == note.start) {
+                        let owned = Held { start: note.start, velocity: note.velocity, articulation: note.articulation, expression: std::mem::take(&mut note.expression), continued: note.continued };
+                        finish(&mut placement.notes, key, owned, frame, 0);
+                    }
                     false
                 });
             }
@@ -2099,6 +2193,8 @@ fn fold_midi(
     }
     let next_pass = end == PassEnd::Wrap;
     for (key, note) in std::mem::take(held) {
+        let end = i128::from(take.frame_count);
+        let head = !next_pass || beat(end) - beat(note.start) >= crate::MIN_LOOP_HEAD_BEATS;
         if next_pass {
             let carry = Held {
                 start: 0,
@@ -2109,11 +2205,11 @@ fn fold_midi(
                         .last()
                         .map_or_else(Vec::new, |&value| vec![0.0, value])
                 }),
+                continued: head,
             };
             held.insert(key, carry);
         }
-        let end = i128::from(take.frame_count);
-        if !next_pass || beat(end) - beat(note.start) >= crate::MIN_LOOP_HEAD_BEATS {
+        if head {
             finish(&mut placement.notes, key, note, end, 0);
         }
     }

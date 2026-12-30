@@ -359,7 +359,7 @@ impl Sample {
 
         let frame_count = self.waveform.frames as f64;
         if frame_count <= 1.0 {
-            ui.label("Sample is too short for range editing");
+            ui.label(loc("Sample is too short for range editing"));
             commands.extend(edit.map(|edit| target.command(edit)));
             return;
         }

@@ -11,6 +11,12 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Presets" => "プリセット",
         "Packs" => "パック",
         "Projects" => "プロジェクト",
+        "Content folders" => "コンテンツのフォルダー",
+        "custom" => "指定",
+        "default" => "既定",
+        "The browser's Files tab shows every folder here. Downloaded sample packs go into the default folder. Removing a folder only takes it out of the browser — nothing on disk changes." => {
+            "ブラウザーの「ファイル」タブには、ここにあるすべてのフォルダーが表示されます。ダウンロードしたサンプルパックは既定のフォルダーに入ります。フォルダーを外してもブラウザーから消えるだけで、ディスク上のファイルは変わりません。"
+        }
         "Map" => "マップ",
         "History" => "履歴",
         "Track inspector" => "トラックインスペクター",
@@ -357,8 +363,8 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "MIDI effect" => "MIDIエフェクト",
         "Sampler" => "Sampler",
         "Preset" => "プリセット",
-        "Select a track with a built-in effect, instrument or rack." => {
-            "内蔵エフェクト、楽器、ラックのあるトラックを選択してください。"
+        "Select a track or the Master with a built-in effect, instrument or rack." => {
+            "内蔵エフェクト、楽器、ラックのあるトラックかマスターを選択してください。"
         }
         "Select device" => "機器を選択",
         "Preset Trash" => "プリセットのごみ箱",
@@ -378,6 +384,7 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Select a matching device" => "対応する機器を選択してください",
         "Create rack track" => "ラックのトラックを作成",
         "Add rack to track" => "トラックにラックを追加",
+        "Add rack to Master" => "マスターにラックを追加",
         "Audition preset" => "プリセットを試聴",
         "Play this preset in the browser" => "このプリセットをブラウザーで再生します",
         "Replace rack contents?" => "ラックの中身を置き換えますか？",
@@ -389,6 +396,7 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         }
         "Replace rack contents" => "ラックの中身を置き換える",
         "Track {0} · {1} at position {2}" => "トラック {0} · {2} 番目の {1}",
+        "Master · {0} at position {1}" => "マスター · {1} 番目の {0}",
         "Where should this preset go?" => "このプリセットをどこへ移動しますか？",
         "You can restore this preset from Preset Trash." => "プリセットのごみ箱から元に戻せます。",
         "System Trash moves the preset file to your computer’s trash. NDMS keeps a recovery entry in Preset Trash." => {
@@ -430,10 +438,10 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
             "戻すときは、先にシステムのごみ箱、次にプロジェクトのごみ箱から戻してください。システムのごみ箱を空にすると、このプロジェクトは完全に削除されることがあります。"
         }
         "Tags" => "タグ",
+        "New tag" => "新しいタグ",
         "New tag…" => "新しいタグ…",
         "Favorites" => "お気に入り",
         "More tag filters" => "その他のタグ",
-        "Save tag" => "タグを保存",
         "Delete tag…" => "タグを削除…",
         "Delete this tag and clear its assignments?" => {
             "このタグを削除し、割り当ても解除しますか？"
@@ -442,6 +450,7 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Gold" => "金",
         "Red" => "赤",
         "Yellow" => "黄",
+        "Color" => "カラー",
         "Cyan" => "水色",
         "Purple" => "紫",
         "Gray" => "灰",

@@ -61,7 +61,10 @@ impl ArrangementCommand {
         let (command, message) = match self {
             Self::ResetName => {
                 let Some(command) = rename::rename_command(section, index, "") else {
-                    desktop.status(format!("{name} already has its automatic name."));
+                    desktop.status(crate::settings::loc_format(
+                        "{0} already has its automatic name.",
+                        &[&name],
+                    ));
                     return;
                 };
                 (command, format!("{name} is again Section {}.", index + 1))

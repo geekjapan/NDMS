@@ -4,7 +4,7 @@ use crate::settings::loc;
 use std::time::Instant;
 
 use ndms_plugins::{PluginEffect, prepare_playback_for_callback};
-use ndms_session::CvDevice;
+use ndms_session::{CvDevice, DeviceKind};
 
 use super::*;
 use crate::studio::{CvPort, CvPorts};
@@ -846,8 +846,112 @@ impl Playback {
         self.current_track_workers(session)
             .map(|(id, worker)| (CvDevice::Track { id }, worker))
             .chain(self.current_master_workers(session))
+            .chain(self.current_rack_workers(session))
             .map(|(device, worker)| (device, worker.cv_ports.clone()))
             .collect()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn install_test_cv_workers(
+        &mut self,
+        session: &ProjectSession,
+        mut ports_for: impl FnMut(PluginId) -> Vec<(ndms_plugins::ParameterInfo, f32)>,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plan = self.hosted_plan(session).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut ready = Vec::new();
+        for (index, binding) in plan.inserts.iter().cloned().enumerate() {
+            let pairs = ports_for(binding.id);
+            let params: Vec<_> = pairs
+                .iter()
+                .map(|(p, _)| {
+                    serde_json::json!({
+                        "id": p.id, "name": p.name,
+                        "min": p.min, "max": p.max, "default": p.default,
+                    })
+                })
+                .collect();
+            let values: serde_json::Map<String, serde_json::Value> = pairs
+                .iter()
+                .map(|(p, v)| (p.id.to_string(), serde_json::json!(v)))
+                .collect();
+            let instrument = binding.slot.is_none()
+                && binding
+                    .rack_address()
+                    .is_none_or(|address| address.slot.is_none());
+            let worker = dir.path().join(format!("worker_{index}"));
+            let script = format!(
+                concat!(
+                    "#!/usr/bin/python3\n",
+                    "import json, struct, sys\n",
+                    "PARAMS = json.loads({params:?})\n",
+                    "VALUES = json.loads({values:?})\n",
+                    "INSTRUMENT = {instrument}\n",
+                    "while True:\n",
+                    "    header = sys.stdin.buffer.read(8)\n",
+                    "    if not header: break\n",
+                    "    magic, length = struct.unpack('<4sI', header)\n",
+                    "    req = json.loads(sys.stdin.buffer.read(length))\n",
+                    "    op, args = req['op'], req.get('args')\n",
+                    "    if op in ('open', 'open_binary'):\n",
+                    "        reply = {{'result': 'info', 'data': {{\n",
+                    "            'descriptor': {{'id': args['id'], 'name': 'Synthetic', 'instrument': INSTRUMENT, 'version': 1}},\n",
+                    "            'sample_rate': args['sample_rate'], 'latency_frames': 0,\n",
+                    "            'parameter_timing': 'block_start', 'instrument': INSTRUMENT, 'parameters': PARAMS,\n",
+                    "        }}}}\n",
+                    "    elif op == 'get_parameter':\n",
+                    "        reply = {{'result': 'parameter', 'data': VALUES[str(args['id'])]}}\n",
+                    "    elif op == 'process':\n",
+                    "        reply = {{'result': 'audio', 'data': args['input']}}\n",
+                    "    else:\n",
+                    "        reply = {{'result': 'done'}}\n",
+                    "    payload = json.dumps(reply).encode()\n",
+                    "    sys.stdout.buffer.write(struct.pack('<4sI', magic, len(payload)) + payload)\n",
+                    "    sys.stdout.buffer.flush()\n",
+                    "    if op == 'close': break\n",
+                ),
+                params = serde_json::to_string(&params).unwrap(),
+                values = serde_json::to_string(&values).unwrap(),
+                instrument = if instrument { "True" } else { "False" },
+            );
+            std::fs::write(&worker, script).unwrap();
+            std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let config = PlaybackConfig {
+                worker,
+                id: binding.id,
+                sample_rate: 48_000,
+                initial_state: None,
+                timeout: HOST_WAIT,
+            };
+            let (mut host, effect) = match &binding.binary {
+                Some(binary) => {
+                    ndms_plugins::start_binary_playback_for_callback(config, binary, 64)
+                }
+                None => ndms_plugins::start_playback_for_callback(config, 64),
+            }
+            .unwrap();
+            let info = wait_ready(&mut host, binding.id, &cancelled).unwrap();
+            ready.push(Ready {
+                binding,
+                host,
+                effect,
+                info,
+            });
+        }
+        let prepared = plan
+            .prepare_live_with_ready(
+                session.document(),
+                48_000,
+                Some(64),
+                vec![],
+                (&cancelled, None),
+                (ready, true),
+            )
+            .unwrap();
+        self.hosted_workers = prepared.workers;
     }
 
     fn current_master_workers<'a>(
@@ -866,6 +970,40 @@ impl Playback {
             .then_some((
                 CvDevice::Master {
                     index: index?,
+                    kind_id: -1,
+                },
+                worker,
+            ))
+        })
+    }
+
+    fn current_rack_workers<'a>(
+        &'a self,
+        session: &'a ProjectSession,
+    ) -> impl Iterator<Item = (CvDevice, &'a HostedWorker)> {
+        self.hosted_workers.iter().filter_map(|worker| {
+            let binding = &worker.binding;
+            let HostedOwner::Rack {
+                track,
+                rack,
+                device,
+            } = binding.owner
+            else {
+                return None;
+            };
+            let leaf = session.hosted_rack_child(track, rack, device, binding.id)?;
+            let same_state = (binding.rack.as_ref()).is_some_and(|old| old.state == leaf.state);
+            let (stage, slot) = match leaf.address.slot {
+                Some(slot) => (DeviceKind::Audio, slot),
+                None => (DeviceKind::Instrument, 0),
+            };
+            (!leaf.bypassed && same_state && self.is_approved(session, binding)).then_some((
+                CvDevice::Rack {
+                    rack,
+                    outer: leaf.address.drum,
+                    chain: leaf.address.chain,
+                    stage,
+                    slot,
                     kind_id: -1,
                 },
                 worker,

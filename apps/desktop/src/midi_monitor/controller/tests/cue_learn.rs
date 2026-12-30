@@ -15,12 +15,27 @@ fn midi(
     controller.poll(ctx, Some(session), None, true, &mut |_, _, _, _| {})
 }
 
+pub(super) fn mixer(ui: &mut egui::Ui, session: &ProjectSession) {
+    let song = crate::song::Song::read(session, &crate::song::Assets::empty(false));
+    let input = crate::mixer::show_with_stereo(
+        ui,
+        &song,
+        session,
+        None,
+        (&[], None),
+        false,
+        None,
+        None,
+        crate::mixer::CueOutput::Unavailable(ndms_io::ChannelPair { left: 2, right: 3 }),
+    );
+    assert!(input.commands.is_empty());
+}
+
 fn mixer_frame(
     ctx: &Context,
     session: &ProjectSession,
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
-    let song = crate::song::Song::read(session, &crate::song::Assets::empty(false));
     ctx.run(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -31,23 +46,7 @@ fn mixer_frame(
             ..Default::default()
         },
         |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let input = crate::mixer::show_with_stereo(
-                    ui,
-                    &song,
-                    session,
-                    None,
-                    (&[], None),
-                    false,
-                    None,
-                    None,
-                    crate::mixer::CueOutput::Unavailable(ndms_io::ChannelPair {
-                        left: 2,
-                        right: 3,
-                    }),
-                );
-                assert!(input.commands.is_empty());
-            });
+            egui::CentralPanel::default().show(ctx, |ui| mixer(ui, session));
         },
     )
 }

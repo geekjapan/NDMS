@@ -694,3 +694,108 @@ fn f2372_rack_picker_preserves_the_owner_chain_and_slot_of_each_custom_curve() {
     assert_eq!(row.resolve(&owner, *address).unwrap().lane.target, target);
     assert_eq!(owner.points(*address).unwrap()[0]["value"], 0.25);
 }
+
+#[test]
+fn built_in_rack_effects_take_editable_lanes_on_tracks_and_the_master() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    let utility = |gain| Child {
+        kind: 4,
+        params: vec![gain],
+        ..Child::default()
+    };
+    let rack = |kind: RackKind| {
+        let mut rack = RackState::empty(kind);
+        rack.chains.push(Chain {
+            instrument: Child {
+                kind: if kind == RackKind::Audio { -1 } else { 0 },
+                ..Child::default()
+            },
+            effects: vec![utility(0.), utility(-3.)],
+            ..Chain::default()
+        });
+        rack
+    };
+    let mut nested = RackState::empty(RackKind::Instrument);
+    nested.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(rack(RackKind::Drum))),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let mut document = ProjectDocument::new();
+    let mut store = |rack: RackState| {
+        let (next, reference) = document.with_plugin_state(&rack.encode().unwrap()).unwrap();
+        document = next;
+        reference
+    };
+    let [instrument, drum, audio, nested] = [
+        rack(RackKind::Instrument),
+        rack(RackKind::Drum),
+        rack(RackKind::Audio),
+        nested,
+    ]
+    .map(&mut store);
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"instrument":{"kind":3,"state":instrument}},
+        {"type":1,"instrument":{"kind":4,"state":drum}},
+        {"type":0,"devices":[{"builtinKind":4},{"builtinKind":5,"state":audio}]},
+        {"type":1,"instrument":{"kind":3,"state":nested},"automation":[
+            {"target":2,"deviceIndex":-100_000,"chain":0,"slot":1,"paramIndex":0,
+             "points":[{"beat":0.0,"value":-6.0}]}
+        ]}
+    ]);
+    manifest["master"]["devices"] = json!([{"builtinKind":5,"state":audio}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    for (track, stage, slot) in [
+        (Some(0), DeviceKind::Instrument, 0),
+        (Some(1), DeviceKind::Instrument, 0),
+        (Some(2), DeviceKind::Audio, 1),
+        (None, DeviceKind::Audio, 0),
+    ] {
+        let id = track.map_or(TrackId::MASTER, |index| session.track_id(index).unwrap());
+        let rack = session.device_id(id, stage, slot).unwrap();
+        let target = AutomationTarget::RackAudio {
+            rack,
+            chain: 0,
+            slot: 1,
+            param: 0,
+        };
+        let data = song(&session);
+        let owner = Owner::new(&session, track.map(|index| &data.tracks[index]));
+        let mut row = Row::default();
+        let (key, control) = row
+            .controls(&owner, stage, slot)
+            .iter()
+            .find(|(_, control)| control.lane.target == target)
+            .expect("second Utility Gain");
+        assert_eq!(owner.address(target), Some(*key));
+        assert_eq!(control.label(), "Chain 1 · Utility 2 · Gain");
+        assert_eq!(control.lane.current, -3.);
+        assert_eq!(control.lane.range, [-24., 24.]);
+        let (key, sibling) = (*key, row.controls(&owner, stage, slot)[0].0);
+        assert_ne!(key, sibling);
+
+        add_point(&mut session, target, -12.);
+        let data = song(&session);
+        let owner = Owner::new(&session, track.map(|index| &data.tracks[index]));
+        let mut lanes = ArrangementLanes::default();
+        assert!(lanes.follow(&session, track.map(|index| &data.tracks[index]), target));
+        let mut row = Row::default();
+        assert_eq!(row.parameter(&owner), Some(key));
+        assert_eq!(row.resolve(&owner, key).unwrap().lane.target, target);
+        assert!(row.read_only(&owner).is_none());
+        assert_eq!(owner.points(key).unwrap()[0]["value"], -12.);
+        assert!(!owner.automated(sibling));
+        Renderer::prepare(session.document(), 48_000).unwrap();
+    }
+    // A Drum Rack held by a chain plays its lanes, but the original has no edit path to it.
+    let data = song(&session);
+    let owner = Owner::new(&session, data.tracks.get(3));
+    let mut row = Row::default();
+    assert_eq!(row.parameter(&owner), None);
+    assert!(row.read_only(&owner).is_some());
+}

@@ -6,8 +6,8 @@ use ndms_media::Audio;
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
 use ndms_session::{
-    ClipKind, Command, DeviceKind, PreparedSampleTarget, ProjectSession, RackEdit, RhythmEdit,
-    SampleInstrumentKind,
+    ClipKind, Command, DeviceKind, PadName, PadSample, PreparedSampleTarget, ProjectSession,
+    RackEdit, RhythmEdit, SampleInstrumentKind,
 };
 use serde_json::json;
 
@@ -160,6 +160,40 @@ fn f0897_a_dragged_clip_hands_over_the_source_under_its_play_window() {
     }
     let notes = clip(1, ClipKind::Midi, 0);
     assert!(session.prepare_clip_audio(session.stamp(), notes).is_err());
+}
+
+#[test]
+fn a_clip_dropped_on_grain_takes_its_root_from_the_clip_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("roots.nota");
+    std::fs::create_dir_all(folder.join("samples")).unwrap();
+    let wave = folder.join("samples/clip.wav");
+    audio().audio().write_wav(&wave).unwrap();
+    for (name, root) in [("Pad F#3", 54), ("Str Eb3 v1.5", 51), ("Pad", 60)] {
+        let manifest = json!({
+            "formatVersion":39,
+            "tracks":[
+                {"type":0,"audioClips":[{"sample":"samples/clip.wav","name":name,"startBeat":0}]},
+                {"type":1,"instrument":{"kind":10}}
+            ]
+        });
+        std::fs::write(folder.join("project.json"), manifest.to_string()).unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&folder).unwrap());
+        let before = session.document().manifest().clone();
+        let source = session.track_id(0).unwrap();
+        let clip = session.clip_id(source, ndms_session::ClipKind::Audio, 0);
+        let track = session.track_id(1).unwrap();
+        let target = PreparedSampleTarget::Instrument {
+            track,
+            kind: SampleInstrumentKind::Grain,
+        };
+        let job = session.prepare_clip_sample(session.stamp(), clip.unwrap(), target);
+        session.commit_preview(job.unwrap()().unwrap()).unwrap();
+        let info = session.sample_instrument_info(track, SampleInstrumentKind::Grain);
+        assert_eq!(info.unwrap().unwrap().root, root, "{name}");
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
 }
 
 #[test]
@@ -962,6 +996,161 @@ fn f1621_nested_drum_drop_adds_a_pad_and_replaces_mosaic_without_touching_siblin
         assert_eq!(session.rack_state(rack).unwrap(), before);
         session.redo(session.stamp()).unwrap();
         assert_eq!(session.rack_state(rack).unwrap(), after);
+    }
+}
+
+#[test]
+fn f1621_several_samples_fill_the_following_pads_in_one_edit() {
+    // RackCardView.Drum.cs:301-313 and 773-822.
+    for nested in [false, true] {
+        let mut drum = RackState::empty(RackKind::Drum);
+        drum.chains.push(Chain {
+            name: "Kept".into(),
+            trigger: 37,
+            choke_group: 3,
+            instrument: Child {
+                kind: 6,
+                ..Default::default()
+            },
+            effects: vec![Child {
+                kind: 4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (kind, state) = if nested {
+            let mut root = RackState::empty(RackKind::Instrument);
+            root.chains.push(Chain {
+                instrument: Child {
+                    kind: 4,
+                    payload: Payload::Rack(Box::new(drum)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            (3, root)
+        } else {
+            (4, drum)
+        };
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&state.encode().unwrap())
+            .unwrap();
+        let mut session = ProjectSession::new(
+            doc.with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":kind,"state":state}}]
+            }))
+            .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let pads = |session: &ProjectSession| {
+            let mut root = session.rack_state(rack).unwrap();
+            if nested {
+                let Payload::Rack(drum) = root.chains.remove(0).instrument.payload else {
+                    panic!("nested drum rack")
+                };
+                *drum
+            } else {
+                root
+            }
+        };
+        let before = pads(&session);
+        let stamp = session.stamp();
+        let target = if nested {
+            PreparedSampleTarget::NestedDrumPad {
+                rack,
+                outer_chain: 0,
+                note: 36,
+            }
+        } else {
+            PreparedSampleTarget::RackInsert {
+                rack,
+                drum_pad: Some(36),
+            }
+        };
+        let sample = |note, name| PadSample {
+            note,
+            name,
+            audio: audio(),
+        };
+        let edit = session
+            .prepare_sample_assignment(stamp, target, 60, "Sample 1")
+            .unwrap()
+            .prepare_named_pads(vec![
+                sample(36, PadName::Known("01 Kick".into())),
+                sample(37, PadName::LocalFile("my snare".into())),
+                sample(39, PadName::LocalFile(String::new())),
+            ])
+            .unwrap();
+        session.commit_preview(edit).unwrap();
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        let after = pads(&session);
+        let filled: Vec<_> = after
+            .chains
+            .iter()
+            .map(|pad| {
+                let root = pad.sampler.as_ref().unwrap().root;
+                (pad.trigger, root, pad.name.as_str())
+            })
+            .collect();
+        assert_eq!(
+            filled,
+            [
+                (37, 37, "my snare"),
+                (36, 36, "01 Kick"),
+                (39, 39, "Sample 4")
+            ]
+        );
+        assert_eq!(after.chains[0].effects, before.chains[0].effects);
+        assert_eq!(after.chains[0].choke_group, 3);
+
+        // The song keeps the file's name for its window, and only a mark of it beside.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pads.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        assert!(
+            !reopened
+                .document()
+                .manifest()
+                .to_string()
+                .contains("my snare")
+        );
+        let id = reopened
+            .device_id(reopened.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        let mut layout =
+            ndms_session::rack_layout::RackLayout::from(&reopened.rack_state(id).unwrap());
+        layout.hide_local_names(reopened.document().manifest());
+        let shared = match &layout.chains[0].nested_drum {
+            Some(drum) => &drum.chains,
+            None => &layout.chains,
+        };
+        let shared: Vec<_> = shared.iter().map(|pad| pad.name.as_str()).collect();
+        assert_eq!(shared, ["Sample 2", "01 Kick", "Sample 4"]);
+
+        // A preset leaves the song and has no marks, so it takes the numbered names.
+        let track = reopened.track_id(0).unwrap();
+        let preset =
+            ndms_session::preset::capture_rack(&reopened, track, DeviceKind::Instrument, 0)
+                .unwrap();
+        let rack_kind = if nested {
+            RackKind::Instrument
+        } else {
+            RackKind::Drum
+        };
+        let saved = RackState::decode(rack_kind, &preset.state).unwrap();
+        let saved = match &saved.chains[0].instrument.payload {
+            Payload::Rack(drum) => &drum.chains,
+            _ => &saved.chains,
+        };
+        let saved: Vec<_> = saved.iter().map(|pad| pad.name.as_str()).collect();
+        assert_eq!(saved, shared);
+
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(pads(&session), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(pads(&session), after);
     }
 }
 

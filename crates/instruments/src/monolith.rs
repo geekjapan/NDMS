@@ -605,7 +605,6 @@ impl VoiceEngine for Monolith {
         self.voice = Voice::default();
         self.envelope_trace = IDLE_ENVELOPE_PAIR;
         self.bend = self.params.bend;
-        self.mod_wheel = self.params.modwheel;
     }
 
     fn tail_frames(&self) -> u64 {

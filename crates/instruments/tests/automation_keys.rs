@@ -332,7 +332,7 @@ fn sampler_card_wheel_plays_like_the_bend_control() {
     let mut a = [[0.; 2]; 512];
     let mut b = [[0.; 2]; 512];
     no_allocations(|| {
-        for (turn, bend) in [(Some(12_288), 0.75), (Some(0), 0.), (None, 0.5)] {
+        for (turn, bend) in [(Some(0.75), 0.75), (Some(0.), 0.), (None, 0.5)] {
             match turn {
                 Some(value) => wheel.set(value),
                 None => wheel.release(),

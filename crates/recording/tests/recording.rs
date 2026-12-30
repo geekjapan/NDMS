@@ -1304,6 +1304,44 @@ fn notes_held_through_a_loop_keep_the_continuation_and_expression() {
 }
 
 #[test]
+fn a_note_that_ends_with_its_loop_pass_leaves_nothing_in_the_next() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = session(&[TrackKind::Instrument]);
+    let tempo = TempoMap::from_manifest(source.document().manifest()).unwrap();
+    let mut plan = config();
+    plan.audio.clear();
+    plan.loop_frames = Some(4096);
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    // A track that plays a loop lets go of its notes on the first frame after the wrap.
+    // The second key goes down so late that only the next pass can hold its note.
+    let events = [
+        midi(3300, 0, on(1, 48)),
+        midi(4090, 0, on(2, 52)),
+        midi(4096, 0, off(1, 48)),
+        midi(4096, 0, off(2, 52)),
+    ];
+    assert_eq!(stream.midi.push(7, 0, &events), 4);
+    let recording = recorder.finish(4800).unwrap();
+    let saved = recording
+        .commit(&source, source.stamp(), &scratch.path().join("ended.nota"))
+        .unwrap();
+    let notes = saved.manifest()["tracks"][0]["midiClips"][0]["notes"].clone();
+    let frames = |note: &serde_json::Value| {
+        let start = note["start"].as_f64().unwrap();
+        let end = start + note["length"].as_f64().unwrap();
+        [start, end].map(|beat| tempo.beat_to_frame(beat, 48_000))
+    };
+    let found: Vec<_> = (notes.as_array().unwrap().iter())
+        .map(|note| (note["pitch"].as_u64().unwrap(), frames(note)))
+        .collect();
+    assert_eq!(found, [(48, [3300, 4096]), (52, [0, 1])]);
+}
+
+#[test]
 fn process_exit_before_finish_recovers_the_flushed_pcm() {
     const CRASH_DIR: &str = "NDMS_TEST_RECORDING_PROCESS_EXIT_DIR";
     if let Some(path) = std::env::var_os(CRASH_DIR) {

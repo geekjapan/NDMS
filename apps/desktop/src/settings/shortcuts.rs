@@ -3,6 +3,8 @@
 use super::keys::Refusal;
 use super::*;
 
+#[path = "shortcuts/keys.rs"]
+mod key_caps;
 mod reference;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -606,16 +608,20 @@ impl Editor {
                 ui.horizontal_wrapped(|ui| {
                     let label = ui.label(name);
                     for slot in Slot::ALL {
-                        let caption = prefs.slot_binding(id, slot)
+                        let binding = prefs.slot_binding(id, slot);
+                        let caption = binding
                             .map_or_else(|| "—".to_owned(), |binding| ui.ctx().format_shortcut(&binding));
                         if id.is_fixed() {
                             if slot == Slot::Primary {
-                                ui.label(caption);
+                                key_caps::show(ui, binding, "—", egui::Sense::hover())
+                                    .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, caption.as_str()));
                             }
                             continue;
                         }
                         let accessible = format!("{name} · {} · {caption}", tr(slot.name()));
-                        let button = ui.button(caption)
+                        let empty = if slot == Slot::Primary { "—" } else { "+" };
+                        let button = key_caps::show(ui, binding, empty, egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .labelled_by(label.id)
                             .on_hover_text(tr(slot.name()));
                         button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, accessible.as_str()));
@@ -680,14 +686,21 @@ impl Editor {
                     .filter(|_| valid)
                     .map_or_else(Vec::new, |binding| prefs.conflicts_for(id, slot, binding));
                 let self_conflict = conflicts.iter().any(|&(other, _)| other == id);
-                ui.label(match binding {
-                    Some(binding) => format!(
-                        "{} · {}",
-                        tr(slot.name()),
-                        ui.ctx().format_shortcut(&binding)
-                    ),
-                    None => tr("Press keys…").to_owned(),
-                });
+                match binding {
+                    Some(binding) => {
+                        let text = ui.ctx().format_shortcut(&binding);
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{} ·", tr(slot.name())));
+                            key_caps::show(ui, Some(binding), "", egui::Sense::hover())
+                                .widget_info(|| {
+                                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &text)
+                                });
+                        });
+                    }
+                    None => {
+                        ui.label(tr("Press keys…"));
+                    }
+                }
                 if let Some(binding) = binding
                     && !valid
                 {

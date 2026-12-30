@@ -228,22 +228,7 @@ impl AutomationLaneKey {
         points: &[AutomationBreakpoint],
         range: (f64, f64),
     ) -> Result<Vec<AutomationBreakpoint>, SessionError> {
-        if points.len() > MAX_AUTOMATION_EDIT_POINTS {
-            return Err(SessionError::InvalidEdit("automation point limit reached"));
-        }
-        for point in points {
-            validate_position(point.beat)?;
-            validate_point(
-                Some(AutomationPoint {
-                    value: point.value,
-                    curve: point.curve,
-                }),
-                range.0,
-                range.1,
-            )?;
-        }
-        let mut sorted = points.to_vec();
-        sorted.sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
+        let sorted = sorted_lane_points(points, range)?;
         if sorted.windows(2).any(|pair| pair[0].beat == pair[1].beat)
             && (self.0 != 6
                 || sorted
@@ -256,6 +241,30 @@ impl AutomationLaneKey {
         }
         Ok(sorted)
     }
+}
+
+/// Check points against a lane's value range. Points on one beat stay in their order, as a jump.
+pub fn sorted_lane_points(
+    points: &[AutomationBreakpoint],
+    range: (f64, f64),
+) -> Result<Vec<AutomationBreakpoint>, SessionError> {
+    if points.len() > MAX_AUTOMATION_EDIT_POINTS {
+        return Err(SessionError::InvalidEdit("automation point limit reached"));
+    }
+    for point in points {
+        validate_position(point.beat)?;
+        validate_point(
+            Some(AutomationPoint {
+                value: point.value,
+                curve: point.curve,
+            }),
+            range.0,
+            range.1,
+        )?;
+    }
+    let mut sorted = points.to_vec();
+    sorted.sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
+    Ok(sorted)
 }
 
 pub fn builtin_instrument_parameter_index(kind: i32, id: &str) -> Option<usize> {

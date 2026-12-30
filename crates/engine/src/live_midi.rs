@@ -163,9 +163,20 @@ pub enum LiveMidiError {
 pub struct ControllerReceipts {
     values: Vec<[AtomicU32; CONTROLLERS]>,
     pressed: Vec<PitchMask>,
+    /// The mod wheel as live input last moved it, until the project takes the position.
+    mod_wheels: Vec<AtomicU32>,
 }
 
 impl ControllerReceipts {
+    /// Where live input left the mod wheel since the last call. Clip events do not count.
+    pub fn take_mod_wheel(&self, track: usize) -> Option<f32> {
+        let moved = self
+            .mod_wheels
+            .get(track)?
+            .swap(f32::NAN.to_bits(), Relaxed);
+        Some(f32::from_bits(moved)).filter(|value| value.is_finite())
+    }
+
     /// Live input pitches on the addressed track, independent of playback and sustain.
     pub fn pressed_pitches(&self, track: usize) -> u128 {
         self.pressed.get(track).map_or(0, PitchMask::read)
@@ -460,6 +471,9 @@ impl LiveMidi {
             receipts: Arc::new(ControllerReceipts {
                 values,
                 pressed: (0..tracks.len()).map(|_| PitchMask::default()).collect(),
+                mod_wheels: (tracks.iter())
+                    .map(|_| AtomicU32::new(f32::NAN.to_bits()))
+                    .collect(),
             }),
             pressed,
             instruments: None,
@@ -528,6 +542,9 @@ impl LiveMidi {
         {
             slot.store(old.load(Relaxed), Relaxed);
         }
+        if let Some(moved) = previous.receipts.take_mod_wheel(track) {
+            self.receipts.mod_wheels[track].store(moved.to_bits(), Relaxed);
+        }
     }
 
     pub(crate) fn continue_observation_from(&mut self, previous: &mut Self, track: usize) {
@@ -571,6 +588,14 @@ impl LiveMidi {
         if frames != 0 {
             for item in self.pending.drain(..std::mem::take(&mut self.block_len)) {
                 let event = item.event;
+                if let MidiEventKind::Controller {
+                    controller: 1,
+                    value,
+                    ..
+                } = event.kind.with_normalized_controller()
+                {
+                    self.receipts.mod_wheels[event.track].store(value.to_bits(), Relaxed);
+                }
                 self.pressed[event.track].apply(
                     event,
                     item.revision,

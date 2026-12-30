@@ -197,13 +197,13 @@ impl crate::Desktop {
             match &mut dialog.action {
                 Action::Reading(_) => {
                     ui.spinner();
-                    ui.label("Reading plug-in settings…");
+                    ui.label(loc("Reading plug-in settings…"));
                 }
                 Action::Save { name, state, error } => {
                     ui.label(loc("Preset name"));
                     ui.add(egui::TextEdit::singleline(name).char_limit(120));
                     ui.label(theme::secondary(
-                        "Plug-in settings may include file paths. This preset stays on this device.",
+                        loc("Plug-in settings may include file paths. This preset stays on this device."),
                     ));
                     let save = theme::primary_button("Save to Presets");
                     if ui.add_enabled(!name.trim().is_empty(), save).clicked() {
@@ -220,8 +220,8 @@ impl crate::Desktop {
                     if let Some(reason) = error {
                         ui.colored_label(theme::role("Warning"), reason.as_str());
                         if self.browser.has_preset(name) {
-                            ui.label("The preset with this name would move to Preset Trash.");
-                            if ui.button("Replace preset").clicked() {
+                            ui.label(loc("The preset with this name would move to Preset Trash."));
+                            if ui.button(loc("Replace preset")).clicked() {
                                 match self.browser.replace_with_plugin_preset(
                                     name,
                                     stage,
@@ -236,7 +236,7 @@ impl crate::Desktop {
                     }
                 }
                 Action::Load => {
-                    ui.label("Choose a preset to replace this sound.");
+                    ui.label(loc("Choose a preset to replace this sound."));
                     egui::ScrollArea::vertical().max_height(250.).show(ui, |ui| {
                         let mut presets = self.browser.plugin_presets(target.plugin, stage).peekable();
                         if presets.peek().is_none() {

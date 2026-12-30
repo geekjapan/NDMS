@@ -68,6 +68,11 @@ impl Preset {
         }
     }
 
+    /// `name` with the pattern that a region has while it follows this preset.
+    fn named(&self, name: &str) -> Option<(String, [u64; 2])> {
+        Some((name.to_owned(), [self.count.into(), self.accents]))
+    }
+
     pub(crate) fn command(&self, bar: u32) -> Command {
         Command::SetClickPattern {
             bar,
@@ -95,6 +100,8 @@ struct Panel {
     tab: Tab,
     choose_accent: Option<u8>,
     preset_name: String,
+    /// The preset that was picked or saved here, with its clicks and accents.
+    preset: Option<(String, [u64; 2])>,
     preview: Option<(u64, ClickPreview)>,
 }
 
@@ -306,8 +313,12 @@ impl Editor {
                         {
                             preview = !preview;
                         }
-                        ui.label(format!("{bpm:.1} BPM"));
+                        ui.label(crate::settings::loc_format(
+                            "{0} BPM",
+                            &[&format!("{bpm:.1}")],
+                        ));
                         if ui.button(tr("Reset")).clicked() {
+                            self.panel.preset = None;
                             Preset::grouped(&[]).edit(stamp, marker.bar, actions);
                         }
                     });
@@ -409,15 +420,31 @@ impl Editor {
         } else {
             marker.click_accents
         };
-        egui::CollapsingHeader::new(tr("Pattern presets")).show(ui, |ui| {
+        let pattern = [marker.click_count.into(), marker.click_accents];
+        let chosen = match &self.panel.preset {
+            Some((name, preset)) if *preset == pattern => Some(name.clone()),
+            _ if marker.click_count == 0 => Some(tr(FACTORY[0].0).to_owned()),
+            _ => None,
+        };
+        let presets = egui::CollapsingHeader::new(match &chosen {
+            Some(name) => name,
+            None => tr("Pattern presets"),
+        })
+        .id_salt("pattern-presets")
+        .show(ui, |ui| {
             ui.add_enabled_ui(self.loading.is_none(), |ui| {
                 for &(name, groups) in FACTORY {
                     if ui.button(tr(name)).clicked() {
-                        Preset::grouped(groups).edit(stamp, marker.bar, actions);
+                        let preset = Preset::grouped(groups);
+                        self.panel.preset = preset.named(tr(name));
+                        preset.edit(stamp, marker.bar, actions);
                     }
                 }
-                for (name, preset) in &preferences.metronome_patterns {
+                let mut saved: Vec<_> = preferences.metronome_patterns.iter().collect();
+                saved.sort_by_cached_key(|(name, _)| name.to_lowercase());
+                for (name, preset) in saved {
                     if ui.button(name).clicked() {
+                        self.panel.preset = preset.named(name);
                         actions.push(Action::MetronomePreset {
                             stamp,
                             bar: marker.bar,
@@ -426,6 +453,14 @@ impl Editor {
                     }
                 }
             });
+        });
+        presets.header_response.widget_info(|| egui::WidgetInfo {
+            current_text_value: chosen.clone(),
+            ..egui::WidgetInfo::labeled(
+                egui::WidgetType::CollapsingHeader,
+                true,
+                tr("Pattern presets"),
+            )
         });
         ui.horizontal(|ui| {
             ui.label(tr("Clicks per bar"));
@@ -528,21 +563,24 @@ impl Editor {
                 egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, tr("Preset name"))
             });
             let name = self.panel.preset_name.trim();
+            let ready = !name.is_empty() && self.loading.is_none();
+            let entered =
+                preset_name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if ui
-                .add_enabled(
-                    !name.is_empty() && self.loading.is_none(),
-                    theme::quiet_button(tr("Save preset")),
-                )
+                .add_enabled(ready, theme::quiet_button(tr("Save preset")))
                 .clicked()
+                || entered && ready
             {
-                preferences.metronome_patterns.insert(
-                    name.to_owned(),
-                    Preset {
-                        count,
-                        accents,
-                        sounds: Some(preferences.metronome_sounds.clone()),
-                    },
-                );
+                let preset = Preset {
+                    count,
+                    accents,
+                    sounds: Some(preferences.metronome_sounds.clone()),
+                };
+                // A region that follows the project keeps doing so (ClickPatternEditor.cs 154).
+                self.panel.preset = Some((name.to_owned(), pattern));
+                preferences
+                    .metronome_patterns
+                    .insert(name.to_owned(), preset);
                 self.panel.preset_name.clear();
             }
         });

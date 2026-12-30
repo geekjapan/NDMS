@@ -387,6 +387,18 @@ struct Entry {
     target: Depth,
     label: String,
     value: f64,
+    before: f64,
+}
+
+impl Entry {
+    fn new(target: Depth, label: &str, value: f64) -> Self {
+        Self {
+            target,
+            label: label.into(),
+            value,
+            before: value,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -435,6 +447,8 @@ struct State {
     columns: [usize; 5],
     interaction: Interaction,
     full: bool,
+    /// The height of the card behind the open patch bay.
+    height: f32,
 }
 
 impl Default for State {
@@ -448,6 +462,7 @@ impl Default for State {
             columns: [4, 9, 16, 10, 14],
             interaction: Interaction::default(),
             full: false,
+            height: 0.0,
         }
     }
 }
@@ -530,6 +545,7 @@ pub(super) fn show(
     commands: &mut Vec<Command>,
     super::volt::Live {
         scope,
+        wheels: _,
         spectrum,
         pitch_wheel,
     }: super::volt::Live<'_>,
@@ -554,8 +570,20 @@ pub(super) fn show(
         }
         state.interaction.stamp = Some(stamp);
         state.interaction.frame = frame;
+        let held = state.interaction.depth_drag;
         if escape && state.view == View::Overlay {
             state.view = View::Summary;
+        }
+        if state.view == View::Overlay {
+            state.interaction.paint = None;
+            state.interaction.pitch = None;
+            let mut edit = None;
+            ui.push_id(stamp.revision, |ui| {
+                overlay(ui, (card, chain), &patch, &mut state, &mut edit);
+            });
+            settle(ui, card, chain, &patch, (&mut state, held, edit), commands);
+            ui.data_mut(|data| data.insert_temp(id, state));
+            return;
         }
         voices(ui, scope);
         ui.horizontal_wrapped(|ui| {
@@ -564,7 +592,7 @@ pub(super) fn show(
             ui.selectable_value(&mut state.panel, Panel::Envelopes, loc("Env"));
             ui.selectable_value(&mut state.panel, Panel::LfoDelay, "LFO · Delay");
             ui.selectable_value(&mut state.panel, Panel::Sequencer, "Sequencer");
-            ui.toggle_value(&mut state.voicing, "Voice / Output");
+            ui.toggle_value(&mut state.voicing, loc("Voice / Output"));
         });
         let mut controls = Controls {
             card,
@@ -659,79 +687,81 @@ pub(super) fn show(
                 cable_list(ui, (card, chain), &patch, &mut state.interaction, &mut edit);
                 entry(ui, &mut state.interaction, &mut edit);
             }
-            View::Overlay => {
-                let mut open = true;
-                let enabled = ui.is_enabled();
-                egui::Window::new("Consort patch bay")
-                    .id(id.with("overlay"))
-                    .default_size([700.0, 510.0])
-                    .min_width(150.0)
-                    .vscroll(true)
-                    .open(&mut open)
-                    .show(ui.ctx(), |ui| {
-                        ui.push_id(stamp.revision, |ui| {
-                            ui.add_enabled_ui(enabled, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Matrix").clicked() {
-                                        state.view = View::Matrix;
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !patch.cables.is_empty(),
-                                            Button::new(loc("Clear all")),
-                                        )
-                                        .clicked()
-                                    {
-                                        edit = Some(Edit::Remove(Remove::All));
-                                    }
-                                });
-                                jacks(ui, &patch, &mut state.interaction, OVERLAY, true, &mut edit);
-                                cable_list(
-                                    ui,
-                                    (card, chain),
-                                    &patch,
-                                    &mut state.interaction,
-                                    &mut edit,
-                                );
-                                entry(ui, &mut state.interaction, &mut edit);
-                                if state.full {
-                                    ui.colored_label(
-                                        theme::role("Warning"),
-                                        "All 12 cable slots are in use",
-                                    );
-                                }
-                                ui.weak(CABLE_HINT);
-                                ui.weak("A cable into a normalled input breaks its normal");
-                            })
-                        });
-                    });
-                if !open {
-                    state.view = View::Summary;
-                }
-            }
+            // `overlay` has drawn it in place of the card.
+            View::Overlay => {}
         });
-        if previous == View::Overlay && state.view != View::Overlay {
-            state.interaction = Interaction::default();
-            state.full = false;
-        }
-        // A held amount writes its control all the time (ConsortInstrumentCard.cs:189-199, 688-697).
-        let drag = state.interaction.depth_drag;
-        let touch = drag
-            .map(|drag| (drag.target.edit(drag.value), false))
-            .or(edit.filter(|_| held.is_some()).map(|edit| (edit, true)));
-        if let Some((edit, released)) = touch {
-            for ((index, _), value) in patch.writes(edit).into_iter().flatten() {
-                record_touch(ui, card, chain, index, Some((value, released)));
-            }
-        }
-        if let Some(edit) = edit {
-            state.full = !patch.apply(card.id, edit, commands);
-        }
-        if state.full && state.view != View::Overlay {
+        settle(ui, card, chain, &patch, (&mut state, held, edit), commands);
+        if state.full {
             ui.colored_label(theme::role("Warning"), "All 12 cable slots are in use");
         }
+        state.height = ui.min_rect().height();
         ui.data_mut(|data| data.insert_temp(id, state));
     });
+}
+
+/// Applies what the patch bay asks for, or shows the depth that a drag holds.
+fn settle(
+    ui: &Ui,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    patch: &Patch,
+    (state, held, edit): (&mut State, Option<DepthDrag>, Option<Edit>),
+    commands: &mut Vec<Command>,
+) {
+    // A held amount writes its control all the time (ConsortInstrumentCard.cs:189-199, 688-697).
+    let drag = state.interaction.depth_drag;
+    let touch = drag
+        .map(|drag| (drag.target.edit(drag.value), false))
+        .or(edit.filter(|_| held.is_some()).map(|edit| (edit, true)));
+    if let Some((edit, released)) = touch {
+        for ((index, _), value) in patch.writes(edit).into_iter().flatten() {
+            record_touch(ui, card, chain, index, Some((value, released)));
+        }
+    }
+    if let Some(edit) = edit {
+        state.full = !patch.apply(card.id, edit, commands);
+    }
+}
+
+/// The open patch bay covers the whole card (ConsortInstrumentCard.cs:923-1036).
+fn overlay(
+    ui: &mut Ui,
+    owner: (Card<'_>, Chain<'_>),
+    patch: &Patch,
+    state: &mut State,
+    edit: &mut Option<Edit>,
+) {
+    ui.set_min_height(state.height);
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Patch bay");
+        ui.label(format!(
+            "{} / {SLOTS} cables · {} points",
+            patch.cables.len(),
+            OUTPUTS.len() + INPUTS.len()
+        ));
+        if ui.button("Matrix").clicked() {
+            state.view = View::Matrix;
+        }
+        let clear = Button::new(loc("Clear all"));
+        if ui.add_enabled(!patch.cables.is_empty(), clear).clicked() {
+            *edit = Some(Edit::Remove(Remove::All));
+        }
+        if ui.button("Close").clicked() {
+            state.view = View::Summary;
+        }
+    });
+    jacks(ui, patch, &mut state.interaction, OVERLAY, true, edit);
+    cable_list(ui, owner, patch, &mut state.interaction, edit);
+    entry(ui, &mut state.interaction, edit);
+    if state.full {
+        ui.colored_label(theme::role("Warning"), "All 12 cable slots are in use");
+    }
+    ui.weak(CABLE_HINT);
+    ui.weak("A cable into a normalled input breaks its normal");
+    if state.view != View::Overlay {
+        state.interaction = Interaction::default();
+        state.full = false;
+    }
 }
 
 fn percent(depth: f64) -> String {
@@ -828,19 +858,43 @@ fn matrix(ui: &mut Ui, patch: &Patch, state: &mut State, edit: &mut Option<Edit>
                         {
                             *edit = Some(Edit::Set(route, DEFAULT_DEPTH));
                         }
-                        if let Some(cable) = cable {
-                            response.context_menu(|ui| {
-                                if ui.button("Remove cable").clicked() {
-                                    *edit = Some(Edit::Remove(Remove::Slot(cable.slot)));
-                                    ui.close();
-                                }
-                            });
-                        }
+                        response.context_menu(|ui| {
+                            let interaction = &mut state.interaction;
+                            cell_menu(ui, route, cable, interaction, edit);
+                        });
                     }
                     ui.end_row();
                 }
             });
         });
+}
+
+/// The menu of every matrix cell (ConsortViews.cs 672-692). An empty cell reads 0 %.
+fn cell_menu(
+    ui: &mut Ui,
+    route: Route,
+    cable: Option<Cable>,
+    interaction: &mut Interaction,
+    edit: &mut Option<Edit>,
+) {
+    let name = route.name();
+    menu::header(ui, &name, None, "Parameter");
+    if menu::item(ui, Glyph::Edit, "Type value…", true, "") {
+        interaction.last_depth_click = None;
+        interaction.entry = Some(Entry::new(
+            Depth::Cell(route),
+            &name,
+            cable.map_or(0.0, |cable| cable.depth.round()),
+        ));
+        ui.close();
+    }
+    let clear = Button::new(RichText::new(crate::settings::loc("Clear")).color(theme::DANGER));
+    if ui.add(clear).clicked() {
+        if let Some(cable) = cable {
+            *edit = Some(Edit::Remove(Remove::Slot(cable.slot)));
+        }
+        ui.close();
+    }
 }
 
 fn attenuators(
@@ -996,11 +1050,8 @@ fn depth_button(
             }
         }
         if response.clicked() && (color.is_some() || ui.input(|input| input.modifiers.alt)) {
-            interaction.entry = Some(Entry {
-                target,
-                label: label.into(),
-                value: if color.is_some() { value.round() } else { 0.0 },
-            });
+            let value = if color.is_some() { value.round() } else { 0.0 };
+            interaction.entry = Some(Entry::new(target, label, value));
         }
         response
     })
@@ -1020,8 +1071,11 @@ fn entry(ui: &mut Ui, interaction: &mut Interaction, edit: &mut Option<Edit>) {
                 .suffix("%")
                 .fixed_decimals(0),
         );
-        if ui.button("Apply depth").clicked() {
-            *edit = Some(entry.target.edit(entry.value));
+        if ui.button(loc("Apply depth")).clicked() {
+            // An unchanged number edits nothing, so 0 % makes no cable (ValueEntry.cs).
+            if entry.value != entry.before {
+                *edit = Some(entry.target.edit(entry.value));
+            }
             close = true;
         }
         close |= ui.button(loc("Cancel")).clicked();

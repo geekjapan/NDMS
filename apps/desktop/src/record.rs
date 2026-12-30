@@ -14,11 +14,12 @@ pub(crate) use mcp::{ScriptRecorderRequest, ScriptRecorderSnapshot};
 mod retry;
 pub(crate) use capture::{hardware_channels, host_time, midi_source_uid};
 pub(crate) mod parameters;
+mod previous;
 mod slot;
 #[cfg(test)]
 pub(crate) mod stepped;
 pub(crate) mod tempo;
-pub(crate) use slot::{RemoteSlotTake, elapsed};
+pub(crate) use slot::{RemoteSlotTake, elapsed, over_clip_notice};
 
 #[derive(Clone, Copy)]
 pub(crate) struct SessionClipPreview {
@@ -97,6 +98,7 @@ pub(crate) struct RecordingState {
     mcp_stops: Vec<mcp::TakeStop>,
     retry: Option<retry::Retry>,
     retired_slot_takes: Vec<retry::RetiredSlotTake>,
+    previous_take: Option<previous::PreviousTake>,
 }
 
 #[derive(Default)]
@@ -230,6 +232,7 @@ pub(crate) enum RecordingAction {
     DiscardLatest,
     Save,
     KeepJournal,
+    DeletePreviousTake,
 }
 
 impl RecordingState {
@@ -315,6 +318,12 @@ impl RecordingState {
     ) {
         for capture in self.captures_mut() {
             capture.virtual_midi(host_time, input, event);
+        }
+    }
+
+    pub(crate) fn receive_routed_midi(&mut self, batch: &crate::playback::routed_midi::Batch) {
+        for capture in self.captures_mut() {
+            capture.routed_midi(batch);
         }
     }
 
@@ -637,17 +646,27 @@ impl RecordingState {
                 ),
             )
         });
+        self.show_window(ui.ctx(), workspace, playback, settings, actions);
+    }
+
+    pub(crate) fn show_window(
+        &mut self,
+        ctx: &egui::Context,
+        workspace: Option<&Workspace>,
+        playback: &Playback,
+        settings: &AppSettings,
+        actions: &mut Vec<Action>,
+    ) {
         if !self.open {
             return;
         }
         let mut open = self.open;
         // The project bar draws this window before the transport claims its rows.
         // Start below the previous frame's transport, respecting any user position.
-        let position = egui::panel::PanelState::load(ui.ctx(), egui::Id::new("transport"))
-            .map_or_else(
-                || ui.ctx().content_rect().center(),
-                |bar| bar.rect.left_bottom() + egui::vec2(16.0, 16.0),
-            );
+        let position = egui::panel::PanelState::load(ctx, egui::Id::new("transport")).map_or_else(
+            || ctx.content_rect().center(),
+            |bar| bar.rect.left_bottom() + egui::vec2(16.0, 16.0),
+        );
         egui::Window::new(loc("Recording"))
             .id(egui::Id::new("ndms recording"))
             .open(&mut open)
@@ -655,7 +674,7 @@ impl RecordingState {
             .default_width(520.0)
             .max_width(560.0)
             .resizable(true)
-            .show(ui.ctx(), |ui| {
+            .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(460.0)
                     .show(ui, |ui| {
@@ -821,6 +840,7 @@ impl Desktop {
             RecordingAction::SelectTake(index) => self.change_take(ctx, Some(index)),
             RecordingAction::DiscardLatest => self.change_take(ctx, None),
             RecordingAction::Save => self.save_recording(ctx),
+            RecordingAction::DeletePreviousTake => self.recording.delete_previous_take(),
             RecordingAction::KeepJournal => {
                 if let Phase::Review(review) = &self.recording.phase {
                     let mut message = format!(
@@ -1095,12 +1115,15 @@ impl Desktop {
             let bars = self.recording.settings.count_in_bars;
             let source = capture::arrangement_bus(&workspace.session, &input_settings, beat)?;
             // A zero-bar lead-in still starts all inputs on the first rendered sample.
-            let count_in = (bars != 0 || follow_session || source.is_some())
-                .then(|| {
-                    self.playback
-                        .plan_arrangement_count_in(&workspace.session, beat, bars)
-                })
-                .transpose()?;
+            let count_in = (bars != 0
+                || follow_session
+                || source.is_some()
+                || self.playback.plays_recorded_sources(&workspace.session))
+            .then(|| {
+                self.playback
+                    .plan_arrangement_count_in(&workspace.session, beat, bars)
+            })
+            .transpose()?;
             let monitor_rate = self.playback.record_monitor_rate();
             let bus = source
                 .map(|source| {
@@ -1242,6 +1265,7 @@ impl Desktop {
         open_slot: slot::OpenSlotCapture,
         mut finalize: impl FnMut(capture::Finalize, &Context) -> mpsc::Receiver<Finished>,
     ) {
+        self.pass_on_routed_midi();
         self.recording.poll_retired_slot_takes();
         self.tick_slot_landing();
         self.check_mcp_recording_authorization();
@@ -1697,6 +1721,7 @@ impl RecordingState {
     ) {
         if let Some(message) = &self.message {
             ui.label(message);
+            self.draw_previous_take(ui, actions);
             ui.separator();
         }
         self.draw_monitoring(ui, workspace, playback, &settings.current, actions);
@@ -1846,6 +1871,7 @@ impl RecordingState {
         let mut disabled_armed = false;
         let mut midi_armed = false;
         let mut virtual_input = false;
+        let mut routed_input = false;
         let mut error = None;
         for track in &workspace.song.tracks {
             if !matches!(track.kind, "Audio" | "MIDI") {
@@ -1911,6 +1937,7 @@ impl RecordingState {
                         }
                     } else if armed {
                         midi_armed = true;
+                        routed_input |= crate::playback::routed_midi::listens(crate::song::array(&manifest["tracks"]), index);
                         virtual_input |= ndms_session::MidiInputRouting::from_track(data).channels_for(None) & 1 != 0;
                     }
                 });
@@ -1997,7 +2024,10 @@ impl RecordingState {
             ))
         {
             Some("Native MIDI recording is unavailable on this platform.")
-        } else if midi_armed && preferences.approved_midi_ports().next().is_none() && !virtual_input
+        } else if midi_armed
+            && preferences.approved_midi_ports().next().is_none()
+            && !virtual_input
+            && !routed_input
         {
             Some("Select a MIDI source.")
         } else {
@@ -2110,7 +2140,7 @@ impl RecordingState {
                             ui.selectable_value(
                                 &mut self.settings.midi_channel,
                                 channel,
-                                format!("Channel {channel}"),
+                                crate::settings::loc_format("Channel {0}", &[&channel.to_string()]),
                             );
                         }
                     });

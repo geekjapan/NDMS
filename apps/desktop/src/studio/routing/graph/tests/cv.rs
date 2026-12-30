@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{Surface, egui, json, project};
-use ndms_session::{CvDevice, DeviceKind, ProjectSession};
+use ndms_session::{Command, CvDevice, DeviceKind, ProjectSession};
 
 #[test]
 fn drag_to_labelled_cv_input_reconnect_and_remove_are_undoable() {
@@ -644,6 +644,72 @@ fn modular_cv_drop_resolves_each_fusion_pad_region() {
 }
 
 #[test]
+fn modular_cv_drop_finds_each_stage_of_an_envelope_graph() {
+    // ModularRegionTargets.cs:41 with VoltEnv.cs:178-186.
+    let mut session = ProjectSession::new(project(json!([{
+        "type": 1, "name": "Track", "modulators": [{"id": 3, "kind": 4}],
+        "instrument": {"kind": 0, "name": "Synth"}
+    }])));
+    let parameters = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|registration| registration.kind == 0)
+        .unwrap()
+        .parameters;
+    let track = session.track_id(0).unwrap();
+    let whole_card = Command::SetDeviceParameter {
+        device: session.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+        index: parameters.iter().position(|p| p.id == "view").unwrap(),
+        value: 0.0,
+    };
+    session.apply(session.stamp(), &[whole_card]).unwrap();
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    graph.ctx.style_mut(|style| style.animation_time = 0.0);
+    graph.click(&session, "Track diagram");
+    graph.frame(&session, vec![]);
+    let grip = graph.bounds("Resize Synth").center();
+    assert!(
+        graph
+            .drag(&session, grip, grip + egui::vec2(0.0, 48.0))
+            .is_empty()
+    );
+    graph.click(&session, "Env");
+    graph.frame(&session, vec![]);
+    let plot = |graph: &Surface| {
+        let (_, readout) = (graph.tree.nodes.iter())
+            .find(|(_, node)| {
+                node.value()
+                    .is_some_and(|text| text.starts_with("A ") && text.contains("  ·  D "))
+            })
+            .expect("envelope readout");
+        let readout = readout.bounds().unwrap();
+        let card = graph.bounds("Resize Synth");
+        // 100 px of graph above its readout, with 29 px of level names at the left.
+        egui::Rect::from_min_max(
+            egui::pos2(readout.x0 as f32 + 29.0, readout.y0 as f32 - 90.0),
+            egui::pos2(card.left() - 8.0, readout.y0 as f32 - 30.0),
+        )
+    };
+    let names = ["attack", "decay", "sustain", "release"];
+    for (stage, name) in names.into_iter().enumerate() {
+        let plot = plot(&graph);
+        let quarter = (stage as f32 + 0.5) / 4.0;
+        let target = egui::pos2(egui::lerp(plot.x_range(), quarter), plot.center().y);
+        let commands = cv_drop(&mut graph, &session, target, "Synth");
+        assert_eq!(commands.len(), 1, "{name}");
+        session.apply(session.stamp(), &commands).unwrap();
+        let links = session.document().manifest()["tracks"][0]["cvLinks"].clone();
+        let index = links.as_array().unwrap().last().unwrap()["param"].as_u64();
+        assert_eq!(parameters[index.unwrap() as usize].id, name);
+        graph.frame(&session, vec![]);
+    }
+    for _ in names {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(session.document().manifest(), &original);
+}
+
+#[test]
 fn modular_cv_drop_links_both_keys_pickup_parameters_and_changes_audio() {
     let mut session = ProjectSession::new(project(json!([{
         "type": 1, "name": "Track", "modulators": [{"id": 3, "kind": 4, "depth": -1.0}],
@@ -811,7 +877,8 @@ fn modular_cv_drops_on_volt_and_velocity_controls_and_changes_rendered_audio() {
     for (device, control, kind, slot, parameter, track_device) in [
         (
             "Volt",
-            "Cutoff",
+            // VoltSynth.cpp:172-184
+            "Filter 1 Freq",
             1,
             -1,
             16,
@@ -1169,6 +1236,211 @@ fn shutter_map_offers_pattern_out_only_as_a_source_and_changes_the_synth_audio()
     );
 }
 
+// ModularView.GlobalCv.cs patches the devices inside racks from the global view.
+#[test]
+fn global_cv_reaches_devices_in_racks_and_follows_them_back() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    let child = |kind| Child {
+        kind,
+        ..Default::default()
+    };
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 60,
+        instrument: child(6),
+        effects: vec![child(2)],
+        ..Default::default()
+    });
+    let mut keys = RackState::empty(RackKind::Instrument);
+    keys.chains.push(Chain {
+        instrument: child(0),
+        midi: vec![child(4)],
+        effects: vec![child(4)],
+        ..Default::default()
+    });
+    keys.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut bus = RackState::empty(RackKind::Audio);
+    bus.chains.push(Chain {
+        effects: vec![child(19), child(3)],
+        ..Default::default()
+    });
+    let (document, keys) = ndms_project::ProjectDocument::new()
+        .with_plugin_state(&keys.encode().unwrap())
+        .unwrap();
+    let (document, bus) = document.with_plugin_state(&bus.encode().unwrap()).unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"name":"Keys","modulators":[{"id":3,"kind":4}],
+        "instrument":{"kind":3,"name":"Split","state":keys}}]);
+    manifest["master"]["devices"] = json!([{"builtinKind":5,"name":"Bus","state":bus}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    graph.click(&session, "Fit");
+
+    let choose = |graph: &mut Surface, session: &ProjectSession, parameter: &str| {
+        graph.frame(session, vec![]);
+        graph.click(session, parameter).commands
+    };
+    let cables = [
+        ("Velocity", "Drive", json!([2, -1, 0, -1000])),
+        ("Synth", "Cutoff", json!([1, -1, 0, -1])),
+        ("Utility", "Gain", json!([null, -1, 0, 0])),
+        ("Volt", "Filter 1 Freq", json!([1, -100_001, 0, -1])),
+        ("Reverb", "Size", json!([null, -100_001, 0, 0])),
+        ("Delay", "Feedback", json!([null, 0, 0, 1])),
+    ];
+    for (index, (device, parameter, end)) in cables.into_iter().enumerate() {
+        graph.frame(&session, vec![]);
+        graph.click(&session, "Macro 3 · CV out");
+        graph.frame(&session, vec![]);
+        graph.click(&session, &format!("{device} · CV parameter input"));
+        let commands = choose(&mut graph, &session, parameter);
+        assert_eq!(commands.len(), 1, "{device}");
+        session.apply(session.stamp(), &commands).unwrap();
+        let row = &session.document().manifest()["tracks"][0]["cvLinks"][index];
+        assert_eq!(
+            json!([
+                row["targetKind"],
+                row["device"],
+                row["targetChain"],
+                row["targetSlot"]
+            ]),
+            end,
+            "{device}"
+        );
+    }
+    ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+
+    // A saved cable is drawn on the device in the rack, and can be cut there.
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Reverb · CV in");
+    graph.frame(&session, vec![]);
+    let commands = graph.click(&session, "Remove CV").commands;
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    let left = session.document().manifest()["tracks"][0]["cvLinks"].clone();
+    assert_eq!(left.as_array().unwrap().len(), 5);
+    assert!(
+        left.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["targetSlot"] != 0 || row["device"] != -100_001)
+    );
+
+    // Shutter plays its pattern into the next device of the same chain.
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Shutter · CV out");
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Pattern Out");
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Delay · CV in");
+    let commands = choose(&mut graph, &session, "Dry/Wet");
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    let row = &session.document().manifest()["master"]["cvLinks"][0];
+    assert_eq!(
+        json!([
+            row["sourceKind"],
+            row["sourceDevice"],
+            row["sourceChain"],
+            row["sourceSlot"]
+        ]),
+        json!([1, 0, 0, 0])
+    );
+    while session.can_undo() {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(session.document().manifest(), &original);
+}
+
+#[test]
+fn a_running_plugin_in_a_rack_chain_or_on_a_nested_pad_takes_a_cable() {
+    use crate::studio::CvPort;
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    const PLUGIN: &str = "vst3:4e444d53544553544e4f544556335431";
+    let holding = |kind, instrument| {
+        let mut rack = RackState::empty(kind);
+        rack.chains.push(Chain {
+            instrument,
+            ..Chain::default()
+        });
+        rack
+    };
+    for (outer, host) in [(None, -1), (Some(0), -100_000)] {
+        let mut child = Child {
+            plugin_id: PLUGIN.into(),
+            payload: Payload::Bytes(b"program".to_vec()),
+            ..Child::default()
+        };
+        if outer.is_some() {
+            child = Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(holding(RackKind::Drum, child))),
+                ..Child::default()
+            };
+        }
+        let state = holding(RackKind::Instrument, child).encode().unwrap();
+        let (document, state) = ndms_project::ProjectDocument::new()
+            .with_plugin_state(&state)
+            .unwrap();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] = json!([{
+            "type":1, "name":"Track", "modulators":[{"id":3,"kind":4}],
+            "instrument":{"kind":3,"state":state}
+        }]);
+        let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        let rack = session
+            .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        let mut graph = Surface::new(&session);
+        let input = format!("{PLUGIN} · CV parameter input");
+        assert!(!graph.has(&input), "not loaded");
+
+        let device = CvDevice::Rack {
+            rack,
+            outer,
+            chain: 0,
+            stage: DeviceKind::Instrument,
+            slot: 0,
+            kind_id: -1,
+        };
+        let ports = [("Level", 0.5), ("Tone", 0.75)];
+        let ports = ports
+            .iter()
+            .enumerate()
+            .map(|(index, &(name, value))| CvPort {
+                index,
+                name: name.into(),
+                value,
+            });
+        graph.devices.cv_ports.insert(device, ports.collect());
+        graph.frame(&session, vec![]);
+        assert!(graph.patch(&session, "Macro 3 · CV out", &input).is_empty());
+        graph.frame(&session, vec![]);
+        let add = graph.click(&session, "Tone");
+        session.apply(session.stamp(), &add.commands).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["cvLinks"],
+            json!([{
+                "source":3, "targetTrack":-1, "targetKind":1, "device":host,
+                "targetChain":0, "targetSlot":-1, "param":1, "base":0.75
+            }])
+        );
+        graph.frame(&session, vec![]);
+        graph.click(&session, &format!("{PLUGIN} · CV in"));
+        graph.frame(&session, vec![]);
+        graph.node("CV depth · Macro 3 → Tone");
+    }
+}
+
 #[test]
 fn a_running_plugin_effect_on_a_track_and_the_master_offers_names_and_values() {
     use crate::studio::CvPort;
@@ -1380,4 +1652,315 @@ fn f2154_a_click_on_a_cv_out_leads_to_the_choice_of_a_parameter() {
     let links = &session.document().manifest()["tracks"][0]["cvLinks"];
     assert_eq!(links.as_array().unwrap().len(), 1);
     assert_eq!(links[0]["source"], 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn playback_plugin_cv_ports_connect_track_inserts_master_and_rack_plugins_in_modular() {
+    use ndms_plugins::{BinaryFormat, ParameterInfo, PluginId, StagedBinary};
+    use ndms_session::{Command, RackEdit, RackHostedAddress};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root
+        .path()
+        .join(if cfg!(windows) { "Test.dll" } else { "Test.so" });
+    std::fs::write(&path, b"synthetic identity only").unwrap();
+    let binary = StagedBinary::stage(BinaryFormat::Vst2, &path)
+        .unwrap()
+        .approve();
+
+    let track_fx = PluginId::Vst2(101);
+    let master_fx = PluginId::Vst2(102);
+    let rack_fx = PluginId::Vst2(103);
+    let rack_inst = PluginId::Vst2(104);
+    let document = project(json!([
+        {
+            "type": 0,
+            "name": "Track",
+            "modulators": [{"id": 3, "kind": 4}],
+            "devices": [
+                {"pluginName": "Track FX", "builtinKind": -1, "pluginId": track_fx, "bypassed": false}
+            ]
+        },
+        {
+            "type": 1,
+            "name": "Synth",
+            "instrument": {"kind": 3}
+        }
+    ]));
+    let mut manifest = document.manifest().clone();
+    manifest["master"]["devices"] = json!([
+        {"pluginName": "Master FX", "builtinKind": -1, "pluginId": master_fx, "bypassed": false}
+    ]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let synth_track = session.track_id(1).unwrap();
+
+    // Add an Audio Rack with a hosted audio effect on Track 0 and a hosted instrument in Track 1's rack.
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertDevice {
+                track,
+                kind: DeviceKind::Audio,
+                builtin_kind: 5,
+                index: 1,
+            }],
+        )
+        .unwrap();
+    let audio_rack = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let inst_rack = session
+        .device_id(synth_track, DeviceKind::Instrument, 0)
+        .unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::EditRack {
+                    rack: audio_rack,
+                    edit: RackEdit::AddChain {
+                        instrument_kind: None,
+                    },
+                },
+                Command::EditRack {
+                    rack: audio_rack,
+                    edit: RackEdit::AddHostedEffect {
+                        chain: 0,
+                        plugin_id: rack_fx,
+                    },
+                },
+                Command::EditRack {
+                    rack: audio_rack,
+                    edit: RackEdit::ActivateHostedChild {
+                        chain: 0,
+                        slot: Some(0),
+                        plugin_id: rack_fx,
+                    },
+                },
+                Command::EditRack {
+                    rack: inst_rack,
+                    edit: RackEdit::AddHostedInstrumentChain {
+                        plugin_id: rack_inst,
+                    },
+                },
+                Command::EditRack {
+                    rack: inst_rack,
+                    edit: RackEdit::ActivateHostedChild {
+                        chain: 0,
+                        slot: None,
+                        plugin_id: rack_inst,
+                    },
+                },
+            ],
+        )
+        .unwrap();
+
+    let track_device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let mut playback = crate::playback::Playback::default();
+    playback
+        .approve_hosted(
+            &session,
+            crate::devices_editor::HostedApproval {
+                stamp: session.stamp(),
+                track,
+                device: track_device,
+                plugin_id: track_fx,
+                binary: Some(binary.clone()),
+            },
+        )
+        .unwrap();
+    playback
+        .set_master_hosted(
+            &session,
+            session.stamp(),
+            0,
+            master_fx,
+            Some(Some(binary.clone())),
+            true,
+        )
+        .unwrap();
+    for (owner_track, rack, rack_slot, slot, plugin) in [
+        (track, audio_rack, Some(1), Some(0), rack_fx),
+        (synth_track, inst_rack, None, None, rack_inst),
+    ] {
+        playback
+            .set_rack_hosted(
+                &session,
+                crate::devices_editor::RackHostedRequest {
+                    stamp: session.stamp(),
+                    track: owner_track,
+                    rack,
+                    rack_slot,
+                    address: RackHostedAddress {
+                        drum: None,
+                        chain: 0,
+                        slot,
+                    },
+                    plugin,
+                    enabled: true,
+                },
+                Some(binary.clone()),
+            )
+            .unwrap();
+    }
+
+    let param = |id, name: &str| ParameterInfo {
+        id,
+        name: name.into(),
+        min: 0.0,
+        max: 1.0,
+        default: 0.5,
+    };
+    playback.install_test_cv_workers(&session, |id| match id {
+        id if id == track_fx => vec![(param(0, "Track Cutoff"), 0.375)],
+        id if id == master_fx => vec![(param(0, "Master Ceiling"), 0.625)],
+        id if id == rack_fx => vec![(param(0, "Rack Mix"), 0.25)],
+        id if id == rack_inst => vec![(param(0, "Rack Timbre"), 0.75)],
+        other => panic!("unexpected plugin {other}"),
+    });
+
+    // Collect CV ports through the real Playback::plugin_cv_ports path (no manual injection).
+    let collected = playback.plugin_cv_ports(&session);
+    assert_eq!(collected.len(), 4, "collected={collected:?}");
+    assert!(
+        collected.values().all(|ports| !ports.is_empty()),
+        "empty ports in collected={collected:?}"
+    );
+    let mut graph = Surface::new(&session);
+    graph.devices.cv_ports = collected;
+    graph.frame(&session, vec![]);
+
+    let rack_fx_input = format!("{rack_fx} · CV parameter input");
+    let rack_inst_input = format!("{rack_inst} · CV parameter input");
+    for (target_input, param_name) in [
+        ("Track FX · CV parameter input", "Track Cutoff"),
+        ("Master FX · CV parameter input", "Master Ceiling"),
+        (rack_fx_input.as_str(), "Rack Mix"),
+        (rack_inst_input.as_str(), "Rack Timbre"),
+    ] {
+        assert!(graph.has(target_input), "missing {target_input}");
+        assert!(
+            graph
+                .click(&session, "Macro 3 · CV out")
+                .commands
+                .is_empty()
+        );
+        graph.frame(&session, vec![]);
+        assert!(graph.click(&session, target_input).commands.is_empty());
+        graph.frame(&session, vec![]);
+        let commands = graph.click(&session, param_name).commands;
+        assert_eq!(commands.len(), 1, "failed to connect {param_name}");
+        session.apply(session.stamp(), &commands).unwrap();
+        graph.devices.cv_ports = playback.plugin_cv_ports(&session);
+        graph.frame(&session, vec![]);
+    }
+
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["cvLinks"],
+        json!([
+            {"source": 3, "targetTrack": -1, "device": 0, "param": 0, "base": 0.375},
+            {"source": 3, "targetTrack": -2, "device": 0, "param": 0, "base": 0.625},
+            {"source": 3, "targetTrack": -1, "device": 1, "targetChain": 0, "targetSlot": 0, "param": 0, "base": 0.25},
+            {"source": 3, "targetTrack": 1, "targetKind": 1, "device": -1, "targetChain": 0, "targetSlot": -1, "param": 0, "base": 0.75}
+        ])
+    );
+}
+
+#[test]
+fn a_custom_effect_in_a_rack_offers_named_knobs_and_initial_base_in_modular() {
+    use std::sync::Arc;
+
+    use ndms_session::{Command, RackEdit, preset::CustomPreset};
+
+    let source = "export default device({name:'Trim',params:{gain:percent(50),level:number(1,0,4)},\
+                  process(l,r){return [l*gain*level,r*gain*level];}});";
+    let mut source_session = ProjectSession::new(project(json!([{"type": 0}])));
+    let source_track = source_session.track_id(0).unwrap();
+    source_session
+        .apply(
+            source_session.stamp(),
+            &[Command::InsertCustomDevice {
+                track: Some(source_track),
+                kind: DeviceKind::Audio,
+                index: 0,
+                source: source.into(),
+                samples: vec![],
+            }],
+        )
+        .unwrap();
+    let preset = Arc::new(
+        CustomPreset::capture(&source_session, source_track, DeviceKind::Audio, 0).unwrap(),
+    );
+
+    let mut session = ProjectSession::new(project(json!([{
+        "type": 1, "name": "Track", "instrument": {"kind": 6}, "modulators": [{"id": 3, "kind": 4}]
+    }])));
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertDevice {
+                track,
+                kind: DeviceKind::Audio,
+                builtin_kind: 5,
+                index: 0,
+            }],
+        )
+        .unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::AddChain {
+                        instrument_kind: None,
+                    },
+                },
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::AddCustomPreset { chain: 0, preset },
+                },
+            ],
+        )
+        .unwrap();
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    assert!(graph.has("Custom · CV parameter input"));
+    assert!(!graph.has("Custom · CV out"));
+
+    assert!(
+        graph
+            .patch(&session, "Macro 3 · CV out", "Custom · CV parameter input")
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    let add = graph.click(&session, "level");
+    assert_eq!(add.commands.len(), 1);
+    session.apply(session.stamp(), &add.commands).unwrap();
+
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["cvLinks"],
+        json!([{
+            "source": 3,
+            "targetTrack": -1,
+            "device": 0,
+            "targetChain": 0,
+            "targetSlot": 0,
+            "param": 1,
+            "base": 0.25
+        }])
+    );
+
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Custom · CV in");
+    graph.frame(&session, vec![]);
+    graph.node("CV depth · Macro 3 → level");
+    graph.click(&session, "Routing graph");
+    graph.frame(&session, vec![]);
+    assert!(graph.has("CV depth from Macro 3 to Rack · Custom level"));
+
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
 }

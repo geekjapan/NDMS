@@ -15,10 +15,14 @@ pub(super) struct Filter {
     pub(super) resonance: (usize, f64),
     /// Decibels at the top and the bottom of the plot.
     pub(super) decibels: [f64; 2],
+    /// The cutoff at each end of its control.
     span: [f64; 2],
+    /// The frequency at each edge of the picture.
+    axis: [f64; 2],
     /// The Synth's envelope amount on the cutoff, -1 to 1.
     pub(super) sweep: Option<f64>,
     model: Model,
+    dry: bool,
 }
 
 pub(super) struct Response {
@@ -43,10 +47,10 @@ enum Model {
         mode: u8,
         stages: i32,
         damping_range: f64,
+        /// The band-pass of VoltFilter.cs:122 reaches 0 dB. The Sampler's grows with resonance.
+        level_band: bool,
     },
-    Monolith {
-        bass_compensation: bool,
-    },
+    Monolith,
     Pentad {
         bass_compensation: bool,
     },
@@ -84,6 +88,7 @@ impl Filter {
                     1
                 },
                 damping_range,
+                level_band: matches!(slug, "volt" | "aurora" | "bass" | "operator"),
             })
         };
 
@@ -110,13 +115,13 @@ impl Filter {
                 "cutoff",
                 "resonance",
                 [20.0, 18_000.0],
-                svf("fil1type", 4.0, 1, Some("fil1slope"), 1.94)?,
+                svf("fil1type", 4.0, 1, Some("fil1slope"), 1.9)?,
             ),
             ("aurora", 1) => (
                 "fil2freq",
                 "fil2reso",
                 [20.0, 18_000.0],
-                svf("fil2type", 4.0, 1, Some("fil2slope"), 1.94)?,
+                svf("fil2type", 4.0, 1, Some("fil2slope"), 1.9)?,
             ),
             ("synth", 0) => (
                 "cutoff",
@@ -151,14 +156,7 @@ impl Filter {
                 }
                 ("cutoff", "resonance", [20.0, 20_000.0], model)
             }
-            ("monolith", 0) => (
-                "cutoff",
-                "emph",
-                [16.0, 20_000.0],
-                Model::Monolith {
-                    bass_compensation: on("basscomp")?,
-                },
-            ),
+            ("monolith", 0) => ("cutoff", "emph", [16.0, 20_000.0], Model::Monolith),
             ("pentad", 0) => (
                 "cutoff",
                 "reso",
@@ -189,7 +187,9 @@ impl Filter {
                     resonance,
                     decibels,
                     span: [20.0, 20_000.0],
+                    axis: [20.0, 20_000.0],
                     sweep: None,
+                    dry: false,
                     model: Model::Twin {
                         mm_cutoff: 20.0 * 1000.0_f64.powf(side("mmcut")?),
                         mm_resonance: side("mmres")?,
@@ -211,17 +211,61 @@ impl Filter {
             resonance: parameter(resonance)?,
             decibels,
             span,
+            // SamplerViews.cs:704 shows less than the cutoff's 20 Hz to 20 kHz. The Mosaic uses
+            // the same graph (MosaicInstrumentCard.cs:670).
+            axis: if matches!(slug, "sampler" | "mosaic") {
+                [30.0, 18_000.0]
+            } else {
+                span
+            },
             sweep,
+            dry: matches!(slug, "sampler" | "mosaic")
+                && matches!(model, Model::Svf { mode: 0, .. }),
             model,
         })
+    }
+
+    /// Whether the filter lets everything through. Only the Sampler's and the Mosaic's graph
+    /// show this.
+    pub(super) fn idle(&self) -> bool {
+        self.dry
+    }
+
+    /// Whether the handle rides the line as drawn, even over the bottom of a notch.
+    pub(super) fn on_line(&self) -> bool {
+        self.axis == self.span && matches!(self.model, Model::Svf { .. })
+    }
+
+    /// The frequencies to name under the plot: its ends, and between them the decades and their
+    /// halves that keep clear of an end (FilterGraphBase.cs:279-283).
+    pub(super) fn marks(&self) -> impl Iterator<Item = f64> {
+        let [low, high] = self.axis;
+        let between = [
+            50.0, 100.0, 200.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0,
+        ]
+        .into_iter()
+        .filter(move |hz| (low * 1.6..=high / 1.6).contains(hz));
+        std::iter::once(low)
+            .chain(between)
+            .chain(std::iter::once(high))
     }
 
     pub(super) fn hz(&self, position: f64) -> f64 {
         self.span[0] * (self.span[1] / self.span[0]).powf(position)
     }
 
+    /// The frequency at a fraction of the picture's width.
+    pub(super) fn axis_hz(&self, fraction: f64) -> f64 {
+        self.axis[0] * (self.axis[1] / self.axis[0]).powf(fraction)
+    }
+
     pub(super) fn fraction(&self, hz: f64) -> f64 {
-        (hz / self.span[0]).ln() / (self.span[1] / self.span[0]).ln()
+        (hz / self.axis[0]).ln() / (self.axis[1] / self.axis[0]).ln()
+    }
+
+    /// How far the cutoff control moves while a pointer crosses the whole picture.
+    pub(super) fn travel(&self) -> f64 {
+        (self.axis[1] / self.axis[0]).ln() / (self.span[1] / self.span[0]).ln()
     }
 
     // The response assumes fixed cutoff and resonance and excludes voice modulation and drive.
@@ -234,19 +278,21 @@ impl Filter {
                 mode,
                 stages,
                 damping_range,
+                level_band,
             } => {
-                let damping = 2.0 - damping_range * resonance;
+                let damping = (2.0 - damping_range * resonance).max(0.05);
                 let gain = |w: f64| {
                     let den = (1.0 - w * w).hypot(damping * w);
-                    let gain = match mode {
+                    match mode {
                         0 => 1.0,
-                        1 => 1.0 / den,
-                        2 => w * w / den,
-                        3 => w / den,
-                        4 => (1.0 - w * w).abs() / den,
-                        _ => (1.0 - w * w).hypot(2.0 * w) / den,
-                    };
-                    gain.powi(stages)
+                        1 => (1.0 / den).powi(stages),
+                        2 => (w * w / den).powi(stages),
+                        3 if level_band => (damping * w / den).powi(stages),
+                        3 => (w / den).powi(stages),
+                        4 => ((1.0 - w * w).abs() / den).powi(stages),
+                        // Aurora's Morph, a bell that the resonance raises (VoltFilter.cs, `MagDb`).
+                        _ => 1.0 + 3.0 * resonance * damping * w / den,
+                    }
                 };
                 // Up to four octaves, within the graph (SynthViz.cs:363-368 at ea4778c2).
                 let swept = self.sweep.map(|amount| {
@@ -255,20 +301,21 @@ impl Filter {
                 });
                 return Response::new(gain(w), None, swept);
             }
-            Model::Monolith { bass_compensation } => {
-                let low = ladder(w / 1.35, 4.2 * resonance, 4).scale(1.0 + 0.7 * resonance);
-                low.add(Complex(
-                    if bass_compensation {
-                        0.2 * resonance
-                    } else {
-                        0.0
-                    },
-                    0.0,
-                ))
-                .abs()
+            Model::Monolith => {
+                // MonolithViews.cs:88-95: a flat passband, a peak at the cutoff and 24 dB for
+                // each tenth of the plot above it.
+                let past = self.fraction(hz) - self.cutoff.1;
+                let fall = 240.0 * past.max(0.0);
+                let peak = 22.0 * resonance * (-past * past / 0.0022).exp();
+                return Response {
+                    gain_db: peak - fall,
+                    edited_db: None,
+                    secondary_db: None,
+                };
             }
             Model::Pentad { bass_compensation } => {
-                let feedback = 4.6 * resonance;
+                // Just below the point where it would oscillate (PentadViews.cs:98).
+                let feedback = 4.6 * 0.97 * resonance;
                 ladder(w, feedback, 4)
                     .scale(1.0 + if bass_compensation { feedback } else { 0.0 })
                     .abs()

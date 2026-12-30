@@ -20,6 +20,7 @@ use serde_json::json;
 use super::{sounds::Sound, *};
 
 mod picker;
+use crate::browser::kit_samples::{self, Sound as KitSound};
 use picker::{Choice, Picker};
 
 type Prepared = (PreparedFactoryMosaicPreset, String);
@@ -101,6 +102,8 @@ pub(super) struct Import<T = Target> {
     relink: Option<Relink>,
     picker: Option<Arc<Picker>>,
     choice: Choice,
+    /// A factory sound loads as soon as it is ready, without a review.
+    immediate: bool,
 }
 
 impl<T> Import<T> {
@@ -114,6 +117,40 @@ impl<T> Import<T> {
             relink: None,
             picker: None,
             choice: Choice::Default,
+            immediate: false,
+        }
+    }
+
+    /// One factory sound across the whole keyboard (MosaicInstrumentCard.cs:1288-1295).
+    fn kit_sound(ctx: &egui::Context, key: (Stamp, T), sound: KitSound) -> Self {
+        let phase = Self::work(ctx, 1, move |cancelled, _| {
+            let sample = sound.prepare()?;
+            if cancelled() {
+                return Err("Import cancelled".into());
+            }
+            let name = sound.file_stem();
+            let mut program = String::from("mosaic 1\nname ");
+            for byte in name.bytes() {
+                if byte.is_ascii_alphanumeric() {
+                    program.push(byte.into());
+                } else {
+                    program.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            program.push_str(
+                "\nsource sample\nfile bundleSample:0\ngroup name=Sample\nzone f=0 g=0 root=60\n",
+            );
+            PreparedFactoryMosaicPreset::from_import(program, vec![sample], Vec::new())
+                .map(|preset| (preset, name))
+                .map_err(|error| error.to_string())
+        });
+        Self {
+            key,
+            phase,
+            relink: None,
+            picker: None,
+            choice: Choice::Default,
+            immediate: true,
         }
     }
 
@@ -126,6 +163,7 @@ impl<T> Import<T> {
             relink: None,
             picker: None,
             choice,
+            immediate: false,
         }
     }
 
@@ -150,6 +188,23 @@ impl<T> Import<T> {
         choice: Choice,
     ) -> Phase {
         let total = if relink.is_some() { 1 } else { paths.len() };
+        Self::work(ctx, total, move |cancelled, update| match relink {
+            Some(Relink::SoundFont(layout)) => prepare_relink(layout, &paths, cancelled),
+            Some(Relink::Folder(layout)) => match paths.first() {
+                Some(dir) => prepare_relink_folder(layout, dir, cancelled),
+                None => Err("Choose a folder.".into()),
+            },
+            None => prepare(&paths, choice, cancelled, update),
+        })
+    }
+
+    fn work(
+        ctx: &egui::Context,
+        total: usize,
+        prepare: impl FnOnce(&dyn Fn() -> bool, &mut dyn FnMut(Update)) -> Result<Prepared, String>
+        + Send
+        + 'static,
+    ) -> Phase {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
         let ctx = ctx.clone();
@@ -157,18 +212,10 @@ impl<T> Import<T> {
         let started = std::thread::Builder::new()
             .name("ndms-mosaic-import".into())
             .spawn(move || {
-                let cancelled = || cancelled.load(Relaxed);
-                let result = match relink {
-                    Some(Relink::SoundFont(layout)) => prepare_relink(layout, &paths, cancelled),
-                    Some(Relink::Folder(layout)) => match paths.first() {
-                        Some(dir) => prepare_relink_folder(layout, dir, cancelled),
-                        None => Err("Choose a folder.".into()),
-                    },
-                    None => prepare(&paths, choice, cancelled, |update| {
-                        let _ = sender.send(update);
-                        ctx.request_repaint();
-                    }),
-                };
+                let result = prepare(&|| cancelled.load(Relaxed), &mut |update| {
+                    let _ = sender.send(update);
+                    ctx.request_repaint();
+                });
                 let _ = sender.send(Update::Finished(result));
                 ctx.request_repaint();
             });
@@ -317,6 +364,20 @@ fn drop_samples(ui: &Ui, rect: Rect, key: (Stamp, Target)) -> Option<Import> {
 
 pub(super) fn drop_on(ui: &Ui, rect: Rect, key: (Stamp, Target)) -> Option<Import> {
     use crate::browser::mosaic;
+    if ui.is_enabled()
+        && ui.rect_contains_pointer(rect)
+        && egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx())
+    {
+        ui.painter().rect_stroke(
+            rect,
+            2.0,
+            egui::Stroke::new(1.5, theme::color(theme::AMBER)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(drag) = kit_samples::Drag::take(ui, rect) {
+        return (drag.stamp == key.0).then(|| Import::kit_sound(ui.ctx(), key, drag.sound));
+    }
     if let Some(source) = mosaic::Instrument::drop_on(ui, rect, key.0) {
         return Some(Import {
             choice: Choice::library(&source.path),
@@ -385,6 +446,7 @@ pub(super) fn show(
                         picker: Some(picker),
                         relink: None,
                         choice,
+                        immediate: false,
                     });
                     ui.ctx().request_repaint();
                     return;
@@ -396,9 +458,9 @@ pub(super) fn show(
                 }
                 if ui
                     .button("Reimport…")
-                    .on_hover_text(
+                    .on_hover_text(loc(
                         "Choose the source files again to restore the preset or articulation list.",
-                    )
+                    ))
                     .clicked()
                 {
                     *active = Some(Import {
@@ -499,7 +561,7 @@ pub(super) fn show(
                 theme::color(theme::WARNING),
                 format!("Missing on import · {}", layout.missing_on_import),
             )
-            .on_hover_text("Zones left out because their sample could not be read");
+            .on_hover_text(loc("Zones left out because their sample could not be read"));
         }
         if let Some(name) = layout.soundfont_name() {
             let source = if layout.soundfont_copied() {
@@ -511,9 +573,9 @@ pub(super) fn show(
                 .on_hover_text(name);
             if ui
                 .button("Locate SF2…")
-                .on_hover_text(
+                .on_hover_text(loc(
                     "Keep the zone map. Choose one SF2 or select several to match by name.",
-                )
+                ))
                 .clicked()
             {
                 *active = Some(Import::relink_soundfont(key, layout.clone()));
@@ -522,7 +584,9 @@ pub(super) fn show(
         }
         if ui
             .button("Load files…")
-            .on_hover_text("Choose samples, an SF2, or an SFZ together with its samples.")
+            .on_hover_text(loc(
+                "Choose samples, an SF2, or an SFZ together with its samples.",
+            ))
             .clicked()
         {
             *active = Some(Import::choosing(key, choose()));
@@ -530,13 +594,14 @@ pub(super) fn show(
         }
         return;
     };
-    // A sound of the list loads at once, and so does one sample into a Mosaic that holds nothing
-    // (MosaicInstrumentCard.cs:1288).
-    let direct = match &import.choice {
-        Choice::Sound(_) => true,
-        Choice::Single => layout.zones.is_empty(),
-        _ => matches!(import.relink, Some(Relink::Folder(_))),
-    };
+    // A sound of the list or a dropped kit sample loads at once, and so does one sample into
+    // a Mosaic that holds nothing (MosaicInstrumentCard.cs:1288).
+    let direct = import.immediate
+        || match &import.choice {
+            Choice::Sound(_) => true,
+            Choice::Single => layout.zones.is_empty(),
+            _ => matches!(import.relink, Some(Relink::Folder(_))),
+        };
     if direct
         && import.poll(ui.ctx())
         && let Phase::Ready((preset, _)) = &import.phase
@@ -583,7 +648,7 @@ impl<T> Import<T> {
             Phase::Choosing(_) => {
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    ui.label("Choosing files…");
+                    ui.label(loc("Choosing files…"));
                     ui.button(loc("Cancel")).clicked()
                 })
                 .inner
@@ -1140,6 +1205,7 @@ mod tests {
             relink: None,
             picker: None,
             choice: Choice::Default,
+            immediate: false,
             phase: Phase::Reading(Job {
                 cancel: cancel.clone(),
                 updates,

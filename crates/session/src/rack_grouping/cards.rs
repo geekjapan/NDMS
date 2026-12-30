@@ -105,6 +105,16 @@ pub(crate) fn restore_card(row: &mut Value, extra: &Value, kind: DeviceKind) {
     }
 }
 
+/// What ungrouping `rack` gives back to the device in `slot` of its only chain.
+pub fn restore_grouped_card(rack: &Value, kind: DeviceKind, slot: usize, row: &mut Value) {
+    let saved = &rack[FIELD];
+    let card = match kind {
+        DeviceKind::Instrument => &saved["instrument"],
+        _ => &saved[field(kind)][slot],
+    };
+    restore_card(row, card, kind);
+}
+
 pub(super) fn restore(
     bus: &mut Value,
     family: Family,

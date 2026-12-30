@@ -16,7 +16,7 @@ mod arrangement;
 mod assistant;
 pub(crate) mod automation;
 pub(crate) mod device;
-mod device_ops;
+pub(crate) mod device_ops;
 pub(crate) mod dsp_source;
 pub(crate) mod kit_tools;
 pub(crate) mod launcher;
@@ -548,8 +548,8 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("seek", ["core"], Transport, "Move the playhead to the given song beat.", "beat":"number"),
     tool!("load_device_file", ["devices"], HostChange, "Request owner approval to load an approved audio reference as the Chamber impulse response. Four or more channels load the first four as true stereo, and three channels load the first two.", "trackId":"integer", "deviceIndex":"integer", "path":"string"),
-    tool!("group_devices", ["devices"], Change, "Group a contiguous run of built-in devices into a single rack in one undo step.", "trackId":"integer", "midiFirst":"integer?" = -1, "midiCount":"integer?" = 0, "withInstrument":"boolean?" = false, "fxFirst":"integer?" = -1, "fxCount":"integer?" = 0),
-    tool!("ungroup_rack", ["devices"], Change, "Restore devices from a one-chain rack in order, dropping its macros and chain mix.", "trackId":"integer", "chain":"string", "index":"integer?" = 0),
+    tool!("group_devices", ["devices"], Change, "Group a contiguous run of devices into a single rack in one undo step. Plug-ins need project edit permission. Plug-ins and Custom effects need new playback approval inside the rack.", "trackId":"integer", "midiFirst":"integer?" = -1, "midiCount":"integer?" = 0, "withInstrument":"boolean?" = false, "fxFirst":"integer?" = -1, "fxCount":"integer?" = 0),
+    tool!("ungroup_rack", ["devices"], Change, "Restore devices from a one-chain rack in order, dropping its macros and chain mix. Plug-ins need project edit permission. Plug-ins and Custom effects need new playback approval.", "trackId":"integer", "chain":"string", "index":"integer?" = 0),
     tool!("set_effect_rack_mode", ["devices"], Change, "Select audio rack mode: parallel, series, or select.", "trackId":"integer", "deviceIndex":"integer", "mode":"integer"),
     tool!("set_effect_rack_drywet", ["devices"], Change, "Set the rack dry/wet balance.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
     tool!("set_effect_rack_volume", ["devices"], Change, "Set the overall rack output gain.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
@@ -618,7 +618,7 @@ static TOOLS: &[Tool] = &[
     tool!("set_session_slot_take_length", ["session"], Change, "Prepare the length for the next take in an empty Session slot.", "trackId":"integer","scene":"integer","mode":"string","bars":"integer?" = 0,"beats":"integer?" = 0),
     tool!("set_session_slot_landing_rule", ["session"], Change, "Set the Session scene to follow a newly recorded take.", "trackId":"integer","scene":"integer","action":"string","targetScene":"integer?" = 0,"quantBeats":"number?" = -1),
     tool!("capture_scene", ["session"], HostChange, "Request owner approval to insert a scene containing the currently playing Session clips.", "at":"integer"),
-    tool!("record_session_slot", ["session"], HostChange, "Request owner approval to record into an empty armed Session slot.", "trackId":"integer","scene":"integer"),
+    tool!("record_session_slot", ["session"], HostChange, "Request owner approval to record into a Session slot. A filled MIDI slot takes the notes as an overdub, and a filled audio slot gets a new recording.", "trackId":"integer","scene":"integer"),
     tool!("record_session_scene", ["session"], HostChange, "Request owner approval to record into the first eligible armed slot in a Session scene.", "scene":"integer"),
     tool!("stop_session_record_slot", ["session"], HostChange, "Request owner approval to stop recording the track's Session slot.", "trackId":"integer"),
     tool!(
@@ -764,7 +764,7 @@ static TOOLS: &[Tool] = &[
         "list_sidechain_sources",
         ["devices"],
         Read,
-        "List saved whole-track and instrument-part audio keys and the remaining sidechain routes."
+        "List saved whole-track and instrument-part audio keys and the remaining sidechain routes. A frozen track's parts are silent until it is unfrozen."
     ),
     tool!("get_instrument_sidechain", ["devices"], Read, "Read a built-in instrument's saved audio sidechain route.", "trackId":"integer"),
     tool!("get_device_sidechain", ["devices"], Read, "Read sidechain routing for a built-in effect or a shared plug-in.", "trackId":"integer","deviceIndex":"integer"),
@@ -885,7 +885,7 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("add_instrument_track", ["instruments"], Change, "Add a track using a supported built-in instrument and return its id.", "kind":"integer"),
     tool!("set_track_instrument", ["instruments"], Change, "Replace a track's instrument with a supported native built-in.", "trackId":"integer", "kind":"integer"),
-    tool!("add_instrument_param_automation", ["arrangement"], Change, "Add automation for a built-in instrument parameter by the stable id from describe_device.", "trackId":"integer","paramId":"string"),
+    tool!("add_instrument_param_automation", ["arrangement"], Change, "Add automation for an instrument parameter by the stable id from describe_device. A plug-in instrument must be approved, running and shared by the owner.", "trackId":"integer","paramId":"string"),
     tool!("add_plugin_param_automation", ["arrangement"], AutomationChange, "Add automation for an approved hosted plug-in effect parameter by its stable id from describe_device. Returns the lane index, or -1 if not found.", "trackId":"integer","deviceIndex":"integer","paramId":"string"),
     tool!("reenable_automation", ["arrangement"], AutomationChange, "Resume playback of overridden automation on one lane or all lanes of the track. Returns how many lanes were re-enabled.", "trackId":"integer","laneIndex":"integer?" = -1),
     tool!("list_automation", ["arrangement"], Read, "List track automation lanes.", "trackId":"integer"),
@@ -999,6 +999,15 @@ fn items(value: &Value) -> &[Value] {
 
 fn number(value: &Value, default: f64) -> f64 {
     value.as_f64().unwrap_or(default)
+}
+
+/// The shortest clip that Nota's MIDI tools make (MidiTools.cs:33-63).
+const MIN_CLIP_BEATS: f64 = 0.25;
+
+/// Nota's `Math.Max(floor, value)`. A missing value stays invalid.
+fn at_least(value: &Value, floor: f64) -> f64 {
+    let value = number(value, f64::NAN);
+    if value < floor { floor } else { value }
 }
 
 pub(crate) fn track_id(args: &Value) -> Result<TrackId, String> {
@@ -1283,25 +1292,14 @@ pub(crate) fn edit(
             }
         }
         "add_audio_track" | "add_group_track" | "add_return_track" => {
-            let kind = match name {
-                "add_group_track" => TrackKind::Group,
-                "add_return_track" => TrackKind::Return,
-                _ => TrackKind::Audio,
-            };
             let tracks = items(&session.document().manifest()["tracks"]);
             let returns = tracks.iter().filter(|track| track["type"] == 2).count();
-            if kind == TrackKind::Return && returns >= 4 {
+            if name == "add_return_track" && returns >= 4 {
                 return Ok(json!(0));
             }
             let position = tracks.len();
-            // Unnamed, so the window shows "Group" or "Return N" (TrackNames.cs:14-28).
-            apply(
-                session,
-                &[Command::CreateTrack {
-                    kind,
-                    name: String::new(),
-                }],
-            )?;
+            let command = assistant::creation(name, args, session)?;
+            apply(session, &[command])?;
             Ok(json!(session.track_id(position)))
         }
         "add_instrument_track" => {
@@ -1358,8 +1356,8 @@ pub(crate) fn edit(
                 &[Command::SetArrangementClipPlacement {
                     track: track_id(args)?,
                     index: index(args, "clipIndex")?,
-                    start_beat: number(&args["newStartBeat"], f64::NAN),
-                    length_beats: number(&args["newLengthBeats"], f64::NAN),
+                    start_beat: at_least(&args["newStartBeat"], 0.),
+                    length_beats: at_least(&args["newLengthBeats"], MIN_CLIP_BEATS),
                 }],
             )?;
             Ok(Value::Null)
@@ -1403,7 +1401,7 @@ pub(crate) fn edit(
             )?;
             Ok(Value::Null)
         }
-        "add_automation_lane" | "remove_automation_lane" | "add_instrument_param_automation" => {
+        "add_automation_lane" | "remove_automation_lane" => {
             automation::edit(name, args, session, expected)
         }
         "set_sections"
@@ -1443,8 +1441,8 @@ pub(crate) fn edit(
         | "set_track_input"
         | "ungroup"
         | "consolidate_clips" => arrangement::edit(name, args, session, expected, sample_rate),
-        "group_devices" | "ungroup_rack" | "set_effect_rack_chain_instrument" => {
-            device_ops::edit(name, args, session, expected)
+        "set_effect_rack_chain_instrument" => {
+            device_ops::set_effect_rack_chain_instrument(args, session, expected)
         }
         "set_effect_rack_mode"
         | "set_effect_rack_drywet"
@@ -1511,16 +1509,7 @@ pub(crate) fn edit(
         | "set_device_sidechain"
         | "set_instrument_sidechain" => device::edit(name, args, session, expected),
         "set_project_key" => {
-            let key = args["key"]
-                .as_str()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(|value| {
-                    ndms_project::ProjectKey::parse(value)
-                        .ok_or("Invalid musical key. Try Am, C or F# minor.")
-                })
-                .transpose()?;
-            apply(session, &[Command::SetProjectKey { key }])?;
+            apply(session, &[project_key(args)?])?;
             Ok(json!(
                 session.document().project_key().map(|key| key.short())
             ))
@@ -1550,6 +1539,19 @@ pub(crate) fn edit(
             Ok(Value::Null)
         }
     }
+}
+
+fn project_key(args: &Value) -> Result<Command, String> {
+    let key = args["key"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            ndms_project::ProjectKey::parse(value)
+                .ok_or("Invalid musical key. Try Am, C or F# minor.")
+        })
+        .transpose()?;
+    Ok(Command::SetProjectKey { key })
 }
 
 /// The tempo that `set_tempo` asks for (TransportTools.cs:49).

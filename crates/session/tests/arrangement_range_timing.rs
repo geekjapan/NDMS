@@ -189,7 +189,7 @@ fn range_cut_takes_a_retained_clip_from_where_it_sounds() {
 }
 
 #[test]
-fn paste_never_writes_automation_outside_an_audio_clips_tempo_mapped_landing() {
+fn paste_keeps_the_automation_spacing_past_an_audio_clips_tempo_mapped_landing() {
     use ndms_session::{AutomationPoint, AutomationTarget};
 
     let (_root, mut session) = fixture(
@@ -215,23 +215,29 @@ fn paste_never_writes_automation_outside_an_audio_clips_tempo_mapped_landing() {
     let saved = session.copy_arrangement_range(&[track], [0., 4.]).unwrap();
     let clip = saved[0].clone();
     let before = session.document().manifest().clone();
-    let stamp = session.stamp();
-    assert!(
-        session
-            .apply(
-                stamp,
-                &[Command::PasteClipRange {
-                    clips: vec![(track, 8., clip.clone())],
-                    manual_tempo: None,
-                }]
-            )
-            .is_err()
+    session
+        .apply(
+            session.stamp(),
+            &[Command::PasteClipRange {
+                clips: vec![(track, 8., clip.clone())],
+                manual_tempo: None,
+            }],
+        )
+        .unwrap();
+    // The clip lasts two beats at 60 BPM. Nota lands its point three beats in all the same
+    // (ClipClipboardOps.cpp:148-152).
+    let row = &session.document().manifest()["tracks"][0];
+    assert_eq!(row["audioClips"][1]["startBeat"], 8.);
+    assert_eq!(row["audioClips"][1]["lengthFrames"], 96_000);
+    assert_eq!(
+        row["automation"][0]["points"],
+        json!([{"beat":3.,"value":0.4,"curve":0.},{"beat":11.,"value":0.4,"curve":0.}])
     );
-    assert_eq!(session.stamp(), stamp);
+    session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &before);
     session
         .apply(
-            stamp,
+            session.stamp(),
             &[Command::PasteClipRange {
                 clips: vec![(track, 0., clip)],
                 manual_tempo: None,
@@ -245,7 +251,7 @@ fn paste_never_writes_automation_outside_an_audio_clips_tempo_mapped_landing() {
 }
 
 #[test]
-fn audio_range_automation_clamps_only_the_quantized_end_and_rejects_collisions() {
+fn audio_range_automation_keeps_its_distance_when_the_landing_is_quantized() {
     use ndms_session::{AutomationPoint, AutomationTarget};
 
     let (_root, mut session) = fixture_at(
@@ -275,10 +281,12 @@ fn audio_range_automation_clamps_only_the_quantized_end_and_rejects_collisions()
     let row = &session.document().manifest()["tracks"][0];
     assert_eq!(row["audioClips"][1]["lengthFrames"], 21_512);
     let endpoint = 8. + 21_512. / 44_100. * 123. / 60.;
+    assert!(endpoint < 9.);
     let points = row["automation"][0]["points"].as_array().unwrap();
     assert_eq!(points.len(), 2);
     assert_eq!(points[0]["beat"], 1.);
-    assert!((points[1]["beat"].as_f64().unwrap() - endpoint).abs() < 1e-12);
+    // Nota never clamps a landed point (ClipClipboardOps.cpp:148-152).
+    assert_eq!(points[1]["beat"], 9.);
     assert_eq!(points[1]["value"], 0.4);
 
     session.undo(session.stamp()).unwrap();
@@ -286,9 +294,24 @@ fn audio_range_automation_clamps_only_the_quantized_end_and_rejects_collisions()
         .apply(session.stamp(), &[set_point(0.999_997, 0.6)])
         .unwrap();
     let before = session.document().manifest().clone();
-    let stamp = session.stamp();
-    assert!(session.apply(stamp, &[paste(&session)]).is_err());
-    assert_eq!(session.stamp(), stamp);
+    session.apply(session.stamp(), &[paste(&session)]).unwrap();
+    let points = &session.document().manifest()["tracks"][0]["automation"][0]["points"];
+    let rows: Vec<_> = points
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| (point["beat"].as_f64().unwrap(), point["value"].as_f64()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (0.999_997, Some(0.6)),
+            (1., Some(0.4)),
+            (8.999_997, Some(0.6)),
+            (9., Some(0.4))
+        ]
+    );
+    session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &before);
 }
 

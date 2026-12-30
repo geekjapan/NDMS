@@ -4,8 +4,11 @@ pub(crate) mod builtin;
 pub(crate) mod caught;
 pub(crate) mod mapping;
 pub(crate) mod overrides;
+mod rack_lanes;
 mod rack_midi;
 mod recording;
+pub(crate) use rack_lanes::replace_points as replace_lane_points;
+pub use rack_lanes::saved_lane_address;
 use rack_midi::RackMidiLane;
 pub use recording::{ParameterCheckpoint, RecordedParameters};
 
@@ -227,6 +230,12 @@ impl LaneAddress {
             } => {
                 return RackMidiLane::address(edit, rack, chain, slot, param);
             }
+            RackAudio {
+                rack,
+                chain,
+                slot,
+                param,
+            } => return Self::rack_audio(edit, rack, (chain, slot), param),
             RackCustom { rack, control } => {
                 return Self::rack_custom(&edit.document, &edit.manifest, &edit.ids, rack, control);
             }
@@ -272,6 +281,43 @@ impl LaneAddress {
         })
     }
 
+    fn rack_audio(
+        edit: &Candidate<'_>,
+        rack: crate::DeviceId,
+        (chain, slot): (usize, usize),
+        param: usize,
+    ) -> Result<Self, SessionError> {
+        let missing = || SessionError::InvalidEdit("rack effect no longer available");
+        let (track, host, root) =
+            rack_root(&edit.document, &edit.manifest, &edit.ids, rack)?.ok_or_else(missing)?;
+        let child = root
+            .chains
+            .get(chain)
+            .and_then(|chain| chain.effects.get(slot))
+            .filter(|child| child.plugin_id.is_empty())
+            .ok_or_else(missing)?;
+        let range = device::parameter_range_for_code(DeviceKind::Audio, child.kind, param)?;
+        if ndms_effects::builtin_parameters(child.kind as u32)
+            .and_then(|parameters| parameters.get(param))
+            .is_some_and(|parameter| parameter.flags & ndms_effects::ParameterInfo::CONFIG != 0)
+        {
+            return Err(SessionError::InvalidEdit(
+                "device configuration cannot be automated",
+            ));
+        }
+        Ok(Self {
+            track,
+            kind: 2,
+            device: host.into(),
+            param: param as i64,
+            child: Some((chain, slot)),
+            rack_midi: None,
+            parameter_id: None,
+            range,
+            custom_before: None,
+        })
+    }
+
     fn rack_custom(
         document: &ndms_project::ProjectDocument,
         manifest: &Value,
@@ -280,30 +326,8 @@ impl LaneAddress {
         control: RackCustomParameter,
     ) -> Result<Self, SessionError> {
         let missing = SessionError::InvalidEdit("custom rack effect no longer available");
-        let (track, host, root) = if let Some(pos) = ids.device_position(rack) {
-            let row = device::node(manifest, pos);
-            (
-                Some(pos.track),
-                crate::rack_edit::host(pos)?,
-                crate::rack_edit::read_at(document, row, pos)?,
-            )
-        } else {
-            let index = ids
-                .master_audio_device_index(rack)
-                .ok_or(SessionError::UnknownDevice(rack))?;
-            let row = &manifest["master"]["devices"][index];
-            if row["builtinKind"] != 5 || !row["pluginId"].is_null() {
-                return Err(missing);
-            }
-            (
-                None,
-                index as i32,
-                ndms_racks::read_state(
-                    document,
-                    ndms_racks::RackKind::Audio,
-                    row["state"].as_str(),
-                )?,
-            )
+        let Some((track, host, root)) = rack_root(document, manifest, ids, rack)? else {
+            return Err(missing);
         };
         let child = crate::RackHostedAddress {
             drum: control.outer_chain,
@@ -419,7 +443,10 @@ impl LaneAddress {
                     }
             });
         let first = matches.next();
-        if (self.parameter_id.is_some() || self.custom_before.is_some() || self.rack_midi.is_some())
+        if (self.parameter_id.is_some()
+            || self.custom_before.is_some()
+            || self.child.is_some()
+            || self.rack_midi.is_some())
             && first.is_some_and(|(_, lane)| {
                 lane["suppressRead"] == true
                     || (self.parameter_id.is_none() && !lane["pluginParamId"].is_null())
@@ -455,6 +482,34 @@ impl LaneAddress {
         }
         row
     }
+}
+
+/// The rack a track or the master holds itself, with its lane owner and device index.
+/// Another kind of master insert has none.
+fn rack_root(
+    document: &ndms_project::ProjectDocument,
+    manifest: &Value,
+    ids: &crate::identity::Identities,
+    rack: crate::DeviceId,
+) -> Result<Option<(Option<usize>, i32, ndms_racks::RackState)>, SessionError> {
+    if let Some(pos) = ids.device_position(rack) {
+        let row = device::node(manifest, pos);
+        return Ok(Some((
+            Some(pos.track),
+            crate::rack_edit::host(pos)?,
+            crate::rack_edit::read_at(document, row, pos)?,
+        )));
+    }
+    let index = ids
+        .master_audio_device_index(rack)
+        .ok_or(SessionError::UnknownDevice(rack))?;
+    let row = &manifest["master"]["devices"][index];
+    if row["builtinKind"] != 5 || !row["pluginId"].is_null() {
+        return Ok(None);
+    }
+    let kind = ndms_racks::RackKind::Audio;
+    let state = ndms_racks::read_state(document, kind, row["state"].as_str())?;
+    Ok(Some((None, index as i32, state)))
 }
 
 fn automation_owner(manifest: &Value, track: Option<usize>) -> &Value {
@@ -707,18 +762,39 @@ pub(crate) fn replace_automation(
     {
         return Err(SessionError::InvalidEdit("automation lane is unavailable"));
     }
-    let previous = &lane["points"];
-    if !previous.is_null() && !previous.is_array() {
-        return Err(SessionError::MalformedField("automation points"));
-    }
-    validate_saved_points(items(previous))?;
-    locate(items(previous).iter().map(|row| &row["beat"]), 0., true)?;
     // The track mixer can interpolate from a point before beat zero. Other
     // targets (including instrument parameters) require nonnegative beats.
     let first_beat = match target {
         AutomationTarget::Volume { .. } | AutomationTarget::Pan { .. } => -1e8,
         _ => 0.,
     };
+    if matches!(target, AutomationTarget::Send { .. }) {
+        edit.validate_audio_routes = true;
+    }
+    write_points(
+        edit,
+        (address.track, index),
+        target == AutomationTarget::Tempo,
+        first_beat,
+        address.range,
+        points,
+    )
+}
+
+fn write_points(
+    edit: &mut Candidate<'_>,
+    (track, index): (Option<usize>, usize),
+    tempo: bool,
+    first_beat: f64,
+    range: (f64, f64),
+    points: &[AutomationBreakpoint],
+) -> Result<(), SessionError> {
+    let previous = &automation_owner(&edit.manifest, track)["automation"][index]["points"];
+    if !previous.is_null() && !previous.is_array() {
+        return Err(SessionError::MalformedField("automation points"));
+    }
+    validate_saved_points(items(previous))?;
+    locate(items(previous).iter().map(|row| &row["beat"]), 0., true)?;
     let mut sorted = Vec::with_capacity(points.len());
     for &AutomationBreakpoint { beat, value, curve } in points {
         validate_number(
@@ -727,21 +803,14 @@ pub(crate) fn replace_automation(
             1e8,
             "automation beat is outside the timeline",
         )?;
-        validate_point(
-            Some(AutomationPoint { value, curve }),
-            address.range.0,
-            address.range.1,
-        )?;
+        validate_point(Some(AutomationPoint { value, curve }), range.0, range.1)?;
         sorted.push(ClipEnvelopePoint { beat, value, curve });
     }
     // Equal beats retain the incoming and outgoing sides in caller order.
     sorted.sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
     let rows = crate::clip_edit::saved_envelope(Some(previous), &sorted)?;
-    if matches!(target, AutomationTarget::Send { .. }) {
-        edit.validate_audio_routes = true;
-    }
-    mapping::edit_lane(edit, target == AutomationTarget::Tempo, |manifest| {
-        let owner = automation_owner_mut(manifest, address.track)?;
+    mapping::edit_lane(edit, tempo, |manifest| {
+        let owner = automation_owner_mut(manifest, track)?;
         owner["automation"][index]["points"] = Value::Array(rows);
         Ok(())
     })

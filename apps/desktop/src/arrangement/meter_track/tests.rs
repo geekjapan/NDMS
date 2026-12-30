@@ -534,6 +534,39 @@ fn f0061_dragging_onto_an_occupied_bar_stops_at_the_last_free_bar() {
     assert!(!ui.workspace().session.can_undo());
 }
 
+/// ArrangementView.Meter.cs 187-197 and 230-237: the button follows the pointer from bar to bar and
+/// goes back when the drag is canceled.
+#[test]
+fn f0061_a_dragged_marker_stands_at_its_new_bar_before_the_release() {
+    let mut ui = unmarked(4, 4);
+    let doc = ui.workspace().session.document();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["meterMarkers"] = json!([
+        {"bar": 0, "numerator": 4, "denominator": 4},
+        {"bar": 2, "numerator": 2, "denominator": 4}
+    ]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    open(&mut ui, doc);
+    let shown = ui.frame(vec![]);
+    let left = |output: &FullOutput| bounds(control(output, "2/4").1).left();
+    let beat = |beat| lane_at(&shown, beat).x;
+    let home = left(&shown);
+    let press = lane_at(&shown, 8.3);
+    ui.frame(vec![Event::PointerMoved(press), pointer(press, true)]);
+    for (at, bar) in [(12.3, 12.), (14.2, 14.), (10.4, 10.)] {
+        ui.frame(vec![Event::PointerMoved(lane_at(&shown, at))]);
+        let moved = ui.frame(vec![]);
+        assert!(
+            (left(&moved) - home - (beat(bar) - beat(8.))).abs() < 0.5,
+            "{at}"
+        );
+    }
+    ui.frame(vec![keyboard(egui::Key::Escape)]);
+    let canceled = ui.frame(vec![]);
+    assert_eq!(left(&canceled), home);
+    assert!(!ui.workspace().session.can_undo());
+}
+
 #[test]
 fn f0061_right_click_on_a_marker_button_uses_the_bar_under_the_pointer() {
     let mut ui = unmarked(4, 4);

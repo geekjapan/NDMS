@@ -328,6 +328,7 @@ fn six_full_layers_at_192_khz_survive_copy_grouping_and_ungrouping() {
         midi: (0, 0),
         instrument: false,
         effects: (0, 1),
+        approved: None,
     };
     session.apply(session.stamp(), &[group]).unwrap();
     let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();

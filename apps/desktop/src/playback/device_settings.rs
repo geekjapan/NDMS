@@ -226,6 +226,15 @@ impl Devices {
         });
         let route = &mut self.drafts[self.active_draft];
         let draft = &mut route.settings;
+        let choice = |settings: &OutputSettings| {
+            (
+                settings.device_id.clone(),
+                settings.sample_rate,
+                settings.buffer_frames,
+            )
+        };
+        let chosen = choice(draft);
+        let idle = !playback.preparing && !capture_active;
         let active_id = draft.device_id.as_deref();
         let inventory = if page.is_some() {
             self.settings_audio.as_ref().map(|v| v.as_deref())
@@ -242,22 +251,24 @@ impl Devices {
             (None, None) => "System default".into(),
             (None, Some(_)) => "Selected device unavailable".into(),
         };
-        egui::ComboBox::from_id_salt("output-device")
-            .selected_text(label)
-            .width(370.0)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut draft.device_id, None, loc("System default"));
-                for device in audio
-                    .iter()
-                    .filter(|device| device.output_channels.is_some_and(|count| count > 0))
-                {
-                    ui.selectable_value(
-                        &mut draft.device_id,
-                        Some(device.id.clone()),
-                        &device.name,
-                    );
-                }
-            });
+        ui.add_enabled_ui(idle, |ui| {
+            egui::ComboBox::from_id_salt("output-device")
+                .selected_text(label)
+                .width(370.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut draft.device_id, None, loc("System default"));
+                    for device in audio
+                        .iter()
+                        .filter(|device| device.output_channels.is_some_and(|count| count > 0))
+                    {
+                        ui.selectable_value(
+                            &mut draft.device_id,
+                            Some(device.id.clone()),
+                            &device.name,
+                        );
+                    }
+                });
+        });
         let device = select_device(audio, draft.device_id.as_deref());
         let device_id = device
             .map(|device| device.id.clone())
@@ -280,7 +291,7 @@ impl Devices {
         if page != Some(ConnectionPage::Outputs) {
             #[cfg(any(all(windows, target_pointer_width = "64"), test))]
             ui.vertical(|ui| wasapi::select_mode(ui, &mut route.mode));
-            ui.add_enabled_ui(!playback.preparing && !capture_active, |ui| {
+            ui.add_enabled_ui(idle, |ui| {
                 format_settings(
                     ui,
                     draft,
@@ -382,13 +393,16 @@ impl Devices {
         } else {
             "Reconnect output"
         };
-        if ui
-            .add_enabled(
-                has_project && !playback.preparing && !capture_active && routing.is_ok(),
-                primary_button(label),
-            )
-            .clicked()
-        {
+        let ready = has_project && idle && routing.is_ok();
+        // A device, a rate and a buffer size apply as soon as they are picked
+        // (PreferencesWindow.cs 367 and 372, PreferencesWindow.AudioIo.cs 43). Exclusive output
+        // silences other applications, so it keeps its button, as do ASIO and the backup route.
+        let picked = chosen != choice(&candidate.settings)
+            && self.active_draft == 0
+            && !candidate.mode.is_exclusive()
+            && asio_id(&playback.route.settings).is_none();
+        let pressed = ui.add_enabled(ready, primary_button(label)).clicked();
+        if ready && (pressed || picked) {
             action = Some(crate::Action::Connect(candidate));
         }
         if !has_project {
@@ -616,6 +630,7 @@ fn f1984_settings_dispatch_the_requested_format_and_live_mono_cue() {
         ..Default::default()
     };
     devices.drafts[0].settings.sample_rate = Some(48_000);
+    devices.drafts[0].settings.buffer_frames = Some(128);
     let mut settings = crate::settings::Settings::default();
     settings.open_audio();
     let mut frame = |events, capture| {
@@ -644,12 +659,21 @@ fn f1984_settings_dispatch_the_requested_format_and_live_mono_cue() {
         );
         (output, action)
     };
-    for (current, choice) in [("48 kHz", "44.1 kHz"), ("Device default", "256    5.8 ms")] {
+    // PreferencesWindow.cs 367 and 372 apply each choice at once.
+    for (current, choice, buffer) in [
+        ("48 kHz", "44.1 kHz", Some(128)),
+        ("128    2.9 ms", "256    5.8 ms", Some(256)),
+    ] {
         let (view, _) = frame(vec![], false);
         let (menu, action) = frame(click_label(&view, current), false);
         assert!(action.is_none());
-        assert!(frame(click_label(&menu, choice), false).1.is_none());
+        let (_, Some(Action::Connect(route))) = frame(click_label(&menu, choice), false) else {
+            panic!("{choice} was not applied")
+        };
+        assert_eq!(route.settings.sample_rate, Some(44_100));
+        assert_eq!(route.settings.buffer_frames, buffer);
         egui::Popup::close_all(&ctx);
+        assert!(frame(vec![], false).1.is_none(), "one request per choice");
     }
     let (locked, _) = frame(vec![], true);
     assert!(
@@ -674,6 +698,98 @@ fn f1984_settings_dispatch_the_requested_format_and_live_mono_cue() {
     assert_eq!(id, "test:three");
     assert_eq!(pairs.cue, Some(ChannelPair { left: 2, right: 2 }));
     assert!(playback.output.is_none());
+}
+
+/// PreferencesWindow.AudioIo.cs 43 and AudioDeviceChoice.cs 14-21.
+#[test]
+fn f2062_picking_an_output_switches_to_it_with_its_own_pairs() {
+    use crate::Action;
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let device = |id: &str, name: &str, default, channels| AudioDeviceInfo {
+        id: id.into(),
+        name: name.into(),
+        is_default_output: default,
+        is_default_input: false,
+        input_channels: None,
+        output_channels: Some(channels),
+        sample_rate: Some(48_000),
+        buffer_frames: Some(128),
+    };
+    let mut playback = Playback::default();
+    let second = ChannelPair { left: 2, right: 3 };
+    playback.output_pairs.insert(
+        "test:wide".into(),
+        OutputPairs {
+            main: second,
+            cue: None,
+        },
+    );
+    let mut devices = Devices {
+        settings_audio: Some(Ok(vec![
+            device("test:plain", "Plain", true, 2),
+            device("test:wide", "Wide", false, 4),
+        ])),
+        ..Default::default()
+    };
+    let mut frame = |devices: &mut Devices, events, capture| {
+        let mut action = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 1000.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    action = devices.audio_panel(
+                        ui,
+                        &playback,
+                        true,
+                        capture,
+                        Some(ConnectionPage::Audio),
+                        Language::English,
+                    );
+                });
+            },
+        );
+        (output, action)
+    };
+    let current = "System default (Plain)";
+    let (view, _) = frame(&mut devices, vec![], true);
+    let (locked, _) = frame(&mut devices, click_label(&view, current), true);
+    assert!(
+        !format!("{:?}", locked.platform_output.accesskit_update).contains("\"Wide\""),
+        "a take keeps its device"
+    );
+    type FrameFn<'a> = &'a mut dyn FnMut(
+        &mut Devices,
+        Vec<egui::Event>,
+        bool,
+    ) -> (egui::FullOutput, Option<Action>);
+    let pick = |frame: FrameFn<'_>, devices: &mut Devices, from: &str, to: &str| {
+        let (view, _) = frame(devices, vec![], false);
+        let (menu, _) = frame(devices, click_label(&view, from), false);
+        let action = frame(devices, click_label(&menu, to), false).1;
+        egui::Popup::close_all(&ctx);
+        action
+    };
+    let Some(Action::Connect(route)) = pick(&mut frame, &mut devices, current, "Wide") else {
+        panic!("the device was not opened")
+    };
+    assert_eq!(route.settings.device_id.as_deref(), Some("test:wide"));
+    assert_eq!(route.settings.pair, second);
+    assert!(pick(&mut frame, &mut devices, "Wide", "Plain").is_some());
+
+    // The backup route and exclusive output wait for their button.
+    devices.drafts[0].mode = super::OutputMode::WasapiExclusive;
+    assert!(pick(&mut frame, &mut devices, "Plain", "Wide").is_none());
+    devices.active_draft = 1;
+    assert!(pick(&mut frame, &mut devices, current, "Wide").is_none());
 }
 
 #[cfg(any(test, all(windows, target_pointer_width = "64")))]

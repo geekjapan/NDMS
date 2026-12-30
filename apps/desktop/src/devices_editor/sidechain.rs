@@ -286,11 +286,7 @@ pub(crate) fn forget_draft(ui: &Ui) {
 
 impl Key {
     pub(crate) fn effect(row: &Value) -> Option<Self> {
-        let kind = super::builtin_kind(DeviceKind::Audio, row)?;
-        let audio = kind == -1
-            || DeviceKind::builtin_sidechain_part(kind, |index| {
-                row["params"][index].as_f64().map(|value| value as f32)
-            });
+        let audio = takes_parts(row)?;
         Some(Self {
             route: Route::track(row),
             gain: audio.then(|| row["sidechainGain"].as_f64().unwrap_or(0.)),
@@ -339,7 +335,7 @@ impl Key {
         if let Some(gain) = to.gain
             && to.route.source.is_some()
         {
-            ui.label("Key gain dB");
+            ui.label(loc("Key gain dB"));
             let next = crate::mixer::number(ui, gain, -120.0..=120.0, 1.0, 1, "Key gain dB");
             to.gain = next.map(|next| next.clamp(-120.0, 120.0)).or(to.gain);
         }
@@ -391,7 +387,7 @@ pub(super) fn hosted(
                 "Saved sidechain (unavailable)"
             };
             ui.label(crate::theme::secondary(format!("{label} · {caption}")));
-            if !supported && ui.small_button("Disconnect sidechain").clicked() {
+            if !supported && ui.small_button(loc("Disconnect sidechain")).clicked() {
                 commands.push(Command::SetDeviceSidechain {
                     device: card.id,
                     source: None,
@@ -400,7 +396,7 @@ pub(super) fn hosted(
         }
         return;
     }
-    let label = ui.label("Sidechain");
+    let label = ui.label(loc("Sidechain"));
     ui.horizontal_wrapped(|ui| {
         commands.extend(effect(
             ui,
@@ -416,7 +412,7 @@ pub(super) fn hosted(
         use crate::mixer::number;
         let gain = row["sidechainGain"].as_f64().unwrap_or(0.);
         let mix = row["sidechainMix"].as_f64().unwrap_or(1.);
-        ui.label("Key dB");
+        ui.label(loc("Key dB"));
         let next_gain = number(ui, gain, -24.0..=24.0, 0.1, 1, "Sidechain gain");
         ui.label(loc("Mix %"));
         let next_mix = number(ui, mix * 100., 0.0..=100.0, 1., 1, "Sidechain mix");
@@ -476,13 +472,12 @@ pub(super) fn picker(
         let part = u8::try_from(current.part).ok();
         let usable = current.part == -1
             || part.is_some_and(|part| {
-                part_info(index)
-                    .is_some_and(|info| info.playable && usize::from(part) < info.names.len())
+                part_info(index).is_some_and(|info| usize::from(part) < info.names.len())
             });
         let tap = if current.pre { "Pre FX" } else { "Post FX" };
         if ui
             .add_enabled(usable, eframe::egui::Button::new(tap))
-            .on_hover_text("Switch the sidechain tap between Pre FX and Post FX.")
+            .on_hover_text(loc("Switch the sidechain tap between Pre FX and Post FX."))
             .clicked()
         {
             change = Some(Change {
@@ -565,11 +560,11 @@ fn sources(
                         selected && current.part == index_part,
                         current.carrier,
                         name,
-                        info.playable && available(index, index_part),
-                        if info.playable {
-                            "All sidechain routes are in use."
+                        !info.frozen && available(index, index_part),
+                        if info.frozen {
+                            "The track is frozen, so its parts do not play."
                         } else {
-                            "This instrument's parts are unavailable."
+                            "All sidechain routes are in use."
                         },
                     ) {
                         change = Some(Change {
@@ -579,6 +574,12 @@ fn sources(
                         });
                     }
                 }
+            });
+        }
+        if parts && selected && current.part == -2 {
+            ui.indent(("sidechain-missing-part", source), |ui| {
+                let reason = "The part that this device listened to was deleted.";
+                choice(ui, true, false, "Missing part", false, reason);
             });
         }
     }
@@ -604,7 +605,9 @@ fn choice(
 
 struct Parts {
     names: Vec<String>,
-    playable: bool,
+    /// The parts of a frozen track are silent, so the picker does not offer them. Those of a
+    /// bypassed instrument stay on offer (Nota SidechainSourcePicker.cs:174-181).
+    frozen: bool,
 }
 
 fn part_catalog(ui: &Ui, session: &ProjectSession) -> Arc<BTreeMap<usize, Parts>> {
@@ -667,9 +670,10 @@ fn part_catalog(ui: &Ui, session: &ProjectSession) -> Arc<BTreeMap<usize, Parts>
                     }
                     _ => return None,
                 };
-                let playable = instrument["bypassed"] != true
-                    && track["frozenState"].as_str().is_none_or(str::is_empty);
-                Some((index, Parts { names, playable }))
+                let frozen = track["frozenState"]
+                    .as_str()
+                    .is_some_and(|state| !state.is_empty());
+                Some((index, Parts { names, frozen }))
             })
             .collect(),
     );

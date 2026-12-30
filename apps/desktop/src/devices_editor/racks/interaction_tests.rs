@@ -10,8 +10,11 @@ use ndms_session::TrackKind;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod focus;
+mod kits;
 mod macros;
+mod pad_samples;
 mod rows;
+mod units;
 
 fn click(
     ctx: &egui::Context,
@@ -403,6 +406,74 @@ fn creates_and_edits_nested_drum_pads_in_egui() {
     );
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.rack_state(rack).unwrap(), with_pad);
+}
+
+#[test]
+fn f1659_a_duplicated_chain_follows_its_source() {
+    // RackCore::duplicateChain inserts at source + 1 (RackCore.cpp:289), so Serial keeps its order.
+    for (kind, code) in [
+        (RackKind::Audio, 5),
+        (RackKind::Midi, 6),
+        (RackKind::Instrument, 3),
+        (RackKind::Drum, 4),
+    ] {
+        let mut rack = RackState::empty(kind);
+        let drum = kind == RackKind::Drum;
+        rack.chains = [("First", 36), ("Second", 38), ("Third", 40)]
+            .map(|(name, note)| ndms_racks::Chain {
+                name: name.into(),
+                trigger: if drum { note } else { -1 },
+                ..Default::default()
+            })
+            .into();
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let (stage, track) = match kind {
+            RackKind::Audio => (
+                DeviceKind::Audio,
+                json!({"type":0,"devices":[{"builtinKind":code,"state":state}]}),
+            ),
+            RackKind::Midi => (
+                DeviceKind::Midi,
+                json!({"type":1,"instrument":{"kind":-1},"midiEffects":[{"kind":code,"state":state}]}),
+            ),
+            _ => (
+                DeviceKind::Instrument,
+                json!({"type":1,"instrument":{"kind":code,"state":state}}),
+            ),
+        };
+        let mut session = ProjectSession::new(
+            doc.with_manifest(json!({"formatVersion":39,"tracks":[track]}))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, stage, 0).unwrap();
+        let mut editor = DeviceEditor {
+            selected: Some(rack),
+            ..DeviceEditor::default()
+        };
+        let ctx = test_context();
+        load(&mut editor, &session, track);
+        assert!(click(&ctx, &mut editor, &session, track, "First").is_empty());
+        let label = if drum {
+            assert!(click(&ctx, &mut editor, &session, track, "Chain").is_empty());
+            "Duplicate pad"
+        } else {
+            "Duplicate chain"
+        };
+        let edits = click(&ctx, &mut editor, &session, track, label);
+        apply(&mut session, &edits);
+        let after = session.rack_state(rack).unwrap();
+        let rows: Vec<_> = after
+            .chains
+            .iter()
+            .map(|chain| (chain.name.as_str(), chain.trigger))
+            .collect();
+        let notes = if drum { [36, 37, 38, 40] } else { [-1; 4] };
+        let names = ["First", "First", "Second", "Third"];
+        assert_eq!(rows, names.into_iter().zip(notes).collect::<Vec<_>>());
+    }
 }
 
 fn graph_axis(shapes: &[egui::epaint::ClippedShape], label: &str) -> egui::Rect {
@@ -1594,7 +1665,6 @@ fn f1647_rack_plugin_submenu_places_a_bypassed_effect_without_a_host() {
                             RackSurface {
                                 dock: None,
                                 meters: None,
-                                drum_audition: false,
                                 plugins,
                                 plugin_visibility: &visibility,
                                 #[cfg(any(
@@ -1903,7 +1973,6 @@ fn f1669_detached_drum_card_routes_loading_controls_to_its_pad_instrument() {
                         RackSurface {
                             dock: None,
                             meters: None,
-                            drum_audition: false,
                             plugins: &[],
                             plugin_visibility: &Default::default(),
                             hosted: Some(hosted),
@@ -2306,7 +2375,11 @@ fn f1621_browser_wav_drop_replaces_a_synth_pad_and_rejects_stale_or_invalid_inpu
         let after = session.rack_state(rack).unwrap();
         assert_eq!(after.chains.len(), 1);
         let pad = &after.chains[0];
-        assert_eq!(pad.name, "Sample 1");
+        // Nota names the pad after its file (RackCardView.Drum.cs:794-797).
+        assert_eq!(pad.name, "private-pulse");
+        let manifest = session.document().manifest().to_string();
+        assert!(!manifest.contains("private-pulse"));
+        assert!(!manifest.contains(dir.path().to_str().unwrap()));
         assert_eq!(pad.effects, before.chains[0].effects);
         assert_eq!(pad.choke_group, 3);
         let sample = pad.sampler.as_ref().unwrap();
@@ -2377,10 +2450,14 @@ fn f1621_a_dropped_pad_keeps_its_new_name_through_undo_and_reopening() {
     let session = &mut app.workspace.as_mut().unwrap().session;
     let editor = &mut app.device_editor;
     let name = |session: &ProjectSession| session.rack_state(rack).unwrap().chains[0].name.clone();
-    assert_eq!(name(session), "Sample 1");
+    // Nota names a dropped pad after the file stem (RackCardView.Drum.cs:794-797).
+    assert_eq!(name(session), "private-pulse");
     let dropped = session.stamp();
     load(editor, session, track);
-    let at = text_position(&frame(&ctx, editor, session, track, None).0, "Sample 1");
+    let at = text_position(
+        &frame(&ctx, editor, session, track, None).0,
+        "private-pulse",
+    );
     let secondary = |pressed| egui::Event::PointerButton {
         pos: at,
         button: egui::PointerButton::Secondary,
@@ -2422,7 +2499,7 @@ fn f1621_a_dropped_pad_keeps_its_new_name_through_undo_and_reopening() {
     let manifest = session.document().manifest().to_string();
     assert!(!manifest.contains("private-pulse"));
     session.undo(session.stamp()).unwrap();
-    assert_eq!(name(session), "Sample 1");
+    assert_eq!(name(session), "private-pulse");
     session.redo(session.stamp()).unwrap();
     assert_eq!(name(session), "Kick 重い");
 }

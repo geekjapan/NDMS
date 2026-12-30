@@ -281,6 +281,7 @@ impl Desktop {
             self.start_slot_retry(plan, others, open_slot)
         };
         let status = format!("Previous recovery journal: {}", journal.display());
+        self.recording.discard_take(&journal);
         self.recording
             .retired_slot_takes
             .push(RetiredSlotTake { journal, receiver });
@@ -386,6 +387,7 @@ impl Desktop {
                 journal.display()
             )
         };
+        self.recording.discard_take(journal);
         let result = match outcome {
             Ok(result) => {
                 if result == TakeRetryResult::Session {
@@ -527,7 +529,14 @@ mod tests {
             sender
                 .send(finished)
                 .unwrap_or_else(|_| panic!("discarded journal receipt was lost"));
+            let discarded = |app: &Desktop| {
+                let take = app.recording.previous_take.as_ref().unwrap();
+                assert_eq!(take.journal, old_journal);
+                app.recording.journal_in_use(&old_journal)
+            };
+            assert!(discarded(&app));
             app.recording_tick(&ctx);
+            assert!(!discarded(&app));
             let current = app
                 .workspace
                 .as_ref()
@@ -692,6 +701,10 @@ mod tests {
         assert!(message.contains("Input disconnected"));
         assert!(message.contains("recording dropped MIDI or Session events"));
         assert!(message.contains(journal.to_str().unwrap()));
+        assert_eq!(
+            app.recording.previous_take.as_ref().unwrap().journal,
+            journal
+        );
         assert_eq!(std::fs::read(event_log).unwrap(), preserved_events);
         assert!(matches!(
             ndms_recording::recover(&journal),

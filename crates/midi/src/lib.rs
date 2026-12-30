@@ -5,13 +5,17 @@
 mod articulation;
 mod bend_route;
 mod clip;
+mod lanes;
 mod manifest;
+mod moves;
 pub mod mpe;
 mod pedal;
 mod player;
 
 pub use articulation::{articulation_buffer_check, articulation_pending_check};
 pub use bend_route::BendRoute;
+pub use lanes::{LaneOutput, MAX_SEGMENT_FRAMES, TrackLanes};
+pub use moves::insert_in_order;
 pub use pedal::PedalRoutes;
 
 use ndms_project::ProjectDocument;
@@ -27,6 +31,10 @@ pub enum ExpressionDimension {
     Pitch,
     Pressure,
     Timbre,
+}
+
+impl ExpressionDimension {
+    pub const ALL: [Self; 3] = [Self::Pitch, Self::Pressure, Self::Timbre];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +319,8 @@ impl Scheduled {
 }
 
 const MAX_EVENTS: usize = 1_048_576;
+/// CC 0..=127, then the pitch wheel (128) and channel pressure (129).
+const CONTROLLERS: usize = 130;
 const MAX_BLOCK_EVENTS: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -468,6 +478,8 @@ pub struct MidiTimeline {
     has_articulations: bool,
     arrangement_tracks: Vec<Vec<usize>>,
     arrangement_notes: Vec<Option<NoteIndex>>,
+    /// The Arrangement notes of each track whose expression moves while they sound.
+    moving: Vec<Vec<moves::Moving>>,
     /// Beats of each Session note, zero for the others.
     session_lengths: Vec<f32>,
     bend_routes: Vec<Option<BendRoute>>,
@@ -498,15 +510,17 @@ impl MidiTimeline {
         let mut timeline = manifest::parse(doc.manifest(), tempo, sample_rate)?;
         let clock = clip::Clock::new(tempo, sample_rate);
         let mut arrangement = Vec::new();
+        let mut moving = Vec::with_capacity(timeline.tracks.len());
         for (track_index, track) in timeline.tracks.iter().enumerate() {
             for clip in track.slots.iter().filter_map(Slot::midi) {
                 for note in &clip.notes {
                     timeline.session_lengths[note.id as usize] = note.length as f32;
                 }
             }
+            let mut moves = Vec::new();
             track.schedule_loop_resets(
                 &clock,
-                &mut clip::Sink::new(&mut arrangement, MAX_EVENTS, 0..u64::MAX),
+                &mut clip::Sink::prepare(&mut arrangement, MAX_EVENTS, &mut moves),
             )?;
             for (clip_index, clip) in track.arrangements.iter().enumerate() {
                 for (note_index, note) in clip.notes.iter().enumerate() {
@@ -518,7 +532,7 @@ impl MidiTimeline {
                 }
                 let nominal_end = tempo.beat_to_frame(clip.start + clip.length, sample_rate);
                 timeline.duration = timeline.duration.max(nominal_end);
-                let mut sink = clip::Sink::new(&mut arrangement, MAX_EVENTS, 0..u64::MAX);
+                let mut sink = clip::Sink::prepare(&mut arrangement, MAX_EVENTS, &mut moves);
                 clip.schedule(
                     track.destination,
                     &clock,
@@ -528,12 +542,14 @@ impl MidiTimeline {
                     &mut sink,
                 )?;
             }
+            moves::Moving::index(&mut moves);
+            moving.push(moves);
         }
-        for track in &timeline.tracks {
-            let mut sink = clip::Sink::new(&mut arrangement, MAX_EVENTS, 0..u64::MAX);
-            for controller in &track.controllers {
-                controller.schedule_timeline(track.destination, &clock, false, &mut sink)?;
-            }
+        timeline.moving = moving;
+        for lane in timeline.tracks.iter().flat_map(|track| &track.controllers) {
+            let end = lane.points.last().map_or(0.0, |point| point.beat);
+            let end = tempo.beat_to_frame(end, sample_rate).saturating_add(1);
+            timeline.duration = timeline.duration.max(end);
         }
         arrangement.sort_unstable_by_key(|event| event.key());
         timeline.has_articulations = timeline.contains_articulations();
@@ -613,6 +629,8 @@ impl MidiTimeline {
         self.articulation_chase.has_keys()
     }
 
+    /// What the Arrangement plays when a render call begins at `start_frame`, apart from the
+    /// controller lanes. Not for the audio thread.
     pub fn arrangement_events(
         &self,
         start_frame: u64,
@@ -623,22 +641,35 @@ impl MidiTimeline {
         let first = self
             .arrangement
             .partition_point(|entry| entry.frame < start_frame);
-        for entry in &self.arrangement[first..] {
-            if entry.frame >= end {
-                break;
-            }
-            emit(MidiEvent {
+        let prepared = self.arrangement[first..]
+            .iter()
+            .take_while(|entry| entry.frame < end);
+        let mut events: Vec<_> = prepared
+            .map(|entry| MidiEvent {
                 frame_offset: (entry.frame - start_frame) as u32,
-                kind: match entry.event.kind {
+                ..entry.event
+            })
+            .collect();
+        for track in 0..self.tracks.len() {
+            let window = start_frame..end;
+            self.arrangement_moves(track, &[start_frame], window, 0.0, |event| {
+                events.push(event);
+            });
+        }
+        events.sort_by_key(|event| (event.frame_offset, event.kind.order_priority()));
+        for event in events {
+            emit(MidiEvent {
+                kind: match event.kind {
                     MidiEventKind::ArticulationAction { action, .. } => action.as_midi(),
                     kind => kind,
                 },
-                ..entry.event
+                ..event
             });
         }
     }
 
-    /// Prepared events for an instrument, including the origin of articulation actions.
+    /// Prepared events for an instrument, including the origin of articulation actions. Moving
+    /// expression comes from `arrangement_moves`.
     pub fn arrangement_track_events(
         &self,
         track: usize,
@@ -666,12 +697,7 @@ impl MidiTimeline {
     /// The render position of `sample` when the song started `phase` samples off the grid.
     /// Only positions read from a tempo lane carry the rounding of its table.
     pub(crate) fn displaced(&self, sample: f64, phase: f64) -> f64 {
-        let sample = sample - phase;
-        if self.tempo_lane {
-            clip::snap_sample(sample)
-        } else {
-            sample
-        }
+        clip::on_output_grid(sample, phase, self.tempo_lane)
     }
 
     /// Play prepared events against an origin displaced from `start_frame` by up to half a sample.

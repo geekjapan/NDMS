@@ -337,6 +337,64 @@ impl SettingsPane {
     }
 }
 
+/// PreferencesWindow.Shortcuts.cs 361-404 and Shortcut.cs 109-134.
+#[test]
+fn f1984_each_key_of_a_shortcut_has_its_own_cap() {
+    let mut pane = SettingsPane::new();
+    let painted = |pane: &SettingsPane, name: &str| -> Vec<String> {
+        let bounds = pane.node(name).unwrap().1.bounds().unwrap();
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+            egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+        );
+        let mut texts: Vec<_> = pane
+            .output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if rect.contains(text.visual_bounding_rect().center()) => {
+                    Some((text.pos.x, text.galley.text().to_owned()))
+                }
+                _ => None,
+            })
+            .collect();
+        texts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        texts.into_iter().map(|(_, text)| text).collect()
+    };
+    let ctx = pane.ctx.clone();
+    let caps = |modifiers: &[Modifiers], key: &str| -> Vec<String> {
+        modifiers
+            .iter()
+            .map(|&modifier| ctx.format_modifiers(modifier))
+            .chain([key.to_owned()])
+            .collect()
+    };
+    let key = ctx.format_shortcut(&command(Key::O));
+    let open = format!("Open project… · Primary shortcut · {key}");
+    assert_eq!(painted(&pane, &open), caps(&[Modifiers::COMMAND], "O"));
+    let empty = "Open project… · Alternative shortcut · —";
+    assert_eq!(painted(&pane, empty), ["+"]);
+
+    pane.click(empty);
+    let new = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::J);
+    pane.press(new.logical_key, new.modifiers);
+    pane.frame(vec![]);
+    let expected = caps(
+        if cfg!(target_os = "macos") {
+            &[Modifiers::ALT, Modifiers::COMMAND]
+        } else {
+            &[Modifiers::COMMAND, Modifiers::ALT]
+        },
+        "J",
+    );
+    let text = ctx.format_shortcut(&new);
+    assert_eq!(painted(&pane, &text), expected, "the proposed key");
+    pane.press(Key::Enter, Modifiers::NONE);
+    pane.frame(vec![]);
+    let saved = format!("Open project… · Alternative shortcut · {text}");
+    assert_eq!(painted(&pane, &saved), expected);
+}
+
 #[test]
 fn settings_buttons_apply_and_reload_a_secondary_binding_and_conflict_replacement() {
     let mut pane = SettingsPane::new();

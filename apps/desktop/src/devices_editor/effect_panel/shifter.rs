@@ -156,10 +156,10 @@ fn tuning(
                     live.coarse,
                 ));
             } else {
-                ui.label("MIDI · No held note");
+                ui.label(loc("MIDI · No held note"));
             }
         } else {
-            ui.label("MIDI · No live tuning");
+            ui.label(loc("MIDI · No live tuning"));
         }
         return;
     }

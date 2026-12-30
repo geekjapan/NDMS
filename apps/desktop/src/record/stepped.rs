@@ -5,9 +5,7 @@
 
 use std::sync::mpsc;
 
-use eframe::egui::Context;
-
-use super::{Capture, Phase, RecordingState, capture};
+use super::{Phase, RecordingState, capture};
 use crate::Desktop;
 
 /// More transport than any of these tests needs. Reaching it means that the state never came.
@@ -119,7 +117,7 @@ pub(crate) fn wait_for_result<T>(receiver: &mut mpsc::Receiver<T>) {
 impl Desktop {
     /// Tick until the stopped take is sealed, or a save has ended. A stopped take ends by itself, and its writer
     /// always answers, so this does not need a time limit.
-    pub(crate) fn finish_take(&mut self, ctx: &Context) {
+    pub(crate) fn finish_take(&mut self, ctx: &eframe::egui::Context) {
         while self.recording.capturing() {
             if let Phase::Capturing(capture) = &self.recording.phase {
                 assert!(capture.stopping(), "{:?}", self.recording.message);
@@ -132,9 +130,13 @@ impl Desktop {
 
     /// Tick the recording and seal a take that ends in this tick before the next one can land it.
     /// Returns true in that tick.
-    pub(crate) fn recording_tick_until_take_ends(&mut self, ctx: &Context) -> bool {
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    ))]
+    pub(crate) fn recording_tick_until_take_ends(&mut self, ctx: &eframe::egui::Context) -> bool {
         let mut ended = None;
-        self.recording_tick_with(ctx, Capture::start, |finalize, _| {
+        self.recording_tick_with(ctx, super::Capture::start, |finalize, _| {
             let (send, receive) = mpsc::channel();
             ended = Some((finalize, send));
             receive

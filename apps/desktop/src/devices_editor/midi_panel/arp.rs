@@ -78,13 +78,14 @@ pub(super) fn show(
         let rate = loc("Rate");
         ui.push_id(2, |ui| {
             ui.horizontal(|ui| {
-                let (changed, response, touch) = crate::mixer::number_response_with_touch(
+                let (changed, response, touch) = crate::mixer::number_response_with_unit(
                     ui,
                     original,
                     20.0..=1000.0,
                     2.0,
                     0,
                     rate,
+                    Some("ms"),
                 );
                 panel.automation(ui, &response, 2);
                 let to_hz = |ms: f64| (1000.0 / ms.round().clamp(20.0, 1000.0)) as f32;
@@ -95,7 +96,8 @@ pub(super) fn show(
                     2,
                     touch.map(|(ms, released)| (f64::from(to_hz(ms)), released)),
                 );
-                let label = ui.add(egui::Label::new(format!("{rate} · ms")).truncate());
+                let text = format!("{rate} · ms");
+                let label = ui.add(egui::Label::new(text).truncate());
                 cv_control(ui, &label, 2);
                 if let Some(ms) = changed {
                     panel.set(2, to_hz(ms));
@@ -104,6 +106,7 @@ pub(super) fn show(
         });
     }
     panel.number(ui, 3, "Gate", 100.0, "%", 0);
+    // At its end, the off-beat is late by half a step (ArpMidiBody.cs 289 and 337).
     panel.number(ui, 7, "Swing", 50.0, "%", 0);
     let octaves = panel.i(4);
     ui.horizontal(|ui| {
@@ -120,7 +123,9 @@ pub(super) fn show(
     panel.toggle(ui, 8, "Hold");
     if ui
         .add_enabled(live.is_some(), egui::Button::new(loc("Restart")))
-        .on_disabled_hover_text("Available when the device has a current playback graph")
+        .on_disabled_hover_text(loc(
+            "Available when the device has a current playback graph",
+        ))
         .clicked()
         && let Some(observer) = live
     {

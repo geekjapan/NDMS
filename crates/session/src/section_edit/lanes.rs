@@ -420,37 +420,49 @@ fn project<'a>(
     }
 }
 
-fn value_at(points: &[Point<'_>], beat: f64, switch: bool) -> f64 {
+/// The value at a point or held past the ends, or else the two points around the beat.
+fn around<'p, 'a>(points: &'p [Point<'a>], beat: f64) -> Result<f64, [&'p Point<'a>; 2]> {
     let index = points.partition_point(|point| point.beat < beat);
     if index == 0 {
-        return points[0].value;
+        return Ok(points[0].value);
     }
     let left = &points[index - 1];
-    let Some(right) = points.get(index) else {
-        return left.value;
-    };
-    if right.beat == beat {
-        return right.value;
+    match points.get(index) {
+        None => Ok(left.value),
+        Some(right) if right.beat == beat => Ok(right.value),
+        Some(right) => Err([left, right]),
     }
-    if switch {
-        return left.value;
-    }
-    let t = (beat - left.beat) / (right.beat - left.beat);
-    let k = -left.curve * 8.;
-    let shape = if k.abs() < 1e-6 {
+}
+
+fn shape(t: f64, curve: f64) -> f64 {
+    let k = -curve * 8.;
+    if k.abs() < 1e-6 {
         t
     } else {
         (k * t).exp_m1() / k.exp_m1()
-    };
-    left.value + (right.value - left.value) * shape
+    }
+}
+
+fn value_at(points: &[Point<'_>], beat: f64, switch: bool) -> f64 {
+    around(points, beat).unwrap_or_else(|[left, right]| {
+        if switch {
+            return left.value;
+        }
+        let t = (beat - left.beat) / (right.beat - left.beat);
+        left.value + (right.value - left.value) * shape(t, left.curve)
+    })
 }
 
 fn piece_curve(points: &[Point<'_>], from: f64, to: f64) -> f64 {
+    cut_curve(points, from, to, |curve, fraction| curve * fraction)
+}
+
+fn cut_curve(points: &[Point<'_>], from: f64, to: f64, scale: impl Fn(f64, f64) -> f64) -> f64 {
     let index = points.partition_point(|point| point.beat <= from + JOIN_EPSILON);
     if index == 0 || index == points.len() {
         return 0.;
     }
     let (left, right) = (&points[index - 1], &points[index]);
     let fraction = (to.min(right.beat) - from.max(left.beat)) / (right.beat - left.beat);
-    left.curve * fraction.clamp(0., 1.)
+    scale(left.curve, fraction.clamp(0., 1.))
 }

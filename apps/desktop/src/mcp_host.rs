@@ -201,7 +201,7 @@ impl Grants {
             if crate::devices_editor::DeviceEditor::MCP_PLUGINS_AVAILABLE {
                 ui.checkbox(
                     &mut self.hosted_automation,
-                    loc("Share and edit automation for approved running plug-in effects"),
+                    loc("Share and edit automation for approved running plug-in effects and instruments"),
                 );
                 if server.has_toolset("scripting") {
                     ui.add_enabled(
@@ -241,7 +241,7 @@ impl Grants {
                         && self.plugins.catalog_shared(),
                     egui::Checkbox::new(
                         &mut self.script_plugin_edits,
-                        "Let approved local scripts insert and replace bypassed plug-ins for this project",
+                        "Let approved local scripts insert, replace, move and group bypassed plug-ins and map rack macros to running ones for this project",
                     ),
                 )
                 .on_disabled_hover_text(loc("Share the approved plug-in catalog and enable catalog reads for local scripts."));

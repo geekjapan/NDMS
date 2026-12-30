@@ -2,7 +2,9 @@
 // Rhythm voice targets adapted from Nota MidiLearn and ControlApplier.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_session::{Command, DeviceKind, ProjectSession, RhythmEdit, RhythmFx, TrackId};
+use ndms_session::{
+    ChildMidiTarget, Command, DeviceKind, ProjectSession, RhythmEdit, RhythmFx, TrackId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -35,6 +37,31 @@ impl Path {
             usize::from(self.voice) + 1,
             usize::from(self.slot) + 1
         )
+    }
+
+    pub(super) fn song(self, parameter: usize) -> ChildMidiTarget {
+        ChildMidiTarget::VoiceEffect {
+            voice: usize::from(self.voice),
+            slot: usize::from(self.slot),
+            parameter,
+        }
+    }
+
+    pub(super) fn at(
+        session: &ProjectSession,
+        track: TrackId,
+        voice: usize,
+        slot: usize,
+    ) -> Option<Self> {
+        let (voice, slot) = (u8::try_from(voice).ok()?, u8::try_from(slot).ok()?);
+        let effects = session.rhythm_voice_fx(track, voice).ok()?;
+        Some(Self {
+            voice,
+            slot,
+            kind: effects.get(usize::from(slot))?.kind,
+            count: u8::try_from(effects.len()).ok()?,
+            identity: identity(session, track, voice, slot),
+        })
     }
 
     pub(super) fn read(

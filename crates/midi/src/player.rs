@@ -204,6 +204,9 @@ struct Repetition {
     gain: f32,
 }
 
+/// Room for a render call at each frame of an engine block.
+const MAX_CALLS: usize = 257;
+
 /// Owns the playhead, queued requests and fixed-capacity event scratch.
 /// Create a fresh player whenever a different prepared timeline is installed.
 pub struct MidiPlayer {
@@ -222,6 +225,8 @@ pub struct MidiPlayer {
     chase: Vec<bool>,
     edited_channels: Vec<u16>,
     scratch: Vec<Scheduled>,
+    /// Where the render calls of the next frames begin, or none if one begins with them.
+    calls: Vec<u64>,
     held: Vec<reconcile::Held>,
     changes_at_edit: Vec<(usize, MidiEvent)>,
     pending_edit: Option<u64>,
@@ -269,6 +274,7 @@ impl MidiPlayer {
             chase: vec![false; count],
             edited_channels: vec![0; count],
             scratch: Vec::with_capacity(MAX_BLOCK_EVENTS),
+            calls: Vec::with_capacity(MAX_CALLS),
             held: Vec::with_capacity(MAX_BLOCK_EVENTS),
             changes_at_edit: Vec::with_capacity(MAX_BLOCK_EVENTS),
             pending_edit: None,
@@ -797,6 +803,27 @@ impl MidiPlayer {
         self.queue_slot_request(timeline, track, scene, 1.0, false, true)
     }
 
+    /// The MIDI clip that a take records over. It plays while the take adds to it, and it
+    /// launches on its own quantum (EngineSession.cpp:584).
+    fn overdubbed_slot(
+        &self,
+        timeline: &MidiTimeline,
+        track: usize,
+        scene: usize,
+    ) -> Option<usize> {
+        let track = timeline.tracks.get(track)?;
+        (track.kind != TrackKind::Audio)
+            .then(|| slot_index(track, scene))
+            .flatten()
+    }
+
+    fn recording_quant(&self, timeline: &MidiTimeline, track: usize, scene: usize) -> f64 {
+        self.overdubbed_slot(timeline, track, scene)
+            .map(|slot| timeline.tracks[track].slots[slot].rules.quant)
+            .filter(|quant| *quant >= 0.0)
+            .unwrap_or(self.quant)
+    }
+
     pub fn queue_empty_recording(
         &mut self,
         timeline: &MidiTimeline,
@@ -808,8 +835,13 @@ impl MidiPlayer {
         if scene >= self.scene_count {
             return Err(MidiError::Scene(scene));
         }
-        let quantum = if immediate { 0.0 } else { self.quant };
-        Ok(self.schedule_empty_slot(track, scene, quantum, LaunchOrigin::Recording))
+        let quantum = if immediate {
+            0.0
+        } else {
+            self.recording_quant(timeline, track, scene)
+        };
+        let slot = self.overdubbed_slot(timeline, track, scene);
+        Ok(self.schedule_slot(track, scene, quantum, LaunchOrigin::Recording, slot))
     }
 
     fn queue_slot_request(
@@ -998,6 +1030,17 @@ impl MidiPlayer {
         quantum: f64,
         origin: LaunchOrigin,
     ) -> u64 {
+        self.schedule_slot(track, scene, quantum, origin, None)
+    }
+
+    fn schedule_slot(
+        &mut self,
+        track: usize,
+        scene: usize,
+        quantum: f64,
+        origin: LaunchOrigin,
+        slot: Option<usize>,
+    ) -> u64 {
         self.repeats[track] = None;
         let beat = self.launch_beat(self.beat(), quantum);
         self.schedule_track(
@@ -1007,7 +1050,7 @@ impl MidiPlayer {
                 quantum,
                 origin,
                 committed: false,
-                slot: None,
+                slot,
                 gain: 1.0,
             },
         )
@@ -1497,6 +1540,13 @@ impl MidiPlayer {
         )
     }
 
+    /// Say where the render calls of the next frames to process begin, from the one under way at
+    /// the first of them. Otherwise a call begins with every process call.
+    pub fn set_calls(&mut self, calls: &[u64]) {
+        self.calls.clear();
+        self.calls.extend(calls.iter().take(MAX_CALLS));
+    }
+
     /// Render the exact Session clock and audio gain for each scheduled segment.
     pub fn process_session(
         &mut self,
@@ -1530,6 +1580,9 @@ impl MidiPlayer {
         self.ensure_timeline(timeline)?;
         let start = self.position;
         let end = start.saturating_add(u64::from(frames));
+        if self.calls.is_empty() {
+            self.calls.push(start);
+        }
         let result = self.render(
             timeline,
             start..end,
@@ -1540,6 +1593,7 @@ impl MidiPlayer {
                 audio: &mut audio,
             },
         );
+        self.calls.clear();
         if result.is_err() {
             let offset = (self.position - start) as u32;
             timeline.release_events(|event| {
@@ -1682,7 +1736,8 @@ impl MidiPlayer {
                         track,
                         launch.slot,
                         launch.timing.beat,
-                        true,
+                        // A take counts its beats from the start of the clip.
+                        launch.origin != LaunchOrigin::Recording,
                         launch.gain,
                     )?;
                     self.record_slot_change(track, previous, None, frame_offset);
@@ -1856,7 +1911,8 @@ impl MidiPlayer {
             } else {
                 &clock
             };
-            let mut sink = Sink::new(&mut self.scratch, MAX_BLOCK_EVENTS, self.position..next);
+            let window = self.position..next;
+            let mut sink = Sink::play(&mut self.scratch, MAX_BLOCK_EVENTS, window, &self.calls);
             if let Some(seam) = self.indexed_seam.take() {
                 for release in timeline.articulation_chase.seam(seam) {
                     sink.put(self.position, release)?;
@@ -1864,9 +1920,6 @@ impl MidiPlayer {
             }
             for (index, track) in timeline.tracks.iter().enumerate() {
                 let chase = std::mem::take(&mut self.chase[index]);
-                for lane in &track.controllers {
-                    lane.schedule_timeline(track.destination, &clock, chase, &mut sink)?;
-                }
                 match self.sources[index] {
                     Source::Silence => {}
                     Source::Arrangement => {
@@ -2190,7 +2243,12 @@ fn flush_channels(
     frame: u64,
     output: &mut Vec<Scheduled>,
 ) -> Result<(), MidiError> {
-    let mut sink = Sink::new(output, MAX_BLOCK_EVENTS, frame..frame.saturating_add(1));
+    let mut sink = Sink::play(
+        output,
+        MAX_BLOCK_EVENTS,
+        frame..frame.saturating_add(1),
+        &[],
+    );
     let mut result = Ok(());
     track.release_events(channels, |event| {
         if result.is_ok() {

@@ -5,7 +5,7 @@ mod handshake;
 mod pages;
 pub(crate) use pages::{EditedPages, editor::menu as page_menu};
 pub(super) mod song;
-pub(super) use song::{controller_menu, target_item, target_menu};
+pub(super) use song::{controller_menu, has_knob_menu, knob_menu, target_item, target_menu};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -131,7 +131,7 @@ pub(super) struct Controller {
     mapping_edit: Option<(Stamp, Command)>,
     received: u64,
     last: Option<MidiEvent>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     surface_retrying: bool,
     serial: u8,
     channel: u8,
@@ -942,48 +942,7 @@ impl Controller {
     ) {
         self.sync_project(session);
         self.refresh_feedback_destination(devices);
-        ui.add_space(3.0);
-        ui.horizontal(|ui| {
-            if port(ui, "Input", &mut self.preferences.source, &devices.inputs) {
-                self.disconnect();
-                self.error = None;
-            }
-            let available = available(&self.preferences.source, &devices.inputs);
-            if self.input.is_some() {
-                if self.listening_paused
-                    && ui
-                        .button(crate::settings::loc("Resume monitoring"))
-                        .clicked()
-                {
-                    self.listening_paused = false;
-                    self.remember_profile();
-                    self.sync_surface_claim();
-                }
-                if ui
-                    .add(quiet_button(crate::settings::loc("Disconnect input")))
-                    .clicked()
-                {
-                    self.disconnect();
-                }
-            } else if ui
-                .add_enabled(
-                    available,
-                    quiet_button(crate::settings::loc("Connect MIDI input")),
-                )
-                .clicked()
-                && let Some(port) = &self.preferences.source
-            {
-                match Subscription::open(port.id) {
-                    Ok(input) => {
-                        self.connect_input(input);
-                        self.sync_surface_claim();
-                        self.advance_cutoff();
-                        self.error = None;
-                    }
-                    Err(error) => self.error = Some(error.to_string()),
-                }
-            }
-        });
+        self.show_input(ui, devices);
         if let Some(last) = self.last {
             let words = last
                 .words()
@@ -1003,54 +962,7 @@ impl Controller {
         if !self.companion_input {
             self.session_mapping_ui(ui, session);
         }
-        ui.horizontal(|ui| {
-            if port(
-                ui,
-                "Output",
-                &mut self.preferences.destination,
-                &devices.outputs,
-            ) {
-                self.stop_feedback();
-                self.error = None;
-            }
-            let available = available(&self.preferences.destination, &devices.outputs);
-            if self.feedback.is_some() {
-                if ui
-                    .add(quiet_button(crate::settings::loc("Disable feedback")))
-                    .clicked()
-                {
-                    self.stop_feedback();
-                }
-            } else if ui
-                .add_enabled(
-                    available && self.input.is_some(),
-                    quiet_button(crate::settings::loc("Enable feedback")),
-                )
-                .clicked()
-                && let Some(port) = &self.preferences.destination
-            {
-                match MidiOutput::open(port.id) {
-                    Ok(output) => {
-                        self.start_feedback(FeedbackOutput::Hardware(output), Instant::now());
-                    }
-                    Err(error) => self.error = Some(error.to_string()),
-                }
-            }
-        });
-        if self.feedback.is_some() {
-            ui.label(secondary(crate::settings::loc(
-                "Feedback sends mapped MIDI values to the selected output.",
-            )));
-        }
-        if self.input.is_some()
-            && let Some(profile) = &self.profile.active
-            && !profile.setup.is_empty()
-        {
-            ui.label(secondary(format!(
-                "Feedback also sends the setup messages of {}.",
-                profile.name
-            )));
-        }
+        self.show_feedback(ui, devices);
         ui.horizontal(|ui| {
             ui.add(
                 egui::DragValue::new(&mut self.channel)
@@ -1099,6 +1011,120 @@ impl Controller {
                 self.serial
             )));
         }
+        self.show_errors(ui, devices);
+    }
+
+    /// The connection without the packets, the mapping and the test message, for Settings.
+    pub(super) fn show_connection(
+        &mut self,
+        ui: &mut Ui,
+        devices: &MidiInventory,
+        session: Option<&ProjectSession>,
+    ) {
+        self.sync_project(session);
+        self.refresh_feedback_destination(devices);
+        self.show_input(ui, devices);
+        self.show_feedback(ui, devices);
+        self.show_errors(ui, devices);
+    }
+
+    fn show_input(&mut self, ui: &mut Ui, devices: &MidiInventory) {
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            if port(ui, "Input", &mut self.preferences.source, &devices.inputs) {
+                self.disconnect();
+                self.error = None;
+            }
+            let available = available(&self.preferences.source, &devices.inputs);
+            if self.input.is_some() {
+                if self.listening_paused
+                    && ui
+                        .button(crate::settings::loc("Resume monitoring"))
+                        .clicked()
+                {
+                    self.listening_paused = false;
+                    self.remember_profile();
+                    self.sync_surface_claim();
+                }
+                if ui
+                    .add(quiet_button(crate::settings::loc("Disconnect input")))
+                    .clicked()
+                {
+                    self.disconnect();
+                }
+            } else if ui
+                .add_enabled(
+                    available,
+                    quiet_button(crate::settings::loc("Connect MIDI input")),
+                )
+                .clicked()
+                && let Some(port) = &self.preferences.source
+            {
+                match Subscription::open(port.id) {
+                    Ok(input) => {
+                        self.connect_input(input);
+                        self.sync_surface_claim();
+                        self.advance_cutoff();
+                        self.error = None;
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+        });
+    }
+
+    fn show_feedback(&mut self, ui: &mut Ui, devices: &MidiInventory) {
+        ui.horizontal(|ui| {
+            if port(
+                ui,
+                "Output",
+                &mut self.preferences.destination,
+                &devices.outputs,
+            ) {
+                self.stop_feedback();
+                self.error = None;
+            }
+            let available = available(&self.preferences.destination, &devices.outputs);
+            if self.feedback.is_some() {
+                if ui
+                    .add(quiet_button(crate::settings::loc("Disable feedback")))
+                    .clicked()
+                {
+                    self.stop_feedback();
+                }
+            } else if ui
+                .add_enabled(
+                    available && self.input.is_some(),
+                    quiet_button(crate::settings::loc("Enable feedback")),
+                )
+                .clicked()
+                && let Some(port) = &self.preferences.destination
+            {
+                match MidiOutput::open(port.id) {
+                    Ok(output) => {
+                        self.start_feedback(FeedbackOutput::Hardware(output), Instant::now());
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+        });
+        if self.feedback.is_some() {
+            ui.label(secondary(crate::settings::loc(
+                "Feedback sends mapped MIDI values to the selected output.",
+            )));
+        }
+        if self.input.is_some()
+            && let Some(profile) = &self.profile.active
+            && !profile.setup.is_empty()
+        {
+            ui.label(secondary(format!(
+                "Feedback also sends the setup messages of {}.",
+                profile.name
+            )));
+        }
+    }
+
+    fn show_errors(&self, ui: &mut Ui, devices: &MidiInventory) {
         if let Some(error) = &devices.error {
             ui.label(
                 RichText::new(error)
@@ -2196,11 +2222,11 @@ impl Controller {
                                         .and_then(|source| session_launch::learn_command(learn, LaunchMapping::new(source), session))
                                         .map(|command| edits.launch_mappings.push(command))
                                 }
-                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::Master | LearnTarget::CueLevel | LearnTarget::Transport(_) if learn_in_song => {
+                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::Hosted(..) | LearnTarget::Master | LearnTarget::CueLevel | LearnTarget::Transport(_) if learn_in_song => {
                                     learned_source = Some(signal.control);
                                     signal.control.launch_source()
                                         .ok_or("Use a MIDI CC or note to learn into a song.")
-                                        .and_then(|source| self.song.learn(session, source, target))
+                                        .and_then(|source| self.song.learn(session, source, target, surface))
                                         .map(|command| edits.song_mappings.push(command))
                                 }
                                 _ => self.preferences.bind(

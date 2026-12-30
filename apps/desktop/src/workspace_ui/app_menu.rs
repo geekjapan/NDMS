@@ -679,6 +679,7 @@ impl Desktop {
         use super::dock::TrackHeadersSide;
         use Shortcut::*;
         let docked = self.detail_docked();
+        let reopens_clip = self.detail_reopens_clip && self.clip_tab_available();
         let prefs = &mut self.settings.current;
         match id {
             MidiLearn => {
@@ -690,20 +691,11 @@ impl Desktop {
             }
             PopOutDetail => {
                 if let Some(ws) = &mut self.workspace {
-                    if !ws.editor.is_floating() {
-                        let has_clip = if self.view == View::Session {
-                            self.studio.selected_clip_slot(&ws.session).is_some()
-                        } else {
-                            ws.arrangement.selection.is_some_and(|s| s.clip.is_some())
-                        };
-                        if self.devices_detail_visible || !has_clip {
-                            prefs.detached_clip_show_devices = true;
-                        }
-                        self.devices_detail_visible |= !has_clip;
-                        self.editor_visible = !self.devices_detail_visible;
-                    }
                     ws.editor.toggle_floating(ctx);
                     self.clip_maximized = false;
+                    if !ws.editor.is_floating() {
+                        self.dock_detail();
+                    }
                 }
             }
             ShowScripts => self.toggle_scripts_dock(ctx),
@@ -746,12 +738,24 @@ impl Desktop {
                 self.clip_maximized = false;
             }
             ToggleDetail if docked => self.close_detail_dock(ctx),
-            ToggleDetail => {
+            ToggleDetail
+                if self
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|ws| ws.editor.is_floating()) =>
+            {
                 self.show_selection_detail(crate::arrangement::SelectionDetail::Open, ctx);
                 if !self.editor_visible && !self.devices_detail_visible {
                     self.show_devices_detail();
                 }
             }
+            // The panel comes back on the tab it was closed on, if that still has a clip
+            // (MainWindow.Menu.cs 245-257).
+            ToggleDetail if reopens_clip => {
+                self.editor_visible = true;
+                self.devices_detail_visible = false;
+            }
+            ToggleDetail => self.show_devices_detail(),
             ShowDevices => self.show_devices_detail(),
             ToggleMeterTrack => {
                 prefs.arrangement_show_meter_track = !prefs.arrangement_show_meter_track

@@ -144,6 +144,34 @@ fn f0981_explicit_rate_requires_a_real_match_and_preserves_the_last_working_stre
     assert_eq!(session.document().manifest(), &edited);
 }
 
+/// IAudioOutputStream.h 30: PulseAudio and ALSA streams report no dropouts.
+#[cfg(target_os = "linux")]
+#[test]
+fn f1977_linux_output_never_shows_a_dropout_count() {
+    if !isolated(&[]) {
+        return;
+    }
+    let ctx = Context::default();
+    let session = ProjectSession::new(ProjectDocument::new());
+    let tempo = session.playback_tempo().unwrap();
+    let mut playback = Playback::default();
+    playback.connect(&ctx, &session, route(48_000)).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while playback.preparing {
+        playback.poll_graph(&ctx, &session, &tempo, false);
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    let output = playback.output.as_ref().unwrap();
+    assert!(!output.config().is_silent());
+    assert!(output.xrun_selftest());
+    let audio = playback.audio_status();
+    assert_eq!(
+        playback.dropout_notice(&audio, crate::settings::Language::English),
+        None
+    );
+}
+
 /// Two warped clips of a 440 Hz tone, the second slowed to half speed.
 fn warped_project(dir: &std::path::Path) -> ProjectDocument {
     const RATE: u32 = 44_100;

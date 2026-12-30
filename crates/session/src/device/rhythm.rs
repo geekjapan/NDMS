@@ -643,6 +643,12 @@ pub(super) fn apply(
     }
     let change = change_state(&mut next, request)?;
     if let Some(change) = change.ids {
+        if let FxIdentityEdit::Remove(voice, index, _) = change
+            && !edit.document.midi_map_rows().is_empty()
+        {
+            edit.sync_track_sidecars()?;
+            crate::song_midi::remove_voice_effect(edit.document.to_mut(), track, voice, index)?;
+        }
         update_fx_ids(&mut edit.manifest, track, change)?;
     }
     if let Some((before, removed, after)) = change.devices

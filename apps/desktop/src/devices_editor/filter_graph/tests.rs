@@ -584,3 +584,219 @@ fn f2014_volt_steps_from_the_graph_to_cutoff_and_back() {
         song.apply(song.stamp(), &edits).unwrap();
     }
 }
+
+/// SamplerViews.cs:704,746-747 draws 30 Hz to 18 kHz and drags the cutoff by the octaves crossed.
+#[test]
+fn the_sampler_picture_spans_less_than_its_cutoff() {
+    let sampler = filter("sampler", 0, &[("filtertype", 1.0 / 3.0), ("cutoff", 0.5)]);
+    assert!((sampler.axis_hz(0.0) - 30.0).abs() < 1e-9);
+    assert!((sampler.axis_hz(1.0) - 18_000.0).abs() < 1e-6);
+    assert!(sampler.fraction(20.0) < 0.0);
+    assert!(sampler.fraction(20_000.0) > 1.0);
+    // From the left edge to the right, the cutoff passes the 600-fold range that is drawn.
+    let crossed = sampler.hz(sampler.travel()) / sampler.hz(0.0);
+    assert!((crossed - 600.0).abs() < 1e-6);
+    // MosaicInstrumentCard.cs:670 shows its filter with the Sampler's graph.
+    let mosaic = filter("mosaic", 0, &[]);
+    assert_eq!(mosaic.travel(), sampler.travel());
+    assert_eq!(mosaic.axis_hz(0.25), sampler.axis_hz(0.25));
+    let other = filter("volt", 0, &[]);
+    assert_eq!(other.travel(), 1.0);
+    assert_eq!(other.axis_hz(0.25), other.hz(0.25));
+}
+
+#[test]
+fn the_curves_reach_the_decibels_of_the_pinned_graphs() {
+    let at_cutoff = |slug: &str, changes: &[(&str, f64)]| {
+        let filter = filter(slug, 0, changes);
+        filter.response(filter.hz(filter.cutoff.1)).gain_db
+    };
+    let near = |actual: f64, expected: f64| {
+        assert!((actual - expected).abs() < 0.01, "{actual} != {expected}");
+    };
+    // MonolithViews.cs:88-95: level up to the cutoff, 24 dB for each tenth of the width past it.
+    let monolith = |emphasis| [("cutoff", 0.5), ("emph", emphasis), ("basscomp", 1.0)];
+    near(at_cutoff("monolith", &monolith(0.0)), 0.0);
+    near(at_cutoff("monolith", &monolith(1.0)), 22.0);
+    let ladder = filter("monolith", 0, &monolith(0.0));
+    near(ladder.response(ladder.hz(0.25)).gain_db, 0.0);
+    near(ladder.response(ladder.hz(0.6)).gain_db, -24.0);
+    // PentadViews.cs:98: the feedback stays 3 % below the point of oscillation.
+    let pentad = [("cutoff", 0.5), ("reso", 0.85), ("lowcomp", 0.0)];
+    near(at_cutoff("pentad", &pentad), 13.67);
+    // VoltFilter.cs:117-126: the band-pass is level, and Aurora's Morph is a bell.
+    for resonance in [0.0, 0.5, 1.0] {
+        let band = [("fil1type", 2.0 / 3.0), ("fil1reso", resonance)];
+        near(at_cutoff("volt", &band), 0.0);
+        let band = [("fil1type", 0.5), ("resonance", resonance)];
+        near(at_cutoff("aurora", &band), 0.0);
+        let bell = [
+            ("fil1type", 1.0),
+            ("resonance", resonance),
+            ("fil1slope", 1.0),
+        ];
+        near(
+            at_cutoff("aurora", &bell),
+            20.0 * (1.0 + 3.0 * resonance).log10(),
+        );
+    }
+    near(
+        at_cutoff(
+            "aurora",
+            &[("fil1type", 0.0), ("resonance", 1.0), ("fil1slope", 0.0)],
+        ),
+        20.0,
+    );
+    // SamplerViews.cs:725: the Sampler's band-pass follows its damping.
+    near(
+        at_cutoff("sampler", &[("filtertype", 1.0), ("resonance", 0.0)]),
+        -6.02,
+    );
+}
+
+#[test]
+fn each_graph_has_the_decibel_range_and_the_names_of_its_own_axis() {
+    // FilterGraphBase.cs:36 and its overrides.
+    for (slug, decibels) in [
+        ("volt", [12.0, -48.0]),
+        ("aurora", [12.0, -48.0]),
+        ("synth", [12.0, -48.0]),
+        ("bass", [12.0, -48.0]),
+        ("operator", [12.0, -48.0]),
+        ("monolith", [24.0, -36.0]),
+        ("twin", [18.0, -36.0]),
+        ("sampler", [18.0, -42.0]),
+        ("mosaic", [18.0, -42.0]),
+        ("consort", [18.0, -42.0]),
+        ("pentad", [18.0, -42.0]),
+    ] {
+        assert_eq!(filter(slug, 0, &[]).decibels, decibels, "{slug}");
+    }
+    // FilterGraphBase.cs:279-283: the ends, and what lies clear of them.
+    let names = |slug: &str| {
+        filter(slug, 0, &[])
+            .marks()
+            .map(axis_label)
+            .collect::<Vec<_>>()
+    };
+    let inner = ["100 Hz", "200 Hz", "500 Hz", "1 k", "2 k", "5 k", "10 k"];
+    assert_eq!(
+        names("sampler"),
+        [&["30 Hz", "50 Hz"][..], &inner, &["18 k"]].concat()
+    );
+    assert_eq!(
+        names("operator"),
+        [&["60 Hz"][..], &inner, &["18 k"]].concat()
+    );
+    assert_eq!(
+        names("consort"),
+        [&["20 Hz", "50 Hz"][..], &inner, &["20 k"]].concat()
+    );
+}
+
+#[test]
+fn an_off_filter_lights_no_cutoff_on_the_sampler_and_the_mosaic() {
+    for slug in ["sampler", "mosaic"] {
+        assert!(filter(slug, 0, &[("filtertype", 0.0)]).idle(), "{slug}");
+        assert!(
+            !filter(slug, 0, &[("filtertype", 1.0 / 3.0)]).idle(),
+            "{slug}"
+        );
+    }
+}
+
+#[test]
+fn the_spectrum_rises_quickly_falls_slowly_and_goes_with_the_signal() {
+    // FilterGraphBase.cs:371-376, read every 33 ms.
+    let filter = filter("volt", 0, &[]);
+    let count = SPECTRUM_SAMPLES;
+    let tone: Vec<f32> = (0..count)
+        .map(|i| 0.5 * (std::f32::consts::TAU * 32.0 * i as f32 / count as f32).sin())
+        .collect();
+    let silence = vec![0.0; count];
+    let ctx = egui::Context::default();
+    let mut time = 0.0;
+    let mut read = |samples: Option<&[f32]>, after: f64| {
+        time += after;
+        let mut peak = None;
+        let input = egui::RawInput {
+            time: Some(time),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let signal = samples.map(|samples| (48_000.0, samples));
+                let bands = spectrum::follow(ui, egui::Id::new("graph"), signal, &filter);
+                peak = bands.map(|bands| bands.into_iter().fold(f32::MIN, f32::max));
+            });
+        });
+        peak
+    };
+    let near = |actual: Option<f32>, expected: f32| {
+        let actual = actual.expect("a visible spectrum");
+        assert!((actual - expected).abs() < 0.1, "{actual} != {expected}");
+    };
+    let level = -6.02;
+    let mut shown = -120.0 + (level + 120.0) * 0.6;
+    near(read(Some(&tone), 1.0), shown);
+    // The next frame comes too soon for another reading.
+    near(read(Some(&tone), 0.008), shown);
+    shown += (level - shown) * 0.6;
+    near(read(Some(&tone), 0.03), shown);
+    let mut readings = 0;
+    while let Some(peak) = read(Some(&silence), 0.034) {
+        shown += (-120.0 - shown) * 0.15;
+        near(Some(peak), shown);
+        readings += 1;
+        assert!(readings < 20);
+    }
+    // It outlives the sound, and leaves once it is near the floor.
+    assert!(readings > 5, "{readings}");
+    assert!(shown + (-120.0 - shown) * 0.15 <= -88.0);
+    assert!(read(Some(&tone), 0.034).is_some());
+    assert_eq!(read(None, 0.034), None);
+}
+
+#[test]
+fn a_filter_curve_is_filled_and_the_held_handle_glows() {
+    // FilterGraphBase.cs:118 and 229-250.
+    let ctx = editor::test_context();
+    let mut editor = DeviceEditor::default();
+    let song = volt_session();
+    let plot = open_volt(&ctx, &mut editor, &song);
+    let track = song.track_id(0).unwrap();
+    let mut draw = |events| editor::frame_with_events(&ctx, &mut editor, &song, track, events).0;
+    let halo = |shapes: &[egui::epaint::ClippedShape]| {
+        let mut circles = shapes.iter().filter_map(|shape| match &shape.shape {
+            Shape::Circle(circle) if plot.contains(circle.center) && circle.radius == 8.0 => {
+                Some(circle.center)
+            }
+            _ => None,
+        });
+        circles.next()
+    };
+    let idle = draw(vec![]);
+    let filled = idle.iter().any(|shape| match &shape.shape {
+        Shape::Mesh(mesh) => {
+            let bounds = mesh.calc_bounds();
+            plot.expand(1.0).contains_rect(bounds) && bounds.width() > plot.width() * 0.9
+        }
+        _ => false,
+    });
+    assert!(filled);
+    assert_eq!(halo(&idle), None);
+    let at = plot.center();
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    draw(vec![Event::PointerMoved(at)]);
+    draw(vec![button(true)]);
+    let to = at + egui::vec2(20.0, -12.0);
+    let held = halo(&draw(vec![Event::PointerMoved(to)])).expect("a halo");
+    assert!((held.x - to.x).abs() < 1.0, "{held:?}");
+    draw(vec![button(false)]);
+    assert_eq!(halo(&draw(vec![])), None);
+}

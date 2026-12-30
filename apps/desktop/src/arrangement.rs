@@ -1828,7 +1828,7 @@ impl Arrangement {
                 }
                 self.clip_keys(ui, &empty, session, song, &mut result.commands);
                 empty.context_menu(|ui| {
-                    self.consolidation_menu(ui, &mut result.consolidate);
+                    self.consolidation_menu(ui, false, &mut result.consolidate);
                     self.bounce_menu(
                         ui,
                         session,
@@ -2336,11 +2336,13 @@ impl Arrangement {
         }
     }
 
-    fn consolidation_menu(&self, ui: &mut Ui, consolidate: &mut bool) {
+    fn consolidation_menu(&self, ui: &mut Ui, looped: bool, consolidate: &mut bool) {
         let label = if self.time_range.is_some() {
-            "Consolidate selection"
+            loc("Consolidate selection")
+        } else if looped {
+            loc("Consolidate loops")
         } else {
-            "Consolidate clips"
+            loc("Consolidate clips")
         };
         let able = self.has_clip_or_range_selection();
         let key = shown_key(ui.ctx(), Shortcut::Consolidate);
@@ -2754,8 +2756,7 @@ impl Arrangement {
                 };
                 menu::header(ui, &track.title, Some(track_color(track.color)), &badge);
             } else {
-                let count = targets.len().to_string();
-                let count = language.text("{count} tracks").replace("{count}", &count);
+                let count = language.format("{0} tracks", &[&targets.len().to_string()]);
                 menu::header(ui, &count, None, "");
             }
             self.track_color_menu(ui, language, session, &targets, &mut result.commands);
@@ -3230,7 +3231,9 @@ impl Arrangement {
                     |ui| ui.place(last, accent_key("🔗", linked).corner_radius(cell)),
                 )
                 .inner
-                .on_hover_text("Edit matching clips together. Hold Alt to pick one clip.");
+                .on_hover_text(loc(
+                    "Edit matching clips together. Hold Alt to pick one clip.",
+                ));
             response.widget_info(|| {
                 WidgetInfo::selected(
                     WidgetType::Checkbox,
@@ -3525,9 +3528,7 @@ impl Arrangement {
         clip_menu(&response, !handle_menu, |ui| {
             let picked = self.selected_scope(session, song);
             if picked.len() > 1 && picked.iter().any(|target| target.id == id) {
-                let count = language
-                    .text("{count} clips")
-                    .replace("{count}", &picked.len().to_string());
+                let count = language.count("{0} clips", "{0} clip", picked.len());
                 menu::header(ui, &count, None, "");
             } else {
                 let name = if clip.title.is_empty() {
@@ -3601,7 +3602,8 @@ impl Arrangement {
                     );
                 }
             }
-            self.consolidation_menu(ui, &mut input.consolidate);
+            let looped = authored["loop"].is_object();
+            self.consolidation_menu(ui, looped, &mut input.consolidate);
             self.bounce_menu(ui, session, track.id, language, &mut input.paste_bounced);
             if self.time_range.is_none() {
                 let label = language.text(if clip.active {

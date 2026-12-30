@@ -15,9 +15,7 @@ use ndms_session::Command;
 
 use super::{Card, Chain, kind, midi_kind, window::controls};
 
-const NOTES: &[&str] = &[
-    "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
-];
+const NOTES: &[&str] = &crate::mixer::NOTES;
 const SCALES: &[&str] = &[
     "Major",
     "Minor",
@@ -234,16 +232,10 @@ impl Panel<'_> {
 
     fn automation(&self, ui: &Ui, response: &egui::Response, index: usize) {
         super::parameters::cv_control(ui, response, index);
-        if self.kind.automation_parameter_supported(index)
-            && let Some(parameter) = self.kind.param(index)
-        {
-            super::parameters::show_control_automation(
-                ui,
-                response,
-                self.card,
-                self.chain,
-                index,
-                f64::from(parameter.default),
+        if self.kind.automation_parameter_supported(index) {
+            let session = self.chain.session;
+            super::parameters::show_effect_automation(
+                ui, response, session, self.card, index, None,
             );
         } else {
             // ControllerFocusOverlay.cs:117 / ArpMidiBody.cs:117: draw controller knob numbers and
@@ -320,18 +312,23 @@ impl Panel<'_> {
         let original = (self.p(index) * scale).clamp(low, high);
         ui.push_id(index, |ui| {
             ui.horizontal(|ui| {
-                let (changed, response, touch) = crate::mixer::number_response_with_touch(
-                    ui,
-                    f64::from(original),
-                    f64::from(low)..=f64::from(high),
-                    if decimals == 0 {
+                let original = f64::from(original);
+                let range = f64::from(low)..=f64::from(high);
+                let note = self.kind == MidiEffectKind::Scale && matches!(index, 17 | 18);
+                let (changed, response, touch) = if note {
+                    let scale = crate::mixer::Scale::Note;
+                    crate::mixer::scaled_response_with_touch(ui, original, range, scale, label)
+                } else {
+                    let speed = if decimals == 0 {
                         1.0
                     } else {
                         f64::from(high - low) / 200.0
-                    },
-                    decimals,
-                    label,
-                );
+                    };
+                    let unit = Some(suffix.trim());
+                    crate::mixer::number_response_with_unit(
+                        ui, original, range, speed, decimals, label, unit,
+                    )
+                };
                 self.automation(ui, &response, index);
                 let normalize = |value: f64| {
                     let value = if decimals == 0 { value.round() } else { value };
@@ -529,7 +526,7 @@ impl Panel<'_> {
             {
                 self.write_mask(mask);
             }
-            if ui.button("Clear scale").clicked() {
+            if ui.button(loc("Clear scale")).clicked() {
                 self.write_mask(1);
             }
         }

@@ -79,6 +79,10 @@ impl VoiceReadback {
         self.synth_scope.as_ref()?.lfo_playback(part, lfo)
     }
 
+    pub(super) fn wheels(&self) -> Option<[f32; 2]> {
+        self.synth_scope.as_ref()?.wheels()
+    }
+
     pub(super) fn twin_input(&self) -> Option<&Arc<TwinInput>> {
         self.twin.as_ref()
     }

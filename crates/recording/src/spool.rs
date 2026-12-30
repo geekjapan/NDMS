@@ -20,6 +20,7 @@ const AUDIO_BYTES: usize = 16;
 pub(crate) const MAX_TAKES: usize = 4096;
 const MAX_EVENTS: usize = 1_048_576;
 const PARAMETER_CHECKPOINT: &str = "parameters.json";
+const JOURNAL_PREFIX: &str = "recording-";
 const MAX_PARAMETER_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct AudioFrame {
@@ -525,7 +526,7 @@ impl Spool {
     ) -> Result<Self, RecordingError> {
         validate_manual_bpm(manual_bpm)?;
         let parent = at(recovery_parent, recovery_parent.canonicalize())?;
-        let directory = parent.join(format!("recording-{}", Uuid::new_v4()));
+        let directory = parent.join(format!("{JOURNAL_PREFIX}{}", Uuid::new_v4()));
         at(&directory, fs::create_dir(&directory))?;
         let lock_path = directory.join("lock");
         let lock = new_file(&lock_path)?;
@@ -704,6 +705,38 @@ pub fn recover(directory: &Path) -> Result<Recording, RecordingError> {
         }
     };
     recover_locked(&directory, stop)
+}
+
+/// The bytes that one recovery journal takes on the disk.
+pub fn journal_size(directory: &Path) -> Result<u64, RecordingError> {
+    let mut size = 0;
+    for entry in at(directory, fs::read_dir(directory))? {
+        let entry = at(directory, entry)?;
+        let path = entry.path();
+        let info = at(&path, fs::symlink_metadata(&path))?;
+        size += if info.is_dir() {
+            journal_size(&path)?
+        } else {
+            info.len()
+        };
+    }
+    Ok(size)
+}
+
+/// Deletes one recovery journal for good. A journal that still has a writer is left alone.
+pub fn delete_journal(directory: &Path) -> Result<(), RecordingError> {
+    let info = at(directory, fs::symlink_metadata(directory))?;
+    let named = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(JOURNAL_PREFIX))
+        .is_some_and(|id| Uuid::parse_str(id).is_ok());
+    if !info.is_dir() || !named {
+        return Err(RecordingError::Data("not a recovery journal"));
+    }
+    // Windows does not remove a folder while a file in it is open.
+    drop(lock_existing(directory)?);
+    at(directory, fs::remove_dir_all(directory))
 }
 
 pub(crate) fn write_parameter_checkpoint(
@@ -1237,6 +1270,53 @@ pub(crate) fn at<T>(path: &Path, result: io::Result<T>) -> Result<T, RecordingEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_journal_is_deleted_alone_and_only_after_its_writer_is_done() {
+        let root = tempfile::tempdir().unwrap();
+        let config = || RecordingConfig {
+            generation: 1,
+            sample_rate: 48_000,
+            start_frame: 0,
+            punch_in: None,
+            punch_out: None,
+            loop_frames: None,
+            project_loop: None,
+            audio: vec![],
+            midi: vec![],
+            session_slots: false,
+            audio_queue_frames: 0,
+            event_queue_capacity: 8,
+        };
+        let open = || Spool::open(root.path(), &config(), None).unwrap();
+        let (spool, other) = (open(), open());
+        let journal = spool.directory().to_owned();
+        assert!(matches!(
+            delete_journal(&journal),
+            Err(RecordingError::Io { .. })
+        ));
+        assert!(journal.join("config.json").is_file());
+
+        drop(spool);
+        let bytes = fs::metadata(journal.join("config.json")).unwrap().len();
+        assert_eq!(journal_size(&journal).unwrap(), bytes);
+        fs::write(stream::audio_dir(&journal).join("block"), [0; 40]).unwrap();
+        assert_eq!(journal_size(&journal).unwrap(), bytes + 40);
+        delete_journal(&journal).unwrap();
+        assert!(!journal.exists());
+        assert!(other.directory().join("config.json").is_file());
+
+        let project = root.path().join("song.nota");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("lock"), "").unwrap();
+        for path in [&project, root.path()] {
+            assert!(matches!(
+                delete_journal(path),
+                Err(RecordingError::Data("not a recovery journal"))
+            ));
+        }
+        assert!(project.join("lock").is_file());
+    }
 
     #[test]
     fn note_velocity_round_trips_and_older_journals_still_open() {

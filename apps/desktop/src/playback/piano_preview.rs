@@ -195,6 +195,7 @@ impl<'a> Request<'a> {
             AutomationTarget::MidiController { .. } => AutomationSource::Controller,
             AutomationTarget::Device { param, .. }
             | AutomationTarget::MasterDevice { param, .. }
+            | AutomationTarget::RackAudio { param, .. }
             | AutomationTarget::RackMidi { param, .. } => device(param)?,
             AutomationTarget::RackCustom { control, .. } => device(usize::from(control.parameter))?,
             AutomationTarget::HostedDevice { parameter, .. } => {

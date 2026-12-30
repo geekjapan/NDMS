@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
 
 use ndms_effects::{
     CvOutput, ParameterInfo, builtin_is_supported, builtin_parameter_mappable_with,
@@ -8,18 +8,20 @@ use ndms_effects::{
 };
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
-use ndms_racks::RackKind;
+use ndms_racks::grouping::DRUM_BASE;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    CvDevice, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, CvSource, ModulatorField,
-    Port, channel, integer, read_link,
+    CvDevice, CvEndpoints, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, CvSource,
+    ModulatorField, Port, channel,
+    endpoints::{Address, Macros},
+    integer,
 };
 use crate::{
-    DeviceKind, ProjectSession, SessionError,
+    DeviceId, DeviceKind, ProjectSession, SessionError,
     edit::{Candidate, list},
-    identity::{Identities, items},
+    identity::items,
     program_authoring::{CustomControls, custom_kind},
 };
 
@@ -113,51 +115,14 @@ impl ProjectSession {
         &self,
         device: CvDevice,
     ) -> impl Iterator<Item = (usize, CvParameterInfo)> {
-        locate_device(self.document().manifest(), &self.current.ids, device)
-            .into_iter()
-            .flat_map(|device| {
-                (0..device.parameter_count()).filter_map(move |index| {
-                    Some((index, device.parameter(index, Port::Source, true)?))
-                })
-            })
+        self.cv_endpoints().sources(device).into_iter()
     }
 
     pub fn cv_parameters(
         &self,
         device: CvDevice,
     ) -> impl Iterator<Item = (usize, CvParameterInfo)> {
-        locate_device(self.document().manifest(), &self.current.ids, device)
-            .into_iter()
-            .flat_map(|device| {
-                let rack = device.rack(self.document());
-                let custom = device.custom(self.document(), self.document().manifest());
-                (0..device.parameter_count()).filter_map(move |index| {
-                    if device.rack_kind().is_some() && rack.is_none() {
-                        return None;
-                    }
-                    let info = device.parameter(index, Port::Target, true)?;
-                    let info = named_knob(info, device, custom.as_ref(), index)?;
-                    Some((index, named_macro(info, rack.as_ref(), index)))
-                })
-            })
-    }
-
-    /// The name on screen, which only the saved rack state or the script of a Custom device
-    /// knows.
-    pub(super) fn cv_target_info(
-        &self,
-        target: CvParameter,
-        info: CvParameterInfo,
-    ) -> CvParameterInfo {
-        let document = self.document();
-        let Some(device) = locate_device(document.manifest(), &self.current.ids, target.device)
-        else {
-            return info;
-        };
-        let custom = device.custom(document, document.manifest());
-        let info =
-            named_knob(info.clone(), device, custom.as_ref(), target.parameter).unwrap_or(info);
-        named_macro(info, device.rack(document).as_ref(), target.parameter)
+        self.cv_endpoints().targets(device).into_iter()
     }
 
     pub fn cv_input(&self, owner: CvOwner, target: i32, port: CvInput) -> Option<Option<i32>> {
@@ -182,35 +147,24 @@ fn audio_parameter(kind: u32, params: &[ParameterInfo], parameter: usize) -> Opt
         .then_some(info)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct ParameterDevice<'a> {
-    track: Option<usize>,
-    kind: DeviceKind,
-    slot: usize,
-    row: &'a Value,
+    pub(super) track: Option<usize>,
+    pub(super) kind: DeviceKind,
+    pub(super) address: Address,
+    pub(super) row: Cow<'a, Value>,
+    /// Set for a rack, whose macros are its ports.
+    pub(super) macros: Option<Rc<Macros>>,
+    /// Set for a Custom audio effect inside a rack, carrying its saved script/state bytes.
+    pub(super) rack_child: Option<Rc<ndms_racks::Child>>,
 }
 
 const MACROS: usize = 8;
 
-/// MidiRack.cpp:42-48 shows a renamed macro in 23 bytes. An instrument rack keeps "Macro N"
-/// (RackInstrument.h:107).
-fn named_macro(
-    mut info: CvParameterInfo,
-    rack: Option<&ndms_racks::RackState>,
-    index: usize,
-) -> CvParameterInfo {
-    if let Some(rack) = rack.filter(|rack| rack.kind == RackKind::Midi)
-        && let Some(name) = rack.macro_names.get(index).filter(|name| !name.is_empty())
-    {
-        info.name = name[..name.floor_char_boundary(23)].to_owned().into();
-    }
-    info
-}
-
 /// A Custom device names its knobs in its script. A slot without a knob has no port.
-fn named_knob(
+pub(super) fn named_knob(
     mut info: CvParameterInfo,
-    device: ParameterDevice<'_>,
+    device: &ParameterDevice<'_>,
     custom: Option<&CustomControls>,
     index: usize,
 ) -> Option<CvParameterInfo> {
@@ -219,7 +173,6 @@ fn named_knob(
     }
     Some(info)
 }
-
 fn port(info: ParameterInfo) -> CvParameterInfo {
     CvParameterInfo {
         name: info.name.into(),
@@ -240,21 +193,22 @@ fn normalized(label: &str, index: usize) -> CvParameterInfo {
 }
 
 impl ParameterDevice<'_> {
-    fn rack_kind(self) -> Option<RackKind> {
-        match (self.kind, crate::device::code(self.row, self.kind).ok()?) {
-            (DeviceKind::Instrument, 3) => Some(RackKind::Instrument),
-            (DeviceKind::Instrument, 4) => Some(RackKind::Drum),
-            (DeviceKind::Midi, 6) => Some(RackKind::Midi),
-            _ => None,
+    pub(super) fn parameter_count(&self) -> usize {
+        if self.macros.is_some() {
+            return MACROS;
+        }
+        if self.is_custom() {
+            return ndms_custom::MAX_PARAMETERS;
+        }
+        match self.kind {
+            DeviceKind::Audio => audio_parameters(&self.row).map_or(0, |(_, params)| params.len()),
+            DeviceKind::Instrument => self.instrument().map_or(0, |entry| entry.parameters.len()),
+            DeviceKind::Midi => self.midi().map_or(0, MidiEffectKind::param_count),
         }
     }
 
-    fn rack(self, document: &ProjectDocument) -> Option<ndms_racks::RackState> {
-        ndms_racks::read_state(document, self.rack_kind()?, self.row["state"].as_str()).ok()
-    }
-
     /// A plug-in. Its controls are known only while it is loaded.
-    fn is_hosted(self) -> bool {
+    fn is_hosted(&self) -> bool {
         let plugin = || {
             self.row["pluginId"]
                 .as_str()
@@ -267,49 +221,46 @@ impl ParameterDevice<'_> {
         }
     }
 
-    fn is_custom(self) -> bool {
-        custom_kind(self.kind, self.row).is_ok()
+    pub(super) fn is_custom(&self) -> bool {
+        custom_kind(self.kind, &self.row).is_ok()
     }
 
     /// The knobs that a Custom device's script declares. The script itself does not run.
-    fn custom(self, document: &ProjectDocument, manifest: &Value) -> Option<CustomControls> {
-        self.is_custom()
-            .then(|| CustomControls::read(document, manifest, self.kind, self.row).ok())?
-    }
-
-    fn parameter_count(self) -> usize {
-        match self.kind {
-            _ if self.rack_kind().is_some() => MACROS,
-            _ if self.is_custom() => ndms_custom::MAX_PARAMETERS,
-            DeviceKind::Audio => audio_parameters(self.row).map_or(0, |(_, params)| params.len()),
-            DeviceKind::Instrument => self.instrument().map_or(0, |entry| entry.parameters.len()),
-            DeviceKind::Midi => self.midi().map_or(0, MidiEffectKind::param_count),
+    pub(super) fn custom(
+        &self,
+        document: &ProjectDocument,
+        manifest: &Value,
+    ) -> Option<CustomControls> {
+        if let Some(child) = &self.rack_child {
+            return CustomControls::rack(document, manifest, child).ok();
         }
+        self.is_custom()
+            .then(|| CustomControls::read(document, manifest, self.kind, &self.row).ok())?
     }
 
-    fn instrument(self) -> Option<&'static ndms_instruments::Registration> {
-        let kind = crate::device::code(self.row, self.kind).ok()?;
+    fn instrument(&self) -> Option<&'static ndms_instruments::Registration> {
+        let kind = crate::device::code(&self.row, self.kind).ok()?;
         ndms_instruments::REGISTRATIONS
             .iter()
             .find(|entry| entry.kind == kind)
     }
 
-    fn midi(self) -> Option<MidiEffectKind> {
-        let kind = crate::device::code(self.row, self.kind).ok()?;
+    fn midi(&self) -> Option<MidiEffectKind> {
+        let kind = crate::device::code(&self.row, self.kind).ok()?;
         MidiEffectKind::ALL
             .get(usize::try_from(kind).ok()?)
             .copied()
     }
 
-    fn output(self, index: usize) -> Option<CvOutput> {
+    fn output(&self, index: usize) -> Option<CvOutput> {
         if self.kind != DeviceKind::Audio {
             return None;
         }
-        CvOutput::from_parameter(audio_parameters(self.row)?.0, index)
+        CvOutput::from_parameter(audio_parameters(&self.row)?.0, index)
     }
 
     pub(super) fn parameter(
-        self,
+        &self,
         index: usize,
         port: Port,
         authoring: bool,
@@ -321,27 +272,24 @@ impl ParameterDevice<'_> {
         if authoring && bypassed {
             return None;
         }
-        match self.kind {
-            _ if self.rack_kind().is_some() => {
-                // Every rack names its macros alike until the user renames one.
-                let name = ndms_instruments::control_name(3, index)?;
-                Some(CvParameterInfo {
-                    name: name.into(),
-                    minimum: 0.0,
-                    maximum: 1.0,
-                    default: 0.0,
-                })
+        if let Some(macros) = &self.macros {
+            if authoring && macros.values.is_none() {
+                return None;
             }
-            // EngineCvTopology.cpp:70-86 offers each control of these devices.
-            _ if self.is_custom() => (matches!(port, Port::Target)
-                && index < ndms_custom::MAX_PARAMETERS)
-                .then(|| normalized("Control", index)),
+            return macros.info(index);
+        }
+        // EngineCvTopology.cpp:70-86 offers each control of these devices.
+        if self.is_custom() {
+            return (matches!(port, Port::Target) && index < ndms_custom::MAX_PARAMETERS)
+                .then(|| normalized("Control", index));
+        }
+        match self.kind {
             DeviceKind::Audio if self.is_hosted() => {
                 i32::try_from(index).ok()?;
                 matches!(port, Port::Target).then(|| normalized("Parameter", index))
             }
             DeviceKind::Audio => {
-                let (kind, params) = audio_parameters(self.row)?;
+                let (kind, params) = audio_parameters(&self.row)?;
                 let info = if CvOutput::from_parameter(kind, index).is_some() {
                     matches!(port, Port::Source).then(|| audio_parameter(kind, params, index))?
                 } else if bypassed {
@@ -379,27 +327,35 @@ impl ParameterDevice<'_> {
         }
     }
 
-    fn value(self, document: &ProjectDocument, manifest: &Value, index: usize) -> Option<f64> {
+    /// The value a new cable adds to. `device` names this device to `endpoints`.
+    fn value(&self, endpoints: &CvEndpoints<'_>, device: CvDevice, index: usize) -> Option<f64> {
         let info = self.parameter(index, Port::Target, true)?;
-        let value = match self.kind {
+        let value = match (&self.macros, self.kind, device) {
             _ if self.is_custom() => {
-                let controls = self.custom(document, manifest)?;
-                f64::from(controls.value(self.row, controls.knob(index)?))
+                let controls = self.custom(endpoints.document, endpoints.manifest)?;
+                let knob = controls.knob(index)?;
+                let value = match &self.rack_child {
+                    Some(child) => controls.rack_value(child, knob.slot).ok()?,
+                    None => controls.value(&self.row, knob),
+                };
+                f64::from(value)
             }
-            _ if self.rack_kind().is_some() => {
-                f64::from(*self.rack(document)?.macro_values.get(index)?)
-            }
-            DeviceKind::Audio => self.row["params"]
+            (Some(macros), ..) => f64::from(*macros.values?.get(index)?),
+            (None, DeviceKind::Audio, _) | (None, DeviceKind::Midi, CvDevice::Rack { .. }) => self
+                .row["params"]
                 .get(index)
                 .and_then(Value::as_f64)
                 .unwrap_or(f64::from(info.default)),
-            DeviceKind::Instrument => f64::from(
-                *ndms_instruments::read_parameter_values(document, self.row)
+            (None, DeviceKind::Instrument, CvDevice::Rack { rack, .. }) => {
+                f64::from(*self.child_values(endpoints, rack)?.get(index)?)
+            }
+            (None, DeviceKind::Instrument, _) => f64::from(
+                *ndms_instruments::read_parameter_values(endpoints.document, &self.row)
                     .ok()?
                     .get(index)?,
             ),
-            DeviceKind::Midi => f64::from(
-                *ndms_midi_effects::parameter_values(self.row)
+            (None, DeviceKind::Midi, _) => f64::from(
+                *ndms_midi_effects::parameter_values(&self.row)
                     .ok()?
                     .get(index)?,
             ),
@@ -407,45 +363,45 @@ impl ParameterDevice<'_> {
         Some(value.clamp(f64::from(info.minimum), f64::from(info.maximum)))
     }
 
-    fn target_address(self) -> (i64, i64) {
-        match self.kind {
-            DeviceKind::Audio => (0, self.slot as i64),
-            DeviceKind::Instrument => (1, -1),
-            DeviceKind::Midi => (2, self.slot as i64),
-        }
+    fn child_values(&self, endpoints: &CvEndpoints<'_>, rack: DeviceId) -> Option<Vec<f32>> {
+        let state = endpoints.rack_state(rack)?;
+        let (chain, _) = self.address.child?;
+        let child = match DRUM_BASE.checked_sub(self.address.device) {
+            Some(pad @ 0..) => {
+                let branch = state.chains.get(pad as usize)?;
+                &branch
+                    .instrument
+                    .payload
+                    .rack()?
+                    .chains
+                    .get(chain)?
+                    .instrument
+            }
+            _ => &state.chains.get(chain)?.instrument,
+        };
+        let state = child.payload.bytes().filter(|bytes| !bytes.is_empty());
+        ndms_instruments::parameter_values(child.kind, state).ok()
     }
-}
 
-pub(super) fn locate_device<'a>(
-    manifest: &'a Value,
-    ids: &Identities,
-    device: CvDevice,
-) -> Option<ParameterDevice<'a>> {
-    let (track, kind, slot) = match device {
-        CvDevice::Track { id } => {
-            let position = ids.device_position(id)?;
-            (Some(position.track), position.kind, position.index)
+    /// Point one end of a cable's row at this device.
+    fn write(&self, row: &mut Value, [device, chain, slot]: [&str; 3]) {
+        row[device] = json!(self.address.device);
+        if let Some((branch, child)) = self.address.child {
+            row[chain] = json!(branch);
+            row[slot] = json!(child);
+        } else if let Some(row) = row.as_object_mut() {
+            row.remove(chain);
+            row.remove(slot);
         }
-        CvDevice::Master { index, .. } => (None, DeviceKind::Audio, index),
-    };
-    let strip = channel(manifest, track)?;
-    let row = match kind {
-        DeviceKind::Audio => strip["devices"].get(slot)?,
-        _ if strip["type"].as_i64() != Some(1) || !strip["frozenState"].is_null() => return None,
-        DeviceKind::Instrument => strip.get("instrument")?,
-        DeviceKind::Midi => strip["midiEffects"].get(slot)?,
-    };
-    if let CvDevice::Master { kind_id, .. } = device
-        && row["builtinKind"].as_i64() != Some(i64::from(kind_id))
-    {
-        return None;
     }
-    Some(ParameterDevice {
-        track,
-        kind,
-        slot,
-        row,
-    })
+
+    fn target_kind(&self) -> i64 {
+        match self.kind {
+            DeviceKind::Audio => 0,
+            DeviceKind::Instrument => 1,
+            DeviceKind::Midi => 2,
+        }
+    }
 }
 
 pub(super) fn modulator(strip: &Value, id: i32) -> Option<(usize, &Value)> {
@@ -537,12 +493,16 @@ fn links_mut(manifest: &mut Value, track: Option<usize>) -> Result<&mut Vec<Valu
     row.as_array_mut().ok_or(ENDPOINT)
 }
 
+fn endpoints<'a>(edit: &'a Candidate<'_>) -> CvEndpoints<'a> {
+    CvEndpoints::new(&edit.document, &edit.manifest, &edit.ids)
+}
+
 fn live_route(
     edit: &Candidate<'_>,
     route: CvRouteRef,
 ) -> Result<(Option<usize>, CvLinkIdentity), SessionError> {
     let owner = route.owner.track_index(&edit.ids)?;
-    let (identity, _) = read_link(&edit.manifest, &edit.ids, owner, route.index).ok_or(STALE)?;
+    let (identity, _) = endpoints(edit).read_link(owner, route.index).ok_or(STALE)?;
     (identity == route.expected)
         .then_some((owner, identity))
         .ok_or(STALE)
@@ -556,7 +516,8 @@ fn connect(
     plugin_base: Option<f64>,
     replace: Option<(usize, CvLinkIdentity)>,
 ) -> Result<(), SessionError> {
-    let device = locate_device(&edit.manifest, &edit.ids, target.device).ok_or(ENDPOINT)?;
+    let endpoints = endpoints(edit);
+    let device = endpoints.locate(target.device).ok_or(ENDPOINT)?;
     let initial = if device.is_hosted() {
         device
             .parameter(target.parameter, Port::Target, true)
@@ -568,24 +529,27 @@ fn connect(
             ))?
     } else {
         device
-            .value(&edit.document, &edit.manifest, target.parameter)
+            .value(&endpoints, target.device, target.parameter)
             .ok_or(ENDPOINT)?
     };
     let destination = device.track;
-    let (kind, slot) = device.target_address();
     if replace.is_some_and(|(_, link)| link.target == target) {
         return Ok(());
     }
     let manifest = &edit.manifest;
-    let ids = &edit.ids;
-    let routes = (0..ids.0.len()).map(Some).chain([None]).flat_map(|strip| {
-        let count = channel(manifest, strip).map_or(0, |channel| items(&channel["cvLinks"]).len());
-        (0..count).filter_map(move |index| {
-            let (link, _) = read_link(manifest, ids, strip, index)?;
-            (strip != owner || replace.is_none_or(|(old, _)| index != old))
-                .then_some((strip, index, link))
-        })
-    });
+    let routes = (0..edit.ids.0.len())
+        .map(Some)
+        .chain([None])
+        .flat_map(|strip| {
+            let count =
+                channel(manifest, strip).map_or(0, |channel| items(&channel["cvLinks"]).len());
+            let endpoints = &endpoints;
+            (0..count).filter_map(move |index| {
+                let (link, _) = endpoints.read_link(strip, index)?;
+                (strip != owner || replace.is_none_or(|(old, _)| index != old))
+                    .then_some((strip, index, link))
+            })
+        });
     let mut base = initial;
     let mut base_found = false;
     let mut edges = Vec::new();
@@ -612,7 +576,8 @@ fn connect(
         let reaches = |input: CvParameter, output: CvParameter| {
             input == output
                 || (input.device == output.device
-                    && locate_device(manifest, ids, output.device)
+                    && endpoints
+                        .locate(output.device)
                         .and_then(|device| device.output(output.parameter))
                         .is_some_and(|port| port.depends_on(input.parameter)))
         };
@@ -637,33 +602,42 @@ fn connect(
     } else {
         destination.map_or(-2, |track| track as i64)
     };
-    let source_fields = match source {
-        CvSource::Modulator { id } => json!({"source": id}),
+    let mut new = json!({});
+    match source {
+        CvSource::Modulator { id } => new["source"] = json!(id),
         CvSource::Parameter(endpoint) => {
-            let device = locate_device(manifest, ids, endpoint.device).ok_or(ENDPOINT)?;
+            let device = endpoints.locate(endpoint.device).ok_or(ENDPOINT)?;
             if device.track != owner || device.kind != DeviceKind::Audio {
                 return Err(STALE);
             }
             device
                 .parameter(endpoint.parameter, Port::Source, true)
                 .ok_or(ENDPOINT)?;
-            json!({"sourceKind": 1, "sourceDevice": device.slot, "sourceParam": endpoint.parameter})
+            new["sourceKind"] = json!(1);
+            device.write(&mut new, ["sourceDevice", "sourceChain", "sourceSlot"]);
+            new["sourceParam"] = json!(endpoint.parameter);
         }
-    };
-    let links = links_mut(&mut edit.manifest, owner)?;
-    let row = if let Some((index, _)) = replace {
-        &mut links[index]
-    } else {
-        links.push(source_fields);
-        links.last_mut().expect("added CV link")
+    }
+    let kind = device.target_kind();
+    let mut row = match replace {
+        Some((index, _)) => channel(manifest, owner)
+            .and_then(|strip| strip["cvLinks"].get(index))
+            .ok_or(STALE)?
+            .clone(),
+        None => new,
     };
     if kind != 0 || !row["targetKind"].is_null() {
         row["targetKind"] = json!(kind);
     }
     row["targetTrack"] = json!(target_track);
-    row["device"] = json!(slot);
+    device.write(&mut row, ["device", "targetChain", "targetSlot"]);
     row["param"] = json!(target.parameter);
     row["base"] = json!(base);
+    let links = links_mut(&mut edit.manifest, owner)?;
+    match replace {
+        Some((index, _)) => links[index] = row,
+        None => links.push(row),
+    }
     Ok(())
 }
 
@@ -713,8 +687,7 @@ pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<
                     (track, CvSource::Modulator { id: i64::from(id) })
                 }
                 CvRouteSource::Parameter { endpoint } => {
-                    let device = locate_device(&edit.manifest, &edit.ids, endpoint.device)
-                        .ok_or(ENDPOINT)?;
+                    let device = endpoints(edit).locate(endpoint.device).ok_or(ENDPOINT)?;
                     device
                         .parameter(endpoint.parameter, Port::Source, true)
                         .ok_or(ENDPOINT)?;
@@ -760,6 +733,8 @@ pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use ndms_project::ProjectDocument;
+
     use super::*;
     use crate::Command;
     #[test]
@@ -1244,7 +1219,7 @@ mod tests {
 
     #[test]
     fn rack_macros_are_targets_under_the_names_nota_shows() {
-        use ndms_racks::RackState;
+        use ndms_racks::{RackKind, RackState};
         let project = ProjectDocument::new();
         let mut manifest = project.manifest().clone();
         let mut tracks = Vec::new();

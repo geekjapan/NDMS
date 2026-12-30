@@ -21,6 +21,10 @@ pub(super) struct Folders {
     /// The default folder, while the user is asked whether to remove it.
     removing: Option<PathBuf>,
     legacy_overlap: bool,
+    /// Settings shows the folders. It then takes the name field, the question and the drops.
+    pub(super) in_settings: bool,
+    /// Why Settings could not do the last thing asked of it.
+    refusal: Option<String>,
     pub(super) unavailable: BTreeSet<PathBuf>,
 }
 
@@ -76,7 +80,7 @@ pub(super) fn matches(preferences: &Preferences, path: &Path, query: &str) -> bo
 }
 
 impl BrowserState {
-    pub(super) fn approve_folder(&mut self, ctx: &Context, root: &Path) -> Result<(), String> {
+    pub(crate) fn approve_folder(&mut self, ctx: &Context, root: &Path) -> Result<(), String> {
         let tr = &Translation::shared(ctx);
         let root = fs::canonicalize(root)
             .map_err(|error| tr.format("Could not open folder: {0}", &[&error.to_string()]))?;
@@ -99,6 +103,135 @@ impl BrowserState {
         self.rebuild_files();
         self.scan_folder(ctx, root);
         Ok(())
+    }
+
+    /// One folder opens in the browse view. Several are only added, as the ones that Settings
+    /// asks for are.
+    fn add_picked_folders(&mut self, ctx: &Context, folders: Vec<PathBuf>) -> Result<(), String> {
+        match folders.as_slice() {
+            [folder] if !self.folders.in_settings => self.open_picked_folder(ctx, folder),
+            _ => self.folder_action(ctx, Action::Add(folders)),
+        }
+    }
+
+    pub(super) fn folder_request(&mut self, ctx: &Context, request: Request) -> Result<(), String> {
+        let tr = &Translation::shared(ctx);
+        match request {
+            Request::ChooseFolder => {
+                let mut dialog = crate::chooser::FileDialog::new()
+                    .set_title(tr.text("Choose a sample folder to add and index"));
+                if let Some(folder) = self.sample_picker_directory() {
+                    dialog = dialog.set_directory(folder);
+                }
+                dialog
+                    .pick_folders()
+                    .map_or(Ok(()), |folders| self.add_picked_folders(ctx, folders))
+            }
+            Request::ChooseProjectsFolder => {
+                let mut dialog = crate::chooser::FileDialog::new()
+                    .set_title(tr.text("Choose a projects folder"));
+                if let Some(folder) = self.project_picker_directory() {
+                    dialog = dialog.set_directory(folder);
+                }
+                dialog
+                    .pick_folder()
+                    .map_or(Ok(()), |folder| self.set_projects_folder(&folder))
+            }
+            Request::UseDefaultSamplesFolder => self.use_default_samples_folder(ctx),
+            Request::UseDefaultProjectsFolder => self.use_default_projects_folder(),
+            Request::Folder(action) => self.folder_action(ctx, action),
+            _ => Ok(()),
+        }
+    }
+
+    /// Settings opened or left the page that holds the folders.
+    pub(crate) fn set_folders_in_settings(&mut self, shown: bool) {
+        if self.folders.in_settings != shown {
+            self.folders.in_settings = shown;
+            self.folders.rename = None;
+            self.folders.removing = None;
+            self.folders.refusal = None;
+        }
+    }
+
+    /// The sample folders and the projects folder in Settings (PreferencesWindow.cs 880-890).
+    /// It works without a project, and each change is saved at once.
+    pub(crate) fn show_library_folders(&mut self, ui: &mut Ui) {
+        let tr = &Translation::shared(ui.ctx());
+        let list = ui
+            .scope(|ui| self.show_folder_settings(ui, true))
+            .response
+            .rect;
+        if let Some(refusal) = &self.folders.refusal {
+            ui.colored_label(theme::color(theme::DANGER), refusal);
+        }
+        ui.label(theme::secondary(tr.text(
+            "The browser's Files tab shows every folder here. Downloaded sample packs go into the default folder. Removing a folder only takes it out of the browser — nothing on disk changes.",
+        )));
+        ui.separator();
+        ui.label(theme::strong(tr.text("Content folders"), 15.0));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr.text("Projects"));
+            let choose = theme::quiet_button(tr.text("Choose…"));
+            if ui.add(choose).clicked() {
+                self.requests.push(Request::ChooseProjectsFolder);
+            }
+            let custom = self.preferences.projects_folder.is_some();
+            ui.label(theme::secondary(tr.text(if custom {
+                "custom"
+            } else {
+                "default"
+            })));
+        });
+        if let Some(path) = self.projects_location() {
+            let path = path.display().to_string();
+            ui.add(egui::Label::new(theme::secondary(&path)).truncate())
+                .on_hover_text(path);
+        }
+
+        let dropped: Vec<_> = ui.input(|input| {
+            let over = input
+                .pointer
+                .hover_pos()
+                .is_some_and(|at| list.contains(at));
+            let files = input.raw.dropped_files.iter().filter(|_| over);
+            files
+                .filter_map(|file| file.path.clone())
+                .filter(|path| path.is_dir())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.requests.push(Request::Folder(Action::Add(dropped)));
+        }
+        self.confirm_removal(ui.ctx());
+        let (requests, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.requests)
+            .into_iter()
+            .partition(|request| {
+                matches!(
+                    request,
+                    Request::ChooseFolder
+                        | Request::ChooseProjectsFolder
+                        | Request::UseDefaultSamplesFolder
+                        | Request::Folder(_)
+                )
+            });
+        self.requests = others;
+        if requests.is_empty() && !self.dirty {
+            return;
+        }
+        self.notice = None;
+        self.folders.refusal = None;
+        for request in requests {
+            if let Err(error) = self.folder_request(ui.ctx(), request) {
+                self.notice = Some(Err(error));
+            }
+        }
+        // A failure to save is the one to show.
+        let _ = self.save_changes();
+        if let Some(Err(error)) = &self.notice {
+            self.folders.refusal = Some(error.clone());
+        }
+        ui.ctx().request_repaint();
     }
 
     pub(super) fn open_picked_folder(
@@ -244,7 +377,9 @@ impl BrowserState {
                     draft,
                     focus: true,
                 });
-                self.select_tab(Tab::Settings);
+                if !self.folders.in_settings {
+                    self.select_tab(Tab::Settings);
+                }
             }
             Action::SetDefault(root) if self.preferences.roots.contains(&root) => {
                 if !root.is_dir() || !root.canonicalize().is_ok_and(|path| path == root) {
@@ -345,7 +480,7 @@ impl BrowserState {
         }
     }
 
-    pub(super) fn show_folder_settings(&mut self, ui: &mut Ui) {
+    pub(super) fn show_folder_settings(&mut self, ui: &mut Ui, in_settings: bool) {
         let tr = &Translation::shared(ui.ctx());
         ui.label(theme::strong(tr.text("Sample folders"), 15.0));
         ui.horizontal_wrapped(|ui| {
@@ -367,12 +502,13 @@ impl BrowserState {
             {
                 self.requests.push(Request::UseDefaultSamplesFolder);
             }
-            if ui
-                .add_enabled(
-                    self.roots().next().is_some(),
-                    theme::quiet_button(tr.text("Rescan")),
-                )
-                .clicked()
+            if !in_settings
+                && ui
+                    .add_enabled(
+                        self.roots().next().is_some(),
+                        theme::quiet_button(tr.text("Rescan")),
+                    )
+                    .clicked()
             {
                 self.requests.push(Request::Refresh);
             }
@@ -387,7 +523,9 @@ impl BrowserState {
         if self.folders.legacy_overlap {
             ui.label(theme::secondary(tr.text("Existing sample folders overlap. To resolve the overlap, remove a redundant registration. Files stay on disk.")));
         }
-        if let Some(mut rename) = self.folders.rename.take() {
+        if in_settings == self.folders.in_settings
+            && let Some(mut rename) = self.folders.rename.take()
+        {
             let title = ui.label(tr.text("Folder display name"));
             let edit = theme::text_edit(
                 ui,

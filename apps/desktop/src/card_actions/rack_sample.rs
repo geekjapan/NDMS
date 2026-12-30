@@ -3,54 +3,61 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Context, Ui};
-use ndms_session::{EditPreview, PreparedSampleAssignment, PreparedSampleTarget, Stamp};
+use ndms_project::PreparedAudio;
+use ndms_session::{PadName, PadSample, PreparedSampleTarget, Stamp};
 
-use super::{Completed, Desktop, decode_sample, load_sample};
-use crate::browser::{AUDIO_EXTENSIONS, BrowserAudio, ClipSample};
+use super::{Completed, Desktop, decode_sample_within};
+use crate::browser::{self, AudioDrop, BrowserAudio, ClipSample, kit_samples};
 use crate::theme;
 
 const REQUEST: &str = "rack-browser-sample";
+/// All the files of one drop share this many frames.
+const MAX_FRAMES: usize = 2 * PreparedAudio::MAX_VERIFIED_FRAMES;
 
 #[derive(Clone)]
 pub(super) struct RackSample {
     stamp: Stamp,
     target: PreparedSampleTarget,
-    files: Vec<PathBuf>,
+    files: Vec<(u8, PathBuf)>,
 }
 
-/// Takes a sample dragged from the Browser, or up to `pads` files from the system: the first
-/// for this pad and one for each pad after it.
+/// Take a sample released on the pad. Several files fill this pad and the ones after it, up to
+/// the last of its bank (RackCardView.Drum.cs:301-313). Returns the last pad to be filled.
 pub(crate) fn drop_on(
     ui: &Ui,
     rect: egui::Rect,
     stamp: Stamp,
     target: PreparedSampleTarget,
-    pads: usize,
-) {
-    if !ui.is_enabled() {
-        return;
-    }
-    let files = if let Some(mut files) = external_files(ui, rect) {
-        files.truncate(pads);
-        files
-    } else if !ui.rect_contains_pointer(rect) {
-        return;
-    } else if let Some(file) = egui::DragAndDrop::payload::<BrowserAudio>(ui.ctx()) {
-        ui.painter().rect_stroke(
-            rect,
-            2.0,
-            egui::Stroke::new(1.5, theme::color(theme::AMBER)),
-            egui::StrokeKind::Inside,
-        );
-        if !ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary)) {
-            return;
+    note: u8,
+) -> Option<u8> {
+    let paths = match browser::take_arrangement_audio_drop(ui, rect, rect) {
+        Some((AudioDrop::Library(path) | AudioDrop::File(path), _)) => vec![path],
+        Some((AudioDrop::Files(paths), _)) => paths,
+        Some((AudioDrop::Factory(source), _)) => {
+            kit_samples::Drop { source, target }.enqueue(ui.ctx());
+            return Some(note);
         }
-        egui::DragAndDrop::clear_payload(ui.ctx());
-        vec![file.0.clone()]
-    } else {
-        ClipSample::drop_on(ui, rect, target);
-        return;
+        Some((AudioDrop::Clip(_), _)) | None => {
+            ClipSample::drop_on(ui, rect, target);
+            let hovered = egui::DragAndDrop::has_payload_of_type::<BrowserAudio>(ui.ctx())
+                || ui.input(|input| {
+                    let mut files = input.raw.hovered_files.iter();
+                    files.any(|file| file.path.as_deref().is_some_and(browser::supported))
+                });
+            if ui.is_enabled() && ui.rect_contains_pointer(rect) && hovered {
+                ui.painter().rect_stroke(
+                    rect,
+                    2.0,
+                    egui::Stroke::new(1.5, theme::color(theme::AMBER)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            return None;
+        }
     };
+    let bank_end = note + 15 - (note - 36) % 16;
+    let files: Vec<_> = (note..=bank_end).zip(paths).collect();
+    let last = files.last()?.0;
     let request = RackSample {
         stamp,
         target,
@@ -58,39 +65,42 @@ pub(crate) fn drop_on(
     };
     ui.data_mut(|data| data.insert_temp(REQUEST.into(), Some(request)));
     ui.ctx().request_repaint();
-}
-
-fn external_files(ui: &Ui, rect: egui::Rect) -> Option<Vec<PathBuf>> {
-    let audio = |file: &egui::DroppedFile| file.path.as_deref().is_some_and(is_audio);
-    if !ui.input(|input| input.raw.dropped_files.iter().any(audio)) {
-        return None;
-    }
-    let point = crate::midi_drop::external_drop_position(ui)?;
-    if !ui.clip_rect().intersect(rect).contains(point)
-        || ui.ctx().layer_id_at(point) != Some(ui.layer_id())
-    {
-        return None;
-    }
-    Some(ui.input_mut(|input| {
-        let files = &mut input.raw.dropped_files;
-        files
-            .extract_if(.., |file| audio(file))
-            .filter_map(|file| file.path)
-            .collect()
-    }))
-}
-
-fn is_audio(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| {
-        AUDIO_EXTENSIONS
-            .iter()
-            .any(|kind| extension.eq_ignore_ascii_case(kind))
-    })
+    Some(last)
 }
 
 impl RackSample {
     pub(super) fn take(ctx: &Context) -> Option<Self> {
         ctx.data_mut(|data| data.remove_temp::<Option<Self>>(REQUEST.into()).flatten())
+    }
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Decode what can be read. A file that cannot leaves its pad as it was.
+fn decode(files: &[(u8, PathBuf)]) -> Result<Vec<PadSample>, String> {
+    let mut remaining = MAX_FRAMES;
+    let mut samples = Vec::with_capacity(files.len());
+    let mut failure = None;
+    for (note, path) in files {
+        match decode_sample_within(path, remaining.min(PreparedAudio::MAX_VERIFIED_FRAMES)) {
+            Ok(audio) => {
+                remaining = remaining.saturating_sub(audio.audio().frames.len());
+                samples.push(PadSample {
+                    note: *note,
+                    name: PadName::LocalFile(stem(path)),
+                    audio,
+                });
+            }
+            Err(error) => failure = failure.or(Some(error)),
+        }
+    }
+    match failure {
+        Some(error) if samples.is_empty() => Err(error),
+        _ => Ok(samples),
     }
 }
 
@@ -112,14 +122,22 @@ impl Desktop {
             .as_ref()
             .ok_or("The project has closed.")?
             .session;
+        let label = drop.target.sample_label();
         let assignment = session
-            .prepare_sample_assignment(drop.stamp, drop.target, 60, "Sample 1")
+            .prepare_sample_assignment(drop.stamp, drop.target, 60, &label)
             .map_err(|error| error.to_string())?;
         self.start_card_job(ctx, false, move || {
-            let (label, edit) = match drop.files.as_slice() {
-                [file] => ("rack sample", load_sample(assignment, file)?),
-                files => load_pads(assignment, files)?,
+            let samples = decode(&drop.files)?;
+            let label = if samples.len() < drop.files.len() {
+                "pads; some files could not be read"
+            } else if drop.files.len() > 1 {
+                "pads"
+            } else {
+                "rack sample"
             };
+            let edit = assignment
+                .prepare_named_pads(samples)
+                .map_err(|error| error.to_string())?;
             Ok(Completed::Edit {
                 expected: drop.stamp,
                 applied_to: None,
@@ -130,28 +148,4 @@ impl Desktop {
         self.status("Preparing the rack sample…");
         Ok(())
     }
-}
-
-/// A file that cannot be read leaves its pad as it was.
-fn load_pads(
-    assignment: PreparedSampleAssignment,
-    files: &[PathBuf],
-) -> Result<(&'static str, EditPreview), String> {
-    let mut assets = Vec::with_capacity(files.len());
-    let mut failure = None;
-    for (above, file) in (0..).zip(files) {
-        match decode_sample(file) {
-            Ok(asset) => assets.push((above, asset)),
-            Err(error) => failure = Some(error),
-        }
-    }
-    let label = match failure {
-        Some(error) if assets.is_empty() => return Err(error),
-        Some(_) => "pads; some files could not be read",
-        None => "pads",
-    };
-    assignment
-        .prepare_pads(assets)
-        .map(|(edit, _)| (label, edit))
-        .map_err(|error| error.to_string())
 }

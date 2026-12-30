@@ -36,6 +36,10 @@ pub(crate) struct PackPreset {
 }
 
 impl PackPreset {
+    pub(crate) fn pack(&self) -> &str {
+        &self.pack
+    }
+
     /// The name in the list of a Mosaic card.
     pub(crate) fn label(&self) -> String {
         format!("{} / {}", self.pack, self.name)
@@ -247,9 +251,14 @@ impl super::BrowserState {
         self.devices.packs.rescan();
     }
 
-    /// The presets under Packs, for the list of a Mosaic card.
+    /// The presets under Packs, after looking for new ones.
     pub(crate) fn pack_presets(&mut self, ctx: &Context) -> &[Arc<PackPreset>] {
         self.update_packs(ctx);
+        self.listed_packs()
+    }
+
+    /// The presets under Packs that the last look found.
+    pub(crate) fn listed_packs(&self) -> &[Arc<PackPreset>] {
         &self.devices.packs.presets
     }
 }

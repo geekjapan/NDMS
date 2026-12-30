@@ -3002,7 +3002,7 @@ impl Engine {
         let position = ClockPosition::at_beat(&self.tempo, beat, self.rate)?;
         crate::recording::seek_audio(self, beat)?;
         crate::transport::cancel_device_count_in(self);
-        crate::recording::routed::clear_presses(&mut self.recording, true);
+        crate::recording::routed::jump(self, beat);
         self.retain_published_transport();
         self.move_playhead(position);
         self.stop_anchor = self.position;

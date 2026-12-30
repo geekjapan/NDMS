@@ -524,6 +524,58 @@ fn f1946_grid_menu_shows_the_saved_binding_and_checks_the_actual_setting() {
     );
 }
 
+/// MainWindow.axaml.cs:149-156 and MainWindow.MenuButton.cs:118-119.
+#[test]
+fn f1941_full_screen_starts_with_the_transport_or_the_menu_bar_that_is_shown() {
+    let mut ui = Harness::new();
+    let show = |ui: &mut Harness, fullscreen| {
+        let mut input = RawInput::default();
+        let root = input.viewports.entry(ViewportId::ROOT).or_default();
+        root.fullscreen = Some(fullscreen);
+        ui.run(input)
+    };
+    let windowed = show(&mut ui, false);
+    assert!(labeled(&windowed, "Recording…").is_some());
+    assert!(node_rect(&windowed, "Menu").top() > 55.0);
+
+    show(&mut ui, true);
+    let full = show(&mut ui, true);
+    for gone in [
+        "Recording…",
+        "Assistant",
+        "Scripts",
+        "Audio output and MIDI ports",
+    ] {
+        assert!(labeled(&full, gone).is_none(), "{gone}");
+    }
+    assert!(node_rect(&full, "Menu").bottom() < 50.0);
+
+    // The recording window opens from the transport, so it has to be drawn without the bar.
+    ui.app.recording.reveal();
+    show(&mut ui, true);
+    let full = show(&mut ui, true);
+    assert!(labeled(&full, "Recording").is_some());
+
+    ui.app.settings.current.show_menu_bar = true;
+    show(&mut ui, true);
+    let full = show(&mut ui, true);
+    let file = node_rect(&full, "File");
+    assert!(file.bottom() < 40.0, "{file:?}");
+    assert!(labeled(&full, "Recording…").is_none());
+
+    ui.app.settings.current.show_menu_bar = false;
+    show(&mut ui, false);
+    let windowed = show(&mut ui, false);
+    assert!(labeled(&windowed, "Recording…").is_some());
+    assert!(node_rect(&windowed, "Menu").top() > 55.0);
+
+    // The start screen has no transport, so its bar stays.
+    ui.app.show_welcome = true;
+    show(&mut ui, true);
+    let welcome = show(&mut ui, true);
+    assert!(labeled(&welcome, "Open…").is_some());
+}
+
 #[test]
 fn f1946_the_edit_menu_lists_every_command_in_every_view() {
     for (view, maximized) in [

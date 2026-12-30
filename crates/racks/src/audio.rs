@@ -556,7 +556,7 @@ impl AudioRack {
                 active,
                 // Audio Select keeps the legacy velocity-zone slots in v9+ blobs.
                 zone: chain.velocity.map(|edge| edge as f32 / 127.),
-                call_latency: [chain_latency; 2],
+                call_latency: [aligned; 2],
                 delay: Compensation::default(),
             });
         }
@@ -862,7 +862,9 @@ impl AudioRack {
     /// Start a call of the engine, once its lanes are set.
     pub fn begin_call(&mut self) {
         for chain in &mut self.chains {
-            chain.call_latency = [chain.playing_latency(); 2];
+            if self.compensated {
+                chain.call_latency = [chain.playing_latency(); 2];
+            }
             for device in &mut chain.devices {
                 if let AudioChild::Effect(effect) = device {
                     effect.begin_call();
@@ -964,7 +966,8 @@ impl AudioRack {
 
     /// Tell the rack the value that a lane leaves on a control at the end of this call.
     pub fn end_call_with(&mut self, chain: usize, slot: usize, parameter: u32, value: f32) {
-        if let Some(chain) = self.chains.get_mut(chain)
+        if self.compensated
+            && let Some(chain) = self.chains.get_mut(chain)
             && let Some(AudioChild::Effect(effect)) = chain.devices.get_mut(slot)
         {
             let latency = effect.latency_frames_with(parameter, value);

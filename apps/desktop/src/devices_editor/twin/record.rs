@@ -76,9 +76,9 @@ pub(super) fn show(
             input.is_some() || rec.is_some(),
             egui::Button::selectable(rec.is_some(), loc("Record")),
         )
-        .on_hover_text(
+        .on_hover_text(loc(
             "Play a chord, then release every key to advance. Arm this track for live MIDI.",
-        )
+        ))
         .clicked()
     {
         rec = if rec.is_some() {
@@ -101,14 +101,14 @@ pub(super) fn show(
                 rec.down = 0;
                 rec.notes.clear();
                 rec.velocity = 0;
-                ui.label("Incomplete chord discarded");
+                ui.label(loc("Incomplete chord discarded"));
             }
             _ => {}
         }
     }
     if ui
         .button("Skip")
-        .on_hover_text("Record a rest and advance")
+        .on_hover_text(loc("Record a rest and advance"))
         .clicked()
     {
         controls.edit(TwinEdit::Sequence {

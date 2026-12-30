@@ -133,6 +133,39 @@ fn multitrack_preserves_ppq_channels_fifo_and_discrete_controls() {
     }));
 }
 
+/// A take records the same values: `a_physical_wheel_reaches_both_ends_of_its_recorded_range`.
+#[test]
+fn an_imported_wheel_plays_like_a_recorded_one_after_saving() {
+    // The wheel's top, a quarter down, the centre and the bottom, a beat apart.
+    let track: &[u8] = &[
+        0, 0x90, 60, 90, 0, 0xe0, 127, 127, 0x83, 0x60, 0xe0, 0, 32, 0x83, 0x60, 0xe0, 0, 64, 0x83,
+        0x60, 0xe0, 0, 0, 0x83, 0x60, 0x80, 60, 0, 0, 0xff, 0x2f, 0,
+    ];
+    let (dir, path) = write(&midi(0, 480, &[track]));
+    let bundle = dir.path().join("wheel.nota");
+    std::fs::create_dir(&bundle).unwrap();
+    let manifest = serde_json::to_vec(import_smf(&path).unwrap().manifest()).unwrap();
+    std::fs::write(bundle.join("project.json"), manifest).unwrap();
+    let document = ProjectDocument::open(&bundle).unwrap();
+    let map = TempoMap::from_manifest(document.manifest()).unwrap();
+    let timeline = MidiTimeline::prepare(&document, &map, 48_000).unwrap();
+    let mut wheel = Vec::new();
+    timeline.arrangement_events(0, 95_000, |event| {
+        if let MidiEventKind::Controller {
+            controller: 128,
+            value,
+            ..
+        } = event.kind.with_normalized_controller()
+        {
+            wheel.push((event.frame_offset, value));
+        }
+    });
+    // MpeInput.cpp:39 decodes the wheel over 8191 steps, so both ends reach 1.
+    let quarter = -4096.0 / 8191.0;
+    let expected = [(0, 1.0), (24_000, quarter), (48_000, 0.0), (72_000, -1.0)];
+    assert_eq!(wheel, expected);
+}
+
 /// MidiFileReader.cs:53 reads a file of any length.
 #[test]
 fn f0686_a_long_file_keeps_every_note() {

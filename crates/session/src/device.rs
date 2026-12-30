@@ -50,11 +50,18 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             }
         }
         AppendMasterBuiltinEffect { kind, preset } => {
-            let mut row = master_row(*kind)?;
-            if let Some((patch, tag)) = preset {
-                preset::apply_master(edit, *kind, &mut row, patch, tag)?;
+            let target = preset::PresetTarget::Append(TrackId::MASTER);
+            match preset {
+                Some((patch, tag)) if patch.builtin_kind == *kind => {
+                    preset::apply(edit, target, patch, Some(tag))?;
+                }
+                Some(_) => {
+                    return Err(SessionError::InvalidEdit("device preset is unavailable"));
+                }
+                None => {
+                    preset::append(edit, TrackId::MASTER, DeviceKind::Audio, *kind)?;
+                }
             }
-            append_master(edit, row)?;
         }
         PlaceMasterEffect { index } => {
             let last = edit.ids.master_audio_devices_mut().last().copied();
@@ -141,6 +148,19 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                     transfer::Policy::Strict
                 },
             )?;
+        }
+        TransferApprovedDevice {
+            source,
+            kind,
+            slot,
+            track,
+            index,
+            copy,
+            approved,
+        } => {
+            let device = transfer::device_at(edit, *source, *kind, *slot)?;
+            let approved = |plugin, kind| approved.contains(&(plugin, kind));
+            transfer::transfer_approved(edit, device, *track, *index, *copy, &approved)?;
         }
         RemoveDevice { device } => {
             let location = Location::resolve(&edit.ids, *device)?;
@@ -483,7 +503,6 @@ pub(crate) fn append_master(
     insert_master(edit, index, row)?;
     Ok(Location::Master(index))
 }
-
 /// Master inserts have stable identities but no row in the track array.
 #[derive(Clone, Copy)]
 pub(crate) enum Location {
@@ -835,11 +854,12 @@ pub(crate) fn insert(
     Ok(())
 }
 
+const CUSTOM_MASTER: SessionError =
+    SessionError::InvalidEdit("Custom Master devices require source review");
+
 fn master_row(builtin_kind: i32) -> Result<Value, SessionError> {
     if builtin_kind == 28 {
-        return Err(SessionError::InvalidEdit(
-            "Custom Master devices require source review",
-        ));
+        return Err(CUSTOM_MASTER);
     }
     effect_row(DeviceKind::Audio, builtin_kind)
 }
@@ -1616,6 +1636,8 @@ pub(super) fn validate_sidechain_capacity(
     Ok(())
 }
 
+/// A key needs only a part that exists. A frozen track and a bypassed instrument keep theirs,
+/// which are silent until they play again (Nota EngineDeviceSidechain.cpp:51-61).
 pub(super) fn validate_sidechain_part(
     edit: &Candidate<'_>,
     source: Option<usize>,
@@ -1625,15 +1647,9 @@ pub(super) fn validate_sidechain_part(
     let track = &edit.manifest["tracks"][source];
     let instrument = &track["instrument"];
     if track["type"].as_u64() != Some(1)
-        || track["frozenState"]
-            .as_str()
-            .is_some_and(|state| !state.is_empty())
         || (!instrument["pluginId"].is_null() && instrument["pluginId"] != "")
-        || instrument["bypassed"].as_bool() == Some(true)
     {
-        return Err(SessionError::InvalidEdit(
-            "source has no playable instrument parts",
-        ));
+        return Err(SessionError::InvalidEdit("source has no instrument parts"));
     }
     let part = usize::from(part);
     let present = match instrument["kind"].as_i64() {

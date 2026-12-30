@@ -1046,7 +1046,13 @@ fn stage_other_edit<'js>(
             &serde_json::json!({"trackId":track,"pads":pads,"warning":""}),
         )?);
     }
-    if matches!(edit, Edit::AddPluginParamAutomation { .. }) {
+    if matches!(edit, Edit::AddPluginParamAutomation { .. })
+        || state
+            .plugin_catalog
+            .automation
+            .as_ref()
+            .is_some_and(|grant| grant.covers(&state.project, &edit))
+    {
         if !state.local_run
             || !matches!(
                 state.access(),
@@ -1072,6 +1078,17 @@ fn stage_other_edit<'js>(
             }
             None => ctx.json_parse("-1"),
         };
+    }
+    if (edit.maps_plugin(&mut state.project)
+        || edit.regroups_plugin(&state.project)
+        || edit.transfers_plugin(&state.project))
+        && (!state.local_run
+            || !matches!(
+                state.declaration.as_ref().map(|tool| tool.can),
+                Some(ToolAccess::Change | ToolAccess::Destroy)
+            ))
+    {
+        return Err(state.reject(&ctx, "plug-in edits require a local change tool run"));
     }
     if let Some(action) = crate::plugin_edits::Action::from_edit(&edit) {
         if !state.local_run
@@ -3390,7 +3407,7 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     }
     if name == "consolidate_clips" {
         tool["description"] =
-            "Consolidate MIDI clips, including loops and controller curves, within a beat range. Keep the parts outside it."
+            "Consolidate the MIDI and audio clips of each track within a beat range into one clip per track. Keep the parts outside it. Audio tracks need a local tool run, which renders the new recording."
                 .into();
     }
     if name == "get_rhythm" {
@@ -3456,6 +3473,12 @@ fn execute<'js>(
                 .map_err(|reason| Exception::throw_type(ctx, reason))?;
         state.arrangement = request.arrangement;
         state.project = request.project;
+        let Staging {
+            plugin_catalog,
+            project,
+            ..
+        } = &mut *state;
+        plugin_catalog.mark_rack_plugins(project);
         state.new_track_ids = request.new_track_ids.map(Vec::into_iter);
         state.sample_catalog = sample_catalog(ctx, &mut state)?;
     }

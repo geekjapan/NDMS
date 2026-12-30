@@ -104,6 +104,11 @@ impl RackReadback {
         self.0.voices.get(chain)?.lfo_playback(part, lfo)
     }
 
+    /// The pitch and mod wheels, for an instrument that keeps them out of its scope.
+    pub fn wheels(&self, chain: usize) -> Option<[f32; 2]> {
+        self.0.voices.get(chain)?.wheels()
+    }
+
     /// The notes a Twin on the chain gets, for its step record.
     pub fn twin_input(&self, chain: usize) -> Option<&Arc<ndms_instruments::TwinInput>> {
         self.0.voices.get(chain)?.twin_input()

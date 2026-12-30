@@ -67,10 +67,14 @@ impl Links {
 
     pub(crate) fn transfer_effect(
         &mut self,
-        device: DeviceId,
+        device: Option<DeviceId>,
         copy: bool,
     ) -> Result<bool, &'static str> {
         let links = self.current()?;
+        // A device that this run placed has no links.
+        let Some(device) = device else {
+            return Ok(false);
+        };
         Ok(if copy {
             links
                 .iter()

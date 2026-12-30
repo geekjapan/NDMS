@@ -255,6 +255,51 @@ fn preview_uses_real_voices_and_reports_only_processed_controllers() {
 }
 
 #[test]
+fn a_mod_wheel_moved_by_hand_is_handed_over_once_and_a_clip_does_not_move_it() {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [
+                {"type": 1, "instrument": {"kind": 7}, "midiClips": [{
+                    "startBeat": 0, "lengthBeats": 4, "notes": [],
+                    "controllers": [{"ctl": 1, "beats": [0.0], "values": [0.25]}]
+                }]},
+                {"type": 1, "instrument": {"kind": 7}}
+            ]
+        }))
+        .unwrap();
+    let mut renderer = Renderer::prepare(&project, 48_000).unwrap();
+    let receipts = renderer.controller_receipts().unwrap();
+    let mut audio = [[0.0; 2]; 512];
+    renderer.process(&mut audio);
+    assert_eq!(receipts.take_mod_wheel(0), None);
+
+    let wheel = |track, value| {
+        LiveMidiEvent::addressed_controller(ndms_engine::MidiWireEvent {
+            frame_offset: 0,
+            track,
+            role: 0,
+            channel: 0,
+            kind: MidiEventKind::ControlChange {
+                controller: 1,
+                value,
+            },
+        })
+    };
+    renderer
+        .queue_live_midi(&[wheel(1, 12), wheel(1, 90)])
+        .unwrap();
+    assert_eq!(receipts.take_mod_wheel(1), None);
+    renderer.process(&mut audio);
+    // A seek ends what the hands hold, not where they left the wheel.
+    renderer.seek(0);
+    assert_eq!(receipts.take_mod_wheel(1), Some(90.0 / 127.0));
+    assert_eq!(receipts.take_mod_wheel(1), None);
+    assert_eq!(receipts.take_mod_wheel(0), None);
+    assert_eq!(receipts.take_mod_wheel(2), None);
+}
+
+#[test]
 fn invalid_batches_are_atomic_and_capacity_is_bounded() {
     let mut renderer = renderer();
     let control = event(

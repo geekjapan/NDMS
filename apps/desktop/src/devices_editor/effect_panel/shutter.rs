@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Pos2, Rect, Shape, Stroke, Ui};
-use ndms_session::{AutomationLaneKey, Command, Stamp, TrackId};
+use ndms_session::{Command, Stamp};
 
 mod graphs;
 
@@ -24,7 +24,7 @@ const FILTER: usize = 13;
 const PEAK_HOLD: usize = 14;
 const EXTERNAL: usize = 15;
 
-use super::{super::parameters::lane_owner, Panel, tabs};
+use super::{Panel, tabs};
 use crate::theme::role;
 
 const TARGET: usize = 16;
@@ -90,9 +90,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, modular_small: Option<boo
         });
     }
 
-    let controls = Controls {
-        track: panel.owner(),
-    };
+    let controls = Controls;
 
     if small {
         graphs::signal(ui, panel, 86.0);
@@ -167,9 +165,7 @@ fn controls_row(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
     }
 }
 
-struct Controls {
-    track: Option<TrackId>,
-}
+struct Controls;
 
 impl Controls {
     fn mode(&self, ui: &mut Ui, panel: &mut Panel<'_>) {
@@ -295,7 +291,7 @@ impl Controls {
             let label = ui.add(egui::Label::new(title).truncate());
             let response = response.labelled_by(label.id);
             let response = if index == FLOOR {
-                response.on_hover_text("−120 dB represents silence")
+                response.on_hover_text(crate::settings::loc("−120 dB represents silence"))
             } else {
                 response
             };
@@ -316,22 +312,9 @@ impl Controls {
     }
 
     fn automation(&self, ui: &Ui, panel: &Panel<'_>, index: usize, response: &egui::Response) {
-        super::super::parameters::cv_control(ui, response, index);
-        if let Some(track) = self.track {
-            let (track, target) = lane_owner(track, panel.card, index);
-            crate::control_automation::Control {
-                session: panel.session,
-                track,
-                key: AutomationLaneKey(2, panel.card.slot as i64, index as i64),
-                target,
-                reset: Command::SetDeviceParameter {
-                    device: panel.card.id,
-                    index,
-                    value: f64::from(panel.info[index].default),
-                },
-            }
-            .show(ui, response);
-        }
+        use super::super::parameters::{cv_control, show_effect_automation};
+        cv_control(ui, response, index);
+        show_effect_automation(ui, response, panel.session, panel.card, index, None);
     }
 
     fn key(&self, ui: &mut Ui, panel: &mut Panel<'_>) {
@@ -538,7 +521,7 @@ fn pattern_controls(
     let clipboard_id = egui::Id::new(("shutter-pattern-clipboard", panel.stamp.generation));
     controls_row(ui, |ui| {
         let mut selected = None;
-        let shape_label = ui.label("Pattern shape");
+        let shape_label = ui.label(crate::settings::loc("Pattern shape"));
         egui::ComboBox::from_id_salt("pattern-shapes")
             .width(ui.available_width().min(86.0))
             .truncate()
@@ -565,7 +548,7 @@ fn pattern_controls(
         }
         if ui
             .button("Dice")
-            .on_hover_text("Randomize using Complexity")
+            .on_hover_text(crate::settings::loc("Randomize using Complexity"))
             .clicked()
         {
             use std::hash::{BuildHasher, RandomState};

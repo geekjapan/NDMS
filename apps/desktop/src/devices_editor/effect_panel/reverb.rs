@@ -120,7 +120,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 c.dial(ui, panel, 13, ("Out dB", "db"), Scale::ReverbOut, 1);
             });
             if panel.value(19) >= 0.5 {
-                ui.weak("Wet only · Dry and Dry/wet bypassed");
+                ui.weak(loc("Wet only · Dry and Dry/wet bypassed"));
             }
         },
     );

@@ -7,7 +7,7 @@ pub use ndms_racks::{
     Chain, Child, Payload, RackKind, RackState,
     grouping::{
         DRUM_BASE, Family as GroupFamily, GroupPlan, MIDI_BASE, can_group_instrument,
-        group_chain_name,
+        group_chain_name, group_effect_name,
         paths::{Address as RackAddress, automation_address, set_automation_address},
         plan_runs, remap_group, remap_ungroup,
     },
@@ -102,6 +102,49 @@ impl From<&RackState> for RackLayout {
             chains: rack.chains.iter().map(ChainLayout::from).collect(),
         }
     }
+}
+
+impl RackLayout {
+    /// Replace the names that a file on this device gave to a chain. MCP and scripts read
+    /// the numbered label instead.
+    pub fn hide_local_names(&mut self, manifest: &serde_json::Value) {
+        for chain in &mut self.chains {
+            if let Some(label) = shared_label(manifest, &chain.name, chain.trigger) {
+                chain.name = label;
+            }
+            if let Some(nested) = &mut chain.nested_drum {
+                nested.hide_local_names(manifest);
+            }
+        }
+    }
+}
+
+/// The same for a rack that leaves the song, as a preset does.
+pub(crate) fn share_names(rack: &mut RackState, manifest: &serde_json::Value) {
+    for chain in &mut rack.chains {
+        if let Some(label) = shared_label(manifest, &chain.name, chain.trigger) {
+            chain.name = label;
+        }
+        if let Payload::Rack(nested) = &mut chain.instrument.payload {
+            share_names(nested, manifest);
+        }
+    }
+}
+
+/// The label that stands in for a chain name taken from a file on this device.
+pub fn shared_label(manifest: &serde_json::Value, name: &str, trigger: i32) -> Option<String> {
+    ndms_project::is_local_name(manifest, name).then(|| sample_label(trigger))
+}
+
+/// Pads count from the first one, so that two pads read apart.
+pub fn sample_label(trigger: i32) -> String {
+    const FIRST_PAD: i32 = 36;
+    let ordinal = if (FIRST_PAD..128).contains(&trigger) {
+        trigger - FIRST_PAD + 1
+    } else {
+        1
+    };
+    format!("Sample {ordinal}")
 }
 
 impl From<&Chain> for ChainLayout {

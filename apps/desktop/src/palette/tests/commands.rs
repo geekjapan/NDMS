@@ -843,3 +843,197 @@ fn f2154_palette_bounce_uses_the_selected_audio_destination_and_undo_redo() {
     app.dispatch(Action::Redo, &ctx);
     assert_eq!(manifest(&app), after);
 }
+
+fn slot_project(ctx: &Context) -> Desktop {
+    let mut app = desktop(ctx);
+    let notes = json!([
+        {"pitch": 61, "start": 0.2, "length": 1, "velocity": 0.8},
+        {"pitch": 64, "start": 2.3, "length": 0.5, "velocity": 0.6}
+    ]);
+    let document = ndms_project::ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "sceneCount": 3,
+            "tracks": [{
+                "type": 1,
+                "name": "Synthetic keys",
+                "midiClips": [{"startBeat": 0, "lengthBeats": 4, "notes": notes}],
+                "sessionSlots": [
+                    {"scene": 0, "name": "First", "lengthBeats": 4, "notes": notes},
+                    {"scene": 1, "name": "Second", "lengthBeats": 4, "notes": notes}
+                ]
+            }]
+        }))
+        .unwrap();
+    app.workspace = Some(Workspace::new(document, ctx, false));
+    app.view = View::Session;
+    app
+}
+
+fn open_slot(app: &mut Desktop, ctx: &Context, scene: usize) {
+    let session = &app.workspace.as_ref().unwrap().session;
+    let (stamp, track) = (session.stamp(), session.track_id(0).unwrap());
+    app.studio.select_slot_for_test(stamp, track, scene);
+    app.editor_visible = true;
+    app.devices_detail_visible = false;
+    frame(app, ctx, vec![]);
+}
+
+const ROLL_COMMANDS: [&str; 5] = [
+    "roll.octaveUp",
+    "roll.octaveDown",
+    "roll.fold",
+    "roll.fitNotes",
+    "roll.randomize",
+];
+
+/// Whether Enter runs `query` from the list.
+fn offered(app: &mut Desktop, ctx: &Context, query: &str) -> bool {
+    open(app, ctx);
+    frame(app, ctx, vec![egui::Event::Text(format!(">{query}"))]);
+    let (_, actions) = frame(app, ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    if actions.is_empty() {
+        frame(app, ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+    }
+    !actions.is_empty()
+}
+
+// MainWindow.Commands.cs 172-181 and MainWindow.Palette.cs 190: the roll commands
+// follow the MIDI clip that the editor shows, whichever view it was opened from.
+#[test]
+fn f1880_roll_commands_change_only_the_session_clip_that_is_open() {
+    let ctx = Context::default();
+    let mut app = slot_project(&ctx);
+    open_slot(&mut app, &ctx, 1);
+    let before = project(&app).clone();
+    let pitches = |app: &Desktop, scene: usize| {
+        project(app)["tracks"][0]["sessionSlots"][scene]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| note["pitch"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    run(&mut app, &ctx, "roll.octaveUp");
+    assert_eq!(pitches(&app, 1), [73, 76]);
+    assert_eq!(pitches(&app, 0), [61, 64]);
+    assert_eq!(
+        project(&app)["tracks"][0]["midiClips"],
+        before["tracks"][0]["midiClips"]
+    );
+    run(&mut app, &ctx, "edit.undo");
+    assert_eq!(project(&app), &before);
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+
+    run(&mut app, &ctx, "roll.octaveDown");
+    assert_eq!(pitches(&app, 1), [49, 52]);
+    run(&mut app, &ctx, "edit.undo");
+
+    run(&mut app, &ctx, "roll.fold");
+    assert_eq!(project(&app)["tracks"][0]["pianoFold"], true);
+    run(&mut app, &ctx, "roll.fold");
+    assert_ne!(project(&app)["tracks"][0]["pianoFold"], true);
+    assert_eq!(pitches(&app, 1), [61, 64]);
+
+    app.devices_detail_visible = true;
+    run(&mut app, &ctx, "roll.fitNotes");
+    assert!(app.editor_visible && !app.devices_detail_visible);
+    assert!(app.view == View::Session);
+
+    let settled = project(&app).clone();
+    run(&mut app, &ctx, "roll.randomize");
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "Randomize");
+    node(&nodes, "Apply");
+    assert_eq!(project(&app), &settled);
+}
+
+#[test]
+fn f1880_quantize_and_scale_cleanup_reach_the_notes_of_a_session_clip() {
+    use ndms_session::Command;
+    let ctx = Context::default();
+    let mut app = slot_project(&ctx);
+    open_slot(&mut app, &ctx, 1);
+    let before = project(&app).clone();
+    let id = |app: &Desktop, note: usize| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let clip = session
+            .session_clip_id(session.track_id(0).unwrap(), 1)
+            .unwrap();
+        session.note_ids(clip).unwrap()[note]
+    };
+
+    assert!(!offered(&mut app, &ctx, "roll.quantize"));
+    let first = id(&app, 0);
+    let ws = app.workspace.as_mut().unwrap();
+    ws.editor.select_note_for_test(first);
+    run(&mut app, &ctx, "roll.quantize");
+    let notes = &project(&app)["tracks"][0]["sessionSlots"][1]["notes"];
+    assert_eq!(notes[0]["start"], 0.25);
+    assert_eq!(notes[1], before["tracks"][0]["sessionSlots"][1]["notes"][1]);
+    assert_eq!(
+        project(&app)["tracks"][0]["sessionSlots"][0],
+        before["tracks"][0]["sessionSlots"][0]
+    );
+    run(&mut app, &ctx, "edit.undo");
+    assert_eq!(project(&app), &before);
+
+    assert!(!offered(&mut app, &ctx, "roll.removeOutOfScale"));
+    app.workspace.as_mut().unwrap().editor.use_scale_for_test();
+    run(&mut app, &ctx, "roll.removeOutOfScale");
+    let rows = &project(&app)["tracks"][0]["sessionSlots"];
+    assert_eq!(rows[1]["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(rows[1]["notes"][0]["pitch"], 64);
+    assert_eq!(rows[0]["notes"].as_array().unwrap().len(), 2);
+    run(&mut app, &ctx, "edit.undo");
+    assert_eq!(project(&app), &before);
+
+    // A command that was offered before an edit does nothing after it.
+    let ws = app.workspace.as_ref().unwrap();
+    let stamp = ws.session.stamp();
+    let clip = ws
+        .session
+        .session_clip_id(ws.session.track_id(0).unwrap(), 1)
+        .unwrap();
+    app.dispatch(Action::Commands(vec![Command::SetTempo { bpm: 98. }]), &ctx);
+    let now = project(&app).clone();
+    app.dispatch(
+        Action::RollCommand(stamp, clip, Shortcut::RollOctaveUp),
+        &ctx,
+    );
+    assert_eq!(project(&app), &now);
+}
+
+#[test]
+fn f1880_roll_commands_need_a_midi_clip_and_stay_with_it_in_modular() {
+    let ctx = Context::default();
+    let mut app = slot_project(&ctx);
+    // An empty slot, then no slot at all.
+    open_slot(&mut app, &ctx, 2);
+    for query in ROLL_COMMANDS {
+        assert!(!offered(&mut app, &ctx, query), "{query}");
+    }
+    app.studio = Default::default();
+    let ws = app.workspace.as_mut().unwrap();
+    ws.arrangement.selection = Some(crate::arrangement::Selection {
+        track: ws.session.track_id(0).unwrap(),
+        clip: Some(0),
+    });
+    for query in ROLL_COMMANDS {
+        assert!(!offered(&mut app, &ctx, query), "{query}");
+    }
+
+    app.view = View::Modular;
+    app.editor_visible = true;
+    let before = project(&app).clone();
+    run(&mut app, &ctx, "roll.octaveUp");
+    let after = project(&app);
+    assert_eq!(after["tracks"][0]["midiClips"][0]["notes"][0]["pitch"], 73);
+    assert_eq!(
+        after["tracks"][0]["sessionSlots"],
+        before["tracks"][0]["sessionSlots"]
+    );
+    run(&mut app, &ctx, "edit.undo");
+    assert_eq!(project(&app), &before);
+}

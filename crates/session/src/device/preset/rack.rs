@@ -25,8 +25,8 @@ use crate::{
     edit::Candidate, identity::DevicePosition, mosaic_authoring::MAX_PROGRAM_FILES, rack_edit,
 };
 
-use super::PresetTarget;
 use super::mosaic::{Samples, is_complete, renumber};
+use super::{PresetTarget, append, existing, locate};
 
 mod custom;
 mod grain;
@@ -350,16 +350,17 @@ pub fn capture_rack(
     kind: DeviceKind,
     index: usize,
 ) -> Result<RackPreset, SessionError> {
-    let track = session
-        .track_index(track)
-        .ok_or(SessionError::UnknownTrack(track))?;
+    if track != TrackId::MASTER && session.track_index(track).is_none() {
+        return Err(SessionError::UnknownTrack(track));
+    }
     let document = session.document();
-    let position = DevicePosition { track, kind, index };
-    let node = device::node(document.manifest(), position);
+    let position = locate(session, track, kind, index).ok_or(UNSUPPORTED)?;
+    let node = position.node(document.manifest());
     let builtin = device::code(node, kind)?;
     rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
     let mut state = rack_edit::read_at(document, node, position)?;
     state.forget_damage();
+    crate::rack_layout::share_names(&mut state, document.manifest());
     let mut custom_sources = BTreeMap::new();
     let mut remaining = MAX_STATE_BYTES;
     make_portable(&mut state, &mut |saved| {
@@ -373,7 +374,9 @@ pub fn capture_rack(
         }
         Ok(())
     })?;
-    check_grain_sources(&state, document, track, None)?;
+    if let Location::Track(position) = position {
+        check_grain_sources(&state, document, position.track, None)?;
+    }
 
     let mut samples = Samples::new(document, remaining, NOT_BUNDLED, TOO_LARGE);
     visit_mosaic(&mut state, &mut |program| {
@@ -438,9 +441,9 @@ fn apply_preset(
     let (target, reviewed_before) = match placement {
         Placement::Standard(target) => (target, None),
         Placement::Reviewed(rack) => {
-            let position = device::position(edit, rack)?;
-            let node = device::get(edit, position);
-            if position.kind != kind || device::code(node, kind)? != builtin {
+            let position = Location::resolve(&edit.ids, rack)?;
+            let node = position.node(&edit.manifest);
+            if position.kind() != kind || device::code(node, kind)? != builtin {
                 return Err(UNSUPPORTED);
             }
             let before = rack_edit::read_at(&edit.document, node, position)?;
@@ -486,11 +489,14 @@ fn apply_preset(
             // The same plug-in in the same slot, even with identical saved bytes,
             // belongs to a new instance. Only Undo may recover the old identity.
             edit.ids.1.remove(&rack);
-            let track = edit.ids.0[position.track].id;
+            let track = match position {
+                Location::Track(position) => edit.ids.0[position.track].id,
+                Location::Master(_) => TrackId::MASTER,
+            };
             (
                 PresetTarget::InPlace {
                     track,
-                    index: position.index,
+                    index: position.index(),
                 },
                 Some(before),
             )
@@ -515,12 +521,8 @@ fn apply_preset(
             append(edit, track, kind, builtin)?
         }
         PresetTarget::InPlace { track, index } => {
-            let track = edit.track_index(track)?;
-            if index >= edit.ids.0[track].devices(kind).len() {
-                return Err(UNSUPPORTED);
-            }
-            let position = DevicePosition { track, kind, index };
-            let node = device::get(edit, position);
+            let position = existing(edit, track, kind, index)?.ok_or(UNSUPPORTED)?;
+            let node = position.node(&edit.manifest);
             if device::code(node, kind).ok() != Some(builtin) {
                 return Err(UNSUPPORTED);
             }
@@ -534,7 +536,9 @@ fn apply_preset(
                     before
                 }
             };
-            check_grain_sources(&before, &edit.document, track, None)?;
+            if let Location::Track(position) = position {
+                check_grain_sources(&before, &edit.document, position.track, None)?;
+            }
             // Explicit replacement retires the old children and their assignments
             // even when the portable bytes happen to match.
             if !reviewed
@@ -561,24 +565,29 @@ fn apply_preset(
             edit.sample_prune_candidates.extend(old_samples);
             let host = rack_edit::host(position)?;
             let removed = vec![None; before.chains.len()];
-            links::remap_chains(
-                &mut edit.manifest,
-                links::LinkOwner::Track(track),
-                host,
-                &removed,
-            )?;
-            edit.sync_track_sidecars()?;
-            clear_chain_mappings(edit.document.to_mut(), track, host, rack_kind)?;
-            if let Some(&rack) = edit.ids.0[track].devices(kind).get(index) {
+            links::remap_chains(&mut edit.manifest, position.owner(), host, &removed)?;
+            let rack = match position {
+                Location::Track(position) => edit.ids.0[position.track]
+                    .devices(position.kind)
+                    .get(position.index)
+                    .copied(),
+                Location::Master(index) => edit.ids.master_audio_devices_mut().get(index).copied(),
+            };
+            if let Some(rack) = rack {
                 rack_edit::children::replace(edit, rack);
             }
-            crate::controller_overrides::remap_chains(
-                edit.document.to_mut(),
-                track,
-                host,
-                &removed,
-            )?;
-            position.into()
+            // A MIDI map row or controller override cannot name the Master.
+            if let Location::Track(position) = position {
+                edit.sync_track_sidecars()?;
+                clear_chain_mappings(edit.document.to_mut(), position.track, host, rack_kind)?;
+                crate::controller_overrides::remap_chains(
+                    edit.document.to_mut(),
+                    position.track,
+                    host,
+                    &removed,
+                )?;
+            }
+            position
         }
         _ => return Err(UNSUPPORTED),
     };
@@ -722,26 +731,6 @@ fn new_track(
     Ok(DevicePosition { track, kind, index }.into())
 }
 
-/// Nota's Master takes audio effect racks like any track (DeviceInsertService.cs:134 and 603-638).
-fn append(
-    edit: &mut Candidate<'_>,
-    track: TrackId,
-    kind: DeviceKind,
-    builtin: i32,
-) -> Result<Location, SessionError> {
-    if track == TrackId::MASTER {
-        if kind != DeviceKind::Audio {
-            return Err(UNSUPPORTED);
-        }
-        let row = device::effect_row(kind, builtin)?;
-        return device::append_master(edit, row);
-    }
-    let track = edit.track_index(track)?;
-    let index = edit.ids.0[track].devices(kind).len();
-    device::insert(edit, track, kind, builtin, index)?;
-    Ok(DevicePosition { track, kind, index }.into())
-}
-
 fn apply_macros(
     edit: &mut Candidate<'_>,
     target: PresetTarget,
@@ -758,18 +747,15 @@ fn apply_macros(
             append(edit, track, kind, builtin)?
         }
         PresetTarget::InPlace { track, index } => {
-            let track = edit.track_index(track)?;
-            let position = DevicePosition { track, kind, index };
-            if index >= edit.ids.0[track].devices(kind).len()
-                || device::code(device::get(edit, position), kind).ok() != Some(builtin)
-            {
+            let position = existing(edit, track, kind, index)?.ok_or(UNSUPPORTED)?;
+            if device::code(position.node(&edit.manifest), kind).ok() != Some(builtin) {
                 return Err(UNSUPPORTED);
             }
             // Nota changes nothing in an instrument rack here (PresetService.cs:799-808).
             if kind == DeviceKind::Instrument {
                 return Ok(());
             }
-            position.into()
+            position
         }
         _ => return Err(UNSUPPORTED),
     };

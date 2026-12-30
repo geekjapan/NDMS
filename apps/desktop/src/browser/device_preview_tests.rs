@@ -1386,6 +1386,69 @@ fn f1706_browser_requires_a_visible_approved_plugin_with_the_saved_role_at_commi
 }
 
 #[test]
+fn f1659_a_saved_plugin_preset_lands_last_on_master_and_waits_for_approval() {
+    use ndms_session::{DeviceKind, TrackId};
+    for drag in [true, false] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, Tab::Presets);
+        let descriptor = hosted_descriptor(false);
+        let id = descriptor.id;
+        app.device_editor.palette_catalog_fixture = vec![descriptor];
+        let library = tempfile::tempdir().unwrap();
+        app.browser.configure(Some(library.path().into()));
+        app.browser.tab = Tab::Presets;
+        let state = ndms_plugins::PluginState::from_bytes(id, vec![0, 1, 2]).unwrap();
+        app.browser
+            .save_plugin_preset(
+                "Saved fixture",
+                DeviceKind::Audio,
+                "Fixture".into(),
+                state.clone(),
+            )
+            .unwrap();
+        let ws = app.workspace.as_mut().unwrap();
+        ws.arrangement.select_master();
+        let first = Command::AppendMasterBuiltinEffect {
+            kind: 4,
+            preset: None,
+        };
+        ws.session.apply(ws.session.stamp(), &[first]).unwrap();
+        let before = ws.session.document().manifest().clone();
+        if drag {
+            device_drop::Source::PluginPreset {
+                stage: DeviceKind::Audio,
+                plugin_name: "Fixture".into(),
+                preset_name: "Saved fixture".into(),
+                state: std::sync::Arc::new(state),
+            }
+            .queue(&ctx, ws.session.stamp(), device_drop::Target::Master);
+            let drop = device_drop::Request::take(&ctx).unwrap();
+            app.browser_device_drop(&ctx, drop, true);
+        } else {
+            let frame = desktop_draw(&ctx, &mut app, vec![]);
+            let row = text_position(&frame, "Saved fixture").unwrap();
+            row_click(&ctx, &mut app, row, false);
+            row_click(&ctx, &mut app, row, false);
+        }
+        let session = &app.workspace.as_ref().unwrap().session;
+        let device = session.master_audio_device_id(1).unwrap();
+        let (slot, node) = session.hosted_device(TrackId::MASTER, device, id).unwrap();
+        assert_eq!(slot, Some(1));
+        assert_eq!(node["bypassed"], true);
+        assert_eq!(node["preset"]["name"], "Saved fixture");
+        let reference = node["state"].as_str().unwrap();
+        let landed = ndms_session::read_hosted_plugin_state(session.document(), id, reference);
+        assert_eq!(landed.unwrap().as_bytes(), [0, 1, 2]);
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        assert!(!app.device_editor.has_plugin_editor());
+        assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
+        app.dispatch(crate::Action::Undo, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &before);
+    }
+}
+
+#[test]
 fn fx_without_selection_follows_the_track_created_by_a_browser_kit() {
     use crate::devices_editor::factory_kits::BrowserKit;
     let ctx = context();

@@ -2,6 +2,7 @@
 // Vintage views follow Nota VintageViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, FontId, Shape, Stroke, Ui};
 
 use super::compact::{Controls, PERCENT, Scale};
@@ -100,7 +101,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                     panel.dials(ui, &[Dial::new(5, "Noise"), Dial::new(19, "Hiss HP")]);
                     let stage = (panel.value(22) * 2.).round() as usize;
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Output stage");
+                        ui.label(loc("Output stage"));
                         for (choice, label) in [(1, "Tube"), (2, "Analog")] {
                             let response = ui.selectable_label(stage == choice, label);
                             controls.automation(ui, panel, 22, &response, None);
@@ -246,7 +247,7 @@ fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
             ui.label("Transfer curve");
         }
     } else {
-        ui.label("Transfer curve unavailable");
+        ui.label(loc("Transfer curve unavailable"));
     }
     ui.label(format!("Drive {:.0}%", drive * 100.0));
     panel.pad_fields(ui, &plot, [DRIVE]);
@@ -286,7 +287,7 @@ fn selected_wear(ui: &mut Ui, panel: &mut Panel<'_>) -> WearView {
             && panel.card.value["bypassed"] != true
             && ui
                 .button("Reset wear")
-                .on_hover_text("Restart wow, flutter and crackle")
+                .on_hover_text(loc("Restart wow, flutter and crackle"))
                 .clicked()
         {
             panel.device_action(0, 0, 0.0);
@@ -372,7 +373,7 @@ fn wear(ui: &mut Ui, panel: &mut Panel<'_>) {
         ui.label(format!("Pitch drift · {seconds:.1} s · ±{range:.0} ¢"));
         ui.label(names);
     } else {
-        ui.label("No live pitch history");
+        ui.label(loc("No live pitch history"));
     }
     let frequency = wear_rate(
         panel.scope,
@@ -517,7 +518,7 @@ fn output(ui: &mut Ui, panel: &mut Panel<'_>) {
         }
         signal_level(ui, preview.is_some(), level);
     } else {
-        ui.label("Harmonics unavailable");
+        ui.label(loc("Harmonics unavailable"));
     }
     ui.label(format!("Drive {:.0}%", drive * 100.0));
     panel.pad_fields(ui, &plot, [DRIVE]);

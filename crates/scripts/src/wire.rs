@@ -2625,10 +2625,16 @@ impl Edit {
                 track_ids,
                 start_beat,
                 end_beat,
-            } => Command::ConsolidateMidiClips {
-                tracks: track_ids.into_iter().map(track).collect::<Result<_, _>>()?,
+            } => Command::ConsolidateClips {
+                // An id that names no track is skipped, as it was while the script ran.
+                tracks: track_ids
+                    .into_iter()
+                    .filter_map(|id| track(id).ok())
+                    .collect(),
                 start_beat: start_beat.max(0.),
                 end_beat,
+                // The owner knows the device's rate, and only audio tracks need it.
+                sample_rate: 48_000,
             },
             Self::SetClipController {
                 track_id,

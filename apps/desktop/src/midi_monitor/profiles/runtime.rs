@@ -147,6 +147,15 @@ impl Mode {
     }
 }
 
+/// What a control of the active profile does before the song changes it.
+pub struct Assignment {
+    pub address: Address,
+    pub target: Option<Target>,
+    pub knob: Option<usize>,
+    pub action: Option<ProfileAction>,
+    pub pinnable: bool,
+}
+
 impl Runtime {
     #[cfg(test)]
     pub fn rematch(&mut self, catalog: &Catalog, name: &str, local: bool) -> bool {
@@ -490,7 +499,7 @@ impl Runtime {
         &'a self,
         session: &'a ProjectSession,
         claimed: impl Fn(Control) -> bool + 'a,
-    ) -> impl Iterator<Item = (Address, Option<Target>, Role)> + 'a {
+    ) -> impl Iterator<Item = Assignment> + 'a {
         let bank = self.bank_origin(session);
         self.active
             .iter()
@@ -499,12 +508,18 @@ impl Runtime {
                 Address::Plain(control) => claimed(*control),
                 address => address.has_claimed_component(&claimed),
             })
-            .map(move |(address, declaration)| {
-                (
-                    address,
-                    self.role_target(session, bank, declaration.role),
-                    declaration.role,
-                )
+            .map(move |(address, declaration)| Assignment {
+                address,
+                target: self.role_target(session, bank, declaration.role),
+                knob: match declaration.role {
+                    Role::Knob(index) => Some(index),
+                    _ => None,
+                },
+                action: match declaration.role {
+                    Role::Action(action) => Some(action),
+                    _ => None,
+                },
+                pinnable: declaration.pinnable(address),
             })
     }
 
@@ -735,6 +750,7 @@ mod tests {
                         super::super::Declaration {
                             role: Role::Knob(0),
                             encoder: Encoder::Twos,
+                            pad: false,
                         },
                     ),
                     (
@@ -742,6 +758,7 @@ mod tests {
                         super::super::Declaration {
                             role: Role::Fader(0),
                             encoder: Encoder::Absolute,
+                            pad: false,
                         },
                     ),
                 ]),

@@ -10,8 +10,9 @@ use std::sync::{
 
 use eframe::egui::{self, Context, Ui};
 use ndms_instruments::factory_kits::{Kit, factory_kits};
+use ndms_racks::RackKind;
 use ndms_session::{
-    DeviceId, FactoryKitDestination, FactoryKitPreview, ProjectSession, Stamp, TrackId,
+    DeviceId, DeviceKind, FactoryKitDestination, FactoryKitPreview, ProjectSession, Stamp, TrackId,
 };
 
 const REQUEST: &str = "factory-kit-load";
@@ -24,6 +25,14 @@ pub(crate) enum Target {
         rack: DeviceId,
         chain: usize,
     },
+    /// A chain of an Instrument Rack, or a new one after the others.
+    Chain {
+        track: TrackId,
+        rack: DeviceId,
+        chain: Option<usize>,
+    },
+    /// A drop that changes nothing and says why.
+    Refused(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -67,9 +76,19 @@ impl BrowserKit {
     }
 }
 
+/// The Instrument Rack that is the track's own instrument.
+fn instrument_rack(session: &ProjectSession, track: TrackId) -> Option<DeviceId> {
+    let index = session.track_index(track)?;
+    let instrument = &session.document().manifest()["tracks"][index]["instrument"];
+    (instrument["kind"] == 3 && instrument["pluginId"].as_str().is_none_or(str::is_empty))
+        .then(|| session.device_id(track, DeviceKind::Instrument, 0))
+        .flatten()
+}
+
 pub(crate) struct KitDrop {
     kit: BrowserKit,
     track: Option<TrackId>,
+    column: bool,
 }
 
 impl KitDrop {
@@ -94,14 +113,63 @@ impl KitDrop {
         );
         if ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary)) {
             egui::DragAndDrop::clear_payload(ui.ctx());
-            Some(Self { kit: *kit, track })
+            Some(Self {
+                kit: *kit,
+                track,
+                column: false,
+            })
         } else {
             None
         }
     }
 
+    /// Dropped on a Session column, where an Instrument Rack takes the kit as a new chain
+    /// (DeviceInsertService.cs:280-286).
+    pub(crate) fn on_column(mut self) -> Self {
+        self.column = true;
+        self
+    }
+
     pub(crate) fn enqueue(self, ctx: &Context, session: &ProjectSession) {
-        self.kit.enqueue(ctx, session, self.track);
+        let rack = self
+            .track
+            .filter(|_| self.column)
+            .and_then(|track| Some((track, instrument_rack(session, track)?)));
+        match rack {
+            Some((track, rack)) => self.load_chain(ctx, RackKind::Instrument, track, rack, None),
+            None => self.kit.enqueue(ctx, session, self.track),
+        }
+    }
+
+    /// Dropped on a rack's own chains. Only an Instrument Rack takes a kit
+    /// (RackCard.Chains.cs:255-262, 331-350).
+    pub(super) fn load_chain(
+        self,
+        ctx: &Context,
+        kind: RackKind,
+        track: TrackId,
+        rack: DeviceId,
+        chain: Option<usize>,
+    ) {
+        let target = match kind {
+            _ if self.kit.rhythm => Target::Refused("This kit can't go in a rack chain."),
+            RackKind::Instrument => Target::Chain { track, rack, chain },
+            RackKind::Audio => Target::Refused("An Audio Effect Rack takes audio effects."),
+            RackKind::Midi => Target::Refused("A MIDI Effect Rack takes MIDI effects."),
+            RackKind::Drum => Target::Refused("Drop a kit on the Drum Rack, not on a pad."),
+        };
+        request(ctx, self.kit.stamp, target, self.kit.kit, false);
+    }
+
+    /// Keep a kit released on a pad or voice from reaching the card behind it, as in Nota
+    /// (RackCardView.Drum.cs:301-312, 816; RhythmInstrumentCard.cs:233-244).
+    pub(super) fn swallow(ui: &Ui, rect: egui::Rect) {
+        if egui::DragAndDrop::has_payload_of_type::<BrowserKit>(ui.ctx())
+            && ui.rect_contains_pointer(rect)
+            && ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
+        {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+        }
     }
 }
 
@@ -214,6 +282,10 @@ impl Jobs {
                 Target::Nested { track, rack, chain } => {
                     session.prepare_nested_factory_kit(request.stamp, track, rack, chain)
                 }
+                Target::Chain { track, rack, chain } => {
+                    session.prepare_rack_chain_factory_kit(request.stamp, track, rack, chain)
+                }
+                Target::Refused(reason) => return Err(reason.into()),
             }
             .map_err(|error| error.to_string())?;
             let (sender, result) = mpsc::sync_channel(1);
@@ -260,6 +332,10 @@ impl Jobs {
 
 #[cfg(test)]
 impl Jobs {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Block until the kit's worker has finished. The next pump commits it.
     pub(crate) fn wait_for_worker(&mut self) {
         if let Some(job) = &mut self.pending {

@@ -3,6 +3,7 @@
 
 use crate::settings::loc;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Context, Id, Key, Modifiers, Ui};
@@ -11,7 +12,7 @@ use ndms_session::{ClipId, DeviceKind, Stamp, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::editor::{Editor, EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
+use crate::editor::{Editor, EnvelopeCommand, EnvelopeContext, EnvelopeTarget, RollClip};
 use crate::record::RecordingAction;
 use crate::scripting::PaletteTool;
 use crate::settings::Shortcut;
@@ -23,7 +24,7 @@ mod devices;
 mod search;
 mod semantic;
 mod session;
-pub(crate) use devices::{Insert, PendingKit, UndoNotice};
+pub(crate) use devices::{Insert, PendingKit, PendingSound, UndoNotice};
 pub(crate) use session::SessionStep;
 
 pub(crate) struct Palette {
@@ -93,9 +94,9 @@ impl UsageKey {
                 id.info().is_some() || SessionStep::ALL.iter().any(|row| row.1 == *id)
             }
             Self::User(id) => id.valid(),
-            Self::Factory(id) => ndms_session::preset::factory_catalog()
-                .iter()
-                .any(|row| row.id == *id),
+            Self::Factory(id) => {
+                ndms_session::preset::browser_factory_catalog().any(|row| row.id == *id)
+            }
             Self::Kit(4 | 12, id) => ndms_instruments::factory_kits::factory_kits()
                 .iter()
                 .any(|kit| kit.id == *id),
@@ -236,8 +237,7 @@ pub(crate) fn browser_usage(commands: &[ndms_session::Command]) -> Option<UsageK
                 name,
             )));
         }
-        return ndms_session::preset::factory_catalog()
-            .iter()
+        return ndms_session::preset::browser_factory_catalog()
             .find(|preset| preset.id == *id)
             .map(|preset| UsageKey::Factory(Cow::Borrowed(&preset.id)));
     }
@@ -268,7 +268,8 @@ pub(crate) struct ModularTarget {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Suggestions {
-    Effects,
+    /// The part of the window that the palette was opened from.
+    Effects(&'static str),
     Session,
     Piano,
     Browser,
@@ -318,8 +319,10 @@ pub(crate) struct Contents<'a> {
     can_insert: bool,
     plugins: Vec<devices::Entry>,
     user_presets: Vec<devices::Entry>,
+    marks: HashMap<String, (bool, semantic::Terms)>,
     tools: Vec<PaletteTool>,
     commands: Vec<ResultItem<'a>>,
+    roll: Option<(Stamp, ClipId)>,
 }
 
 #[derive(Clone)]
@@ -363,7 +366,17 @@ impl ResultItem<'_> {
             Self::Transform {
                 name, description, ..
             } => (name, description, "Piano roll · Transform"),
-            Self::Track { name, kind, .. } => (name, "Track", kind),
+            // Search words from PaletteProviders.cs 41-66.
+            Self::Track { id, name, kind } => {
+                let words = match *kind {
+                    _ if id.is_none() => "Track master main output",
+                    "Return" => "Track return send bus aux",
+                    "Group" => "Track group folder",
+                    "MIDI" => "Track midi instrument",
+                    _ => "Track audio",
+                };
+                (name, words, kind)
+            }
             Self::Node { kind, .. } => {
                 let (name, aliases) = MODULAR_NODES[usize::from(*kind)];
                 (name, aliases, "Modular")
@@ -387,9 +400,14 @@ impl ResultItem<'_> {
         }
     }
 
-    fn score(&self, query: &str, semantic: &semantic::Query) -> Option<semantic::Match> {
+    fn score(
+        &self,
+        query: &str,
+        semantic: &semantic::Query,
+        tags: semantic::Terms,
+    ) -> Option<semantic::Match> {
         if let Self::Device(device) = self {
-            return device.score(semantic);
+            return device.score(semantic, tags);
         }
         let (name, description, category) = self.text();
         let search = match self {
@@ -718,10 +736,16 @@ impl Desktop {
                                 workspace.modular_track(),
                             ),
                         });
-                    (target, modular, from_chain)
+                    (target, modular, from_chain.then_some("Devices"))
                 }
                 PaletteOrigin::Detached(target, origin) => {
-                    (target, None, !matches!(origin, DetachedOrigin::Clip))
+                    let origin = match origin {
+                        DetachedOrigin::Clip => None,
+                        DetachedOrigin::Chain => Some("Devices"),
+                        DetachedOrigin::Mixer => Some("Mixer"),
+                        DetachedOrigin::Device => Some("Device window"),
+                    };
+                    (target, None, origin)
                 }
                 PaletteOrigin::Modular(target) => (
                     devices::Target {
@@ -729,14 +753,14 @@ impl Desktop {
                         anchor: None,
                     },
                     Some(target),
-                    false,
+                    None,
                 ),
             };
             let envelope = self.envelope_context().map(|context| context.target);
             let suggestions = if self.settings.is_open() || modular.is_some() {
                 Suggestions::Other
-            } else if suggest_effects {
-                Suggestions::Effects
+            } else if let Some(origin) = suggest_effects {
+                Suggestions::Effects(origin)
             } else if !from_clip && self.browser_visible && self.browser.files_have_focus(ctx) {
                 Suggestions::Browser
             } else if from_clip
@@ -754,6 +778,7 @@ impl Desktop {
             };
             self.palette = Some(Palette::new(
                 workspace,
+                self.roll_target(),
                 target,
                 modular,
                 envelope,
@@ -809,6 +834,7 @@ impl Desktop {
             return;
         }
         let translation = self.settings.preview().translation();
+        self.browser.pack_presets(ctx);
         let contents = self.palette_contents(ctx, &translation);
         let palette = self.palette.as_mut().unwrap();
         let workspace = self.workspace.as_ref().unwrap();
@@ -843,11 +869,6 @@ impl Desktop {
         let settings_only = self.settings.is_open();
         let can_edit = !settings_only;
         let can_insert = can_edit && !self.device_window_blocked();
-        let user_presets = if can_insert {
-            devices::user_presets(&self.browser)
-        } else {
-            Vec::new()
-        };
         let tr = |label: &'static str| translation.text(label);
         let workspace = self.workspace.as_ref().expect("palette requires a project");
         let plugins: Vec<_> = if can_insert {
@@ -857,6 +878,11 @@ impl Desktop {
                 .filter(|item| self.settings.current.plugin_visibility.enabled(item.id))
                 .filter_map(devices::plugin_entry)
                 .collect()
+        } else {
+            Vec::new()
+        };
+        let user_presets = if can_insert {
+            devices::user_presets(&self.browser, &plugins)
         } else {
             Vec::new()
         };
@@ -913,7 +939,16 @@ impl Desktop {
             can_insert,
             plugins,
             user_presets,
+            marks: self
+                .browser
+                .palette_marks()
+                .map(|(key, favorite, tags)| {
+                    let terms = semantic::tag_terms(tags.into_iter());
+                    (key.to_owned(), (favorite, terms))
+                })
+                .collect(),
             tools,
+            roll: self.roll_target(),
             commands: standard_commands
                 .chain(session_commands)
                 .chain(envelope_commands)
@@ -948,22 +983,16 @@ impl Desktop {
             return;
         }
         if let Some(track) = track {
-            let Some(row) = workspace.song.track(track) else {
+            if workspace.song.track(track).is_none() {
                 return;
-            };
-            let is_return = row.kind == "Return";
+            }
             workspace.arrangement.select_added_track(track);
-            if self.view == crate::View::Session {
-                self.view = crate::View::Arrangement;
-            }
-            if devices {
-                self.show_devices_detail();
-            } else if is_return {
-                self.show_mixer = true;
-            }
         } else {
             workspace.arrangement.select_master();
-            self.show_mixer = true;
+        }
+        // The view stays, and Master always opens its devices (MainWindow.Palette.cs 225-233).
+        if devices || track.is_none() {
+            self.show_devices_detail();
         }
         self.palette_usage
             .record(UsageKey::Track(generation, track), true);
@@ -1100,12 +1129,42 @@ impl Desktop {
     ) {
         if self.palette_available()
             && !self.waits_for_recording()
+            && self.roll_target() == Some((stamp, clip))
             && let Some(workspace) = &mut self.workspace
-            && palette_target(workspace) == Some((stamp, clip))
         {
             workspace.editor.queue_palette_transform(stamp, clip, name);
-            self.show_selection_detail(crate::arrangement::SelectionDetail::Open, ctx);
+            self.show_roll_clip(ctx);
         }
+    }
+
+    /// The clip that the clip editor shows in this view (MainWindow.Commands.cs 172-181).
+    pub(crate) fn roll_clip(&self) -> Option<RollClip> {
+        let workspace = self.workspace.as_ref()?;
+        if self.view == View::Session {
+            let (track, scene) = self.studio.selected_clip_slot(&workspace.session)?;
+            return Some(RollClip::Session(track, scene));
+        }
+        self.docked_clip().map(RollClip::Arrangement)
+    }
+
+    /// That clip, if it holds notes.
+    pub(crate) fn roll_target(&self) -> Option<(Stamp, ClipId)> {
+        let workspace = self.workspace.as_ref()?;
+        let clip = self.roll_clip()?.id(&workspace.session, &workspace.song)?;
+        Some((workspace.session.stamp(), clip))
+    }
+
+    pub(crate) fn show_roll_clip(&mut self, ctx: &Context) {
+        if self.view != View::Session {
+            self.show_selection_detail(crate::arrangement::SelectionDetail::Open, ctx);
+            return;
+        }
+        self.editor_visible = true;
+        self.devices_detail_visible = false;
+        if let Some(workspace) = &mut self.workspace {
+            workspace.editor.select_detail_tab(false);
+        }
+        ctx.request_repaint();
     }
 }
 
@@ -1216,18 +1275,10 @@ impl Contents<'_> {
     }
 }
 
-fn palette_target(workspace: &Workspace) -> Option<(Stamp, ClipId)> {
-    Editor::palette_target(
-        &workspace.session,
-        &workspace.song,
-        workspace.arrangement.selection,
-    )
-    .map(|clip| (workspace.session.stamp(), clip))
-}
-
 impl Palette {
     fn new(
         workspace: &Workspace,
+        target: Option<(Stamp, ClipId)>,
         device_target: devices::Target,
         modular: Option<ModularTarget>,
         envelope_target: Option<EnvelopeTarget>,
@@ -1238,7 +1289,7 @@ impl Palette {
             settings_only,
             suggestions,
             generation: workspace.session.stamp().generation,
-            target: palette_target(workspace),
+            target,
             envelope_target,
             query: String::new(),
             index: 0,
@@ -1320,7 +1371,7 @@ impl Palette {
         let alternate_meaning = (corrected != query).then(|| semantic::Query::new(&corrected));
         let target = self
             .target
-            .filter(|target| Some(*target) == workspace.and_then(palette_target));
+            .filter(|target| workspace.is_some() && Some(*target) == contents.roll);
         let tracks = workspace.into_iter().flat_map(|workspace| {
             workspace
                 .song
@@ -1384,42 +1435,49 @@ impl Palette {
                 } else {
                     search::Group::Results
                 };
-                let direct = item.score(query, &meaning);
+                if empty && !self.settings_only && group >= search::Group::Results {
+                    return None;
+                }
+                // PaletteSearch.cs:385: an empty `>` command list hides unavailable actions.
+                if query.is_empty() && prefix == Some('>') && !item.enabled() {
+                    return None;
+                }
+                let (favorite, tags) = match &item {
+                    ResultItem::Device(entry) if !contents.marks.is_empty() => entry
+                        .browser_key()
+                        .and_then(|key| contents.marks.get(&key).copied())
+                        .unwrap_or_default(),
+                    _ => Default::default(),
+                };
+                let direct = item.score(query, &meaning, tags);
                 let alternate = alternate_meaning.as_ref().and_then(|meaning| {
-                    let mut hit = item.score(&corrected, meaning)?;
+                    let mut hit = item.score(&corrected, meaning, tags)?;
                     hit.rank += 1;
                     Some(hit)
                 });
                 let layout_won =
                     alternate.is_some_and(|alt| direct.is_none_or(|hit| alt.rank < hit.rank));
                 let hit = if layout_won { alternate? } else { direct? };
-                Some((group, hit, usage.score(key.as_ref()), layout_won, item))
+                // The weights of PaletteSearch.cs 19-20.
+                let weight = 0.3 * usage.score(key.as_ref()) + if favorite { 0.2 } else { 0.0 };
+                Some(search::Hit {
+                    group,
+                    found: hit,
+                    weight,
+                    layout: layout_won,
+                    item,
+                })
             })
             .collect();
-        hits.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.rank.cmp(&b.1.rank))
-                .then_with(|| b.2.total_cmp(&a.2))
-                .then_with(|| match (&a.4, &b.4) {
-                    (ResultItem::Device(left), ResultItem::Device(right)) => {
-                        left.name.cmp(&right.name)
-                    }
-                    (ResultItem::Device(_), _) => std::cmp::Ordering::Greater,
-                    (_, ResultItem::Device(_)) => std::cmp::Ordering::Less,
-                    _ => std::cmp::Ordering::Equal,
-                })
-        });
-        if hits.first().is_some_and(|hit| hit.3) {
+        let by_kind = prefix.is_none() && !empty && !self.settings_only;
+        let headings = search::arrange(&mut hits, by_kind, self.origin());
+        if hits.first().is_some_and(|hit| hit.layout) {
             ui.label(format!("Keyboard layout · {corrected}"));
         }
-        let recent_count = hits
-            .iter()
-            .take_while(|hit| matches!(hit.0, search::Group::Recent(_)))
-            .count();
         if prefix != Some('>') {
             hits.truncate(60);
         }
-        let results = hits.iter().map(|hit| &hit.4);
+        let results = hits.iter().map(|hit| &hit.item);
 
         if hits.is_empty() {
             self.selected_tool = None;
@@ -1459,7 +1517,7 @@ impl Palette {
             .index
             .saturating_add_signed(movement)
             .min(hits.len() - 1);
-        let selected = &hits[self.index].4;
+        let selected = &hits[self.index].item;
         let selected_tool = match *selected {
             ResultItem::Tool(tool) => Some(tool),
             _ => None,
@@ -1531,12 +1589,16 @@ impl Palette {
             ui.label(text);
         }
         theme::palette::results(ui, self.settings_only).show(ui, |ui| {
-            for (index, (_, hit, _, layout, item)) in hits.iter().enumerate() {
-                if recent_count > 0 && index == 0 {
-                    ui.strong(loc("Recent"));
-                } else if recent_count > 0 && index == recent_count {
-                    ui.separator();
+            for (index, row) in hits.iter().enumerate() {
+                if let Some((_, heading)) = headings.iter().find(|(row, _)| *row == index) {
+                    theme::palette::heading(ui, heading);
                 }
+                let search::Hit {
+                    found: hit,
+                    layout,
+                    item,
+                    ..
+                } = row;
                 let (name, description, category) = item.text();
                 let query = if *layout {
                     alternate_meaning.as_ref().unwrap()
@@ -1601,7 +1663,7 @@ impl Palette {
                 }
             }
         });
-        let item = &hits.get(picked?)?.4;
+        let item = &hits.get(picked?)?.item;
         if ime || !item.enabled() || !ui.input(input_focused) || egui::Popup::is_any_open(ui.ctx())
         {
             return None;

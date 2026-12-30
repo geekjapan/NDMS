@@ -246,6 +246,59 @@ fn f0138_transport_drags_commit_one_edit_and_preserve_legacy_meter_parts() {
 }
 
 #[test]
+fn f0138_bar_lines_follow_a_signature_while_it_is_dragged() {
+    let mut ui = Harness::new(ProjectDocument::new());
+    ui.app.dispatch(Action::Seek(6.5), &ui.ctx);
+    let bars = |ui: &Harness| {
+        let song = &ui.app.workspace.as_ref().unwrap().song;
+        let second = [&song.bars, &song.meter].map(|map| map.beat_at_bar(1));
+        (second, song.meter.at_beat(0.0).marker.denominator)
+    };
+    let shown = |output: &FullOutput| node(output, POSITION).1.value().unwrap().to_owned();
+    let start = ui.frame(vec![]);
+    assert_eq!(
+        (bars(&ui), shown(&start).as_str()),
+        (([4.0, 4.0], 4), "2.3.50 bars")
+    );
+    let stamp = ui.session().stamp();
+
+    let numerator = bounds(node(&start, NUMERATOR).1).center();
+    let at = |steps: f32| Event::PointerMoved(numerator - vec2(0.0, 2.0 * steps));
+    ui.frame(vec![at(0.0), pointer(numerator, true)]);
+    ui.frame(vec![at(4.0)]);
+    for (steps, second, position) in [(-1.0, 3.0, "3.1.50 bars"), (2.0, 6.0, "2.1.50 bars")] {
+        ui.frame(vec![at(steps)]);
+        let output = ui.frame(vec![]);
+        assert_eq!(bars(&ui), ([second, second], 4));
+        assert_eq!(shown(&output), position);
+        assert_eq!(ui.session().stamp(), stamp);
+        assert!(!ui.session().can_undo());
+    }
+
+    // Escape gives the saved signature back.
+    ui.frame(vec![Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    ui.frame(vec![]);
+    assert_eq!(bars(&ui), ([4.0, 4.0], 4));
+    ui.frame(vec![pointer(numerator - vec2(0.0, 4.0), false)]);
+    assert_eq!(ui.session().stamp(), stamp);
+
+    // The written bar follows the lower number, and the release is one step.
+    ui.drag(DENOMINATOR, vec2(0.0, -10.0), 8.0);
+    ui.frame(vec![]);
+    assert_eq!(bars(&ui), ([4.0, 2.0], 8));
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    ui.frame(vec![]);
+    assert_eq!(bars(&ui), ([4.0, 4.0], 4));
+    assert!(!ui.session().can_undo());
+}
+
+#[test]
 fn f0075_bpm_entry_keeps_the_exported_sample_through_history_and_reopen() {
     let folder = tempfile::tempdir().unwrap();
     let bundle = folder.path().join("Tempo.nota");
@@ -1157,4 +1210,132 @@ fn f1022_empty_tempo_lane_reopens_with_the_last_held_beat() {
         ui.session().document().manifest()["master"],
         reopened.manifest()["master"]
     );
+}
+
+/// MiniFader.cs and MainWindow.axaml.cs:962-975.
+#[test]
+fn f2014_the_master_bar_shows_its_gain_types_resets_and_drags_from_where_it_is() {
+    const MASTER: &str = "Master volume";
+    let mut ui = Harness::new(ProjectDocument::new());
+    let width = 2200.0;
+    let master = |ui: &Harness| {
+        ui.session().document().manifest()["transport"]["masterVolume"]
+            .as_f64()
+            .unwrap_or(1.0)
+    };
+    let press = |ui: &mut Harness, at: Pos2, modifiers: Modifiers| {
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers,
+        };
+        let input = |events| RawInput {
+            events,
+            modifiers,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0))),
+            ..Default::default()
+        };
+        for events in [
+            vec![Event::PointerMoved(at), button(true)],
+            vec![button(false)],
+        ] {
+            let _ = ui.ctx.clone().run(input(events), |ctx| {
+                let mut actions = Vec::new();
+                ui.app.draw(ctx, &mut actions);
+                for action in actions {
+                    ui.app.dispatch(action, ctx);
+                }
+            });
+        }
+        ui.frame_at_width(width, vec![])
+    };
+    let enter = |ui: &mut Harness, text: &str| {
+        ui.frame_at_width(width, vec![Event::Text(text.into())]);
+        for pressed in [true, false] {
+            ui.frame_at_width(
+                width,
+                vec![Event::Key {
+                    key: Key::Enter,
+                    physical_key: Some(Key::Enter),
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        ui.frame_at_width(width, vec![])
+    };
+    ui.frame_at_width(width, vec![]);
+    let output = ui.frame_at_width(width, vec![]);
+    let bar = bounds(node(&output, MASTER).1);
+    assert_eq!(bar.size(), vec2(120.0, 16.0));
+    let text = text_position(&output, "0.0 dB", bar).expect("the gain is written in the bar");
+    let start = ui.session().stamp();
+
+    // Alt-click types anywhere on the bar, and the press itself changes nothing.
+    let edge = pos2(bar.right() - 4.0, bar.center().y);
+    press(&mut ui, edge, Modifiers::ALT);
+    assert_eq!(ui.session().stamp(), start);
+    let output = enter(&mut ui, "-6 dB");
+    assert!((master(&ui) - 0.501_187).abs() < 1e-5, "{}", master(&ui));
+    assert_eq!(ui.session().stamp().revision, start.revision + 1);
+    assert!(text_position(&output, "−6.0 dB", bar).is_some());
+
+    // The text of the field alone, or a value above the bar.
+    let quiet = ui.session().stamp();
+    press(&mut ui, edge, Modifiers::ALT);
+    enter(&mut ui, "−6.0 dB");
+    assert_eq!(ui.session().stamp(), quiet);
+    press(&mut ui, edge, Modifiers::ALT);
+    enter(&mut ui, "+20");
+    assert_eq!(master(&ui), 1.5);
+
+    // A double-click away from the text resets, in one step. The first click does nothing.
+    let loud = ui.session().stamp();
+    press(&mut ui, edge, Modifiers::NONE);
+    assert_eq!(ui.session().stamp(), loud);
+    press(&mut ui, edge, Modifiers::NONE);
+    assert_eq!(master(&ui), 1.0);
+    assert_eq!(ui.session().stamp().revision, loud.revision + 1);
+
+    // On the text it types.
+    ui.frame_at_width(width, vec![Event::PointerGone]);
+    let unity = ui.session().stamp();
+    let on_text = text + vec2(10.0, 6.0);
+    press(&mut ui, on_text, Modifiers::NONE);
+    press(&mut ui, on_text, Modifiers::NONE);
+    assert_eq!(ui.session().stamp(), unity);
+    enter(&mut ui, "-inf");
+    assert_eq!(master(&ui), 0.0);
+    ui.app.dispatch(Action::Undo, &ui.ctx.clone());
+    assert_eq!(master(&ui), 1.0);
+
+    // A drag moves the value by its own length and saves once. Escape gives it up.
+    for (escape, expected) in [(true, 1.0), (false, 0.75)] {
+        let before = ui.session().stamp();
+        let from = bar.center();
+        ui.frame_at_width(width, vec![Event::PointerMoved(from), pointer(from, true)]);
+        for step in [10.0, 20.0] {
+            let at = from - vec2(step, 0.0);
+            ui.frame_at_width(width, vec![Event::PointerMoved(at)]);
+        }
+        let output = ui.frame_at_width(width, vec![]);
+        assert!((node(&output, MASTER).1.numeric_value().unwrap() - 0.75).abs() < 1e-6);
+        assert_eq!(ui.session().stamp(), before);
+        if escape {
+            ui.frame_at_width(
+                width,
+                vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        ui.frame_at_width(width, vec![pointer(from - vec2(20.0, 0.0), false)]);
+        assert!((master(&ui) - expected).abs() < 1e-6, "{}", master(&ui));
+    }
 }

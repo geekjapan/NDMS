@@ -1004,6 +1004,9 @@ impl Renderer {
         if let Some(waves) = &mut self.waves {
             waves.span(output.len(), self.sample_rate);
         }
+        if self.callback_left == 0 {
+            self.begin_call(output.len());
+        }
         let callback = std::mem::take(&mut self.callback_left).max(output.len());
         self.callback_left = callback - output.len();
         let preview = preview_position.is_some();
@@ -1083,20 +1086,26 @@ impl Renderer {
             if let Some(modulation) = &mut self.modulation {
                 frames = modulation.begin(
                     self.position,
-                    frames,
-                    &self.tempo,
+                    (segment, frames),
+                    (&self.tempo, !preview),
                     self.sample_rate,
                     &mut self.effects,
                     &mut self.tracks,
                 );
                 control = control.min(modulation.interval_left().unwrap_or(usize::MAX));
             }
+            self.begin_segment(segment, control);
             if !preview
                 && !self.faulted()
                 && let Some(midi) = &mut self.midi
             {
                 midi.update_articulation_gates(&self.mixer);
-                self.faulted |= !midi.schedule(self.position, frames as u32, &mut emit);
+                self.faulted |= !midi.schedule(
+                    (self.position, frames as u32),
+                    &self.tempo,
+                    self.sample_rate,
+                    &mut emit,
+                );
                 if offline
                     && let (Some(streams), Some(slots)) = (&self.streams, &self.session_audio)
                 {
@@ -1105,7 +1114,6 @@ impl Renderer {
                 self.leave_ahead();
             }
             let end = cursor + frames;
-            self.begin_segment(segment, control);
             self.render_span(
                 &mut output[cursor..end],
                 cue.as_deref_mut().map(|cue| &mut cue[cursor..end]),
@@ -1113,8 +1121,12 @@ impl Renderer {
                 preview,
                 monitor.as_deref_mut(),
             );
-            if !preview && let Some(midi) = &mut self.midi {
-                midi.finish_block();
+            if let Some(midi) = &mut self.midi {
+                if !preview {
+                    midi.finish_block();
+                }
+                let capture = midi.routed_capture.get_mut();
+                capture.frames = capture.frames.saturating_add(frames as u32);
             }
             if !preview
                 && let Some(window) = &self.loop_window
@@ -1147,9 +1159,23 @@ impl Renderer {
         }
     }
 
+    /// The host asks for this many frames, perhaps in shorter spans.
+    fn begin_call(&mut self, frames: usize) {
+        self.callback_left = frames;
+        if let Some(midi) = &mut self.midi {
+            midi.restart_segments();
+        }
+        if let Some(modulation) = &mut self.modulation {
+            modulation.restart_segments();
+        }
+    }
+
     fn begin_segment(&mut self, frames: usize, control: usize) {
         self.effects.begin_segment(self.position, frames, control);
         let segment = self.effects.track_segment();
+        if let Some(midi) = &mut self.midi {
+            midi.begin_segment(self.position, segment.end);
+        }
         for track in &mut self.tracks {
             if let TrackSource::Instrument(instrument) = track {
                 instrument.segment = segment;
@@ -1205,6 +1231,9 @@ impl Renderer {
         self.loop_fade.wrap();
         self.position = start;
         self.set_sample_phase(phase);
+        if let Some(midi) = &mut self.midi {
+            midi.restart_segments();
+        }
     }
 
     /// Move the beats that MIDI devices are waiting for along with the playhead's.
@@ -1420,6 +1449,7 @@ impl Renderer {
             if !preview && !output.is_empty() {
                 midi.player.clear_note_edit();
             }
+            midi.finish_segments(self.position, &self.tempo, self.sample_rate);
         }
         if self.faulted() {
             output.fill([0.0; 2]);
@@ -1688,7 +1718,7 @@ impl Renderer {
 
     /// Keep pan-law and insert gain ramps and one worker budget across device conversion spans.
     pub fn begin_device_output_callback(&mut self, frames: usize) {
-        self.callback_left = frames;
+        self.begin_call(frames);
         self.begin_master_pan_callback(frames);
         if let Some(waves) = &mut self.waves {
             waves.begin(frames, self.sample_rate);
@@ -1816,6 +1846,7 @@ impl Renderer {
                 .as_mut()
                 .is_some_and(|midi| midi.seek_session(frame, phase));
         if !session_seek && let Some(midi) = &mut self.midi {
+            midi.routed_capture.get_mut().restarted = true;
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
         if keep == Keep::Voices {
@@ -1889,6 +1920,12 @@ impl Renderer {
                 continue;
             }
             if let TrackSource::Instrument(source) = track {
+                if session_seek
+                    && source.wire.is_some()
+                    && let Some(midi) = &mut self.midi
+                {
+                    midi.end_source(frame, index);
+                }
                 if rolling {
                     source.release_for_playback_seek();
                 } else if keep_effects {
@@ -2017,11 +2054,17 @@ impl Renderer {
         if let Some(midi) = &mut self.midi
             && midi.has_routed_inputs()
         {
-            midi.routed_capture
-                .get_mut()
-                .events
-                .try_reserve_exact(capacity)
-                .map_err(|_| RenderError::MidiCapacity)?;
+            midi.routed_capture.get_mut().reserve(capacity)?;
+        }
+        Ok(())
+    }
+
+    /// Capture what each source track sends, controllers included, and leave the merge to the
+    /// reader. A full buffer drops events instead of stopping the renderer.
+    pub fn reserve_routed_sources(&mut self, capacity: usize) -> Result<(), RenderError> {
+        self.reserve_routed_capture(capacity)?;
+        if let Some(midi) = &mut self.midi {
+            midi.routed_capture.get_mut().follow_source_wires();
         }
         Ok(())
     }
@@ -2032,6 +2075,12 @@ impl Renderer {
             .map_or_else(RoutedMidiCapture::default, |midi| {
                 std::mem::take(midi.routed_capture.get_mut())
             })
+    }
+
+    /// Whether the clips started over since the last call.
+    pub fn take_routed_restart(&mut self) -> bool {
+        (self.midi.as_mut())
+            .is_some_and(|midi| std::mem::take(&mut midi.routed_capture.get_mut().restarted))
     }
 
     pub fn recycle_routed_capture(&mut self, capture: RoutedMidiCapture) {
@@ -2128,7 +2177,7 @@ impl Renderer {
                     && old.chain.is_native()
                 {
                     next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
-                    if (index != track && next.instrument.continue_unchanged(&mut old.instrument))
+                    if (index != track && next.continue_unchanged(old))
                         || (index == track && continued_program)
                     {
                         next.continue_played_from(old);
@@ -2243,7 +2292,7 @@ impl Renderer {
                 && let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old)
                 && next.chain.is_native()
                 && old.chain.is_native()
-                && next.instrument.continue_unchanged(&mut old.instrument)
+                && next.continue_unchanged(old)
             {
                 next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
                 next.continue_played_from(old);
@@ -2332,7 +2381,7 @@ impl Renderer {
                     _ => false,
                 }
             }
-            _ => next.instrument.continue_unchanged(&mut old.instrument),
+            _ => next.continue_unchanged(old),
         };
         if retained {
             next.continue_played_from(old);
@@ -2448,7 +2497,10 @@ impl Renderer {
         {
             return (previous.position, previous.tempo.sample_phase());
         }
-        let sample = self.tempo.seconds_at(previous.session_beat()) * self.sample_rate;
+        let sample = self
+            .tempo
+            .sample_at(previous.session_beat(), self.sample_rate)
+            + self.tempo.sample_phase();
         let frame = sample.round();
         (frame as u64, sample - frame)
     }
@@ -2806,6 +2858,9 @@ impl Renderer {
             return self.check_fault();
         }
         let underruns = self.streaming_stats().rt_underruns;
+        if self.callback_left == 0 {
+            self.begin_call(output.len());
+        }
         self.callback_left = self.callback_left.max(output.len());
         while !output.is_empty() {
             let mut frames = output.len().min(MIX_FRAMES);

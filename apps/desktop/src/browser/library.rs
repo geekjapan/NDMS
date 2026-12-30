@@ -380,7 +380,7 @@ pub(super) fn normalize(text: &str) -> String {
     text.nfkc().flat_map(char::to_lowercase).collect()
 }
 
-pub(super) fn supported(path: &Path) -> bool {
+pub(crate) fn supported(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
         AUDIO_EXTENSIONS
             .iter()

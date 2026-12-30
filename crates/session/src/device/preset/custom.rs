@@ -11,7 +11,7 @@ use ndms_racks::{Child, Payload};
 use serde_json::json;
 
 use super::{PresetTarget, TAG, UNSUPPORTED, read_node};
-use crate::device::{clipboard::assets::CustomAssets, code, get, get_mut, insert};
+use crate::device::{CUSTOM_MASTER, clipboard::assets::CustomAssets, code, get, get_mut, insert};
 use crate::edit::{Candidate, object};
 use crate::identity::DevicePosition;
 use crate::program_authoring::{
@@ -266,6 +266,11 @@ pub(in crate::device) fn apply(
     kind: DeviceKind,
     preset: &CustomPreset,
 ) -> Result<(), SessionError> {
+    if let PresetTarget::Append(track) | PresetTarget::InPlace { track, .. } = target
+        && track == TrackId::MASTER
+    {
+        return Err(CUSTOM_MASTER);
+    }
     preset.check(kind)?;
     let saved = preset.saved()?;
     let builtin = custom_preset_kind(kind);

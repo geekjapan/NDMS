@@ -50,6 +50,13 @@ fn graph_stamp(
     }
 }
 
+impl ArrangementRolling {
+    /// Whether the song returns to where the last take began.
+    pub(crate) fn is_retake(&self) -> bool {
+        self.retake_frame.is_some()
+    }
+}
+
 impl ArrangementCountIn {
     pub(crate) fn count_in(&self) -> &ndms_realtime::CountInClock {
         &self.count.clock
@@ -442,6 +449,19 @@ impl Playback {
         clock
     }
 
+    /// Let the keyboard see what the stepped clock has rendered, as a frame of the app does.
+    #[cfg(test)]
+    pub(crate) fn observe_test_clock(&mut self) {
+        self.snapshot = Some(self.output.as_mut().unwrap().control().snapshot());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pressed_pitches(&mut self, track: usize) -> u128 {
+        let stamp = self.graph_target.expect("test graph");
+        let control = self.output.as_mut().expect("test output").control();
+        control.pressed_pitches(stamp, track)
+    }
+
     /// The same clock as a connected device whose outputs Main and Cue can use.
     #[cfg(test)]
     pub(crate) fn connect_stepped_test_device(
@@ -457,6 +477,12 @@ impl Playback {
         self.graph_target = Some(stamp);
         clock
     }
+    /// Block until the graph being prepared is ready, and leave it for the next tick.
+    #[cfg(test)]
+    pub(crate) fn test_clock_position(&mut self) -> u64 {
+        self.output.as_mut().unwrap().control().snapshot().position
+    }
+
     /// Block until the graph being prepared is ready, and leave it for the next tick.
     #[cfg(test)]
     pub(crate) fn wait_for_prepared_graph(&mut self) {
@@ -757,10 +783,12 @@ impl Playback {
         plan: ndms_session::SessionTakePlan,
         quantized: bool,
     ) -> Result<Option<ndms_realtime::SessionRequestId>, String> {
-        if self
-            .slots
-            .get(&plan.track_index)
-            .is_none_or(|slot| slot.active.is_none() && slot.pending.is_none())
+        // An overdub plays the clip that it adds to, so it launches from an idle track too.
+        if plan.overdub_length().is_none()
+            && self
+                .slots
+                .get(&plan.track_index)
+                .is_none_or(|slot| slot.active.is_none() && slot.pending.is_none())
         {
             return Ok(None);
         }

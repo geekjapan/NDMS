@@ -12,6 +12,7 @@ mod envelope_edits;
 ))]
 mod recording;
 mod replacement;
+mod saved_presets;
 mod session;
 
 #[derive(Default)]
@@ -1089,7 +1090,8 @@ fn f1880_palette_navigates_return_master_and_tracks_and_remembers_recent() {
         app.dispatch(action, &ctx);
     }
     assert_eq!(app.workspace.as_ref().unwrap().selected_track(), Some(hall));
-    assert!(app.show_mixer);
+    // Picking a return selects it and opens nothing, MainWindow.Palette.cs 228-233.
+    assert!(!app.show_mixer);
 
     open(&mut app, &ctx);
     let (nodes, _) = frame(&mut app, &ctx, vec![]);

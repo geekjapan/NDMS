@@ -51,6 +51,11 @@ impl SynthScope {
         active: f32,
         [left, right]: Frame,
     ) {
+        if let Some((slots, wheels)) = state.wheels.as_ref().zip(device.wheels()) {
+            for (slot, value) in slots.iter().zip(wheels) {
+                slot.store(value.to_bits(), Relaxed);
+            }
+        }
         let mut consort;
         let mut pentad;
         let samples: &[f32] = match self {
@@ -216,6 +221,7 @@ struct ScopeState {
     length: usize,
     values: [AtomicU32; TWIN_SCOPE_VALUES],
     snapshot: Option<SnapshotScope>,
+    wheels: Option<[AtomicU32; 2]>,
     /// The peak in slot 6 holds until an editor reads it.
     latched_peak: bool,
     /// Three LFOs for each part, or one for an instrument with a single LFO.
@@ -268,6 +274,14 @@ impl InstrumentScope {
             previous,
             next,
         })
+    }
+
+    /// The pitch and mod wheels of an instrument whose scope has no room for them in Nota.
+    pub fn wheels(&self) -> Option<[f32; 2]> {
+        let wheels = self.0.wheels.as_ref()?;
+        Some(std::array::from_fn(|index| {
+            f32::from_bits(wheels[index].load(Relaxed))
+        }))
     }
 
     pub fn bind_device_telemetry(&self, policy: &DeviceTelemetryPolicy) {
@@ -357,6 +371,7 @@ impl ScopeTiming {
                 SynthScope::Pendulum => Some(SnapshotScope::new(length, None)),
                 _ => None,
             },
+            wheels: device.wheels().map(|_| Default::default()),
             latched_peak: matches!(scope, SynthScope::Sampler(_)),
             lfos: (0..device.lfo_count())
                 .map(|_| SnapshotScope::new(4, None))

@@ -157,7 +157,7 @@ impl Chooser {
 
     fn select(&mut self, path: PathBuf) {
         self.error = None;
-        if self.mode == Mode::Many {
+        if self.dialog.many(self.mode) {
             if !self.selected.remove(&path) {
                 self.selected.insert(path);
             }

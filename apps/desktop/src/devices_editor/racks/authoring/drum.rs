@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::{self, Button, Id, Ui};
 use ndms_engine::RackControl;
 use ndms_racks::{RackKind, RackReadback};
@@ -222,7 +223,7 @@ pub(in crate::devices_editor::racks) fn show(
                 if ui
                     .add_enabled(
                         free.is_some() && rack.chains.len() < chain_limit(rack.controls.kind),
-                        Button::new("Add pad"),
+                        Button::new(loc("Add pad")),
                     )
                     .clicked()
                     && let Some(note) = free
@@ -243,9 +244,9 @@ pub(in crate::devices_editor::racks) fn show(
                 if let Some(bank) = selection.bank {
                     pad_grid(ui, rack, &entries, bank, &mut selection, edit, readback);
                     if entries.iter().any(|(key, _)| key.1 > 0) {
-                        ui.label(theme::secondary(
+                        ui.label(theme::secondary(loc(
                             "Use Mixer or Chain to select layered pads.",
-                        ));
+                        )));
                     }
                 } else {
                     pad_picker(ui, rack, &entries, &mut selection, edit);
@@ -253,7 +254,7 @@ pub(in crate::devices_editor::racks) fn show(
             }
             View::Mixer => {
                 if entries.is_empty() {
-                    ui.label(theme::secondary("No pads in this bank."));
+                    ui.label(theme::secondary(loc("No pads in this bank.")));
                 }
                 for &(key, index) in &entries {
                     let chain = &rack.chains[index];
@@ -480,13 +481,15 @@ fn pad_grid(
                                     drum_pad: Some(pitch),
                                 },
                             };
-                            crate::card_actions::rack_sample::drop_on(
+                            if let Some(note) = crate::card_actions::rack_sample::drop_on(
                                 ui,
                                 response.rect,
                                 edit.stamp,
                                 target,
-                                usize::from(bank_notes(bank).end() - pitch) + 1,
-                            );
+                                pitch,
+                            ) {
+                                select(selection, (i32::from(note), 0));
+                            }
                         }
                     }
                     if response.clicked() {
@@ -577,13 +580,10 @@ struct Audition {
 }
 
 fn hold_audition(ui: &Ui, response: &egui::Response, edit: &RackEditor<'_>, pitch: u8) {
-    if !edit.drum_audition
-        || ui.ctx().viewport_id() != egui::ViewportId::ROOT
-        || !response.enabled()
-    {
+    if !response.enabled() {
         return;
     }
-    let key = response.id.with("held-pad");
+    let key = response.id.with(("held-pad", ui.ctx().viewport_id()));
     let has_focus = response.has_focus() && !egui::Popup::is_any_open(ui.ctx());
     let (starts, held) = ui.input(|input| {
         let active = input.focused
@@ -611,7 +611,8 @@ fn hold_audition(ui: &Ui, response: &egui::Response, edit: &RackEditor<'_>, pitc
         let started = (pointer_held && input.pointer.primary_pressed()) || key_started;
         (started, active && (pointer_held || key_held))
     });
-    let frame = ui.ctx().cumulative_frame_nr();
+    // A detached window is drawn inside the root frame, which is where the note is taken.
+    let frame = ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT);
     ui.data_mut(|data| {
         let continued = data
             .get_temp::<(Stamp, u64)>(key)
@@ -643,11 +644,8 @@ pub(crate) fn take_audition(ctx: &egui::Context, session: &ProjectSession) -> Op
         data.remove::<Audition>(key);
         audition
     })?;
-    if audition.frame != ctx.cumulative_frame_nr()
+    if audition.frame != ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT)
         || audition.stamp != session.stamp()
-        || !ctx.input(|input| {
-            input.focused && !input.events.contains(&egui::Event::WindowFocused(false))
-        })
         || session.device_id(audition.track, ndms_session::DeviceKind::Instrument, 0)
             != Some(audition.rack)
     {

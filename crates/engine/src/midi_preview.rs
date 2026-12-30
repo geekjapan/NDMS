@@ -141,7 +141,8 @@ impl MidiPreview {
         ) {
             return Err(RenderError::MidiCapacity);
         }
-        let input_events = crate::instrument::input_capacity(&timeline, loop_releases.as_deref())?;
+        let input_events =
+            crate::instrument::input_capacity(&timeline, loop_releases.as_deref(), 0)?;
         let player = if audio {
             timeline.new_player_with_audio()
         } else {
@@ -503,6 +504,7 @@ impl Renderer {
         }
         self.set_sample_phase(phase);
         self.continue_session_wires(previous, true);
+        self.take_routed_restart();
         true
     }
 

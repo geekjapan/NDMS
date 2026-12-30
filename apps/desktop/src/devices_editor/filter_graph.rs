@@ -4,13 +4,15 @@
 
 use crate::settings::loc;
 use eframe::egui::{
-    self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextFormat, Ui,
-    text::LayoutJob,
+    self, Align2, Color32, FontId, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextFormat,
+    Ui, text::LayoutJob,
 };
 use ndms_session::{Command, DeviceKind, Stamp};
 
 use super::{
-    Card, Chain, kind,
+    Card, Chain,
+    fields::Unit,
+    kind,
     parameters::{Parameter, graph_entry, instrument_control, units::Quantity},
 };
 use crate::theme::{self, AMBER, INK, WELL};
@@ -21,10 +23,12 @@ mod spectrum;
 mod tests;
 
 use response::Filter;
-pub(crate) use spectrum::{SPECTRUM_SAMPLES, spectrum_bands};
+pub(crate) use spectrum::{SPECTRUM_SAMPLES, display_bands, spectrum_bands};
 
 const HEIGHT: f32 = 104.0;
 const AXIS: f32 = 19.0;
+/// The Sampler's cutoff, which its page and its graph write the same way.
+pub(super) const SAMPLER: Unit = Unit::Hertz(20.0, 20_000.0);
 
 /// What the running instrument adds to its filter graph.
 #[derive(Clone, Copy)]
@@ -150,7 +154,14 @@ fn show_inner(
             }
             let typed = matches!(
                 registration.slug,
-                "synth" | "volt" | "aurora" | "bass" | "operator" | "mosaic" | "consort"
+                "synth"
+                    | "volt"
+                    | "aurora"
+                    | "bass"
+                    | "operator"
+                    | "mosaic"
+                    | "consort"
+                    | "sampler"
             );
             let capture = response.id.with("stamp");
             if (response.is_pointer_button_down_on() || response.clicked())
@@ -172,6 +183,11 @@ fn show_inner(
             if active && let Some(at) = response.interact_pointer_pos() {
                 let x = f64::from(((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0));
                 let y = f64::from(((plot.bottom() - at.y) / plot.height()).clamp(0.0, 1.0));
+                let [x, y] = if matches!(registration.slug, "sampler" | "mosaic") {
+                    nudged(ui, &response, plot, at, &filter)
+                } else {
+                    [x, y]
+                };
                 let axes = [filter.cutoff, filter.resonance];
                 let changes =
                     graph_entry::pad_drag(ui, &response, (card, chain), axes, [x, y], committed);
@@ -195,7 +211,9 @@ fn show_inner(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
             let heard = live.cutoff(registration.slug);
-            draw(ui, plot, &filter, (hover, active), live.spectrum, heard);
+            let held = active && !committed;
+            let bands = spectrum::follow(ui, response.id, live.spectrum, &filter);
+            draw(ui, plot, &filter, hover, bands.as_ref(), (heard, held));
             if typed {
                 let cutoff = Quantity::Log(filter.hz(0.), filter.hz(1.), "Hz", 0);
                 let reso = match registration.slug {
@@ -233,13 +251,37 @@ fn show_inner(
     });
 }
 
+/// A drag anywhere moves the filter from where it stands, and Shift slows it down
+/// (SamplerViews.cs:729-760).
+fn nudged(ui: &Ui, response: &egui::Response, plot: Rect, at: Pos2, filter: &Filter) -> [f64; 2] {
+    let key = response.id.with("nudged");
+    let started = ui.input(|input| input.pointer.primary_pressed());
+    let held = ui.data(|data| data.get_temp::<(Pos2, [f64; 2])>(key));
+    let (last, [x, y]) = held.filter(|_| !started).unwrap_or_else(|| {
+        let from = ui.input(|input| input.pointer.press_origin()).unwrap_or(at);
+        (from, [filter.cutoff.1, filter.resonance.1])
+    });
+    let speed = if ui.input(|input| input.modifiers.shift) {
+        0.2
+    } else {
+        1.0
+    };
+    let moved = (at - last) / plot.size();
+    let next = [
+        (x + speed * filter.travel() * f64::from(moved.x)).clamp(0.0, 1.0),
+        (y - speed * f64::from(moved.y)).clamp(0.0, 1.0),
+    ];
+    ui.data_mut(|data| data.insert_temp(key, (at, next)));
+    next
+}
+
 fn draw(
     ui: &Ui,
     plot: Rect,
     filter: &Filter,
-    (hover, dragging): (Option<Pos2>, bool),
-    spectrum: Option<(f64, &[f32])>,
-    heard: Option<f64>,
+    hover: Option<Pos2>,
+    spectrum: Option<&[f32; spectrum::BANDS]>,
+    (heard, held): (Option<f64>, bool),
 ) {
     let painter = ui.painter();
     let clipped = painter.with_clip_rect(plot);
@@ -263,8 +305,7 @@ fn draw(
         clipped.hline(plot.x_range(), y_at(db), Stroke::new(1.0, grid));
     }
 
-    if let Some(bands) = spectrum.and_then(|(rate, samples)| spectrum::bands(rate, samples, filter))
-    {
+    if let Some(bands) = spectrum {
         let points = bands
             .iter()
             .enumerate()
@@ -294,7 +335,7 @@ fn draw(
     let mut edited = Vec::new();
     let mut secondary = Vec::new();
     for i in 0..=steps {
-        let hz = filter.hz(i as f64 / steps as f64);
+        let hz = filter.axis_hz(i as f64 / steps as f64);
         let response = filter.response(hz);
         let point = |db| egui::pos2(x_at(hz), y_at(db));
         points.push(point(response.gain_db));
@@ -310,26 +351,44 @@ fn draw(
     if !edited.is_empty() {
         clipped.add(Shape::line(edited, Stroke::new(1.0, edited_ink)));
     }
-    clipped.add(Shape::line(points, Stroke::new(1.5, bright)));
-
     let marker = egui::pos2(
         x_at(cutoff),
-        y_at(cutoff_response.edited_db.unwrap_or(cutoff_response.gain_db)),
+        match filter.on_line() {
+            // Only the exact cutoff reaches the bottom of a notch, so the handle keeps to the
+            // line as drawn (VoltFilter.cs, `Render`).
+            true => {
+                let at = filter.cutoff.1.clamp(0.0, 1.0) as f32 * steps as f32;
+                let left = (at as usize).min(steps - 1);
+                egui::lerp(points[left].y..=points[left + 1].y, at - left as f32)
+            }
+            false => y_at(cutoff_response.edited_db.unwrap_or(cutoff_response.gain_db)),
+        },
     );
-    clipped.vline(
-        marker.x,
-        marker.y..=plot.bottom(),
-        Stroke::new(
-            1.0,
-            amber.gamma_multiply_u8(if dragging { 0x90 } else { 0x55 }),
-        ),
-    );
-    let core = if dragging { bright } else { well };
-    clipped.circle(marker, 3.5, core, Stroke::new(1.5, bright));
+    // An Off filter is a thin line that lights no cutoff (SamplerViews.cs:714,771-772).
+    let line_ink = if filter.idle() { axis_ink } else { bright };
+    if !filter.idle() {
+        clipped.add(wash(&points, plot.bottom(), bright.gamma_multiply(0.12)));
+    }
+    let width = if filter.idle() { 1.2 } else { 1.5 };
+    clipped.add(Shape::line(points, Stroke::new(width, line_ink)));
+    if !filter.idle() {
+        clipped.extend(Shape::dashed_line(
+            &[marker, egui::pos2(marker.x, plot.bottom())],
+            Stroke::new(1.0, amber.gamma_multiply_u8(if held { 0x90 } else { 0x55 })),
+            3.0,
+            3.0,
+        ));
+        if held {
+            clipped.circle_filled(marker, 8.0, bright.gamma_multiply(0.25));
+        }
+        let core = if held { bright } else { well };
+        clipped.circle(marker, 3.5, core, Stroke::new(1.5, bright));
+    }
 
     let font = FontId::monospace(10.0);
-    // SamplerViews.cs:776-785 leaves the line out while the voice sits on the set cutoff.
-    if let Some(hz) = heard.filter(|hz| (hz / cutoff).log2().abs() > 0.05) {
+    // SamplerViews.cs:776-785 leaves the line out while the voice sits on the set cutoff, and
+    // while the filter is off.
+    if let Some(hz) = heard.filter(|hz| !filter.idle() && (hz / cutoff).log2().abs() > 0.05) {
         let x = x_at(hz);
         clipped.vline(x, plot.y_range(), Stroke::new(1.2, second));
         let label = painter.layout_no_wrap("live".into(), font.clone(), second);
@@ -365,29 +424,30 @@ fn draw(
         );
     }
     let axis_y = plot.bottom() + AXIS / 2.0;
-    let label = painter.layout_no_wrap(
-        hz_label(cutoff),
-        font.clone(),
-        if dragging { bright } else { amber },
-    );
-    let text_x = (marker.x - label.size().x / 2.0).clamp(
-        plot.left(),
-        (plot.right() - label.size().x).max(plot.left()),
-    );
-    let cutoff_pos = egui::pos2(text_x, axis_y - label.size().y / 2.0);
-    for (hz, text) in [(100.0, "100"), (1_000.0, "1k"), (10_000.0, "10k")] {
-        let axis = painter.layout_no_wrap(text.into(), font.clone(), axis_ink);
-        let pos = egui::pos2(x_at(hz) - axis.size().x / 2.0, axis_y - axis.size().y / 2.0);
-        if !Rect::from_min_size(pos, axis.size())
-            .intersects(Rect::from_min_size(cutoff_pos, label.size()).expand(4.0))
-        {
-            painter.galley(pos, axis, Color32::PLACEHOLDER);
+    let place = |hz: f64, text: String, ink| {
+        let label = painter.layout_no_wrap(text, font.clone(), ink);
+        let end = (plot.right() - label.size().x).max(plot.left());
+        let left = (x_at(hz) - label.size().x / 2.0).clamp(plot.left(), end);
+        (egui::pos2(left, axis_y - label.size().y / 2.0), label)
+    };
+    let lit = (!filter.idle())
+        .then(|| place(cutoff, hz_label(cutoff), if held { bright } else { amber }));
+    let taken = (lit.as_ref()).map(|(at, text)| Rect::from_min_size(*at, text.size()).expand(4.0));
+    let mut end = f32::NEG_INFINITY;
+    for hz in filter.marks() {
+        let (at, text) = place(hz, axis_label(hz), axis_ink);
+        let bounds = Rect::from_min_size(at, text.size());
+        if at.x > end + 3.0 && taken.is_none_or(|taken| !taken.intersects(bounds)) {
+            end = bounds.right();
+            painter.galley(at, text, Color32::PLACEHOLDER);
         }
     }
-    painter.galley(cutoff_pos, label, Color32::PLACEHOLDER);
+    if let Some((at, text)) = lit {
+        painter.galley(at, text, Color32::PLACEHOLDER);
+    }
 
     if let Some(at) = hover {
-        let hz = filter.hz(f64::from((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0));
+        let hz = filter.axis_hz(f64::from((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0));
         let db = filter.response(hz).gain_db;
         let y = y_at(db);
         // FilterGraphBase.cs:215-223
@@ -418,6 +478,31 @@ fn draw(
         let [ground, edge] = ["SurfaceRaised", "BorderDefault"].map(theme::role);
         clipped.rect(tip, 3, ground, Stroke::new(1.0, edge), StrokeKind::Inside);
         clipped.galley(tip.min + egui::vec2(5.0, 3.0), label, Color32::PLACEHOLDER);
+    }
+}
+
+/// A light fill from a line down to the floor of the plot.
+fn wash(line: &[Pos2], floor: f32, color: Color32) -> Mesh {
+    let mut mesh = Mesh::default();
+    for (i, &at) in line.iter().enumerate() {
+        mesh.colored_vertex(at, color);
+        mesh.colored_vertex(egui::pos2(at.x, floor), color);
+        if let Some(left) = (i as u32 * 2).checked_sub(2) {
+            mesh.add_triangle(left, left + 1, left + 2);
+            mesh.add_triangle(left + 1, left + 2, left + 3);
+        }
+    }
+    mesh
+}
+
+fn axis_label(hz: f64) -> String {
+    let thousands = hz / 1_000.0;
+    if hz < 999.5 {
+        format!("{hz:.0} Hz")
+    } else if (thousands - thousands.round()).abs() < 0.025 {
+        format!("{thousands:.0} k")
+    } else {
+        format!("{thousands:.1} k")
     }
 }
 

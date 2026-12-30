@@ -726,8 +726,11 @@ impl DeviceEditor {
             None if stage == DeviceKind::Audio && matches!(builtin, 0 | 13) => [960.0, 600.0],
             // Auto Filter, Forge and Prism: the centre and side columns with their last rows.
             None if stage == DeviceKind::Audio && matches!(builtin, 7 | 17 | 21) => [720.0, 720.0],
-            // The card of a Rhythm has sixteen steps side by side.
-            None if stage == DeviceKind::Instrument && builtin == super::rhythm::KIND => {
+            // CardWidth of the Sampler, Physical, Aurora, Bass, Grain, and Rhythm cards.
+            None if stage == DeviceKind::Instrument && builtin == 1 => [780.0, 600.0],
+            None if stage == DeviceKind::Instrument
+                && (matches!(builtin, 2 | 5 | 7 | 10) || builtin == super::rhythm::KIND) =>
+            {
                 [720.0, 600.0]
             }
             None => [480.0, 600.0],
@@ -745,6 +748,11 @@ impl DeviceEditor {
             });
         let mut preset_id = child_page.and_then(|(_, preset)| preset);
         let mut child_commands = Vec::new();
+        let plugins = if child_page.is_some_and(|(page, _)| page.drum_rack.is_some()) {
+            self.browser_plugin_catalog(session.stamp().generation)
+        } else {
+            Vec::new()
+        };
         #[cfg(any(
             target_os = "macos",
             all(
@@ -918,8 +926,7 @@ impl DeviceEditor {
                                     super::racks::RackSurface {
                                         dock: Some(DockControls::window(language)),
                                         meters: self.device_meters.as_ref(),
-                                        drum_audition: false,
-                                        plugins: &[],
+                                        plugins: &plugins,
                                         plugin_visibility: &self.rack_plugin_visibility,
                                         #[cfg(any(
                                             target_os = "macos",
@@ -963,7 +970,6 @@ impl DeviceEditor {
                                     super::racks::RackSurface {
                                         dock: Some(DockControls::window(language)),
                                         meters: self.device_meters.as_ref(),
-                                        drum_audition: false,
                                         plugins: &[],
                                         plugin_visibility: &self.rack_plugin_visibility,
                                         #[cfg(any(
@@ -996,6 +1002,7 @@ impl DeviceEditor {
                                         grain: &mut self.grain,
                                         sampler: &mut self.sampler,
                                         mosaic: &mut self.mosaic,
+                                        playhead: self.playhead,
                                     },
                                 );
                             }

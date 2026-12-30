@@ -411,6 +411,7 @@ fn f1037_gamepad_mappings_learned_into_a_song_work_on_another_computer() {
                 number: 31,
             },
             LearnTarget::Fixed(track, Parameter::Gain),
+            None,
         )
         .unwrap();
     session.apply_manual(session.stamp(), &[gain]).unwrap();
@@ -752,6 +753,90 @@ fn a_built_in_instrument_control_is_saved_in_the_song_by_its_nota_id() {
     }
 }
 
+// RhythmInstrumentCard.cs 154, 172 and 394 and MacroPanel.cs 168 bind these values.
+#[test]
+fn f1213_every_rhythm_value_learned_into_the_song_moves_only_itself_after_reopen() {
+    use ndms_session::DeviceKind;
+    let mut session = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"name":"Drums","instrument":{"kind":12}}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let values = |session: &ProjectSession| {
+        let node = &session.document().manifest()["tracks"][0]["instrument"];
+        crate::devices_editor::learnable_parameters(
+            session.document(),
+            DeviceKind::Instrument,
+            node,
+        )
+        .collect::<Vec<_>>()
+    };
+    let device = |session: &ProjectSession| {
+        let track = session.track_id(0).unwrap();
+        session.device_id(track, DeviceKind::Instrument, 0).unwrap()
+    };
+    let address = |at: usize| [0xb1 + (at / 100) as u8, (at % 100) as u8 + 1];
+    let parameters = values(&session);
+    assert!(parameters.len() > 50);
+    let mut c = controller();
+    frame(
+        &mut c,
+        &session,
+        &context(),
+        Some("Save MIDI Learn in song"),
+    );
+    for (at, (index, name, ..)) in parameters.iter().enumerate() {
+        let target = device::Target::for_card(&session, track, device(&session), *index);
+        c.learn_target(LearnTarget::Device(target.unwrap()));
+        let [status, number] = address(at);
+        let commands = poll(&mut c, &session, &[[status, number, 0]]);
+        assert_eq!(commands.len(), 1, "{name}");
+        session.apply_manual(session.stamp(), &commands).unwrap();
+    }
+    assert_eq!(values(&session), parameters);
+
+    let dir = tempfile::tempdir().unwrap();
+    let copy = ndms_storage::save_as(session.document(), &dir.path().join("Learn.nota")).unwrap();
+    assert_eq!(copy.midi_map_rows().len(), parameters.len());
+    let mut reopened = ProjectSession::new(copy);
+    let mut c = controller();
+    for (at, (index, name, current, low, high)) in parameters.iter().enumerate() {
+        let before = values(&reopened);
+        let [status, number] = address(at);
+        let to = if (current - high).abs() < 1e-6 {
+            0
+        } else {
+            127
+        };
+        let commands = poll(&mut c, &reopened, &[[status, number, to]]);
+        assert!(
+            matches!(commands.as_slice(), [Command::SetDeviceParameter { device: id, index: moved, .. }]
+                if *id == device(&reopened) && moved == index),
+            "{name}: {commands:?}"
+        );
+        reopened.apply_manual(reopened.stamp(), &commands).unwrap();
+        for (old, new) in before.iter().zip(values(&reopened)) {
+            if old.0 != *index {
+                assert_eq!(*old, new, "{name} moved {}", old.1);
+                continue;
+            }
+            let expected = if to == 0 { low } else { high };
+            assert!(
+                (new.2 - expected).abs() < 1e-3,
+                "{name}: {} of {expected}",
+                new.2
+            );
+        }
+        reopened.undo(reopened.stamp()).unwrap();
+        assert_eq!(values(&reopened), before, "{name}");
+        // The control goes back too, so the next message is no jump from the undone value.
+        poll(&mut c, &reopened, &[]);
+    }
+}
+
 #[test]
 fn mcp_surface_selection_requires_the_exact_saved_profile_and_shared_physical_input() {
     use crate::midi_monitor::Monitor;
@@ -1059,6 +1144,7 @@ fn shared_cc_in_a_saved_song_is_one_hardware_edit_then_relearn_moves_only_one_ta
             p,
             cc(number).launch_source().unwrap(),
             LearnTarget::Fixed(p.track_id(track).unwrap(), parameter),
+            None,
         )
         .unwrap()
     };
@@ -1245,6 +1331,7 @@ fn a_song_rebind_takes_over_one_fixed_target_until_removed_or_undone() {
             &project,
             cc(31).launch_source().unwrap(),
             LearnTarget::Fixed(track, Parameter::Pan),
+            None,
         )
         .unwrap();
     project.apply_manual(project.stamp(), &[move_pan]).unwrap();
@@ -1528,4 +1615,198 @@ fn f1037_removing_macro_row_resolved_by_param_id_deletes_that_macro_only() {
 }
 
 mod menu;
+mod programs;
 mod targets;
+
+// MidiLearnService.SaveMappings writes every rack control to midimap.json, so a song opens
+// with them on another computer. NDMS kept them in this computer's settings only.
+#[test]
+fn rack_controls_learned_into_a_song_work_after_it_is_opened_elsewhere() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    use ndms_session::{DeviceKind, RhythmEdit};
+    let child = |kind| Child {
+        kind,
+        ..Default::default()
+    };
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 60,
+        instrument: child(6),
+        effects: vec![child(4)],
+        ..Default::default()
+    });
+    let mut keys = RackState::empty(RackKind::Instrument);
+    keys.chains.push(Chain {
+        instrument: child(0),
+        midi: vec![child(4)],
+        effects: vec![child(2), child(4)],
+        ..Default::default()
+    });
+    keys.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut notes = RackState::empty(RackKind::Midi);
+    notes.chains.push(Chain {
+        midi: vec![child(4)],
+        ..Default::default()
+    });
+    let (document, keys) = ndms_project::ProjectDocument::new()
+        .with_plugin_state(&keys.encode().unwrap())
+        .unwrap();
+    let (document, notes) = document
+        .with_plugin_state(&notes.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"name":"Keys","midiEffects":[{"kind":6,"state":notes}],
+         "instrument":{"kind":3,"name":"Split","state":keys}},
+        {"type":1,"name":"Beat","instrument":{"kind":12}}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let beat = session.track_id(1).unwrap();
+    session
+        .apply_manual(
+            session.stamp(),
+            &[Command::EditRhythm {
+                track: beat,
+                edit: RhythmEdit::AddVoiceFx { voice: 1, kind: 4 },
+            }],
+        )
+        .unwrap();
+
+    let mut c = controller();
+    let ctx = context();
+    frame(&mut c, &session, &ctx, Some("Save MIDI Learn in song"));
+    // One poll edits a device's own controls before those inside racks.
+    let learned = [
+        (1, "1 Rhythm · v0_tune", "v0_tune"),
+        (0, "1 Rack · Gain", "Rack Volume"),
+        (0, "1 Rack · Chain 2 · Gain", "Chain Volume"),
+        (0, "1 Rack · Chain 1 · 2 Utility · Gain", "Gain"),
+        (0, "1 Rack · Chain 1 · 1 Synth · cutoff", "cutoff"),
+        (0, "1 Rack · Chain 2 · Pad 60 · 1 Utility · Gain", "Gain"),
+        (
+            0,
+            "1 Rack · Chain 2 · Pad 60 · 1 Volt · fil1freq",
+            "fil1freq",
+        ),
+        (0, "1 Rack · Chain 1 · 1 Velocity · Drive", "Drive"),
+        (1, "Rhythm · Voice 2 · 1 Utility · Gain", "Gain"),
+        // The MIDI Effect Rack comes first here too.
+        (0, "1 Rack · Macro 3", "Macro 3"),
+    ];
+    let choices = |session: &ProjectSession| {
+        (0..2)
+            .flat_map(|index| {
+                device::choices(session, session.track_id(index).unwrap())
+                    .into_iter()
+                    .map(move |(target, name)| (index, target, name))
+            })
+            .collect::<Vec<_>>()
+    };
+    let all = choices(&session);
+    let named = |track, name: &str| {
+        all.iter()
+            .filter(|(at, _, label)| *at == track && label == name)
+            .map(|(_, target, _)| *target)
+            .collect::<Vec<_>>()
+    };
+    for (index, (track, label, name)) in learned.iter().enumerate() {
+        // The MIDI Effect Rack comes first. Both racks have a Velocity in chain 1.
+        let target = *named(*track, label).first().unwrap_or_else(|| {
+            panic!(
+                "{label}: {:?}",
+                all.iter().map(|c| &c.2).collect::<Vec<_>>()
+            )
+        });
+        c.learn_target(LearnTarget::Device(target));
+        let commands = poll(&mut c, &session, &[[0xb1, 40 + index as u8, 1]]);
+        assert!(
+            matches!(commands.as_slice(), [Command::SetSongMidiMapping { name: saved, .. }] if saved == name),
+            "{label}: {commands:?}"
+        );
+        session.apply_manual(session.stamp(), &commands).unwrap();
+    }
+
+    // MidiLearn.cs has no address for a MIDI effect of an Instrument Rack.
+    let macros_only = *named(0, "1 Rack · Chain 1 · 1 Velocity · Drive")
+        .last()
+        .unwrap();
+    c.learn_target(LearnTarget::Device(macros_only));
+    assert!(poll(&mut c, &session, &[[0xb1, 60, 1]]).is_empty());
+    assert!(
+        c.learn_error
+            .is_some_and(|text| text.contains("rack macro"))
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    let copy =
+        ndms_storage::save_as(session.document(), &folder.path().join("racks.nota")).unwrap();
+    let mut reopened = ProjectSession::new(copy);
+    let values = |session: &ProjectSession| {
+        let track = session.track_id(0).unwrap();
+        let rack = |kind| {
+            session
+                .rack_state(session.device_id(track, kind, 0).unwrap())
+                .unwrap()
+        };
+        let (split, notes) = (rack(DeviceKind::Instrument), rack(DeviceKind::Midi));
+        let pad = split.chains[1].instrument.payload.rack().unwrap().chains[0].clone();
+        let voice = session
+            .rhythm_voice_fx(session.track_id(1).unwrap(), 1)
+            .unwrap();
+        json!([
+            ndms_instruments::read_parameter_values(
+                session.document(),
+                &session.document().manifest()["tracks"][1]["instrument"]
+            )
+            .unwrap(),
+            split.volume,
+            split.chains[1].gain,
+            split.chains[0].effects[1].params,
+            format!("{:?}", split.chains[0].instrument),
+            pad.effects[0].params,
+            format!("{:?}", pad.instrument),
+            notes.chains[0].midi[0].params,
+            voice[0].parameters,
+            notes.macro_values,
+        ])
+    };
+    let before = values(&reopened);
+    let mut elsewhere = controller();
+    let packets: Vec<_> = (0..learned.len() as u8)
+        .map(|index| [0xb1, 40 + index, 127])
+        .collect();
+    let commands = poll(&mut elsewhere, &reopened, &packets);
+    assert_eq!(commands.len(), learned.len(), "{commands:?}");
+    for (index, command) in commands.iter().enumerate() {
+        let prior = values(&reopened);
+        reopened
+            .apply_manual(reopened.stamp(), std::slice::from_ref(command))
+            .unwrap();
+        let next = values(&reopened);
+        for (at, (prior, next)) in prior
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(next.as_array().unwrap())
+            .enumerate()
+        {
+            assert_eq!(prior != next, at == index, "{} at {at}", learned[index].1);
+        }
+    }
+    let after = values(&reopened);
+    assert_eq!((&after[1], &after[2]), (&json!(2.0), &json!(2.0)));
+    assert_eq!(after[3][0], 24.0);
+    assert_eq!(after[5][0], 24.0);
+    assert_eq!(after[8][0], 24.0);
+    assert_eq!(after[9][2], 1.0);
+    for _ in &commands {
+        reopened.undo(reopened.stamp()).unwrap();
+    }
+    assert_eq!(values(&reopened), before);
+}

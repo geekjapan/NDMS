@@ -334,7 +334,6 @@ fn f1836_tags_keep_the_order_in_which_they_were_made() {
         app.press("Add tag");
         app.edit_title(title);
         app.press(color);
-        app.press("Save tag");
         app.press("Close");
     }
     for title in ["Alpha", "Zulu"] {
@@ -345,7 +344,6 @@ fn f1836_tags_keep_the_order_in_which_they_were_made() {
     app.press("Edit Tags");
     app.press_lower("Mike");
     app.edit_title("Bravo");
-    app.press("Save tag");
     app.press("Close");
     app.persist();
 
@@ -384,7 +382,6 @@ fn f1836_a_seventeenth_long_tag_persists_and_filters_the_assigned_device() {
     app.open_row_tags("Arp");
     app.press("New tag…");
     app.edit_title(title);
-    app.press("Save tag");
     app.press("Close");
     app.persist();
     let mut restarted = BrowserTest::new(temp.path(), 900.0);
@@ -404,7 +401,7 @@ fn f1836_a_seventeenth_long_tag_persists_and_filters_the_assigned_device() {
 }
 
 #[test]
-fn tag_editor_renames_recolors_and_rejects_duplicate_without_losing_assignments() {
+fn tag_editor_renames_and_recolors_without_losing_assignments() {
     let temp = tempfile::tempdir().unwrap();
     let mut app = BrowserTest::new(temp.path(), 900.0);
     // The previous on-disk format stored title strings on device rows without definitions.
@@ -425,12 +422,8 @@ fn tag_editor_renames_recolors_and_rejects_duplicate_without_losing_assignments(
     app.press("Browser view options");
     app.press("Edit Tags");
     app.press_lower("legacy");
-    app.edit_title("ＯＴＨＥＲ");
-    let output = app.press("Save tag");
-    assert!(text_position(&output, "A tag with that name already exists.").is_some());
     app.edit_title("Rhythm");
     app.press("Blue");
-    app.press("Save tag");
     let output = app.press("Close");
     assert!(text_position(&output, "legacy").is_none());
     assert!(text_position(&output, "Rhythm").is_some());
@@ -549,7 +542,6 @@ fn tagging_from_device_context_menu_creates_assigns_clears_and_deletes() {
     app.open_row_tags("Arp");
     app.press("New tag…");
     app.edit_title("Groove");
-    app.press("Save tag");
     app.press("Close");
 
     let output = app.press("Groove");
@@ -579,4 +571,63 @@ fn tagging_from_device_context_menu_creates_assigns_clears_and_deletes() {
     assert!(text_position(&output, "Groove").is_none());
     assert!(text_position(&output, "Scale").is_some());
     assert!(text_position(&output, "Arp").is_some());
+}
+
+/// TagEditorWindow.cs:85-131, BrowserLibraryService.cs:75-90.
+#[test]
+fn f1991_the_tag_editor_saves_each_change_without_a_save_button() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = BrowserTest::new(temp.path(), 900.0);
+    let titles = |app: &BrowserTest| {
+        let tags = app.browser.preferences.devices.tags.listed();
+        let row = |(_, title, color)| (title, color);
+        tags.into_iter().map(row).collect::<Vec<(String, _)>>()
+    };
+    let gold = [0xC8, 0xA2, 0x4B];
+    let blue = [0x5A, 0x7D, 0xE0];
+
+    // "New tag…" makes the tag and marks the device before anything is typed.
+    app.open_row_tags("Arp");
+    let output = app.press("New tag…");
+    assert!(text_position(&output, "Save tag").is_none());
+    assert_eq!(titles(&app), [("New tag".into(), gold)]);
+    let marked = |app: &BrowserTest, id: &str| {
+        let tags = &app.browser.preferences.devices.tags;
+        tags.assigned("midi:arpeggiator", id)
+    };
+    let id = app.browser.preferences.devices.tags.listed().remove(0).0;
+    assert!(marked(&app, &id));
+
+    // A colour is kept at once, and a name when the field is left.
+    app.press("Blue");
+    assert_eq!(titles(&app), [("New tag".into(), blue)]);
+    app.edit_title("Groove");
+    app.press("Add tag");
+    assert_eq!(
+        titles(&app),
+        [("Groove".into(), blue), ("New tag".into(), gold)]
+    );
+
+    // Two tags may share a name, and an empty name keeps the old one.
+    app.edit_title("Groove");
+    app.press("Close");
+    assert_eq!(
+        titles(&app),
+        [("Groove".into(), blue), ("Groove".into(), gold)]
+    );
+    app.press("Browser view options");
+    app.press("Edit Tags");
+    app.press("Add tag");
+    app.edit_title("  ");
+    app.press("Close");
+    let kept = [
+        ("Groove".into(), blue),
+        ("Groove".into(), gold),
+        ("New tag".into(), gold),
+    ];
+    assert_eq!(titles(&app), kept);
+    app.persist();
+    let restarted = BrowserTest::new(temp.path(), 900.0);
+    assert_eq!(titles(&restarted), kept);
+    assert!(marked(&restarted, &id));
 }

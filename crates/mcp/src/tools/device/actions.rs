@@ -383,7 +383,6 @@ pub(super) fn named(kind: i32) -> Value {
         _ => json!([]),
     }
 }
-
 pub(super) fn numbered(kind: i32) -> Vec<Value> {
     u32::try_from(kind)
         .ok()
