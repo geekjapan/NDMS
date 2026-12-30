@@ -422,6 +422,8 @@ mod track_order_tests;
 
 #[path = "loop_outline_tests.rs"]
 mod loop_outline_tests;
+#[path = "overview_tests.rs"]
+mod overview_tests;
 #[path = "sizing_tests.rs"]
 mod sizing_tests;
 
@@ -980,7 +982,8 @@ fn f1933_clip_menu_orders_edits_before_clipboard_then_delete_and_duplicates_once
     ui.frame(vec![secondary(false)]);
     let menu = ui.frame(vec![]);
     let rows = [
-        "Make unique",
+        // "Make unique" is only offered for a linked source (LaneControl.cs:1349).
+        "Rename",
         "Copy clip",
         "Cut clip",
         "Paste",
@@ -1074,7 +1077,8 @@ fn f1933_clip_menu_header_has_the_track_colour_first_and_the_kind_at_the_right()
         "Consolidate clips",
         "Deactivate",
         "Loop selection",
-        "Make unique",
+        // "Make unique" is only offered for a linked source (LaneControl.cs:1349).
+        "Rename",
         "Copy to Session",
         "Copy to scene",
         "Copy clip",

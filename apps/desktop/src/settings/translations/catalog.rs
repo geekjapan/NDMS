@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Catalog format adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use super::{ENGLISH, MAX_FILE_BYTES, Pack, Packs, Translation, valid_code};
+use super::{MAX_FILE_BYTES, Pack, Packs, Translation, references, valid_code};
 use crate::settings::Preferences;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -52,8 +52,7 @@ struct Index {
 }
 
 static KEY_SET: LazyLock<String> = LazyLock::new(|| {
-    let mut lines = ENGLISH
-        .iter()
+    let mut lines = references()
         .map(|reference| {
             let kind = if reference.counted { "plural" } else { "text" };
             let indices = (0..=9)

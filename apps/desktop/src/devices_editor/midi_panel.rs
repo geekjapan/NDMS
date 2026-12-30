@@ -7,6 +7,7 @@ mod graphs;
 #[cfg(test)]
 mod tests;
 
+use crate::settings::loc;
 use eframe::egui::{self, Color32, ComboBox, Ui};
 use ndms_engine::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 use ndms_midi_effects::{MidiEffectKind, SCALE_MASKS, parameter_values};
@@ -428,7 +429,7 @@ impl Panel<'_> {
             self.choice(ui, 7, "Rate", &["Per note", "Per bar"]);
             self.toggle(ui, 8, "Stay in C major");
             self.number(ui, 10, "Seed", 1.0, "", 0);
-            if ui.button("Reroll").clicked() {
+            if ui.button(loc("Reroll")).clicked() {
                 self.set(10, (self.i(10) % 999 + 1) as f32);
             }
             let locked = self.on(9);

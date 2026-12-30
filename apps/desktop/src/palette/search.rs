@@ -135,7 +135,7 @@ pub(super) fn arrange(
             .take_while(|hit| matches!(hit.group, Group::Recent(_)))
             .count();
         if recent > 0 {
-            headings.push((0, "Recent".to_owned()));
+            headings.push((0, crate::settings::loc("Recent").to_owned()));
         }
         if matches!(hits.get(recent), Some(hit) if matches!(hit.group, Group::Suggested(_))) {
             headings.push((recent, format!("Suggested · {suggested}")));

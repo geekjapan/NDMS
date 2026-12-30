@@ -2,6 +2,7 @@
 // Arm behavior follows Nota TrackArm.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{Context, Id};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -181,9 +182,9 @@ impl GroupLinks {
                 ui.add_sized([22.0, height], state_button("●", target.armed, WARNING))
             })
             .inner
-            .on_hover_text(
+            .on_hover_text(loc(
                 "Arm for recording. Alt bypasses the link. Command/Ctrl adds to the armed tracks.",
-            );
+            ));
         response.widget_info(|| {
             WidgetInfo::selected(
                 WidgetType::Checkbox,
@@ -201,7 +202,7 @@ impl GroupLinks {
 pub(crate) fn linked_mark(ui: &mut Ui, name: &str) {
     let response = ui
         .add(Label::new(secondary("🔗")).selectable(false))
-        .on_hover_text("Linked track");
+        .on_hover_text(loc("Linked track"));
     response.widget_info(|| {
         WidgetInfo::labeled(WidgetType::Label, true, format!("Linked track {name}"))
     });
@@ -221,7 +222,7 @@ pub(crate) fn link_button(
             |ui| ui.add_sized([22.0, height], state_button("🔗", on, SOLO)),
         )
         .inner
-        .on_hover_text("Link tracks for arming and Arrangement clip edits.");
+        .on_hover_text(loc("Link tracks for arming and Arrangement clip edits."));
     response.widget_info(|| {
         WidgetInfo::selected(
             WidgetType::Checkbox,

@@ -10,6 +10,7 @@ use crate::devices_editor::{
     },
     volt::wheel,
 };
+use crate::settings::loc;
 use crate::theme;
 use eframe::egui::{self, Rect, Sense, Stroke, Ui};
 use ndms_session::{Command, Stamp};
@@ -247,7 +248,7 @@ impl Panel<'_> {
             }
         }
         if matches!(kind, Control::Mod) {
-            ui.label(theme::secondary("Mod"));
+            ui.label(theme::secondary(loc("Mod")));
         }
         ui.spacing_mut().interact_size.y = 18.;
         let field = self.field(ui, numbers, index, value);
@@ -553,7 +554,7 @@ impl Panel<'_> {
     fn global(&mut self, ui: &mut Ui) {
         ui.push_id("global", |ui| {
             ui.horizontal(|ui| {
-                ui.label(theme::strong("Global", 12.));
+                ui.label(theme::strong(loc("Global"), 12.));
                 if self.params[42].value() >= 0.5
                     && let Some(active) = self.voices
                 {
@@ -575,7 +576,7 @@ impl Panel<'_> {
                 });
             }
             ui.horizontal_wrapped(|ui| {
-                ui.label(theme::secondary("Bend"));
+                ui.label(theme::secondary(loc("Bend")));
                 for stop in [2, 5, 12] {
                     let response =
                         ui.selectable_label(self.range == f64::from(stop), format!("±{stop}"));

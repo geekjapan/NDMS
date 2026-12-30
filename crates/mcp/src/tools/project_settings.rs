@@ -103,8 +103,25 @@ pub(super) fn edit(
     session: &mut ProjectSession,
     stamp: Stamp,
 ) -> Result<Value, String> {
+    if matches!(name, "set_track_color" | "set_piano_fold")
+        && session.track_index(track_id(args)?).is_none()
+    {
+        return Ok(Value::Null);
+    }
+    if name == "set_group_link" {
+        let track = track_id(args)?;
+        let tracks = &session.document().manifest()["tracks"];
+        if session
+            .track_index(track)
+            .is_none_or(|index| tracks[index]["type"] != 3)
+        {
+            return Ok(json!(false));
+        }
+    }
     let command = command(name, args)?;
-    session.apply(stamp, &[command]).map_err(session_error)?;
+    session
+        .apply_outside_history(stamp, command)
+        .map_err(session_error)?;
     match name {
         "set_sections"
         | "move_section"

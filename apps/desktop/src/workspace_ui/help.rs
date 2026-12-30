@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{documentation, project_focus, quiet_button, strong};
+use crate::settings::loc;
 use crate::{Action, settings::Translation};
 use eframe::egui::{self, Context, Id, Key, Modifiers, Ui, vec2};
 
@@ -330,14 +331,14 @@ fn content(
     let tr = |text: &'static str| language.text(text);
     match page {
         Page::About => {
-            ui.label(strong("NDMS", 19.0));
+            ui.label(strong(loc("NDMS"), 19.0));
             ui.label(format!("{}  {VERSION}", tr("Desktop version")));
             // Both ndms-desktop and ndms-engine inherit workspace.package.version.
             ui.label(format!("{}  {VERSION}", tr("NDMS Rust engine")));
             copy_versions(ui, language);
             ui.label(tr("Rust port of Nota."));
             ui.label(tr("Original Nota © 2026 Nota DAW Team and contributors."));
-            ui.label("AGPL-3.0-only");
+            ui.label(loc("AGPL-3.0-only"));
         }
         Page::Authors => {
             for line in AUTHORS.lines().filter(|line| !line.starts_with('#')) {

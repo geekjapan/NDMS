@@ -95,6 +95,7 @@ pub fn propose_act(
             | Command::CreateMidiClip { .. }
             | Command::AppendMidiNotes { .. }
             | Command::MoveClip { .. }
+            | Command::MoveArrangementClip { .. }
             | Command::CreateNote { .. }
             | Command::MoveNote { .. }
             | Command::SetNotePitch { .. }

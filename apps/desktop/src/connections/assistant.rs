@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::{self, Ui};
 use ndms_assistant::{
     ActProposal, Cancellation, Decision, ManualHit, Mode, preview_model_act, propose_act,
@@ -31,6 +32,8 @@ pub(crate) enum AssistantAction {
 #[derive(Default)]
 pub(crate) struct AssistantPanel {
     mode: Mode,
+    /// What the field holds. The question that was asked last is in `search`.
+    question: String,
     search: String,
     manual_language: &'static str,
     search_results: Option<Vec<ManualHit>>,
@@ -99,6 +102,7 @@ impl AssistantPanel {
 
     pub(crate) fn reset(&mut self) {
         self.semantic = None;
+        self.question.clear();
         self.search.clear();
         self.search_results = None;
         self.manual_reader = manual::Reader::default();
@@ -169,6 +173,7 @@ impl AssistantPanel {
         }
 
         if self.history.show(ui) {
+            self.question.clear();
             self.search.clear();
             self.search_results = None;
             self.manual_reader = manual::Reader::default();
@@ -186,14 +191,14 @@ impl AssistantPanel {
         let guide = guide.map(|topic| self.manual_reader.begin(topic));
         ui.add_enabled_ui(!recording, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut mode, Mode::Ask, "Ask");
-                ui.selectable_value(&mut mode, Mode::Act, "Act · Project edits");
+                ui.selectable_value(&mut mode, Mode::Ask, loc("Ask"));
+                ui.selectable_value(&mut mode, Mode::Act, loc("Act · Project edits"));
             });
         });
         if recording {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "Recording is active. Ask searches the manual.",
-            ));
+            )));
         } else if self.mode != mode {
             self.mode = mode;
             self.history.enter_mode(mode);
@@ -302,6 +307,7 @@ impl AssistantPanel {
             self.proposal = None;
         }
         if let Some(query) = self.local.take_manual_query() {
+            self.question.clone_from(&query);
             self.search = query;
             ui.ctx().request_repaint();
             return Some(AssistantAction::Search);
@@ -359,18 +365,18 @@ impl AssistantPanel {
         session: Option<&ProjectSession>,
     ) -> Option<AssistantAction> {
         let Some(session) = session else {
-            ui.label("Open a project to preview an edit.");
+            ui.label(loc("Open a project to preview an edit."));
             return None;
         };
-        ui.label(theme::secondary(
+        ui.label(theme::secondary(crate::settings::loc(
             "Choose a target for the model or prepare a manual edit.",
-        ));
+        )));
         if let Some(proposal) = &self.proposal {
             theme::panel(theme::WELL, 10, 8).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(theme::strong("Review proposed changes", 14.0));
+                ui.label(theme::strong(loc("Review proposed changes"), 14.0));
                 if proposal.summary.is_empty() {
-                    ui.label("The project already has these values.");
+                    ui.label(loc("The project already has these values."));
                 }
                 for change in &proposal.summary {
                     ui.label(change);
@@ -380,7 +386,10 @@ impl AssistantPanel {
                 .horizontal(|ui| {
                     if ui.add(theme::primary_button("Apply as one edit")).clicked() {
                         Some(AssistantAction::Apply(proposal.edit.stamp()))
-                    } else if ui.add(theme::quiet_button("Discard preview")).clicked() {
+                    } else if ui
+                        .add(theme::quiet_button(loc("Discard preview")))
+                        .clicked()
+                    {
                         Some(AssistantAction::Discard)
                     } else {
                         None
@@ -557,7 +566,7 @@ impl Draft {
                         .speed(0.25)
                         .suffix(" BPM"),
                 )
-                .on_hover_text("Proposed tempo");
+                .on_hover_text(loc("Proposed tempo"));
             }
         });
 
@@ -572,7 +581,7 @@ impl Draft {
             .and_then(|id| session.track_index(id))
             .map(|index| track_label(&tracks[index], index));
         let previous = self.track;
-        egui::ComboBox::from_label("Target track")
+        egui::ComboBox::from_label(loc("Target track"))
             .selected_text(selected_label.as_deref().unwrap_or("Choose…"))
             .show_ui(ui, |ui| {
                 for (index, track) in tracks.iter().enumerate() {
@@ -594,7 +603,7 @@ impl Draft {
                     && let Some(value) = &mut self.volume
                 {
                     ui.add(egui::DragValue::new(value).range(0.0..=1.5).speed(0.01))
-                        .on_hover_text("Proposed linear gain");
+                        .on_hover_text(loc("Proposed linear gain"));
                 }
             });
             ui.horizontal(|ui| {
@@ -608,7 +617,7 @@ impl Draft {
                     crate::theme::text_edit(
                         ui,
                         egui::TextEdit::singleline(name)
-                            .hint_text("New track name")
+                            .hint_text(loc("New track name"))
                             .char_limit(96),
                     );
                 }

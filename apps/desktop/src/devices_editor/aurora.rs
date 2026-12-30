@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 // Aurora card and table interaction follow Nota at ea4778c2.
 
+use crate::settings::loc;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
@@ -228,7 +229,7 @@ impl Editor {
                             }
                             ui.close();
                         }
-                        if ui.button("Remove imported table").clicked() {
+                        if ui.button(loc("Remove imported table")).clicked() {
                             controls
                                 .commands
                                 .push(table_command(device, osc, TableEdit::Clear));
@@ -239,7 +240,7 @@ impl Editor {
                     import = ui
                         .add_enabled(
                             self.jobs.iter().all(Option::is_none),
-                            egui::Button::new("Import…"),
+                            egui::Button::new(loc("Import…")),
                         )
                         .clicked();
                     if import {
@@ -268,7 +269,7 @@ impl Editor {
                 },
             ));
             if self.jobs[osc].is_some() {
-                ui.label(theme::secondary("Importing…"));
+                ui.label(theme::secondary(loc("Importing…")));
             }
             if let Some(error) = &self.errors[osc] {
                 ui.colored_label(theme::color(theme::WARNING), error);

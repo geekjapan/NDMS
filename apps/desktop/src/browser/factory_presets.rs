@@ -42,9 +42,12 @@ pub(super) fn matches(text: &str, terms: &[&str]) -> bool {
 }
 
 /// A preset row: play it, double-click it to apply it, or drag it.
+const MARK_WIDTH: f32 = 34.0;
+
+/// One preset. `mark` says what kind it is, at the right of its name.
 pub(super) fn leaf(
     ui: &mut Ui,
-    name: &str,
+    (name, mark): (&str, &str),
     stage: DeviceKind,
     target: &super::BrowserTarget<'_>,
     preview_rows: &mut Rows,
@@ -56,11 +59,14 @@ pub(super) fn leaf(
     ui.horizontal(|ui| {
         let destination = super::device_drop::Target::preset_activation(target, stage);
         let can_preview = !matches!(item, Item::Unavailable(_));
-        let width = if can_preview {
-            ui.available_width() - DevicePreview::BUTTON_WIDTH - ui.spacing().item_spacing.x
-        } else {
-            ui.available_width()
-        };
+        let gap = ui.spacing().item_spacing.x;
+        let mut width = ui.available_width();
+        if can_preview {
+            width -= DevicePreview::BUTTON_WIDTH + gap;
+        }
+        if !mark.is_empty() {
+            width -= MARK_WIDTH + gap;
+        }
         let response = ui
             .add_enabled_ui(stamp.is_some(), |ui| {
                 ui.add_sized(
@@ -82,6 +88,9 @@ pub(super) fn leaf(
             source().start(&response, stamp);
         }
         let response = project_focus(ui, response);
+        if !mark.is_empty() {
+            ui.add_sized([MARK_WIDTH, 28.0], egui::Label::new(theme::secondary(mark)));
+        }
         let play = can_preview && DevicePreview::button(ui, name, stamp.is_some());
         preview_rows.record(&response, item, play);
         if let Some(destination) = destination
@@ -251,7 +260,7 @@ impl DevicePresets {
             };
             leaf(
                 ui,
-                preset.name(),
+                (preset.name(), ""),
                 preset.kind,
                 target,
                 preview_rows,

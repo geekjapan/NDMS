@@ -134,19 +134,17 @@ pub(super) fn show(ui: &mut Ui, language: &Translation, range: Range) {
     }
     for (version, heading, changelog) in sections {
         let (number, date) = heading_parts(heading);
+        let title = format!(
+            "{} {number}",
+            if japanese {
+                "バージョン"
+            } else {
+                "Version"
+            }
+        );
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            ui.label(strong(
-                format!(
-                    "{} {number}",
-                    if japanese {
-                        "バージョン"
-                    } else {
-                        "Version"
-                    }
-                ),
-                14.0,
-            ));
+            ui.label(strong(title, 14.0));
             if !date.is_empty() {
                 ui.small(date);
             }

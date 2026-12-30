@@ -38,7 +38,8 @@ impl Log {
             Level::Error => "ERROR",
         };
         let text = text.replace(char::is_control, " ");
-        let line = format!("{} {tag} {text}\n", now.format("%Y-%m-%dT%H:%M:%S%.3fZ"));
+        let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let line = format!("{stamp} {tag} {text}\n");
         let file = self
             .folder
             .join(format!("ndms-{}.log", now.format("%Y%m%d")));

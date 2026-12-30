@@ -128,8 +128,10 @@ fn reply_formats_prose_and_tables_but_leaves_code_and_escapes_literal() {
 }
 
 struct Page {
-    /// Each drawn text with its left edge and its top.
-    texts: Vec<(String, egui::Pos2)>,
+    /// Each drawn text with its place.
+    texts: Vec<(String, egui::Rect)>,
+    /// The tinted rows of the tables.
+    stripes: Vec<egui::Rect>,
     italic: Vec<String>,
     strong: Vec<String>,
     struck: Vec<String>,
@@ -161,6 +163,7 @@ impl Page {
         let output = frame();
         let mut page = Self {
             texts: vec![],
+            stripes: vec![],
             italic: vec![],
             strong: vec![],
             struck: vec![],
@@ -174,12 +177,20 @@ impl Page {
                 .map(|(_, node)| node.label().unwrap().to_owned())
                 .collect(),
         };
+        let tint = ctx.style().visuals.faint_bg_color;
         for shape in &output.shapes {
-            let egui::Shape::Text(text) = &shape.shape else {
-                continue;
+            let text = match &shape.shape {
+                egui::Shape::Text(text) => text,
+                // The page itself has the same tint.
+                egui::Shape::Rect(stripe) if stripe.fill == tint && stripe.rect.min.x > 0.0 => {
+                    page.stripes.push(stripe.rect);
+                    continue;
+                }
+                _ => continue,
             };
             let job = &text.galley.job;
-            page.texts.push((job.text.clone(), text.pos));
+            let place = egui::Rect::from_min_size(text.pos, text.galley.size());
+            page.texts.push((job.text.clone(), place));
             for span in &job.sections {
                 let words = job.text[span.byte_range.clone()].to_owned();
                 if span.format.strikethrough.width > 0.0 {
@@ -201,6 +212,7 @@ impl Page {
             .find(|(drawn, _)| drawn == text)
             .unwrap_or_else(|| panic!("{:?} lacks {text:?}", self.texts))
             .1
+            .min
     }
 
     fn words(&self) -> Vec<&str> {
@@ -383,6 +395,62 @@ fn tables_need_no_outer_pipes() {
     assert_eq!(page.at("Name").x, page.at("Kick").x);
     assert_eq!(page.at("Kick").y, page.at("-3").y);
     assert!(page.at("Kick").x < page.at("-3").x);
+}
+
+/// egui centres a cell of no height on its row, which hid half of each text behind the next row.
+#[test]
+fn f2024_each_table_row_stands_on_its_own_stripe() {
+    let page = Page::new(
+        "Do this | To\n---|---\nDouble-click the lane | Add a point (also between two points)\nDrag a point | Move it\nDouble-click a point | Delete it",
+    );
+    for (row, texts) in [
+        ["Do this", "To"],
+        [
+            "Double-click the lane",
+            "Add a point (also between two points)",
+        ],
+        ["Drag a point", "Move it"],
+        ["Double-click a point", "Delete it"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for text in texts {
+            let (_, place) = page.texts.iter().find(|(drawn, _)| drawn == text).unwrap();
+            let stripes = &page.stripes;
+            let (inside, touched) = stripes.iter().fold((0, 0), |(inside, touched), stripe| {
+                (
+                    inside + usize::from(stripe.contains_rect(*place)),
+                    touched + usize::from(stripe.intersects(*place)),
+                )
+            });
+            assert_eq!(
+                (inside, touched),
+                (row % 2, row % 2),
+                "{text} {place:?} {stripes:?}"
+            );
+        }
+    }
+}
+
+/// Nota gives the marker and its text one line height (MarkdownView.cs 117-122).
+#[test]
+fn f2024_a_list_marker_stands_beside_its_first_line() {
+    let page = Page::new(
+        "- the dot turns into a hollow grey ring\n- the lane turns grey\n\n1. Open the lane\n2. Draw a point",
+    );
+    let middle = |text: &str| {
+        let (_, place) = page.texts.iter().find(|(drawn, _)| drawn == text).unwrap();
+        place.center().y
+    };
+    for (marker, text) in [
+        ("•", "the dot turns into a hollow grey ring"),
+        ("1.", "Open the lane"),
+        ("2.", "Draw a point"),
+    ] {
+        let apart = middle(text) - middle(marker);
+        assert!(apart.abs() <= 1.0, "{marker} {text}: {apart}");
+    }
 }
 
 #[test]

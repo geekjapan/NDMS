@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Section layout follows Nota's ClipEditor/PanelSections.cs, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align, Rect, Ui, WidgetInfo, WidgetType};
 use serde::{Deserialize, Serialize};
 
@@ -168,7 +169,7 @@ pub(super) fn more(ui: &mut Ui, rows: f32, body: impl FnOnce(&mut Ui)) {
         body(ui);
     } else {
         let height = ui.ctx().content_rect().height() * 0.7;
-        ui.menu_button("More…", |ui| {
+        ui.menu_button(loc("More…"), |ui| {
             egui::ScrollArea::vertical()
                 .max_height(height)
                 .show(ui, body);
@@ -178,7 +179,7 @@ pub(super) fn more(ui: &mut Ui, rows: f32, body: impl FnOnce(&mut Ui)) {
 
 pub(super) fn more_menu(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     let height = (ui.ctx().content_rect().height() * 0.7).min(320.0);
-    let button = ui.button("More…");
+    let button = ui.button(loc("More…"));
     egui::Popup::menu(&button)
         .align(egui::RectAlign::TOP_START)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)

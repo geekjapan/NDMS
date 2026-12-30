@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -70,12 +71,12 @@ impl<T> Confirmation<T> {
         let request = pending.as_ref()?;
         let modal = egui::Modal::new(ui.id().with("replace-export")).show(ui.ctx(), |ui| {
             ui.set_max_width(420.0_f32.min(ui.ctx().content_rect().width() - 32.0));
-            ui.heading("Replace existing file?");
+            ui.heading(loc("Replace existing file?"));
             ui.label(request.destination.path.display().to_string());
             ui.horizontal(|ui| {
                 (
-                    ui.button("Cancel export").clicked(),
-                    ui.button("Replace").clicked(),
+                    ui.button(loc("Cancel export")).clicked(),
+                    ui.button(loc("Replace")).clicked(),
                 )
             })
             .inner

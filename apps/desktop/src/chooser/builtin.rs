@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -316,7 +317,7 @@ impl Chooser {
         match &mut self.prompt {
             Prompt::Browse => None,
             Prompt::CreateFolder(name) => {
-                let label = ui.label("Folder name");
+                let label = ui.label(loc("Folder name"));
                 let field = ui
                     .add(
                         egui::TextEdit::singleline(name)
@@ -324,13 +325,13 @@ impl Chooser {
                     )
                     .labelled_by(label.id);
                 let enter = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-                if ui.button("Create").clicked() || enter {
+                if ui.button(loc("Create")).clicked() || enter {
                     let name = name.clone();
                     if self.create_folder(&name) {
                         self.prompt = Prompt::Browse;
                     }
                 }
-                if ui.button("Back").clicked() {
+                if ui.button(loc("Back")).clicked() {
                     self.prompt = Prompt::Browse;
                     self.error = None;
                 }
@@ -341,10 +342,10 @@ impl Chooser {
                     "Replace the existing file at {}?",
                     display_name(path.as_os_str())
                 ));
-                if ui.button("Keep existing").clicked() {
+                if ui.button(loc("Keep existing")).clicked() {
                     self.prompt = Prompt::Browse;
                     self.error = None;
-                } else if ui.button("Replace").clicked() {
+                } else if ui.button(loc("Replace")).clicked() {
                     let path = path.clone();
                     self.prompt = Prompt::Browse;
                     return self.accept_save(path, true);
@@ -360,28 +361,28 @@ impl Chooser {
         ui.horizontal_wrapped(|ui| {
             let parent = self.directory.parent();
             if ui
-                .add_enabled(parent.is_some(), egui::Button::new("Parent folder"))
+                .add_enabled(parent.is_some(), egui::Button::new(loc("Parent folder")))
                 .clicked()
                 && let Some(parent) = parent
             {
                 self.navigate(parent.to_path_buf());
             }
-            if ui.button("Refresh").clicked() {
+            if ui.button(loc("Refresh")).clicked() {
                 self.navigate(self.directory.clone());
             }
-            if self.dialog.create_directories && ui.button("New folder").clicked() {
+            if self.dialog.create_directories && ui.button(loc("New folder")).clicked() {
                 self.error = None;
                 self.prompt = Prompt::CreateFolder(String::new());
                 ui.memory_mut(|memory| memory.request_focus(new_folder_name));
             }
         });
         ui.horizontal(|ui| {
-            let label = ui.label("Location");
+            let label = ui.label(loc("Location"));
             let width = (ui.available_width() - 44.0).max(40.0);
             let field = ui
                 .add(egui::TextEdit::singleline(&mut self.location).desired_width(width))
                 .labelled_by(label.id);
-            submit_location = ui.button("Go").clicked()
+            submit_location = ui.button(loc("Go")).clicked()
                 || (field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)));
         });
         if submit_location {
@@ -393,7 +394,7 @@ impl Chooser {
             let mut filter = self.filter;
             let all_files = self.dialog.filters.len();
             ui.horizontal(|ui| {
-                let label = ui.label("File type");
+                let label = ui.label(loc("File type"));
                 egui::ComboBox::from_id_salt("file_type")
                     .selected_text(
                         self.dialog
@@ -406,7 +407,7 @@ impl Chooser {
                             ui.selectable_value(&mut filter, index, name);
                         }
                         if self.mode != Mode::Save {
-                            ui.selectable_value(&mut filter, all_files, "All files");
+                            ui.selectable_value(&mut filter, all_files, loc("All files"));
                         }
                     })
                     .response
@@ -418,7 +419,9 @@ impl Chooser {
             }
         }
         if self.directory_limit_reached {
-            ui.label("Showing part of this folder. Enter an exact path to find other items.");
+            ui.label(loc(
+                "Showing part of this folder. Enter an exact path to find other items.",
+            ));
         }
 
         let row_height = ui.spacing().interact_size.y;
@@ -506,7 +509,7 @@ impl Chooser {
         if self.mode == Mode::Save {
             let mut enter = false;
             ui.horizontal(|ui| {
-                let label = ui.label("File name");
+                let label = ui.label(loc("File name"));
                 let field = ui
                     .add(
                         egui::TextEdit::singleline(&mut self.filename).desired_width(f32::INFINITY),
@@ -530,7 +533,7 @@ impl Chooser {
             Mode::Save => "Save",
         };
         ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
+            if ui.button(loc("Cancel")).clicked() {
                 Some(Vec::new())
             } else if ui.button(label).clicked() {
                 self.submit()

@@ -213,17 +213,8 @@ fn pick(
         let (_, commands) = frame(ctx, editor, session, track, Some(at));
         assert!(commands.is_empty(), "{label}: {commands:?}");
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        if let Some(request) = device_drop::Request::take(ctx) {
-            return request;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{path:?} left no request"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(4));
-    }
+    device_drop::Request::wait_until_ready(ctx);
+    device_drop::Request::take(ctx).unwrap_or_else(|| panic!("{path:?} left no request"))
 }
 
 #[test]

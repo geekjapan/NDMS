@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{
     cell::RefCell,
     fs::{self, OpenOptions},
@@ -853,10 +854,10 @@ impl Graphics {
                 }
             }
             if cfg!(windows) {
-                ui.radio_value(&mut options.rendering, Rendering::Wgl, "OpenGL (WGL)");
+                ui.radio_value(&mut options.rendering, Rendering::Wgl, loc("OpenGL (WGL)"));
             }
             if cfg!(target_os = "macos") {
-                ui.radio_value(&mut options.rendering, Rendering::OpenGl, "OpenGL");
+                ui.radio_value(&mut options.rendering, Rendering::OpenGl, loc("OpenGL"));
                 ui.radio_value(
                     &mut options.rendering,
                     Rendering::HardwareAccelerated,

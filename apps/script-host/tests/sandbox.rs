@@ -997,7 +997,8 @@ fn track_creation_and_mixer_reads_follow_script_order_in_one_undo() {
             "audio": {"muted": true, "soloed": false, "pan": -0.25, "volume": 0.5,
                       "colorIndex": 3, "clips": []},
             "duringSolo": [false, true],
-            "returns": [["Room", 0], ["Return", 1], ["Return", 2], ["Return", 3]],
+            // A new track has no name of its own (TrackTools.cs:19).
+            "returns": [["Room", 0], ["", 1], ["", 2], ["", 3]],
             "send": 0.75,
             "transport": {
                 "bpm": 135, "playing": false, "positionBeats": 0,

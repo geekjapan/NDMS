@@ -74,14 +74,15 @@ pub(super) fn creation(
 ) -> Result<Command, String> {
     match name {
         "add_audio_track" | "add_group_track" | "add_return_track" => {
-            let (kind, title) = match name {
-                "add_group_track" => (TrackKind::Group, "Group"),
-                "add_return_track" => (TrackKind::Return, "Return"),
-                _ => (TrackKind::Audio, ""),
+            let kind = match name {
+                "add_group_track" => TrackKind::Group,
+                "add_return_track" => TrackKind::Return,
+                _ => TrackKind::Audio,
             };
+            // Unnamed, so the window shows "Group" or "Return N" (TrackNames.cs:14-28).
             Ok(Command::CreateTrack {
                 kind,
-                name: title.into(),
+                name: String::new(),
             })
         }
         "add_instrument_track" => {
@@ -122,22 +123,16 @@ pub(super) fn creation(
 /// The command behind one of the [ARRANGEMENTS], checked against the current project.
 fn arrangement(name: &str, args: &Value, session: &ProjectSession) -> Result<Command, String> {
     match name {
-        "move_clip" => {
-            let (track, value) = track_at(session, args)?;
-            let (kind, index, _) = clip_at(value, args)?;
-            Ok(Command::MoveClip {
-                clip: session
-                    .clip_id(track, kind, index)
-                    .ok_or("Unknown clip index")?,
-                track,
-                start_beat: number(&args["newStartBeat"], f64::NAN),
-            })
-        }
+        "move_clip" => Ok(Command::MoveArrangementClip {
+            track: track_at(session, args)?.0,
+            index: index(args, "clipIndex")?,
+            start_beat: number(&args["newStartBeat"], f64::NAN),
+        }),
         "trim_clip" => Ok(Command::SetArrangementClipPlacement {
             track: track_at(session, args)?.0,
             index: index(args, "clipIndex")?,
             start_beat: number(&args["newStartBeat"], f64::NAN),
-            length_beats: Some(number(&args["newLengthBeats"], f64::NAN)),
+            length_beats: number(&args["newLengthBeats"], f64::NAN),
         }),
         "set_project_key" => project_key(args),
         _ => project_settings::command(name, args),
@@ -705,7 +700,7 @@ mod tests {
                 .resolve(&mut session, Decision::Confirm, &cancel)
                 .unwrap();
             let (stamp, args) = (by_mcp.stamp(), on(by_mcp.track_id(0).unwrap()));
-            super::super::edit(name, &args, &mut by_mcp, stamp, tools, 48_000).unwrap();
+            super::super::edit(name, &args, &mut by_mcp, stamp, tools, 48_000, 0.0).unwrap();
             let after = session.document().manifest();
             assert_eq!(after, by_mcp.document().manifest(), "{name}");
             assert_ne!(after, &before, "{name}");
@@ -734,7 +729,7 @@ mod tests {
                 .resolve(&mut session, Decision::Confirm, &cancel)
                 .unwrap();
             let stamp = by_mcp.stamp();
-            super::super::edit(name, &args, &mut by_mcp, stamp, tools, 48_000).unwrap();
+            super::super::edit(name, &args, &mut by_mcp, stamp, tools, 48_000, 0.0).unwrap();
             assert_eq!(
                 session.document().manifest(),
                 by_mcp.document().manifest(),

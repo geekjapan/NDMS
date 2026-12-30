@@ -261,12 +261,8 @@ fn rhythm_from_recent_instruments_has_its_default_kit_in_one_undo() {
     ui.click("Add track ⏵");
     ui.click("Recent");
     ui.click("Rhythm");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while ui.session().stamp() == start {
-        ui.frame(vec![]);
-        assert!(std::time::Instant::now() < deadline, "kit did not finish");
-        std::thread::sleep(std::time::Duration::from_millis(4));
-    }
+    crate::browser::device_drop::Request::wait_until_ready(&ui.ctx);
+    ui.frame(vec![]);
     assert_eq!(ui.session().stamp().revision, start.revision + 1);
     let added = ui.selected();
     assert_eq!(ui.session().track_index(added), Some(3));
