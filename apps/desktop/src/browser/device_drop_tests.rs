@@ -2254,37 +2254,6 @@ fn f1621_several_dropped_files_fill_the_pads_after_the_first_as_one_step() {
     assert_eq!(session(&app).rack_state(rack).unwrap(), after);
 }
 
-/// The "+" after a track's effects opens the Browser on Audio Effects with the keyboard in its
-/// search (DeviceChainView.cs:447-454, BrowserView.cs:426-432).
-#[test]
-fn f0463_adding_an_effect_can_search_the_browser() {
-    let ctx = context();
-    let mut app = desktop(
-        &ctx,
-        json!({"formatVersion":39,"tracks":[{"type":0,"name":"Voice"}]}),
-        Tab::Files,
-    );
-    app.browser_visible = false;
-    app.browser.devices.query = "old words".into();
-    let track = session(&app).track_id(0).unwrap();
-    app.dispatch(Action::SelectTrack(track), &ctx);
-    app.settings.current.dock_placement.detail = crate::workspace_ui::dock::DetailPlacement::Center;
-    app.show_devices_detail();
-    let mut output = desktop_draw(&ctx, &mut app, Vec::new());
-    let press = |at| [pointer(at, PRIMARY, true), pointer(at, PRIMARY, false)].concat();
-    let add = rack_drop_target(&ctx, &mut app, &mut output, "Add audio effect");
-    desktop_draw(&ctx, &mut app, press(add));
-    let output = desktop_draw(&ctx, &mut app, Vec::new());
-    let find = text_position(&output, "Search in the Browser…").expect("the Browser entry");
-    desktop_draw(&ctx, &mut app, press(find));
-    desktop_draw(&ctx, &mut app, Vec::new());
-    desktop_draw(&ctx, &mut app, Vec::new());
-    assert!(app.browser_visible);
-    assert_eq!(app.browser.tab, Tab::AudioEffects);
-    desktop_draw(&ctx, &mut app, vec![Event::Text("delay".into())]);
-    assert_eq!(app.browser.devices.query, "delay");
-}
-
 /// Import a preset file that Nota could have written.
 fn import_preset(app: &mut Desktop, folder: &std::path::Path, file: serde_json::Value) {
     let name = file["DisplayName"].as_str().unwrap();

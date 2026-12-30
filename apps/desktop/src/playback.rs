@@ -25,7 +25,7 @@ pub(crate) use listener::ListenerGraph;
 mod mapped_session;
 mod mcp;
 mod output_routing;
-pub(crate) use output_routing::{ClickOutput, CueMonitor, OutputPairs, channel_label};
+pub(crate) use output_routing::{ClickOutput, CueMonitor, MainOutput, OutputPairs, channel_label};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
 pub(crate) mod piano_preview;
@@ -1366,7 +1366,7 @@ impl HostedPlan {
         &self,
         document: &ProjectDocument,
         rate: u32,
-        cancelled: &AtomicBool,
+        cancelled: &Arc<AtomicBool>,
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         self.prepare_hosted_offline(document, rate, cancelled, false)
     }
@@ -1375,7 +1375,7 @@ impl HostedPlan {
         &self,
         document: &ProjectDocument,
         rate: u32,
-        cancelled: &AtomicBool,
+        cancelled: &Arc<AtomicBool>,
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         self.prepare_hosted_offline(document, rate, cancelled, true)
     }
@@ -1384,7 +1384,7 @@ impl HostedPlan {
         &self,
         document: &ProjectDocument,
         rate: u32,
-        cancelled: &AtomicBool,
+        cancelled: &Arc<AtomicBool>,
         capture: bool,
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         let make_error = ndms_export::ExportError::Encoding;
@@ -1396,36 +1396,28 @@ impl HostedPlan {
                 return Err(ndms_export::ExportError::Cancelled);
             }
             let worker = installed_worker("ndms-plugin-host").map_err(make_error)?;
-            let mut host = match &binding.binary {
-                Some(binary) => {
-                    PluginHost::open_binary(&worker, binding.id, binary, rate, HOST_WAIT)
-                }
-                None => PluginHost::open(&worker, binding.id, rate, HOST_WAIT),
-            }
+            // A slow plug-in holds the render, as it does in Nota. Only a cancel stops the wait.
+            let mut host = PluginHost::open_for_render(
+                &worker,
+                binding.id,
+                binding.binary.as_ref(),
+                rate,
+                Arc::clone(cancelled),
+            )
             .map_err(|error| make_error(error.to_string()))?;
             if let Some(state) = initial_state(document, binding).map_err(make_error)? {
                 host.restore_state(&state)
                     .map_err(|error| make_error(error.to_string()))?;
             }
-            if capture {
-                // The general renderer treats the AU offline property as optional.
-                // A printed clip must not silently use a realtime-only Audio Unit.
-                if matches!(
-                    binding.id,
-                    PluginId::AppleLowPass | PluginId::AuInstrument { .. }
-                ) {
-                    host.set_offline(true)
-                        .map_err(|error| make_error(error.to_string()))?;
-                }
-                if let Some(address) = binding.rack_address()
-                    && address.slot.is_none() != host.info().instrument
-                {
-                    return Err(make_error(if address.slot.is_none() {
-                        "The selected rack plug-in cannot be used as an instrument.".into()
-                    } else {
-                        "The selected rack plug-in cannot be used as an effect.".into()
-                    }));
-                }
+            if capture
+                && let Some(address) = binding.rack_address()
+                && address.slot.is_none() != host.info().instrument
+            {
+                return Err(make_error(if address.slot.is_none() {
+                    "The selected rack plug-in cannot be used as an instrument.".into()
+                } else {
+                    "The selected rack plug-in cannot be used as an effect.".into()
+                }));
             }
             if let Some(address) = binding.rack_address() {
                 match address.slot {
@@ -6002,7 +5994,7 @@ mod hosted_tests {
             },
         )?;
 
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let plan = playback.hosted_plan(&session)?;
         let mut offline = plan.prepare_offline(session.document(), 48_000, &cancel)?;
         let mut main = [[0.0; 2]; 192];
@@ -6172,7 +6164,7 @@ mod hosted_tests {
             };
             playback.set_rack_hosted(session, request, Some(binary.clone()))
         };
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let render = |session: &ProjectSession, playback: &Playback| {
             let plan = playback.hosted_plan(session).unwrap();
             if !plan.is_active() {
@@ -6338,7 +6330,7 @@ mod hosted_tests {
         }
         session.apply(session.stamp(), &commands)?;
 
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let peaks = |session: &ProjectSession| {
             let peak = |frames: &[[f32; 2]]| {
                 frames

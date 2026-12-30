@@ -37,7 +37,7 @@ mod flux;
 mod grain;
 mod master;
 mod parameters;
-pub(crate) use parameters::automation_parameters;
+pub(crate) use parameters::{automation_parameters, instrument_level_name};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use parameters::{
     learnable_effect_parameters, learnable_parameters, surface_parameters,
@@ -203,6 +203,8 @@ pub(crate) struct DeviceEditor {
     selected: Option<DeviceId>,
     pub(crate) effect_request: Option<EffectTarget>,
     reveal: Option<DeviceId>,
+    /// The key after the last device asks the window for the browser's effect search.
+    find_effect: bool,
     selection: selection::ChainSelection,
     last_header_click: Option<DeviceId>,
     location: window::EditorLocation,
@@ -239,6 +241,10 @@ pub(crate) struct DeviceEditor {
 }
 
 impl DeviceEditor {
+    pub(crate) fn take_find_effect(&mut self) -> bool {
+        std::mem::take(&mut self.find_effect)
+    }
+
     pub(crate) fn take_hosted_focus(&mut self) -> Option<HostedFocus> {
         #[cfg(any(
             target_os = "macos",
@@ -1147,16 +1153,7 @@ impl DeviceEditor {
                             let choices = available_devices(stage)
                                 .into_iter()
                                 .filter(|(kind, _)| !master || *kind != 28);
-                            if let Some(builtin_kind) = device_picker(ui, label, choices, |ui| {
-                                if stage == DeviceKind::Audio
-                                    && ui.button("Search in the Browser…").clicked()
-                                {
-                                    ui.data_mut(|data| {
-                                        data.insert_temp(SEARCH_EFFECTS.into(), true)
-                                    });
-                                    ui.close();
-                                }
-                            }) {
+                            if let Some(builtin_kind) = device_picker(ui, label, choices) {
                                 commands.push(if master {
                                     Command::AppendMasterBuiltinEffect {
                                         kind: builtin_kind,
@@ -1245,6 +1242,17 @@ impl DeviceEditor {
                     });
                     ui.add_space(5.0);
                 }
+                let add = ui
+                    .add(Button::new("+").min_size(egui::vec2(28.0, 22.0)))
+                    .on_hover_text("Add an audio effect: search the browser");
+                add.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        "Add an audio effect",
+                    )
+                });
+                self.find_effect |= add.clicked();
                 let height = ui.clip_rect().bottom() - ui.cursor().top();
                 if height > 0.0
                     && ui
@@ -1375,7 +1383,9 @@ impl DeviceEditor {
                 } else {
                     ui.available_width()
                 };
-                ui.set_width(width);
+                // The expanded editor has a key that closes it instead.
+                let removable = !in_window && !expanded;
+                ui.set_width(if removable { width - REMOVE_KEY } else { width });
                 ui.spacing_mut().item_spacing.y = 5.0;
                 ui.spacing_mut().interact_size.y = 22.0;
 
@@ -1430,6 +1440,13 @@ impl DeviceEditor {
                 } else {
                     title(ui, ui.available_width())
                 };
+
+                if removable {
+                    ui.set_width(width);
+                    if remove_key(ui, title.rect, &name) {
+                        self.remove_cards(chain, &[card], commands);
+                    }
+                }
 
                 if let Some(anchor) = crate::connections::assistant_manual::current_anchor(ui.ctx())
                     && let Some((stage, id)) =
@@ -2717,23 +2734,13 @@ pub(crate) fn available_devices(stage: DeviceKind) -> Vec<(i32, &'static str)> {
     available
 }
 
-const SEARCH_EFFECTS: &str = "search-effects-in-browser";
-
-/// Whether the "Add audio effect" menu asked for the Browser's search.
-pub(crate) fn take_effect_search(ctx: &egui::Context) -> bool {
-    ctx.data_mut(|data| data.remove_temp(SEARCH_EFFECTS.into()))
-        .unwrap_or_default()
-}
-
 fn device_picker(
     ui: &mut Ui,
     label: &str,
     devices: impl IntoIterator<Item = (i32, &'static str)>,
-    first: impl FnOnce(&mut Ui),
 ) -> Option<i32> {
     let mut selected = None;
     ui.menu_button(label, |ui| {
-        first(ui);
         ScrollArea::vertical().max_height(270.0).show(ui, |ui| {
             for (kind, slug) in devices {
                 if ui.button(device_name(slug)).clicked() {
@@ -2804,6 +2811,28 @@ fn instrument_picker(
         });
     });
     selected
+}
+
+const REMOVE_KEY: f32 = 22.0;
+
+/// The Remove key at the right end of a card's header row.
+fn remove_key(ui: &mut Ui, header: egui::Rect, name: &str) -> bool {
+    let size = egui::vec2(REMOVE_KEY - 4.0, header.height());
+    let corner = egui::pos2(ui.max_rect().right() - size.x, header.top());
+    let mut end =
+        ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(corner, size)));
+    end.spacing_mut().button_padding.x = 0.0;
+    let key = end
+        .add(Button::new("×").frame_when_inactive(false).min_size(size))
+        .on_hover_text("Remove device");
+    key.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            end.is_enabled(),
+            format!("Remove {name}"),
+        )
+    });
+    key.clicked()
 }
 
 fn external_midi(card: Card<'_>) -> bool {
@@ -3114,6 +3143,73 @@ mod tests {
             session.document().manifest()["tracks"][0]["midiEffects"][0]["bypassed"],
             true,
         );
+    }
+
+    /// Nota's DeviceChainView.Shell.cs:267-274 at ea4778c2 puts a Remove key on every card.
+    #[test]
+    fn f0463_every_card_header_removes_its_own_device() {
+        use serde_json::json;
+
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] = json!([{
+            "type": 0, "name": "Audio",
+            "devices": [{"builtinKind": 9}, {"builtinKind": 4, "folded": true}, {"builtinKind": 14}]
+        }]);
+        let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        for (slot, name) in ["Auto Pan", "Utility", "Ceiling"].into_iter().enumerate() {
+            let device = session.device_id(track, DeviceKind::Audio, slot).unwrap();
+            for key in [false, true] {
+                let ctx = test_context();
+                ctx.enable_accesskit();
+                let mut editor = DeviceEditor::default();
+                let first = session.device_id(track, DeviceKind::Audio, 0);
+                editor.select_one(first);
+                let mut draw = |events| {
+                    frame_with_events_at_height(&ctx, &mut editor, &session, track, events, 1050.0)
+                };
+                let (output, _) = draw(vec![]);
+                let label = format!("Remove {name}");
+                let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+                let (id, node) = nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label.as_str()))
+                    .unwrap_or_else(|| panic!("no key to remove {name}"));
+                let bounds = node.bounds().unwrap();
+                let pos = Pos2::new(
+                    (bounds.x0 + bounds.x1) as f32 * 0.5,
+                    (bounds.y0 + bounds.y1) as f32 * 0.5,
+                );
+                let commands = if key {
+                    draw(vec![Event::AccessKitActionRequest(
+                        egui::accesskit::ActionRequest {
+                            action: egui::accesskit::Action::Focus,
+                            target: *id,
+                            data: None,
+                        },
+                    )]);
+                    draw(vec![Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }])
+                    .1
+                } else {
+                    let press = |pressed| Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    };
+                    draw(vec![Event::PointerMoved(pos), press(true)]);
+                    draw(vec![press(false)]).1
+                };
+                assert_eq!(commands, [Command::RemoveDevice { device }], "{name} {key}");
+            }
+        }
     }
 
     #[test]

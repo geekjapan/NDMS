@@ -764,13 +764,7 @@ impl State {
             },
         );
         if std::mem::take(&mut self.focus_search) {
-            search.request_focus();
-            let mut edit =
-                egui::text_edit::TextEditState::load(ui.ctx(), search.id).unwrap_or_default();
-            let end = egui::text::CCursor::new(self.query.chars().count());
-            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), end);
-            edit.cursor.set_char_range(Some(all));
-            edit.store(ui.ctx(), search.id);
+            results::focus_all(ui, &search, &self.query);
         }
         search
             .labelled_by(title_label.id)
