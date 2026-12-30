@@ -57,7 +57,7 @@ impl RetainedTime {
         self.clock.seconds_at(self.anchor + local) - self.clock.seconds_at(self.anchor)
     }
 
-    fn song(&self, project: &TempoMap, local: f64) -> f64 {
+    pub(crate) fn song(&self, project: &TempoMap, local: f64) -> f64 {
         project.beat_at_seconds(self.start + self.elapsed(local))
     }
 }
@@ -98,6 +98,22 @@ impl<'a> Material<'a> {
         };
         material.origin -= material.phase(0.);
         material
+    }
+
+    /// A MIDI clip's envelopes cover the whole clip in its own beats.
+    pub(in crate::editor) fn midi(target: SelectedClip<'_>) -> Self {
+        let start = target.clip.start;
+        let length = target.clip.end - start;
+        Self {
+            retained: None,
+            origin: start,
+            length,
+            shape_length: length,
+            region: None,
+            start,
+            duration: length,
+            shape_offset: 0.,
+        }
     }
 
     fn phase(self, local: f64) -> f64 {

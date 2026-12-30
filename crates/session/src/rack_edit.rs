@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(crate) mod direct;
 pub(crate) mod hosted;
 
 use ndms_midi_effects::MidiEffectKind;
@@ -14,6 +15,9 @@ use crate::device::{self, Location};
 use crate::edit::{Candidate, object, validate_number};
 use crate::identity::{DevicePosition, Identities};
 use crate::{Command, DeviceId, DeviceKind, RackEdit, SessionError, TrackId, rack_transactions};
+
+/// Why a device that is no rack has no rack state.
+pub const NOT_A_RACK: &str = "device is not a supported rack";
 
 pub(crate) fn read(
     document: &ProjectDocument,
@@ -71,8 +75,7 @@ pub(crate) fn read_bounded(
     position: Location,
     budget: &mut ndms_racks::RackReadBudget,
 ) -> Result<RackState, SessionError> {
-    let kind = rack_kind(node, position)
-        .ok_or(SessionError::InvalidEdit("device is not a supported rack"))?;
+    let kind = rack_kind(node, position).ok_or(SessionError::InvalidEdit(NOT_A_RACK))?;
     let state = node
         .get("state")
         .filter(|state| !state.is_null())
@@ -377,7 +380,7 @@ pub(super) fn stage(
     position: impl Into<Location>,
     state: &RackState,
 ) -> Result<(), SessionError> {
-    let reference = edit.stage_tracked_state(&state.encode()?)?;
+    let reference = edit.stage_rack_state(state)?;
     object(position.into().get_mut(edit)?, "rack")?.insert("state".into(), json!(reference));
     Ok(())
 }
@@ -401,6 +404,30 @@ pub(super) fn stage_with_hosted(
     Ok(())
 }
 
+/// Changes one effect and leaves the rest of the stored rack byte for byte.
+pub(crate) fn edit_effect(
+    edit: &mut Candidate<'_>,
+    rack: DeviceId,
+    change: impl FnOnce(&mut RackState) -> Result<(), SessionError>,
+) -> Result<(), SessionError> {
+    let position = Location::resolve(&edit.ids, rack)?;
+    let row = position.node(&edit.manifest);
+    let mut state = read_at(&edit.document, row, position)?;
+    if state.kind == RackKind::Midi
+        || row["pluginId"].as_str().is_some_and(|id| !id.is_empty())
+        || device::read_native_state_from(&edit.document, row)?
+            .is_some_and(|bytes| state.encode().ok().as_ref() != Some(&bytes))
+    {
+        return Err(SessionError::InvalidEdit(
+            "existing rack state cannot be safely rewritten",
+        ));
+    }
+    let previous = row["state"].as_str().map(str::to_owned);
+    change(&mut state)?;
+    edit.state_prune_candidates.extend(previous);
+    stage_with_hosted(edit, position, rack, &state, None)
+}
+
 fn is_midi_insert(kind: DeviceKind) -> Result<bool, SessionError> {
     match kind {
         DeviceKind::Audio => Ok(false),
@@ -411,7 +438,7 @@ fn is_midi_insert(kind: DeviceKind) -> Result<bool, SessionError> {
     }
 }
 
-fn child_at(
+pub(crate) fn child_at(
     state: &mut RackState,
     chain: usize,
     kind: DeviceKind,
@@ -430,7 +457,7 @@ fn child_at(
     .ok_or(SessionError::InvalidEdit("unknown rack child"))
 }
 
-fn set_parameter(
+pub(crate) fn set_parameter(
     child: &mut Child,
     kind: DeviceKind,
     index: usize,

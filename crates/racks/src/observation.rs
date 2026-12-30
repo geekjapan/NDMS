@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod activity;
 mod instrument;
 
 use std::sync::{
@@ -11,6 +12,9 @@ use ndms_effects::{ActionSender, EffectObserver, Frame};
 use ndms_instruments::{Instrument, MosaicReadback, PitchWheel};
 use ndms_midi_effects::{MidiChain, MidiEffectObserver};
 
+pub use activity::{BlockPeak, ChainDevice};
+
+use activity::RackActivity;
 use instrument::VoiceReadback;
 
 type MidiObservers = Vec<Option<MidiEffectObserver>>;
@@ -27,6 +31,7 @@ struct State {
     chains: Box<[AtomicU32]>,
     midi: Vec<MidiObservers>,
     voices: Box<[VoiceReadback]>,
+    activity: RackActivity,
 }
 
 impl RackReadback {
@@ -36,12 +41,20 @@ impl RackReadback {
         midi: Vec<MidiObservers>,
         effects: Vec<EffectObservers>,
     ) -> Self {
+        let counts = (0..chains).map(|chain| {
+            (
+                midi.get(chain).map_or(0, Vec::len),
+                effects.get(chain).map_or(0, Vec::len),
+            )
+        });
+        let activity = RackActivity::new(counts);
         Self(
             Arc::new(State {
                 selector: AtomicU32::new(0.5_f32.to_bits()),
                 chains: (0..chains).map(|_| AtomicU32::new(0)).collect(),
                 midi,
                 voices: instruments.into_iter().map(VoiceReadback::new).collect(),
+                activity,
             }),
             effects.into(),
         )
@@ -92,6 +105,14 @@ impl RackReadback {
     /// Readback from the addressed MIDI effect instance.
     pub fn midi(&self, chain: usize, index: usize) -> Option<&MidiEffectObserver> {
         self.0.midi.get(chain)?.get(index)?.as_ref()
+    }
+
+    /// Every observed MIDI effect with its chain and slot.
+    pub fn midi_effects(&self) -> impl Iterator<Item = ((usize, usize), &MidiEffectObserver)> {
+        self.0.midi.iter().enumerate().flat_map(|(chain, row)| {
+            let slots = row.iter().enumerate();
+            slots.filter_map(move |(slot, observer)| Some(((chain, slot), observer.as_ref()?)))
+        })
     }
 
     pub fn bind_device_telemetry(&self, policy: &ndms_effects::DeviceTelemetryPolicy) {

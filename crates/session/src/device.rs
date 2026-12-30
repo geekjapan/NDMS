@@ -54,6 +54,17 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             }
             append_master(edit, row)?;
         }
+        PlaceMasterEffect { index } => {
+            let last = edit.ids.master_audio_devices_mut().last().copied();
+            let device = last.ok_or(SessionError::InvalidEdit("the Master has no effect"))?;
+            apply(
+                edit,
+                &MoveMasterDeviceCard {
+                    device,
+                    index: *index,
+                },
+            )?;
+        }
         MoveDevice { device, index } | MoveMasterDeviceCard { device, index } => {
             let (owner, kind, slot, count) = if matches!(command, MoveMasterDeviceCard { .. }) {
                 let slot = edit
@@ -274,8 +285,8 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             edit.validate_audio_routes |= validate;
         }
         SetDeviceFolded { device, folded } => {
-            let position = position(edit, *device)?;
-            set_bool(get_mut(edit, position)?, "folded", *folded)?;
+            let location = Location::resolve(&edit.ids, *device)?;
+            set_bool(location.get_mut(edit)?, "folded", *folded)?;
         }
         SetTrackSidechain {
             track,
@@ -462,7 +473,10 @@ fn set_sample_root(
 }
 
 /// Add an audio effect at the end of the Master chain.
-fn append_master(edit: &mut Candidate<'_>, row: Value) -> Result<Location, SessionError> {
+pub(crate) fn append_master(
+    edit: &mut Candidate<'_>,
+    row: Value,
+) -> Result<Location, SessionError> {
     let master = object(&mut edit.manifest, "project")?
         .entry("master")
         .or_insert_with(|| json!({}));
@@ -493,6 +507,20 @@ impl Location {
         match self {
             Self::Master(index) => &manifest["master"]["devices"][index],
             Self::Track(pos) => node(manifest, pos),
+        }
+    }
+
+    pub(crate) fn node_mut(self, manifest: &mut Value) -> &mut Value {
+        match self {
+            Self::Master(index) => &mut manifest["master"]["devices"][index],
+            Self::Track(pos) => {
+                let track = &mut manifest["tracks"][pos.track];
+                if pos.kind == DeviceKind::Instrument {
+                    &mut track["instrument"]
+                } else {
+                    &mut track[field(pos.kind)][pos.index]
+                }
+            }
         }
     }
 
@@ -631,7 +659,7 @@ pub(crate) fn insert_instrument(
     }
     if pristine {
         remap(edit, track, DeviceKind::Instrument, &[None])?;
-    } else if !edit.document.midi_map_rows().is_empty() {
+    } else if edit.has_controller_rows() {
         edit.sync_track_sidecars()?;
         crate::rack_transactions::midi_learn::remap_devices(
             edit.document.to_mut(),
@@ -675,7 +703,7 @@ fn replace_builtin_instrument(
     } else if !has_known_instrument(node, true) {
         return Err(NOT_REPLACEABLE);
     }
-    if !edit.document.midi_map_rows().is_empty() {
+    if edit.has_controller_rows() {
         edit.sync_track_sidecars()?;
         crate::rack_transactions::midi_learn::remap_devices(
             edit.document.to_mut(),
@@ -791,7 +819,7 @@ pub(crate) fn insert(
         .collect();
     if index != count {
         remap(edit, track, kind, &mapping)?;
-    } else if !edit.document.midi_map_rows().is_empty() {
+    } else if edit.has_controller_rows() {
         edit.sync_track_sidecars()?;
         crate::rack_transactions::midi_learn::remap_devices(
             edit.document.to_mut(),
@@ -812,7 +840,7 @@ pub(crate) fn insert(
     Ok(())
 }
 
-fn effect_row(kind: DeviceKind, builtin_kind: i32) -> Result<Value, SessionError> {
+pub(crate) fn effect_row(kind: DeviceKind, builtin_kind: i32) -> Result<Value, SessionError> {
     let params = defaults(kind, builtin_kind)
         .ok_or(SessionError::InvalidEdit("effect kind is unavailable"))?;
     let key = if kind == DeviceKind::Audio {
@@ -1198,7 +1226,7 @@ fn set_parameter(
     Ok(())
 }
 
-fn write_parameter(
+pub(crate) fn write_parameter(
     edit: &mut Candidate<'_>,
     location: Location,
     index: usize,
@@ -1810,7 +1838,14 @@ pub(crate) fn read_native_state_from(
     document: &ndms_project::ProjectDocument,
     instrument: &Value,
 ) -> Result<Option<Vec<u8>>, SessionError> {
-    read_native_state_with_limit(document, instrument, 128 * 1024 * 1024)
+    let rack = matches!(instrument["kind"].as_i64(), Some(3 | 4))
+        || instrument["builtinKind"].as_i64() == Some(5);
+    let limit = if rack {
+        ndms_project::MAX_RACK_STATE_BYTES
+    } else {
+        ndms_project::MAX_STATE_BYTES
+    };
+    read_native_state_with_limit(document, instrument, limit as u64)
 }
 
 pub(crate) fn read_native_state_with_limit(

@@ -24,6 +24,41 @@ pub(crate) enum Address {
     ChainEffect(ndms_racks::HostedEffectAddress, u32),
 }
 
+impl Address {
+    /// Rack MIDI children keep native units. Every other lane is normalized.
+    fn bounded(self, value: f32) -> f32 {
+        match self {
+            Self::ChainMidi(..) => value,
+            _ => value.clamp(0., 1.),
+        }
+    }
+
+    fn write(self, instrument: &mut TrackInstrument, value: f32) {
+        match (self, instrument) {
+            (Self::Instrument(index), instrument) => {
+                instrument.set_cv_parameter(None, index as u32, value);
+            }
+            (Self::Macro(index), TrackInstrument::Rack(rack, _)) => rack.set_macro(index, value),
+            (Self::ChainInstrument(chain, index), TrackInstrument::Rack(rack, _)) => {
+                rack.set_chain_instrument_parameter(chain, index, value);
+            }
+            (Self::ChainEffect(path, index), TrackInstrument::Rack(rack, _)) => {
+                let rack = match path.drum {
+                    Some(outer) => rack.nested_drum_mut(outer),
+                    None => Some(rack.as_mut()),
+                };
+                if let Some(rack) = rack {
+                    rack.set_chain_parameter(path.chain, path.slot, index, value);
+                }
+            }
+            (Self::ChainMidi(chain, slot, index), TrackInstrument::Rack(rack, _)) => {
+                rack.set_chain_midi_parameter(chain, slot, index, value);
+            }
+            _ => {}
+        }
+    }
+}
+
 struct Lane {
     address: Address,
     curve: Automation,
@@ -484,6 +519,7 @@ impl InstrumentAutomation {
         &mut self,
         instrument: &mut TrackInstrument,
         clock: AutomationClock<'_>,
+        parked: Option<f64>,
         frame: u64,
         span: usize,
         has_events: bool,
@@ -493,7 +529,8 @@ impl InstrumentAutomation {
             let block = match (lane.address, &mut *instrument) {
                 (Address::Instrument(_), TrackInstrument::Leaf(leaf)) => {
                     if !has_events && span > 1 && leaf.active_voices() == Some(0) {
-                        let end = clock.beat(frame.saturating_add(span as u64 - 1));
+                        let end = parked
+                            .unwrap_or_else(|| clock.beat(frame.saturating_add(span as u64 - 1)));
                         lane.applied = Some(lane.curve.value_at(end).clamp(0.0, 1.0));
                         continue;
                     }
@@ -507,7 +544,9 @@ impl InstrumentAutomation {
             let Some(block) = block else { continue };
             let points = lane.curve.points();
             let last = points.last().unwrap();
-            if points.len() == 1 || clock.beat(frame) >= last.beat {
+            if let Some(beat) = parked {
+                block.fill(lane.curve.value_at(beat).clamp(0.0, 1.0));
+            } else if points.len() == 1 || clock.beat(frame) >= last.beat {
                 block.fill(last.value.clamp(0.0, 1.0));
             } else {
                 for (offset, value) in block.iter_mut().enumerate() {
@@ -523,12 +562,21 @@ impl InstrumentAutomation {
         &mut self,
         instrument: &mut TrackInstrument,
         clock: AutomationClock<'_>,
+        parked: Option<f64>,
         (frame, beat): (u64, f64),
         host_span: usize,
         span: &mut usize,
     ) -> usize {
         let mut ramp = host_span;
         if self.lanes.is_empty() {
+            return ramp;
+        }
+        if let Some(beat) = parked {
+            for lane in &mut self.lanes {
+                let value = lane.address.bounded(lane.curve.value_at(beat));
+                lane.applied = Some(value);
+                lane.address.write(instrument, value);
+            }
             return ramp;
         }
         let phase = match clock {
@@ -590,11 +638,7 @@ impl InstrumentAutomation {
             } else {
                 value
             };
-            let value = if matches!(lane.address, Address::ChainMidi(..)) {
-                value
-            } else {
-                value.clamp(0.0, 1.0)
-            };
+            let value = lane.address.bounded(value);
             lane.applied = Some(value);
             // RhythmMachine samples a bank lane at the unswung grid beat.
             // A seek can start inside the delay before an odd step fires.
@@ -606,30 +650,7 @@ impl InstrumentAutomation {
             } else {
                 value
             };
-            match (lane.address, &mut *instrument) {
-                (Address::Instrument(index), instrument) => {
-                    instrument.set_cv_parameter(None, index as u32, value);
-                }
-                (Address::Macro(index), TrackInstrument::Rack(rack, _)) => {
-                    rack.set_macro(index, value)
-                }
-                (Address::ChainInstrument(chain, index), TrackInstrument::Rack(rack, _)) => {
-                    rack.set_chain_instrument_parameter(chain, index, value);
-                }
-                (Address::ChainEffect(path, index), TrackInstrument::Rack(rack, _)) => {
-                    let rack = match path.drum {
-                        Some(outer) => rack.nested_drum_mut(outer),
-                        None => Some(rack.as_mut()),
-                    };
-                    if let Some(rack) = rack {
-                        rack.set_chain_parameter(path.chain, path.slot, index, value);
-                    }
-                }
-                (Address::ChainMidi(chain, slot, index), TrackInstrument::Rack(rack, _)) => {
-                    rack.set_chain_midi_parameter(chain, slot, index, value);
-                }
-                _ => {}
-            }
+            lane.address.write(instrument, value);
         }
         ramp
     }

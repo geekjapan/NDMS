@@ -401,6 +401,7 @@ fn close_connection(service: &Service, connection: u64) {
         if peer.held.is_empty()
             && peer.pedals.is_empty()
             && peer.gestures.is_empty()
+            && peer.control_gesture.is_none()
             && !core.queue.iter().any(|item| item.connection == connection)
         {
             core.connections.remove(&connection);

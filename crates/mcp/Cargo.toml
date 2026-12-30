@@ -9,6 +9,7 @@ license = "AGPL-3.0-only"
 local-models = ["ndms-analysis/onnx"]
 
 [dependencies]
+base64 = "0.22"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -26,6 +27,7 @@ ndms-session = { path = "../session" }
 ndms-transport = { path = "../transport" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]

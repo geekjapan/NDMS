@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::time::SystemTime;
 
 use ndms_custom::{ProgramDigest, SavedState};
 use ndms_engine::custom::CustomSample;
@@ -15,7 +16,8 @@ pub(crate) const SOURCE_LIMIT: usize = 262_144;
 const STATE_LIMIT: usize = 1024;
 pub(crate) const MISSING_SOURCE: &str =
     "Saved DSP source unavailable. Restore the original program from a backup, then inspect again.";
-pub(super) const SAMPLE_BYTES: usize = ndms_custom::MAX_SAMPLE_PCM_BYTES;
+/// A device package and the device library hold at most this much PCM in total.
+pub(super) const PACKAGE_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
 pub(super) const WAV_HEADER: usize = ndms_custom::sample_wav::HEADER;
 
 pub(super) struct Stored {
@@ -144,7 +146,6 @@ pub(super) fn unpack(mut source: String) -> (String, Vec<u32>) {
 fn open_sample(
     document: &ProjectDocument,
     digest: ProgramDigest,
-    budget: usize,
 ) -> Result<Option<(File, usize)>, String> {
     use ndms_project::ProjectError;
     let expected = format!("custom/samples/{digest}.wav");
@@ -161,20 +162,39 @@ fn open_sample(
     };
     let file = open_regular(&path).map_err(|e| format!("{reference}: {e}"))?;
     let metadata = file.metadata().map_err(|e| format!("{reference}: {e}"))?;
-    if !metadata.is_file() || metadata.len() > (budget + WAV_HEADER) as u64 {
+    if !metadata.is_file()
+        || metadata.len() > (ndms_custom::MAX_SAMPLE_PCM_BYTES + WAV_HEADER) as u64
+    {
         return Err(format!(
-            "{reference}: expected a regular WAV within the remaining sample budget."
+            "{reference}: expected a regular WAV of at most {} seconds.",
+            ndms_custom::MAX_SAMPLE_SECONDS
         ));
     }
     Ok(Some((file, metadata.len() as usize)))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum SampleInfo {
     Empty,
     Missing,
     Invalid,
-    Audio { bytes: usize, seconds: f64 },
+    Audio {
+        bytes: usize,
+        seconds: f64,
+        modified: Option<SystemTime>,
+    },
+}
+
+impl SampleInfo {
+    /// The file at `size` and `modified` is the one that this information describes.
+    fn describes(self, size: usize, modified: Option<SystemTime>) -> bool {
+        matches!(self, Self::Audio { bytes, modified: seen, .. }
+            if bytes + WAV_HEADER == size && seen.is_some() && seen == modified)
+    }
+}
+
+fn modified(file: &File) -> Option<SystemTime> {
+    file.metadata().and_then(|meta| meta.modified()).ok()
 }
 
 pub(super) fn sample_info(document: &ProjectDocument, fingerprint: [u8; 32]) -> SampleInfo {
@@ -182,7 +202,7 @@ pub(super) fn sample_info(document: &ProjectDocument, fingerprint: [u8; 32]) -> 
         return SampleInfo::Empty;
     }
     let digest = ProgramDigest::from_bytes(fingerprint);
-    let (mut file, size) = match open_sample(document, digest, SAMPLE_BYTES) {
+    let (mut file, size) = match open_sample(document, digest) {
         Ok(Some(sample)) => sample,
         Ok(None) => return SampleInfo::Missing,
         Err(_) => return SampleInfo::Invalid,
@@ -195,37 +215,54 @@ pub(super) fn sample_info(document: &ProjectDocument, fingerprint: [u8; 32]) -> 
         SampleInfo::Audio {
             bytes,
             seconds: (bytes / 4) as f64 / f64::from(rate),
+            modified: modified(&file),
         }
     } else {
         SampleInfo::Invalid
     }
 }
 
+/// Load the reviewed samples. `loaded` holds verified samples of an earlier version.
+/// A WAV that is missing or damaged leaves only its own slot silent, as in Nota
+/// (CustomDeviceService.cs:385-405). A file that changed after the review is an error.
 pub(super) fn samples(
     document: &ProjectDocument,
     review: &super::Review,
-    available: usize,
+    loaded: &[Option<CustomSample>],
 ) -> Result<[Option<CustomSample>; 8], String> {
-    let mut result = std::array::from_fn(|_| None);
-    let mut remaining = available.min(ndms_custom::MAX_SAMPLE_PCM_BYTES);
-    for (i, slot) in result.iter_mut().enumerate() {
+    let mut result: [Option<CustomSample>; 8] = std::array::from_fn(|_| None);
+    for i in 0..result.len() {
         let fingerprint = review.samples[i];
         if fingerprint == [0; 32] {
             continue;
         }
-        let digest = ProgramDigest::from_bytes(fingerprint);
-        let opened = open_sample(document, digest, remaining)?;
-        if opened.is_none() != review.missing_samples[i] {
-            return Err(format!(
-                "Sample {} changed. Review the current device.",
-                i + 1
-            ));
+        // Slots with the same WAV share its PCM.
+        let mut known = loaded.iter().chain(&result[..i]).flatten();
+        if let Some(sample) = known.find(|s| s.fingerprint == fingerprint).cloned() {
+            result[i] = Some(sample);
+            continue;
         }
-        let Some((file, size)) = opened else { continue };
-        let (rate, data) = ndms_custom::sample_wav::read_verified(file, size, digest)
-            .map_err(|e| format!("custom/samples/{digest}.wav: {e}"))?;
-        remaining -= size_of_val(data.as_ref());
-        *slot = Some(CustomSample {
+        let reviewed = review.sample_files[i];
+        let digest = ProgramDigest::from_bytes(fingerprint);
+        let (file, size) = match open_sample(document, digest) {
+            Ok(None) if reviewed == SampleInfo::Missing => continue,
+            Err(_) if reviewed == SampleInfo::Invalid => continue,
+            Ok(Some(sample)) if reviewed != SampleInfo::Missing => sample,
+            Ok(_) => {
+                return Err(format!(
+                    "Sample {} changed. Review the current device.",
+                    i + 1
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let seen = reviewed == SampleInfo::Invalid || reviewed.describes(size, modified(&file));
+        let (rate, data) = match ndms_custom::sample_wav::read_verified(file, size, digest) {
+            Ok(sample) => sample,
+            Err(_) if seen => continue,
+            Err(error) => return Err(format!("custom/samples/{digest}.wav: {error}")),
+        };
+        result[i] = Some(CustomSample {
             rate,
             channels: 1,
             data,
@@ -235,27 +272,31 @@ pub(super) fn samples(
     Ok(result)
 }
 
+/// A WAV that is missing or damaged gives `None`. The device file then names the sample
+/// without its audio, as in Nota (DeviceLibrary.cs:99-107). A path that leaves the project
+/// is still an error.
 pub(super) fn package_sample(
     document: &ProjectDocument,
     fingerprint: [u8; 32],
     remaining: &mut usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Option<Vec<u8>>, String> {
     let digest = ProgramDigest::from_bytes(fingerprint);
-    let expected = format!("custom/samples/{digest}.wav");
-    let reference = reference(document, "samples", &digest.to_string(), &expected)?
-        .ok_or_else(|| format!("Missing embedded custom asset {expected}."))?;
-    let wav = asset(document, reference, *remaining + WAV_HEADER)?;
-    if ProgramDigest::of(&wav) != digest {
+    let Some((file, size)) = open_sample(document, digest)? else {
+        return Ok(None);
+    };
+    let limit = *remaining + WAV_HEADER;
+    if size > limit {
         return Err(format!(
-            "{reference}: WAV fingerprint does not match the saved sample."
+            "The samples exceed {} MiB, which is the limit of a device file. Shorten a sample or remove one.",
+            PACKAGE_SAMPLE_BYTES >> 20
         ));
     }
-    if !valid_package_sample(&wav) {
-        return Err(format!(
-            "{reference}: expected finite mono 32-bit float WAV, 8–384 kHz, at most 600 seconds."
-        ));
+    let wav = read_bounded(file, "sample", limit)
+        .ok()
+        .filter(|wav| ProgramDigest::of(wav) == digest && valid_package_sample(wav));
+    if let Some(wav) = &wav {
+        *remaining -= wav.len() - WAV_HEADER;
     }
-    *remaining -= wav.len() - WAV_HEADER;
     Ok(wav)
 }
 

@@ -414,6 +414,12 @@ fn nested_drum_effect_address_edits_only_the_selected_rack() {
         for host in [-1000, -99999, -100000, -100003, i32::MIN] {
             let ignored = client.tool("set_effect_rack_volume", set(host), None);
             assert_eq!(result(&ignored), Value::Null, "{host}");
+            let unchanged = top();
+            assert_eq!(result(&unchanged), result(&before), "{host}");
+            assert_eq!(
+                ignored["result"]["_meta"]["ndms.dev/projectStamp"],
+                unchanged["result"]["_meta"]["ndms.dev/projectStamp"]
+            );
         }
         assert_eq!(top(), before);
         // Any other negative index is the track's instrument.

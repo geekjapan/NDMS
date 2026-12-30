@@ -5,6 +5,7 @@
 use std::{io::Read, time::Duration};
 
 use ndms_analysis::{Pin, runtime_pin};
+use ndms_network::Network;
 use ureq::http::Uri;
 
 #[cfg(test)]
@@ -80,19 +81,21 @@ fn redirect(from: &str, value: &str) -> Option<String> {
 }
 
 pub(super) fn open(url: &str) -> Result<Box<dyn Read>, String> {
-    let client = ureq::Agent::config_builder()
-        .https_only(true)
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_body(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(600)))
-        .build()
-        .new_agent();
+    open_through(&Network::default(), url)
+}
+
+fn open_through(network: &Network, url: &str) -> Result<Box<dyn Read>, String> {
     let mut next = url.to_owned();
     for _ in 0..5 {
-        let response = client
+        let config = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_body(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(600)));
+        let response = network
+            .agent(&next, config)
             .get(&next)
             .header("User-Agent", "NDMS-models")
             .call()

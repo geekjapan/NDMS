@@ -6,6 +6,8 @@ use super::*;
 use egui::accesskit::{Action, ActionRequest, NodeId};
 use egui::{FullOutput, Vec2};
 
+mod envelopes;
+
 const SAMPLE: &str = "samples/synthetic-panel.wav";
 
 struct ClipView {
@@ -278,7 +280,7 @@ fn f0661_audio_and_midi_share_the_panel_side_but_remember_separate_visibility() 
         .1;
     assert!(wave.right() < right.left());
     assert!(view.click("ADSR").is_empty());
-    assert!(painted(&view.idle(), "Attack (beats)"));
+    assert!(painted(&view.idle(), "Attack") && painted(&view.idle(), "Curve"));
 
     view.selection.track = view.session.track_id(0).unwrap();
     assert!(buttons(&view.idle(), "Notes").next().is_none());

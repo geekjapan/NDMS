@@ -91,6 +91,30 @@ impl ToolDeclaration {
         format!("user_{}", if slug.is_empty() { "tool" } else { slug })
     }
 
+    /// Why this tool cannot be offered under its name: a built-in operation or another tool has it
+    /// (Nota.Scripting/ScriptingService.cs 318-330).
+    pub fn name_clash<'a>(
+        &self,
+        others: impl IntoIterator<Item = &'a ToolDeclaration>,
+        mut is_builtin: impl FnMut(&str) -> bool,
+    ) -> Option<String> {
+        let name = self.mcp_name();
+        if [name.as_str(), &name["user_".len()..]]
+            .into_iter()
+            .any(|name| is_builtin(name) || crate::patch::is_operation(name))
+        {
+            return Some(format!(
+                "\"{}\" is the name of a built-in operation",
+                self.name
+            ));
+        }
+        let own = self.name.to_lowercase();
+        others
+            .into_iter()
+            .any(|tool| tool.mcp_name() == name || tool.name.to_lowercase() == own)
+            .then(|| format!("There is already a tool called \"{}\"", self.name))
+    }
+
     pub fn published_description(&self) -> String {
         const SUFFIX: &str = "(User tool)";
         let description = self.description.trim().trim_end_matches('.');
@@ -236,6 +260,33 @@ impl ToolParameter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ScriptingService.cs 318-330: the names of built-in operations and of other tools are taken.
+    #[test]
+    fn f2331_a_tool_cannot_take_the_name_of_an_operation_or_of_another_tool() {
+        let tool = |name: &str| ToolDeclaration {
+            name: name.into(),
+            ..serde_json::from_value(json!({"name":"Tool"})).unwrap()
+        };
+        let clash = |name: &str, others: &[ToolDeclaration]| {
+            tool(name).name_clash(others, |builtin| builtin == "extra_builtin")
+        };
+        assert_eq!(
+            clash("Set tempo", &[]).as_deref(),
+            Some("\"Set tempo\" is the name of a built-in operation")
+        );
+        assert!(clash("get_overview", &[]).is_some());
+        assert!(clash("extra_builtin", &[]).is_some());
+        let others = [tool("Warm up"), tool("曲")];
+        for name in ["Warm up", "warm UP", "Warm-up!"] {
+            assert_eq!(
+                clash(name, &others),
+                Some(format!("There is already a tool called \"{name}\"")),
+            );
+        }
+        assert!(clash("曲", &others).is_some());
+        assert_eq!(clash("Warm up 2", &others), None);
+    }
 
     #[test]
     fn legacy_declarations_keep_the_first_numeric_binding_and_all_form_fields() {

@@ -87,29 +87,48 @@ fn f0170_returns_stay_above_master_while_the_tracks_scroll() {
 }
 
 #[test]
-fn f0170_many_returns_take_half_of_the_height_and_scroll_on_their_own() {
+fn f0170_many_returns_take_half_of_the_height_and_scroll_with_master() {
+    // One pane holds the Returns and Master (ArrangementView.cs:479, 3331-3336).
+    let bottom = master(&project(3, 1).frame(vec![])).bottom();
     let mut ui = project(3, 12);
     let first = ui.frame(vec![]);
-    let bottom = master(&first);
     let track = lane(&first, "Audio 0").unwrap();
     let ruler = node(&first, "Seek using time ruler").unwrap();
     let top = lane(&first, "Return 0").unwrap().top();
-    let shared = bottom.bottom() - ruler.bottom();
+    let half = ((bottom - ruler.bottom()) * 0.5).floor();
+    assert!((bottom - top - half).abs() <= 1., "{top} {bottom} {half}");
     assert!(
-        bottom.bottom() - top <= (shared * 0.5).ceil() + 1.,
-        "{top} {shared}"
-    );
-    assert!(
-        lane(&first, "Return 11").is_none(),
+        lane(&first, "Return 11").is_none() && master(&first).top() >= bottom,
         "below the footer's end"
     );
 
     let at = lane(&first, "Return 0").unwrap().center();
     let end = wheel(&mut ui, at, -5000.);
+    let row = master(&end);
     let last = lane(&end, "Return 11").expect("scrolled to the last Return");
-    assert!((last.bottom() - bottom.top()).abs() < 1., "{last:?}");
+    assert!((row.bottom() - bottom).abs() < 1., "{row:?} {bottom}");
+    assert!((last.bottom() - row.top()).abs() < 1., "{last:?} {row:?}");
     assert_eq!(lane(&end, "Audio 0"), Some(track), "the tracks stay");
-    assert_eq!(master(&end), bottom);
+
+    // The tempo curve is still edited there, and a drag on it does not scroll the pane.
+    let before = ui.manifest().clone();
+    let at = pos2(row.left() + 4. * 48., row.center().y);
+    for _ in 0..2 {
+        ui.frame(vec![Event::PointerMoved(at), pointer(at, true)]);
+        ui.frame(vec![pointer(at, false)]);
+    }
+    let points = |ui: &Harness| {
+        crate::song::array(&ui.manifest()["master"]["automation"][0]["points"]).len()
+    };
+    assert_eq!(points(&ui), 2);
+    ui.frame(vec![pointer(at, true)]);
+    ui.frame(vec![Event::PointerMoved(at + vec2(40., -12.))]);
+    let held = ui.frame(vec![Event::PointerMoved(at + vec2(80., -18.))]);
+    assert_eq!(master(&held), row);
+    ui.frame(vec![pointer(at + vec2(80., -18.), false)]);
+    assert_eq!(points(&ui), 2);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    ui.history_and_save(&before);
 }
 
 #[test]

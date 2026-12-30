@@ -490,8 +490,6 @@ midi.transforms.mode	Mode
 midi.transforms.reverse_time	Reverse time
 midi.transforms.snap_to_grid	Snap to grid
 midi_input.channel	Channel
-midi_input.menu	Menu
-midi_input.ports.menu	Menu
 midi_input.ports.none	None
 midi_map.invert	Invert
 midi_map.master_volume	Master volume
@@ -674,7 +672,8 @@ preferences.waveform	Waveform
 preferences.wheel_over_a_note	Wheel over a note
 preview_player.rendering	Rendering
 progress.cancelling	Cancelling…
-record_input_pick.stereo_pairs	Stereo pairs
+record_input_pick.in_n	In {0}
+record_input_pick.in_pair	In {0}/{1}
 record_mode.overdub	Overdub
 remote.connect.allow	Allow
 remote.connect.automatic	Automatic
@@ -708,6 +707,17 @@ scripts.trust.allow	Allow
 scripts.trust.keep_off	Keep off
 scripts.untitled	Untitled
 scripts.yes	Yes
+scripts.in_this_project	In this project
+scripts.inspector.no_description	No description
+scripts.inspector.no_parameters	No parameters
+scripts.inspector.run_from	Run from
+scripts.none_yet	No scripts yet
+scripts.nothing_found	Nothing found
+scripts.param.number	Number
+scripts.param.yes_no	Yes/no
+scripts.status.caret	Ln {0}, Col {1}
+scripts.status.lines	{0} lines	plural
+scripts.status.version	Version {0}
 session.captured	Captured
 session.grid.add_stop_button	Add stop button
 session.grid.add_track	Add track

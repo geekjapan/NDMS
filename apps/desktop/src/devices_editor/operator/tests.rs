@@ -765,7 +765,13 @@ fn played_track_follows_the_performance_wheels_and_centering_does_not_edit_the_p
         let mut pcm = [[0.; 2]; 512];
         audio.process(&mut pcm);
         assert!(pcm.iter().any(|s| s[0].abs() > 1e-6));
-        (out, control.delivered_controller(0, 128))
+        // The wheel writes `bend` itself, not a MIDI wheel (OperatorInstrumentCard.cs:273).
+        assert_eq!(control.delivered_controller(0, 128), None);
+        let mut scope = [0.; ndms_instruments::GRAIN_SCOPE_VALUES];
+        let mut tap = [0.; crate::devices_editor::filter_graph::SPECTRUM_SAMPLES];
+        let meters = devices.device_meters.as_ref().unwrap();
+        let (scope, ..) = meters.read(&session, track, &mut scope, &mut tap).unwrap();
+        (out, scope[40])
     };
     let closed = draw(vec![]).0;
     draw(click(editor::text_position(&closed.shapes, "Operator")));
@@ -773,13 +779,8 @@ fn played_track_follows_the_performance_wheels_and_centering_does_not_edit_the_p
     editor::text_position(&panel.shapes, "50%");
     editor::text_position(&panel.shapes, "1/1");
     let pos = node_point(&panel, "Pitch bend", 0.15);
-    assert!(
-        draw(vec![Event::PointerMoved(pos), button(pos, true)])
-            .1
-            .unwrap()
-            > 0.5
-    );
-    assert_eq!(draw(vec![button(pos, false)]).1, Some(0.));
+    assert!(draw(vec![Event::PointerMoved(pos), button(pos, true)]).1 > 0.6);
+    assert_eq!(draw(vec![button(pos, false)]).1, 0.5);
     assert_eq!(session.stamp(), stamp);
     assert_eq!(values(&session)[43..46], [0.5, 1. / 11., 0.]);
 }

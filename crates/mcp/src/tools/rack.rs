@@ -6,12 +6,12 @@ use ndms_racks::{
     grouping::{DRUM_BASE, MIDI_BASE},
 };
 use ndms_session::{
-    Command, DeviceId, DeviceKind, ProjectSession, RackEdit, RackMappingCurve, RackMappingTarget,
-    RackMixParameter, Stamp, TrackId,
+    Command, DeviceId, DeviceKind, NOT_A_RACK, ProjectSession, RackEdit, RackMappingCurve,
+    RackMappingTarget, RackMixParameter, SessionError, Stamp, TrackId,
 };
 use serde_json::{Value, json};
 
-use super::{integer, optional_integer, session_error, track_id};
+use super::{device::RackLayoutView, integer, optional_integer, session_error, track_id};
 
 /// The chains that a MIDI rack holds, and that take MIDI effects in an Instrument Rack
 /// (MidiRack.h:24).
@@ -96,6 +96,61 @@ impl Target {
             None => Command::EditRack { rack, edit },
         }
     }
+}
+
+/// What an effect rack tool answers when its rack, chain, macro or mapping does not exist
+/// (EffectRackTools.cs:34-135, EngineRackControls.cpp:256-284). Nothing, if it does.
+pub(super) fn without_target(
+    name: &str,
+    args: &Value,
+    session: &ProjectSession,
+) -> Result<Option<Value>, String> {
+    if !name.contains("effect_rack") {
+        return Ok(None);
+    }
+    integer(args, "deviceIndex")?;
+    let track = track_id(args)?;
+    let target = Target::resolve(session, track, DeviceKind::Audio, args)
+        .ok()
+        .flatten();
+    let root = match target.map(|target| session.rack_state(target.root)) {
+        None | Some(Err(SessionError::InvalidEdit(NOT_A_RACK))) => None,
+        Some(root) => Some(root.map_err(session_error)?),
+    };
+    let rack = target
+        .zip(root.as_ref())
+        .and_then(|(target, root)| target.select(root).ok());
+    // Anything but an integer is reported with the other arguments.
+    let exists = |key: &str, count: usize| {
+        args[key]
+            .as_i64()
+            .is_none_or(|index| (0..count as i64).contains(&index))
+    };
+    if rack.is_some_and(|rack| match name {
+        "remove_effect_rack_mapping" => exists("index", rack.mappings.len()),
+        "set_effect_rack_macro" => exists("macro", rack.macro_values.len()),
+        "add_effect_rack_mapping" => {
+            exists("macro", rack.macro_values.len())
+                && (args["targetDevice"] == -3 || exists("chain", rack.chains.len()))
+        }
+        _ => exists("chain", rack.chains.len()),
+    }) {
+        return Ok(None);
+    }
+    Ok(Some(match name {
+        "get_effect_rack" => RackLayoutView::Effect.format(None),
+        "get_effect_rack_macros" => (0..8)
+            .map(|index| json!({"index":index,"name":"","value":0.,"curve":"none","targets":0}))
+            .collect(),
+        "list_effect_rack_mappings" => json!([]),
+        "add_effect_rack_chain" | "duplicate_effect_rack_chain" | "add_effect_rack_mapping" => {
+            json!(-1)
+        }
+        "remove_effect_rack_chain"
+        | "set_effect_rack_chain_instrument"
+        | "remove_effect_rack_mapping" => json!(false),
+        _ => Value::Null,
+    }))
 }
 
 /// Why a rack edit does not go ahead.

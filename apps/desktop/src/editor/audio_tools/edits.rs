@@ -85,6 +85,53 @@ fn cut_at(line: &mut Vec<Point>, beat: f64, lane: Lane) {
     line.insert(next, Point { beat, value, curve });
 }
 
+/// The envelope with a drawn ramp over it. A point at the old value ends or starts each segment
+/// that the ramp cuts, so nothing changes outside it (EnvelopeLine.cs:22).
+pub(super) fn laid_over(points: &[Point], ramp: Vec<Point>) -> Vec<Point> {
+    let [Some(from), Some(to)] = [ramp.first(), ramp.last()] else {
+        return points.to_vec();
+    };
+    let (from, to) = (from.beat - GAP, to.beat + GAP);
+    // The later of two points on one beat holds from there on.
+    let value = |beat: f64| {
+        let next = points.partition_point(|point| point.beat <= beat);
+        match (next.checked_sub(1), points.get(next)) {
+            (Some(left), Some(&right)) => segment_value(points[left], right, beat),
+            (Some(left), None) => points[left].value,
+            (None, right) => right.map_or(0.0, |right| right.value),
+        }
+    };
+    let kept = points.partition_point(|point| point.beat < from);
+    let mut result = points[..kept].to_vec();
+    if let Some(left) = result.last_mut() {
+        if let Some(right) = points.get(kept) {
+            left.curve *= ((from - left.beat) / (right.beat - left.beat)).clamp(0.0, 1.0);
+        }
+        result.push(Point {
+            beat: from,
+            value: value(from),
+            curve: 0.0,
+        });
+    }
+    result.extend(ramp);
+    let next = points.partition_point(|point| point.beat < to);
+    if let Some(right) = points.get(next) {
+        let left = next.checked_sub(1).map(|index| points[index]);
+        if left.is_none_or(|left| to > left.beat + 1e-9) {
+            result.push(Point {
+                beat: to,
+                value: value(to),
+                curve: left.map_or(0.0, |left| {
+                    let share = (right.beat - to) / (right.beat - left.beat);
+                    left.curve * share.clamp(0.0, 1.0)
+                }),
+            });
+        }
+        result.extend_from_slice(&points[next..]);
+    }
+    result
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Item {
     pub point: Point,
@@ -708,6 +755,53 @@ mod tests {
             lane,
             beat,
         )
+    }
+
+    // EnvelopeLine.cs:22-54. The segments under both ends of the ramp get a point at their old
+    // value, 1/1024 beat outside it.
+    #[test]
+    fn a_line_changes_nothing_outside_its_ends() {
+        let point = |beat, value, curve| Point { beat, value, curve };
+        let envelope = [
+            point(0.0, 1.0, 0.5),
+            point(4.0, 0.0, -0.4),
+            point(8.0, 0.8, 0.0),
+        ];
+        let ramp = vec![point(1.0, 0.2, 0.0), point(6.0, 0.9, 0.0)];
+        let drawn = laid_over(&envelope, ramp.clone());
+        let beats = drawn.iter().map(|point| point.beat).collect::<Vec<_>>();
+        assert_eq!(beats, [0.0, 1.0 - GAP, 1.0, 6.0, 6.0 + GAP, 8.0]);
+        assert_eq!(drawn[2..4], ramp);
+        for step in 0..=80 {
+            let beat = f64::from(step) * 0.1;
+            if (1.0 - GAP..=6.0 + GAP).contains(&beat) {
+                continue;
+            }
+            let [old, new] = [&envelope[..], &drawn[..]].map(|p| value_at(p, Lane::Volume, beat));
+            assert!((old - new).abs() < 1e-9, "beat {beat}: {old} became {new}");
+        }
+
+        // Before the first point and behind the last one the end values hold.
+        let one = [point(3.0, 0.7, 0.0)];
+        assert_eq!(
+            laid_over(&one, vec![point(0.0, 0.0, 0.0), point(1.0, 1.0, 0.0)]),
+            [
+                point(0.0, 0.0, 0.0),
+                point(1.0, 1.0, 0.0),
+                point(1.0 + GAP, 0.7, 0.0),
+                one[0],
+            ]
+        );
+        assert_eq!(
+            laid_over(&one, vec![point(4.0, 0.0, 0.0), point(5.0, 1.0, 0.0)]),
+            [
+                one[0],
+                point(4.0 - GAP, 0.7, 0.0),
+                point(4.0, 0.0, 0.0),
+                point(5.0, 1.0, 0.0),
+            ]
+        );
+        assert_eq!(laid_over(&[], ramp.clone()), ramp);
     }
 
     #[test]

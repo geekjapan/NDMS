@@ -5,7 +5,7 @@ use std::fs;
 use ndms_custom::{Program, ProgramDigest, SavedState, compiler, inspect_bytes};
 use ndms_project::ProjectDocument;
 use ndms_session::{
-    Command, DeviceId, DeviceKind, ProjectSession, ScriptAsset, ScriptAssetKind, TrackKind,
+    Command, DeviceId, DeviceKind, ProjectSession, ScriptAsset, ScriptAssetKind, TrackId, TrackKind,
 };
 use serde_json::{Value, json};
 
@@ -1161,4 +1161,61 @@ fn f2356_ungroup_keeps_the_bypass_selected_inside_a_custom_rack() {
     assert_eq!(row["bypassed"], true);
     session.undo(session.stamp()).unwrap();
     assert!(!session.rack_state(rack).unwrap().chains[0].effects[0].bypassed);
+}
+
+/// Nota adds a saved effect to the Master like any other (DeviceInsertService.cs:437-456).
+#[test]
+fn f2402_a_custom_effect_with_its_source_goes_on_the_master() {
+    let source = "export default device({name:'Wide',process(l,r){return [r,l];}});";
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[],
+            "master":{"devices":[{"builtinKind":0},{"builtinKind":1}]}}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let before = session.document().manifest().clone();
+    let insert = |kind, index, source: &str| Command::InsertCustomDevice {
+        track: Some(TrackId::MASTER),
+        kind,
+        index,
+        source: source.into(),
+        samples: vec![],
+    };
+    for command in [
+        insert(DeviceKind::Midi, 0, source),
+        insert(DeviceKind::Instrument, 0, source),
+        insert(DeviceKind::Audio, 3, source),
+        insert(
+            DeviceKind::Audio,
+            0,
+            "export default device({kind:'midi',onNote(n){send(n);}});",
+        ),
+    ] {
+        let stamp = session.stamp();
+        assert!(session.apply_manual(stamp, &[command]).is_err());
+        assert_eq!(session.stamp(), stamp);
+    }
+    session
+        .apply_manual(session.stamp(), &[insert(DeviceKind::Audio, 1, source)])
+        .unwrap();
+    let after = session.document().manifest().clone();
+    let kinds = after["master"]["devices"].as_array().unwrap().iter();
+    let kinds: Vec<_> = kinds.map(|row| row["builtinKind"].as_i64()).collect();
+    assert_eq!(kinds, [Some(0), Some(28), Some(1)]);
+    assert!(
+        session
+            .device_id(TrackId::MASTER, DeviceKind::Audio, 2)
+            .is_some()
+    );
+    let state = after["master"]["devices"][1]["state"].as_str().unwrap();
+    let path = session.document().resolve_bundle_file(state).unwrap();
+    let saved = SavedState::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+    let digest = ProgramDigest::from_bytes(*saved.source_fingerprint());
+    assert_eq!(
+        after["scripting"]["devices"][0]["fingerprint"],
+        digest.to_string()
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
 }

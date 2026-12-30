@@ -337,6 +337,7 @@ fn publish(
             runtime: AssetStatus::Verified,
             basic_pitch: AssetStatus::Verified,
             ht_demucs: AssetStatus::Verified,
+            manual_search: AssetStatus::Missing,
         })) {
             Ok(()) => server.set_analysis_requests(Some(session.stamp())),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}

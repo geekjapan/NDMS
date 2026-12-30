@@ -143,7 +143,6 @@ fn assert_media(bundle: &Path, active: &str) {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn confirm(app: &mut Desktop, ctx: &Context, tool: &str, args: Value, button: &str) -> Value {
     http_tests::call(app, ctx, tool, args, |app| {
         if app.mcp.host.history.pending.is_some() {
@@ -152,7 +151,6 @@ fn confirm(app: &mut Desktop, ctx: &Context, tool: &str, args: Value, button: &s
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn f2198_reviewed_working_copy_save_switch_and_branch_preserve_media() {
     use crate::Action;
@@ -279,7 +277,6 @@ fn f2198_reviewed_working_copy_save_switch_and_branch_preserve_media() {
     assert_media(&root, SAMPLE_A);
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn f2198_working_copy_note_is_saved_with_the_version_and_appended_on_repeat() {
     let temp = tempfile::tempdir().unwrap();
@@ -409,7 +406,6 @@ fn f2198_recording_disabled_and_changed_working_copy_keep_both_edits() {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
     let temp = tempfile::tempdir().unwrap();
@@ -727,4 +723,13 @@ fn controller_and_midi_versions_share_one_public_midi_label() {
         });
         assert_eq!(summary.other, [ndms_mcp::VersionSidecar::MidiMap]);
     }
+}
+
+#[test]
+fn reviewed_saves_in_place_work_the_same_in_two_steps() {
+    ndms_history::save_in_steps(|| {
+        f2198_reviewed_working_copy_save_switch_and_branch_preserve_media();
+        f2198_working_copy_note_is_saved_with_the_version_and_appended_on_repeat();
+        f2198_recording_disabled_and_changed_working_copy_keep_both_edits();
+    });
 }

@@ -696,6 +696,7 @@ fn f1006_compact_lane_keys_toggle_independently_and_survive_reopen() {
         lane(&shown, "Other");
         if height == 54. {
             let picker = widget(&shown, "Lead automation destination");
+            assert_eq!(picker.min, row.min + vec2(4., 3.));
             assert!(picker.bottom() <= row.bottom() - 6.);
             assert!(!picker.intersects(toggle));
         }

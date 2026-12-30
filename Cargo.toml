@@ -25,6 +25,7 @@ members = [
     "crates/midi",
     "crates/midi-effects",
     "crates/mixer",
+    "crates/network",
     "crates/plugins",
     "crates/project",
     "crates/racks",

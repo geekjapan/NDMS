@@ -490,7 +490,7 @@ impl Analysis {
     }
 
     fn update(&mut self, pcm: &LayerWaves, rate: f64) {
-        let now = Instant::now();
+        let now = crate::observation::clock::meter_now();
         let elapsed = self
             .last
             .map_or(0.0, |last| now.duration_since(last).as_secs_f64());

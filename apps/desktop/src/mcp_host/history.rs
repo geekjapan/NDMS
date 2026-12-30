@@ -16,7 +16,7 @@ use ndms_mcp::{
 use ndms_project::ProjectDocument;
 use ndms_session::{ProjectSession, Stamp};
 
-use crate::{Desktop, files};
+use crate::{Desktop, files, startup::unfinished::begin_replacing};
 
 #[derive(Default)]
 pub(super) struct Reviews {
@@ -29,7 +29,6 @@ pub(super) struct Reviews {
 struct Source {
     path: PathBuf,
     generation: u64,
-    #[cfg(unix)]
     identity: Option<(u64, u64)>,
     index: Option<HistoryIndex>,
     versions: Arc<[ProjectVersion]>,
@@ -57,7 +56,6 @@ pub(super) fn saves_in_place(workspace: &crate::Workspace) -> bool {
 enum Destination {
     Annotation,
     Copy(PathBuf),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     WorkingCopy,
 }
 
@@ -94,7 +92,6 @@ impl Reviews {
         }
         let stamp = session.stamp();
         let root = session.document().root();
-        #[cfg(unix)]
         let identity = bundle_identity(root);
         if self
             .source
@@ -113,7 +110,6 @@ impl Reviews {
             self.source = Some(Source {
                 path: root.to_owned(),
                 generation: stamp.generation,
-                #[cfg(unix)]
                 identity,
                 index,
                 versions,
@@ -123,7 +119,6 @@ impl Reviews {
             .source
             .as_ref()
             .filter(|source| {
-                #[cfg(unix)]
                 if !root.as_os_str().is_empty()
                     && (source.identity.is_none() || source.identity != bundle_identity(root))
                 {
@@ -137,7 +132,7 @@ impl Reviews {
                 history_enabled: saves.record,
                 saves_in_place: saves.in_place,
                 allow_requests: self.allow_requests,
-                allow_annotation: cfg!(any(target_os = "macos", target_os = "linux")),
+                allow_annotation: true,
                 versions: source.versions.clone(),
             });
         server.set_project_history(view)
@@ -152,12 +147,8 @@ impl Reviews {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn bundle_identity(root: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-
-    let metadata = std::fs::symlink_metadata(root).ok()?;
-    metadata.is_dir().then(|| (metadata.dev(), metadata.ino()))
+    ndms_history::bundle_identity(root).ok()
 }
 
 pub(crate) fn shared_versions(index: &HistoryIndex, root: &Path) -> Vec<ProjectVersion> {
@@ -303,7 +294,6 @@ impl Desktop {
                 "Choose destination…"
             }
         };
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let in_place = workspace.working_copy.as_ref().and_then(|_| match action {
             ProjectHistoryAction::Save { .. } => Some("Save in this project"),
             ProjectHistoryAction::Switch { .. }
@@ -317,7 +307,6 @@ impl Desktop {
         enum Choice {
             Decline,
             Confirm,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             InPlace,
         }
         let modal = egui::Modal::new("mcp-history-review".into()).show(ctx, |ui| {
@@ -375,7 +364,6 @@ impl Desktop {
                     }
                 }
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if in_place.is_some() {
                 ui.label(workspace.session.document().root().display().to_string());
                 ui.small(loc(
@@ -391,7 +379,6 @@ impl Desktop {
                 if ui.button(loc("Decline")).clicked() {
                     return Some(Choice::Decline);
                 }
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Some(label) = in_place
                     && ui.button(label).clicked()
                 {
@@ -402,7 +389,6 @@ impl Desktop {
             .inner
         });
         match modal.inner {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Some(Choice::InPlace) => self.apply_mcp_history(ctx, request, Destination::WorkingCopy),
             Some(Choice::Confirm) => {
                 let destination = match action {
@@ -476,7 +462,6 @@ impl Desktop {
             {
                 return Err(HostRequestError::Unavailable);
             }
-            #[cfg(unix)]
             if reviewed.identity.is_none() || reviewed.identity != bundle_identity(path) {
                 self.mcp.host.history.source = None;
                 return Err(HostRequestError::StaleHistory);
@@ -502,15 +487,12 @@ impl Desktop {
                     note,
                     starred,
                 };
-                let annotate =
-                    || ndms_history::annotate_version(path, expected, &version_id, &annotation);
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let update = match &mut workspace.working_copy {
                     Some(copy) => copy.annotate(expected, &version_id, &annotation),
-                    None => annotate(),
+                    None => {
+                        ndms_history::annotate_version(path, expected, &version_id, &annotation)
+                    }
                 };
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                let update = annotate();
                 let updated = update.map_err(|_| HostRequestError::Failed)?;
                 let receipt = version_summary(path, &updated, &version_id)?;
                 self.invalidate_history_views();
@@ -536,7 +518,6 @@ impl Desktop {
             }
             let pinned = ndms_history::ReviewedHistory {
                 index: expected,
-                #[cfg(unix)]
                 identity: reviewed.identity.ok_or(HostRequestError::StaleHistory)?,
             };
             let (document, backup) = match destination {
@@ -559,12 +540,12 @@ impl Desktop {
                     ProjectHistoryAction::Annotate { .. } => unreachable!(),
                 }
                 .map(|document| (document, None::<PathBuf>)),
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Destination::WorkingCopy => {
                     let copy = workspace
                         .working_copy
                         .as_mut()
                         .ok_or(HostRequestError::Unavailable)?;
+                    let _running = begin_replacing(&self.saves, &mut self.playback, path);
                     if matches!(action, ProjectHistoryAction::Switch { .. }) {
                         copy.make_private().map_err(|_| HostRequestError::Failed)?;
                     }
@@ -603,7 +584,6 @@ impl Desktop {
                 }
             } else {
                 match backup {
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     Some(backup) => self.adopt_switched_version(document, &backup, ctx),
                     _ => self.open_checked_out_version(ctx, document),
                 }

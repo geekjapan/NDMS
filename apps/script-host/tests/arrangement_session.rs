@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::{ProjectDocument, StreamedAudio};
@@ -180,13 +183,7 @@ fn invalid_or_occupied_destinations_abort_the_batch_even_if_script_catches_error
                 try {{ nota.arrangement_clip_to_session({args}); }} catch (e) {{}}
             }}}})"#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "clip copy should reject {args} after {prior}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
         assert!(!session.can_undo());
@@ -436,4 +433,141 @@ fn audio_reads_staged_tempo_and_copies_only_existing_project_assets() {
     assert!(!failure.to_string().contains("import.wav"));
     assert_eq!(session.document().manifest(), &before);
     assert!(!session.can_undo());
+}
+
+// SessionTools.cs 79-99 and SessionOps::sessionSlotState: a slot reports what the playback does with
+// it, a take shows before it has a clip, and `playing` holds the scene and loop position of a track.
+#[test]
+fn f2315_get_session_reads_the_playback_of_the_start_of_the_run() {
+    use ndms_scripts::{SessionRuntimeView, SessionSlotState, SessionSlotView};
+    let clip = |scene: usize| json!({"scene":scene,"name":"Clip","lengthBeats":4,"notes":[]});
+    let (host, mut session) = fixture(
+        ProjectDocument::new(),
+        json!([
+            {"type":1,"sessionSlots":[clip(0),clip(1)]},
+            {"type":1,"sessionSlots":[clip(1)]},
+            {"type":0,"sessionSlots":[]}
+        ]),
+    );
+    let source = r#"
+        tool({can:'destroy',run({edit}) {
+            const states = () => {
+                const {filledSlots,playing} = nota.get_session();
+                const tracks = nota.get_overview().tracks.map(({id}) => id);
+                const index = id => tracks.indexOf(id);
+                return [filledSlots.map(({trackId,scene,state}) => [index(trackId),scene,state]),
+                    playing.map(({trackId,playingScene,positionBeats}) =>
+                        [index(trackId),playingScene,positionBeats])];
+            };
+            const before = states();
+            if (!edit) return [before];
+            nota.insert_scene({at:1});
+            const moved = states();
+            nota.remove_track({trackId:nota.get_overview().tracks[0].id});
+            return [before,moved,states()];
+        }})
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let cancel = Cancellation::default();
+    let run = |session: &ProjectSession, edit: bool, view: Option<&SessionRuntimeView>| {
+        let run = host.prepare(session, source, json!({"edit":edit})).unwrap();
+        let run = match view {
+            Some(view) => run.with_session_runtime(view)?,
+            None => run,
+        };
+        host.execute(run, &cancel)
+    };
+    let commit = |session: &mut ProjectSession, edit, view: Option<&SessionRuntimeView>| {
+        let staged = run(session, edit, view).unwrap();
+        if edit {
+            host.commit_with_destroy_confirmation(session, staged, &cancel)
+        } else {
+            host.commit(session, staged, &cancel)
+        }
+        .unwrap()
+        .result
+    };
+
+    assert_eq!(
+        commit(&mut session, false, None),
+        json!([[[[0, 0, "filled"], [0, 1, "filled"], [1, 1, "filled"]], []]])
+    );
+
+    let slot = |track, scene, state, position_beats| SessionSlotView {
+        track: session.track_id(track).unwrap(),
+        scene,
+        state,
+        position_beats,
+    };
+    let mut view = SessionRuntimeView {
+        stamp: session.stamp(),
+        position_beats: 9.0,
+        active_slots: vec![
+            slot(0, 0, SessionSlotState::Playing, 1.234_56),
+            slot(0, 1, SessionSlotState::Queued, 0.0),
+            slot(1, 1, SessionSlotState::Playing, 0.5),
+            slot(2, 2, SessionSlotState::Recording, 0.0),
+            slot(2, 3, SessionSlotState::RecordPending, 0.0),
+        ],
+    };
+    assert_eq!(
+        commit(&mut session, true, Some(&view)),
+        json!([
+            [
+                [
+                    [0, 0, "playing"],
+                    [0, 1, "queued"],
+                    [1, 1, "playing"],
+                    [2, 2, "recording"],
+                    [2, 3, "record pending"]
+                ],
+                [[0, 0, 1.235], [1, 1, 0.5]]
+            ],
+            [
+                [
+                    [0, 0, "playing"],
+                    [0, 2, "queued"],
+                    [1, 2, "playing"],
+                    [2, 3, "recording"],
+                    [2, 4, "record pending"]
+                ],
+                [[0, 0, 1.235], [1, 2, 0.5]]
+            ],
+            [
+                [
+                    [0, 2, "playing"],
+                    [1, 3, "recording"],
+                    [1, 4, "record pending"]
+                ],
+                [[0, 2, 0.5]]
+            ]
+        ])
+    );
+
+    // A snapshot that repeats a slot, or that belongs to another project, never reaches the script.
+    view.stamp = session.stamp();
+    view.active_slots = vec![
+        SessionSlotView {
+            track: session.track_id(0).unwrap(),
+            scene: 0,
+            state: SessionSlotState::Playing,
+            position_beats: 0.0,
+        },
+        SessionSlotView {
+            track: session.track_id(0).unwrap(),
+            scene: 0,
+            state: SessionSlotState::Queued,
+            position_beats: 0.0,
+        },
+    ];
+    assert!(matches!(
+        run(&session, false, Some(&view)),
+        Err(ScriptError::Input(_))
+    ));
+    view.active_slots.clear();
+    view.stamp = ProjectSession::new(ProjectDocument::new()).stamp();
+    assert!(matches!(
+        run(&session, false, Some(&view)),
+        Err(ScriptError::Input(_))
+    ));
 }

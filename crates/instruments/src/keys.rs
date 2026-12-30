@@ -217,8 +217,6 @@ struct Voice {
     stage: Stage,
     model: usize,
     pitch: u8,
-    note_id: u64,
-    channel: u8,
     peak: f32,
     velocity: f32,
     gain: f32,
@@ -522,7 +520,7 @@ impl Keys {
         )
     }
 
-    fn note_on(&mut self, pitch: u8, velocity: f32, note_id: u64, channel: u8) {
+    fn note_on(&mut self, pitch: u8, velocity: f32) {
         self.last_note = i32::from(pitch);
         let voices = &mut self.voices;
         let audible = |voice: &Voice| voice.is_audible();
@@ -530,8 +528,6 @@ impl Keys {
             .iter_mut()
             .find(|voice| audible(voice) && voice.pitch == pitch)
         {
-            voice.note_id = note_id;
-            voice.channel = channel;
             voice.strike(
                 &self.params,
                 self.sample_rate,
@@ -566,8 +562,6 @@ impl Keys {
         let voice = &mut voices[index];
         *voice = Voice {
             pitch,
-            channel,
-            note_id,
             peak: velocity,
             ..Voice::default()
         };
@@ -596,6 +590,10 @@ impl Keys {
 }
 
 impl VoiceEngine for Keys {
+    fn has_damper(&self) -> bool {
+        true
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         let Some(param) = PARAMETERS.get(index) else {
             return;
@@ -653,10 +651,8 @@ impl VoiceEngine for Keys {
     fn event(&mut self, event: &MidiEvent) {
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                pitch,
-                velocity: v,
-                note_id,
-            } if v > 0.0 && pitch < 128 => self.note_on(pitch, v, note_id, event.channel),
+                pitch, velocity: v, ..
+            } if v > 0.0 && pitch < 128 => self.note_on(pitch, v),
             MidiEventKind::NoteOff { pitch, .. }
             | MidiEventKind::NoteOn {
                 pitch,
@@ -708,17 +704,16 @@ impl VoiceEngine for Keys {
                 }
             }
             MidiEventKind::Expression {
-                note_id,
                 pitch,
                 dimension,
                 value,
+                ..
             } => {
-                for voice in self.voices.iter_mut().filter(|v| {
-                    v.stage == Stage::Held
-                        && v.pitch == pitch
-                        && v.channel == event.channel
-                        && (note_id == 0 || v.note_id == note_id)
-                }) {
+                for voice in self
+                    .voices
+                    .iter_mut()
+                    .filter(|v| v.stage == Stage::Held && v.pitch == pitch)
+                {
                     voice.expression.set(dimension, value, self.global);
                 }
             }

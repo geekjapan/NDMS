@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Typeface roles follow Nota DAW at ea4778c2. Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, Id};
 use ndms_mcp::ThemeDraft;
@@ -99,6 +102,11 @@ pub(super) fn wear(ctx: &egui::Context, typography: Typography) {
     {
         return;
     }
+    install(ctx, typography);
+}
+
+fn install(ctx: &egui::Context, typography: Typography) {
+    let previous = ctx.data(|data| data.get_temp::<Worn>(Id::NULL));
     let revision = previous.map_or(0, |worn| worn.revision + 1);
     let mut fonts = definitions(ctx, &typography);
     // A fresh definition supersedes a queued A → B update if A is reselected before the next pass.
@@ -123,6 +131,60 @@ pub(super) fn wear(ctx: &egui::Context, typography: Typography) {
             },
         )
     });
+}
+
+/// The faces that the theme cards on screen name themselves in, by family name.
+#[derive(Clone, Default)]
+struct CardFonts(BTreeMap<String, Option<Arc<FontData>>>);
+
+fn card_key(family: &str) -> String {
+    family.trim().to_lowercase()
+}
+
+fn card_role(key: &str) -> FontFamily {
+    FontFamily::Name(format!("theme card {key}").into())
+}
+
+/// Loads the fonts of the listed theme cards, each once, and drops all others.
+pub(crate) fn list_card_fonts<'a>(
+    ctx: &egui::Context,
+    families: impl IntoIterator<Item = &'a str>,
+) {
+    let wanted: BTreeMap<_, _> = families
+        .into_iter()
+        .filter(|family| eligible_name(family))
+        .map(|family| (card_key(family), family))
+        .collect();
+    let held = ctx
+        .data(|data| data.get_temp::<CardFonts>(Id::NULL))
+        .unwrap_or_default();
+    if held.0.keys().eq(wanted.keys()) {
+        return;
+    }
+    let cards = CardFonts(
+        wanted
+            .into_iter()
+            .map(|(key, family)| {
+                let face = held.0.get(&key).cloned();
+                (key, face.unwrap_or_else(|| lookup(ctx, family)))
+            })
+            .collect(),
+    );
+    let loaded = [&held, &cards]
+        .into_iter()
+        .any(|cards| cards.0.values().any(Option::is_some));
+    ctx.data_mut(|data| data.insert_temp(Id::NULL, cards));
+    if loaded {
+        install(ctx, current(ctx));
+    }
+}
+
+/// A theme's own font for the name on its card (PreferencesWindow.Skins.cs:43-44). None while
+/// it is not installed or not loaded yet.
+pub(crate) fn card_font(ctx: &egui::Context, family: &str) -> Option<FontFamily> {
+    let role = card_role(&card_key(family));
+    ctx.fonts(|fonts| fonts.definitions().families.contains_key(&role))
+        .then_some(role)
 }
 
 fn definitions(ctx: &egui::Context, typography: &Typography) -> FontDefinitions {
@@ -156,6 +218,18 @@ fn definitions(ctx: &egui::Context, typography: &Typography) -> FontDefinitions 
         .insert(monospace.clone(), fonts.families[&measure].clone());
     if let Some(face) = values {
         prepend(&mut fonts, "skin-values", face, [&monospace]);
+    }
+    let cards = ctx
+        .data(|data| data.get_temp::<CardFonts>(Id::NULL))
+        .unwrap_or_default();
+    for (key, face) in cards.0 {
+        let Some(face) = face else {
+            continue;
+        };
+        let role = card_role(&key);
+        let fallback = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(role.clone(), fallback);
+        prepend(&mut fonts, &format!("card {key}"), face, [&role]);
     }
     fonts
 }

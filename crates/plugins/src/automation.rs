@@ -105,7 +105,7 @@ fn compile_lanes(
         for point in &points {
             if !point.beat.is_finite()
                 || point.beat < 0.0
-                || previous.is_some_and(|beat| beat >= point.beat)
+                || previous.is_some_and(|beat| beat > point.beat)
                 || !(0.0..=1.0).contains(&point.value)
                 || !(-1.0..=1.0).contains(&point.curve)
             {
@@ -180,5 +180,26 @@ mod tests {
             .unwrap()
             .pop();
         assert_eq!(render(&owner).unwrap()[0].points.len(), MAX_POINTS - 1);
+    }
+
+    #[test]
+    fn a_recorded_step_keeps_both_values_at_its_beat() {
+        let compiled = |beats: [f64; 3]| {
+            let points = beats.map(|beat| json!({"beat": beat, "value": 0.5}));
+            compile(
+                &json!({"automation": [
+                    {"target": 3, "deviceIndex": 0, "pluginParamId": "0", "points": points}
+                ]}),
+                Some(0),
+                PluginId::Vst2(1),
+                true,
+                |id| id == 0,
+                |beat| beat * 24_000.0,
+            )
+        };
+        let step = compiled([0.0, 2.0, 2.0]).unwrap();
+        assert_eq!(step[0].points.len(), 3);
+        assert_eq!(step[0].breakpoints, [0, 48_000]);
+        assert!(compiled([0.0, 2.0, 1.0]).is_none());
     }
 }

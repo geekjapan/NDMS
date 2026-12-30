@@ -965,6 +965,7 @@ fn validate_source(row: &Value) -> Result<(), SessionError> {
                     | "warpPlayEnd"
                     | "warpSourceWindow"
                     | "warpMarkers"
+                    | "warpMarkedRegion"
                     | "takeId"
                     | "joinedEdges"
                     | "volumeEnvelope"

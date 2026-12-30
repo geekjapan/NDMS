@@ -109,7 +109,11 @@ impl Editor {
                         return;
                     };
                     sound.track = placement.clip.target.track.number - 1;
-                    sound.velocity = self.draw_defaults.map_or(0.8, |(_, v)| v as f32);
+                    sound.velocity = if tool == tools::Tool::Draw {
+                        f32::from(self.tools.options.draw_velocity) / 127.
+                    } else {
+                        self.draw_defaults.map_or(0.8, |(_, v)| v as f32)
+                    };
                 } else {
                     return;
                 }
@@ -159,12 +163,10 @@ impl Editor {
                 Command::CreateNote {
                     clip,
                     pitch,
-                    length,
                     velocity,
                     ..
                 } => {
                     self.touched = None;
-                    self.draw_defaults = Some((length, velocity));
                     if self.clip_panel.hear
                         && let Some(dest) = clips.clips.iter().find(|c| c.target.id == clip)
                     {

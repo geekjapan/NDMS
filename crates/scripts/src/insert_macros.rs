@@ -14,7 +14,7 @@ pub(crate) const MAX_INSERT_MACRO_ITEMS: usize = 4096;
 const MAX_MAPPINGS: usize = 8192;
 const MIDI_DEVICE_BASE: i32 = -1000;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct InsertMacroControls {
     values: [f32; 8],
     names: [String; 8],

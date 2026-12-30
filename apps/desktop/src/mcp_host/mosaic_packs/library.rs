@@ -15,10 +15,9 @@ use ndms_mcp::{
 };
 use ndms_media::Audio;
 use ndms_project::StagedWav;
-use rustix::fs::FileType;
 use serde::Deserialize;
 
-use super::directory::{Directory, SCAN_BUDGET, bytes, invalid, text};
+use super::directory::{Directory, FileType, SCAN_BUDGET, bytes, invalid, text};
 
 const EXTENSION: &str = ".notapreset";
 const MAX_TEXT: u64 = 4 * 1024 * 1024;
@@ -275,6 +274,22 @@ struct Pack {
     root: Directory,
 }
 
+/// Whether Windows can store a folder under this name. A pack name such as "Vol. 1." cannot, and
+/// its ID names the folder instead.
+fn windows_folder_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or_default().trim_end();
+    let device = ["con", "prn", "aux", "nul", "conin$", "conout$"]
+        .iter()
+        .any(|device| base.eq_ignore_ascii_case(device))
+        || base.len() == 4
+            && base.is_char_boundary(3)
+            && ["com", "lpt"]
+                .iter()
+                .any(|port| base[..3].eq_ignore_ascii_case(port))
+            && base.as_bytes()[3].is_ascii_digit();
+    !device && !name.ends_with(['.', ' ']) && !name.contains(['<', '>', ':', '"', '|', '?', '*'])
+}
+
 impl Pack {
     /// Its SFZ programs, or else what its file names map to.
     fn instruments(
@@ -414,7 +429,10 @@ fn installed(samples: &Directory, budget: &mut usize) -> io::Result<Vec<Pack>> {
             return Err(invalid());
         }
         let root = samples.child(&item.directory)?;
-        let folder = if valid_mosaic_label(&item.name) && folders.insert(item.name.to_lowercase()) {
+        let folder = if valid_mosaic_label(&item.name)
+            && (!cfg!(windows) || windows_folder_name(&item.name))
+            && folders.insert(item.name.to_lowercase())
+        {
             item.name
         } else if folders.insert(id.to_lowercase()) {
             id.clone()
@@ -618,6 +636,7 @@ fn pretty(stem: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::path::Path;
 
@@ -643,6 +662,26 @@ mod tests {
     }
 
     #[test]
+    fn names_that_windows_cannot_store_do_not_name_a_folder() {
+        for name in [
+            "Keys",
+            "Vol. 1",
+            "Console",
+            "Comet",
+            "COM",
+            "冬の弦",
+            "Lpté",
+        ] {
+            assert!(windows_folder_name(name), "{name}");
+        }
+        for name in [
+            "Who?", "Vol. 1.", "Pads ", "A|B", "\"Q\"", "con", "Aux.v2", "COM1", "lpt9.x",
+        ] {
+            assert!(!windows_folder_name(name), "{name}");
+        }
+    }
+
+    #[test]
     fn mosaic_packs_scan_real_local_sfz_presets_without_following_links() {
         let (_temp, root) = fixture();
         let pack = root.join("Samples/Downloaded/Synthetic Pack");
@@ -658,7 +697,9 @@ mod tests {
         .unwrap();
         wave(&pack.join("Audio/Key.wav"));
         wave(&root.join("ungranted.wav"));
+        #[cfg(unix)]
         symlink(root.join("ungranted.wav"), pack.join("Audio/link.wav")).unwrap();
+        #[cfg(unix)]
         symlink(&root, root.join("Samples/Downloaded/Other")).unwrap();
         fs::write(
             pack.join("Bad.sfz"),
@@ -693,6 +734,7 @@ mod tests {
         assert!(Scan::generate(&samples, &presets, || true).is_err());
 
         fs::remove_file(pack.join("Audio/Key.wav")).unwrap();
+        #[cfg(unix)]
         symlink(root.join("ungranted.wav"), pack.join("Audio/Key.wav")).unwrap();
         assert!(prepare_audio(Some(&samples), &plan, || false).is_err());
         assert!(Directory::open(&root.join("Samples/Downloaded/Other")).is_err());
@@ -894,7 +936,9 @@ mod tests {
         fs::remove_file(new.join("Sibling/key.wav")).unwrap();
         fs::remove_file(new.join("Other/KEY.WAV")).unwrap();
         wave(&root.join("Key.wav"));
+        #[cfg(unix)]
         symlink(root.join("Key.wav"), new.join("Audio/Key.wav")).unwrap();
+        #[cfg(unix)]
         symlink(&root, new.join("Linked")).unwrap();
         assert!(prepare_relocated_audio(&picked, &plan, || false).is_err());
 

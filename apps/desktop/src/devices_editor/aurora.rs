@@ -46,18 +46,28 @@ struct Target {
 }
 
 pub(super) enum Source<'a> {
-    Track(Option<(&'a [f32], f64, &'a [f32])>),
+    Track(
+        Option<(&'a [f32], f64, &'a [f32])>,
+        Option<wheel::Route<'a>>,
+    ),
     Rack(&'a [u8], &'a [f32], Option<wheel::Route<'a>>),
 }
 
-type Import = mpsc::Receiver<Result<Arc<ImportedTable>, String>>;
+/// A file being read for an oscillator. It belongs to the device, not to a revision of the song
+/// or to the open card (AuroraInstrumentCard.cs:501-523).
+struct Import {
+    generation: u64,
+    device: DeviceId,
+    osc: usize,
+    result: mpsc::Receiver<Result<Arc<ImportedTable>, String>>,
+}
 
 #[derive(Default)]
 pub(super) struct Editor {
     target: Option<Target>,
     previews: [WavetablePreview; 2],
     preview_error: Option<String>,
-    jobs: [Option<Import>; 2],
+    jobs: Vec<Import>,
     errors: [Option<String>; 2],
 }
 
@@ -71,8 +81,23 @@ impl Editor {
         if self.target.is_some_and(|target| {
             target.stamp != stamp || Some(target.track) != track || Some(target.device) != device
         }) {
-            *self = Self::default();
+            self.reset(None, stamp);
         }
+    }
+
+    fn reset(&mut self, target: Option<Target>, stamp: Stamp) {
+        self.jobs.retain(|job| job.generation == stamp.generation);
+        *self = Self {
+            target,
+            jobs: std::mem::take(&mut self.jobs),
+            ..Self::default()
+        };
+    }
+
+    fn importing(&self, device: DeviceId, osc: Option<usize>) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| job.device == device && osc.is_none_or(|osc| job.osc == osc))
     }
 
     pub(super) fn show(
@@ -90,29 +115,28 @@ impl Editor {
             device: card.id,
         };
         if self.target != Some(target) {
-            *self = Self::default();
-            self.target = Some(target);
+            self.reset(Some(target), target.stamp);
             let previews = match source {
                 Source::Rack(bytes, ..) => read_embedded_previews(bytes),
-                Source::Track(_) => read_previews(chain.session.document(), card.value),
+                Source::Track(..) => read_previews(chain.session.document(), card.value),
             };
             match previews {
                 Ok(previews) => self.previews = previews,
                 Err(error) => self.preview_error = Some(error.to_string()),
             }
         }
+        if ui.is_enabled() {
+            self.finish_imports(|_| true, commands);
+        }
         let (scope, live, wheel) = match source {
-            Source::Track(live) => (
-                live.map_or(&[][..], |(values, _, _)| values),
-                live,
-                Some(wheel::Route::Track(chain.track, card.id)),
-            ),
+            Source::Track(live, wheel) => {
+                (live.map_or(&[][..], |(values, _, _)| values), live, wheel)
+            }
             Source::Rack(_, scope, wheel) => (scope, None, wheel),
         };
         let Some(mut controls) = Fields::new(card, chain, params, commands) else {
             return;
         };
-        let importing = self.jobs.iter().any(Option::is_some);
         ui.push_id(("aurora", target.stamp.generation, target.device), |ui| {
             let tab = tabs(ui, &["Osc", "Filter", "Env", "LFO", "Mod", "FX"]);
             match tab {
@@ -155,9 +179,6 @@ impl Editor {
             }
             panels::global(ui, tab == 4, wheel, &mut controls);
         });
-        if importing && ui.is_enabled() {
-            self.finish_imports(card.id, controls.commands);
-        }
     }
 
     fn oscillator(&mut self, ui: &mut Ui, osc: usize, scope: &[f32], controls: &mut Fields<'_>) {
@@ -239,7 +260,7 @@ impl Editor {
                     ui.separator();
                     import = ui
                         .add_enabled(
-                            self.jobs.iter().all(Option::is_none),
+                            !self.importing(device, None),
                             egui::Button::new(loc("Import…")),
                         )
                         .clicked();
@@ -268,7 +289,7 @@ impl Editor {
                     format!("Frame {frame}/{frames}")
                 },
             ));
-            if self.jobs[osc].is_some() {
+            if self.importing(device, Some(osc)) {
                 ui.label(theme::secondary(loc("Importing…")));
             }
             if let Some(error) = &self.errors[osc] {
@@ -328,12 +349,15 @@ impl Editor {
         osc: usize,
         import: impl FnOnce() -> Result<Arc<ImportedTable>, String> + Send + 'static,
     ) {
-        if self.jobs.iter().any(Option::is_some) {
+        let Some(target) = self.target else {
+            return;
+        };
+        if self.importing(target.device, None) {
             self.errors[osc] = Some("Wait for the current wavetable import to finish.".into());
             return;
         }
         self.errors[osc] = None;
-        let (sender, receiver) = mpsc::channel();
+        let (sender, result) = mpsc::channel();
         let ctx = ui.ctx().clone();
         match std::thread::Builder::new()
             .name("aurora-wavetable".into())
@@ -342,26 +366,44 @@ impl Editor {
                     ctx.request_repaint();
                 }
             }) {
-            Ok(_) => self.jobs[osc] = Some(receiver),
+            Ok(_) => self.jobs.push(Import {
+                generation: target.stamp.generation,
+                device: target.device,
+                osc,
+                result,
+            }),
             Err(error) => self.errors[osc] = Some(error.to_string()),
         }
     }
 
-    fn finish_imports(&mut self, device: DeviceId, commands: &mut Vec<Command>) {
-        for (osc, job) in self.jobs.iter_mut().enumerate() {
-            let Some(receiver) = job else { continue };
-            match receiver.try_recv() {
-                Ok(Ok(table)) => {
-                    commands.push(table_command(device, osc, TableEdit::Install(table)))
-                }
-                Ok(Err(error)) => self.errors[osc] = Some(error),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.errors[osc] = Some("Wavetable import did not complete.".into());
-                }
-                Err(mpsc::TryRecvError::Empty) => continue,
+    /// Hand over the tables that were read, for the devices that can still take them.
+    pub(super) fn finish_imports(
+        &mut self,
+        mut available: impl FnMut(DeviceId) -> bool,
+        commands: &mut Vec<Command>,
+    ) {
+        let shown = self.target.map(|target| target.device);
+        self.jobs.retain(|job| {
+            if !available(job.device) {
+                return false;
             }
-            *job = None;
-        }
+            let error = match job.result.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Ok(Ok(table)) => {
+                    let edit = TableEdit::Install(table);
+                    commands.push(table_command(job.device, job.osc, edit));
+                    return false;
+                }
+                Ok(Err(error)) => error,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    "Wavetable import did not complete.".into()
+                }
+            };
+            if shown == Some(job.device) {
+                self.errors[job.osc] = Some(error);
+            }
+            false
+        });
     }
 }
 

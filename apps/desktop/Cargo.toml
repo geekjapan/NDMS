@@ -24,6 +24,7 @@ ndms-mcp = { path = "../../crates/mcp" }
 ndms-media = { path = "../../crates/media" }
 ndms-midi = { path = "../../crates/midi" }
 ndms-midi-effects = { path = "../../crates/midi-effects" }
+ndms-network = { path = "../../crates/network" }
 ndms-plugins = { path = "../../crates/plugins" }
 ndms-project = { path = "../../crates/project" }
 ndms-racks = { path = "../../crates/racks" }
@@ -51,17 +52,17 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 wgpu = { version = "=27.0.1", default-features = false, features = ["metal"] }
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSScreen", "NSBitmapImageRep", "NSImageRep", "NSGraphics", "objc2-core-graphics"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSCell", "NSMenu", "NSMenuItem", "NSScreen", "NSBitmapImageRep", "NSImageRep", "NSGraphics", "objc2-core-graphics"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "system"] }
 
 [target.'cfg(windows)'.dependencies]
 khronos-egl = { version = "6", features = ["dynamic"] }
 libloading = "0.8.9"
 windows = { version = "0.58", default-features = false, features = ["Win32_Graphics_Dxgi"] }
 wgpu = { version = "=27.0.1", default-features = false, features = ["dx12", "vulkan"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_OpenGL", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_OpenGL", "Win32_Graphics_Gdi", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = "0.17.2"

@@ -20,6 +20,7 @@ use crate::host_request::HostPublications;
 use super::{index, items, rack::Target, session_error, track_at, twin};
 
 mod actions;
+mod adapter;
 mod eq3;
 mod eq8;
 mod eq_meters;
@@ -490,6 +491,11 @@ fn identity(kind: DeviceKind, code: i32, name: Option<&str>) -> Value {
     json!({"family":family,"kind":code,"name":name,"profile":null,"profileVersion":null,"plugin":null})
 }
 
+/// The guide to a built-in device (DeviceInterfaceTools.cs:62-83).
+fn skill(identity: &Value) -> Option<&'static str> {
+    super::skills::device_skill(identity["family"].as_str()?, identity["kind"].as_i64()?)
+}
+
 fn state(identity: Value, parameters: Option<Vec<Value>>, live: bool) -> Value {
     json!({
         "identity":identity,"readouts":null,"live":live,"summary":"","reading":"",
@@ -534,7 +540,8 @@ impl ScriptDeviceParameters {
         let parameters = page_parameters(self.parameters, offset, limit)?;
         Ok(json!({
             "identity":self.identity,"profile":self.profiled.then(eq3::profile),"parameterCount":count,
-            "parameters":parameters,"skill":null,"notes":["Raw built-in parameters"]
+            "parameters":parameters,"skill":skill(&self.identity),
+            "notes":["Raw built-in parameters"]
         }))
     }
 
@@ -915,6 +922,9 @@ pub(super) fn query(
     transport: crate::TransportView,
     host: &HostPublications,
 ) -> Result<Value, String> {
+    if let Some(value) = super::rack::without_target(name, args, session)? {
+        return Ok(value);
+    }
     match name {
         "get_effect_rack_macros"
         | "get_midi_rack_macros"
@@ -1017,6 +1027,8 @@ pub(super) fn query(
             if resolved.instrument_profile().is_some() || mosaic::supports(&resolved) {
                 result["skill"] = result["identity"]["profile"].clone();
                 result["notes"] = json!([]);
+            } else {
+                result["skill"] = json!(skill(&result["identity"]));
             }
             if !numbered.is_empty() {
                 result["numberedActions"] = json!(numbered);

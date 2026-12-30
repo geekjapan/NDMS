@@ -17,7 +17,7 @@ use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
-use crate::dsp::{Held, Key, Sustain, exp2_fast, expression_coeff, steps, velocity};
+use crate::dsp::{Held, Key, exp2_fast, expression_coeff, steps, velocity};
 use crate::pentad::dsp::{Decimator, STEEP, hash32};
 use crate::{AutomationBounds, InstrumentError, VoiceEngine};
 
@@ -528,10 +528,12 @@ pub(crate) struct Twin {
     parts: [Part; 2],
     voices: [Voice; VOICES],
     last_key: Option<u8>,
-    sustain: Sustain,
     sequence: Sequence,
     quiet_frames: usize,
     upper_quiet_frames: Option<usize>,
+    /// The layout and voice modes that the last control interval played.
+    settled: Option<Layout>,
+    modes: [Option<usize>; 2],
     layout: Layout,
     pending: automation::Pending,
     split: u8,
@@ -546,6 +548,8 @@ pub(crate) struct Twin {
     oversampling: usize,
     fade_length: usize,
     expression_coefficient: f32,
+    /// The wheel, pressure and slide that the voices follow, held over each control interval.
+    global_expression: [f32; 3],
     order: u64,
     clock: usize,
     initialized: bool,
@@ -584,10 +588,11 @@ impl Twin {
             parts,
             voices,
             last_key: None,
-            sustain: Sustain::default(),
             sequence,
             quiet_frames: 0,
             upper_quiet_frames: None,
+            settled: None,
+            modes: [None; 2],
             layout,
             pending: automation::Pending::default(),
             split: steps(global(Global::GSplitKey), 127.0) as u8,
@@ -606,6 +611,7 @@ impl Twin {
             oversampling: if rate >= 88000.0 { 1 } else { 2 },
             fade_length: ((rate * 0.004) as usize).max(1),
             expression_coefficient: expression_coeff(rate),
+            global_expression: [0.0; 3],
             order: 0,
             clock: 0,
             initialized: false,
@@ -620,10 +626,6 @@ impl Twin {
         } else {
             self.layout.lower()..self.layout.cap
         }
-    }
-
-    fn global_expression(&self) -> [f32; 3] {
-        [self.wheel * self.bend_range, self.pressure, self.slide]
     }
 
     fn start(&mut self, index: usize, note: Note) {
@@ -645,7 +647,7 @@ impl Twin {
             }
         }
         self.order = self.order.wrapping_add(1);
-        let expression = self.global_expression();
+        let expression = self.global_expression;
         self.voices[index].start(index, note, self.order, controls, self.rate, expression);
     }
 
@@ -661,34 +663,50 @@ impl Twin {
     fn release_part(&mut self, part: usize) {
         self.parts[part].held = Held::default();
         for voice in &mut self.voices {
-            if voice.pending.is_some_and(|note| note.part == part) {
-                voice.pending = None;
-            }
             if voice.gate && voice.part == part {
                 voice.release(voice.release_velocity);
             }
         }
     }
 
-    fn set_layout(&mut self, layout: Layout) {
-        if self.layout == layout {
-            return;
-        }
-        self.layout = layout;
-        self.release_part(0);
-        self.release_part(1);
+    /// Release what a new layout, voice share, cap or voice mode no longer fits, at the control
+    /// interval after the change. A note that started in between ends with the others, and one
+    /// still waiting for its stolen voice plays on (Twin.cpp:357-384).
+    fn settle_layout(&mut self) {
         if self
-            .voices
-            .iter()
-            .any(|voice| voice.active && voice.part == 1)
+            .settled
+            .replace(self.layout)
+            .is_some_and(|settled| settled != self.layout)
         {
-            self.upper_quiet_frames = Some(0);
+            self.release_part(0);
+            self.release_part(1);
+        }
+        if self.layout.mode == 0 {
+            for voice in &mut self.voices {
+                if voice.pending.is_some_and(|note| note.part == 1) {
+                    voice.pending = None;
+                }
+                if voice.active && voice.part == 1 {
+                    self.upper_quiet_frames.get_or_insert(0);
+                }
+            }
+        }
+        for part in 0..if self.layout.mode == 0 { 1 } else { 2 } {
+            let mode = self.parts[part].controls.mode;
+            if self.modes[part]
+                .replace(mode)
+                .is_some_and(|settled| settled != mode)
+            {
+                self.release_part(part);
+            }
         }
     }
 
     fn place_note(&mut self, index: usize, note: Note, steal: bool) {
         let voice = &mut self.voices[index];
-        if steal || (voice.active && voice.part != note.part) {
+        // A stolen voice fades out in the part of its new note (TwinVoices.cpp:376-389).
+        voice.part = note.part;
+        if steal {
             voice.pending = Some(note);
             voice.fade = self.fade_length;
             voice.gate = false;
@@ -799,11 +817,7 @@ impl Twin {
         for event in events[..count].iter().flatten() {
             match *event {
                 SequenceEvent::On(pitch, velocity, held) => {
-                    let key = Key {
-                        id: u64::MAX - u64::from(pitch),
-                        pitch,
-                        channel: 0,
-                    };
+                    let key = Key { pitch };
                     for part in parts.clone() {
                         let mut note = Note {
                             part,
@@ -866,24 +880,28 @@ impl Twin {
             let slice = self.slice(part);
             let held = self.parts[part].held.remove(key);
             let ctl = self.parts[part].controls;
-            if ctl.mode == 0 {
-                for voice in &mut self.voices[slice] {
-                    if voice.gate && !voice.sequence && voice.note == key {
+            // A note that waited for its stolen voice outlives a change of the voice mode, which
+            // forgets the held keys. The original leaves it ringing (TwinVoices.cpp:425). Here
+            // its key still ends it.
+            if ctl.mode == 0 || !held {
+                // A changed share may have moved the slice away from a voice it still plays.
+                for voice in &mut self.voices {
+                    if voice.gate && voice.part == part && !voice.sequence && voice.note == key {
                         voice.release(velocity);
                     }
                     if voice
                         .pending
-                        .is_some_and(|note| !note.sequence && note.key == key)
+                        .is_some_and(|note| note.part == part && !note.sequence && note.key == key)
                     {
                         voice.pending = None;
                     }
                 }
-            } else if held {
+            } else {
                 let fallback = self.parts[part].held.last();
-                for voice in &mut self.voices[slice] {
+                let length = if ctl.mode == 3 { slice.len() } else { 1 };
+                for voice in &mut self.voices[slice.start..slice.start + length] {
                     if let Some(note) = &mut voice.pending
                         && !note.sequence
-                        && note.key == key
                     {
                         if let Some(key) = fallback {
                             note.key = key;
@@ -891,40 +909,26 @@ impl Twin {
                             voice.pending = None;
                         }
                     }
-                    if voice.gate && !voice.sequence && voice.note == key {
-                        if let Some(key) = fallback {
+                    if let Some(key) = fallback {
+                        if voice.active {
                             voice.tune(key, ctl.glide > 0.0);
-                        } else {
-                            voice.release(velocity);
                         }
+                    } else if voice.gate && !voice.sequence {
+                        voice.release(velocity);
                     }
                 }
             }
         }
     }
 
-    fn release_key(&mut self, key: Key, velocity: f32) {
-        if self.sustain.defer(key) {
-            for voice in &mut self.voices {
-                if voice.gate && !voice.sequence && voice.note == key {
-                    voice.release_velocity = velocity;
-                }
-            }
-        } else {
-            self.note_off(key, velocity);
-        }
-    }
-
-    fn express(&mut self, pitch: u8, key: Option<u64>, dimension: ExpressionDimension, value: f32) {
-        let global = self.global_expression();
+    fn express(&mut self, pitch: u8, dimension: ExpressionDimension, value: f32) {
+        let global = self.global_expression;
         for voice in &mut self.voices {
-            let matches = |note: Key| note.pitch == pitch && key.is_none_or(|id| note.id == id);
-            if voice.gate && !voice.sequence && matches(voice.note) {
+            if voice.gate && voice.note.pitch == pitch && voice.pending.is_none() {
                 voice.expr.set(dimension, value, global);
             }
             if let Some(note) = &mut voice.pending
-                && !note.sequence
-                && matches(note.key)
+                && note.key.pitch == pitch
             {
                 let index = match dimension {
                     ExpressionDimension::Pitch => 0,
@@ -938,6 +942,7 @@ impl Twin {
 
     fn update(&mut self) {
         self.initialized = true;
+        self.global_expression = [self.wheel * self.bend_range, self.pressure, self.slide];
         let rate = self.rate;
         let tempo = self.samples_per_beat;
         let (mut pad, wheel, mod_wheel) = (self.pad, self.wheel, self.mod_wheel);
@@ -1054,6 +1059,7 @@ impl Twin {
                 }
             }
         }
+        self.settle_layout();
     }
 }
 
@@ -1141,7 +1147,19 @@ pub(super) fn mod_fx_preview(
     Ok(voices)
 }
 
+impl Twin {
+    pub(crate) fn exchange_patterns(&mut self, other: &mut Self) {
+        self.sequence.exchange_patterns(&mut other.sequence);
+        self.quiet_frames = 0;
+        other.quiet_frames = 0;
+    }
+}
+
 impl VoiceEngine for Twin {
+    fn twin_mut(&mut self) -> Option<&mut Twin> {
+        Some(self)
+    }
+
     fn editor_actions_survive_seek(&self) -> bool {
         true
     }
@@ -1240,46 +1258,18 @@ impl VoiceEngine for Twin {
 
     fn event(&mut self, event: &MidiEvent) {
         self.commit_controls();
-        let key = |id, pitch| Key {
-            id,
-            pitch,
-            channel: event.channel,
-        };
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: value,
-            } if value > 0.0 => {
-                let key = key(note_id, pitch);
-                self.sustain.forget(key);
-                self.note_on(key, value);
-            }
-            MidiEventKind::NoteOff {
-                note_id,
-                pitch,
-                velocity: value,
-            } => {
-                self.release_key(key(note_id, pitch), velocity(value));
-            }
-            MidiEventKind::NoteOn { note_id, pitch, .. } => {
-                self.release_key(key(note_id, pitch), 0.0);
-            }
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
                 ..
-            } => {
-                self.sustain.pedal(event.channel, value);
-                while let Some(key) = self.sustain.release_next() {
-                    let release_velocity = self
-                        .voices
-                        .iter()
-                        .find(|voice| voice.gate && !voice.sequence && voice.note == key)
-                        .map_or(0.0, |voice| voice.release_velocity);
-                    self.note_off(key, release_velocity);
-                }
-            }
+            } if value > 0.0 => self.note_on(Key { pitch }, value),
+            MidiEventKind::NoteOff {
+                pitch,
+                velocity: value,
+                ..
+            } => self.note_off(Key { pitch }, velocity(value)),
+            MidiEventKind::NoteOn { pitch, .. } => self.note_off(Key { pitch }, 0.0),
             MidiEventKind::Controller {
                 controller: 1,
                 value,
@@ -1301,14 +1291,14 @@ impl VoiceEngine for Twin {
                 ..
             } => self.pressure = value,
             MidiEventKind::PolyPressure { pitch, value } => {
-                self.express(pitch, None, ExpressionDimension::Pressure, velocity(value))
+                self.express(pitch, ExpressionDimension::Pressure, velocity(value))
             }
             MidiEventKind::Expression {
-                note_id,
                 pitch,
                 dimension,
                 value,
-            } => self.express(pitch, Some(note_id), dimension, value),
+                ..
+            } => self.express(pitch, dimension, value),
             MidiEventKind::AllNotesOff => self.reset(),
             _ => {}
         }
@@ -1322,10 +1312,10 @@ impl VoiceEngine for Twin {
             self.transport_frame += output.len() as f64;
             return;
         }
-        let voice_frame = VoiceFrame {
+        let mut voice_frame = VoiceFrame {
             rate: self.rate,
             oversampling: self.oversampling,
-            global: self.global_expression(),
+            global: self.global_expression,
             expression_coeff: self.expression_coefficient,
             mod_wheel: self.mod_wheel,
         };
@@ -1338,6 +1328,7 @@ impl VoiceEngine for Twin {
             };
             if self.clock == 0 {
                 self.update();
+                voice_frame.global = self.global_expression;
             }
             let count = (CONTROL - self.clock).min(output.len() - cursor);
             let mut part_buffers = [[[0.0; 2]; CONTROL]; 2];
@@ -1355,11 +1346,8 @@ impl VoiceEngine for Twin {
                         self.voices[index].fade -= 1;
                         if self.voices[index].fade == 0 {
                             if let Some(note) = self.voices[index].pending.take() {
-                                let voice = &mut self.voices[index];
-                                if voice.part != note.part {
-                                    voice.active = false;
-                                }
-                                voice.envs.iter_mut().for_each(|env| env.level = 0.0);
+                                let envs = &mut self.voices[index].envs;
+                                envs.iter_mut().for_each(|env| env.level = 0.0);
                                 self.start(index, note);
                             } else {
                                 self.voices[index].active = false;
@@ -1459,7 +1447,6 @@ impl VoiceEngine for Twin {
         });
         self.parts[0].reset(0);
         self.parts[1].reset(1);
-        self.sustain = Sustain::default();
         self.sequence.reset();
         self.quiet_frames = 0;
         self.upper_quiet_frames = None;

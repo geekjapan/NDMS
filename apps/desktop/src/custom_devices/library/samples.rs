@@ -6,14 +6,14 @@ use super::{
     Entry, LibraryDirectory, LibraryFileIdentity, Listing, OsStr, Package, access, changed,
     package, recheck,
 };
-use crate::custom_devices::bundle::{SAMPLE_BYTES, SOURCE_LIMIT, WAV_HEADER};
+use crate::custom_devices::bundle::{PACKAGE_SAMPLE_BYTES, SOURCE_LIMIT, WAV_HEADER};
 
 // One JSON file is published atomically. Listing needs only its first line.
 const SIZE: &str = ",\"ndmsSamplePcmBytes\":";
 const MAP: &str = ",\"sampleData\":\n";
 const INLINE: usize = ((16 << 20) + 8 * WAV_HEADER).div_ceil(3) * 4;
 const LEGACY_LIMIT: usize = SOURCE_LIMIT * 6 + INLINE + 16_384;
-pub(super) const MAX_PAYLOAD: usize = SAMPLE_BYTES;
+pub(super) const MAX_PAYLOAD: usize = PACKAGE_SAMPLE_BYTES;
 
 // WAVs have already been checked by check_archive() or from_project(). Count each stored WAV once.
 fn pcm_bytes(package: &Package) -> Result<usize, String> {
@@ -30,7 +30,7 @@ fn pcm_bytes(package: &Package) -> Result<usize, String> {
                 .checked_sub(padding + WAV_HEADER)
                 .ok_or_else(changed)?;
             sum.checked_add(bytes)
-                .filter(|n| *n <= SAMPLE_BYTES)
+                .filter(|n| *n <= PACKAGE_SAMPLE_BYTES)
                 .ok_or_else(changed)
         })
 }
@@ -119,7 +119,7 @@ pub(super) fn read_index(
         let body = (size as usize)
             .checked_sub(text.len())
             .ok_or_else(changed)?;
-        if !(1..=SAMPLE_BYTES).contains(&payload)
+        if !(1..=PACKAGE_SAMPLE_BYTES).contains(&payload)
             || body < payload.div_ceil(3) * 4
             || body > (payload + 8 * WAV_HEADER).div_ceil(3) * 4 + 1024
         {
@@ -157,13 +157,15 @@ mod tests {
         validate_size(size).unwrap();
         assert!(validate_size(size + 1).is_err());
         let listing = Listing {
-            payload: SAMPLE_BYTES / 2,
+            payload: PACKAGE_SAMPLE_BYTES / 2,
             ..Listing::default()
         };
-        listing.check_write(None, 4096, SAMPLE_BYTES / 2).unwrap();
+        listing
+            .check_write(None, 4096, PACKAGE_SAMPLE_BYTES / 2)
+            .unwrap();
         assert!(
             listing
-                .check_write(None, 4096, SAMPLE_BYTES / 2 + 1)
+                .check_write(None, 4096, PACKAGE_SAMPLE_BYTES / 2 + 1)
                 .is_err()
         );
         assert!(split_index("{\"name\":\"A\",\"sampleData\":\n").is_none());
@@ -173,7 +175,7 @@ mod tests {
     fn the_complete_first_line_counts_towards_both_index_limits() {
         let text = r#"{"name":"A"}"#;
         assert_eq!(index_bytes(text, 0), text.len());
-        for payload in [1, 100, SAMPLE_BYTES] {
+        for payload in [1, 100, PACKAGE_SAMPLE_BYTES] {
             let header = text.strip_suffix('}').unwrap();
             let line = format!("{header}{SIZE}{payload}{MAP}");
             assert_eq!(index_bytes(text, payload), line.len());

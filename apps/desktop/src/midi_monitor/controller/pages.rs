@@ -45,6 +45,44 @@ impl Focus {
     }
 }
 
+/// The pages that the musician arranged, for a phone to follow.
+#[derive(Clone, Default)]
+pub(crate) struct EditedPages(Arc<Layout>);
+
+impl PartialEq for EditedPages {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl EditedPages {
+    #[cfg(test)]
+    pub(crate) fn from_types(types: serde_json::Value) -> Self {
+        Self(Arc::new(Layout {
+            project: serde_json::from_value(types).unwrap(),
+            ..Layout::default()
+        }))
+    }
+
+    /// The pages of this type of device, if it has any of its own.
+    pub(crate) fn of(
+        &self,
+        session: &ProjectSession,
+        device: DeviceId,
+        params: &[(usize, String)],
+    ) -> Option<Vec<crate::midi_monitor::EditedPage>> {
+        let key = device_key(session, device)?;
+        let pages = self.0.edited(&key).filter(|pages| !pages.is_empty())?;
+        let on = |slot: &Option<String>| {
+            let params = params.iter().map(|(index, name)| (*index, name.as_str()));
+            find(&key, slot.as_ref()?, params)
+        };
+        let pages = pages.iter();
+        let pages = pages.map(|page| (page.name.clone(), page.params.iter().map(on).collect()));
+        Some(pages.collect())
+    }
+}
+
 /// One page as a musician sees it.
 pub(in crate::midi_monitor) struct FocusedPage<'a> {
     pub index: usize,
@@ -235,6 +273,10 @@ impl Layout {
 }
 
 impl Controller {
+    pub(in crate::midi_monitor) fn edited_pages(&self) -> EditedPages {
+        EditedPages(self.pages.layout.clone())
+    }
+
     pub(in crate::midi_monitor::controller) fn apply_page(&mut self, edit: Edit) {
         Arc::make_mut(&mut self.pages.layout).apply(edit);
         self.profile.reset_pickup();

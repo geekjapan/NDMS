@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_session::{ProjectSession, Stamp};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ndms_session::{FactoryMosaicPreset, PreparedFactoryMosaicPreset, ProjectSession, Stamp};
 use serde_json::{Value, json};
 
 use crate::host_request::{self, HostAction};
@@ -25,7 +26,7 @@ pub(crate) enum Dispatch {
         name: &'static str,
         arguments: Value,
     },
-    Project(Call),
+    Project(Box<Call>),
 }
 
 pub(crate) enum Reference {
@@ -60,7 +61,32 @@ pub(crate) struct Call {
     pub arguments: Value,
     pub expected: Option<Stamp>,
     transfer_catalog: Option<std::sync::Arc<crate::plugin_tools::PluginPublication>>,
+    /// The samples of the factory Mosaic sound in `factory_mosaic`, rendered before queueing.
+    pub mosaic: Option<Box<PreparedFactoryMosaicPreset>>,
     toolsets: Toolsets,
+}
+
+impl Call {
+    /// The reply to this call may be as large as one saved plug-in state.
+    pub fn reads_plugin_state(&self) -> bool {
+        matches!(&self.target, Target::Builtin(tool) if tool.name == "get_plugin_state")
+    }
+
+    /// The factory Mosaic sound that this call applies, if its samples have to be rendered.
+    pub fn factory_mosaic(&self) -> Option<&'static FactoryMosaicPreset> {
+        let Target::Builtin(tool) = &self.target else {
+            return None;
+        };
+        let name = matches!(
+            tool.name,
+            "apply_factory_preset" | "apply_factory_preset_in_place"
+        )
+        .then(|| self.arguments["id"].as_str()?.strip_prefix("mosaic/"))
+        .flatten()?;
+        ndms_session::factory_mosaic_presets()
+            .iter()
+            .find(|preset| preset.name == name && preset.program().is_some())
+    }
 }
 
 pub(crate) enum Target {
@@ -250,7 +276,7 @@ pub(crate) fn dispatch(
                         None,
                     ));
                 }
-                return Dispatch::Project(Call {
+                return Dispatch::Project(Box::new(Call {
                     id,
                     target: Target::User {
                         name: name.into(),
@@ -260,7 +286,8 @@ pub(crate) fn dispatch(
                     expected,
                     toolsets: *toolsets,
                     transfer_catalog: None,
-                });
+                    mosaic: None,
+                }));
             } else {
                 return invalid("Unknown or disabled tool");
             };
@@ -281,7 +308,7 @@ pub(crate) fn dispatch(
             }
             if tool.name == "preview_theme" {
                 return match crate::ThemePreview::parse(&arguments) {
-                    Ok(Ok(preview)) => Dispatch::Project(Call {
+                    Ok(Ok(preview)) => Dispatch::Project(Box::new(Call {
                         id,
                         target: Target::Host {
                             tool,
@@ -292,7 +319,8 @@ pub(crate) fn dispatch(
                         expected,
                         toolsets: *toolsets,
                         transfer_catalog: None,
-                    }),
+                        mosaic: None,
+                    })),
                     Ok(Err(validation)) => Dispatch::Reply(tool_response(id, Ok(validation), None)),
                     Err(message) => Dispatch::Reply(tool_response(id, Err(message), None)),
                 };
@@ -352,7 +380,7 @@ pub(crate) fn dispatch(
                     return Dispatch::Reply(tool_response(id, Ok(library.query()), None));
                 }
                 return match crate::mosaic_packs::parse(tool.name, &arguments, library) {
-                    Ok(Some(action)) => Dispatch::Project(Call {
+                    Ok(Some(action)) => Dispatch::Project(Box::new(Call {
                         id,
                         target: Target::Host {
                             tool,
@@ -363,7 +391,8 @@ pub(crate) fn dispatch(
                         expected,
                         toolsets: *toolsets,
                         transfer_catalog: None,
-                    }),
+                        mosaic: None,
+                    })),
                     Ok(None) => Dispatch::Reply(tool_response(id, Ok(json!(-1)), None)),
                     Err(message) => Dispatch::Reply(tool_response(id, Err(message.into()), None)),
                 };
@@ -379,7 +408,7 @@ pub(crate) fn dispatch(
             }
             if matches!(tool.name, "try_on_theme" | "revert_try_on" | "save_theme") {
                 return match crate::ThemeAction::from_call(tool.name, &arguments) {
-                    Ok(action) => Dispatch::Project(Call {
+                    Ok(action) => Dispatch::Project(Box::new(Call {
                         id,
                         target: Target::Host {
                             tool,
@@ -390,7 +419,8 @@ pub(crate) fn dispatch(
                         expected,
                         toolsets: *toolsets,
                         transfer_catalog: None,
-                    }),
+                        mosaic: None,
+                    })),
                     Err(result) => Dispatch::Reply(tool_response(id, Ok(result), None)),
                 };
             }
@@ -400,7 +430,7 @@ pub(crate) fn dispatch(
             ) || (tool.name == "set_mosaic_zone" && arguments["sampleFile"].is_string())
             {
                 return match host_request::parse(tool.name, &arguments, toolsets, &catalogs.host) {
-                    Ok(action) => Dispatch::Project(Call {
+                    Ok(action) => Dispatch::Project(Box::new(Call {
                         id,
                         target: Target::Host {
                             tool,
@@ -411,7 +441,8 @@ pub(crate) fn dispatch(
                         expected,
                         toolsets: *toolsets,
                         transfer_catalog: None,
-                    }),
+                        mosaic: None,
+                    })),
                     Err(message) => Dispatch::Reply(tool_response(id, Err(message), None)),
                 };
             }
@@ -440,7 +471,7 @@ pub(crate) fn dispatch(
             } else {
                 target
             };
-            return Dispatch::Project(Call {
+            return Dispatch::Project(Box::new(Call {
                 id,
                 target,
                 arguments,
@@ -452,7 +483,8 @@ pub(crate) fn dispatch(
                     .as_ref()
                     .filter(|_| tool.name == "move_device_to_track")
                     .cloned(),
-            });
+                mosaic: None,
+            }));
         }
         _ => return Dispatch::Reply(error(id, -32601, "Method not found")),
     };
@@ -618,7 +650,7 @@ impl Call {
                                 owner(
                                     session,
                                     transport,
-                                    ProjectOwnerCommand::DeviceParameters(edit),
+                                    ProjectOwnerCommand::DeviceParameters(Box::new(edit)),
                                 )
                             },
                         )
@@ -626,6 +658,21 @@ impl Call {
                     Some(stamp) if stamp == session.stamp() && tool.name == "set_tempo" => {
                         let tempo = ProjectOwnerCommand::Tempo(tools::tempo(&self.arguments));
                         owner(session, transport, tempo).map(|()| Value::Null)
+                    }
+                    Some(stamp)
+                        if stamp == session.stamp()
+                            && matches!(
+                                tool.name,
+                                "apply_factory_preset" | "apply_factory_preset_in_place"
+                            ) =>
+                    {
+                        crate::presets::apply_factory(
+                            tool.name,
+                            &self.arguments,
+                            session,
+                            stamp,
+                            self.mosaic.map(|sound| *sound),
+                        )
                     }
                     Some(stamp) if stamp == session.stamp() => tools::edit(
                         tool.name,
@@ -647,16 +694,15 @@ impl Call {
                 &self.arguments,
                 session,
                 published.midi_routes.as_deref(),
+                &published.midi_dropped,
             ),
-            Access::MidiInputEdit
-            | Access::MidiRoleEdit
-            | Access::MidiRoleDelete
-            | Access::MidiOutputEdit
+            // Only a rebind moves several running tracks at once (MidiOutputRoles.cs:76-82).
+            Access::MidiOutputEdit
                 if transport.playing
-                    && !(tool.name == "rebind_midi_output_role"
-                        && self.arguments["preview"] == true) =>
+                    && tool.name == "rebind_midi_output_role"
+                    && self.arguments["preview"] != true =>
             {
-                Err("Stop playback before editing MIDI routing".into())
+                Err("Stop playback before rebinding a MIDI output role".into())
             }
             Access::MidiInputEdit
             | Access::MidiRoleEdit
@@ -791,26 +837,22 @@ pub(crate) fn content_response(
 }
 
 pub(crate) fn encode_base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let a = chunk[0];
-        let b = chunk.get(1).copied().unwrap_or_default();
-        let c = chunk.get(2).copied().unwrap_or_default();
-        result.push(DIGITS[(a >> 2) as usize] as char);
-        result.push(DIGITS[((a & 3) << 4 | b >> 4) as usize] as char);
-        result.push(if chunk.len() > 1 {
-            DIGITS[((b & 15) << 2 | c >> 6) as usize] as char
-        } else {
-            '='
-        });
-        result.push(if chunk.len() > 2 {
-            DIGITS[(c & 63) as usize] as char
-        } else {
-            '='
-        });
+    STANDARD.encode(bytes)
+}
+
+/// Whether an oversized body calls the one tool that takes a large argument.
+pub(crate) fn restores_plugin_state(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Request<'a> {
+        #[serde(borrow)]
+        params: Params<'a>,
     }
-    result
+    #[derive(serde::Deserialize)]
+    struct Params<'a> {
+        name: &'a str,
+    }
+    serde_json::from_slice::<Request<'_>>(body)
+        .is_ok_and(|request| request.params.name == "set_plugin_state")
 }
 
 #[cfg(test)]
@@ -1194,7 +1236,6 @@ mod tests {
         assert_eq!(no_input["selectedInputs"][1]["name"], "Twin");
         assert_eq!(no_input["selectedInputs"][1]["availability"], "over-limit");
         assert_eq!(no_input["selectedInputs"][1]["available"], false);
-        denied(call(&mut session, &catalogs, set, edit.clone(), true));
         for invalid in [
             json!({"trackId":track,"uid":"midi-input-7","inputs":edit["inputs"]}),
             json!({"trackId":track,"channel":4,"inputs":edit["inputs"]}),
@@ -1210,7 +1251,8 @@ mod tests {
         assert_eq!(session.stamp(), before);
         assert!(!session.can_undo());
 
-        result(call(&mut session, &catalogs, set, edit.clone(), false));
+        // The original also edits a track that is playing (MixerTools.cs:110-133).
+        result(call(&mut session, &catalogs, set, edit.clone(), true));
         let routes = result(call(
             &mut session,
             &catalogs,
@@ -1218,9 +1260,18 @@ mod tests {
             json!({"source":"midi-input-9"}),
             false,
         ));
-        assert_eq!(routes.as_array().unwrap().len(), 2);
+        // A track on every input is listed for "all" only (MidiRoutesQuery.cs:111).
+        assert_eq!(routes.as_array().unwrap().len(), 1);
         assert_eq!(routes[0]["trackId"], json!(track));
-        assert_eq!(routes[1]["trackId"], json!(all));
+        let routes = result(call(
+            &mut session,
+            &catalogs,
+            "get_midi_routes",
+            json!({"source":"all"}),
+            false,
+        ));
+        assert_eq!(routes.as_array().unwrap().len(), 1);
+        assert_eq!(routes[0]["trackId"], json!(all));
         let input = result(call(&mut session, &catalogs, get, arguments.clone(), false));
         assert_eq!(input["uid"], "midi-input-9");
         assert_eq!(input["inputs"][0]["channels"], json!([4, 15]));
@@ -1371,8 +1422,9 @@ mod tests {
             vec![json!(ids[0]), json!(ids[2])]
         );
         assert_eq!(
+            // A track on every input is listed for "all" only (MidiRoutesQuery.cs:111).
             track_ids(read(json!({"source":"midi-input-7"}))),
-            vec![json!(ids[0]), json!(ids[2]), json!(ids[3])]
+            vec![json!(ids[3])]
         );
         let source = format!("track:{}", json!(ids[0]));
         let internal = read(json!({"source":source}));

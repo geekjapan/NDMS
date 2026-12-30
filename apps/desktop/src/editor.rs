@@ -2,6 +2,7 @@
 // Piano-roll selection and follow behavior adapt Nota PianoRollView.cs and PianoRollView.Follow.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+pub(crate) mod adsr_panel;
 pub(crate) mod articulation;
 pub(crate) mod audio_tools;
 pub(crate) use audio_tools::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
@@ -40,6 +41,7 @@ pub(crate) use lanes::range_move::TempoRange;
 pub(crate) use lanes::rows::{ArrangementLanes, LaneKind};
 use side_panel::Section;
 pub(crate) use side_panel::{Preferences as ClipPanelPreferences, Side as ClipPanelSide};
+pub(crate) use tools::Options as ToolOptions;
 
 use eframe::egui::{
     self, Align2, Context, DragValue, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
@@ -64,6 +66,11 @@ const MIN_PITCH_ROW: f32 = 6.0;
 const MAX_PITCH_ROW: f32 = 36.0;
 const MIN_FULL_LABEL_ROW: f32 = 10.0;
 const TIME_HEADER: f32 = 18.0;
+/// The height of the note rows that the lanes leave free.
+const NOTES_ROOM: f32 = 64.0;
+/// A waveform starts below its ruler and the strip of its warp markers
+/// (AudioClipEditorView.cs:798).
+const WAVE_TOP: f32 = TIME_HEADER + 22.0;
 const MIN_LENGTH: f64 = 1.0 / 128.0;
 const DUPLICATE_OVERLAP: &str = "The duplicate would overlap a note at the same pitch.";
 const DUPLICATE_OUTSIDE: &str = "The duplicate would extend past the MIDI clip.";
@@ -106,6 +113,22 @@ pub(crate) struct DetachedDevices<'a> {
     pub(crate) shown: &'a mut bool,
     pub(crate) label: &'a str,
     pub(crate) can_toggle: bool,
+}
+
+#[cfg(test)]
+impl Editor {
+    /// Shows the rows from this key down.
+    pub(crate) fn scroll_to_key(&mut self, high: u8) {
+        self.high = high;
+        self.pitch_fraction = 0.0;
+    }
+
+    /// With the lanes folded, for a test that needs their room for its notes.
+    fn folded() -> Self {
+        let mut editor = Self::default();
+        editor.controller_lanes.collapsed = true;
+        editor
+    }
 }
 
 #[derive(Default)]
@@ -168,6 +191,8 @@ pub(crate) struct Editor {
     warp_drag: Option<warp::MarkerDrag>,
     warp_detector: warp::Detector,
     audio_tools: audio_tools::AudioTools,
+    /// The envelopes of a MIDI clip, drawn over its notes.
+    roll_envelopes: audio_tools::AudioTools,
     adsr_drag: Option<audio_view::AdsrDrag>,
     adsr_value_preview: Option<(ClipId, Stamp, ClipAdsr)>,
     tools: tools::Tools,
@@ -231,7 +256,7 @@ enum DetailSelection<'a> {
 struct PendingNoteCopy {
     before: Stamp,
     original_ids: Vec<NoteId>,
-    values: Vec<Value>,
+    values: Vec<overwrite::Copied>,
     focused: usize,
 }
 
@@ -318,27 +343,42 @@ impl Editor {
             return self
                 .pattern
                 .preview(stamp)
-                .map(|(edit, commands)| (edit.wrapping_mul(3).wrapping_add(2), commands));
+                .map(|(edit, commands)| (edit.wrapping_mul(4).wrapping_add(2), commands));
+        }
+        if let Some((edit, commands)) = self.pitch_expression.lilt.preview(stamp) {
+            return Some((edit.wrapping_mul(4).wrapping_add(3), commands));
         }
         self.multi_clip.preview(stamp).map_or_else(
             || {
                 self.tools
                     .generate
                     .audition(stamp)
-                    .map(|(edit, commands)| (edit.wrapping_mul(3), commands))
+                    .map(|(edit, commands)| (edit.wrapping_mul(4), commands))
             },
-            |(edit, commands)| Some((edit.wrapping_mul(3).wrapping_add(1), commands)),
+            |(edit, commands)| Some((edit.wrapping_mul(4).wrapping_add(1), commands)),
         )
     }
 
     pub(crate) fn clip_envelope_preview(&self, stamp: Stamp) -> Option<(ClipId, u64, &Command)> {
-        (self.page == Page::Clip).then(|| self.audio_tools.preview(stamp))?
+        (self.page == Page::Clip)
+            .then(|| {
+                [&self.audio_tools, &self.roll_envelopes]
+                    .into_iter()
+                    .find_map(|tools| tools.preview(stamp))
+            })
+            .flatten()
     }
 
     pub(crate) fn envelope_context(&self, stamp: Stamp) -> Option<EnvelopeContext> {
         self.audio_tools
             .context
+            .or(self.roll_envelopes.context)
             .filter(|context| self.page == Page::Clip && context.target.stamp == stamp)
+    }
+
+    /// The MIDI clip on the piano roll's envelope: the active one of several.
+    pub(crate) fn roll_clip(&self, selected: ClipId) -> ClipId {
+        self.multi_clip.active.unwrap_or(selected)
     }
 
     pub(crate) fn queue_envelope_command(
@@ -346,12 +386,18 @@ impl Editor {
         target: EnvelopeTarget,
         command: EnvelopeCommand,
     ) {
-        self.audio_tools.queued = Some((target, command));
+        let tools = if self.roll_envelopes.context.is_some() {
+            &mut self.roll_envelopes
+        } else {
+            &mut self.audio_tools
+        };
+        tools.queued = Some((target, command));
     }
 
     pub(crate) fn set_envelope_shortcuts(&mut self, prefs: Option<&crate::settings::Preferences>) {
-        self.audio_tools.bindings =
-            prefs.map_or_else(Vec::new, crate::settings::Preferences::envelope_bindings);
+        let bindings = prefs.map_or_else(Vec::new, crate::settings::Preferences::envelope_bindings);
+        self.roll_envelopes.bindings.clone_from(&bindings);
+        self.audio_tools.bindings = bindings;
     }
 
     pub(crate) fn automation_preview(&self, stamp: Stamp) -> Option<&AutomationPreview> {
@@ -400,6 +446,7 @@ impl Editor {
         self.multi_clip.cancel_drag();
         self.warp_drag = None;
         self.audio_tools.clear_target();
+        self.roll_envelopes.clear_target();
         self.adsr_drag = None;
         self.adsr_value_preview = None;
         self.tools.cancel();
@@ -423,6 +470,7 @@ impl Editor {
             self.velocity_wheel = None;
             self.lanes.cancel_gestures();
             self.audio_tools.cancel();
+            self.roll_envelopes.cancel();
             self.adsr_drag = None;
         }
     }
@@ -685,6 +733,7 @@ impl Editor {
                     self.cancel_gestures();
                     self.grid_scale = None;
                     self.audio_tools.context = None;
+                    self.roll_envelopes.context = None;
                     clip_ui.label(secondary(crate::settings::loc("Select a Session clip.")));
                     (Vec::new(), None)
                 }
@@ -758,6 +807,7 @@ impl Editor {
         self.seek = None;
         self.grid_scale = None;
         self.audio_tools.context = None;
+        self.roll_envelopes.context = None;
         self.adsr_value_preview = None;
         if let Some(take) = transport.recording
             && let Some(track) = song.track(take.track)
@@ -959,7 +1009,7 @@ impl Editor {
                 && let Some((original, appended)) = ids.split_at_checked(index)
                 && original == copy.original_ids
                 && appended.len() == copy.values.len()
-                && array(&target.data["notes"]).get(index..) == Some(copy.values.as_slice())
+                && overwrite::Copied::found(&copy.values, array(&target.data["notes"]).get(index..))
             {
                 self.selected_notes = appended.iter().copied().collect();
                 self.focus_note(target, index + copy.focused);
@@ -1043,19 +1093,20 @@ impl Editor {
                     page = Page::Clip;
                 }
                 self.switch_page(page);
+                let mut lanes_shown = !self.controller_lanes.collapsed;
                 if midi
                     && self.page == Page::Clip
                     && ui
-                        .toggle_value(&mut self.controller_lanes.roll_open, "Lanes")
+                        .toggle_value(&mut lanes_shown, "Lanes")
                         .on_hover_text(crate::settings::loc("Show or hide the controller lanes"))
                         .changed()
                 {
+                    self.controller_lanes.collapsed = !lanes_shown;
                     self.lanes.cancel_gestures();
                 }
                 if midi
-                    && !session_slot
                     && self.page == Page::Clip
-                    && self.controller_lanes.roll_open
+                    && lanes_shown
                     && ui
                         .toggle_value(&mut self.lanes.roll_expression, "MPE")
                         .on_hover_text(crate::settings::loc(
@@ -1126,6 +1177,7 @@ impl Editor {
                 return;
             }
             if self.page != Page::Clip || !midi {
+                self.roll_envelopes.cancel();
                 self.tools.cancel();
                 self.tools.generate.close();
                 self.note_press = None;
@@ -1177,16 +1229,19 @@ impl Editor {
                         line_step: 0.25,
                         shape: Default::default(),
                         single_click_adds_point: true,
+                        source_start: 0.0,
                     };
+                    let mut lanes = self.controller_lanes.for_expression();
                     self.lanes.controllers(
                         ui,
                         target,
-                        &mut self.controller_lanes,
+                        &mut lanes,
                         None,
                         controls,
                         position,
                         &mut commands,
                     );
+                    self.controller_lanes.keep_expression(lanes);
                 }
                 Page::Automation => self.lanes.automation(ui, target, &mut commands),
             }
@@ -1196,11 +1251,13 @@ impl Editor {
         }
         if self.page == Page::Clip && midi && previous_track_mode == self.clip_panel.track_mode {
             let accept = commands.is_empty() && self.drag.is_none() && !self.tools.active();
-            if let Some(edits) =
-                self.pitch_expression
-                    .lilt
-                    .poll(target, &self.selected_notes, accept)
-            {
+            if let Some(edits) = self.pitch_expression.lilt.poll(
+                ui.ctx(),
+                clips.as_ref(),
+                target,
+                &self.selected_notes,
+                accept,
+            ) {
                 commands.extend(edits);
             }
         } else {
@@ -1315,7 +1372,12 @@ impl Editor {
         let notes = clips.active.notes;
         let ids = clips.active.ids;
         let length = clips.length;
+        let envelope = self.roll_envelopes.envelope();
         let mut view = clips.view_bounds();
+        if envelope {
+            // An envelope runs on through every turn of a loop.
+            view.end = view.end.max(target.clip.end - clips.origin);
+        }
         let mut manual_scroll = false;
         let mut zoomed = false;
         let folded = target.track_data["pianoFold"].as_bool().unwrap_or(false);
@@ -1343,6 +1405,8 @@ impl Editor {
         }) && ui.input(|input| input.focused)
             && !egui::Popup::is_any_open(ui.ctx());
         let using_secondary = self.tools.using_secondary(ui, keyboard);
+        self.roll_envelopes
+            .pick_roll_tool(self.tools.current(using_secondary));
         if keyboard && !self.dragging_notes() && self.note_press.is_none() && !self.tools.active() {
             self.tools.shortcuts(ui);
         }
@@ -1353,19 +1417,12 @@ impl Editor {
         let mut requested_fold = folded;
         let mut add_note = false;
         let mut duplicate = false;
-        let aligned_lanes = clips.inline_lanes_aligned();
-        let show_mpe = self.controller_lanes.roll_open && self.lanes.roll_expression;
-        let show_lanes = self.controller_lanes.roll_open && (aligned_lanes || show_mpe);
-        let show_velocity =
-            self.controller_lanes.roll_open && !show_mpe && !self.tools.generate.active();
-        if self.controller_lanes.roll_open && !show_lanes {
-            self.lanes.cancel_gestures();
-            ui.label(secondary(crate::settings::loc(
-                "Open MPE & CC to edit this loop’s source controllers.",
-            )));
-        }
+        let show_lanes = !self.controller_lanes.collapsed;
+        let show_mpe = show_lanes && self.lanes.roll_expression;
+        let show_velocity = show_lanes && !show_mpe && !self.tools.generate.active();
         let short = ui.available_width() < 700.0 && ui.available_height() < 350.0;
-        let compact_tools = show_lanes && short;
+        // The velocity lane alone leaves room for the tools.
+        let compact_tools = short && show_lanes && (show_mpe || self.controller_lanes.has_lanes());
         let mut toolbar = |ui: &mut Ui, editor: &mut Self, out: &mut Vec<Command>| {
             if ui.button(crate::settings::loc("Octave −")).clicked() {
                 editor.high = editor.high.saturating_sub(12);
@@ -1417,7 +1474,7 @@ impl Editor {
             }
             add_note = ui
                 .add_enabled(
-                    !editor.tools.generate.active(),
+                    !editor.tools.generate.active() && !envelope,
                     egui::Button::new(crate::settings::loc("Add note")),
                 )
                 .clicked();
@@ -1425,7 +1482,8 @@ impl Editor {
                 .add_enabled(
                     !editor.selected_notes.is_empty()
                         && !editor.dragging_notes()
-                        && !editor.tools.generate.active(),
+                        && !editor.tools.generate.active()
+                        && !envelope,
                     egui::Button::new(crate::settings::loc("Duplicate notes")),
                 )
                 .on_hover_text(crate::settings::loc(
@@ -1447,16 +1505,29 @@ impl Editor {
                 });
             }
         };
-        let palette = |ui: &mut Ui, editor: &mut Self| {
+        let palette = |ui: &mut Ui, editor: &mut Self, out: &mut Vec<Command>| {
             ui.add_enabled_ui(!editor.dragging_notes() && !editor.tools.active(), |ui| {
-                ui.horizontal_wrapped(|ui| editor.tools.palette(ui, using_secondary));
+                ui.horizontal_wrapped(|ui| {
+                    editor.tools.palette(ui, using_secondary);
+                    // Session clips carry no envelopes.
+                    if target.session_slot.is_none() {
+                        let material = audio_tools::Material::midi(target);
+                        editor.roll_envelopes.bar(
+                            ui,
+                            target,
+                            material,
+                            &mut editor.clip_panel.midi,
+                            out,
+                        );
+                    }
+                });
             });
         };
         if compact_tools {
             ui.horizontal(|ui| {
                 ui.menu_button(crate::settings::loc("Piano roll tools"), |ui| {
                     ui.horizontal_wrapped(|ui| toolbar(ui, self, out));
-                    palette(ui, self);
+                    palette(ui, self, out);
                 });
                 if !self.selected_notes.is_empty() {
                     ui.menu_button(crate::settings::loc("Note properties"), |ui| {
@@ -1472,7 +1543,7 @@ impl Editor {
             } else {
                 ui.horizontal_wrapped(|ui| toolbar(ui, self, out));
             }
-            palette(ui, self);
+            palette(ui, self, out);
         }
         let fold_shortcut = !self.dragging_notes()
             && !self.tools.active()
@@ -1536,12 +1607,14 @@ impl Editor {
             }
         }
         let show_note_row = !compact_tools && !previewing && !self.clip_panel.midi.shown;
-        if show_note_row && !self.selected_notes.is_empty() {
+        if show_note_row && !self.selected_notes.is_empty() && !envelope {
             self.note_properties(ui, clips, out);
         } else if show_note_row {
             // Reserve the same row as the note controls so selecting a note does not shift the grid.
             ui.horizontal_wrapped(|ui| {
-                ui.label(secondary(if self.single_click_adds_note {
+                ui.label(secondary(if envelope {
+                    "Click to add a point. Drag to move it. Drag a line to bend it."
+                } else if self.single_click_adds_note {
                     "Click to add a note. Drag either edge to resize."
                 } else {
                     "Double-click to add a note. Drag either edge to resize."
@@ -1558,17 +1631,51 @@ impl Editor {
             0.0
         };
         let available = ui.available_height() - scroll_height;
-        let show_velocity = show_velocity && (!show_lanes || available >= 164.);
-        let height = if show_lanes || show_velocity {
-            // The lanes scroll independently, leaving enough room for the notes in a short dock.
+        let strip = clips.strip_height();
+        let spacing = ui.spacing().item_spacing.y;
+        // The notes keep room for some rows (PianoRollView.ControllerLanes.cs:142-157). In a short
+        // dock the controller lanes take the place of the velocity lane.
+        let room = available - TIME_HEADER - strip - NOTES_ROOM - spacing;
+        let show_velocity = show_velocity
+            && available - strip
+                >= if self.controller_lanes.has_lanes() {
+                    240.0
+                } else {
+                    120.0
+                };
+        let velocity_height = self.lanes.velocity_height(&self.controller_lanes, room);
+        let height = if show_mpe {
             (available * 0.6)
                 .clamp(56.0, 520.0)
                 .min((available - 65.0).max(44.0))
+        } else if show_lanes {
+            let velocity = if show_velocity {
+                lanes::Lanes::velocity_divider_height(&self.controller_lanes)
+                    + velocity_height
+                    + 2.0 * spacing
+            } else {
+                0.0
+            };
+            let line_shapes = self.tools.current(using_secondary) == tools::Tool::Line;
+            // The row that adds a lane always stays in view, with some of the first lane.
+            let least = if self.controller_lanes.has_lanes() {
+                65.0
+            } else {
+                ui.spacing().interact_size.y + spacing
+            };
+            let stack = self
+                .controller_lanes
+                .stack_height(ui, line_shapes)
+                .min((room - velocity).max(least));
+            (available - velocity - stack - spacing).clamp(44.0 + strip, 520.0)
         } else {
-            available.clamp(82.0, 520.0)
+            // The folded grip stands right under the notes (LaneGrip.cs:21, 50-53).
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let handle = lanes::Lanes::velocity_divider_height(&self.controller_lanes);
+            (available - handle).clamp(82.0, 520.0)
         };
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        let strip = clips.strip_height();
+        ui.spacing_mut().item_spacing.y = spacing;
         let response_area = if strip > 0.0 {
             Rect::from_min_max(area.min + vec2(0.0, TIME_HEADER + strip), area.max)
         } else {
@@ -1577,7 +1684,9 @@ impl Editor {
         let response = ui.interact(response_area, grid_id, Sense::click_and_drag());
         let controls_available = !egui::Popup::is_any_open(ui.ctx())
             && ui.memory(|memory| memory.is_above_modal_layer(response.layer_id));
+        // An envelope takes Escape for its own gesture and selection.
         let escape = controls_available
+            && !envelope
             && ui.input(|input| input.focused)
             && (response.has_focus()
                 || response.lost_focus() && ui.memory(|memory| memory.focused().is_none()))
@@ -1859,6 +1968,7 @@ impl Editor {
             } else if !(zoom_rows
                 || can_resize
                     && !previewing
+                    && !envelope
                     && canvas.contains(pointer)
                     && self.wheel_velocity(ui, clips, Some(grid), out))
             {
@@ -2033,7 +2143,8 @@ impl Editor {
                 &seek_response,
                 clips,
                 grid,
-                cursor,
+                // An envelope covers the line in the grid. The ruler still moves it.
+                cursor.filter(|_| !envelope),
                 self.tools.current(using_secondary),
                 out,
             );
@@ -2055,7 +2166,14 @@ impl Editor {
             self.clip_strip(ui, clips, grid);
             clips.paint_references(&body, grid);
         }
-        if !cancelled && !scrubbing && !previewing && response.enabled() {
+        let on_canvas = envelope
+            && ui.input(|input| {
+                input
+                    .pointer
+                    .press_origin()
+                    .is_some_and(|point| canvas.contains(point))
+            });
+        if !cancelled && !scrubbing && !previewing && !on_canvas && response.enabled() {
             self.play_roll(
                 &response,
                 clips,
@@ -2066,17 +2184,33 @@ impl Editor {
         } else {
             self.audition = None;
         }
+        if show_velocity || self.controller_lanes.collapsed {
+            self.lanes.velocity_divider(
+                ui,
+                grid_id.with("lane-divider"),
+                &mut self.controller_lanes,
+                velocity_height,
+            );
+        }
         if show_velocity {
-            self.velocity_lane(ui, clips, grid, self.tools.current(using_secondary), out);
+            self.velocity_lane(
+                ui,
+                velocity_height,
+                clips,
+                grid,
+                self.tools.current(using_secondary),
+                out,
+            );
         } else if self.velocity.drag.take().is_some() {
             self.multi_clip
                 .set_preview(target.session.stamp(), Vec::new());
         }
 
         let mut expression_preview = lanes::ExpressionPreviews::new();
-        let mut input_taken = scrubbing;
+        let mut input_taken = scrubbing || envelope;
         if show_mpe {
-            let bend = if can_resize && !scrubbing && !previewing && response.enabled() {
+            let bend = if can_resize && !scrubbing && !previewing && !envelope && response.enabled()
+            {
                 self.inline_bend(
                     &response,
                     clips,
@@ -2102,39 +2236,17 @@ impl Editor {
                 target,
                 &mut self.controller_lanes,
                 Some(lanes::controller::TimeView {
-                    first: grid.first + clips.origin - target.clip.start,
+                    first: grid.first + clips.origin - target.clip.start
+                        + clips.first_source_beat(),
                     zoom: grid.zoom,
                     gutter,
                     scroll_height,
+                    source_start: clips.first_source_beat(),
                 }),
                 controls,
                 position,
                 out,
             );
-        } else if aligned_lanes {
-            let handle = ui
-                .put(
-                    Rect::from_center_size(
-                        pos2(area.center().x, area.bottom() - 6.0),
-                        vec2(56.0, 12.0),
-                    ),
-                    egui::Button::new("▴")
-                        .frame(false)
-                        .sense(Sense::click_and_drag()),
-                )
-                .on_hover_text(crate::settings::loc("Expand controller lanes"));
-            handle.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::Button,
-                    true,
-                    crate::settings::loc("Expand controller lanes"),
-                )
-            });
-            if handle.clicked()
-                || handle.dragged_by(egui::PointerButton::Primary) && handle.drag_delta().y < -8.0
-            {
-                self.controller_lanes.roll_open = true;
-            }
         }
 
         if !input_taken
@@ -2184,6 +2296,9 @@ impl Editor {
                 && let Some(hit) = ClipSet::hit(&visible, point)
             {
                 note_handles::Handle::hover(&response, grid, hit, point);
+            }
+            if envelope {
+                self.roll_envelope(&response, clips, grid, position, out);
             }
             if input_taken {
                 return;
@@ -2324,6 +2439,9 @@ impl Editor {
         if previewing {
             generate.paint_clip(&body, grid, clips, clips.active);
             return;
+        }
+        if envelope {
+            self.roll_envelope(&response, clips, grid, position, out);
         }
         if input_taken {
             return;
@@ -2557,6 +2675,7 @@ impl Editor {
         }
         let grid_focused = response.has_focus() && controls_available;
         let gesture = self.drag.is_some() || self.note_press.is_some() || drag_stopped;
+        duplicate |= self.take_waiting_duplicate(target);
         if grid_focused && !gesture && !escape {
             duplicate |= shortcut_pressed(ui, Modifiers::COMMAND, Key::D);
         }
@@ -2565,6 +2684,8 @@ impl Editor {
                 Some(DUPLICATE_STALE)
             } else if gesture || !out.is_empty() {
                 Some("Finish the current note edit before duplicating.")
+            } else if self.settle_before_duplicate(target, out) {
+                None
             } else if clips.expand {
                 self.duplicate_roll_notes(clips, out).err()
             } else {
@@ -2708,10 +2829,9 @@ impl Editor {
         if members.len() != self.selected_notes.len() || ids.len() != notes.len() {
             return Err(DUPLICATE_STALE);
         }
-        let focused = members
-            .iter()
-            .position(|&(id, _)| id == focus)
-            .ok_or(DUPLICATE_STALE)?;
+        if !members.iter().any(|&(id, _)| id == focus) {
+            return Err(DUPLICATE_STALE);
+        }
         let mut first = f64::INFINITY;
         let mut last = f64::NEG_INFINITY;
         let mut sources = Vec::with_capacity(members.len());
@@ -2740,22 +2860,32 @@ impl Editor {
             last - first
         };
         let shift = span.max(step);
+        let limit = source_length(target);
         let mut destinations: [Vec<(f64, f64)>; 128] = std::array::from_fn(|_| Vec::new());
         let mut commands = Vec::with_capacity(sources.len());
         let mut values = Vec::with_capacity(sources.len());
+        let mut focused = 0;
         for (note, original, start, length, pitch) in sources {
             let next = start + shift;
             let end = next + length;
             if next < 0.0 || next <= start || !end.is_finite() || end <= next {
                 return Err(DUPLICATE_OUTSIDE);
             }
-            let mut value = original.clone();
-            if next != 0.0 || value.get("start").is_some() {
-                value["start"] = Value::from(next);
+            // A copy that starts past the clip's end is dropped. The others stay.
+            if next >= limit - 1e-9 {
+                continue;
             }
-            values.push(value);
-            commands.push(Command::DuplicateNote { note, start: next });
+            if note == focus {
+                focused = values.len();
+            }
+            let (command, copy, end) =
+                self.copy_note(target, (note, original), (target.id, next, limit))?;
+            values.push(copy);
+            commands.push(command);
             destinations[pitch].push((next, end));
+        }
+        if commands.is_empty() {
+            return Err(DUPLICATE_OUTSIDE);
         }
         for spans in &mut destinations {
             spans.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
@@ -2768,7 +2898,7 @@ impl Editor {
                 *end = previous_end;
             }
         }
-        let original_ids = overwrite::duplicate(target, ids, &destinations, false, &mut commands)?;
+        let original_ids = overwrite::duplicate(target, ids, &destinations, &mut commands)?;
         self.note_copy = Some(PendingNoteCopy {
             before: target.session.stamp(),
             original_ids,
@@ -2864,10 +2994,10 @@ impl Editor {
     }
 
     fn create_note(&self, target: SelectedClip<'_>, start: f64, pitch: u8) -> Command {
+        let length = self.new_note_length(target, false);
         let end = source_length(target);
         let start = self.snap(target, start).clamp(0.0, end - MIN_LENGTH);
-        let length = self.edit_grid(target).step().min(end - start);
-        let (length, velocity) = self.draw_defaults.unwrap_or((length, 0.8));
+        let velocity = self.draw_defaults.map_or(0.8, |(_, velocity)| velocity);
         Command::CreateNote {
             clip: target.id,
             pitch,
@@ -2880,10 +3010,16 @@ impl Editor {
     fn note_properties(&mut self, ui: &mut Ui, clips: &ClipSet<'_>, out: &mut Vec<Command>) {
         let members = self.selected_roll_notes(clips, self.note);
         let Some(primary) = members.first() else {
+            let mut opened_cc = None;
             ui.add_enabled_ui(!self.dragging_notes() && !self.tools.active(), |ui| {
-                self.pitch_expression
+                opened_cc = self
+                    .pitch_expression
                     .show(ui, clips, &self.selected_notes, out);
             });
+            if let Some(cc) = opened_cc {
+                self.lanes.roll_expression = false;
+                self.controller_lanes.show_controller(cc);
+            }
             return;
         };
         let note = primary.id;
@@ -2966,13 +3102,12 @@ impl Editor {
                         }
                     }
                 }
-                let (value, _, readout) = live_numeric_edit(
+                let (value, readout) = live_numeric_edit(
                     ui,
                     "Velocity",
                     number(&data["velocity"], 1.0),
                     0.0..=1.0,
                     0.01,
-                    false,
                 );
                 if readout.hovered() && !readout.has_focus() {
                     self.wheel_velocity(ui, clips, None, out);
@@ -3013,10 +3148,16 @@ impl Editor {
                 if ui.available_size_before_wrap().x < ui.spacing().combo_width {
                     ui.end_row();
                 }
+                let mut opened_cc = None;
                 ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
-                    self.pitch_expression
+                    opened_cc = self
+                        .pitch_expression
                         .show(ui, clips, &self.selected_notes, out);
                 });
+                if let Some(cc) = opened_cc {
+                    self.lanes.roll_expression = false;
+                    self.controller_lanes.show_controller(cc);
+                }
             })
         });
     }
@@ -3029,9 +3170,15 @@ impl Editor {
     ) -> (Rect, bool) {
         let target = clips.active.target;
         let mut panel = self.clip_panel.midi;
+        self.roll_envelopes.begin_roll(ui, clips, &mut panel);
+        let show_point_sections = self.roll_envelopes.envelope();
         let mut generate_shown = false;
         let mut preview_started = false;
         let sections = [
+            (Section::EnvelopePoints, 7.0),
+            (Section::EnvelopeTransform, 8.0),
+            (Section::EnvelopeShapes, 7.0),
+            (Section::EnvelopeCleanUp, 6.0),
             (
                 Section::Clip,
                 if midi_loop(target.data).is_some() {
@@ -3049,9 +3196,25 @@ impl Editor {
             ui,
             self.clip_panel_side,
             &mut panel,
-            &sections,
+            if show_point_sections {
+                &sections
+            } else {
+                &sections[4..]
+            },
             Section::Notes,
-            |ui, section, _| match section {
+            |ui, section, picked| match section {
+                Section::EnvelopePoints
+                | Section::EnvelopeTransform
+                | Section::EnvelopeShapes
+                | Section::EnvelopeCleanUp => self.roll_envelopes.panel_section(
+                    ui,
+                    target,
+                    section,
+                    audio_tools::Material::midi(target),
+                    self.show_time
+                        .then(|| target.song.tempo.clock_bpm(self.playhead)),
+                    picked,
+                ),
                 Section::Clip => {
                     self.midi_properties(ui, target, out, true);
                     if ClipSet::can_expand(&clips.clips) {
@@ -3072,7 +3235,7 @@ impl Editor {
                 Section::Scale => {
                     ui.horizontal_wrapped(|ui| self.scale.controls(ui));
                     ui.checkbox(
-                        &mut self.tools.keep_scale,
+                        &mut self.tools.options.keep_scale,
                         crate::settings::loc("Keep drawn notes in the scale"),
                     );
                     let remove = || {
@@ -3156,6 +3319,42 @@ impl Editor {
         }
         self.clip_panel.midi = panel;
         (bounds, preview_started)
+    }
+
+    /// The active clip's envelope over its notes (ClipEditorView.cs:485, EnvOverlay).
+    fn roll_envelope(
+        &mut self,
+        response: &egui::Response,
+        clips: &ClipSet<'_>,
+        grid: RollGeometry<'_>,
+        playhead: f64,
+        out: &mut Vec<Command>,
+    ) {
+        let target = clips.active.target;
+        let canvas = grid.canvas;
+        response
+            .ctx
+            .layer_painter(response.layer_id)
+            .with_clip_rect(canvas.intersect(response.interact_rect))
+            .rect_filled(canvas, 0.0, themed(WELL).gamma_multiply(0.7));
+        let frame = audio_tools::Frame {
+            rect: Rect::from_min_max(
+                pos2(grid.x(target.clip.start - clips.origin), canvas.top() + 6.0),
+                pos2(
+                    grid.x(target.clip.end - clips.origin),
+                    canvas.bottom() - 6.0,
+                ),
+            ),
+            visible: canvas,
+            material: audio_tools::Material::midi(target),
+            grid: self.edit_grid(target),
+            grid_start: target.clip.start,
+            clock: None,
+        };
+        let shown = self
+            .roll_envelopes
+            .envelopes(response, target, frame, playhead, out);
+        self.roll_envelopes.paint(response, frame, &shown);
     }
 
     fn midi_properties(
@@ -3409,6 +3608,7 @@ impl Editor {
             (Section::EnvelopeCleanUp, 6.0),
         ];
         let show_point_sections = self.audio_tools.envelope();
+        let clock_bpm = target.song.tempo.clock_bpm(self.playhead);
         let adsr_length = if retained.is_some() {
             material.shape_length
         } else {
@@ -3448,7 +3648,14 @@ impl Editor {
                         }
                     }
                     Section::Adsr => {
-                        adsr_control(ui, target, adsr_length, out, true, &mut value_preview);
+                        adsr_control(
+                            ui,
+                            target,
+                            (adsr_length, clock_bpm),
+                            out,
+                            true,
+                            &mut value_preview,
+                        );
                     }
                     Section::EnvelopePoints
                     | Section::EnvelopeTransform
@@ -3470,7 +3677,14 @@ impl Editor {
         } else {
             playback(ui, out);
             clip_controls(ui, out, false);
-            inline_adsr = adsr_control(ui, target, adsr_length, out, false, &mut value_preview);
+            inline_adsr = adsr_control(
+                ui,
+                target,
+                (adsr_length, clock_bpm),
+                out,
+                false,
+                &mut value_preview,
+            );
             if let Some((source, wave)) = source.zip(wave) {
                 mapping = warp::controls(
                     ui,
@@ -3488,8 +3702,10 @@ impl Editor {
         self.adsr_value_preview =
             value_preview.map(|shape| (target.id, target.session.stamp(), shape));
         let ui = &mut side_panel::canvas(ui, bounds);
-        self.audio_tools
-            .bar(ui, target, material, &mut self.clip_panel.audio, out);
+        ui.horizontal_wrapped(|ui| {
+            self.audio_tools
+                .bar(ui, target, material, &mut self.clip_panel.audio, out);
+        });
         let adsr_handles = self.audio_tools.adsr() || inline_adsr && !self.audio_tools.envelope();
         if !adsr_handles {
             self.adsr_drag = None;
@@ -3609,13 +3825,7 @@ impl Editor {
         let x_at = |frames| axis.x(frames + window.played_start());
         let local_at = |x| clock.beat_at_seconds(begin + played_at(x) / rate) - anchor;
         let beat_at = |x| material.song_beat(local_at(x));
-        let frame = audio_view::AdsrFrame {
-            rect: Rect::from_min_max(
-                pos2(x_at(0.) + 5.0, rect.top() + TIME_HEADER + 5.0),
-                pos2(x_at(played) - 5.0, rect.bottom() - 5.0),
-            ),
-            length: material.shape_length,
-        };
+        let frame = played_frame(rect, [x_at(0.), x_at(played)], material.shape_length);
         let edit = edit_waveform_adsr(
             &response,
             &mut self.adsr_drag,
@@ -3625,10 +3835,9 @@ impl Editor {
             out,
         );
         let edit_frame = audio_tools::Frame {
-            rect: Rect::from_min_max(
-                pos2(x_at(0.), frame.rect.top()),
-                pos2(x_at(played), frame.rect.bottom()),
-            ),
+            rect: frame.rect,
+            visible: frame.rect,
+            grid_start: 0.0,
             material,
             grid: EditGrid {
                 meter: &meter,
@@ -3677,7 +3886,7 @@ impl Editor {
         let shown = self
             .audio_tools
             .envelopes(&response, target, edit_frame, position, out);
-        let wave_area = Rect::from_min_max(pos2(rect.left(), rect.top() + TIME_HEADER), rect.max);
+        let wave_area = wave_area(&painter, rect);
         painter.hline(
             wave_area.x_range(),
             wave_area.center().y,
@@ -3755,6 +3964,17 @@ impl Editor {
             );
         }
     }
+}
+
+/// The part of an audio view under its marker strip, with the line that ends the strip.
+fn wave_area(painter: &egui::Painter, rect: Rect) -> Rect {
+    let area = Rect::from_min_max(pos2(rect.left(), rect.top() + WAVE_TOP), rect.max);
+    painter.hline(
+        area.x_range(),
+        area.top() - 0.5,
+        Stroke::new(1.0, themed(GRID)),
+    );
+    area
 }
 
 fn paint_audio_ruler(
@@ -3885,6 +4105,18 @@ fn digit_width(painter: &egui::Painter) -> f32 {
     painter.fonts_mut(|fonts| fonts.glyph_width(&numeric(10.0), '0'))
 }
 
+/// The played part of a wave, from edge to edge and six points inside its height
+/// (AudioClipEditorView.cs:960-964).
+fn played_frame(wave: Rect, [start, end]: [f32; 2], length: f64) -> audio_view::AdsrFrame {
+    audio_view::AdsrFrame {
+        rect: Rect::from_min_max(
+            pos2(start, wave.top() + WAVE_TOP + 6.0),
+            pos2(end, wave.bottom() - 6.0),
+        ),
+        length,
+    }
+}
+
 fn edit_waveform_adsr(
     response: &egui::Response,
     drag: &mut Option<audio_view::AdsrDrag>,
@@ -3967,12 +4199,11 @@ fn audio_trim(
 fn adsr_control(
     ui: &mut Ui,
     target: SelectedClip<'_>,
-    displayed_length: f64,
+    (displayed_length, bpm): (f64, f64),
     out: &mut Vec<Command>,
     in_panel: bool,
     preview: &mut Option<ClipAdsr>,
 ) -> bool {
-    let current = audio_view::read_adsr(target.data);
     let length = target.data["loop"]["duration"]
         .as_f64()
         .unwrap_or(displayed_length);
@@ -3981,95 +4212,9 @@ fn adsr_control(
     } else {
         f64::MAX
     };
-    let body = |ui: &mut Ui| {
-        let stamp = target.session.stamp();
-        let mut adsr = current;
-        let mut draft = current;
-        let field = |ui: &mut Ui, name, value: &mut f64, draft: &mut f64, range| {
-            let (commit, held, _) = live_numeric_edit(ui, name, *value, range, 0.01, true);
-            if let Some(held) = held {
-                *draft = held;
-            }
-            if let Some(commit) = commit {
-                *value = commit;
-            }
-        };
-        ui.push_id((stamp.generation, stamp.revision), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let times = [
-                    (
-                        "Attack (beats)",
-                        &mut adsr.attack,
-                        &mut draft.attack,
-                        (length - current.decay.max(0.0)).max(0.0),
-                    ),
-                    (
-                        "Decay (beats)",
-                        &mut adsr.decay,
-                        &mut draft.decay,
-                        (length - current.attack.max(0.0)).max(0.0),
-                    ),
-                    (
-                        "Release (beats)",
-                        &mut adsr.release,
-                        &mut draft.release,
-                        length,
-                    ),
-                ];
-                for (label, value, draft, limit) in times {
-                    field(ui, label, value, draft, 0.0..=limit);
-                }
-                field(
-                    ui,
-                    "Sustain",
-                    &mut adsr.sustain,
-                    &mut draft.sustain,
-                    0.0..=1.0,
-                );
-            });
-            ui.horizontal_wrapped(|ui| {
-                let curves = [
-                    (
-                        "Attack curve",
-                        &mut adsr.attack_curve,
-                        &mut draft.attack_curve,
-                        adsr.attack,
-                    ),
-                    (
-                        "Decay curve",
-                        &mut adsr.decay_curve,
-                        &mut draft.decay_curve,
-                        adsr.decay,
-                    ),
-                    (
-                        "Release curve",
-                        &mut adsr.release_curve,
-                        &mut draft.release_curve,
-                        adsr.release,
-                    ),
-                ];
-                for (label, value, draft, length) in curves {
-                    ui.add_enabled_ui(length > 0.0, |ui| {
-                        field(ui, label, value, draft, -1.0..=1.0)
-                    });
-                }
-                if ui.button(crate::settings::loc("Reset ADSR")).clicked() {
-                    adsr = ClipAdsr::default();
-                }
-            });
-        });
-        if draft != current {
-            *preview = Some(audio_view::clear_empty_curves(draft));
-        }
-        if adsr != current {
-            out.push(Command::SetAudioClipAdsr {
-                clip: target.id,
-                adsr: audio_view::clear_empty_curves(adsr),
-            });
-        }
-    };
+    let body = |ui: &mut Ui| adsr_panel::show(ui, target, (length, bpm), out, preview);
     if in_panel {
-        side_panel::more(ui, 8.0, body);
+        side_panel::more(ui, 7.0, body);
         true
     } else {
         egui::CollapsingHeader::new(crate::settings::loc("ADSR"))
@@ -4182,9 +4327,12 @@ fn source_cursor(target: SelectedClip<'_>, position: f64) -> f64 {
     })
 }
 
+/// The beats that the roll of one clip shows and edits: all of the clip, as PianoRollView does,
+/// and the rest of a loop that is longer than its clip.
 fn source_length(target: SelectedClip<'_>) -> f64 {
+    let length = target.clip.end - target.clip.start;
     midi_loop(target.data)
-        .map_or(target.clip.end - target.clip.start, |region| region.end)
+        .map_or(length, |region| region.end.max(length))
         .max(MIN_LENGTH)
 }
 
@@ -4617,7 +4765,7 @@ fn numeric_edit(
     range: std::ops::RangeInclusive<f64>,
     speed: f64,
 ) -> Option<f64> {
-    live_numeric_edit(ui, name, current, range, speed, false).0
+    live_numeric_edit(ui, name, current, range, speed).0
 }
 
 fn live_numeric_edit(
@@ -4626,13 +4774,11 @@ fn live_numeric_edit(
     current: f64,
     range: std::ops::RangeInclusive<f64>,
     speed: f64,
-    track_adsr_gesture: bool,
-) -> (Option<f64>, Option<f64>, egui::Response) {
+) -> (Option<f64>, egui::Response) {
     let draft_id = ui.make_persistent_id(("numeric-edit", name));
-    type Draft = (f64, f64, Option<Pos2>);
-    let draft: Option<Draft> = ui.data(|data| data.get_temp(draft_id));
-    let draft = draft.filter(|(authored, ..)| *authored == current);
-    let mut value = draft.map_or(current, |(_, value, _)| value);
+    let draft: Option<(f64, f64)> = ui.data(|data| data.get_temp(draft_id));
+    let draft = draft.filter(|(authored, _)| *authored == current);
+    let mut value = draft.map_or(current, |(_, value)| value);
     let keyboard_commit =
         ui.input(|input| input.key_pressed(Key::Enter) || input.key_pressed(Key::Tab));
     let label = ui.label(secondary(name));
@@ -4640,7 +4786,7 @@ fn live_numeric_edit(
         .add(
             DragValue::new(&mut value)
                 .speed(speed)
-                .range(range.clone())
+                .range(range)
                 .clamp_existing_to_range(false)
                 .max_decimals(4)
                 .update_while_editing(false),
@@ -4649,44 +4795,15 @@ fn live_numeric_edit(
         .on_hover_text(crate::settings::loc(
             "Drag to adjust, or press Enter to confirm an entered value",
         ));
-    if track_adsr_gesture
-        && (response.dragged() || draft.is_some())
-        && ui.input(|input| !input.focused || input.key_pressed(Key::Escape))
-    {
-        if response.dragged() {
-            ui.ctx().stop_dragging();
-        }
-        ui.data_mut(|data| data.remove::<Draft>(draft_id));
-        return (None, None, response);
-    }
     if response.dragged() {
-        let draft = (current, value, response.interact_pointer_pos());
-        ui.data_mut(|data| data.insert_temp(draft_id, draft));
-        return (None, value.is_finite().then_some(value), response);
+        ui.data_mut(|data| data.insert_temp(draft_id, (current, value)));
+        return (None, response);
     }
-    ui.data_mut(|data| data.remove::<Draft>(draft_id));
-    if track_adsr_gesture
-        && response.drag_stopped_by(egui::PointerButton::Primary)
-        && let Some((_, last_value, Some(last_pos))) = draft
-        && let Some((released_at, modifiers)) = audio_view::primary_release(&response)
-    {
-        let delta = released_at - last_pos;
-        if delta != egui::Vec2::ZERO {
-            let speed = if modifiers.shift_only() {
-                speed / 10.0
-            } else {
-                speed
-            };
-            let final_value = last_value + f64::from(delta.x - delta.y) * speed;
-            value =
-                egui::emath::round_to_decimals(final_value, 4).clamp(*range.start(), *range.end());
-        }
-    }
+    ui.data_mut(|data| data.remove::<(f64, f64)>(draft_id));
     let committed = response.drag_stopped()
         || response.changed() && (!response.lost_focus() || keyboard_commit);
     (
         (committed && value.is_finite() && value != current).then_some(value),
-        None,
         response,
     )
 }
@@ -4865,6 +4982,9 @@ mod tests {
         );
     }
 
+    /// Folded lanes keep a row of 12 points under the notes (LaneGrip.cs:21).
+    pub(super) const EDITOR_SCREEN: egui::Vec2 = vec2(940.0, 372.0);
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Headless frames use the real editor entry point"
@@ -4882,7 +5002,7 @@ mod tests {
         let mut commands = Vec::new();
         let output = ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                 time: Some(f64::from(frame) / 60.0),
                 events,
                 ..Default::default()
@@ -4925,7 +5045,7 @@ mod tests {
             track: track.id,
             clip: Some(0),
         };
-        let mut editor = Editor::default();
+        let mut editor = Editor::folded();
         let capture = |editor: &Editor, selection| {
             editor.remote_articulation_selection(&session, &song, selection)
         };
@@ -5001,7 +5121,7 @@ mod tests {
         let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
         let peer = session.clip_id(track, ClipKind::Midi, 1).unwrap();
         let note = session.note_id(clip, 0).unwrap();
-        let mut editor = Editor::default();
+        let mut editor = Editor::folded();
         let mut frame_number = 0;
         let mut frame = |session: &ProjectSession, events| {
             frame_number += 1;
@@ -5285,7 +5405,7 @@ mod tests {
         };
         let mut editor = Editor {
             page: Page::Pattern,
-            ..Editor::default()
+            ..Editor::folded()
         };
         let first = edit_frame(
             &ctx,
@@ -5566,30 +5686,23 @@ mod tests {
                 .frames
         };
         for (name, value) in [
-            ("Attack (beats)", 0.5),
-            ("Decay (beats)", 0.5),
+            // A bar at 0.5 stands for a quarter of the two beats (ClipAdsrPanel.cs:53-56).
+            ("Attack", 0.5),
+            ("Decay", 0.5),
             ("Sustain", 0.5),
-            ("Release (beats)", 0.5),
+            ("Release", 0.5),
             ("Attack curve", 0.5),
             ("Decay curve", -0.5),
             ("Release curve", 0.5),
         ] {
             let (tree, _) = frame(&session, vec![]);
-            let label = tree
-                .nodes
-                .iter()
-                .find(|(_, node)| {
-                    node.role() == egui::accesskit::Role::Label && node.value() == Some(name)
-                })
-                .unwrap_or_else(|| panic!("missing ADSR control {name}"))
-                .0;
             let target = tree
                 .nodes
                 .iter()
                 .find(|(_, node)| {
-                    node.labelled_by().contains(&label) && node.supports_action(Action::SetValue)
+                    node.label() == Some(name) && node.supports_action(Action::SetValue)
                 })
-                .unwrap()
+                .unwrap_or_else(|| panic!("missing ADSR control {name}"))
                 .0;
             let (_, edits) = frame(
                 &session,
@@ -5891,7 +6004,7 @@ mod tests {
             let mut edits = Vec::new();
             let output = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                     events,
                     time: Some(f64::from(tick) / 60.0),
                     ..Default::default()
@@ -5989,7 +6102,7 @@ mod tests {
             let mut commands = Vec::new();
             let output = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                     time: Some(f64::from(tick) / 60.0),
                     events,
                     ..Default::default()
@@ -6259,14 +6372,14 @@ mod tests {
         let track = song.tracks[0].id;
         let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
         let note = session.note_id(clip, 0).unwrap();
-        let mut editor = Editor::default();
+        let mut editor = Editor::folded();
         let mut frame_number = 0;
         let mut frame = |events| {
             frame_number += 1;
             let mut commands = Vec::new();
             let output = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                     time: Some(f64::from(frame_number) / 60.0),
                     events,
                     ..Default::default()
