@@ -60,6 +60,8 @@ pub(super) fn grid(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Vec
     }
 }
 
+/// These keys work during a take too, as from Nota ea4778c2's HandleFloatingKeyDown
+/// (MainWindow.Input.cs 139-389). `Desktop::dispatch` refuses the edits that a take cannot follow.
 pub(super) fn edits(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Vec<Action>) {
     let Some(prefs) = ready(ctx, prefs) else {
         return;
@@ -75,6 +77,11 @@ pub(super) fn edits(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Ve
         }
         if prefs.consume(input, Shortcut::Metronome) {
             actions.push(Action::ToggleMetronome);
+        }
+        for id in [Shortcut::Loop, Shortcut::LoopRecordMode] {
+            if prefs.consume(input, id) {
+                actions.push(Action::WindowCommand(id));
+            }
         }
     });
     TypingInput::collect_detached(ctx);
@@ -100,7 +107,6 @@ fn ime_id(viewport: egui::ViewportId) -> Id {
 
 pub(crate) struct ModularKeys<'a> {
     pub(crate) shortcuts: Option<&'a Preferences>,
-    pub(crate) editable: bool,
     pub(crate) actions: Vec<Action>,
 }
 
@@ -117,9 +123,7 @@ impl ModularKeys<'_> {
         transport(ctx, prefs, false, &mut self.actions);
         content();
         grid(ctx, prefs, &mut self.actions);
-        if self.editable {
-            edits(ctx, prefs, &mut self.actions);
-        }
+        edits(ctx, prefs, &mut self.actions);
         palette
     }
 }

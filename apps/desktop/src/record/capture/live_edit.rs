@@ -24,7 +24,7 @@ impl Capture {
     /// Continue on the committed project, or return false if this take cannot.
     pub(in crate::record) fn follow_project(&mut self, project: &ProjectSession) -> bool {
         if self.origin.stamp != project.stamp() {
-            if self.session.is_none() || !self.origin.same_clock(project) {
+            if !self.origin.same_clock(project) {
                 return false;
             }
             self.follow_edit(project);
@@ -36,8 +36,10 @@ impl Capture {
     pub(in crate::record) fn follow_edit(&mut self, project: &ProjectSession) {
         self.origin.follow(project);
         self.tempo.followed = true;
-        let order = self.origin.take_order(project);
-        (self.edits.published).push((self.origin.stamp.revision, order));
+        if self.session.is_some() {
+            let order = self.origin.take_order(project);
+            (self.edits.published).push((self.origin.stamp.revision, order));
+        }
     }
 
     /// The callback moved the take to `next`. Later events use the tracks of that graph.

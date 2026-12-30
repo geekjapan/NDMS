@@ -8,7 +8,7 @@ use ndms_session::{SessionError, TakeImpact};
 use ndms_transport::TempoMap;
 
 use super::{Finished, Phase};
-use crate::{Action, Desktop, playback::GraphChange};
+use crate::{Action, Desktop, arrangement::ClipClipboardAction, playback::GraphChange};
 
 #[cfg(test)]
 #[path = "history_tests.rs"]
@@ -40,6 +40,9 @@ impl Desktop {
 
     /// Whether the running take continues through `action`.
     pub(crate) fn take_follows(&self, action: &Action) -> bool {
+        if matches!(action, Action::ClipClipboard(ClipClipboardAction::Copy)) {
+            return true;
+        }
         let Some(workspace) = self.workspace.as_ref().filter(|_| self.take_allows_edits()) else {
             return false;
         };

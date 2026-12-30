@@ -29,7 +29,7 @@ fn open(ui: &mut DesktopWindows, detach_first: bool) -> (ViewportId, ViewportId)
         .borrow()
         .output
         .keys()
-        .find(|id| **id != owner)
+        .find(|id| **id != owner && **id != clip_id())
         .unwrap();
     let modular = if detach_first { owner } else { detach(ui) };
     (modular, scope)
@@ -167,6 +167,142 @@ fn f0157_modular_and_scope_clipboard_and_history_use_one_parent_edit() {
     assert_eq!(count(&ui), 2);
     ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND);
     assert_eq!(count(&ui), 1);
+}
+
+#[test]
+fn f0157_every_window_keeps_its_keys_during_a_take() {
+    // Nota ea4778c2 forwards a separate window's keys to the main window in every state
+    // (DetailWindow.cs 94-98, DeviceWindow.cs 121, ModularWindow.cs 34, ScopeWindow.cs 86).
+    use crate::record::RecordingAction;
+    use crate::settings::Shortcut;
+    let root = tempfile::tempdir().unwrap();
+    let mut ui = DesktopWindows::new();
+    ui.app.recording.use_test_recording_input(root.path());
+    ui.idle(ROOT);
+    ui.click(ROOT, "MIDI clip");
+    ui.click(ROOT, "Open clip editor");
+    ui.click(ROOT, "Float");
+    ui.click(clip_id(), "Synth: Open this device in a separate window");
+    let device = ui
+        .root
+        .viewport_output
+        .iter()
+        .find_map(|(id, output)| {
+            (output.builder.title.as_deref() == Some("Synth · Keys")).then_some(*id)
+        })
+        .expect("detached Synth viewport");
+    let (modular, _) = open(&mut ui, false);
+    let scope = ui
+        .children
+        .borrow()
+        .output
+        .keys()
+        .copied()
+        .find(|&id| id != clip_id() && id != device && id != modular)
+        .unwrap();
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    // Put a harmless edit on top of Undo so Undo during the take keeps the Scope window open.
+    let rename = ndms_session::Command::RenameTrack {
+        track,
+        name: "Lead".into(),
+    };
+    ui.app
+        .dispatch(Action::Commands(vec![rename]), &ui.ctx.clone());
+    let arm = ndms_session::Command::SetArmed { track, value: true };
+    ui.app
+        .dispatch(Action::Commands(vec![arm]), &ui.ctx.clone());
+    let start = Action::Recording(RecordingAction::Toggle);
+    ui.app.dispatch(start, &ui.ctx.clone());
+    assert!(ui.app.recording.capturing());
+
+    // A take that waits for another slot's input refuses every edit.
+    let mut waiting = None;
+    for locked in [false, true] {
+        let stamp = ui.app.workspace.as_ref().unwrap().session.stamp();
+        if locked {
+            waiting = Some(ui.app.recording.test_pending_join(stamp, track, 0));
+        }
+        assert_eq!(ui.app.take_allows_edits(), !locked);
+        for (name, id) in [
+            ("clip", clip_id()),
+            ("device", device),
+            ("modular", modular),
+            ("scope", scope),
+        ] {
+            ui.frame(raw(id, true, vec![key(Key::A, Modifiers::NONE)]));
+            assert_eq!(ui.app.playback.keyboard_pitches(), 1 << 60, "{name} {id:?}");
+            let mut release = key(Key::A, Modifiers::NONE);
+            if let Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            ui.frame(raw(id, true, vec![release]));
+            assert_eq!(ui.app.playback.keyboard_pitches(), 0);
+            let mut events = vec![
+                key(Key::Z, Modifiers::COMMAND),
+                key(Key::M, Modifiers::COMMAND),
+                Event::Copy,
+            ];
+            for command in [Shortcut::Loop, Shortcut::LoopRecordMode] {
+                let binding = ui.app.settings.current.bindings(command)[0].unwrap();
+                events.push(key(binding.logical_key, binding.modifiers));
+            }
+            let releases = events
+                .iter()
+                .filter_map(|event| {
+                    let mut release = event.clone();
+                    if let Event::Key { pressed, .. } = &mut release {
+                        *pressed = false;
+                        Some(release)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            let mut actions = Vec::new();
+            ui.frame_with(raw(id, true, events), |_, action, _| {
+                actions.push(match action {
+                    Action::Undo => "Undo",
+                    Action::ToggleMetronome => "Click",
+                    Action::ClipClipboard(_) => "Copy",
+                    Action::WindowCommand(Shortcut::Loop) => "Loop",
+                    Action::WindowCommand(Shortcut::LoopRecordMode) => "Loop mode",
+                    _ => "Other",
+                });
+            });
+            ui.frame(raw(id, true, releases));
+            actions.sort_unstable();
+            assert_eq!(
+                actions,
+                ["Click", "Copy", "Loop", "Loop mode", "Undo"],
+                "{id:?}"
+            );
+        }
+        // Undo waits for the end of a take that refuses edits, and says so.
+        let undo = Action::Undo;
+        ui.app.notice = None;
+        ui.app.dispatch(undo, &ui.ctx.clone());
+        assert_eq!(ui.app.notice.is_some(), locked);
+        assert!(ui.app.recording.capturing());
+    }
+    drop(waiting);
+}
+
+#[test]
+fn f0157_a_separate_window_switches_the_loop_and_its_recording_mode() {
+    use crate::settings::Shortcut;
+    let mut ui = DesktopWindows::new();
+    let (modular, _) = open(&mut ui, false);
+    let press = |ui: &mut DesktopWindows, command| {
+        let binding = ui.app.settings.current.bindings(command)[0].unwrap();
+        ui.shortcut(modular, binding.logical_key, binding.modifiers);
+    };
+    let replaces = ui.app.recording.loop_record_replace();
+    press(&mut ui, Shortcut::LoopRecordMode);
+    assert_eq!(ui.app.recording.loop_record_replace(), !replaces);
+    press(&mut ui, Shortcut::Loop);
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest()["transport"]["loopOn"], true);
 }
 
 fn editing_keys() -> Vec<Event> {

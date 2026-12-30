@@ -52,7 +52,6 @@ pub(super) fn show(
     let mut input = StudioInput::default();
     let mut keys = detached_keys::ModularKeys {
         shortcuts: cards.shortcuts,
-        editable: cards.editable,
         actions: Vec::new(),
     };
     let strips = strips(session);

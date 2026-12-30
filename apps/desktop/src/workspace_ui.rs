@@ -2309,8 +2309,6 @@ impl Desktop {
         let active = workspace.editor.is_floating() && floating;
         if active {
             detached_keys::grid(ctx, window_shortcuts, &mut window_actions);
-        }
-        if active && editing {
             detached_keys::edits(ctx, window_shortcuts, &mut window_actions);
         }
         if can_toggle_devices {
@@ -2525,7 +2523,6 @@ impl Desktop {
                 let shortcuts =
                     (floating && !ime && !toggle_palette && self.detached_keys_available())
                         .then_some(&self.settings.current);
-                let editing = !self.recording.capturing() || self.take_allows_edits();
                 let workspace = self
                     .workspace
                     .as_mut()
@@ -2630,7 +2627,7 @@ impl Desktop {
                             10,
                         ))
                         .show(ctx, &mut content);
-                    if !dock.get() && editing {
+                    if !dock.get() {
                         detached_keys::edits(ctx, shortcuts, &mut window_actions);
                     }
                 }
@@ -2759,9 +2756,7 @@ impl Desktop {
                     );
                 } else if toggle.is_none() {
                     detached_keys::grid(ctx, shortcuts, &mut window_actions);
-                    if !blocked {
-                        detached_keys::edits(ctx, shortcuts, &mut window_actions);
-                    }
+                    detached_keys::edits(ctx, shortcuts, &mut window_actions);
                     if let Some(contents) = &contents {
                         palette_action = contents.show(
                             ctx,
