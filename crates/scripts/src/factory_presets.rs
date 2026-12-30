@@ -2,9 +2,12 @@
 // Preset tool contracts adapted from Nota DAW Team and contributors (2026).
 
 use ndms_session::preset::{
-    FactoryPreset, PresetPatch, PresetTag, PresetTarget, factory_catalog, read_address,
+    FactoryPreset, PresetPatch, PresetTag, PresetTarget, browser_factory_catalog, read_address,
 };
-use ndms_session::{BuiltinDeviceEdit, Command, DeviceKind, TrackId, TrackKind, TrackReservation};
+use ndms_session::{
+    BuiltinDeviceEdit, Command, DeviceKind, FactoryMosaicPreset, PreparedFactoryMosaicPreset,
+    TrackId, TrackKind, TrackReservation,
+};
 use serde_json::json;
 
 use crate::{
@@ -56,18 +59,31 @@ impl<'a> PresetRequest<'a> {
         })
     }
 
+    /// The Mosaic sound that this request applies, if its samples have to be rendered.
+    pub(crate) fn mosaic_sound(&self) -> Option<&'static FactoryMosaicPreset> {
+        let (Self::Append { id, .. } | Self::InPlace { id, .. }) = self else {
+            return None;
+        };
+        let name = id.strip_prefix("mosaic/")?;
+        ndms_session::factory_mosaic_presets()
+            .iter()
+            .find(|preset| preset.name == name && preset.program().is_some())
+    }
+
     pub(crate) fn stage(
         self,
         project: &mut ProjectView,
         arrangement: &mut Arrangement,
+        staged_programs: &mut usize,
         reserve: impl FnOnce() -> Option<u32>,
         user_patch: impl FnOnce(&str) -> Option<PresetPatch>,
     ) -> Result<StagedPreset, &'static str> {
         let in_place = matches!(self, Self::InPlace { .. });
+        let sound = self.mosaic_sound();
         let (preset, patch) = match self {
             Self::Append { id, .. } | Self::InPlace { id, .. } => {
                 let Some(preset) = (id.len() <= 128)
-                    .then(|| factory_catalog().iter().find(|preset| preset.id == id))
+                    .then(|| browser_factory_catalog().find(|preset| preset.id == id))
                     .flatten()
                 else {
                     return Ok(StagedPreset::Warning(UNKNOWN));
@@ -149,6 +165,10 @@ impl<'a> PresetRequest<'a> {
                 )
             }
         };
+        if let Some(program) = sound.and_then(FactoryMosaicPreset::program) {
+            crate::mosaic::count_program(staged_programs)?;
+            crate::mosaic::keep_program(project, track, program.text);
+        }
         let address = DeviceAddress::flat(track, patch.kind, index);
         if patch.kind == DeviceKind::Audio && patch.builtin_kind == 19 {
             // Validate Shutter's MIDI sidechain mode at each setter, as the session does.
@@ -190,7 +210,11 @@ impl<'a> PresetRequest<'a> {
         {
             sample.stage_loop(f64::from(value));
         }
-        Ok(StagedPreset::Applied { target, patch })
+        Ok(StagedPreset::Applied {
+            target,
+            patch,
+            sound,
+        })
     }
 }
 
@@ -199,6 +223,7 @@ pub(crate) enum StagedPreset {
     Applied {
         target: StagedTarget,
         patch: PresetPatch,
+        sound: Option<&'static FactoryMosaicPreset>,
     },
 }
 
@@ -221,9 +246,16 @@ impl StagedPreset {
         ids: &mut Vec<(u32, TrackId)>,
         reservation: Option<TrackReservation>,
         commands: &mut Vec<Command>,
+        prepare: impl FnOnce(
+            &'static FactoryMosaicPreset,
+        ) -> Result<PreparedFactoryMosaicPreset, ScriptError>,
     ) -> Result<(), ScriptError> {
-        let (target, patch) = match self {
-            Self::Applied { target, patch } => (target, patch),
+        let (target, patch, sound) = match self {
+            Self::Applied {
+                target,
+                patch,
+                sound,
+            } => (target, patch, sound),
             Self::Warning(warning) => return Err(ScriptError::Input(warning)),
         };
         let (target, tag) = match target {
@@ -268,6 +300,16 @@ impl StagedPreset {
                 Some((preset.id.clone(), preset.name().into())),
             ),
         };
+        if let Some(sound) = sound {
+            let PresetTarget::InPlace { track, .. } = target else {
+                return Err(ScriptError::Input("expected a Mosaic instrument"));
+            };
+            commands.push(Command::LoadFactoryMosaicPreset {
+                track,
+                chain: None,
+                preset: prepare(sound)?,
+            });
+        }
         commands.push(Command::ApplyDevicePreset { target, patch, tag });
         Ok(())
     }

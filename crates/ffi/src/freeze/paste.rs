@@ -231,9 +231,11 @@ impl Clip {
                 if length <= 0 {
                     return Ok(None);
                 }
-                clip["sourceOffsetFrames"] =
-                    json!(offset + if self.reversed { frames - last } else { first });
+                let kept = offset + if self.reversed { frames - last } else { first };
+                clip["sourceOffsetFrames"] = json!(kept);
                 clip["lengthFrames"] = json!(length);
+                let whole = (*offset, *frames as u64);
+                ndms_session::keep_marked_region(&mut clip, whole, (kept, length as u64));
             }
             Timing::Warp(warp) => {
                 let (start, end) = if self.reversed {

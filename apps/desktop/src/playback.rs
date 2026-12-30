@@ -515,11 +515,7 @@ impl DeviceMeters {
             return None;
         }
         let id = ndms_engine::EffectId {
-            node: if track == TrackId::MASTER {
-                ndms_engine::NodeId::Master
-            } else {
-                ndms_engine::NodeId::Track(session.track_index(track)?)
-            },
+            node: crate::devices_editor::node_id(session, track)?,
             slot: Some(slot),
         };
         Some((self.rate, self.effects.get(&id)?))
@@ -678,11 +674,7 @@ impl DeviceMeters {
         if self.graph != stamp(session) {
             return None;
         }
-        let node = if track == TrackId::MASTER {
-            ndms_engine::NodeId::Master
-        } else {
-            ndms_engine::NodeId::Track(session.track_index(track)?)
-        };
+        let node = crate::devices_editor::node_id(session, track)?;
         self.racks
             .iter()
             .find(|rack| rack.node == node && rack.address == address)

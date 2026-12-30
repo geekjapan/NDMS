@@ -6,15 +6,20 @@ use std::{
     sync::Mutex,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ndms_session::{
     Command, DeviceId, DeviceKind, PluginId, ProjectSession, TrackId, read_hosted_plugin_state,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::tools::{index, track_id};
 
-pub(crate) const MAX_STATE: usize = 32 * 1024;
-const STATE_RECEIPTS: usize = 16;
+/// The largest saved state that a local script can read and restore.
+pub(crate) const MAX_SCRIPT_STATE: usize = 32 * 1024;
+/// The longest Base64 text that one request can bring back.
+pub(crate) const MAX_STATE_TEXT: usize = 30_000_000 - 4096;
+const STATE_RECEIPTS: usize = 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApprovedPlugin {
@@ -136,11 +141,21 @@ impl ScriptPluginState {
     }
 }
 
+#[derive(PartialEq)]
 struct StateReceipt {
     device: DeviceId,
     plugin: PluginId,
-    base64: String,
-    bytes: Vec<u8>,
+    base64: [u8; 32],
+}
+
+impl StateReceipt {
+    fn new(device: DeviceId, plugin: PluginId, base64: &str) -> Self {
+        Self {
+            device,
+            plugin,
+            base64: Sha256::digest(base64).into(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -446,18 +461,17 @@ impl PluginPublication {
                 if bytes.is_empty() {
                     return Ok(json!(""));
                 }
+                if bytes.len().div_ceil(3) * 4 > MAX_STATE_TEXT {
+                    return Err("The saved plug-in state is too large to share".into());
+                }
                 let base64 = crate::protocol::encode_base64(&bytes);
+                let receipt = StateReceipt::new(device, plugin, &base64);
                 let mut receipts = self.receipts.lock().expect("plug-in state receipts");
-                receipts.retain(|old| old.device != device || old.base64 != base64);
+                receipts.retain(|old| *old != receipt);
                 if receipts.len() == STATE_RECEIPTS {
                     receipts.pop_front();
                 }
-                receipts.push_back(StateReceipt {
-                    device,
-                    plugin,
-                    base64: base64.clone(),
-                    bytes,
-                });
+                receipts.push_back(receipt);
                 Ok(json!(base64))
             }
             "set_plugin_state" => {
@@ -465,20 +479,18 @@ impl PluginPublication {
                 let (device, plugin, _) = self.target(address, session)?;
                 let base64 = args["base64State"]
                     .as_str()
-                    .filter(|value| value.len() <= MAX_STATE.div_ceil(3) * 4)
                     .ok_or("Invalid saved plug-in state")?;
-                let bytes = {
-                    let receipts = self.receipts.lock().expect("plug-in state receipts");
-                    receipts
-                        .iter()
-                        .find(|receipt| {
-                            receipt.device == device
-                                && receipt.plugin == plugin
-                                && receipt.base64 == base64
-                        })
-                        .map(|receipt| receipt.bytes.clone())
-                        .ok_or("Use a recently shared state from the same device")?
-                };
+                let shared = self
+                    .receipts
+                    .lock()
+                    .expect("plug-in state receipts")
+                    .contains(&StateReceipt::new(device, plugin, base64));
+                if !shared {
+                    return Err("Use a recently shared state from the same device".into());
+                }
+                let bytes = STANDARD
+                    .decode(base64)
+                    .map_err(|_| "Invalid saved plug-in state")?;
                 session
                     .set_plugin_state(session.stamp(), device, &bytes)
                     .map_err(|_| "The saved plug-in state could not be restored")?;

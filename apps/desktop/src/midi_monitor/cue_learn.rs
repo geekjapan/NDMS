@@ -4,7 +4,7 @@
 
 use super::card_learn::{self, OnScreen};
 use eframe::egui::{Context, Id, Response, Ui};
-use ndms_session::{Stamp, TrackId};
+use ndms_session::{ControllerTarget, Stamp, TrackId};
 use serde::{Deserialize, Serialize};
 
 const AVAILABLE: &str = "cue-midi-learn-available";
@@ -55,25 +55,42 @@ pub(super) fn prepare(ctx: &Context, stamp: Option<Stamp>) {
 }
 
 pub(crate) fn menu(response: &Response, track: Option<TrackId>) {
-    if let Some(stamp) = available(response) {
-        response.context_menu(|ui| cue_item(ui, track, stamp));
-    }
+    let target = track.map_or(ControllerTarget::CueLevel, ControllerTarget::Cue);
+    menu_or_target(response, target, |ui, stamp| cue_item(ui, track, stamp));
 }
 
 /// MainWindow.axaml.cs 219 to 221.
 pub(crate) fn transport_menu(ui: &Ui, response: &Response, button: Transport) {
     card_learn::control(ui, response, OnScreen::Transport(button));
-    if let Some(stamp) = available(response) {
-        response.context_menu(|ui| {
-            let label = format!("MIDI Learn {}", button.label());
-            learn_item(ui, &label, Target::Transport(button), stamp);
-        });
+    let target = match button {
+        Transport::Play => ControllerTarget::Play,
+        Transport::Stop => ControllerTarget::Stop,
+        Transport::Record => ControllerTarget::Record,
+    };
+    menu_or_target(response, target, |ui, stamp| {
+        let label = format!("MIDI Learn {}", button.label());
+        learn_item(ui, &label, Target::Transport(button), stamp);
+    });
+}
+
+/// MIDI Learn needs an input, and the Controller menu a recognized controller.
+fn menu_or_target(
+    response: &Response,
+    target: ControllerTarget,
+    learn: impl FnOnce(&mut Ui, Stamp),
+) {
+    match available(response) {
+        Some(stamp) => super::context_menu(response, |ui| {
+            learn(ui, stamp);
+            super::target_item(ui, target);
+        }),
+        None => super::target_menu(response, target),
     }
 }
 
 pub(crate) fn level_menu(response: &Response, field: Id) -> bool {
     let mut reset = false;
-    response.context_menu(|ui| {
+    super::context_menu(response, |ui| {
         if ui.button(crate::settings::loc("Type value…")).clicked() {
             ui.memory_mut(|memory| memory.request_focus(field));
             ui.close();
@@ -88,6 +105,7 @@ pub(crate) fn level_menu(response: &Response, field: Id) -> bool {
         if let Some(stamp) = available(response) {
             cue_item(ui, None, stamp);
         }
+        super::target_item(ui, ControllerTarget::CueLevel);
     });
     reset
 }

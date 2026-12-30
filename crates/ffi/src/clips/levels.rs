@@ -149,7 +149,8 @@ fn read(
             0 if retained => (0.0, 1.0, cap.min(2048), false, true),
             0 if warped => (played_start, played_end, cap.min(2048), reverse, true),
             0 => {
-                let Some((base, frames)) = region(clip, sample) else {
+                let Some((base, frames)) = region(clip, sample).filter(|region| region.1 >= 1.0)
+                else {
                     return 0;
                 };
                 let bins = cap.min(frames as i32);

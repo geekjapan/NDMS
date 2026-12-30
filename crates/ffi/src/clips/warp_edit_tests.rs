@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Expected numbers were printed by the engine built from Nota ea4778c2 for the same C ABI calls.
 
-use std::{f64::consts::TAU, ptr::null_mut};
+use std::{
+    f64::consts::TAU,
+    ptr::{null, null_mut},
+};
 
 use super::arrangement::{nota_clip_resize_audio, nota_clip_trim};
 use super::media::nota_clip_set_source_region;
@@ -12,6 +15,7 @@ use super::warp::{
     nota_clip_get_warp_markers, nota_clip_set_warp, nota_clip_set_warp_markers,
     nota_clip_set_warp_trim,
 };
+use crate::freeze::nota_track_paste_audio_frames;
 use crate::sections::nota_arrangement_insert_time;
 use crate::session::media::nota_session_add_audio_file;
 use crate::session::nota_session_slot_length;
@@ -127,6 +131,28 @@ fn authored_markers_return_with_the_region_they_were_placed_on() {
 }
 
 #[test]
+fn audio_pasted_over_an_unwarped_clip_leaves_its_markers_to_the_whole_region() {
+    let rig = pulse_clip();
+    rig.switch_warp(0, true);
+    rig.switch_warp(0, false);
+    let pcm = [[0.25_f32; 2]; 4_800];
+    let added = unsafe {
+        nota_track_paste_audio_frames(
+            rig.engine,
+            rig.track,
+            pcm.as_ptr().cast(),
+            pcm.len() as i64,
+            2.0,
+            null(),
+        )
+    };
+    assert_eq!(added, 2);
+    // The clip before it and the clip after it each play a part of what the markers were set on.
+    rig.markers_near(0, &[]);
+    rig.markers_near(1, &[]);
+}
+
+#[test]
 fn audio_without_a_pulse_warps_in_place_and_ends_inside_a_frame() {
     // Two seconds at the playhead's 90 BPM. The region starts a quarter frame late, so its
     // end marker is a quarter frame past the file, which plays as silence.
@@ -167,6 +193,39 @@ fn a_warped_trim_moves_the_region_under_the_same_window() {
         clips_near(&rig.clips(), &[[0.9, 5.0, 20_800.0, 70_400.0]]);
         rig.markers_near(0, &[[0.0, 0.0], [144_000.0, 5.0]]);
     }
+}
+
+#[test]
+fn a_trim_past_the_end_of_the_file_is_silent_and_comes_back() {
+    // trimClip, ClipArrangementOps.cpp:487-494, keeps the offset it was asked for.
+    let rig = pulse_clip();
+    let render = || {
+        let mut out = vec![[0.0_f32; 2]; 48_000];
+        assert_eq!(nota_transport_play(rig.engine), NotaResult::Ok);
+        for block in out.chunks_mut(512) {
+            let frames = block.len() as i32;
+            let block = block.as_mut_ptr().cast();
+            assert_eq!(
+                unsafe { nota_engine_render_offline_at(rig.engine, block, frames, 48_000.0) },
+                NotaResult::Ok
+            );
+        }
+        out.iter()
+            .fold(0.0_f32, |max, frame| max.max(frame[0].abs()))
+    };
+    rig.trim(0, 0.9, 2.2);
+    rig.trim(0, 9.5, 9.0);
+    clips_near(
+        &rig.clips(),
+        &[[9.5, -3.818_727_777_777_8, 211_472.834_530_579, 159_018.0]],
+    );
+    assert_eq!(nota_transport_seek(rig.engine, 9.4), NotaResult::Ok);
+    assert_eq!(render(), 0.0);
+    rig.trim(0, 2.0, 1.1);
+    let back = [2.0, 1.100_014_359_225_1, 55_428.312_116_034, 32_364.0];
+    clips_near(&rig.clips(), &[back]);
+    assert_eq!(nota_transport_seek(rig.engine, 2.0), NotaResult::Ok);
+    assert!(render() > 0.1);
 }
 
 #[test]

@@ -14,6 +14,9 @@ use crate::{
 
 const MAGIC: [u8; 4] = *b"NDP3";
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+/// Only a plug-in state may be larger than other messages. Its Base64 text is the largest part.
+const MAX_STATE_MESSAGE_BYTES: usize = PluginState::MAX_BYTES.div_ceil(3) * 4 + 1024;
+const STATE_MESSAGES: [&[u8]; 2] = [br#"{"op":"restore_state","#, br#"{"result":"state","#];
 pub const MAX_EDITOR_PREVIEW_BYTES: usize = 48 * 1024;
 pub const MAX_EVENTS: usize = 64;
 pub const MAX_MIDI_EVENTS: usize = 128;
@@ -255,19 +258,32 @@ pub fn read<T: DeserializeOwned>(reader: &mut impl Read) -> Result<Option<T>, Pl
         return Err(PluginError::Protocol("unsupported wire header"));
     }
     let len = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
-    if len > MAX_MESSAGE_BYTES {
+    let mut bytes = vec![0; len.min(MAX_MESSAGE_BYTES)];
+    if len > MAX_STATE_MESSAGE_BYTES {
         return Err(PluginError::Protocol("message too large"));
     }
-    let mut bytes = vec![0; len];
     reader.read_exact(&mut bytes)?;
+    check_size(len, &bytes)?;
+    // Grow with the bytes that arrive rather than with the size that the peer claims.
+    let rest = len - bytes.len();
+    if reader.take(rest as u64).read_to_end(&mut bytes)? < rest {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
     Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn check_size(len: usize, start: &[u8]) -> Result<(), PluginError> {
+    let state = || STATE_MESSAGES.iter().any(|name| start.starts_with(name));
+    if len <= MAX_MESSAGE_BYTES || len <= MAX_STATE_MESSAGE_BYTES && state() {
+        Ok(())
+    } else {
+        Err(PluginError::Protocol("message too large"))
+    }
 }
 
 pub fn write(writer: &mut impl Write, message: &impl Serialize) -> Result<(), PluginError> {
     let bytes = serde_json::to_vec(message)?;
-    if bytes.len() > MAX_MESSAGE_BYTES {
-        return Err(PluginError::Protocol("message too large"));
-    }
+    check_size(bytes.len(), &bytes)?;
     writer.write_all(&MAGIC)?;
     writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
     writer.write_all(&bytes)?;
@@ -317,6 +333,47 @@ mod tests {
             panic!("wrong reply");
         };
         assert_eq!(decoded, preview);
+    }
+
+    #[test]
+    fn f2252_only_plugin_states_may_exceed_the_message_size() {
+        let id = PluginId::Vst2(42);
+        let bytes: Vec<u8> = (0..1_000_000u32).map(|i| ((i * 31) >> 3) as u8).collect();
+        let state = PluginState::from_bytes(id, bytes.clone()).unwrap();
+        let mut frame = Vec::new();
+        write(&mut frame, &Request::RestoreState(state.clone())).unwrap();
+        let Some(Request::RestoreState(sent)) = read(&mut frame.as_slice()).unwrap() else {
+            panic!("wrong request");
+        };
+        assert_eq!(sent.as_bytes(), bytes);
+        frame.clear();
+        write(&mut frame, &Reply::State(state)).unwrap();
+        let Some(Reply::State(saved)) = read(&mut frame.as_slice()).unwrap() else {
+            panic!("wrong reply");
+        };
+        assert_eq!((saved.plugin_id(), saved.as_bytes()), (id, &bytes[..]));
+        assert!(read::<Reply>(&mut &frame[..frame.len() - 1]).is_err());
+
+        // A small state keeps the list that older workers read.
+        let small = Request::RestoreState(PluginState::from_bytes(id, vec![1, 2]).unwrap());
+        let text = r#"{"op":"restore_state","args":{"id":"vst2:0000002a","bytes":[1,2]}}"#;
+        assert_eq!(serde_json::to_string(&small).unwrap(), text);
+
+        let long = Reply::Error("a".repeat(MAX_MESSAGE_BYTES));
+        assert!(write(&mut Vec::new(), &long).is_err());
+        let long = serde_json::to_vec(&long).unwrap();
+        for (len, body) in [
+            (long.len(), &long[..]),
+            (MAX_STATE_MESSAGE_BYTES + 1, &frame[8..]),
+        ] {
+            let mut frame = Vec::from(&MAGIC[..]);
+            frame.extend((len as u32).to_le_bytes());
+            frame.extend(body);
+            assert!(matches!(
+                read::<Reply>(&mut frame.as_slice()),
+                Err(PluginError::Protocol("message too large"))
+            ));
+        }
     }
 
     #[test]

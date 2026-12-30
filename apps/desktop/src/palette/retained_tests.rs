@@ -484,6 +484,99 @@ fn tool_keyboard_shortcuts_run_defaults_and_revalidate_approval() {
     assert!(!app.session().can_undo());
 }
 
+/// Starts a take with the reading tool on the first chord and the editing tool on the second.
+fn record_with_tool_keys(
+    app: &mut PaletteFixture,
+    recovery: &std::path::Path,
+) -> [egui::KeyboardShortcut; 2] {
+    use crate::record::RecordingAction;
+    use ndms_session::Command;
+
+    app.retain(1);
+    app.inspect(0);
+    let chord = |key| egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
+    let (read, change) = (chord(egui::Key::K), chord(egui::Key::F9));
+    for (tool, key) in app
+        .desktop
+        .scripts
+        .keyboard_tools(&app.desktop.workspace.as_ref().unwrap().session)
+        .into_iter()
+        .map(|tool| (tool.stable_id.unwrap(), tool.declaration.can))
+        .map(|(id, can)| {
+            (
+                id,
+                if can == ToolAccess::Read {
+                    read
+                } else {
+                    change
+                },
+            )
+        })
+    {
+        app.desktop
+            .settings
+            .current
+            .set_test_tool_shortcut(tool, key);
+    }
+
+    app.desktop.recording.use_test_recording_input(recovery);
+    let session = app.session();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(session.stamp(), &[Command::SetArmed { track, value: true }])
+        .unwrap();
+    let workspace = app.desktop.workspace.as_mut().unwrap();
+    app.desktop
+        .playback
+        .connect_recording_test_clock(&workspace.session);
+    workspace.refresh();
+    app.desktop
+        .dispatch(Action::Recording(RecordingAction::Start), &app.ctx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !app.desktop.recording.can_retry_take() {
+        app.desktop.recording_tick(&app.ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    [read, change]
+}
+
+/// Nota runs a tool's key while it records (MainWindow.Input.cs 399-415). A tool that edits the
+/// song waits for the take, as every other edit does here.
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn tool_keyboard_shortcuts_run_a_reading_tool_during_a_take() {
+    let mut app = PaletteFixture::new();
+    let recovery = tempfile::tempdir().unwrap();
+    let [read, change] = record_with_tool_keys(&mut app, recovery.path());
+    let before = app.session().stamp();
+
+    let actions = shortcut_actions(&app, read, false);
+    assert_eq!(actions.len(), 1);
+    app.apply(actions);
+    let Some(Ok(run)) = &app.desktop.scripts.feedback else {
+        panic!("the reading tool did not run");
+    };
+    assert_eq!(run.outcome.result, json!(120));
+    let notice = app.desktop.notice.take().unwrap();
+    assert!(
+        !notice.error && notice.message.contains(READ),
+        "{}",
+        notice.message
+    );
+
+    let actions = shortcut_actions(&app, change, false);
+    assert_eq!(actions.len(), 1);
+    app.desktop
+        .dispatch(actions.into_iter().next().unwrap(), &app.ctx);
+    assert!(app.desktop.scripts.pending.is_none());
+    let notice = app.desktop.notice.take().unwrap();
+    assert_eq!(notice.message, crate::FINISH_RECORDING);
+
+    assert_eq!(app.session().stamp(), before);
+    assert!(app.desktop.recording.capturing());
+}
+
 #[test]
 fn tool_keyboard_shortcuts_require_one_stable_bundle_id() {
     let app = PaletteFixture::new();

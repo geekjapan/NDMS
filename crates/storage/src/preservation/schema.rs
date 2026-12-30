@@ -226,7 +226,7 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             "clipSourceId" | "sample" | "name" | "active" | "startBeat" | "sourceOffsetFrames"
             | "lengthFrames" | "gain" | "pitchSemitones" | "warpEnabled" | "warpMode"
             | "warpBeats" | "warpPlayStart" | "warpPlayEnd" | "reversed" | "takeId"
-            | "joinedEdges" | "source" => Leaf,
+            | "joinedEdges" | "source" | "warpMarkedRegion" => Leaf,
             "loopTiming" => Object("AudioLoopTimingDto"),
             "loop" => Object("ArrangementClipLoopDto"),
             "warpMarkers" => Array("WarpMarkerDto"),
