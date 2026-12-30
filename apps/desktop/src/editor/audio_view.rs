@@ -763,7 +763,10 @@ pub(crate) fn adsr_interaction(
         response.interact_pointer_pos().or(response.hover_pos())
     };
     result.hot = pointer.and_then(|pos| frame.hit(pos, a, alt, double));
-    if let Some(hot) = result.hot.filter(|_| double) {
+    if let Some(hot) = result
+        .hot
+        .filter(|hot| double && !(alt && !matches!(hot, Handle::Bend(_))))
+    {
         let next = hot.reset(a);
         result.preview = next;
         result.commit = (next != authored).then_some(next);
