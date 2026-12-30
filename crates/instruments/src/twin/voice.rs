@@ -890,6 +890,13 @@ impl Voice {
         self.pan_ramp[1].target(angle.sin(), snap);
     }
 
+    /// Silence a voice that has faded out.
+    pub fn end(&mut self) {
+        self.active = false;
+        self.gate = false;
+        self.envs = std::array::from_fn(|_| Env::default());
+    }
+
     pub fn tick(
         &mut self,
         frame: VoiceFrame,

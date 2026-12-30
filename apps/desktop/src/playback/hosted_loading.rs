@@ -2504,7 +2504,7 @@ pub(super) mod tests {
             policy: StreamingPolicy::Memory,
             warps: Default::default(),
             lookahead: None,
-            render_workers: None,
+            render_threads: Default::default(),
         };
         let mut pending_senders = Vec::new();
         for binding in inserts {

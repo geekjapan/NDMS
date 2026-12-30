@@ -321,7 +321,7 @@ pub struct HostedPlan {
     policy: StreamingPolicy,
     warps: WarpStore,
     lookahead: Option<HybridCounters>,
-    render_workers: Option<usize>,
+    render_threads: ndms_engine::RenderThreads,
 }
 
 struct LiveHostedPlan {
@@ -988,7 +988,7 @@ pub struct Playback {
     silent_clips: Vec<String>,
     disk_observer: Option<StreamingObserver>,
     lookahead: Option<HybridCounters>,
-    render_workers: Option<usize>,
+    render_threads: ndms_engine::RenderThreads,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
     track_peaks: Option<(GraphStamp, crate::studio::RoutingMeters)>,
     remote_levels: Vec<[f32; 2]>,
@@ -2010,9 +2010,9 @@ impl Playback {
 
     pub fn set_render_workers(&mut self, limit: Option<usize>, lookahead: bool) {
         let enabled = lookahead && limit != Some(0);
-        if limit != self.render_workers || enabled != self.lookahead.is_some() {
+        if limit != self.render_threads.count() || enabled != self.lookahead.is_some() {
             self.disconnect_output();
-            self.render_workers = limit;
+            self.render_threads = ndms_engine::RenderThreads::new(limit);
             self.lookahead = enabled.then(HybridCounters::default);
         }
     }
@@ -2107,7 +2107,7 @@ impl Playback {
             policy: self.streaming,
             warps: self.warps.clone(),
             lookahead: self.lookahead.clone(),
-            render_workers: self.render_workers,
+            render_threads: self.render_threads.clone(),
         })
     }
 
@@ -2265,8 +2265,9 @@ impl Playback {
             let silent_clips = renderer.silent_clips().to_vec();
             renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
             renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
-            let observer =
-                renderer.enable_device_workers(document.as_ref(), 0, None, plan.render_workers)?;
+            renderer.use_render_threads(&plan.render_threads);
+            let limit = plan.render_threads.count();
+            let observer = renderer.enable_device_workers(document.as_ref(), 0, None, limit)?;
             let device_meters = DeviceMeters::observe(&mut renderer, target)?;
             let peaks = crate::studio::RoutingMeters::observe(&mut renderer, session);
             let meters = renderer.observe_mixer_levels()?;
@@ -4815,18 +4816,17 @@ impl Playback {
         }
         if let Some((stamp, observer)) = &self.hybrid_observer
             && let Some(snapshot) = self.snapshot.filter(|snapshot| snapshot.stamp == *stamp)
-            && observer.insert_capacity() > 0
+            && observer.track_capacity() > 0
         {
             ui.label(format!(
-                "Render workers · {} / {} selected · {} inserts · {} dry fallbacks · {} failures",
+                "Render workers · {} / {} selected · {} tracks · {} failures",
                 if snapshot.playing {
-                    observer.insert_helpers()
+                    observer.track_helpers()
                 } else {
                     0
                 },
-                observer.insert_capacity(),
-                observer.callback_worker_inserts(),
-                observer.late_inserts(),
+                observer.track_capacity(),
+                observer.callback_worker_tracks(),
                 observer.failed_workers()
             ));
         }
@@ -4965,7 +4965,7 @@ fn prepare_graph_document(
         .spawn(move || {
             let stream = plan.plan.streams_wav();
             let lookahead = (!stream).then(|| plan.plan.lookahead.clone()).flatten();
-            let limit = plan.plan.render_workers;
+            let threads = plan.plan.render_threads.clone();
             #[cfg(any(
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -5001,9 +5001,10 @@ fn prepare_graph_document(
                         .preload_streaming_at(frame)
                         .map_err(|e| e.to_string())?;
                 }
+                graph.renderer.use_render_threads(&threads);
                 let observer = graph
                     .renderer
-                    .enable_device_workers(&document, frame, lookahead, limit)
+                    .enable_device_workers(&document, frame, lookahead, threads.count())
                     .map_err(|e| e.to_string())?;
                 Ok((graph, observer))
             });
@@ -5716,8 +5717,20 @@ fn lookahead_buffers_only_eligible_clips_and_keeps_the_serial_mix()
         graph.renderer.process(&mut frames);
         frames
     };
+    // RenderGraphWaves.cpp:74-83 and 212-240. Two independent tracks share the render
+    // threads in every mode. Without the look-ahead none of them is cached.
+    let all_live = |observer: Option<HybridObserver>| {
+        observer.is_none_or(|observer| {
+            let stats = observer.stats(true);
+            (
+                stats.anticipative_tracks,
+                stats.live_tracks,
+                stats.cache_hits,
+            ) == (0, 2, 0)
+        })
+    };
     let (serial, off) = prepare(&playback)?;
-    assert!(off.is_none());
+    assert!(all_live(off));
     let expected = render(serial);
     assert!(expected[17][0] > 0.0);
     playback.set_render_workers(None, true);
@@ -5738,10 +5751,10 @@ fn lookahead_buffers_only_eligible_clips_and_keeps_the_serial_mix()
     assert!(!observer.stats(true).active);
     playback.set_streaming(true);
     let (_, disk) = prepare(&playback)?;
-    assert!(disk.is_none());
+    assert!(all_live(disk));
     playback.set_streaming(false);
     playback.set_render_workers(None, false);
-    assert!(prepare(&playback)?.1.is_none());
+    assert!(all_live(prepare(&playback)?.1));
     Ok(())
 }
 
@@ -5790,7 +5803,7 @@ fn render_workers_follow_graph_edits_with_lookahead_disabled()
             assert_eq!(pcm, expected);
             assert_eq!(observer.is_some(), limit > 0, "limit {limit}");
             if let Some(observer) = observer {
-                assert_eq!(observer.insert_capacity(), 1);
+                assert_eq!(observer.track_capacity(), 1);
                 assert_eq!(observer.stats(true).anticipative_tracks, 0);
                 assert_eq!(observer.stats(true).cache_hits, 0);
             }

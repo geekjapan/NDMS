@@ -9,6 +9,7 @@ mod grain;
 pub mod grouping;
 mod hosted;
 mod instrument;
+mod lanes;
 pub mod links;
 mod loading_midi;
 mod midi;

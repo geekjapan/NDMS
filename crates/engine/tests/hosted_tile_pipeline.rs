@@ -407,7 +407,7 @@ fn independent_hosted_workers_and_clip_lookahead_share_the_device_graph() {
         .enable_device_workers(&document, 0, Some(Default::default()), Some(2))
         .unwrap()
         .expect("hosted processing can coexist with arrangement clip workers");
-    assert_eq!(observer.insert_capacity(), 1);
+    assert_eq!(observer.track_capacity(), 1);
     assert_eq!(renderer.main_latency(), 64 + INTRINSIC);
     assert_eq!(
         renderer.hosted_telemetry().minimum_pipeline_frames,

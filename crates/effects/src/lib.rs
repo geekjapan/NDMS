@@ -780,7 +780,8 @@ impl Effect {
         };
     }
 
-    fn has_pending_action(&self) -> bool {
+    /// Whether an editor action waits for the next render.
+    pub fn has_pending_action(&self) -> bool {
         self.actions.as_ref().is_some_and(ActionQueue::is_pending)
     }
 
@@ -984,8 +985,8 @@ impl Effect {
         self.queue_actions(action::effect_filter)
     }
 
-    /// Like `enable_actions`, with every card action. A queued insert stays off the worker
-    /// lanes, so track inserts take their remaining actions as graph commands instead.
+    /// Like `enable_actions`, with every card action. Track inserts take their remaining
+    /// actions as graph commands instead.
     pub fn enable_nested_actions(&mut self) -> Option<ActionSender> {
         self.queue_actions(action::nested_filter)
     }
