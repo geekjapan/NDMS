@@ -3,10 +3,13 @@
 use std::borrow::Cow;
 
 use ndms_project::ProjectDocument;
-use ndms_session::Stamp;
 use serde_json::Value;
 
 use super::Playback;
+
+/// How much of an internal bus waits for a window that hangs. Nota ea4778c2 queues 2^17 frames,
+/// 2.7 s at 48 kHz (model/EngineTypes.h 102). Later frames are lost and read as silence.
+const BUS_QUEUE_FRAMES: usize = 1 << 17;
 
 #[derive(Clone)]
 pub(crate) struct SlotCountIn {
@@ -38,25 +41,12 @@ pub(crate) struct ArrangementRolling {
     stamp: ndms_realtime::GraphStamp,
 }
 
-fn graph_stamp(
-    Stamp {
-        generation,
-        revision,
-    }: Stamp,
-) -> ndms_realtime::GraphStamp {
-    ndms_realtime::GraphStamp {
-        generation,
-        revision,
-    }
-}
-
 impl ArrangementRolling {
     /// Whether the song returns to where the last take began.
     pub(crate) fn is_retake(&self) -> bool {
         self.retake_frame.is_some()
     }
 }
-
 impl ArrangementCountIn {
     pub(crate) fn count_in(&self) -> &ndms_realtime::CountInClock {
         &self.count.clock
@@ -277,9 +267,51 @@ impl Playback {
             return Err("Wait for playback to stop before recording an internal bus.".into());
         }
         let capture = control
-            .start_bus_capture(stamp, node, 32_768)
+            .start_bus_capture(stamp, node, BUS_QUEUE_FRAMES)
             .map_err(|error| error.to_string())?;
         Ok((output.sample_rate(), capture))
+    }
+
+    /// Bind an internal bus tap for a Session slot take, either from stop or while playing
+    /// (Nota ea4778c2 recording/EngineRecording.cpp 467).
+    pub(crate) fn prepare_slot_bus(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        node: ndms_engine::NodeId,
+        rolling: Option<ndms_io::RecordingClock>,
+    ) -> Result<(u32, ndms_realtime::BusCapture), String> {
+        let stamp = super::stamp(session);
+        if self.preparing || self.graph_target != Some(stamp) {
+            return Err(
+                "Connect the audio output and wait for the current project to load.".into(),
+            );
+        }
+        let output = self
+            .output
+            .as_mut()
+            .filter(|output| !output.status().needs_reconnect)
+            .ok_or("Connect the audio output before recording an internal bus.")?;
+        let rate = output.sample_rate();
+        let current = output.control().snapshot();
+        if current.stamp != stamp || current.closed || current.faulted || current.render_faulted {
+            return Err("The current project is not ready on the audio output.".into());
+        }
+        let capture = if let Some(clock) = rolling {
+            output
+                .arm_rolling_take(stamp, Some((node, BUS_QUEUE_FRAMES)), clock, None, false)
+                .map_err(|error| error.to_string())?
+                .bus
+                .expect("requested a slot bus")
+        } else {
+            if current.playing {
+                return Err("Wait for playback to stop before recording an internal bus.".into());
+            }
+            output
+                .control()
+                .start_bus_capture(stamp, node, BUS_QUEUE_FRAMES)
+                .map_err(|error| error.to_string())?
+        };
+        Ok((rate, capture))
     }
 
     pub(crate) fn plan_arrangement_rolling(
@@ -326,7 +358,7 @@ impl Playback {
             .ok_or("The playback recording clock is unavailable.")?
             .arm_rolling_take(
                 plan.stamp,
-                bus.map(|node| (node, 32_768)),
+                bus.map(|node| (node, BUS_QUEUE_FRAMES)),
                 plan.clock.clone(),
                 plan.retake_frame,
                 follow_session,
@@ -338,30 +370,61 @@ impl Playback {
     }
 
     /// Whether the callback reports playback, or `None` once this take's transport is gone.
-    /// `take` is the project revision that the take belongs to. A take that has `followed` a
-    /// tempo edit plays on through the older graphs until that revision is ready.
+    /// `take` is the newest project revision that the take belongs to. A take that has `followed`
+    /// an edit plays on through the older graphs until that revision is ready.
     pub(crate) fn arrangement_rolling_playing(
         &mut self,
         plan: &ArrangementRolling,
-        take: Stamp,
+        take: ndms_session::Stamp,
         followed: bool,
     ) -> Option<bool> {
-        let snapshot = self.take_snapshot(plan.stamp, take, followed)?;
+        let snapshot = self.arrangement_take_snapshot(plan.stamp, take, followed)?;
         self.playing.then_some(snapshot.playing)
     }
 
-    fn take_snapshot(
+    /// The callback state while it plays a graph of the take that started on `first`.
+    fn arrangement_take_snapshot(
         &mut self,
-        armed: ndms_realtime::GraphStamp,
-        take: Stamp,
+        first: ndms_realtime::GraphStamp,
+        ndms_session::Stamp {
+            generation,
+            revision,
+        }: ndms_session::Stamp,
         followed: bool,
     ) -> Option<ndms_realtime::Snapshot> {
-        let take = graph_stamp(take);
+        let take = ndms_realtime::GraphStamp {
+            generation,
+            revision,
+        };
         if followed {
-            self.take_clock(armed.revision, take)
+            self.take_clock(first.revision, take)
         } else {
             self.arrangement_count_in_snapshot(take)
         }
+    }
+
+    /// Carry the running take through every graph published from now on, starting from the graph
+    /// of this project.
+    pub(crate) fn follow_take(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        bus: Option<ndms_engine::NodeId>,
+    ) {
+        self.carrying_take = true;
+        self.take_source = match bus {
+            Some(ndms_engine::NodeId::Track(track)) => session.track_id(track),
+            _ => None,
+        };
+    }
+
+    /// Let the next publication end the running take.
+    pub(crate) fn leave_take(&mut self) {
+        self.carrying_take = false;
+    }
+
+    /// Whether hosted plug-ins sound in the playing graph. An edit starts them again.
+    pub(crate) fn plays_hosted_plugins(&self) -> bool {
+        !self.hosted_workers.is_empty()
     }
 
     pub(crate) fn finish_arrangement_rolling(&mut self) {
@@ -420,17 +483,15 @@ impl Playback {
             ndms_engine::Renderer::prepare_with_custom(&doc, rate, custom.programs()).unwrap();
         renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
         renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
-        self.mixer_reader = Some((
-            super::stamp(session),
-            renderer.observe_mixer_levels().unwrap(),
-        ));
+        let stamp = super::stamp(session);
+        self.mixer_reader = Some((stamp, renderer.observe_mixer_levels().unwrap()));
         self.track_peaks = Some((
-            super::stamp(session),
+            stamp,
             crate::studio::RoutingMeters::observe(&mut renderer, session),
         ));
-        self.device_meters =
-            super::DeviceMeters::observe(&mut renderer, super::stamp(session)).unwrap();
-        self.unpublished_non_routing_edit = None;
+        self.device_meters = super::DeviceMeters::observe(&mut renderer, stamp).unwrap();
+        self.published = Some(super::GraphSource::new(session, doc).into());
+        self.unpublished_edit = None;
         renderer
     }
 
@@ -440,9 +501,18 @@ impl Playback {
         &mut self,
         session: &ndms_session::ProjectSession,
     ) -> ndms_io::StepClock {
+        self.connect_stepped_test_clock_at(session, 48_000)
+    }
+
+    /// The same clock prepared at `rate` Hz.
+    #[cfg(test)]
+    pub(crate) fn connect_stepped_test_clock_at(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        rate: u32,
+    ) -> ndms_io::StepClock {
         let stamp = super::stamp(session);
-        let mut renderer = self.test_clock_renderer(session, 48_000);
-        self.device_meters = super::DeviceMeters::observe(&mut renderer, stamp).unwrap();
+        let renderer = self.test_clock_renderer(session, rate);
         let (output, clock) = ndms_io::Output::open_stepped(renderer, stamp);
         self.output = Some(output);
         self.graph_target = Some(stamp);
@@ -518,6 +588,7 @@ impl Playback {
                     pending: None,
                     position_millibeats: None,
                     frame: 0,
+                    current: true,
                 },
             );
         }
@@ -611,11 +682,11 @@ impl Playback {
     pub(crate) fn arrangement_count_in_playing(
         &mut self,
         plan: &ArrangementCountIn,
-        take: Stamp,
+        take: ndms_session::Stamp,
         followed: bool,
     ) -> Option<bool> {
         let pending = self.slot_count_pending();
-        let snapshot = self.take_snapshot(plan.stamp, take, followed)?;
+        let snapshot = self.arrangement_take_snapshot(plan.stamp, take, followed)?;
         if pending {
             return Some(false);
         }
@@ -694,6 +765,7 @@ impl Playback {
     }
 
     /// The clock of a take that continues from revision `first` while `expected` is prepared.
+    /// The outgoing graph keeps playing if that preparation fails.
     pub(super) fn take_clock(
         &mut self,
         first: u64,
@@ -701,8 +773,9 @@ impl Playback {
     ) -> Option<ndms_realtime::Snapshot> {
         let output = self.output.as_mut()?;
         let clock = output.control().snapshot();
-        (self.graph_target == Some(expected)
-            && clock.stamp.generation == expected.generation
+        (self.graph_target.is_some_and(|target| {
+            target.generation == expected.generation && target.revision <= expected.revision
+        }) && clock.stamp.generation == expected.generation
             && (first..=expected.revision).contains(&clock.stamp.revision)
             && !clock.closed
             && !clock.faulted
@@ -713,7 +786,6 @@ impl Playback {
 
     pub(crate) fn hold_slot_recording_transport(&mut self) {
         self.transport_changed();
-        self.slot_recording_started_transport = true;
     }
 
     pub(crate) fn slot_count_pending(&mut self) -> bool {
@@ -756,7 +828,6 @@ impl Playback {
         self.count_in = Some(count_in);
         self.external_midi.playing(true);
         self.transport_changed();
-        self.slot_recording_started_transport = true;
         self.playing = true;
         self.error = None;
         Ok(())
@@ -952,7 +1023,7 @@ mod tests {
                 Vec::new(),
                 GraphDestination::Publish {
                     beat: 0.0,
-                    change: GraphChange::Replace,
+                    change: GraphChange::Edit,
                 },
             )
             .unwrap();
@@ -1026,6 +1097,7 @@ mod tests {
                 pending: None,
                 position_millibeats: None,
                 frame: 0,
+                current: true,
             },
         );
         let boundary = p

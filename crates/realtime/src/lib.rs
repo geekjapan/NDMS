@@ -28,7 +28,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 pub use ndms_engine::SessionMeter;
 #[cfg(unix)]
 use ndms_engine::workgroup::AudioUnitWorkgroups;
-use ndms_engine::{HardwareMonitorRoute, MIX_FRAMES, MonitorSource, NodeId, Renderer, SceneError};
+use ndms_engine::{
+    GraphMap, HardwareMonitorRoute, MIX_FRAMES, MonitorSource, NodeId, Renderer, SceneError,
+    TrackMap,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
@@ -343,15 +346,23 @@ struct Graph {
     position: GraphPosition,
     listener_applied: Option<Arc<AtomicBool>>,
     hosted_attach: Option<Arc<AttachClaim>>,
-    external_routes_from: Option<GraphStamp>,
-    notes_from: Option<GraphStamp>,
+    /// The first graph whose live input still belongs to this one.
+    continued_from: Option<GraphStamp>,
+    layouts: Vec<live_midi::Layout>,
     previews: Arc<mix::Previews>,
     effect_previews: Arc<effect_preview::Previews>,
+    // The new index of every outgoing track, when the running take continues here.
+    take_tracks: Option<TrackMap>,
+    // The track that a running take records, if it exists in this graph.
+    take_source: Option<usize>,
+    // What this graph takes over from the one published before it.
+    edit: Option<GraphMap>,
 }
 
 #[derive(Clone, Copy)]
 enum GraphPosition {
     Sample,
+    Edit,
     Beat,
     Tempo,
     ListenerTempo,
@@ -360,13 +371,6 @@ enum GraphPosition {
         source_renderer: GraphStamp,
         effect: ndms_engine::EffectId,
     },
-    Session,
-    SessionSlotLength((usize, usize)),
-    Routing,
-    ExternalRoutes,
-    Sound(Option<usize>),
-    MidiNotes,
-    InstrumentParameter(ndms_engine::InstrumentParameterEdit),
 }
 
 impl Graph {
@@ -499,9 +503,8 @@ impl Snapshot {
             | (u64::from(self.hosted_callback_exceeds_pipeline) << 7)
             | (u64::from(self.session_available) << 8)
             | (u64::from(self.scene_readiness.is_ok()) << 9)
-            | (u64::from(self.scene_readiness == Err(SceneError::IncompatibleClock)) << 10)
-            | (u64::from(self.session_slots_active) << 11)
-            | (u64::from(self.arrangement_active) << 12)
+            | (u64::from(self.session_slots_active) << 10)
+            | (u64::from(self.arrangement_active) << 11)
             | packed_meter;
         [
             self.stamp.generation,
@@ -570,12 +573,10 @@ impl Snapshot {
         self.session_audio_available = flags & 64 != 0;
         self.hosted_callback_exceeds_pipeline = flags & 128 != 0;
         self.session_available = flags & 256 != 0;
-        self.session_slots_active = flags & 2048 != 0;
-        self.arrangement_active = flags & 4096 != 0;
+        self.session_slots_active = flags & 1024 != 0;
+        self.arrangement_active = flags & 2048 != 0;
         self.scene_readiness = if flags & 512 != 0 {
             Ok(())
-        } else if flags & 1024 != 0 {
-            Err(SceneError::IncompatibleClock)
         } else {
             Err(SceneError::Unavailable)
         };
@@ -653,6 +654,8 @@ struct Intent {
     stamp: GraphStamp,
     // Presentation changes advance the document revision without replacing the renderer.
     render_revision: u64,
+    // Every graph published after this one continues a take that started on it.
+    take_revision: u64,
     seek_version: u64,
     stop_version: u64,
     count_in_version: u64,
@@ -675,7 +678,13 @@ impl Intent {
             && (self.render_revision..=self.stamp.revision).contains(&stamp.revision)
     }
 
-    fn words(self) -> [u64; 9] {
+    /// Whether a take armed on this renderer still belongs to the newest publication.
+    fn keeps_take(&self, stamp: GraphStamp) -> bool {
+        self.stamp.generation == stamp.generation
+            && (self.take_revision..=self.render_revision).contains(&stamp.revision)
+    }
+
+    fn words(self) -> [u64; 10] {
         let (position, by_beat) = match self.position {
             SeekPosition::Frame(frame) => (frame, false),
             SeekPosition::Beat(beat) => (beat.to_bits(), true),
@@ -684,6 +693,7 @@ impl Intent {
             self.stamp.generation,
             self.stamp.revision,
             self.render_revision,
+            self.take_revision,
             self.seek_version,
             self.stop_version,
             self.count_in_version,
@@ -700,13 +710,14 @@ impl Intent {
             generation,
             revision,
             render_revision,
+            take_revision,
             seek_version,
             stop_version,
             count_in_version,
             count_in_frames,
             position,
             flags,
-        ]: [u64; 9],
+        ]: [u64; 10],
     ) -> Self {
         Self {
             stamp: GraphStamp {
@@ -714,6 +725,7 @@ impl Intent {
                 revision,
             },
             render_revision,
+            take_revision,
             seek_version,
             stop_version,
             count_in_version,
@@ -731,7 +743,7 @@ impl Intent {
 
 struct Shared {
     workgroup: ndms_engine::workgroup::DeviceWorkgroup,
-    intent: Mailbox<9>,
+    intent: Mailbox<10>,
     snapshot: Mailbox<20>,
     scene_clock: Mailbox<5>,
     control_alive: AtomicBool,
@@ -767,10 +779,13 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         position: GraphPosition::Sample,
         listener_applied: None,
         hosted_attach: None,
-        external_routes_from: None,
-        notes_from: None,
+        continued_from: None,
         previews,
         effect_previews,
+        take_tracks: None,
+        take_source: None,
+        edit: None,
+        layouts: Vec::new(),
     };
     let snapshot = graph.snapshot([0.0; 2], false, false, 0);
     let (session_control, session_audio) = session::connect();
@@ -780,6 +795,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     let intent = Intent {
         stamp,
         render_revision: stamp.revision,
+        take_revision: stamp.revision,
         seek_version: 0,
         stop_version: 0,
         count_in_version: 0,
@@ -820,6 +836,10 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             hosted_attach: None,
             pending_hosted_attach: None,
             listener_applied: None,
+            take_tracks: None,
+            take_source: None,
+            edit: None,
+            layouts: Vec::new(),
             rejected: 0,
             sample_rate: snapshot.sample_rate,
             cached: Cell::new(snapshot),
@@ -877,6 +897,12 @@ pub struct Control {
     hosted_attach: Option<Arc<()>>,
     pending_hosted_attach: Option<PendingHostedAttach>,
     listener_applied: Option<Arc<AtomicBool>>,
+    // The track order that the next publication gives a running take.
+    take_tracks: Option<(GraphStamp, TrackMap)>,
+    take_source: Option<(GraphStamp, usize)>,
+    edit: Option<GraphMap>,
+    // The track orders of the graphs before the current one.
+    layouts: Vec<live_midi::Layout>,
     rejected: u64,
     sample_rate: f64,
     cached: Cell<Snapshot>,
@@ -1048,10 +1074,47 @@ impl Control {
         self.midi_preview.rejected()
     }
 
+    /// Keep the running take through the next publication, which must have this stamp.
+    /// `tracks` starts from the graph published before it.
+    pub fn carry_take(&mut self, stamp: GraphStamp, tracks: TrackMap) {
+        self.take_tracks = Some((stamp, tracks));
+    }
+
+    /// The index of the track that the running take records, in the publication with this stamp.
+    /// It lets a take continue on a source that was deleted and then restored.
+    pub fn set_take_source(&mut self, stamp: GraphStamp, track: usize) {
+        self.take_source = Some((stamp, track));
+    }
+
     /// Queue a prepared graph. A new generation resets the transport. Rejected graphs are
     /// dropped here, and the caller can retry the same stamp with a newly prepared renderer.
     pub fn publish(&mut self, stamp: GraphStamp, renderer: Renderer) -> Result<(), PublishError> {
         self.publish_graph(stamp, renderer, GraphPosition::Sample)
+    }
+
+    /// Queue the graph of an edited project. Everything that the edit leaves alone plays on.
+    /// `map` starts from the graph published before it. Use `publish` for another project, or
+    /// when nothing may continue.
+    pub fn publish_edit(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        map: GraphMap,
+    ) -> Result<(), PublishError> {
+        self.publish_mapped(stamp, renderer, GraphPosition::Edit, Some(map))
+    }
+
+    fn publish_mapped(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        position: GraphPosition,
+        map: Option<GraphMap>,
+    ) -> Result<(), PublishError> {
+        self.edit = map;
+        let result = self.publish_graph(stamp, renderer, position);
+        self.edit = None;
+        result
     }
 
     /// Install a different tempo map at the next block without moving the musical playhead.
@@ -1073,32 +1136,29 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::Tempo)
     }
 
-    /// Replace a listener's temporary mix or transport on the current revision.
-    /// The caller keeps track order, devices and media unchanged. A changed loop
-    /// needs a seek at the current beat to arm the replacement window.
+    /// Replace a listener's temporary mix or transport on the current revision. `map` starts
+    /// from the graph published before it. Without a map, only the Session goes on.
     pub fn publish_listener_preview(
         &mut self,
         stamp: GraphStamp,
         renderer: Renderer,
-        transport_changed: bool,
+        map: Option<GraphMap>,
     ) -> Result<(), PublishError> {
         self.finish_hosted_attach();
         self.check_current_graph(stamp)?;
         if self.count_in_pending() {
             return Err(PublishError::Recording);
         }
-        let position = if transport_changed {
+        let position = if map.is_none() {
             GraphPosition::ListenerTempo
         } else {
-            GraphPosition::Routing
+            GraphPosition::Edit
         };
-        self.queue_graph(
-            stamp,
-            renderer,
-            position,
-            None,
-            Some(Arc::new(AtomicBool::new(false))),
-        )
+        self.edit = map;
+        let applied = Some(Arc::new(AtomicBool::new(false)));
+        let result = self.queue_graph(stamp, renderer, position, None, applied);
+        self.edit = None;
+        result
     }
 
     /// A listener replacement has the same stamp as its predecessor. A recorder
@@ -1110,39 +1170,44 @@ impl Control {
     }
 
     /// A kept listener changes the revision. Its transport changes leave the
-    /// launched slots intact, unlike an arbitrary project edit at the same beat.
+    /// launched slots intact, unlike an arbitrary project edit at the same beat. Everything else
+    /// goes on along `map`, which starts from the graph published before it.
     pub fn publish_listener_tempo(
         &mut self,
         stamp: GraphStamp,
         renderer: Renderer,
+        map: Option<GraphMap>,
     ) -> Result<(), PublishError> {
         if self.recording_blocks_hosted_attach() || self.count_in_pending() {
             return Err(PublishError::Recording);
         }
-        self.publish_graph(stamp, renderer, GraphPosition::ListenerTempo)
+        self.publish_mapped(stamp, renderer, GraphPosition::ListenerTempo, map)
     }
 
     /// Install a tempo-only edit under the running take. Its bus and Session pass continue on the
     /// next graph from the same rendered sample. A count-in that the callback has started keeps
-    /// the beats that are left and changes its speed.
+    /// the beats that are left and changes its speed. Everything else goes on along `map`, which
+    /// starts from the graph published before it.
     pub fn publish_take_tempo(
         &mut self,
         stamp: GraphStamp,
         renderer: Renderer,
+        map: Option<GraphMap>,
     ) -> Result<(), PublishError> {
         if self.count_in_pending() && !self.count_in.admit_tempo() {
             return Err(PublishError::Recording);
         }
-        self.publish_graph(stamp, renderer, GraphPosition::TakeTempo)
+        self.publish_mapped(stamp, renderer, GraphPosition::TakeTempo, map)
     }
 
     /// Install a tempo-only edit while continuing Session and the current Strata inserts.
+    /// Everything else goes on along `map`, which starts from the graph published before it.
     pub fn publish_strata_tempo(
         &mut self,
         stamp: GraphStamp,
         renderer: Renderer,
-        source: GraphStamp,
-        effect: ndms_engine::EffectId,
+        (source, effect): (GraphStamp, ndms_engine::EffectId),
+        map: Option<GraphMap>,
     ) -> Result<(), PublishError> {
         if source != self.intent.stamp
             || source != self.snapshot().stamp
@@ -1152,33 +1217,11 @@ impl Control {
         {
             return Err(PublishError::Stale);
         }
-        self.publish_graph(
-            stamp,
-            renderer,
-            GraphPosition::StrataTempo {
-                source_renderer: self.intent.render_stamp(),
-                effect,
-            },
-        )
-    }
-
-    /// Mute, solo, and articulation map edits preserve the active Session phase at the graph boundary.
-    pub fn publish_session_gates(
-        &mut self,
-        stamp: GraphStamp,
-        renderer: Renderer,
-    ) -> Result<(), PublishError> {
-        self.publish_graph(stamp, renderer, GraphPosition::Session)
-    }
-
-    /// Publish a graph with one authored Session slot length change.
-    pub fn publish_session_slot_length(
-        &mut self,
-        stamp: GraphStamp,
-        renderer: Renderer,
-        slot: (usize, usize),
-    ) -> Result<(), PublishError> {
-        self.publish_graph(stamp, renderer, GraphPosition::SessionSlotLength(slot))
+        let position = GraphPosition::StrataTempo {
+            source_renderer: self.intent.render_stamp(),
+            effect,
+        };
+        self.publish_mapped(stamp, renderer, position, map)
     }
 
     /// Advance one presentation-only revision without touching devices or their queues.
@@ -1203,54 +1246,6 @@ impl Control {
         self.intent.stamp = stamp;
         self.shared.intent.write(self.intent.words());
         Ok(())
-    }
-
-    /// Continue Session through mix, routing or built-in effect parameter edits. Both graphs
-    /// must have the same ordered tracks, clips, instruments, MIDI routing and processor IDs.
-    pub fn publish_routing_edit(
-        &mut self,
-        stamp: GraphStamp,
-        renderer: Renderer,
-    ) -> Result<(), PublishError> {
-        self.publish_graph(stamp, renderer, GraphPosition::Routing)
-    }
-
-    /// Publish an External MIDI source-list edit without restarting post-effect wires.
-    pub fn publish_external_routes(
-        &mut self,
-        stamp: GraphStamp,
-        renderer: Renderer,
-    ) -> Result<(), PublishError> {
-        self.publish_graph(stamp, renderer, GraphPosition::ExternalRoutes)
-    }
-
-    /// Publish a note-only arrangement edit with unchanged track and device identities.
-    pub fn publish_midi_notes(
-        &mut self,
-        stamp: GraphStamp,
-        renderer: Renderer,
-    ) -> Result<(), PublishError> {
-        self.publish_graph(stamp, renderer, GraphPosition::MidiNotes)
-    }
-
-    /// Publish a clip or instrument bypass edit with the same strip layout and inserts.
-    pub fn publish_sound_edit(
-        &mut self,
-        stamp: GraphStamp,
-        renderer: Renderer,
-        instrument: Option<usize>,
-    ) -> Result<(), PublishError> {
-        self.publish_graph(stamp, renderer, GraphPosition::Sound(instrument))
-    }
-
-    /// Publish a prepared graph for a control change that retains the current leaf.
-    pub fn publish_instrument_parameter(
-        &mut self,
-        stamp: GraphStamp,
-        renderer: Renderer,
-        edit: ndms_engine::InstrumentParameterEdit,
-    ) -> Result<(), PublishError> {
-        self.publish_graph(stamp, renderer, GraphPosition::InstrumentParameter(edit))
     }
 
     pub fn request_hosted_attach(
@@ -1364,6 +1359,26 @@ impl Control {
         self.queue_graph(stamp, renderer, position, None, None)
     }
 
+    /// Keep the way from every earlier track order to the next one, for live input that was
+    /// addressed before an edit.
+    fn follow_layout(&mut self) {
+        let Some(edit) = &self.edit else {
+            self.layouts.clear();
+            return;
+        };
+        let tracks = edit.tracks();
+        if tracks.is_identity() {
+            return;
+        }
+        for layout in &mut self.layouts {
+            layout.tracks = layout.tracks.then(tracks);
+        }
+        self.layouts.push(live_midi::Layout {
+            until: self.intent.stamp.revision,
+            tracks: tracks.clone(),
+        });
+    }
+
     fn queue_graph(
         &mut self,
         stamp: GraphStamp,
@@ -1372,11 +1387,26 @@ impl Control {
         hosted_attach: Option<HostedAttachReceipt>,
         listener_applied: Option<Arc<AtomicBool>>,
     ) -> Result<(), PublishError> {
+        let take_tracks = self
+            .take_tracks
+            .take()
+            .filter(|(carried, _)| *carried == stamp)
+            .map(|(_, tracks)| tracks);
+        let take_source = (self.take_source.take())
+            .filter(|(carried, _)| *carried == stamp)
+            .map(|(_, track)| track);
+        let carries_take = take_tracks.is_some() || matches!(position, GraphPosition::TakeTempo);
         let result = if !self.shared.accepting_graphs.load(Acquire) {
             Err(PublishError::Closed)
         } else if renderer.sample_rate() != self.sample_rate {
             Err(PublishError::SampleRateMismatch)
-        } else if let Ok(slot) = self.pending.write_chunk_uninit(1) {
+        } else if self.pending.slots() == 0 {
+            Err(PublishError::Full)
+        } else {
+            if hosted_attach.is_none() {
+                self.follow_layout();
+            }
+            let slot = self.pending.write_chunk_uninit(1).expect("a free slot");
             let mut renderer = renderer;
             routed_midi::prepare(&mut renderer);
             renderer.bind_device_workgroup(&self.shared.workgroup);
@@ -1410,10 +1440,13 @@ impl Control {
                 hosted_attach: hosted_attach
                     .as_ref()
                     .map(|receipt| Arc::clone(&receipt.claim)),
-                external_routes_from: None,
-                notes_from: None,
+                continued_from: None,
+                layouts: self.layouts.clone(),
                 previews,
                 effect_previews,
+                take_tracks,
+                take_source,
+                edit: self.edit.take(),
             })]);
             if let Some(receipt) = hosted_attach {
                 self.pending_hosted_attach = Some(PendingHostedAttach {
@@ -1426,8 +1459,6 @@ impl Control {
             self.listener_applied = listener_applied;
             self.live.receipts = controllers;
             Ok(())
-        } else {
-            Err(PublishError::Full)
         };
 
         match result {
@@ -1437,6 +1468,9 @@ impl Control {
                 let changed_generation = stamp.generation != self.intent.stamp.generation;
                 self.intent.stamp = stamp;
                 self.intent.render_revision = stamp.revision;
+                if changed_generation || !carries_take {
+                    self.intent.take_revision = stamp.revision;
+                }
                 if changed_generation {
                     self.stop();
                 } else {
@@ -1674,6 +1708,16 @@ impl Control {
         self.intent.count_in_enabled
             && self.shared.accepting_graphs.load(Acquire)
             && self.count_in.pending(self.intent.count_in_version)
+    }
+
+    /// End every voice where the playhead stands, after the release of a key was lost.
+    pub fn release_voices(&mut self) {
+        let position = self.snapshot().position;
+        if self.intent.playing {
+            self.seek(position);
+        } else {
+            self.stop_at(position);
+        }
     }
 
     /// Stop and rewind at the next block boundary, even when the graph queue is full.
@@ -2182,6 +2226,20 @@ impl Control {
 
     /// Destroy returned graphs on the control thread and report how many were dropped.
     pub fn reclaim(&mut self) -> usize {
+        self.reclaim_with(drop)
+    }
+
+    /// The graph that a closed endpoint was playing. Later graphs that it never played are dropped.
+    pub fn take_closed_graph(&mut self) -> Option<(GraphStamp, Renderer)> {
+        let mut closed = None;
+        self.reclaim_with(|graph| closed = Some(graph));
+        closed
+            .filter(|graph| !graph.renderer.faulted())
+            .map(|graph| (graph.stamp, graph.renderer))
+    }
+
+    fn reclaim_with(&mut self, closed: impl FnOnce(Box<Graph>)) -> usize {
+        let mut closed = Some(closed);
         self.finish_hosted_attach();
         self.bus.reclaim();
         self.count_in.reclaim();
@@ -2207,7 +2265,12 @@ impl Control {
                         count += 1;
                     }
                     count += usize::from(graph.is_some());
-                    drop((graph, midi_batch));
+                    if let Some(graph) = graph
+                        && let Some(closed) = closed.take()
+                    {
+                        closed(graph);
+                    }
+                    drop(midi_batch);
                 }
                 Retired::Panic(payload) => drop(payload),
                 Retired::Custom(runtime) => drop(runtime),
@@ -2542,14 +2605,24 @@ impl AudioEndpoint {
             if alone && (recording_blocks_attach || intent_blocks_attach) {
                 break;
             }
+            // The transport can start in this callback, where the playhead already is.
+            let starts_here = || {
+                let intent = self.shared.intent.read().map(Intent::from_words);
+                intent.is_some_and(|next| next.playing && next.seek_version == self.seek_version)
+            };
             let attach_ready = if streamed_attach {
                 graph
                     .renderer
-                    .hosted_attach_stream_pages_ready(&current.renderer, frames)
+                    .stream_pages_ready(&current.renderer, frames, None)
+            } else if can_defer && graph.edit.is_some() && (self.playing || starts_here()) {
+                graph
+                    .renderer
+                    .stream_pages_ready(&current.renderer, frames, graph.edit.as_ref())
             } else {
                 Ok(true)
             };
             let cold_tempo = can_defer
+                && graph.edit.is_none()
                 && (matches!(
                     graph.position,
                     GraphPosition::ListenerTempo | GraphPosition::TakeTempo
@@ -2568,6 +2641,7 @@ impl AudioEndpoint {
             // others only have to get their strips back.
             let continues = graph.stamp.generation == current.stamp.generation
                 && (graph.hosted_attach.is_some()
+                    || graph.edit.is_some()
                     || !matches!(graph.position, GraphPosition::Sample | GraphPosition::Beat));
             let current = self.active.as_mut().expect("active graph");
             if !if continues {
@@ -2637,8 +2711,7 @@ impl AudioEndpoint {
                         graph.stamp = checked_intent
                             .filter(|intent| intent.renders(current.stamp))
                             .map_or(current.stamp, |intent| intent.stamp);
-                        graph.external_routes_from = current.external_routes_from;
-                        graph.notes_from = current.notes_from;
+                        graph.continued_from = current.continued_from;
                         // Another attach is refused between this event and the stored outcome.
                         graph.renderer.continue_loops_from(&mut current.renderer);
                         self.session.event(
@@ -2683,19 +2756,6 @@ impl AudioEndpoint {
             current.renderer.clear_effect_parameter_previews();
             let outgoing_position = current.renderer.position();
             let same_generation = current.stamp.generation == graph.stamp.generation;
-            let continued_session = same_generation
-                && match graph.position {
-                    GraphPosition::Session => {
-                        graph.renderer.continue_session_from(&mut current.renderer)
-                    }
-                    GraphPosition::Routing => {
-                        graph.renderer.continue_routing_from(&mut current.renderer)
-                    }
-                    GraphPosition::SessionSlotLength(slot) => graph
-                        .renderer
-                        .continue_resized_session_slot(&mut current.renderer, slot),
-                    _ => false,
-                };
             let position = if same_generation {
                 if matches!(graph.position, GraphPosition::Beat) {
                     graph
@@ -2709,8 +2769,8 @@ impl AudioEndpoint {
                 self.playing = false;
                 0
             };
-            let carries_take =
-                same_generation && matches!(graph.position, GraphPosition::TakeTempo);
+            let takes_tempo = matches!(graph.position, GraphPosition::TakeTempo);
+            let carries_take = same_generation && (takes_tempo || graph.take_tracks.is_some());
             if !carries_take {
                 self.session.event(
                     current.stamp,
@@ -2722,32 +2782,25 @@ impl AudioEndpoint {
             }
             let continued_sound = if same_generation {
                 match graph.position {
-                    GraphPosition::Session
-                    | GraphPosition::SessionSlotLength(_)
-                    | GraphPosition::Routing => Some(std::panic::catch_unwind(
+                    _ if graph.edit.is_some() => Some(std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
-                            if !continued_session {
+                            let continued = graph.edit.as_ref().is_some_and(|map| {
+                                let previous = &mut current.renderer;
+                                (graph.renderer).continue_from_with(
+                                    previous,
+                                    map,
+                                    self.playing,
+                                    |_| {},
+                                )
+                            });
+                            if !continued {
                                 graph.renderer.seek_for_graph_install(position);
+                                return;
                             }
-                            if matches!(graph.position, GraphPosition::Routing) {
-                                graph
-                                    .renderer
-                                    .continue_morphing_inserts_from(&mut current.renderer);
-                            }
+                            graph.continued_from =
+                                current.continued_from.or(Some(current.render_stamp));
                             if self.playing {
                                 graph.renderer.continue_pan_law_from(&current.renderer);
-                            }
-                            if matches!(
-                                graph.position,
-                                GraphPosition::Session | GraphPosition::SessionSlotLength(_)
-                            ) {
-                                graph.renderer.continue_gate_audio(&mut current.renderer);
-                            }
-                            if continued_session {
-                                graph.renderer.continue_session_wires(
-                                    &mut current.renderer,
-                                    !matches!(graph.position, GraphPosition::Session),
-                                );
                             }
                         }),
                     )),
@@ -2784,71 +2837,49 @@ impl AudioEndpoint {
                             }
                         },
                     ))),
-                    GraphPosition::ExternalRoutes => Some(std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| {
-                            if graph
-                                .renderer
-                                .continue_external_routes_from(&mut current.renderer)
-                            {
-                                graph.external_routes_from =
-                                    current.external_routes_from.or(Some(current.stamp));
-                            } else {
-                                graph.renderer.seek_for_graph_install(position);
-                            }
-                        }),
-                    )),
-                    GraphPosition::MidiNotes => Some(std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| {
+                    GraphPosition::Edit | GraphPosition::Sample | GraphPosition::Beat => Some(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             graph.renderer.seek_for_graph_install(position);
-                            // A note-only publication keeps the input destinations,
-                            // including when clearing the clip requires a fresh seek.
-                            graph.notes_from = current.notes_from.or(Some(current.render_stamp));
-                            if graph
-                                .renderer
-                                .continue_midi_notes_from(&mut current.renderer)
-                            {
-                                graph.external_routes_from = current.external_routes_from;
-                            }
-                        }),
-                    )),
-                    GraphPosition::Sound(instrument) => Some(std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| {
-                            graph.renderer.seek_for_graph_install(position);
-                            graph.renderer.continue_sound_from(
-                                &mut current.renderer,
-                                instrument,
-                                |_| {},
-                            );
-                        }),
-                    )),
-                    GraphPosition::InstrumentParameter(edit) => Some(std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| {
-                            graph.renderer.seek_for_graph_install(position);
-                            graph
-                                .renderer
-                                .continue_instrument_parameter_from(&mut current.renderer, edit);
-                        }),
-                    )),
-                    _ => None,
+                        })),
+                    ),
                 }
             } else {
                 None
             };
             if carries_take && matches!(continued_sound, Some(Ok(()))) {
-                // Whoever reads the event finds the count-in's change in its clock.
-                self.count_in.carry_tempo(
-                    graph.renderer.session_bpm() / current.renderer.session_bpm(),
-                    (graph.render_stamp, graph.renderer.position()),
-                    current.renderer.loop_armed(),
-                );
-                self.session.carry_tempo(
+                let mut count_in_stamp = current.render_stamp;
+                if let Some(tracks) = &graph.take_tracks {
+                    self.count_in
+                        .carry(count_in_stamp, graph.render_stamp, tracks);
+                    count_in_stamp = graph.render_stamp;
+                }
+                if takes_tempo {
+                    // Whoever reads the event finds the count-in's change in its clock.
+                    self.count_in.carry_tempo(
+                        graph.renderer.session_bpm() / current.renderer.session_bpm(),
+                        (count_in_stamp, graph.render_stamp),
+                        graph.renderer.position(),
+                        current.renderer.loop_armed(),
+                    );
+                }
+                self.session.carry_take(
                     current.stamp,
                     &current.renderer,
                     outgoing_position,
                     graph.stamp,
                     &graph.renderer,
+                    takes_tempo,
+                    graph.take_tracks.as_ref(),
                 );
-                self.bus.carry(current.render_stamp, graph.render_stamp);
+                self.bus.carry(
+                    current.render_stamp,
+                    graph.render_stamp,
+                    graph.take_tracks.as_ref(),
+                    graph.take_source,
+                );
+            }
+            if same_generation {
+                graph.renderer.continue_loop_fade_from(&current.renderer);
             }
             graph
                 .renderer
@@ -2866,14 +2897,7 @@ impl AudioEndpoint {
                     self.renderer_panicked(payload);
                     return;
                 }
-                None if !self.run_renderer(|renderer, _, _, _| {
-                    if same_generation {
-                        renderer.seek_for_graph_install(position);
-                    } else {
-                        renderer.seek(position);
-                    }
-                }) =>
-                {
+                None if !self.run_renderer(|renderer, _, _, _| renderer.seek(position)) => {
                     return;
                 }
                 _ => {}
@@ -2914,20 +2938,19 @@ impl AudioEndpoint {
                 .sync(intent.count_in_version, intent.count_in_enabled);
             let playing = intent.playing && !self.count_in.is_active() && !self.count_in.rejected;
             if self.seek_version != intent.seek_version {
+                let stops = self.playing || stopped;
                 if !self.run_renderer(|renderer, session, stamp, _| {
                     let frame = match intent.position {
                         SeekPosition::Frame(frame) => frame,
                         SeekPosition::Beat(beat) => renderer.arrangement_frame_at(beat),
                     };
                     let emit = |change| session.transition(stamp, change);
-                    if resting && renderer.has_live_input() {
-                        renderer.seek_under_live_input(frame, emit);
-                    } else if intent.seek_version == intent.stop_version {
-                        renderer.stop_with_session_changes(frame, emit);
-                    } else if arrangement_running && playing {
+                    if arrangement_running && playing {
                         renderer.seek_while_playing(frame, emit);
+                    } else if stops {
+                        renderer.stop_with_session_changes(frame, emit);
                     } else {
-                        renderer.seek_with_session_changes(frame, emit);
+                        renderer.seek_while_parked(frame, 0.0, emit);
                     }
                 }) {
                     return;
@@ -2983,8 +3006,7 @@ impl AudioEndpoint {
             };
             let outcome = if active != intent.stamp || !intent.renders(request.stamp) {
                 SessionOutcome::Stale
-            } else if (request.seek_version != intent.seek_version
-                && !request.command.outlives_transport())
+            } else if request.moved_past(intent.seek_version, intent.stop_version)
                 || self.session.superseded(request)
             {
                 SessionOutcome::Superseded
@@ -3023,8 +3045,7 @@ impl AudioEndpoint {
             self.live.drain(
                 active,
                 intent,
-                graph.external_routes_from,
-                graph.notes_from,
+                (graph.continued_from, &graph.layouts),
                 live_count,
                 &mut graph.renderer,
             );
@@ -3566,7 +3587,7 @@ mod tests {
             revision: 3,
             ..stamp
         };
-        audio.active.as_mut().unwrap().external_routes_from = Some(first_route);
+        audio.active.as_mut().unwrap().continued_from = Some(first_route);
         let attach = control.request_hosted_attach(stamp).unwrap();
         control.publish_hosted_attach(attach, renderer()).unwrap();
         assert!(matches!(
@@ -3579,7 +3600,7 @@ mod tests {
         assert_eq!(active.stamp, stamp);
         assert_eq!(active.position, before + 128);
         assert_eq!(
-            audio.active.as_ref().unwrap().external_routes_from,
+            audio.active.as_ref().unwrap().continued_from,
             Some(first_route)
         );
 

@@ -1039,6 +1039,27 @@ impl Mixer {
             })
     }
 
+    /// Whether an active automation lane drives a parameter of `effect` (or its `child` in a rack).
+    pub fn automates_effect(
+        &self,
+        effect: EffectId,
+        child: Option<(usize, usize)>,
+        matches: impl Fn(Parameter<'_>) -> bool,
+    ) -> bool {
+        if !self.graph.automated {
+            return false;
+        }
+        self.graph
+            .stages
+            .iter()
+            .any(|stage| match &stage.operation {
+                graph::Operation::Effect { id, lanes } if *id == effect => lanes
+                    .iter()
+                    .any(|lane| lane.child == child && matches(lane.parameter())),
+                _ => false,
+            })
+    }
+
     pub fn pan_law(&self) -> PanLaw {
         self.graph.law
     }
@@ -1084,17 +1105,24 @@ impl Mixer {
         self.graph.set_capture_active(false);
     }
 
-    /// Transfer buffered audio only between layouts that differ in their mute or solo gates.
-    pub fn continue_delays(&mut self, previous: &mut Self) {
-        self.graph.continue_delays(&mut previous.graph);
+    /// Take over the audio in flight from the graph this one replaces.
+    pub fn continue_from(&mut self, previous: &mut Self, before: &impl PlacesBefore) {
+        self.graph.continue_from(&mut previous.graph, before);
+        self.last_beat = previous.last_beat;
+        self.has_processed = previous.has_processed;
+    }
+
+    /// Move the playhead. The automated controls snap, and the delays ring on.
+    pub fn jump(&mut self) {
+        self.master_law = self.graph.law;
+        self.master_pan_callback = None;
+        self.callback = None;
     }
 
     /// Clear routing delay history after a discontinuity. Reset the external
     /// effect processors separately.
     pub fn reset(&mut self) {
-        self.master_law = self.graph.law;
-        self.master_pan_callback = None;
-        self.callback = None;
+        self.jump();
         self.graph.reset_capture();
         if let Some(monitors) = &mut self.graph.monitors {
             monitors.reset();
@@ -1133,6 +1161,15 @@ impl Mixer {
     /// The latest path can trail the direct signal through ordinary groups and returns.
     pub fn output_latency(&self) -> usize {
         self.graph.stages[self.graph.main].arrival
+    }
+
+    /// How long the routing can still sound after its sources and inserts are silent.
+    pub fn tail_frames(&self) -> u64 {
+        let stages = self.graph.stages.iter();
+        let latency = stages.map(|stage| stage.arrival).max().unwrap_or(0) as u64;
+        let monitors = self.graph.monitors.as_ref();
+        let (taps, lag) = monitors.map_or((0, 0), |monitors| monitors.taps());
+        latency + taps as u64 * (latency + lag as u64)
     }
 
     pub fn cue_latency(&self) -> usize {
@@ -1220,6 +1257,34 @@ pub enum Parameter<'a> {
 
 /// Chain insert address, including an optional nested Drum Rack chain.
 pub type RackKeyPath = (Option<usize>, usize, usize);
+
+/// Finds the places of a graph in the graph that it replaces.
+pub trait PlacesBefore {
+    fn node(&self, node: NodeId) -> Option<NodeId>;
+    fn insert(&self, id: EffectId) -> Option<EffectId>;
+    /// An effect in a rack. The instrument of a track has no slot.
+    fn rack_key(&self, rack: EffectId, path: RackKeyPath) -> Option<RackKeyPath>;
+    /// A chain of the instrument rack on a track.
+    fn part(&self, track: usize, chain: usize) -> Option<usize>;
+}
+
+/// A graph with the same tracks and devices.
+pub struct SamePlaces;
+
+impl PlacesBefore for SamePlaces {
+    fn node(&self, node: NodeId) -> Option<NodeId> {
+        Some(node)
+    }
+    fn insert(&self, id: EffectId) -> Option<EffectId> {
+        Some(id)
+    }
+    fn rack_key(&self, _: EffectId, path: RackKeyPath) -> Option<RackKeyPath> {
+        Some(path)
+    }
+    fn part(&self, _: usize, chain: usize) -> Option<usize> {
+        Some(chain)
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct RackKeyBlock<'a> {

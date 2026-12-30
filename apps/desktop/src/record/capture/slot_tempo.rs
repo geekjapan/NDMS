@@ -34,9 +34,7 @@ impl SlotClock {
 impl Capture {
     /// Whether this slot take can continue through a project tempo edit.
     pub(in crate::record) fn slot_takes_tempo(&self, project: &ProjectSession) -> bool {
-        !self.stopping()
-            && self.report.problem.is_none()
-            && !self.before_start()
+        self.slot_takes_edits()
             && self.can_move_end()
             && project.document().manifest()["transport"]["loopOn"] != true
     }
@@ -49,7 +47,7 @@ impl Capture {
         before: &TempoMap,
         loss: Option<u64>,
     ) {
-        plan.stamp = project.stamp();
+        plan.follow_edit(project);
         let slot = self.tempo.slot.get_or_insert_with(|| SlotClock {
             tempo: SlotTempo::new(before.clone(), plan.rate),
             lead: plan.count_in_frames,
@@ -159,7 +157,7 @@ impl Capture {
         let frame = (sample - i128::from(plan.count_in_frames)).max(plan.start_frame.into());
         match &self.tempo.slot {
             Some(slot) => slot.tempo.beats(plan, frame as u64),
-            None => (project.beat_at_sample(frame as f64, plan.rate) - plan.start_beat).max(0.0),
+            None => plan.recorded_beats(&plan.running_tempo(project.clone()), frame as u64),
         }
     }
 
@@ -177,11 +175,14 @@ impl Capture {
         }
     }
 
-    /// The own counter of a MIDI slot whose playhead a tempo edit moved.
-    pub(in crate::record) fn slot_counter(&self, plan: &SessionTakePlan) -> Option<f64> {
-        let slot = self.tempo.slot.as_ref()?;
-        let now = self.now.saturating_sub(plan.count_in_frames);
+    /// The own counter of a MIDI slot, which runs on where a tempo edit or the song loop moves
+    /// the playhead.
+    pub(in crate::record) fn slot_counter(
+        &self,
+        plan: &SessionTakePlan,
+        project: &TempoMap,
+    ) -> Option<f64> {
         (plan.kind == SessionTakeKind::Midi)
-            .then(|| slot.tempo.beats(plan, now.max(plan.start_frame)))
+            .then(|| self.slot_beats(plan, project, self.now.into()))
     }
 }

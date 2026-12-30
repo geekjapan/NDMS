@@ -3,6 +3,7 @@
 
 mod capture;
 mod controllers;
+mod input_time;
 mod loop_clock;
 mod passes;
 mod performance;
@@ -22,6 +23,7 @@ pub use capture::{
     open_rolling, open_with_manual_tempo, open_with_take_preview,
 };
 pub use controllers::{controller_value_at, replace_controller, slice_controller};
+pub use input_time::InputTime;
 pub use loop_clock::{LoopClock, LoopRegion};
 pub use passes::{ProjectLoop, TakeFrame};
 pub use performance::{
@@ -51,15 +53,42 @@ pub enum Source {
         input_frames: u32,
         output_frames: u32,
     },
+    /// A physical input that runs at another rate than the take. Its frames, WAV files and
+    /// losses count at its own rate. The latency still counts at the configured sample rate.
+    DeviceRate {
+        sample_rate: u32,
+        input_frames: u32,
+        output_frames: u32,
+    },
     Internal,
 }
 
 impl Source {
+    /// The same input when its device runs at another rate than the take.
+    pub fn at_input_rate(self, time: InputTime) -> Self {
+        match self {
+            Self::Physical {
+                input_frames,
+                output_frames,
+            } if !time.is_shared() => Self::DeviceRate {
+                sample_rate: time.input_rate(),
+                input_frames,
+                output_frames,
+            },
+            source => source,
+        }
+    }
+
     fn delay(self) -> u64 {
         match self {
             Self::Physical {
                 input_frames,
                 output_frames,
+            }
+            | Self::DeviceRate {
+                input_frames,
+                output_frames,
+                ..
             } => u64::from(input_frames) + u64::from(output_frames),
             Self::Internal => 0,
         }
@@ -71,6 +100,18 @@ pub struct AudioRoute {
     pub track: usize,
     pub channels: u16,
     pub source: Source,
+}
+
+impl AudioRoute {
+    fn time(&self, clock_rate: u32) -> InputTime {
+        InputTime::new(
+            clock_rate,
+            match self.source {
+                Source::DeviceRate { sample_rate, .. } => sample_rate,
+                Source::Physical { .. } | Source::Internal => clock_rate,
+            },
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -137,10 +178,11 @@ impl RecordingConfig {
                         .is_none_or(|end| self.begin() >= end || region.audio_first_frame >= end)
             })
             || self.audio.len() + self.midi.len() > 256
-            || self
-                .audio
-                .iter()
-                .any(|route| !matches!(route.channels, 1 | 2) || !tracks.insert(route.track))
+            || self.audio.iter().any(|route| {
+                !matches!(route.channels, 1 | 2)
+                    || !tracks.insert(route.track)
+                    || !(1..=768_000).contains(&route.time(self.sample_rate).input_rate())
+            })
             || self.midi.iter().any(|route| !tracks.insert(route.track))
             || self.audio.is_empty() && self.midi.is_empty() && !self.session_slots
             || !self.audio.is_empty() && !(1..=1_048_576).contains(&self.audio_queue_frames)

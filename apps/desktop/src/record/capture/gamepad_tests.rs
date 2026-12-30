@@ -144,7 +144,7 @@ fn gamepad_session_take_keeps_a_held_pickup_and_closes_it_at_unplug() {
         session,
         &app.recording.input_settings(&app.settings.current),
         None,
-        Target::Slot(plan, Some(clock.clone())),
+        Target::Slot(plan, Some(clock.clone()), None),
     )
     .unwrap();
     let anchor = capture.gamepad_start().unwrap();
@@ -210,7 +210,7 @@ fn gamepad_frame_drains_final_edges_at_punch_out_and_manual_stop() {
         let target = if let Some(plan) = plan {
             let clock = ndms_io::RecordingClock::default();
             clock.start(anchor);
-            Target::Slot(plan, Some(clock))
+            Target::Slot(plan, Some(clock), None)
         } else {
             Target::Arrangement {
                 beat: 0.0,

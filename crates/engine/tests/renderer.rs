@@ -2,7 +2,7 @@
 
 use std::{fs, path::PathBuf};
 
-use ndms_engine::{RenderError, Renderer};
+use ndms_engine::{GraphMap, RenderError, Renderer};
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
@@ -528,6 +528,39 @@ fn session_commits_only_uncancelled_scene_and_returns_to_chased_arrangement() {
     assert!(main.iter().any(|sample| *sample != [0.0; 2]));
 }
 
+/// Nota ea4778c2 keeps one signature that a scene and an edit both set
+/// (session/EngineSessionScenes.cpp 379, core/EngineTransport.cpp 184).
+#[test]
+fn the_later_of_a_scene_and_a_signature_edit_counts() {
+    let project = |numerator: u32, name: &str| {
+        let mut manifest = midi_session_project(false).manifest().clone();
+        manifest["transport"]["timeSigNumerator"] = json!(numerator);
+        manifest["transport"]["timeSigDenominator"] = json!(4);
+        manifest["session"]["scenes"][0]["sigNum"] = json!(3);
+        manifest["session"]["scenes"][0]["sigDen"] = json!(4);
+        manifest["tracks"][0]["name"] = json!(name);
+        midi_session_project(false).with_manifest(manifest).unwrap()
+    };
+    let before = project(4, "Before");
+    for (saved, edited, meter) in [
+        // An edit that was made before the launch says nothing about the signature.
+        (&before, project(4, "After"), Some(3)),
+        // The project keeps the scene's signature, and then the user sets another one. That may
+        // be the one the playing graph was prepared with.
+        (&project(3, "Before"), project(5, "Before"), None),
+        (&project(3, "Before"), project(4, "Before"), None),
+    ] {
+        let mut playing = Renderer::prepare(&before, RATE).unwrap();
+        playing.queue_scene(0).unwrap();
+        playing.process(&mut [[0.0; 2]; 128]);
+        assert_eq!(playing.session_meter().unwrap().numerator, 3);
+        let mut next = Renderer::prepare(&edited, RATE).unwrap();
+        assert!(next.continue_from(&mut playing, &GraphMap::in_place(saved, &edited)));
+        assert_eq!(next.active_scene(), Some(0));
+        assert_eq!(next.session_meter().map(|meter| meter.numerator), meter);
+    }
+}
+
 #[test]
 fn slot_queue_seek_and_cancel_have_exact_transition_frames() {
     use ndms_engine::SessionTransition;
@@ -600,10 +633,11 @@ fn rolling_seek_keeps_session_launches_and_playing_slot_phase() {
 
 #[test]
 fn arrangement_loop_restarts_crossing_notes_without_partition_drift() {
-    use ndms_engine::SceneError;
     let doc = midi_session_project(true);
+    // A scene that sets a tempo starts inside the loop as well (EngineSession.cpp 238-298).
+    let mut launched = Renderer::prepare(&doc, RATE).unwrap();
+    assert_eq!(launched.queue_scene(0), Ok(0));
     let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
-    assert_eq!(renderer.queue_scene(0), Err(SceneError::IncompatibleClock));
     let mut joined = [[0.0; 2]; 600];
     renderer.process(&mut joined);
     assert_eq!(renderer.position(), 120);
@@ -1017,9 +1051,17 @@ fn frozen_print_retains_baked_latency_and_replaces_routed_input() {
 fn session_readiness_matches_the_prepared_clock_and_sources() {
     use ndms_engine::SceneError;
 
+    // An audio track records into its slots and launches scenes before it holds a clip there
+    // (EngineSession.cpp 238-298 and 434-483).
     let audio_only = Renderer::prepare(&reference(), RATE).unwrap();
-    assert!(!audio_only.session_available());
-    assert_eq!(audio_only.scene_readiness(), Err(SceneError::Unavailable));
+    assert!(audio_only.session_available() && audio_only.session_audio_available());
+    assert_eq!(audio_only.scene_readiness(), Ok(()));
+    let buses_only = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion": 39, "tracks": [{"type": 2, "returnIndex": 0}]}))
+        .unwrap();
+    let buses_only = Renderer::prepare(&buses_only, RATE).unwrap();
+    assert!(!buses_only.session_available());
+    assert_eq!(buses_only.scene_readiness(), Err(SceneError::Unavailable));
 
     let midi = Renderer::prepare(&midi_session_project(false), RATE).unwrap();
     assert!(midi.session_available());
@@ -1030,17 +1072,15 @@ fn session_readiness_matches_the_prepared_clock_and_sources() {
     assert_eq!(arrangement_loop.queue_slot_immediate(0, 0), Ok(0));
     arrangement_loop.process(&mut [[0.0; 2]; 600]);
     assert_eq!(arrangement_loop.active_slot(0), Some(0));
-    assert_eq!(
-        arrangement_loop.scene_readiness(),
-        Err(SceneError::IncompatibleClock)
-    );
+    // EngineSession.cpp 238-298 launches a scene with a tempo whatever the song holds.
+    assert_eq!(arrangement_loop.scene_readiness(), Ok(()));
 }
 
 #[test]
 fn session_only_can_suppress_arrangement_before_first_slot_is_recorded() {
     let mut renderer = Renderer::prepare(&reference(), RATE).unwrap();
     assert!(renderer.arrangement_active());
-    assert!(!renderer.session_available());
+    assert!(renderer.session_available());
     renderer.set_session_only();
     assert!(!renderer.arrangement_active());
     let mut audio = [[0.0; 2]; 1024];

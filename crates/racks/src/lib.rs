@@ -5,6 +5,7 @@ use std::{borrow::Cow, fs::File, io::Read};
 use ndms_project::ProjectDocument;
 
 mod audio;
+mod continuity;
 mod grain;
 pub mod grouping;
 mod hosted;
@@ -20,6 +21,7 @@ mod state;
 pub use audio::{
     AudioRack, CallClock, MACRO_IDS, SkippedMacro, continue_builtin_effect, control_name,
 };
+pub use continuity::{RackMap, RackSite, match_rows};
 pub use grain::grain_row;
 pub use hosted::{
     CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects, HostedInstrument,

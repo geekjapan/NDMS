@@ -2,7 +2,11 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Derived from the clip, controller, MPE and articulation schedulers in Nota ea4778c2.
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    hash::{Hash, Hasher},
+    ops::Range,
+    sync::Arc,
+};
 
 use ndms_transport::TempoMap;
 
@@ -470,6 +474,65 @@ impl crate::Track {
 }
 
 impl Clip {
+    /// Hash what decides when each note ends and which ID ends it. Two graphs with the same value
+    /// can share the voices of this clip. IDs count from `base`, because a note that was added on
+    /// an earlier track moves them all.
+    pub fn hash_voices(&self, base: u32, hash: &mut impl Hasher) {
+        for value in [self.start, self.length, self.shift_ms] {
+            value.to_bits().hash(hash);
+        }
+        self.active.hash(hash);
+        self.loop_region
+            .map(|region| [region.begin, region.end, region.offset].map(f64::to_bits))
+            .hash(hash);
+        self.hash_note_body(base, hash);
+    }
+
+    /// Hash the clip's notes without its length or loop region, for Session slots edited in
+    /// their first pass before either length or loop wrap is reached.
+    pub fn hash_slot_notes(&self, base: u32, hash: &mut impl Hasher) {
+        for value in [self.start, self.shift_ms] {
+            value.to_bits().hash(hash);
+        }
+        self.active.hash(hash);
+        self.hash_note_body(base, hash);
+    }
+
+    fn hash_note_body(&self, base: u32, hash: &mut impl Hasher) {
+        for point in &self.velocity_points {
+            (point.beat.to_bits(), point.value.to_bits()).hash(hash);
+        }
+        for note in &self.notes {
+            let shift = note.articulation.as_ref().map_or(0.0, |entry| entry.shift);
+            [note.start, note.length, note.probability, shift]
+                .map(f64::to_bits)
+                .hash(hash);
+            // A silent note has no release.
+            // The ID itself decides whether a note with a chance plays.
+            let id = if note.probability == 1.0 {
+                note.id.wrapping_sub(base)
+            } else {
+                note.id
+            };
+            (id, note.pitch, note.channel, note.velocity == 0.0).hash(hash);
+        }
+    }
+
+    /// Hash the switches that the notes send. A key that is down is let go when these change.
+    pub fn hash_switches(&self, hash: &mut impl Hasher) {
+        for note in &self.notes {
+            let Some(entry) = &note.articulation else {
+                continue;
+            };
+            (note.id.wrapping_sub(self.notes[0].id), entry.momentary).hash(hash);
+            for action in &entry.actions {
+                if action.kind == ActionKind::Keyswitch {
+                    (action.channel, action.data1).hash(hash);
+                }
+            }
+        }
+    }
+
     pub fn end_resets(&self, dest: Destination) -> impl Iterator<Item = (f64, MidiEvent)> {
         self.controllers.iter().filter_map(move |controller| {
             Some((
@@ -548,6 +611,14 @@ impl Clip {
         let pass = self.arrangement_occurrence(occurrence)?;
         let shift = self.shift_ms + note.articulation.as_ref().map_or(0.0, |art| art.shift);
         Some(NoteClock::new(clock, &pass, note, shift))
+    }
+
+    /// Where a note of the arrangement starts to sound, before any articulation or track shift.
+    pub fn onset_beat(&self, note: &Note, occurrence: u32) -> f64 {
+        let Some(window) = self.arrangement_occurrence(occurrence) else {
+            return 0.0;
+        };
+        window.origin + note.start.max(window.begin)
     }
 
     pub fn expression_at(

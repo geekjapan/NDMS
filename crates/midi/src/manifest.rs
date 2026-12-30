@@ -91,9 +91,9 @@ pub(crate) fn parse(
         for midi in array(track, "midiClips")? {
             arrangements.push(read_clip(midi, shift, &art_map, false, &mut bend_routes)?);
         }
-        let kind = match track["type"].as_u64() {
-            Some(0) => TrackKind::Audio,
-            Some(1) => TrackKind::Midi,
+        let kind = match track["type"].as_u64().unwrap_or(0) {
+            0 => TrackKind::Audio,
+            1 => TrackKind::Midi,
             _ => TrackKind::Other,
         };
         let mut slots = Vec::new();
@@ -120,6 +120,10 @@ pub(crate) fn parse(
             };
             slots.push(Slot {
                 scene,
+                voices: match &content {
+                    SlotContent::Midi(clip) => crate::Voices::new(destination, [clip]),
+                    SlotContent::Audio(_) => crate::Voices::default(),
+                },
                 content,
                 rules: SlotRules {
                     quant: number(slot, "quant", -1.0, -1.0, MAX_BEAT)?,
@@ -201,6 +205,7 @@ pub(crate) fn parse(
         tracks.push(Track {
             destination,
             kind,
+            arrangement_voices: crate::Voices::new(destination, &arrangements),
             arrangements,
             loop_resets,
             slots,
@@ -209,7 +214,8 @@ pub(crate) fn parse(
             controllers,
         });
     }
-    let tempo_lane = tempo.has_tempo_lane();
+    // The Tempo lane leads over a scene's tempo.
+    let fixed_tempo = tempo.has_tempo_lane();
     let seed = integer(value, "midiSeed", 0x9e3779b9, u64::MAX)?;
     Ok(MidiTimeline {
         identity: NEXT_TIMELINE.fetch_add(1, Ordering::Relaxed),
@@ -230,7 +236,7 @@ pub(crate) fn parse(
         quant,
         follow,
         seed,
-        tempo_lane,
+        fixed_tempo,
     })
 }
 

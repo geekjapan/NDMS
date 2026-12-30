@@ -44,6 +44,12 @@ impl From<TrackId> for u64 {
     }
 }
 
+impl From<DeviceId> for u64 {
+    fn from(id: DeviceId) -> Self {
+        id.0
+    }
+}
+
 /// A track identity available for creation in one specific project revision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TrackReservation {

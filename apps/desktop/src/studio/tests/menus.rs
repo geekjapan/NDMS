@@ -437,8 +437,16 @@ fn f1933_an_empty_slot_sets_its_take_length_and_where_its_take_goes_next() {
         grid.menu_of(slot);
         grid.click(submenu);
         grid.output(vec![], Modifiers::NONE);
-        grid.output(vec![], Modifiers::NONE);
-        grid.click(row);
+        let open = grid.output(vec![], Modifiers::NONE);
+        let tree = open.platform_output.accesskit_update.as_ref().unwrap();
+        let (target, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == accesskit::Role::RadioButton && node.label() == Some(row)
+            })
+            .unwrap_or_else(|| panic!("Missing menu choice {row}"));
+        grid.output(activate(*target), Modifiers::NONE);
         grid.output(vec![], Modifiers::NONE)
     };
     let saved =

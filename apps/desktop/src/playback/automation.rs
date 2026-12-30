@@ -515,7 +515,7 @@ mod tests {
                 Vec::new(),
                 super::super::GraphDestination::Publish {
                     beat: 0.0,
-                    change: crate::playback::GraphChange::Replace,
+                    change: crate::playback::GraphChange::Edit,
                 },
             )
             .unwrap();
@@ -735,6 +735,10 @@ mod tests {
                         route: route.clone(),
                         start_at: Some(2.0),
                     },
+                    source: std::sync::Arc::new(super::super::GraphSource::new(
+                        session,
+                        ProjectDocument::new(),
+                    )),
                     hosted_attach: None,
                     _cancel: super::super::CancelPreparation(Default::default()),
                 });

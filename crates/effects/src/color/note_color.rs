@@ -567,6 +567,10 @@ impl Processor for Color {
         self.midi_key_mask = mask.map(|mask| mask & ALL_NOTES);
     }
 
+    fn disconnect_midi_key(&mut self) {
+        self.midi_key_mask = None;
+    }
+
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
         Some(crate::ScopeLayout::TruncatedWithMinimum {
             size: SCOPE,

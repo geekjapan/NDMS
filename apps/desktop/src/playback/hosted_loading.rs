@@ -1184,7 +1184,7 @@ impl Playback {
             self.hosted_workers.clone(),
             GraphDestination::Publish {
                 beat: self.beat,
-                change: GraphChange::Routing,
+                change: GraphChange::Edit,
             },
         );
         match result {
@@ -1831,7 +1831,7 @@ pub(super) mod tests {
             Vec::new(),
             GraphDestination::Publish {
                 beat: 0.0,
-                change: GraphChange::Replace,
+                change: GraphChange::Edit,
             },
         )
         .unwrap();
@@ -2030,9 +2030,13 @@ pub(super) mod tests {
             result,
             mosaic: Default::default(),
             target,
+            source: Arc::new(super::super::GraphSource::new(
+                session,
+                session.document().clone(),
+            )),
             destination: GraphDestination::Publish {
                 beat: 0.0,
-                change: GraphChange::Routing,
+                change: GraphChange::Edit,
             },
             hosted_attach: Some(attach),
             _cancel: CancelPreparation(Arc::default()),
@@ -2331,7 +2335,7 @@ pub(super) mod tests {
                 &[ndms_session::Command::SetMute { track, value: true }],
             )
             .unwrap();
-        playback.update_graph_for_change(&ctx, &session, GraphChange::SessionGates);
+        playback.update_graph_for_change(&ctx, &session, GraphChange::Edit);
         let deadline = Instant::now() + Duration::from_secs(3);
         let target = stamp(&session);
         loop {
@@ -2384,6 +2388,7 @@ pub(super) mod tests {
             .unwrap();
         app.playback.connect_recording_test_clock(session);
         app.playback.play_recording_test_clock();
+        let source = app.playback.published.clone().unwrap();
         let stage_attach = |playback: &mut Playback, target| {
             let output = playback.output.as_mut().unwrap();
             let request = output.control().request_hosted_attach(target).unwrap();
@@ -2393,9 +2398,10 @@ pub(super) mod tests {
                 result,
                 mosaic: Default::default(),
                 target,
+                source: Arc::clone(&source),
                 destination: GraphDestination::Publish {
                     beat: 0.0,
-                    change: GraphChange::Routing,
+                    change: GraphChange::Edit,
                 },
                 hosted_attach: Some(request),
                 _cancel: CancelPreparation(Arc::default()),
@@ -2700,7 +2706,7 @@ pub(super) mod tests {
             Vec::new(),
             GraphDestination::Publish {
                 beat: 0.0,
-                change: GraphChange::Replace,
+                change: GraphChange::Edit,
             },
         )
         .unwrap();

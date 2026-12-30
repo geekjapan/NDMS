@@ -768,12 +768,6 @@ impl Approvals {
         false
     }
 
-    pub(crate) fn has_active_voices(&self) -> bool {
-        self.active
-            .values()
-            .any(|grant| grant.telemetry.active_voices() != 0)
-    }
-
     pub(crate) fn has_deferred_live_audio(&self) -> bool {
         self.active.values().any(|grant| grant.deferred_live_audio)
     }

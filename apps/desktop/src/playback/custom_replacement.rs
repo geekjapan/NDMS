@@ -97,7 +97,7 @@ impl Playback {
             || self.pending.is_some()
             || self.hosted_install.is_some()
             || self.custom_replacement.is_some()
-            || self.unpublished_non_routing_edit.is_some()
+            || self.unpublished_edit.is_some()
             || self.lookahead.is_some()
             || self.arrangement_bus_recording
             || self.device_action.is_some()

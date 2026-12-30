@@ -72,7 +72,7 @@ fn a_tempo_change_in_a_count_in_keeps_the_beats_that_are_left() {
         assert!(!clock.started());
         // The callback has to pick the count-in up before a graph may change its speed.
         assert!(matches!(
-            control.publish_take_tempo(revision(1), song(150)),
+            control.publish_take_tempo(revision(1), song(150), None),
             Err(ndms_realtime::PublishError::Recording)
         ));
         let mut played = Vec::new();
@@ -89,7 +89,7 @@ fn a_tempo_change_in_a_count_in_keeps_the_beats_that_are_left() {
             done = run(&mut audio, at - done);
             assert!(clock.started() && control.count_in_pending());
             control
-                .publish_take_tempo(revision(1 + index as u64), song(bpm))
+                .publish_take_tempo(revision(1 + index as u64), song(bpm), None)
                 .unwrap();
             if changes.get(index + 1).is_some_and(|next| next.0 == at) {
                 assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
@@ -147,7 +147,9 @@ fn the_shared_clock_tells_the_beats_that_were_left_at_any_frame() {
         .unwrap();
     assert_eq!((clock.frames(), clock.changes()), (1_000, 0));
     audio.process(&mut [[0.; 2]; 200]);
-    control.publish_take_tempo(revision(1), song(150)).unwrap();
+    control
+        .publish_take_tempo(revision(1), song(150), None)
+        .unwrap();
     assert_eq!(clock.changes(), 0);
     audio.process(&mut [[0.; 2]; 200]);
     assert_eq!((clock.frames(), clock.changes()), (840, 1));
@@ -189,7 +191,7 @@ fn a_held_tempo_moves_the_count_in_start_with_its_beat() {
 
     let mut held = song(150);
     held.hold_tempo(true);
-    control.publish_take_tempo(revision(1), held).unwrap();
+    control.publish_take_tempo(revision(1), held, None).unwrap();
     let mut block = [[0.; 2]; 1_000];
     assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
     // 800 frames at 100 BPM last 533 at 150.
@@ -220,7 +222,9 @@ fn a_slot_take_starts_after_the_beats_that_were_left() {
         .play_after_session_count_in(FIRST, 0, (0, 0), clock.clone(), click())
         .unwrap();
     audio.process(&mut [[0.; 2]; 200]);
-    control.publish_take_tempo(revision(1), song(150)).unwrap();
+    control
+        .publish_take_tempo(revision(1), song(150), None)
+        .unwrap();
     let mut block = [[0.; 2]; 1_000];
     assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
     assert_eq!((clock.frames(), clicked(&block)), (840, 640));
@@ -238,14 +242,14 @@ fn a_count_in_refuses_every_other_graph_and_a_tempo_past_its_log() {
     audio.process(&mut [[0.; 2]; 16]);
     assert!(
         control
-            .publish_listener_tempo(revision(1), song(150))
+            .publish_listener_tempo(revision(1), song(150), None)
             .is_err()
     );
     let mut next = 1;
     while clock.changes() < CountInClock::CHANGES {
         let bpm = if next % 2 == 0 { 120 } else { 150 };
         control
-            .publish_take_tempo(revision(next), song(bpm))
+            .publish_take_tempo(revision(next), song(bpm), None)
             .unwrap();
         assert_eq!(
             memory_operations(|| audio.process(&mut [[0.; 2]; 16])),
@@ -258,7 +262,7 @@ fn a_count_in_refuses_every_other_graph_and_a_tempo_past_its_log() {
     assert!(clock.changes() >= 128, "{}", clock.changes());
     assert!(
         control
-            .publish_take_tempo(revision(next), song(90))
+            .publish_take_tempo(revision(next), song(90), None)
             .is_err()
     );
     audio.process(&mut [[0.; 2]; 16]);
@@ -298,7 +302,7 @@ fn a_take_counted_in_past_the_loop_end_starts_from_the_loop_start() {
         audio.process(&mut [[0.; 2]; BLOCK]);
         for (index, &bpm) in tempos.iter().enumerate() {
             control
-                .publish_take_tempo(revision(1 + index as u64), song(bpm, on))
+                .publish_take_tempo(revision(1 + index as u64), song(bpm, on), None)
                 .unwrap();
             let mut block = [[0.; 2]; BLOCK];
             assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{Context, Event, Id, Key, KeyboardShortcut, Modifiers, ViewportId};
-use ndms_engine::LiveMidiEvent;
+use ndms_engine::{LiveMidiEvent, TrackMap};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 
@@ -133,21 +133,30 @@ impl Default for Typing {
 }
 
 impl Typing {
-    pub(super) fn advance_fold(&mut self, old: GraphStamp, next: GraphStamp) {
+    /// Keep the held keys on a graph that plays on from the old one.
+    pub(super) fn follow(&mut self, old: GraphStamp, next: GraphStamp, tracks: Option<&TrackMap>) {
         if self.stamp == Some(old) {
             self.stamp = Some(next);
+            if let Some(tracks) = tracks {
+                self.armed = (self.armed.iter())
+                    .filter_map(|&track| tracks.next(track))
+                    .collect();
+                self.audition =
+                    (self.audition).and_then(|(track, pitch)| Some((tracks.next(track)?, pitch)));
+            }
         }
-        self.gamepads.advance_fold(old, next);
+        self.gamepads.follow(old, next, tracks);
     }
 
     fn bind(
         &mut self,
         mut live: Option<&mut Live<'_>>,
-        ready: Option<&ndms_session::ProjectSession>,
+        graph: Option<(GraphStamp, Vec<usize>)>,
         keys: [Option<KeyboardShortcut>; PIANO_KEYS],
         keep_held: bool,
     ) -> bool {
-        let target = ready.map(stamp);
+        let (target, armed) =
+            graph.map_or((None, Vec::new()), |(graph, armed)| (Some(graph), armed));
         if target != self.stamp || self.keys != Some(keys) {
             let continuing = keep_held && self.keys == Some(keys);
             if !continuing {
@@ -158,10 +167,7 @@ impl Typing {
             let _ = self.audition(live.map(|live| &mut *live.control), None);
             self.keys = Some(keys);
             self.stamp = target;
-            self.armed.clear();
-            if let Some(w) = ready {
-                self.armed.extend(armed_tracks(w));
-            }
+            self.armed = armed;
             return continuing && target.is_some();
         }
         false
@@ -415,6 +421,9 @@ impl Desktop {
                 || self.recording.preparing()
                 || self.recording.accepts_live_input()
                 || take.is_some());
+        let live_graph = (self.workspace.as_ref())
+            .filter(|_| keyboard_available || gamepad_available)
+            .and_then(|w| self.playback.live_graph(&w.session));
         let ready = self.workspace.as_ref().filter(|w| {
             (keyboard_available || gamepad_available) && self.playback.studio_ready(&w.session)
         });
@@ -487,8 +496,11 @@ impl Desktop {
             .filter(|_| gamepad_available)
             .map(|w| gamepad::Route {
                 project: stamp(&w.session),
-                live: self.playback.gamepad_graph(&w.session),
-                tracks: live_tracks(&w.session, &recorded).collect(),
+                live: live_graph.as_ref().map(|graph| graph.stamp),
+                tracks: match &live_graph {
+                    Some(graph) => graph.rows(live_tracks(&w.session, &recorded)),
+                    None => live_tracks(&w.session, &recorded).collect(),
+                },
                 take: take.clone(),
             });
         let now = host_time();
@@ -505,7 +517,7 @@ impl Desktop {
         ) {
             self.playback.error = Some(error);
         }
-        if let (Some(live), Some(workspace)) = (&mut live, &self.workspace) {
+        if let (Some(live), Some(workspace)) = (&mut live, ready) {
             live.follow(&workspace.session);
         }
         let mut output = gamepad::Output {
@@ -520,12 +532,16 @@ impl Desktop {
         let armed_by_record = ready.is_some() && std::mem::take(&mut typing.armed_by_record);
         let restore_keys = typing.bind(
             output.live.as_mut(),
-            ready.map(|w| &w.session),
+            (live_graph.as_ref().zip(self.workspace.as_ref()))
+                .map(|(graph, w)| (graph.stamp, graph.rows(armed_tracks(&w.session)))),
             keys,
             taking_keys,
         );
         let mut joined = Vec::new();
-        if let Some(workspace) = ready {
+        if let (Some(graph), Some(workspace)) = (&live_graph, &self.workspace)
+            // A take that arms a track starts with the graph that has it armed.
+            && (ready.is_some() || !self.recording.preparing())
+        {
             let pending = self.recording.pending_arms(&workspace.session);
             let tracks = keyboard_tracks(&workspace.session, |index, armed| {
                 recorded.contains(&index)
@@ -536,11 +552,15 @@ impl Desktop {
                         .copied()
                         .unwrap_or(armed)
             });
-            joined = typing.change_arms(output.live.as_mut(), tracks.collect());
+            joined = typing.change_arms(output.live.as_mut(), graph.rows(tracks));
         }
         if let Err(error) = typing.audition(
             output.live.as_mut().map(|live| &mut *live.control),
-            ready.filter(|_| editing).and(audition),
+            (live_graph.as_ref().filter(|_| editing).zip(audition)).and_then(
+                |(graph, (track, pitch, velocity))| {
+                    Some((*graph.rows([track]).first()?, pitch, velocity))
+                },
+            ),
         ) {
             self.playback.error = Some(format!("Note audition was dropped. {error}"));
         }
@@ -683,16 +703,9 @@ impl Desktop {
             self.dispatch(crate::Action::ControllerCommands(commands), ctx);
         } else if !commands.is_empty() && !self.recording.busy() {
             let commands = self.controller_parameter_commands(commands);
-            let before = self.workspace.as_ref().map(|w| stamp(&w.session));
-            self.edit_with_routing(ctx, true, |session| {
+            self.edit(ctx, |session| {
                 session.apply_manual(session.stamp(), &commands)
             });
-            if let Some(previous) = before
-                && let Some(workspace) = &self.workspace
-            {
-                self.playback
-                    .continue_gamepad_route(previous, stamp(&workspace.session));
-            }
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if !writing_parameters && let Some(workspace) = &self.workspace {
@@ -753,6 +766,10 @@ mod tests {
     use ndms_session::ProjectSession;
     use serde_json::json;
 
+    fn bound(session: &ProjectSession) -> (GraphStamp, Vec<usize>) {
+        (stamp(session), armed_tracks(session).collect())
+    }
+
     pub(super) fn setup() -> (Typing, ProjectSession, Control, AudioEndpoint) {
         let session = ProjectSession::new(
             ProjectDocument::new()
@@ -773,7 +790,7 @@ mod tests {
         let mut typing = Typing::default();
         typing.bind(
             Some(&mut held.on(&mut control)),
-            Some(&session),
+            Some(bound(&session)),
             Preferences::default().piano_keys(),
             false,
         );
@@ -864,7 +881,7 @@ mod tests {
         );
         typing.bind(
             Some(&mut held.on(&mut control)),
-            Some(&session),
+            Some(bound(&session)),
             Preferences::default().piano_keys(),
             false,
         );
@@ -1007,7 +1024,7 @@ mod tests {
         keys[12] = Some(KeyboardShortcut::new(Modifiers::NONE, Key::R));
         typing.bind(
             Some(&mut held.on(&mut control)),
-            Some(&session),
+            Some(bound(&session)),
             keys,
             false,
         );

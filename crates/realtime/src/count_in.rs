@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
+use ndms_engine::TrackMap;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{GraphStamp, Mailbox, SessionRequestId};
@@ -185,6 +186,8 @@ pub(crate) struct Control {
 
 pub(crate) struct Audio {
     pending: Consumer<Request>,
+    /// Requests whose transport intent is not visible yet, oldest first and without gaps.
+    waiting: [Option<Request>; CAPACITY],
     retired: Producer<Request>,
     active: Option<Request>,
     version: u64,
@@ -210,6 +213,7 @@ pub(crate) fn connect() -> (Control, Audio) {
         },
         Audio {
             pending: pending_in,
+            waiting: [const { None }; CAPACITY],
             retired: retired_out,
             active: None,
             version: 0,
@@ -299,12 +303,11 @@ impl Audio {
             self.rejected = false;
         }
         self.version = version;
+        self.receive();
         // A request can reach the queue before its matching transport intent is visible.
-        while let Ok(request) = self.pending.peek() {
-            if version.wrapping_sub(request.version) >= CAPACITY as u64 {
-                break;
-            }
-            let request = self.pending.pop().expect("peeked count-in request");
+        while let Some(request) =
+            self.next_waiting(|r| version.wrapping_sub(r.version) < CAPACITY as u64)
+        {
             if request.version == version && enabled {
                 self.cancel();
                 self.elapsed = 0;
@@ -313,6 +316,40 @@ impl Audio {
             } else {
                 self.retire(request);
             }
+        }
+    }
+
+    fn receive(&mut self) {
+        // Control never has more than `CAPACITY` requests outstanding.
+        for slot in self.waiting.iter_mut().filter(|slot| slot.is_none()) {
+            *slot = self.pending.pop().ok();
+        }
+    }
+
+    fn next_waiting(&mut self, ready: impl FnOnce(&Request) -> bool) -> Option<Request> {
+        let request = self.waiting[0].take_if(|request| ready(request))?;
+        self.waiting.rotate_left(1);
+        Some(request)
+    }
+
+    /// Continue the count-in of a running take on the graph that replaces its own.
+    pub(crate) fn carry(&mut self, from: GraphStamp, to: GraphStamp, tracks: &TrackMap) {
+        self.receive();
+        for request in self
+            .active
+            .iter_mut()
+            .chain(self.waiting.iter_mut().flatten())
+        {
+            let Some(boundary) = (request.boundary.as_mut()).filter(|b| b.stamp == from) else {
+                continue;
+            };
+            if let Start::Slot(track, _) = &mut boundary.start {
+                let Some(next) = tracks.next(*track) else {
+                    continue;
+                };
+                *track = next;
+            }
+            boundary.stamp = to;
         }
     }
 
@@ -331,10 +368,12 @@ impl Audio {
     /// Keep the beats that are left, and the start of the take, on a graph with another tempo.
     /// The take goes on counting from the frame that it was armed on.
     /// `loop_armed` tells whether the old graph would have wrapped at its loop end.
+    /// A take whose track is gone stays on the old graph, and does not start.
     pub(crate) fn carry_tempo(
         &mut self,
         ratio: f64,
-        (stamp, frame): (GraphStamp, u64),
+        (from, to): (GraphStamp, GraphStamp),
+        frame: u64,
         loop_armed: bool,
     ) {
         let Some(request) = &mut self.active else {
@@ -343,8 +382,8 @@ impl Audio {
         let ended = self.remaining == 0;
         request.clock.change_speed(self.elapsed, ratio, ended);
         self.remaining = request.clock.frames().saturating_sub(self.elapsed);
-        if let Some(boundary) = &mut request.boundary {
-            (boundary.stamp, boundary.frame) = (stamp, frame);
+        if let Some(boundary) = request.boundary.as_mut().filter(|b| b.stamp == from) {
+            (boundary.stamp, boundary.frame) = (to, frame);
             if let Start::Arrangement { loops, .. } = &mut boundary.start {
                 *loops |= loop_armed;
             }
@@ -403,7 +442,8 @@ impl Audio {
 
     pub(crate) fn close(&mut self) {
         self.cancel();
-        while let Ok(request) = self.pending.pop() {
+        self.receive();
+        while let Some(request) = self.next_waiting(|_| true) {
             self.retire(request);
         }
     }

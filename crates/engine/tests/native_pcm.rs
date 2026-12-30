@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use ndms_engine::{EffectId, InsertContinuation, NodeId, Renderer};
+use ndms_engine::{GraphMap, Renderer};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use ndms_racks::{Chain, Child, MacroMapping, RackKind, RackState};
@@ -1288,10 +1288,6 @@ fn lanes_on_configuration_settings_do_nothing() {
 // EngineDeviceParams.cpp 116-131. Nota keeps a playing device through an edit of its look-ahead.
 #[test]
 fn an_edited_look_ahead_keeps_the_device_like_nota() {
-    let id = EffectId {
-        node: NodeId::Track(0),
-        slot: Some(0),
-    };
     let cases: [(&str, u32, Changed, usize, f32, Expected); 3] = [
         (
             "Compressor",
@@ -1347,20 +1343,18 @@ fn an_edited_look_ahead_keeps_the_device_like_nota() {
                 "devices":[{"builtinKind":kind, "params":device_params(kind, changed)}]
             }]));
             std::fs::write(dir.path().join("project.json"), project.to_string()).unwrap();
-            Renderer::prepare(&ProjectDocument::open(dir.path()).unwrap(), RATE).unwrap()
+            let doc = ProjectDocument::open(dir.path()).unwrap();
+            let renderer = Renderer::prepare(&doc, RATE).unwrap();
+            (doc, renderer)
         };
-        let mut engine = prepare(changed);
+        let (old_doc, mut engine) = prepare(changed);
         let mut pcm = engine.render(2048, 1024).unwrap().frames;
-        let mut next = prepare(&[changed, &[(index, value)]].concat());
+        let (new_doc, mut next) = prepare(&[changed, &[(index, value)]].concat());
         let latency = next.main_latency();
         assert_ne!(latency, engine.main_latency());
         next.seek(engine.position());
-        let index = index as u32;
-        next.continue_insert_from(
-            &mut engine,
-            id,
-            InsertContinuation::Parameter { index, value },
-        );
+        let map = GraphMap::in_place(&old_doc, &new_doc);
+        assert!(next.continue_from(&mut engine, &map));
         assert_eq!(next.main_latency(), latency);
         pcm.extend(next.render(4096, 1024).unwrap().frames);
         wrong.extend(wrong_frames(name, expected, pcm));

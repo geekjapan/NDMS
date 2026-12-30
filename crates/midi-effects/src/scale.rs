@@ -225,8 +225,6 @@ impl Scale {
                     pitch: pitch as u8,
                     ..note
                 });
-            } else {
-                *out.overflowed = true;
             }
         }
         if cursor < frames {

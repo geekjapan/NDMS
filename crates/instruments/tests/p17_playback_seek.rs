@@ -71,6 +71,7 @@ fn rolling_seek_retains_device_state_and_reset_restores_it() {
     let cases: &[(u32, &[u8])] = &[
         (2, include_bytes!("physical/default.bin")),
         (5, include_bytes!("aurora/factory.bin")),
+        (6, include_bytes!("reference/volt_modulated.bin")),
         (7, include_bytes!("reference/bass.bin")),
         (8, include_bytes!("pendulum/default.bin")),
         (10, include_bytes!("grain/legacy-params.bin")),

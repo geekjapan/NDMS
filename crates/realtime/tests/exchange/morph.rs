@@ -21,15 +21,13 @@ fn synthetic(mut fill: impl FnMut(usize) -> [f32; 2]) -> ProjectDocument {
 
 #[test]
 fn fusion_routing_edits_match_continuous_offline_playback_with_aux() {
-    use ndms_engine::{EffectId, InsertContinuation};
-
     let doc = synthetic(|i| {
         [
             ((i * 17 % 73) as f32 - 36.0) / 256.0,
             ((i * 13 % 51) as f32 - 25.0) / 256.0,
         ]
     });
-    let prepare = |algo: u8, resolution: u8| {
+    let version = |algo: u8, resolution: u8| {
         let mut manifest = doc.manifest().clone();
         let mut key = manifest["tracks"][0].clone();
         key["mainOutput"] = json!(-1);
@@ -38,46 +36,39 @@ fn fusion_routing_edits_match_continuous_offline_playback_with_aux() {
             "builtinKind":29, "sidechainSource":1, "sidechainTapPre":true,
             "params":[0.5,0.5,0.5,0,f32::from(algo)/14.0, f32::from(resolution)/2.0]
         }]);
-        let mut renderer = Renderer::prepare(&doc.with_manifest(manifest).unwrap(), RATE).unwrap();
+        doc.with_manifest(manifest).unwrap()
+    };
+    let prepare = |document: &ProjectDocument| {
+        let mut renderer = renderer(document);
         renderer.enable_effect_observation();
         renderer
     };
-    let mut offline = prepare(4, 0);
-    let (mut control, mut audio) = connect(prepare(4, 0), FIRST);
+    let mut current = version(4, 0);
+    let mut offline = prepare(&current);
+    let (mut control, mut audio) = connect(prepare(&current), FIRST);
     control.play();
-    let id = EffectId {
-        node: NodeId::Track(0),
-        slot: Some(0),
-    };
-    for (revision_index, (algo, resolution, index, frames)) in [
-        (4, 0, 4, 2048),
-        (1, 0, 4, 256),
-        (4, 0, 4, 128),
-        (3, 0, 4, 2048),
-        (3, 2, 5, 4608),
-        (4, 2, 4, 4992),
+    for (revision_index, (algo, resolution, frames)) in [
+        (4, 0, 2048),
+        (1, 0, 256),
+        (4, 0, 128),
+        (3, 0, 2048),
+        (3, 2, 4608),
+        (4, 2, 4992),
     ]
     .into_iter()
     .enumerate()
     {
         let stamp = revision(revision_index as u64);
         if revision_index > 0 {
-            let mut next = prepare(algo, resolution);
-            next.seek(offline.position());
-            let value = if index == 4 {
-                f32::from(algo) / 14.0
-            } else {
-                f32::from(resolution) / 2.0
-            };
-            next.continue_insert_from(
-                &mut offline,
-                id,
-                InsertContinuation::Parameter { index, value },
-            );
+            let edited = version(algo, resolution);
+            let map = || GraphMap::in_place(&current, &edited);
+            let mut next = prepare(&edited);
+            assert!(next.continue_from(&mut offline, &map()));
             offline = next;
             control
-                .publish_routing_edit(stamp, prepare(algo, resolution))
+                .publish_edit(stamp, prepare(&edited), map())
                 .unwrap();
+            current = edited;
         }
         let expected = offline.render(frames, 227).unwrap().frames;
         let mut actual = vec![[0.0; 2]; frames];
@@ -99,14 +90,15 @@ fn fusion_routing_edits_match_continuous_offline_playback_with_aux() {
 #[test]
 fn fusion_stopped_graph_drains_the_delayed_input_without_advancing_the_transport() {
     let doc = synthetic(|_| [0.25, -0.125]);
-    let prepare = |algo: u8| {
+    let version = |algo: u8| {
         let mut manifest = doc.manifest().clone();
         manifest["master"]["devices"] = json!([{
             "builtinKind":29, "params":[0.5,0.5,0.5,0,f32::from(algo)/14.0,1]
         }]);
-        Renderer::prepare(&doc.with_manifest(manifest).unwrap(), RATE).unwrap()
+        doc.with_manifest(manifest).unwrap()
     };
-    let (mut control, mut audio) = connect(prepare(3), FIRST);
+    let (before, after) = (version(3), version(4));
+    let (mut control, mut audio) = connect(renderer(&before), FIRST);
     control.play();
     let mut block = [[0.0; 2]; 128];
     for _ in 0..32 {
@@ -116,9 +108,7 @@ fn fusion_stopped_graph_drains_the_delayed_input_without_advancing_the_transport
     assert!(sustained[0] > 0.1);
     control.stop_at_beat(0.25);
     audio.process(&mut []);
-    control
-        .publish_routing_edit(revision(1), prepare(4))
-        .unwrap();
+    publish_version(&mut control, revision(1), &before, &after);
     for i in 0..256 {
         assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
         if i < 8 {
@@ -191,7 +181,7 @@ fn paused_echo_displays_scroll_while_audio_waits_for_the_next_callback() {
 fn chamber_live_graph_keeps_the_old_tail_and_hands_the_impulse_to_the_new_ir() {
     let doc = synthetic(|i| if i == 128 { [0.75, 0.0] } else { [0.0; 2] });
     for master in [false, true] {
-        let prepare = |sign: f32| {
+        let version = |sign: f32| {
             let mut ir = b"CHMB".to_vec();
             for word in [1, 1, 0, 48_000_f32.to_bits(), 1, 4096] {
                 ir.extend(word.to_le_bytes());
@@ -214,13 +204,16 @@ fn chamber_live_graph_keeps_the_old_tail_and_hands_the_impulse_to_the_new_ir() {
             strip["devices"] = json!([{
                 "builtinKind":20, "params":[0,1,1,0,0,0,1,0,1,0,0.5,0], "state":state
             }]);
-            let mut renderer =
-                Renderer::prepare(&doc.with_manifest(manifest).unwrap(), RATE).unwrap();
+            doc.with_manifest(manifest).unwrap()
+        };
+        let prepare = |document: &ProjectDocument| {
+            let mut renderer = renderer(document);
             renderer.enable_effect_observation();
             renderer
         };
+        let (before, after) = (version(-1.0), version(1.0));
         for (stopped, same_insert) in [(false, true), (true, true), (false, false)] {
-            let (mut control, mut audio) = connect(prepare(-1.0), FIRST);
+            let (mut control, mut audio) = connect(prepare(&before), FIRST);
             control.play();
             let mut output = [[0.0; 2]; 4096];
             audio.process(&mut output[..256]);
@@ -231,10 +224,14 @@ fn chamber_live_graph_keeps_the_old_tail_and_hands_the_impulse_to_the_new_ir() {
             }
             if same_insert {
                 control
-                    .publish_routing_edit(revision(1), prepare(1.0))
+                    .publish_edit(
+                        revision(1),
+                        prepare(&after),
+                        GraphMap::in_place(&before, &after),
+                    )
                     .unwrap();
             } else {
-                control.publish(revision(1), prepare(1.0)).unwrap();
+                control.publish(revision(1), prepare(&after)).unwrap();
             }
             for block in output[256..].chunks_mut(128) {
                 assert_eq!(memory_operations(|| audio.process(block)), (0, 0));

@@ -3,7 +3,7 @@
 
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
 };
 
 use crate::{CompressorObserver, Processor};
@@ -140,23 +140,33 @@ impl StrataStatus {
 struct Meters(Source, Option<LayerWaves>);
 
 #[derive(Clone)]
-pub struct EffectObserver(Meters, Arc<Link>);
+pub struct EffectObserver(Meters, Arc<Connection>);
 
-struct Link {
-    connected: AtomicBool,
+struct Connection {
+    state: AtomicU8,
     heard: AtomicBool,
+    previous: OnceLock<EffectObserver>,
     /// The meters of the effect that plays on in place of the one prepared with this handle.
     running: OnceLock<Meters>,
 }
 
+const LIVE: u8 = 0;
+/// The device has not run yet. Its predecessor may still be playing.
+const WAITING: u8 = 1;
+/// Another observer went on with the running device.
+const RETIRED: u8 = 2;
+/// The meters moved to a newer observer and this handle ended with its graph.
+const DISCONNECTED: u8 = 3;
+
 impl EffectObserver {
     fn new(source: Source, layers: Option<LayerWaves>) -> Self {
-        let link = Link {
-            connected: AtomicBool::new(true),
+        let connection = Connection {
+            state: AtomicU8::new(LIVE),
             heard: AtomicBool::new(false),
+            previous: OnceLock::new(),
             running: OnceLock::new(),
         };
-        Self(Meters(source, layers), Arc::new(link))
+        Self(Meters(source, layers), Arc::new(connection))
     }
 
     /// A reading that was taken once and does not change.
@@ -178,20 +188,48 @@ impl EffectObserver {
         self.1.running.get().unwrap_or(&self.0)
     }
 
-    fn is_connected(&self) -> bool {
-        self.1.connected.load(Ordering::Relaxed)
+    fn state(&self) -> u8 {
+        self.1.state.load(Ordering::Relaxed)
+    }
+
+    /// Read the observer of the graph before until this device runs, and after that if the
+    /// device plays on with its own display history. Call it on the control thread, before the
+    /// new graph is published.
+    pub fn follow(&self, previous: &Self) {
+        let previous = match previous.state() {
+            RETIRED => previous.connected().unwrap_or(previous),
+            _ => previous,
+        };
+        if !Arc::ptr_eq(&self.1, &previous.1) && self.1.previous.set(previous.clone()).is_ok() {
+            self.1.state.store(WAITING, Ordering::Relaxed);
+        }
+    }
+
+    /// The observer that the running device writes to.
+    fn connected(&self) -> Option<&Self> {
+        let mut observer = self;
+        loop {
+            match observer.state() {
+                LIVE => return Some(observer),
+                WAITING | RETIRED => observer = observer.1.previous.get()?,
+                _ => return None,
+            }
+        }
     }
 
     /// Whether the effect has processed a block since it was prepared.
     pub fn has_heard(&self) -> bool {
-        self.1.heard.load(Ordering::Relaxed)
+        self.connected()
+            .is_some_and(|observer| observer.1.heard.load(Ordering::Relaxed))
     }
 
     /// Whether both handles read the same prepared effect, rather than a rebuilt one.
     pub fn same_source(&self, other: &Self) -> bool {
-        match (&self.meters().0, &other.meters().0) {
+        let a = self.connected().unwrap_or(self);
+        let b = other.connected().unwrap_or(other);
+        match (&a.meters().0, &b.meters().0) {
             (Source::Shared(a), Source::Shared(b)) => Arc::ptr_eq(a, b),
-            _ => Arc::ptr_eq(&self.1, &other.1),
+            _ => Arc::ptr_eq(&a.1, &b.1),
         }
     }
 
@@ -207,10 +245,10 @@ impl EffectObserver {
     }
 
     pub fn gain_reduction_db(&self) -> f32 {
-        if !self.is_connected() {
+        let Some(observer) = self.connected() else {
             return 0.0;
-        }
-        match &self.meters().0 {
+        };
+        match &observer.meters().0 {
             Source::Compressor(observer) => observer.gain_reduction_db(),
             Source::Shared(shared) => f32::from_bits(shared.gain.load(Ordering::Relaxed)),
         }
@@ -223,10 +261,7 @@ impl EffectObserver {
     /// Copy one completed Strata layer in loop order, before mixer gain and mute.
     /// Allocates the returned PCM. Call outside the audio callback.
     pub fn read_strata_layer(&self, index: usize) -> Option<(u32, Vec<crate::Frame>)> {
-        if !self.is_connected() {
-            return None;
-        }
-        let LayerSource::Strata(shared) = &self.meters().1.as_ref()?.0 else {
+        let LayerSource::Strata(shared) = &self.connected()?.meters().1.as_ref()?.0 else {
             return None;
         };
         shared.live().audio(index)
@@ -234,15 +269,15 @@ impl EffectObserver {
 
     /// Whether this reads a Strata, whose loops live in the observer itself.
     pub fn is_strata(&self) -> bool {
-        matches!(self.meters().1, Some(LayerWaves(LayerSource::Strata(_))))
+        matches!(
+            self.connected().unwrap_or(self).meters().1,
+            Some(LayerWaves(LayerSource::Strata(_)))
+        )
     }
 
     /// Read completed commands and recording activity together, including after transport stops.
     pub fn strata_status(&self) -> Option<StrataStatus> {
-        if !self.is_connected() {
-            return None;
-        }
-        let LayerSource::Strata(shared) = &self.meters().1.as_ref()?.0 else {
+        let LayerSource::Strata(shared) = &self.connected()?.meters().1.as_ref()?.0 else {
             return None;
         };
         shared.live().status()
@@ -250,10 +285,7 @@ impl EffectObserver {
 
     /// Snapshot a closed Strata loop in the native v1 format, off the audio thread.
     pub fn read_strata_loop(&self, max_bytes: usize) -> Option<Vec<u8>> {
-        if !self.is_connected() {
-            return None;
-        }
-        let LayerSource::Strata(shared) = &self.meters().1.as_ref()?.0 else {
+        let LayerSource::Strata(shared) = &self.connected()?.meters().1.as_ref()?.0 else {
             return None;
         };
         shared.live().state(Some(max_bytes))
@@ -265,10 +297,11 @@ impl EffectObserver {
     }
 
     fn read_layer_window(&self, layer: i32, output: &mut [f32], window: LayerWindow) -> usize {
-        if !self.is_connected() {
+        let Some(observer) = self.connected() else {
             return 0;
-        }
-        if let Source::Shared(scope) = &self.meters().0
+        };
+        let Meters(source, layers) = observer.meters();
+        if let Source::Shared(scope) = source
             && matches!(
                 scope.layout,
                 ScopeLayout::History { .. } | ScopeLayout::CompleteHistory { .. }
@@ -277,21 +310,17 @@ impl EffectObserver {
             return 0;
         }
         if layer == -1
-            && matches!(&self.meters().0, Source::Shared(scope) if matches!(scope.layout, ScopeLayout::Deferred))
+            && matches!(source, Source::Shared(scope) if matches!(scope.layout, ScopeLayout::Deferred))
         {
             return 0;
         }
-        self.meters()
-            .1
+        layers
             .as_ref()
             .map_or(0, |waves| waves.read_window(layer, output, window))
     }
 
     pub fn lfo_readback(&self) -> Option<LfoReadback> {
-        if !self.is_connected() {
-            return None;
-        }
-        let Source::Shared(shared) = &self.meters().0 else {
+        let Source::Shared(shared) = &self.connected()?.meters().0 else {
             return None;
         };
         for _ in 0..5 {
@@ -326,10 +355,11 @@ impl EffectObserver {
     }
 
     fn read_scope_impl(&self, output: &mut [f32], desktop: bool) -> usize {
-        if !self.is_connected() {
+        let Some(observer) = self.connected() else {
             return 0;
-        }
-        let shared = match &self.meters().0 {
+        };
+        let Meters(source, layers) = observer.meters();
+        let shared = match source {
             Source::Compressor(observer) => return observer.read(output),
             Source::Shared(shared) => shared,
         };
@@ -339,9 +369,7 @@ impl EffectObserver {
             {
                 cpu.observe();
             }
-            let count = self
-                .meters()
-                .1
+            let count = layers
                 .as_ref()
                 .map_or(0, |readback| readback.read(-1, output));
             shared.write_cpu(&mut output[..count]);
@@ -369,7 +397,7 @@ impl EffectObserver {
             fence(Ordering::Acquire);
             if revision == shared.revision.load(Ordering::Relaxed) {
                 shared.write_cpu(&mut output[..count]);
-                let Some(waves) = &self.meters().1 else {
+                let Some(waves) = layers else {
                     return count;
                 };
                 let lengths = match shared.layout {
@@ -447,17 +475,25 @@ impl Observation {
     }
 
     pub(crate) fn disconnect(&self) {
-        self.readback.1.connected.store(false, Ordering::Relaxed);
+        self.readback.1.state.store(RETIRED, Ordering::Relaxed);
     }
 
     /// Go on with the meters of `running`, whose effect plays on in this graph. Its own readers
     /// end with their graph. Real-time safe.
     pub(crate) fn take_over(&mut self, running: &mut Self) {
-        let _ = (self.readback.1.running).set(running.readback.meters().clone());
+        let source = running.readback.connected().unwrap_or(&running.readback);
+        let _ = (self.readback.1.running).set(source.meters().clone());
         if running.readback.has_heard() {
             self.readback.1.heard.store(true, Ordering::Relaxed);
         }
-        running.disconnect();
+        if self.readback.state() == WAITING {
+            self.readback.1.state.store(LIVE, Ordering::Relaxed);
+        }
+        running
+            .readback
+            .1
+            .state
+            .store(DISCONNECTED, Ordering::Relaxed);
         std::mem::swap(&mut self.scratch, &mut running.scratch);
         std::mem::swap(&mut self.cpu, &mut running.cpu);
     }
@@ -468,6 +504,9 @@ impl Observation {
     }
 
     pub(crate) fn begin(&mut self, frames: usize) {
+        if self.readback.state() == WAITING {
+            self.readback.1.state.store(LIVE, Ordering::Relaxed);
+        }
         self.readback.1.heard.store(true, Ordering::Relaxed);
         if let (Some(timer), Source::Shared(shared)) = (&mut self.cpu, &self.readback.meters().0)
             && let Some((_, cpu)) = &shared.cpu

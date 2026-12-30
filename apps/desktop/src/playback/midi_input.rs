@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
+use ndms_engine::TrackMap;
 use ndms_io::{MidiEvent as Packet, MidiInputPoll};
 use ndms_midi::mpe::{ChannelMessage, Mpe, Performance};
 use ndms_midi::{ExpressionDimension, MidiEventKind, normalized_velocity};
@@ -17,7 +18,7 @@ use crate::midi_inputs::{Delivery, Subscription};
 use crate::settings::{MpeInputPreferences, PerformanceMidiConnection, Preferences};
 
 use super::held_keys::Live;
-use super::{array, stamp};
+use super::{LiveGraph, array, stamp};
 
 #[derive(Default)]
 pub(super) struct Inputs {
@@ -40,10 +41,14 @@ struct Port {
 }
 
 impl Inputs {
-    pub(super) fn advance_fold(&mut self, old: GraphStamp, next: GraphStamp) {
+    /// Keep the held keys on a graph that plays on from the old one.
+    pub(super) fn follow(&mut self, old: GraphStamp, next: GraphStamp, tracks: Option<&TrackMap>) {
         for (_, port) in self.ports.values_mut() {
             if port.binding.graph == old {
                 port.binding.graph = next;
+                if let Some(tracks) = tracks {
+                    port.binding.place(|track| tracks.next(track));
+                }
             }
         }
     }
@@ -53,7 +58,7 @@ impl Inputs {
         ctx: &Context,
         live: Option<Live<'_>>,
         session: Option<&ProjectSession>,
-        ready: bool,
+        graph: Option<LiveGraph>,
         settings: &Preferences,
         mut open: impl FnMut(i32) -> Result<Subscription, ndms_io::IoError>,
     ) -> Option<String> {
@@ -62,22 +67,29 @@ impl Inputs {
             self.retry_at.clear();
             return None;
         };
-        let mut desired = session
-            .filter(|_| ready)
-            .map_or_else(BTreeMap::new, |session| {
-                bindings(
-                    session,
-                    &self.recorded,
-                    settings.approved_midi_ports(),
-                    settings.midi_mpe,
-                )
-            });
+        let mut desired =
+            session
+                .zip(graph.as_ref())
+                .map_or_else(BTreeMap::new, |(session, graph)| {
+                    let mut ports = bindings(
+                        session,
+                        &self.recorded,
+                        settings.approved_midi_ports(),
+                        settings.midi_mpe,
+                    );
+                    for binding in ports.values_mut() {
+                        binding.graph = graph.stamp;
+                        binding.place(|track| graph.rows([track]).first().copied());
+                    }
+                    ports
+                });
         if let Some(session) = session {
+            let graph = graph.as_ref().map_or_else(|| stamp(session), |g| g.stamp);
             // A port that plays nothing is open too, as in Nota (io/AudioSessionManager.cpp:142),
             // so a take can start with the keys that are down.
             for id in settings.approved_midi_ports() {
                 desired.entry(id).or_insert_with(|| Binding {
-                    graph: stamp(session),
+                    graph,
                     tracks: Vec::new(),
                     preferences: settings.midi_mpe,
                 });
@@ -303,6 +315,12 @@ impl Port {
 }
 
 impl Binding {
+    fn place(&mut self, row: impl Fn(usize) -> Option<usize>) {
+        self.tracks = (self.tracks.iter())
+            .filter_map(|&(track, channels)| Some((row(track)?, channels)))
+            .collect();
+    }
+
     fn tracks(&self, channel: u8) -> impl Iterator<Item = usize> + Clone + '_ {
         self.tracks
             .iter()
@@ -360,7 +378,7 @@ impl Desktop {
         self.poll_performance_midi(ctx, Subscription::open_musical);
     }
 
-    fn poll_performance_midi(
+    pub(super) fn poll_performance_midi(
         &mut self,
         ctx: &Context,
         open: impl FnMut(i32) -> Result<Subscription, ndms_io::IoError>,
@@ -376,21 +394,23 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|output| output.is_available())
         });
-        let ready = session.is_some_and(|session| self.playback.studio_ready(session));
+        let graph = session.and_then(|session| self.playback.live_graph(session));
         self.playback.midi_input.recorded = session
-            .filter(|_| ready)
+            .filter(|_| graph.is_some())
             .map_or_else(Vec::new, |session| self.recording.slot_tracks(session));
         let mut live = self.playback.output.as_mut().map(|output| Live {
             control: output.control(),
             keys: &mut self.playback.held_keys,
         });
-        if let (Some(live), Some(session), true) = (&mut live, session, ready) {
+        if let (Some(live), Some(session), Some(graph)) = (&mut live, session, &graph)
+            && graph.stamp == stamp(session)
+        {
             live.follow(session);
         }
         if let Some(error) = self
             .playback
             .midi_input
-            .poll(ctx, live, session, ready, settings, open)
+            .poll(ctx, live, session, graph, settings, open)
         {
             self.playback.error = Some(error);
         }
@@ -738,7 +758,7 @@ mod tests {
                 &Context::default(),
                 Some(held.on(&mut control)),
                 Some(&reopened),
-                true,
+                Some(LiveGraph::of(&reopened)),
                 &settings,
                 |id| {
                     assert_eq!(id, -35);
@@ -896,7 +916,7 @@ mod tests {
                         &ctx,
                         Some(held.on(control)),
                         Some(&session),
-                        true,
+                        Some(LiveGraph::of(&session)),
                         &settings,
                         |_| { panic!("test should not open MIDI input") }
                     )
@@ -964,7 +984,7 @@ mod tests {
                 &Context::default(),
                 Some(self.held.on(&mut self.control)),
                 Some(&self.session),
-                true,
+                Some(LiveGraph::of(&self.session)),
                 &self.settings,
                 |id| Ok(self.ports[&id].musical_peer_for_test()),
             );
@@ -998,8 +1018,8 @@ mod tests {
         fn advance(&mut self, old: GraphStamp) {
             let next = stamp(&self.session);
             self.control.publish_applied_revision(next).unwrap();
-            self.input.advance_fold(old, next);
-            self.held.advance_fold(old, next);
+            self.input.follow(old, next, None);
+            self.held.follow(old, next, None, None);
         }
     }
 
@@ -1095,12 +1115,12 @@ mod tests {
     fn f0863_a_port_stays_open_while_no_track_plays_it() {
         let mut rig = Keyboards::new(json!([{"type":1, "instrument":{"kind":0}}]));
         let mut opened = Vec::new();
-        let mut poll = |rig: &mut Keyboards, ready| {
+        let mut poll = |rig: &mut Keyboards, ready: bool| {
             let error = rig.input.poll(
                 &Context::default(),
                 Some(rig.held.on(&mut rig.control)),
                 Some(&rig.session),
-                ready,
+                ready.then(|| LiveGraph::of(&rig.session)),
                 &rig.settings,
                 |id| {
                     opened.push(id);
@@ -1146,7 +1166,7 @@ mod tests {
                 &ctx,
                 Some(held.on(&mut control)),
                 Some(&session),
-                true,
+                Some(LiveGraph::of(&session)),
                 settings,
                 |id| {
                     if id == 71 {
@@ -1210,7 +1230,7 @@ mod tests {
                 &ctx,
                 Some(held.on(&mut control)),
                 Some(&session),
-                true,
+                Some(LiveGraph::of(&session)),
                 &settings,
                 |_| panic!("test should not open MIDI input"),
             );

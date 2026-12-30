@@ -7,7 +7,11 @@ const BLOCK: usize = 128;
 
 /// A steady tone whose level never returns to zero, so a dropped or repeated frame shows.
 fn tone(bpm: u32) -> Renderer {
-    let document = ProjectDocument::new()
+    Renderer::prepare(&song(bpm), RATE).unwrap()
+}
+
+fn song(bpm: u32) -> ProjectDocument {
+    ProjectDocument::new()
         .with_manifest(json!({
             "formatVersion": 39,
             "sceneCount": 1,
@@ -24,8 +28,7 @@ fn tone(bpm: u32) -> Renderer {
                 ]
             }]
         }))
-        .unwrap();
-    Renderer::prepare(&document, RATE).unwrap()
+        .unwrap()
 }
 
 fn beats(frames: usize, bpm: u32) -> f64 {
@@ -34,7 +37,14 @@ fn beats(frames: usize, bpm: u32) -> f64 {
 
 #[test]
 fn a_tempo_change_inside_a_take_keeps_every_recorded_frame_and_the_sample() {
-    for (from, to) in [(120, 150), (150, 60), (90, 91)] {
+    for (from, to, mapped) in [
+        (120, 150, false),
+        (150, 60, false),
+        (90, 91, false),
+        (120, 150, true),
+        (150, 60, true),
+        (90, 91, true),
+    ] {
         let (mut control, mut audio) = connect(tone(from), FIRST);
         let mut block = [[0.; 2]; BLOCK];
         control.seek(96_000);
@@ -65,7 +75,10 @@ fn a_tempo_change_inside_a_take_keeps_every_recorded_frame_and_the_sample() {
         assert_eq!(request, pass.id());
         let before = control.snapshot();
 
-        control.publish_take_tempo(revision(1), tone(to)).unwrap();
+        let map = mapped.then(|| GraphMap::in_place(&song(from), &song(to)));
+        control
+            .publish_take_tempo(revision(1), tone(to), map)
+            .unwrap();
         // The recorder keeps reading while the callback still renders the old graph.
         assert_eq!(bus.fault(), None);
         run(&mut audio, 7);

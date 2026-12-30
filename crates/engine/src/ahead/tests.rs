@@ -670,35 +670,19 @@ fn a_slot_launched_after_a_key_starts_with_its_first_note() {
 fn a_graph_that_takes_over_repeats_no_event() {
     let doc = song(|_| {});
     let bypassed = song(|manifest| manifest["tracks"][5]["instrument"]["bypassed"] = json!(true));
-    type Change = fn(&mut Renderer, &mut Renderer);
-    let changes: [(&str, &ProjectDocument, &[usize], Change); 4] = [
-        ("attach", &doc, &[0, 1, 2, 3], |next, old| {
-            assert!(next.continue_hosted_attach_from(old, true));
-        }),
-        ("bypass", &bypassed, &[0, 1, 2, 3], |next, old| {
-            next.continue_sound_from(old, Some(5), |_| {});
-        }),
-        ("parameter", &doc, &[0], |next, old| {
-            let edit = crate::InstrumentParameterEdit {
-                track: 0,
-                index: 0,
-                value: 0.3,
-            };
-            assert!(next.continue_instrument_parameter_from(old, edit));
-        }),
-        ("insert", &doc, &[0, 1, 2, 3], |next, old| {
-            let id = EffectId {
-                node: NodeId::Track(6),
-                slot: Some(0),
-            };
-            let change = crate::InsertContinuation::Parameter {
-                index: 0,
-                value: 0.3,
-            };
-            assert!(next.continue_insert_from(old, id, change).len() >= 4);
-        }),
+    let parameter = song(|manifest| {
+        manifest["tracks"][0]["instrument"]["params"] = json!([0.3]);
+    });
+    let insert = song(|manifest| {
+        manifest["tracks"][6]["devices"][0]["params"] = json!([0.3]);
+    });
+    let changes: [(&str, &ProjectDocument, &[usize], bool); 4] = [
+        ("attach", &doc, &[0, 1, 2, 3], true),
+        ("bypass", &bypassed, &[0, 1, 2, 3], false),
+        ("parameter", &parameter, &[0], false),
+        ("insert", &insert, &[0, 1, 2, 3], false),
     ];
-    for (name, edited, tracks, change) in changes {
+    for (name, edited, tracks, attach) in changes {
         let (mut old, _) = ahead(&doc);
         play(&mut old, 40, 128);
         old.fence_ahead();
@@ -713,7 +697,12 @@ fn a_graph_that_takes_over_repeats_no_event() {
         assert!(expected.iter().all(|&frame| frame > old.position), "{name}");
         let mut next = Renderer::prepare(edited, RATE).unwrap();
         next.seek(old.position);
-        change(&mut next, &mut old);
+        if attach {
+            assert!(next.continue_hosted_attach_from(&mut old, true));
+        } else {
+            let map = crate::GraphMap::in_place(&doc, edited);
+            assert!(next.continue_from(&mut old, &map));
+        }
         assert_eq!(marks(&next), expected, "{name}");
     }
 }

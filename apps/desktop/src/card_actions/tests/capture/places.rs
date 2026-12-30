@@ -361,33 +361,32 @@ fn a_rack_loop_still_takes_commands_after_edits_that_keep_the_running_devices() 
         Place::InstrumentRack,
         Place::NestedDrumRack,
     ] {
-        for change in [GraphChange::MidiNotes, GraphChange::SessionGates] {
-            let ctx = Context::default();
-            let mut app = Desktop::empty(None, vec![]);
-            app.workspace = Some(Workspace::new(place.document(false), &ctx, false));
-            let session = &app.workspace.as_ref().unwrap().session;
-            app.playback
-                .prepare_test_output(&ctx, session, Some(0.0))
-                .unwrap();
-            wait(&mut app, &ctx, |app| {
-                ready(app) && app.playback.beat > 0.0 && place.scope(app).is_some()
-            });
-            let session = &mut app.workspace.as_mut().unwrap().session;
-            let track = session.track_id(0).unwrap();
-            let name = "Renamed".into();
-            session
-                .apply(session.stamp(), &[Command::RenameTrack { track, name }])
-                .unwrap();
-            app.playback.update_graph_for_change(&ctx, session, change);
-            wait(&mut app, &ctx, |app| {
-                ready(app) && place.scope(app).is_some()
-            });
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(place.document(false), &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback
+            .prepare_test_output(&ctx, session, Some(0.0))
+            .unwrap();
+        wait(&mut app, &ctx, |app| {
+            ready(app) && app.playback.beat > 0.0 && place.scope(app).is_some()
+        });
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let name = "Renamed".into();
+        session
+            .apply(session.stamp(), &[Command::RenameTrack { track, name }])
+            .unwrap();
+        app.playback
+            .update_graph_for_change(&ctx, session, GraphChange::Edit);
+        wait(&mut app, &ctx, |app| {
+            ready(app) && place.scope(app).is_some()
+        });
 
-            app.card_request(&ctx, place.request(&app, false, 0, 0.0))
-                .unwrap();
-            wait(&mut app, &ctx, |app| {
-                place.scope(app).is_some_and(|scope| scope[0] == 1.0)
-            });
-        }
+        app.card_request(&ctx, place.request(&app, false, 0, 0.0))
+            .unwrap();
+        wait(&mut app, &ctx, |app| {
+            place.scope(app).is_some_and(|scope| scope[0] == 1.0)
+        });
     }
 }

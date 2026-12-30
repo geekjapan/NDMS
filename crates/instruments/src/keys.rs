@@ -812,6 +812,11 @@ impl VoiceEngine for Keys {
         }
         self.playing = playing;
     }
+
+    /// Nota Keys.cpp 114-128: a loop wrap keeps the voices and the effects running.
+    fn loop_to(&mut self, beat: f64) {
+        self.beat = beat;
+    }
 }
 
 pub(super) fn release_frames(pedal: bool, decay: f32, age: f32, damper: f32, rate: f64) -> u64 {

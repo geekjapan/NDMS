@@ -46,7 +46,6 @@ impl<F: FnMut(SessionTransition)> SessionObserver for F {
 
 #[derive(Clone, Copy)]
 enum ReplacementVoices {
-    Leave,
     Chase,
     HostedAttach { playing: bool },
 }
@@ -110,6 +109,17 @@ impl Renderer {
         immediate: bool,
         arrangement_running: bool,
     ) -> Result<u64, SceneError> {
+        self.queue_recording_lane(track, scene, immediate, true, arrangement_running)
+    }
+
+    fn queue_recording_lane(
+        &mut self,
+        track: usize,
+        scene: usize,
+        immediate: bool,
+        use_clip_quant: bool,
+        arrangement_running: bool,
+    ) -> Result<u64, SceneError> {
         self.validate_slot_track(track)?;
         let seam = self
             .loop_window
@@ -122,9 +132,9 @@ impl Renderer {
             .ok_or(SceneError::Unavailable)?
             .queue_empty_recording(
                 self.position,
-                track,
-                scene,
+                (track, scene),
                 immediate,
+                use_clip_quant,
                 arrangement_running,
                 seam,
             )?;
@@ -141,16 +151,24 @@ impl Renderer {
         arrangement_running: bool,
     ) -> Result<u64, SceneError> {
         let midi = self.midi.as_ref().ok_or(SceneError::Unavailable)?;
+        let mut count = 0usize;
         for (track, scene) in slots.clone() {
+            count += 1;
             self.validate_slot_track(track)?;
             midi.player
                 .validate_slot_target(&midi.timeline, track, Some(scene))
                 .map_err(scene_error)?;
         }
+        let use_clip_quant = count == 1;
         let mut scheduled = None;
         for (track, scene) in slots {
-            scheduled =
-                Some(self.queue_empty_recording(track, scene, immediate, arrangement_running)?);
+            scheduled = Some(self.queue_recording_lane(
+                track,
+                scene,
+                immediate,
+                use_clip_quant,
+                arrangement_running,
+            )?);
         }
         scheduled.ok_or(SceneError::Unavailable)
     }
@@ -289,13 +307,18 @@ impl Renderer {
         if self.faulted {
             return Err(SceneError::Unavailable);
         }
-        if self.session_clock_conflict {
-            return Err(SceneError::IncompatibleClock);
-        }
         self.midi
             .as_ref()
             .map(|_| ())
             .ok_or(SceneError::Unavailable)
+    }
+
+    /// Whether any slot holds an audio clip. Empty ones only take recordings.
+    pub(crate) fn has_audio_slots(&self) -> bool {
+        self.session_audio
+            .iter()
+            .flatten()
+            .any(|slots| !slots.is_empty())
     }
 
     pub fn session_audio_available(&self) -> bool {
@@ -485,24 +508,21 @@ impl Renderer {
             .beat_at_sample(self.position as f64, self.sample_rate)
     }
 
-    /// Carry insert tails and compensation across a gate update with unchanged routing and inserts.
-    pub fn continue_gate_audio(&mut self, previous: &mut Self) {
+    /// Keep the tails and the live input of an unchanged layout when the timeline moves under it.
+    pub fn continue_audio_from(&mut self, previous: &mut Self) {
         if self.sample_rate == previous.sample_rate && self.position == previous.position {
-            self.mixer.continue_delays(&mut previous.mixer);
             self.continue_insert_audio(previous);
+            self.continue_live_preview(previous);
         }
     }
 
-    /// Keep MIDI processors and routed ownership after rebinding a Session. Track order,
-    /// instruments and MIDI routing must match. A routing edit also keeps native voices.
-    pub fn continue_session_wires(&mut self, previous: &mut Self, keep_native_voices: bool) {
-        if self.sample_rate != previous.sample_rate
-            || self.position != previous.position
-            || self.tracks.len() != previous.tracks.len()
-        {
-            return;
+    /// Carry insert tails and compensation across a gate update with unchanged routing and inserts.
+    fn continue_gate_audio(&mut self, previous: &mut Self) {
+        if self.sample_rate == previous.sample_rate && self.position == previous.position {
+            self.mixer
+                .continue_from(&mut previous.mixer, &ndms_mixer::SamePlaces);
+            self.continue_insert_audio(previous);
         }
-        self.continue_session_wires_at_beat(previous, keep_native_voices, ReplacementVoices::Leave);
     }
 
     fn continue_session_wires_at_beat(
@@ -562,7 +582,7 @@ impl Renderer {
             if hosted_attach && (continued_voice || joins_from_loading || replaces_custom) {
                 next.chain.continue_hosted_attachment(&mut old.chain);
                 std::mem::swap(&mut next.loading_midi, &mut old.loading_midi);
-            } else if native_chain && (continued_voice || !chase_replacement_voices) {
+            } else if native_chain && continued_voice {
                 next.chain.continue_midi_routing_from(&mut old.chain);
             }
             if continued_voice {
@@ -676,94 +696,6 @@ impl Renderer {
         (runtime, pending)
     }
 
-    /// Rebind an External MIDI cable edit on the same track layout and sample clock.
-    pub fn continue_external_routes_from(&mut self, previous: &mut Self) -> bool {
-        use crate::rack::TrackInstrument;
-
-        if self.sample_rate != previous.sample_rate
-            || self.tracks.len() != previous.tracks.len()
-            || self.tracks.iter().chain(&previous.tracks).any(|track| {
-                matches!(track, TrackSource::Instrument(source)
-                if !source.chain.is_native()
-                    || !match &source.instrument {
-                        TrackInstrument::Leaf(leaf) => leaf.can_continue_midi_routing(),
-                        TrackInstrument::ExternalMidi(_) => true,
-                        _ => false,
-                    })
-            })
-        {
-            return false;
-        }
-        let (Some(next_midi), Some(old_midi)) = (&mut self.midi, &mut previous.midi) else {
-            return false;
-        };
-        if !next_midi.continue_external_routes(old_midi, &previous.tracks) {
-            return false;
-        }
-        self.position = previous.position;
-        self.loop_armed = previous.loop_armed;
-        self.loop_fade.continue_from(&previous.loop_fade);
-        self.arrangement_running = previous.arrangement_running;
-        std::mem::swap(&mut self.metronome, &mut previous.metronome);
-        self.continue_live_preview(previous);
-        for (track, (next, old)) in self.tracks.iter_mut().zip(&mut previous.tracks).enumerate() {
-            if let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old) {
-                next.chain.continue_midi_routing_from(&mut old.chain);
-                if let (TrackInstrument::Leaf(next), TrackInstrument::Leaf(old)) =
-                    (&mut next.instrument, &mut old.instrument)
-                {
-                    next.continue_midi_routing_from(old);
-                }
-                std::mem::swap(&mut next.wire, &mut old.wire);
-                if let (Some(next_midi), Some(old_midi)) = (&mut self.midi, &mut previous.midi) {
-                    if matches!(next.instrument, TrackInstrument::ExternalMidi(_))
-                        && let Some(wire) = &mut next.wire
-                    {
-                        next_midi.stage_local_expression(old_midi, track, wire);
-                    }
-                    next_midi
-                        .live
-                        .continue_observation_from(&mut old_midi.live, track);
-                }
-            }
-        }
-        true
-    }
-
-    /// A routing edit leaves the schedule intact. Arrangement playback from zero uses
-    /// indexed events, so there is no Session player to rebind or chase in that case.
-    pub fn continue_routing_from(&mut self, previous: &mut Self) -> bool {
-        use crate::rack::TrackInstrument;
-
-        if self.sample_rate != previous.sample_rate || self.tracks.len() != previous.tracks.len() {
-            return false;
-        }
-        let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) else {
-            return false;
-        };
-        if old.uses_player() {
-            if !self.continue_session_from(previous) {
-                return false;
-            }
-        } else {
-            // An indexed schedule has no note chase. Non-transferable voices need a seek.
-            if self.tracks.iter().chain(&previous.tracks).any(|track| {
-                matches!(track,TrackSource::Instrument(source)
-                if !source.chain.is_native() || match &source.instrument {
-                    TrackInstrument::Leaf(leaf) => !leaf.can_continue_midi_routing(),
-                    TrackInstrument::ExternalMidi(_) => false,
-                    instrument => !instrument.is_native(),
-                })
-            }) {
-                return false;
-            }
-            midi.continue_unchanged_schedule(old);
-            self.continue_playhead_from(previous);
-        }
-        self.continue_live_preview(previous);
-        true
-    }
-
     /// Keep Session sources and Strata playback while the Arrangement adopts a new tempo map.
     pub fn continue_strata_tempo_from(
         &mut self,
@@ -810,55 +742,33 @@ impl Renderer {
 
     /// Continue launches and slot phase after a same-generation mute, solo, or articulation map edit.
     pub fn continue_session_from(&mut self, previous: &mut Self) -> bool {
-        self.continue_session_rows(previous, None)
-    }
-
-    pub fn continue_session_rows(&mut self, previous: &mut Self, inserted: Option<usize>) -> bool {
-        self.rebind_session(previous, inserted, None)
-    }
-
-    /// Keep the running Session when an existing Session slot's length is the only edit.
-    pub fn continue_resized_session_slot(
-        &mut self,
-        previous: &mut Self,
-        slot: (usize, usize),
-    ) -> bool {
-        if let Some(tracks) = &self.session_audio
-            && tracks.get(slot.0).is_some_and(|slots| {
-                slots
-                    .binary_search_by_key(&slot.1, |clip| clip.scene)
-                    .is_ok()
-            })
-            && (self.sample_rate != previous.sample_rate
-                || tracks.iter().enumerate().any(|(track, slots)| {
-                    previous.active_slot(track).is_some_and(|scene| {
-                        slots
-                            .binary_search_by_key(&scene, |clip| clip.scene)
-                            .ok()
-                            .is_some_and(|index| slots[index].clip.has_disk_pages())
-                    })
-                }))
-        {
-            // A new streaming graph primes clip heads, not the active Session phase.
-            return false;
-        }
-        self.rebind_session(previous, None, Some(slot))
-    }
-
-    fn rebind_session(
-        &mut self,
-        previous: &mut Self,
-        inserted: Option<usize>,
-        resized_slot: Option<(usize, usize)>,
-    ) -> bool {
         let (Some(midi), Some(old_midi)) = (&mut self.midi, &mut previous.midi) else {
             return false;
         };
-        if !midi.rebind_session(old_midi, inserted, resized_slot) {
+        if !midi.continue_session_from(old_midi) {
             return false;
         }
         self.continue_playhead_from(previous);
         true
+    }
+
+    /// Go on where the graph of a closed output stopped, at this graph's own rate. Nota ea4778c2
+    /// leaves the transport and the slots alone when a device opens again
+    /// (io/AudioSessionManager.cpp 60-143). Both graphs must be of the same project.
+    pub fn resume_from(&mut self, previous: &mut Self) {
+        let stopped = previous.position as f64 + previous.tempo.sample_phase();
+        let position = stopped * self.sample_rate / previous.sample_rate;
+        let frame = position.round();
+        self.seek_with_phase(frame as u64, position - frame, false);
+        self.continue_session_from(previous);
+    }
+
+    /// Place a freshly prepared graph at the playhead without resetting its devices.
+    pub(crate) fn continue_position_from(&mut self, previous: &Self, (frame, phase): (u64, f64)) {
+        self.set_sample_phase(phase);
+        self.position = frame;
+        self.arrangement_running = previous.arrangement_running;
+        self.locate_playhead(frame);
     }
 
     fn continue_playhead_from(&mut self, previous: &mut Self) {

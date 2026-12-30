@@ -458,6 +458,7 @@ impl VoiceEngine for Operator {
                     .iter_mut()
                     .for_each(|voice| voice.active = false);
                 self.global = [0.0; 3];
+                self.tap.stop();
             }
             MidiEventKind::Controller {
                 controller: 128,

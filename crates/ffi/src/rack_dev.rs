@@ -92,41 +92,18 @@ pub extern "C" fn nota_rackdev_chain_count(e: *const NotaEngine, t: i32, host: i
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_add_chain(e: *mut NotaEngine, t: i32, host: i32, kind: i32) -> i32 {
     access(e, -1, -1, |engine| {
-        let append = |engine: &mut crate::state::Engine| {
-            edit_rack(engine, t, host, true, |rack| {
-                if rack.chains.len() >= chain_limit(rack.kind) {
-                    return Err(INVALID);
-                }
-                let instrument = chain_instrument(rack, host, kind)?;
-                let pos = rack.chains.len() as i32;
-                rack.chains.push(Chain {
-                    instrument,
-                    ..Chain::default()
-                });
-                Ok(pos)
-            })
-        };
-        let address = crate::rack::Address::from_host(host);
-        if let (
-            Some(track),
-            Ok(address @ (crate::rack::Address::Instrument | crate::rack::Address::Pad(_))),
-        ) = (engine.track_index(t), address)
-        {
-            let outer = match address {
-                crate::rack::Address::Pad(index) => Some(index),
-                _ => None,
-            };
-            engine.edit_retaining_insert(
-                ndms_engine::EffectId {
-                    node: ndms_engine::NodeId::Track(track),
-                    slot: None,
-                },
-                ndms_engine::InsertContinuation::AppendInstrumentChain { outer },
-                append,
-            )
-        } else {
-            append(engine)
-        }
+        edit_rack(engine, t, host, true, |rack| {
+            if rack.chains.len() >= chain_limit(rack.kind) {
+                return Err(INVALID);
+            }
+            let instrument = chain_instrument(rack, host, kind)?;
+            let pos = rack.chains.len() as i32;
+            rack.chains.push(Chain {
+                instrument,
+                ..Chain::default()
+            });
+            Ok(pos)
+        })
         .unwrap_or(-1)
     })
 }

@@ -486,28 +486,6 @@ fn preview_tempo(document: &ProjectDocument, manual: Option<f64>) -> Result<Temp
 }
 
 impl Renderer {
-    /// Both graphs must differ only in arrangement notes. The caller has
-    /// already positioned the replacement for a normal seek if voices changed.
-    pub fn continue_midi_notes_from(&mut self, previous: &mut Self) -> bool {
-        if self.position != previous.position || self.sample_rate != previous.sample_rate {
-            return false;
-        }
-        self.continue_gate_audio(previous);
-        let (Some(next), Some(old)) = (&mut self.midi, &mut previous.midi) else {
-            return false;
-        };
-        let phase = previous.tempo.sample_phase();
-        if !old.reconcile_arrangement(&mut next.timeline, &mut next.player, self.position, phase)
-            || !self.continue_routing_from(previous)
-        {
-            return false;
-        }
-        self.set_sample_phase(phase);
-        self.continue_session_wires(previous, true);
-        self.take_routed_restart();
-        true
-    }
-
     #[cfg(any(
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))

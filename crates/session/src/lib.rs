@@ -19,7 +19,7 @@ pub use curves::builtin::{
     sorted_lane_points,
 };
 use curves::overrides::ManualTarget;
-pub use curves::{ParameterCheckpoint, RecordedParameters};
+pub use curves::{ParameterCheckpoint, RecordedParameters, at_hand_tempo};
 mod device;
 pub use device::clipboard::{DeviceClipboardDestination, DeviceClipboardSource, DeviceSnapshot};
 pub use device::eq::read_eq_annotation_state;
@@ -42,7 +42,7 @@ mod mod_wheel;
 use curves::caught::KeptParameters;
 pub use launch_mapping::{LaunchMapping, LaunchSource, LaunchTarget};
 use live_mix::LiveMix;
-pub use live_mix::{ListenerEdit, ListenerTarget, MixerStep};
+pub use live_mix::{ListenerEdit, ListenerTarget};
 mod midi_import;
 pub use midi_import::{MidiImportTarget, MidiImportWork, PreparedMidiImport, read_midi_audition};
 mod song_midi;
@@ -96,6 +96,8 @@ pub use strata::{
     STRATA_LAYER_GAIN_DB, StrataLayerEdit, StrataLayerInfo, StrataStateInfo, StrataTarget,
 };
 mod studio;
+mod take_impact;
+pub use take_impact::TakeImpact;
 mod track_authoring;
 pub use track_authoring::TrackSnapshot;
 pub mod twin;

@@ -57,12 +57,6 @@ impl Renderer {
         };
         self.has_strata(effect) || matches!(effect.node, NodeId::Track(track) if lent(track))
     }
-
-    /// Whether a note, gate or slot length edit moves this rack here from the old graph.
-    pub fn continues_audio_rack(&self, rack: EffectId) -> bool {
-        self.effects.continues_audio_rack(rack)
-    }
-
     /// Keep the running loop across a prepared tempo-only graph change.
     pub fn continue_strata_from(&mut self, previous: &mut Self, effect: EffectId) {
         if self.sample_rate() == previous.sample_rate() {

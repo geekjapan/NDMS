@@ -164,7 +164,11 @@ fn gamepad_recorded_hold_survives_a_graph_rebuild_and_a_new_take() {
     assert_eq!(control.pressed_pitches(initial, 1), 0);
 
     control
-        .publish_session_gates(next, Renderer::prepare(session.document(), 48_000).unwrap())
+        .publish_edit(
+            next,
+            Renderer::prepare(session.document(), 48_000).unwrap(),
+            ndms_engine::GraphMap::in_place(session.document(), session.document()),
+        )
         .unwrap();
     audio.process(&mut [[0.; 2]; 128]);
     assert!(drive(&mut control, &mut audio, rebuilt, 35, &[0]).is_empty());

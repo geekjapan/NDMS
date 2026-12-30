@@ -4,16 +4,32 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use ndms_engine::LiveMidiKind as MidiEventKind;
-use ndms_engine::{LIVE_MIDI_CAPACITY, LiveMidiEvent, Renderer};
+use ndms_engine::{GraphMap, LIVE_MIDI_CAPACITY, LiveMidiEvent, Renderer};
 use ndms_project::ProjectDocument;
-use ndms_realtime::{GraphStamp, LiveMidiSubmitError, connect};
+use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError, connect};
 use serde_json::json;
 
 fn renderer() -> Renderer {
-    let doc = ProjectDocument::new()
+    Renderer::prepare(&song(), 48_000).unwrap()
+}
+
+fn song() -> ProjectDocument {
+    ProjectDocument::new()
         .with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":0}}]}))
+        .unwrap()
+}
+
+/// Publish the next version of a project whose tracks and devices keep their places.
+fn publish_version(
+    control: &mut Control,
+    stamp: GraphStamp,
+    old: &ProjectDocument,
+    next: &ProjectDocument,
+) {
+    let renderer = Renderer::prepare(next, 48_000).unwrap();
+    control
+        .publish_edit(stamp, renderer, GraphMap::in_place(old, next))
         .unwrap();
-    Renderer::prepare(&doc, 48_000).unwrap()
 }
 
 fn event(kind: MidiEventKind) -> LiveMidiEvent {
@@ -261,9 +277,7 @@ fn instrument_bypass_fades_a_held_voice_and_requires_a_new_press() {
         revision: 2,
         ..stamp
     };
-    control
-        .publish_sound_edit(off, Renderer::prepare(&doc, 48_000).unwrap(), Some(0))
-        .unwrap();
+    publish_version(&mut control, off, &song(), &doc);
     check_callback(|| audio.process_interleaved(&mut output, 2));
     assert!(peak(&output[..64]) > playing * 0.2);
     assert_eq!(output[1022..], [0.0; 2]);
@@ -274,7 +288,7 @@ fn instrument_bypass_fades_a_held_voice_and_requires_a_new_press() {
         revision: 3,
         ..stamp
     };
-    control.publish_sound_edit(on, renderer(), Some(0)).unwrap();
+    publish_version(&mut control, on, &doc, &song());
     check_callback(|| audio.process_interleaved(&mut output, 2));
     assert_eq!(output, [0.0; 1024]);
     control.enqueue_live_midi(on, &[press]).unwrap();
@@ -334,18 +348,16 @@ fn instrument_parameter_edit_preserves_held_voice_and_note_off() {
         .enqueue_live_midi(stamp, &[release(queued, 92)])
         .unwrap();
 
-    let mut next = Renderer::prepare(&document, 48_000).unwrap();
+    // Pentad amp sustain
+    let state = ndms_instruments::with_parameter_value(14, None, 55, 0.2).unwrap();
+    let (edited, state) = document.with_plugin_state(&state).unwrap();
+    let mut manifest = edited.manifest().clone();
+    manifest["tracks"][0]["instrument"]["state"] = json!(state);
+    let edited = edited.with_manifest(manifest).unwrap();
+    let mut next = Renderer::prepare(&edited, 48_000).unwrap();
     let after = next.observe_instruments().unwrap().unwrap();
     control
-        .publish_instrument_parameter(
-            next_stamp,
-            next,
-            ndms_engine::InstrumentParameterEdit {
-                track: 0,
-                index: 55, // Pentad amp sustain
-                value: 0.2,
-            },
-        )
+        .publish_edit(next_stamp, next, GraphMap::in_place(&document, &edited))
         .unwrap();
     check_callback(|| audio.process_interleaved(&mut output, 2));
     assert!(output.iter().any(|sample| sample.abs() > 1e-4));
@@ -609,7 +621,7 @@ fn a_note_edit_keeps_pending_multi_channel_taps_and_pedal_up_in_order() {
         if block == 1 {
             control.enqueue_live_midi(stamp, &events).unwrap();
             reference.enqueue_live_midi(stamp, &events).unwrap();
-            control.publish_midi_notes(next, renderer()).unwrap();
+            publish_version(&mut control, next, &song(), &song());
         }
         let mut expected = [[0.0; 2]; 256];
         let mut actual = expected;
@@ -754,10 +766,9 @@ fn a_full_queue_of_short_chords_survives_note_previews_commits_and_stop() {
                 .unwrap(),
             1 | 6 => control.cancel_midi_preview(),
             3 => {
+                let old = if stamp == first { &base } else { &edited };
                 stamp.revision += 1;
-                control
-                    .publish_midi_notes(stamp, Renderer::prepare(&edited, 48_000).unwrap())
-                    .unwrap();
+                publish_version(&mut control, stamp, old, &edited);
             }
             _ => {}
         }
@@ -783,14 +794,13 @@ fn a_full_queue_of_short_chords_survives_note_previews_commits_and_stop() {
 
 #[test]
 fn clearing_the_last_clip_note_does_not_drop_an_incoming_live_tap() {
-    let prepare = |notes| {
-        let doc = ProjectDocument::new()
+    let version = |notes| {
+        ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":0},
                 "midiClips":[{"startBeat":0,"lengthBeats":4,"notes":notes}]}]
             }))
-            .unwrap();
-        Renderer::prepare(&doc, 48_000).unwrap()
+            .unwrap()
     };
     let stamp = GraphStamp {
         generation: 1,
@@ -800,8 +810,11 @@ fn clearing_the_last_clip_note_does_not_drop_an_incoming_live_tap() {
         revision: 2,
         ..stamp
     };
-    let (mut control, mut audio) =
-        connect(prepare(json!([{"pitch":64,"start":0,"length":1}])), stamp);
+    let (played, cleared) = (
+        version(json!([{"pitch":64,"start":0,"length":1}])),
+        version(json!([])),
+    );
+    let (mut control, mut audio) = connect(Renderer::prepare(&played, 48_000).unwrap(), stamp);
     control.play();
     let mut block = [[0.0; 2]; 256];
     audio.process(&mut block);
@@ -815,9 +828,7 @@ fn clearing_the_last_clip_note_does_not_drop_an_incoming_live_tap() {
     control
         .enqueue_live_midi(stamp, &[key(0.85), key(0.0)])
         .unwrap();
-    control
-        .publish_midi_notes(next, prepare(json!([])))
-        .unwrap();
+    publish_version(&mut control, next, &played, &cleared);
     check_callback(|| audio.process(&mut block));
     assert_eq!(control.pressed_pitches(next, 0), 1 << 69);
     assert!(block.iter().flatten().any(|s| s.abs() > 1e-3));

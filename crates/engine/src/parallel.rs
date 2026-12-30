@@ -272,7 +272,7 @@ fn prepare_sources(
         return Err(ParallelRenderError::InvalidWorkerCount.into());
     }
     let mut renderer = Renderer::prepare(doc, sample_rate)?;
-    if renderer.loop_window.is_some() || renderer.session_audio.is_some() {
+    if renderer.loop_window.is_some() || renderer.has_audio_slots() {
         return Err(ParallelRenderError::UnsupportedArrangement.into());
     }
     let eligible = renderer

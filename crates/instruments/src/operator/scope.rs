@@ -38,11 +38,16 @@ impl Tap {
         }
     }
 
+    /// The voices ended. The spectrum still shows what was heard last.
+    pub(super) fn stop(&mut self) {
+        self.envelopes = IDLE;
+    }
+
     pub(super) fn reset(&mut self) {
         self.ring.fill(0.);
         self.head = self.head.wrapping_add(RING as u32);
         self.f0 = 0.;
-        self.envelopes = IDLE;
+        self.stop();
     }
 }
 

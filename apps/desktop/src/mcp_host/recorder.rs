@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Context};
 use ndms_mcp::{HostAction, HostRequest, HostRequestError, RecorderAction, SessionAction};
-use ndms_session::{ProjectSession, Stamp};
+use ndms_session::{ProjectSession, SessionTakeKind, SessionTakePlan, Stamp};
 
 use crate::{Desktop, card_actions::StrataTake, record::ScriptRecorderSnapshot};
 
@@ -182,12 +182,18 @@ impl Review {
         };
         let prompt = match action {
             RecorderAction::RecordSlot { track, scene } => {
-                format!(
-                    "Record scene {} on {}?{}",
-                    scene + 1,
-                    track_label(*track),
-                    crate::record::over_clip_notice(session, *track, *scene)
-                )
+                let (number, label) = (scene + 1, track_label(*track));
+                match SessionTakePlan::changes_clip(session, *track, *scene) {
+                    None => format!("Record scene {number} on {label}?"),
+                    Some(SessionTakeKind::Midi) => {
+                        format!("Overdub into the MIDI clip in scene {number} on {label}?")
+                    }
+                    Some(SessionTakeKind::Audio) => {
+                        format!(
+                            "Replace the audio clip in scene {number} on {label} with a new take?"
+                        )
+                    }
+                }
             }
             RecorderAction::RecordScene { scene } => {
                 format!(

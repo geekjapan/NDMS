@@ -460,7 +460,8 @@ mod tests {
 
     #[test]
     fn fusion_mode_controls_route_undo_redo_and_reopen_at_the_selected_latency() {
-        use crate::playback::RoutingEdit;
+        use crate::playback::Follower;
+        use ndms_engine::{EffectId, NodeId};
         use ndms_project::ProjectDocument;
         let ctx = test_context();
         let mut song = session(29);
@@ -475,9 +476,13 @@ mod tests {
         assert!(
             matches!(edits[..], [Command::SetDeviceParameter { index: ALGORITHM, value, .. }] if value == 3.0 / 14.0)
         );
-        let before = RoutingEdit::before(&song);
+        let insert = EffectId {
+            node: NodeId::Track(0),
+            slot: Some(0),
+        };
+        let mut playing = Follower::new(&song);
         song.apply(song.stamp(), &edits).unwrap();
-        assert!(before.morphing_inserts_only(&song));
+        assert_eq!(playing.follow(&song).insert_before(insert), Some(insert));
         assert_eq!(latency(song.document()), 512);
         let panel = frame(&ctx, &song, vec![]).0;
         let (_, edits) = frame(&ctx, &song, click(painted_text(&panel, "Fine")));
@@ -495,13 +500,12 @@ mod tests {
         ndms_storage::save_as(song.document(), &path).unwrap();
         assert_eq!(latency(&ProjectDocument::open(&path).unwrap()), 1024);
         for (undo, frames) in [(true, 512), (true, 2048), (false, 512), (false, 1024)] {
-            let before = RoutingEdit::before(&song);
             if undo {
                 song.undo(song.stamp()).unwrap();
             } else {
                 song.redo(song.stamp()).unwrap();
             }
-            assert!(before.morphing_inserts_only(&song));
+            assert_eq!(playing.follow(&song).insert_before(insert), Some(insert));
             assert_eq!(latency(song.document()), frames);
         }
     }

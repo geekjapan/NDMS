@@ -156,6 +156,8 @@ pub(crate) struct Key {
     target: EffectId,
     pub(crate) child: Option<(usize, usize)>,
     source: usize,
+    /// The last graph change kept the notes of this key.
+    continued: bool,
     held: [u16; 128],
     order: [u8; 128],
     order_len: usize,
@@ -328,6 +330,53 @@ impl MidiKeys {
         }
     }
 
+    /// Keep the notes held on every key input whose device and source are in both graphs.
+    pub fn continue_from(&mut self, previous: &mut Self, map: &crate::GraphMap) {
+        for (index, key) in self.notes.iter_mut().enumerate() {
+            key.continued = false;
+            let Some((target, child)) = map.device_before(key.target, key.child) else {
+                continue;
+            };
+            let source = map.tracks().previous(key.source);
+            let same = |old: &Key| {
+                old.target == target
+                    && old.child == child
+                    && Some(old.source) == source
+                    && std::mem::discriminant(&old.current) == std::mem::discriminant(&key.current)
+            };
+            let old = &mut previous.notes;
+            // An unmoved key is at the same index.
+            let from = Some(index).filter(|&index| old.get(index).is_some_and(same));
+            if let Some(from) = from.or_else(|| old.iter().position(same)) {
+                std::mem::swap(key, &mut old[from]);
+                std::mem::swap(&mut key.target, &mut old[from].target);
+                std::mem::swap(&mut key.child, &mut old[from].child);
+                std::mem::swap(&mut key.source, &mut old[from].source);
+                key.continued = true;
+            }
+        }
+    }
+
+    /// Give a key that was connected by the last edit the notes that its source already holds.
+    /// Nota keeps the held keys with the source (render/RenderMidiAndSynth.cpp 758-790).
+    pub fn join_held(&mut self, tracks: &[crate::TrackSource]) {
+        for key in self.notes.iter_mut().filter(|key| !key.continued) {
+            let Some(crate::TrackSource::Instrument(source)) = tracks.get(key.source) else {
+                continue;
+            };
+            for event in source.wire.held() {
+                key.apply(event.kind);
+            }
+            match &mut key.current {
+                // The notes started before this block.
+                MidiKey::Note(note) => note.onset = None,
+                MidiKey::Trigger(trigger) => *trigger = false,
+                _ => {}
+            }
+            key.continued = true;
+        }
+    }
+
     pub fn reset(&mut self) {
         for key in &mut self.notes {
             key.held.fill(0);
@@ -383,6 +432,7 @@ impl Key {
             target,
             child,
             source,
+            continued: false,
             held: [0; 128],
             order: [0; 128],
             order_len: 0,
@@ -390,6 +440,10 @@ impl Key {
             values: [current; MIX_FRAMES],
             struck: false,
         }
+    }
+
+    pub fn child(&self) -> Option<(usize, usize)> {
+        self.child
     }
 
     /// Whether the last captured span brought any MIDI.

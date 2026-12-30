@@ -219,7 +219,7 @@ impl ActiveEditor {
         if stamp != previous {
             let drawn = before.is_some_and(|before| before.presentation_only(session));
             if !drawn {
-                *change = Some(GraphChange::Replace);
+                *change = Some(GraphChange::Edit);
             } else if change.is_none() {
                 *change = Some(GraphChange::Presentation);
             }

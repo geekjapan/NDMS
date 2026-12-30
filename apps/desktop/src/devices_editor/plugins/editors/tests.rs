@@ -172,7 +172,7 @@ fn f1715_a_project_save_takes_the_settings_of_every_editor() {
     second.send(settings(2)).unwrap();
     assert!(matches!(
         rig.save(),
-        Poll::Ready(Ok(Some(crate::playback::GraphChange::Replace)))
+        Poll::Ready(Ok(Some(crate::playback::GraphChange::Edit)))
     ));
     assert_eq!(rig.states(), [true, true]);
     assert!(rig.editor.finish_project_snapshot(true).is_none());

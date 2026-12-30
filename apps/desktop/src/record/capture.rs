@@ -40,6 +40,7 @@ fn capture_midi_channels(
     route.channels_for(uid) & selected_channel
 }
 
+mod live_edit;
 mod live_tempo;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod midi;
@@ -54,19 +55,20 @@ pub(crate) use midi::host_time;
 ))]
 pub(super) use midi::set_host_time;
 
+mod device;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use device::Input;
 use ndms_engine::{HardwareMonitorRoute, NodeId};
-use ndms_io::{
-    ChannelPair, Input, InputChannels, InputDevice, InputRoute, InputStatus, OutputMonitor,
-};
+use ndms_io::{ChannelPair, InputChannels, InputDevice, InputRoute, InputStatus, OutputMonitor};
 use ndms_realtime::{BusCapture, GraphStamp, SessionEvent, SessionEventKind};
 use ndms_recording::{
-    AudioRoute, CaptureStats, MidiMode, MidiRoute, ProjectLoop, Recorder, RecordingConfig,
-    RecordingError, RecordingSpan as Range, SessionTempoAnchor, Source,
+    AudioRoute, CaptureStats, InputTime, MidiMode, MidiRoute, ProjectLoop, Recorder,
+    RecordingConfig, RecordingError, RecordingSpan as Range, SessionTempoAnchor, Source,
 };
 use ndms_recording::{SessionSpan, SessionWrap};
 use ndms_session::{ProjectSession, SessionTakePlan, Stamp};
@@ -83,6 +85,8 @@ pub(super) struct Settings {
     pub(super) input_port: Option<ndms_io::InputPort>,
     #[cfg(test)]
     pub(super) test_device: Option<ndms_io::InputPort>,
+    /// Why the system keeps the input from this take.
+    pub(super) input_denied: Option<String>,
     pub(super) disabled_inputs: std::collections::BTreeSet<u16>,
     pub(super) midi_ports: Vec<i32>,
     pub(super) midi_mpe: crate::settings::MpeInputPreferences,
@@ -108,6 +112,7 @@ impl Default for Settings {
             input_port: None,
             #[cfg(test)]
             test_device: None,
+            input_denied: None,
             disabled_inputs: Default::default(),
             midi_ports: Vec::new(),
             midi_mpe: Default::default(),
@@ -130,6 +135,9 @@ impl Default for Settings {
 
 impl Settings {
     pub(super) fn input_device(&self) -> Result<InputDevice, String> {
+        if let Some(error) = &self.input_denied {
+            return Err(error.clone());
+        }
         let id = self
             .audio_device
             .as_deref()
@@ -260,7 +268,6 @@ pub(super) fn audio_source(
 pub(super) fn arrangement_bus(
     session: &ProjectSession,
     settings: &Settings,
-    beat: f64,
 ) -> Result<Option<NodeId>, &'static str> {
     let manifest = session.document().manifest();
     let tracks = manifest["tracks"]
@@ -279,23 +286,34 @@ pub(super) fn arrangement_bus(
             bus = Some(source);
         }
     }
-    let transport = &manifest["transport"];
-    if bus.is_some() && transport["loopOn"] == true {
-        if settings.punch_enabled || settings.loop_enabled {
-            return Err(
-                "Turn off the project loop to use Punch or Loop takes with an internal bus.",
-            );
-        }
-        if transport["loopStart"]
-            .as_f64()
-            .is_some_and(|start| beat < start)
-        {
-            return Err(
-                "Move the playhead to the project loop or turn it off before recording an internal bus.",
-            );
-        }
+    if bus.is_some()
+        && manifest["transport"]["loopOn"] == true
+        && (settings.punch_enabled || settings.loop_enabled)
+    {
+        return Err("Turn off the project loop to use Punch or Loop takes with an internal bus.");
     }
     Ok(bus)
+}
+
+/// The internal bus that a Session audio slot records, if its track routes from a bus
+/// (Nota ea4778c2 recording/EngineRecording.cpp 467).
+pub(super) fn slot_bus(
+    session: &ProjectSession,
+    track_index: usize,
+) -> Result<Option<NodeId>, &'static str> {
+    let tracks = session.document().manifest()["tracks"]
+        .as_array()
+        .ok_or("The project does not contain a track list.")?;
+    let Some(track) = tracks.get(track_index) else {
+        return Err("The recording target track is unavailable.");
+    };
+    if track["type"].as_i64().unwrap_or_default() != 0 {
+        return Ok(None);
+    }
+    match audio_source(track, track_index, tracks.len())? {
+        AudioSource::Bus(node) => Ok(Some(node)),
+        AudioSource::Physical(..) => Ok(None),
+    }
 }
 
 pub(crate) fn hardware_channels(track: &Value) -> Result<(u16, u8), &'static str> {
@@ -482,6 +500,8 @@ pub(super) struct CaptureReport {
     pub(super) problem: Option<String>,
     pub(super) parameter_recovery_note: Option<String>,
     pub(super) monitor_note: Option<String>,
+    /// Why the take goes on without the input device, or which tracks it never reached.
+    pub(super) input_note: Option<String>,
     pub(super) disabled_tracks: usize,
     pub(super) unavailable_tracks: usize,
     pub(super) skipped_audio_tracks: usize,
@@ -491,13 +511,21 @@ pub(super) struct CaptureReport {
 }
 
 impl CaptureReport {
-    // Incomplete takes are still available to review and save separately. In particular,
-    // silence inserted for lost frames must never punch out existing audio automatically.
+    /// Whether the take lands by itself. Input that was lost on the way plays as silence, as in
+    /// Nota ea4778c2 (recording/EngineRecording.cpp 351-358), and the journal is kept. A take
+    /// that no input reached would only punch a hole into the song.
     fn can_apply(&self, take: &ndms_recording::Recording) -> bool {
-        self.lossless(take)
+        let takes = take.takes();
+        self.problem.is_none()
+            && self.parameter_recovery_note.is_none()
+            && take.parameter_recovery_issue().is_none()
             && !self.count_in_cancelled
             && !self.rolling_cancelled
-            && !take.takes().is_empty()
+            && !takes.is_empty()
+            && (takes[0].audio.is_empty()
+                || takes.iter().any(|take| {
+                    (take.audio.iter()).any(|lane| lane.missing_frames < take.frame_count)
+                }))
     }
 
     pub(super) fn lossless(&self, take: &ndms_recording::Recording) -> bool {
@@ -528,6 +556,8 @@ pub(super) struct Capture {
     span: Range,
     parameter_tempo: Option<TempoMap>,
     parameter_writes: BTreeMap<usize, Vec<Write>>,
+    /// The undo and redo steps that are older than the automation written last.
+    automation_history: Option<(usize, usize)>,
     pub(super) parameter_lap: Option<ParameterPosition>,
     arrangement_beat: Option<f64>,
     count_in: Option<ArrangementCountIn>,
@@ -540,6 +570,7 @@ pub(super) struct Capture {
     session: Option<Session>,
     monitoring: bool,
     tempo: live_tempo::LiveTempo,
+    edits: live_edit::LiveEdits,
     placement: Option<Placement>,
 }
 
@@ -684,35 +715,87 @@ struct BusInput {
     capture: BusCapture,
     routes: Vec<ndms_recording::AudioInput>,
     next_frame: u64,
+    /// Rolling Session slot bus takes anchor `next_frame` on the callback block that writes sample 0.
+    anchor: Option<(ndms_io::RecordingClock, u64, u64)>,
 }
 
 impl BusInput {
+    fn resolve_anchor(&mut self, current_looped_frames: Option<u64>) -> bool {
+        let Some((clock, base_looped, capture_frame)) = &self.anchor else {
+            return true;
+        };
+        let Some(anchor) = clock.rolling_anchor() else {
+            return false;
+        };
+        let mut frame = anchor.frame.saturating_add(*base_looped);
+        if frame < *capture_frame
+            && let Some(looped) = current_looped_frames
+        {
+            frame = anchor.frame.saturating_add(looped);
+        }
+        self.next_frame = frame;
+        self.anchor = None;
+        true
+    }
+
     fn end_frame(&self) -> u64 {
+        if self.anchor.is_some() {
+            return self.next_frame;
+        }
         self.next_frame + self.capture.available_frames() as u64
     }
 
-    fn pump(&mut self, generation: u64) {
+    /// Where the recorded track was deleted. Only silence follows.
+    fn source_end(&self) -> Option<u64> {
+        let silent = self.capture.silent_frames();
+        (silent != 0).then(|| self.end_frame() - silent)
+    }
+
+    fn pump(&mut self, generation: u64, min_frame: Option<u64>, placed: bool) {
+        if !self.resolve_anchor(None) {
+            return;
+        }
         let mut samples = [[0.0; 2]; 1024];
-        let mut remaining = self.capture.available_frames();
-        while remaining != 0 {
+        if let Some(punch_in) = min_frame {
+            while self.next_frame < punch_in && self.capture.available_frames() != 0 {
+                let skip = (punch_in - self.next_frame).min(samples.len() as u64) as usize;
+                let (dropped, count) = self.capture.read_run(&mut samples[..skip]);
+                self.next_frame += (dropped + count) as u64;
+                if dropped == 0 && count == 0 {
+                    break;
+                }
+            }
+        }
+        if !placed {
+            return;
+        }
+        while self.capture.available_frames() != 0 {
             let writable = self
                 .routes
                 .iter()
                 .map(|route| route.available_frames())
                 .min()
                 .unwrap_or(0);
-            let capacity = remaining.min(writable).min(samples.len());
-            let count = self.capture.read(&mut samples[..capacity]);
-            if count == 0 {
+            let capacity = writable.min(samples.len());
+            let (dropped, count) = self.capture.read_run(&mut samples[..capacity]);
+            self.next_frame += dropped as u64;
+            if count != 0 {
+                for route in &mut self.routes {
+                    route.push(generation, self.next_frame, &samples[..count]);
+                }
+                self.next_frame += count as u64;
+            }
+            if dropped == 0 && count == 0 {
                 break;
             }
-            for route in &mut self.routes {
-                route.push(generation, self.next_frame, &samples[..count]);
-            }
-            self.next_frame += count as u64;
-            remaining -= count;
         }
     }
+}
+
+pub(super) struct SlotBus {
+    pub(super) rate: u32,
+    pub(super) capture: BusCapture,
+    pub(super) rolling: Option<ndms_io::RecordingClock>,
 }
 
 pub(super) enum Target {
@@ -726,7 +809,11 @@ pub(super) enum Target {
         bus: bool,
     },
     Performance(ArrangementRolling),
-    Slot(SessionTakePlan, Option<ndms_io::RecordingClock>),
+    Slot(
+        SessionTakePlan,
+        Option<ndms_io::RecordingClock>,
+        Option<SlotBus>,
+    ),
 }
 
 struct Session {
@@ -804,20 +891,12 @@ impl Session {
     }
 }
 
-fn use_output_clock(input: u32, output: u32, frames: i64, bus: bool) -> Result<bool, String> {
-    if input == output {
-        Ok(true)
-    } else if frames == 0 && !bus {
-        // Without pre-roll or a bus the physical input can record on its own clock.
-        Ok(false)
-    } else {
-        Err(
-            "Arrangement count-in requires the input and output to use the same sample rate."
-                .into(),
-        )
-    }
+fn without_input(error: &str) -> String {
+    format!(
+        "Audio tracks are not recorded. {}. MIDI is.",
+        error.trim_end_matches('.')
+    )
 }
-
 impl Capture {
     pub(super) fn start(
         root: &Path,
@@ -828,21 +907,37 @@ impl Capture {
         target: Target,
     ) -> Result<(Self, Option<Vec<OutputMonitor>>), String> {
         let performance = matches!(target, Target::Performance(_));
-        let (beat, slot, bus, count_in, clock, rolling, rolling_bus) = match target {
-            Target::Arrangement {
-                beat,
-                bus,
-                count_in,
-            } => (beat, None, bus, count_in, None, None, false),
-            Target::Rolling { plan, bus } => {
-                let clock = Some(plan.clock.clone());
-                (0.0, None, None, None, clock, Some(plan), bus)
-            }
-            Target::Performance(plan) => (0.0, None, None, None, None, Some(plan), false),
-            Target::Slot(plan, clock) => {
-                (plan.start_beat, Some(plan), None, None, clock, None, false)
-            }
-        };
+        let (beat, slot, bus, slot_bus_rolling, count_in, clock, rolling, rolling_bus) =
+            match target {
+                Target::Arrangement {
+                    beat,
+                    bus,
+                    count_in,
+                } => (beat, None, bus, None, count_in, None, None, false),
+                Target::Rolling { plan, bus } => {
+                    let clock = Some(plan.clock.clone());
+                    (0.0, None, None, None, None, clock, Some(plan), bus)
+                }
+                Target::Performance(plan) => (0.0, None, None, None, None, None, Some(plan), false),
+                Target::Slot(plan, clock, slot_bus) => {
+                    let (bus, rolling_clock) = match slot_bus {
+                        Some(slot_bus) => {
+                            (Some((slot_bus.rate, slot_bus.capture)), slot_bus.rolling)
+                        }
+                        None => (None, None),
+                    };
+                    (
+                        plan.start_beat,
+                        Some(plan),
+                        bus,
+                        rolling_clock,
+                        None,
+                        clock,
+                        None,
+                        false,
+                    )
+                }
+            };
         let tracks = session.document().manifest()["tracks"]
             .as_array()
             .ok_or("The project does not contain a track list.")?;
@@ -872,10 +967,7 @@ impl Capture {
             }
             match track["type"].as_i64().unwrap_or_default() {
                 0 => {
-                    let source = if slot.is_some() {
-                        let (first, width) = hardware_channels(track)?;
-                        AudioSource::Physical(first, width)
-                    } else if selection.includes(index, track) {
+                    let source = if slot.is_some() || selection.includes(index, track) {
                         audio_source(track, index, tracks.len())?
                     } else {
                         skipped_audio_tracks += 1;
@@ -951,10 +1043,21 @@ impl Capture {
                 "Arm at least one audio or MIDI track.".into()
             });
         }
+        // Nota ea4778c2 records its MIDI lanes when the audio input cannot start
+        // (recording/EngineRecording.cpp 100 and 163).
+        let goes_on_without_input = !midi_routes.is_empty();
+        let mut input_note = None;
         let device = if selected_audio.is_empty() {
             None
         } else {
-            Some(settings.input_device()?)
+            match settings.input_device() {
+                Err(error) if goes_on_without_input => {
+                    input_note = Some(without_input(&error));
+                    selected_audio.clear();
+                    None
+                }
+                device => Some(device?),
+            }
         };
         let mut mappings = Vec::with_capacity(selected_audio.len());
         let requested = selected_audio.len();
@@ -979,53 +1082,17 @@ impl Capture {
             return Err("No armed input is available on the selected device.".into());
         }
         let device = device.filter(|_| !mappings.is_empty());
-        let rate = device.as_ref().map_or_else(
-            || {
-                bus.as_ref().map_or_else(
-                    || {
-                        slot.map_or_else(
-                            || {
-                                rolling.as_ref().map_or_else(
-                                    || count_in.as_ref().map_or(48_000, |plan| plan.rate),
-                                    |plan| plan.rate,
-                                )
-                            },
-                            |plan| plan.rate,
-                        )
-                    },
-                    |(rate, _)| *rate,
-                )
-            },
-            |device| device.config().sample_rate,
-        );
-        let count_in = match count_in {
-            Some(plan)
-                if use_output_clock(
-                    rate,
-                    plan.rate,
-                    plan.frames,
-                    bus.is_some() || !routed_lanes.is_empty(),
-                )? =>
-            {
-                Some(plan)
-            }
-            _ => None,
-        };
+        // The song's clock places the take. A device at another rate keeps its own samples, and
+        // only their length and position are converted (EngineRecording.cpp:206-212, 540-541).
+        let input_rate = device.as_ref().map(|device| device.config().sample_rate);
+        let rate = (bus.as_ref().map(|(rate, _)| *rate))
+            .or(slot.map(|plan| plan.rate))
+            .or(rolling.as_ref().map(|plan| plan.rate))
+            .or(count_in.as_ref().map(|plan| plan.rate))
+            .or(input_rate)
+            .unwrap_or(48_000);
+        let input_time = InputTime::new(rate, input_rate.unwrap_or(rate));
         let clock = count_in.as_ref().map(|plan| plan.clock.clone()).or(clock);
-        if rolling.as_ref().is_some_and(|plan| rate != plan.rate) {
-            return Err("Arrangement playback and the input must use the same sample rate.".into());
-        }
-        if slot.is_some_and(|plan| rate != plan.rate) {
-            return Err("The Session input and playback must use the same sample rate.".into());
-        }
-        if bus
-            .as_ref()
-            .is_some_and(|(output_rate, _)| rate != *output_rate)
-        {
-            return Err(
-                "The physical input and internal bus must use the same sample rate.".into(),
-            );
-        }
         let monitors: Vec<_> = selected_audio
             .iter()
             .filter(|(index, _)| settings.input_port.is_none() && tracks[*index]["monitor"] == true)
@@ -1071,7 +1138,11 @@ impl Capture {
             .into_iter()
             .map(|(track, (first, width))| (track, AudioSource::Physical(first, width)))
             .chain(bus_tracks)
-            .map(|(track, source)| source.route(track, settings))
+            .map(|(track, source)| {
+                let mut route = source.route(track, settings);
+                route.source = route.source.at_input_rate(input_time);
+                route
+            })
             .collect::<Vec<_>>();
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         if !midi_routes.is_empty() {
@@ -1125,7 +1196,8 @@ impl Capture {
             midi: midi_routes,
             session_slots: slot.is_none(),
         };
-        let armed_audio = config.audio.iter().map(|route| route.track).collect();
+        let armed_audio: Vec<usize> = config.audio.iter().map(|route| route.track).collect();
+        let audio_lanes = armed_audio.clone();
         let parameter_tempo = (slot.is_none() && !performance).then(|| tempo.clone());
         let mut placement = None;
         let (mut stream, recorder, mut rolling) = if let Some(plan) = rolling {
@@ -1184,10 +1256,21 @@ impl Capture {
             rolling.bus_routes = bus_routes;
             None
         } else {
-            bus.map(|(_, capture)| BusInput {
-                capture,
-                routes: bus_routes,
-                next_frame: span.start,
+            bus.map(|(_, capture)| {
+                let (next_frame, anchor) = match (&slot, slot_bus_rolling) {
+                    (Some(plan), Some(clock)) => (
+                        span.start,
+                        Some((clock, plan.looped_frames, plan.capture_frame)),
+                    ),
+                    (Some(_), None) => (span.punch_in.unwrap_or(span.start), None),
+                    (None, _) => (span.start, None),
+                };
+                BusInput {
+                    capture,
+                    routes: bus_routes,
+                    next_frame,
+                    anchor,
+                }
             })
         };
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -1217,14 +1300,16 @@ impl Capture {
         let audio_clock = match (&count_in, clock) {
             (Some(plan), Some(clock)) => Some(clock.after_count_in(plan.count_in().clone())),
             (_, clock) => clock,
-        };
+        }
+        .map(|clock| clock.at_rate(rate));
+        let input_start = input_time.input_frame(span.start);
         let mut output_monitor = None;
         let input = device
             .map(|device| {
                 if let Some(output_rate) = monitor_rate.filter(|_| !monitors.is_empty()) {
                     let (input, outputs) = device.start_monitored_recording(
                         generation,
-                        span.start,
+                        input_start,
                         routes,
                         audio_clock,
                         (&monitors, output_rate),
@@ -1235,22 +1320,30 @@ impl Capture {
                 } else if slot.is_some() {
                     device.start_session_recording(
                         generation,
-                        span.start,
+                        input_start,
                         routes,
                         None,
                         audio_clock,
                     )
                 } else {
-                    device.start_recording(generation, span.start, routes, None, audio_clock)
+                    device.start_recording(generation, input_start, routes, None, audio_clock)
                 }
+                .map(|input| Input::new(input, input_time))
             })
-            .transpose()
-            .map_err(|error| {
+            .transpose();
+        let input = match input {
+            Err(error) if goes_on_without_input => {
+                input_note = Some(without_input(&error.to_string()));
+                output_monitor = None;
+                None
+            }
+            input => input.map_err(|error| {
                 format!(
                     "{error}. Recovery journal: {}",
                     recorder.directory().display()
                 )
-            })?;
+            })?,
+        };
         let session = slot.is_none().then(|| {
             let mut take = Session::new(stream.session, origin.stamp, span.start);
             take.armed_audio = armed_audio;
@@ -1269,6 +1362,7 @@ impl Capture {
                 span,
                 parameter_tempo,
                 parameter_writes: BTreeMap::new(),
+                automation_history: None,
                 parameter_lap: None,
                 arrangement_beat: (slot.is_none() && rolling.is_none()).then_some(beat),
                 rolling,
@@ -1278,6 +1372,7 @@ impl Capture {
                 stop: None,
                 report: CaptureReport {
                     monitor_note,
+                    input_note,
                     disabled_tracks,
                     unavailable_tracks,
                     skipped_audio_tracks,
@@ -1286,6 +1381,7 @@ impl Capture {
                 session,
                 monitoring: false,
                 tempo: Default::default(),
+                edits: live_edit::LiveEdits::with_audio_lanes(audio_lanes),
                 placement,
             },
             output_monitor,
@@ -1342,6 +1438,7 @@ impl Capture {
             span,
             parameter_tempo: None,
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: None,
             count_in: None,
@@ -1354,6 +1451,7 @@ impl Capture {
             session: Some(session),
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
             placement: None,
         })
     }
@@ -1451,6 +1549,7 @@ impl Capture {
                 span,
                 parameter_tempo: arrangement.then(|| session.playback_tempo().unwrap()),
                 parameter_writes: BTreeMap::new(),
+                automation_history: None,
                 parameter_lap: None,
                 arrangement_beat: arrangement.then_some(0.0),
                 count_in: None,
@@ -1462,6 +1561,7 @@ impl Capture {
                 session: session_capture,
                 monitoring: false,
                 tempo: Default::default(),
+                edits: Default::default(),
                 placement: None,
             },
             stream.midi,
@@ -1502,6 +1602,16 @@ impl Capture {
         }
     }
 
+    /// Block until the writer has taken in everything that the input has delivered.
+    #[cfg(test)]
+    pub(super) fn wait_for_audio(&self) {
+        self.wait_for_placement();
+        assert!(
+            self.unplaced() || self.rolling_waiting() || self.recorder.flush(),
+            "the recording writer stopped"
+        );
+    }
+
     #[cfg(test)]
     pub(super) fn preview_test_clock(&mut self, now: u64) {
         self.now = now;
@@ -1516,7 +1626,7 @@ impl Capture {
         settings: &Settings,
         target: Target,
     ) -> Result<(Self, ndms_recording::CaptureStream), String> {
-        let Target::Slot(plan, _) = target else {
+        let Target::Slot(plan, _, _) = target else {
             unreachable!("synthetic Session slot");
         };
         let span = slot_span(&plan);
@@ -1566,6 +1676,7 @@ impl Capture {
             span,
             parameter_tempo: None,
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: None,
             count_in: None,
@@ -1577,6 +1688,7 @@ impl Capture {
             session: None,
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
             placement: None,
         };
         Ok((capture, stream))
@@ -1591,7 +1703,7 @@ impl Capture {
         _: Option<u32>,
         target: Target,
     ) -> Result<(Self, Option<Vec<OutputMonitor>>), String> {
-        let Target::Slot(plan, _) = target else {
+        let Target::Slot(plan, _, _) = target else {
             unreachable!("synthetic Session slot");
         };
         let span = slot_span(&plan);
@@ -1646,6 +1758,7 @@ impl Capture {
                 span,
                 parameter_tempo: None,
                 parameter_writes: BTreeMap::new(),
+                automation_history: None,
                 parameter_lap: None,
                 arrangement_beat: None,
                 count_in: None,
@@ -1657,6 +1770,7 @@ impl Capture {
                 session: None,
                 monitoring: false,
                 tempo: Default::default(),
+                edits: Default::default(),
                 placement: Some(placement),
             },
             None,
@@ -1721,7 +1835,10 @@ impl Capture {
                         capture,
                     }),
             )
-            .filter_map(|slot| Some((project.track_id(slot.track)?, slot)))
+            .filter_map(|slot| {
+                let track = self.track_id(slot.track)?;
+                project.track_index(track).map(|_| (track, slot))
+            })
             .flat_map(|(track, slot)| {
                 let (launch, stop) = slot.frames;
                 let frames = launch.max(begin)..stop.min(end);
@@ -1804,7 +1921,12 @@ impl Capture {
         }
     }
 
-    pub(super) fn session_event(&mut self, event: SessionEvent) {
+    pub(super) fn session_event(&mut self, mut event: SessionEvent) {
+        match &mut event.kind {
+            SessionEventKind::TakeCarried { next, .. } => self.reach_edit(*next),
+            SessionEventKind::Transition(change) => change.track = self.take_track(change.track),
+            _ => {}
+        }
         let exclusive = self.performance_only();
         let Some(session) = &mut self.session else {
             return;
@@ -1934,6 +2056,7 @@ impl Capture {
             }
             SessionEventKind::SceneClip { .. }
             | SessionEventKind::QueuedClip { .. }
+            | SessionEventKind::TakeCarried { .. }
             | SessionEventKind::ActiveSlotSnapshot { .. } => {}
             SessionEventKind::PassStarted { clock, .. } => {
                 if self.count_in.is_some() && self.tempo.played.is_some() {
@@ -2072,6 +2195,11 @@ impl Capture {
         self.request_stop();
     }
 
+    #[cfg(test)]
+    pub(super) fn test_prevent_auto_apply(&mut self) {
+        self.report.parameter_recovery_note = Some("Parameter recovery issue in test.".into());
+    }
+
     pub(super) fn report(&self) -> &CaptureReport {
         &self.report
     }
@@ -2100,8 +2228,12 @@ impl Capture {
     pub(super) fn loop_midi_replay(
         &self,
     ) -> Option<(ndms_recording::MidiReplay, u32, Option<TempoMap>)> {
+        let mut replay = self.recorder.midi_replay(self.now)?;
+        if let Some(landing) = &self.origin.landing {
+            replay.follow_tracks(landing.clone());
+        }
         let opening = self.laps().map(|(_, opening)| opening.clone());
-        Some((self.recorder.midi_replay(self.now)?, self.rate, opening))
+        Some((replay, self.rate, opening))
     }
 
     pub(super) fn arrangement_audio_previews(
@@ -2159,13 +2291,15 @@ impl Capture {
             .filter(|preview| !preview.is_audio())
             .filter_map(|preview| {
                 let beat = |frame| self.beat_at_sample(frame, tempo);
+                let track = self.project_track(session, preview.track())?;
                 let part = |frame| match self.laps() {
                     Some((clock, _)) => clock.unrolled(frame),
                     None => self.span.take_frame(frame, false),
                 };
                 let begin = self.span.punch_in.unwrap_or(self.span.start);
                 let part = (begin, self.cue(begin, tempo), part);
-                MidiTake::arrangement(session, &preview, part, now, self.rate, beat, replace)
+                let track = (session, track);
+                MidiTake::arrangement(track, &preview, part, now, self.rate, beat, replace)
             })
             .collect()
     }
@@ -2181,20 +2315,16 @@ impl Capture {
         None
     }
 
-    pub(super) fn disarm_midi(&mut self, _track: usize) -> bool {
+    pub(super) fn disarm_midi(&mut self, track: ndms_session::TrackId) -> bool {
+        let Some(_track) = self.origin.tracks.iter().position(|&own| own == track) else {
+            return false;
+        };
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if (self.arrangement_beat.is_some() || self.rolling())
             && let Some(midi) = &self.midi
             && midi.tracks().any(|id| id == _track)
         {
-            if self.bus.is_none()
-                && self.input.is_none()
-                && self
-                    .rolling
-                    .as_ref()
-                    .is_none_or(|r| r.bus_routes.is_empty())
-                && !midi.tracks().any(|id| id != _track)
-            {
+            if !self.edits.has_open_audio() && !midi.tracks().any(|id| id != _track) {
                 return true;
             }
             let status = self.input.as_ref().map(Input::status);
@@ -2217,6 +2347,71 @@ impl Capture {
             midi.close_track(_track, generation, frame);
         }
         false
+    }
+
+    /// Disarm one audio track during an Arrangement take: stops the take if it is the last open
+    /// lane, otherwise finalizes that lane here so it can land while the other lanes continue
+    /// (Nota ea4778c2 recording/EngineRecordingInputs.cpp 62-66, EngineRecordingAudio.cpp 126-170).
+    pub(super) fn disarm_audio(
+        &mut self,
+        track: ndms_session::TrackId,
+        can_land_now: bool,
+    ) -> DisarmAudio {
+        if !(self.arrangement_beat.is_some() || self.rolling()) {
+            return DisarmAudio::Ignored;
+        }
+        let Some(lane) =
+            self.edits
+                .audio_lanes
+                .iter()
+                .enumerate()
+                .find_map(|(lane, &track_index)| {
+                    (!self.edits.disarmed_audio.contains(&lane)
+                        && self.origin.tracks.get(track_index) == Some(&track))
+                    .then_some(lane)
+                })
+        else {
+            return DisarmAudio::Ignored;
+        };
+        let other_audio = (0..self.edits.audio_lanes.len())
+            .any(|other| other != lane && !self.edits.disarmed_audio.contains(&other));
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        let other_midi = self
+            .midi
+            .as_ref()
+            .is_some_and(|midi| midi.tracks().next().is_some());
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        let other_midi = false;
+        if !other_audio && !other_midi {
+            return DisarmAudio::StopTake;
+        }
+        let placed = !self.unplaced();
+        if let Some(bus) = &mut self.bus {
+            bus.pump(self.origin.stamp.generation, self.span.punch_in, placed);
+            self.now = bus.end_frame();
+        }
+        let frame = self.current_frame();
+        if !can_land_now || (self.rolling() && !self.recorder.rolling_ready()) {
+            self.recorder.stop_audio_lane(lane, frame);
+            return DisarmAudio::Ignored;
+        }
+        match self.recorder.finish_audio_lane(lane, frame) {
+            Ok(mut recording) => {
+                self.edits.disarmed_audio.push(lane);
+                self.origin.place_tracks(&mut recording);
+                if recording.takes().is_empty() {
+                    DisarmAudio::Ignored
+                } else {
+                    DisarmAudio::Land(Box::new(recording), self.origin.manual_bpm)
+                }
+            }
+            Err(error) => {
+                self.report
+                    .problem
+                    .get_or_insert_with(|| format!("Could not finalize disarmed track: {error}"));
+                DisarmAudio::Ignored
+            }
+        }
     }
 
     /// Begin this take with the keys that are already down.
@@ -2388,28 +2583,21 @@ impl Capture {
         }
     }
 
-    /// Whether a mixer step in the history leaves this take as it is. Recorded automation starts
-    /// from the values before the step.
-    pub(super) fn survives_mixer_history(&self) -> bool {
-        self.arrangement_beat.is_some() && !self.stopping() && self.parameter_writes.is_empty()
+    /// Automation was just written. The history below this depth is older than it.
+    pub(super) fn wrote_parameters(&mut self, history: (usize, usize)) {
+        self.automation_history = Some(history);
     }
 
-    /// Whether this take depends on the running graph, so that a new graph would end it.
-    pub(super) fn follows_playback(&self) -> bool {
-        self.rolling.is_some()
-            || self.count_in.is_some()
-            || self.bus.is_some()
-            || self.is_session()
-            || self.monitoring
-    }
-
-    pub(super) fn belongs_to(&self, stamp: Stamp) -> bool {
-        self.origin.stamp == stamp
-    }
-
-    /// Land this take in the project that a mixer step in the history produced.
-    pub(super) fn follow_history(&mut self, session: &ProjectSession) {
-        self.origin = Origin::from_session(session);
+    /// Whether the next undo or redo is newer than the automation of this take. An older one
+    /// would restore the project from before a move that is already recorded.
+    pub(super) fn keeps_automation(&self, history: (usize, usize), redo: bool) -> bool {
+        self.automation_history.is_none_or(|(undone, redone)| {
+            if redo {
+                history.1 > redone
+            } else {
+                history.0 > undone
+            }
+        })
     }
 
     pub(super) fn keep_parameters(&mut self) {
@@ -2474,7 +2662,10 @@ impl Capture {
 
     #[cfg(test)]
     pub(super) fn test_take_host_time(&self) -> Option<u64> {
-        self.count_in.as_ref()?.clock.host_time()
+        match &self.rolling {
+            Some(rolling) => rolling.timing.plan.clock.host_time(),
+            None => self.count_in.as_ref()?.clock.host_time(),
+        }
     }
 
     /// Whether the callback has rendered the first block of this take or of its count-in.
@@ -2579,6 +2770,7 @@ impl Capture {
             capture,
             routes: std::mem::take(&mut rolling.bus_routes),
             next_frame: 0,
+            anchor: None,
         });
         if let Some(pass) = take.session {
             self.expect_session_snapshot(pass);
@@ -2632,7 +2824,10 @@ impl Capture {
     }
 
     pub(super) fn arrangement_output_stopped(&mut self, error: Option<&str>) {
-        if self.bus.is_none() && self.count_in.is_none() && self.rolling.is_none() {
+        if (self.bus.is_none() || self.arrangement_beat.is_none())
+            && self.count_in.is_none()
+            && self.rolling.is_none()
+        {
             return;
         }
         if let Some(error) = error {
@@ -2692,6 +2887,12 @@ impl Capture {
         });
     }
 
+    pub(super) fn sync_slot_bus_loops(&mut self, looped_frames: u64) {
+        if let Some(bus) = &mut self.bus {
+            bus.resolve_anchor(Some(looped_frames));
+        }
+    }
+
     pub(super) fn tick(&mut self) -> bool {
         if self.rolling_waiting() {
             if self.stop.is_some() {
@@ -2714,7 +2915,7 @@ impl Capture {
         let unplaced = self.unplaced();
 
         if let Some(bus) = &mut self.bus {
-            bus.pump(self.origin.stamp.generation);
+            bus.pump(self.origin.stamp.generation, self.span.punch_in, !unplaced);
             self.now = bus.end_frame();
         }
         self.observe_bus();
@@ -2782,11 +2983,10 @@ impl Capture {
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let routed_pending = false;
         // A sealed bus can finish before the last latency-corrected input samples arrive.
-        if self.now >= end
-            && self.recorder.audio_frames_ready(end)
-            && !gamepad_pending
-            && !routed_pending
-        {
+        // Without the input device, nothing more arrives for its tracks.
+        let audio_ready = self.input.is_none() && self.report.input_note.is_some()
+            || self.recorder.audio_frames_ready(end);
+        if self.now >= end && audio_ready && !gamepad_pending && !routed_pending {
             true
         } else if Instant::now() >= timeout {
             self.report.problem.get_or_insert_with(|| {
@@ -2828,7 +3028,12 @@ impl Capture {
         if let Some(mut midi) = self.midi.take() {
             midi.finish(self.stop.map(|(end, _)| end));
         }
-        if let Some(bus) = &self.bus {
+        let placed = !self.unplaced();
+        if let Some(bus) = &mut self.bus {
+            bus.capture.seal();
+            if placed {
+                bus.pump(self.origin.stamp.generation, self.span.punch_in, true);
+            }
             self.now = bus.end_frame();
         }
         let end = self.stop.map_or(self.now, |(end, _)| end.min(self.now));
@@ -2869,9 +3074,17 @@ impl Capture {
             origin: self.origin,
             recorder: self.recorder,
             end,
+            internal_end: self.bus.as_ref().and_then(BusInput::source_end),
+            disarmed_audio: self.edits.disarmed_audio,
             report: self.report,
         }
     }
+}
+
+pub(super) enum DisarmAudio {
+    Ignored,
+    StopTake,
+    Land(Box<ndms_recording::Recording>, Option<f64>),
 }
 
 pub(super) struct Finalize {
@@ -2879,6 +3092,8 @@ pub(super) struct Finalize {
     origin: Origin,
     recorder: Recorder,
     end: u64,
+    internal_end: Option<u64>,
+    disarmed_audio: Vec<usize>,
     report: CaptureReport,
 }
 
@@ -2888,11 +3103,12 @@ impl Finalize {
     }
 
     pub(super) fn finish(mut self) -> Finished {
-        if !self.origin.parameters.is_empty() {
+        let parameters = self.origin.landing_parameters();
+        if !parameters.is_empty() {
             let result = self
                 .origin
                 .parameter_snapshot
-                .checkpoint_parameters(&self.origin.parameters)
+                .checkpoint_parameters(&parameters)
                 .map_err(RecordingError::from)
                 .and_then(|checkpoint| self.recorder.checkpoint_parameters(&checkpoint));
             if let Err(error) = result {
@@ -2901,7 +3117,23 @@ impl Finalize {
                 ));
             }
         }
-        let recording = self.recorder.finish(self.end);
+        let mut recording = self.recorder.finish(self.end);
+        if let Ok(take) = &mut recording {
+            if let Some(end) = self.internal_end {
+                take.end_internal_audio(end);
+            }
+            if !self.disarmed_audio.is_empty() {
+                take.drop_audio_lanes(&self.disarmed_audio);
+            }
+            self.origin.place_tracks(take);
+            let unheard = take.leave_out_unheard_audio();
+            if !unheard.is_empty() && self.report.input_note.is_none() {
+                let tracks: Vec<_> = (unheard.iter())
+                    .map(|&track| self.origin.track_title(track))
+                    .collect();
+                self.report.input_note = Some(format!("No input reached {}.", tracks.join(", ")));
+            }
+        }
         let prepared = recording
             .as_ref()
             .ok()
@@ -3797,7 +4029,7 @@ mod tests {
                 ..Settings::default()
             };
             assert!(!has_armed_hardware(&session, &settings));
-            let node = arrangement_bus(&session, &settings, 0.1).unwrap().unwrap();
+            let node = arrangement_bus(&session, &settings).unwrap().unwrap();
             let tap = control.start_bus_capture(stamp, node, 256).unwrap();
             let (mut capture, monitor) = Capture::start(
                 scratch.path(),
@@ -4152,15 +4384,18 @@ mod tests {
         let finished = capture.stop_streams().finish();
         assert!(finished.report.problem.is_none());
         assert_eq!(finished.report.bus_dropped, 128);
-        assert!(
-            finished.prepared.is_none(),
-            "a dropout must be reviewed before replacing audio"
-        );
+        // Nota ea4778c2 appends the dropped frames as silence and lands the take
+        // (recording/EngineRecording.cpp 351-358).
+        assert!(matches!(finished.prepared, Some(Ok(_))));
         let recording = finished.recording.unwrap();
         let [take] = recording.takes() else {
             panic!("expected one take");
         };
         assert_eq!((take.start_frame, take.frame_count), (0, 384));
+        assert_eq!(
+            take.audio[0].gaps.as_slice(),
+            std::slice::from_ref(&(128..256))
+        );
         let (audio, channels) =
             Audio::read_wav_file(&std::fs::File::open(&take.audio[0].path).unwrap()).unwrap();
         assert_eq!((audio.sample_rate, channels), (rate, 2));
@@ -4230,7 +4465,7 @@ mod tests {
             ..Settings::default()
         };
         assert!(has_armed_hardware(session, &settings));
-        let node = arrangement_bus(session, &settings, 0.05).unwrap().unwrap();
+        let node = arrangement_bus(session, &settings).unwrap().unwrap();
         let tracks = session.document().manifest()["tracks"].as_array().unwrap();
         let config = RecordingConfig {
             generation: stamp.generation,
@@ -4260,6 +4495,7 @@ mod tests {
             capture: control.start_bus_capture(stamp, node, 128).unwrap(),
             routes: inputs.audio,
             next_frame: start,
+            anchor: None,
         };
         let tempo = session.playback_tempo().unwrap();
         let track = session.track_id(1).unwrap();
@@ -4278,6 +4514,7 @@ mod tests {
             span: range(&tempo, rate, 0.05, &settings, &Value::Null).unwrap(),
             parameter_tempo: Some(tempo),
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: Some(0.05),
             count_in: None,
@@ -4290,6 +4527,7 @@ mod tests {
             session: None,
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
             placement: None,
         }));
         control.seek(start);
@@ -4453,7 +4691,7 @@ mod tests {
         );
         let settings = Settings::default();
         assert!(has_armed_hardware(&session, &settings));
-        assert_eq!(arrangement_bus(&session, &settings, 0.0), Ok(None));
+        assert_eq!(arrangement_bus(&session, &settings), Ok(None));
 
         let settings = Settings {
             disabled_inputs: [0].into(),
@@ -4497,7 +4735,7 @@ mod tests {
         let primary = Settings::default();
         assert!(!has_armed_hardware(&session, &primary));
         assert_eq!(
-            arrangement_bus(&session, &primary, 0.0),
+            arrangement_bus(&session, &primary),
             Ok(Some(NodeId::Master))
         );
         let multi = Settings {
@@ -4506,7 +4744,7 @@ mod tests {
         };
         assert!(has_armed_hardware(&session, &multi));
         assert_eq!(
-            arrangement_bus(&session, &multi, 0.0),
+            arrangement_bus(&session, &multi),
             Err("A take can record only one distinct internal bus.")
         );
         assert!(audio_source(&json!({"recordInput":2}), 0, 3).is_err());
@@ -4546,20 +4784,9 @@ mod tests {
                     .contains("Turn off the project loop"),
             );
         }
-        app.recording.settings = Settings::default();
-        app.playback.beat = 2.0;
-        app.recording_action(RecordingAction::Start, &ctx);
-        assert!(matches!(app.recording.phase, Phase::Idle));
-        assert!(
-            app.recording
-                .message
-                .as_deref()
-                .unwrap()
-                .contains("Move the playhead")
-        );
         let session = &app.workspace.as_ref().unwrap().session;
         assert_eq!(
-            arrangement_bus(session, &Settings::default(), 6.0),
+            arrangement_bus(session, &Settings::default()),
             Ok(Some(NodeId::Master))
         );
     }
@@ -4776,6 +5003,7 @@ mod tests {
             span,
             parameter_tempo: None,
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: Some(0.0),
             count_in: None,
@@ -4788,6 +5016,7 @@ mod tests {
             session: None,
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
             placement: None,
         }));
         app.dispatch(
@@ -5052,6 +5281,7 @@ mod tests {
             },
             parameter_tempo: None,
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: Some(1.0),
             count_in: None,
@@ -5064,6 +5294,7 @@ mod tests {
             session: None,
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
             placement: None,
         }));
         app.recording.recovery_root = Some(root.path().to_owned());
@@ -5309,15 +5540,6 @@ mod tests {
         let tempo = TempoMap::from_manifest(reopened.manifest()).unwrap();
         assert_eq!(tempo.beat_to_frame(start, 48_000), 200);
         assert_eq!(tempo.beat_to_frame(start + length, 48_000), 1_200);
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    #[test]
-    fn f0876_only_an_optional_session_clock_can_fall_back_to_input_rate() {
-        assert!(!super::use_output_clock(44_100, 48_000, 0, false).unwrap());
-        assert!(super::use_output_clock(48_000, 48_000, 0, false).unwrap());
-        assert!(super::use_output_clock(44_100, 48_000, 1, false).is_err());
-        assert!(super::use_output_clock(44_100, 48_000, 0, true).is_err());
     }
 
     #[test]

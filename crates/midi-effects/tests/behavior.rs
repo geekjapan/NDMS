@@ -695,6 +695,55 @@ fn a_zero_gate_arp_never_sorts_its_release_before_its_onset() {
     assert!(events[1].frame_offset > events[0].frame_offset);
 }
 
+/// Nota leaves out what does not fit a device's own tables and plays the rest: addHeld in
+/// Arpeggiator.cpp 241-249 and MidiNoteLength.h 119-126, the queues in MidiChord.cpp 222-223 and
+/// MidiRandom.h 114-116. Reporting it as a fault would silence the whole song.
+#[test]
+fn f0853_keys_past_a_devices_limit_are_left_out_without_a_fault() {
+    let keys = |pitches: std::ops::Range<u8>, channel| {
+        pitches.map(move |pitch| MidiEvent {
+            channel,
+            ..note(
+                0,
+                true,
+                pitch,
+                100,
+                1_000 * u64::from(channel) + u64::from(pitch),
+            )
+        })
+    };
+    let block = |kind: MidiEffectKind, params: Vec<f32>, input: &[MidiEvent]| {
+        let mut fx = prepare(json!([{"kind": kind as i32, "params": params}]));
+        let mut output = Vec::new();
+        let fits = fx.process_limited_checked(0, 4_800, input, 1_024, |_| None, |e| output.push(e));
+        assert!(fits, "{kind:?}");
+        let on = |event: &&MidiEvent| matches!(event.kind, MidiEventKind::NoteOn { .. });
+        output.iter().filter(on).count()
+    };
+
+    let arp = MidiEffectKind::Arpeggiator;
+    let order = (0..arp.param_count()).find(|&i| arp.param(i).unwrap().name == "Order");
+    let mut whole_chord = defaults(arp);
+    whole_chord[order.unwrap()] = 5.0;
+    let held: Vec<_> = keys(20..60, 0).collect();
+    assert_eq!(block(arp, whole_chord, &held), 32);
+
+    // The 65th key and later are only missing from the lengths Length measures.
+    let held: Vec<_> = keys(0..100, 0).collect();
+    let length = defaults(MidiEffectKind::NoteLength);
+    assert_eq!(block(MidiEffectKind::NoteLength, length, &held), 100);
+
+    // Two channels hold more keys than one keyboard has.
+    let held: Vec<_> = keys(0..128, 0).chain(keys(0..20, 1)).collect();
+    for kind in [
+        MidiEffectKind::Chord,
+        MidiEffectKind::Scale,
+        MidiEffectKind::Random,
+    ] {
+        assert!(block(kind, defaults(kind), &held) >= 100, "{kind:?}");
+    }
+}
+
 /// Pitches of the pinned MidiRandom for notes 60, 64 and 67 after 0 to 3 resets.
 const PASSES: [[u8; 3]; 4] = [[71, 65, 72], [55, 60, 65], [72, 67, 69], [57, 65, 75]];
 

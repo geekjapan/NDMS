@@ -56,7 +56,10 @@ impl RenderWorkers {
             && frames != 0
             && renderer.arrangement_running
             && !renderer.loop_armed
-            && renderer.session_audio.is_none()
+            && !renderer.has_audio_slots()
+            // A slot that records silences its track's Arrangement clips.
+            && !(renderer.session_audio.is_some()
+                && renderer.midi.as_ref().is_some_and(|midi| midi.uses_player()))
             && renderer.streams.is_none()
     }
 

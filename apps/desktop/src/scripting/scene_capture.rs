@@ -114,7 +114,9 @@ mod tests {
     #[test]
     fn f2228_a_playing_song_with_nothing_to_launch_captures_no_slots() {
         for (tracks, launchable) in [
-            (json!([{"type":0}]), false),
+            (json!([{"type":2,"returnIndex":0}]), false),
+            // An empty audio track can launch what is recorded into it, so the clock is read.
+            (json!([{"type":0}]), true),
             (json!([{"type":1,"instrument":{"kind":0}}]), true),
         ] {
             let document = ProjectDocument::new()

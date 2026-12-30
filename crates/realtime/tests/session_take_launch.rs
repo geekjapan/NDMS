@@ -464,3 +464,77 @@ fn a_waiting_take_starts_at_the_loop_seam_when_the_song_wraps_before_its_quantum
         assert_eq!(stopped, [0, 1], "{bpm} {lap}");
     }
 }
+
+/// EngineSession.cpp 538-600: the clip that a MIDI take adds to is launched on its own quantum.
+#[test]
+fn f2228_a_take_over_a_midi_clip_plays_it_from_the_boundary() {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "sceneCount":2, "transport":{"bpm":120},
+            "session":{"launchQuant":4},
+            "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[
+                {"scene":1,"lengthBeats":1,"quant":0.5,"launchMode":1,"loop":true,
+                 "notes":[{"pitch":60,"start":0,"length":0.5,"velocity":1}]}
+            ]}]
+        }))
+        .unwrap();
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 0,
+    };
+    // Beat 0.5 on the clip's quantum, beat 4 on the song's (when the clip uses default), or at once.
+    for (clip_quant, quantized, start) in [
+        (0.5, true, 12_000),
+        (-1.0, true, 96_000),
+        (0.5, false, 4_800),
+    ] {
+        let mut manifest = project.manifest().clone();
+        manifest["tracks"][0]["sessionSlots"][0]["quant"] = json!(clip_quant);
+        let project = project.with_manifest(manifest).unwrap();
+        let (mut control, mut callback) =
+            connect(Renderer::prepare(&project, 48_000).unwrap(), stamp);
+        control.play();
+        callback.process(&mut [[0.0; 2]; 4_800]);
+        let request = control
+            .queue_recording_boundary(stamp, 0, 1, quantized)
+            .unwrap();
+        callback.process(&mut [[0.0; 2]; 200]);
+        assert_eq!(control.poll_session_receipt().unwrap().id, request);
+        let outcome = control.recording_boundary_outcome(request).unwrap();
+        assert_eq!(
+            outcome,
+            SessionOutcome::SlotQueued {
+                track: 0,
+                scene: 1,
+                frame: start
+            }
+        );
+        let mut heard = vec![[0.0; 2]; 110_000];
+        for block in heard.chunks_mut(500) {
+            callback.process(block);
+        }
+        let began = std::iter::from_fn(|| control.poll_session_event())
+            .filter_map(|event| match event.kind {
+                SessionEventKind::Transition(change) if change.started => Some(change.frame),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(began, [start]);
+        assert!(control.snapshot().session_slots_active);
+        // The clip's note sounds in the block after the start, and again one loop later.
+        let first = (start.max(5_000) - 5_000) as usize;
+        let loud = |from: usize| {
+            heard[from..from + 2_000]
+                .iter()
+                .any(|frame| frame[0].abs() > 1e-3)
+        };
+        assert!(
+            first < 2_000 || !loud(first - 2_000),
+            "{clip_quant} {quantized}"
+        );
+        assert!(loud(first), "{clip_quant} {quantized}");
+        if first + 26_000 < heard.len() {
+            assert!(loud(first + 24_000), "{clip_quant} {quantized}");
+        }
+    }
+}

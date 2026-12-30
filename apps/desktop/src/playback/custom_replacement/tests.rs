@@ -410,16 +410,16 @@ fn f2392_playback_waits_for_a_release_longer_than_ten_seconds() {
         }
         position += block.len();
         player.app.tick(&player.ctx);
-        if !player.app.playback.playing {
+        assert!(player.app.playback.playing);
+        if loud > 0 && position - loud >= RATE as usize / 4 {
             break;
         }
-        assert!(position < 40 * RATE as usize, "playback never stopped");
+        assert!(position < 40 * RATE as usize, "release never finished");
     }
     assert!(
         loud > 12 * RATE as usize,
         "the release was cut after {loud} frames"
     );
-    assert!(position - loud < RATE as usize / 4);
 }
 
 #[test]

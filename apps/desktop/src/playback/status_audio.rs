@@ -177,7 +177,7 @@ impl Playback {
         if live {
             self.connect_at(ctx, session, route, resume, NativeConnection::ChangeBuffer)?;
             self.preferred.buffer_frames = frames;
-            if let Some(beat) = resume.filter(|_| !self.preparing) {
+            if let Some(beat) = resume.filter(|_| !self.preparing && !self.playing) {
                 self.start_playing(tempo, beat);
             }
         } else {
@@ -185,7 +185,7 @@ impl Playback {
             self.preferred.buffer_frames = frames;
             self.route.set_buffer_frames(frames);
             self.open_shared_output(ctx, session, route, resume)?;
-            if let Some(beat) = resume.filter(|_| !self.preparing) {
+            if let Some(beat) = resume.filter(|_| !self.preparing && !self.playing) {
                 self.start_playing(tempo, beat);
             }
         }

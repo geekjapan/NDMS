@@ -1062,14 +1062,17 @@ impl Rhythm {
         }
     }
 
-    /// Before the engines swap, give the running insert DSP this graph's readback.
+    /// Before the engines swap, give the running insert DSP this graph's readback. Where a
+    /// readback cannot leave its DSP, the readers of this graph follow it.
     pub(crate) fn exchange_insert_readback(&mut self, running: &mut Self) {
         if !self.inserts_hand_over {
             return;
         }
         let next = self.effects.iter_mut().flatten();
         for (next, old) in next.zip(running.effects.iter_mut().flatten()) {
-            next.effect.continue_observed_runtime_from(&mut old.effect);
+            if !next.effect.continue_observed_runtime_from(&mut old.effect) {
+                (next.effect).continue_with_prepared_observation_from(&mut old.effect);
+            }
             std::mem::swap(&mut next.effect, &mut old.effect);
         }
     }

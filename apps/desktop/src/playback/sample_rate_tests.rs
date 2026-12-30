@@ -62,6 +62,37 @@ fn isolated(fixtures: &[&str]) -> bool {
     false
 }
 
+/// A null device that takes the next 64 frames only after a pause, where the null device alone
+/// returns at once. A plug-in process answers for each 64 frames, and has the pause to do so on a
+/// busy machine.
+fn paced_device() -> String {
+    use rustix::fs::{CWD, FileType, Mode, mknodat};
+    use std::io::Read;
+
+    // A pipe lets its writer go on only when a whole page is free, so 64 frames fill one page.
+    const CHANNELS: usize = 16;
+    const PAGE: usize = 64 * CHANNELS * size_of::<i32>();
+    let path = std::env::current_dir().unwrap().join("output.pcm");
+    mknodat(CWD, &path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+    // It is also open for writing here, so it outlasts each stream.
+    let mut output = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    std::thread::spawn(move || {
+        while output.read_exact(&mut [0; PAGE]).is_ok() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let path = path.display();
+    format!(
+        "pcm.!default {{ type plug ttable {{ 0.0 1 1.1 1 }} slave {{ format S32_LE \
+         channels {CHANNELS} pcm {{ type file slave.pcm {{ type null }} file \"{path}\" \
+         format raw }} }} }}\n"
+    )
+}
+
 fn route(rate: u32) -> OutputRoute {
     OutputSettings {
         sample_rate: Some(rate),
@@ -77,6 +108,8 @@ fn f0981_explicit_rate_requires_a_real_match_and_preserves_the_last_working_stre
         return;
     }
     let config = std::env::current_dir().unwrap().join("alsa.conf");
+    // The null device alone plays several beats while this thread waits for its turn.
+    write_config(&config, &paced_device(), 2);
     let ctx = Context::default();
     let mut session = ProjectSession::new(ProjectDocument::new());
     let original = session.document().manifest().clone();
@@ -95,7 +128,7 @@ fn f0981_explicit_rate_requires_a_real_match_and_preserves_the_last_working_stre
             .then(|| tempo.frame_to_beat(snapshot.position, snapshot.sample_rate))
     };
     let reach = |playback: &Playback, target: f64| {
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(20);
         while beat(playback).is_none_or(|beat| beat < target) {
             assert!(Instant::now() < until, "playback did not reach {target}");
             std::thread::yield_now();
@@ -126,7 +159,7 @@ fn f0981_explicit_rate_requires_a_real_match_and_preserves_the_last_working_stre
         assert!(beat(&playback).unwrap() < 4.0);
     }
     let name = playback.output.as_ref().unwrap().config().device_id.clone();
-    write_config(&config, NO_DEVICE, 2);
+    write_config(&config, NO_DEVICE, 3);
     assert!(Output::negotiate(&route(96_000).settings).is_err());
     assert!(playback.connect(&ctx, &session, route(96_000)).is_err());
     assert!(!playback.preparing);
@@ -170,6 +203,67 @@ fn f1977_linux_output_never_shows_a_dropout_count() {
         playback.dropout_notice(&audio, crate::settings::Language::English),
         None
     );
+}
+
+/// Nota ea4778c2 leaves the transport and the slots alone when a device opens again
+/// (io/AudioSessionManager.cpp 60-143).
+#[test]
+fn a_playing_slot_survives_a_new_rate_and_a_device_that_closes_first() {
+    if !isolated(&[]) {
+        return;
+    }
+    let ctx = Context::default();
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39, "sceneCount": 2, "transport": {"bpm": 120},
+                "session": {"launchQuant": 0},
+                "tracks": [{"type": 1, "sessionSlots": [
+                    {"scene": 1, "lengthBeats": 100_000, "loop": true,
+                        "notes": [{"pitch": 60, "start": 0, "length": 0.5}]}
+                ]}]
+            }))
+            .unwrap(),
+    );
+    let tempo = session.playback_tempo().unwrap();
+    let mut playback = Playback::default();
+    let slot = |playback: &Playback| {
+        (playback.slots.get(&0))
+            .filter(|slot| slot.active == Some(1))
+            .and_then(|slot| slot.position_millibeats)
+    };
+    let until = |playback: &mut Playback,
+                 session: &mut ProjectSession,
+                 ready: &dyn Fn(&Playback) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready(playback) {
+            playback.tick(&ctx, session, &tempo, 0.0, Default::default(), |_| {});
+            assert_eq!(playback.error, None);
+            assert!(Instant::now() < deadline, "the slot did not play on");
+            std::thread::yield_now();
+        }
+    };
+    playback.connect(&ctx, &session, route(48_000)).unwrap();
+    until(&mut playback, &mut session, &|playback| !playback.preparing);
+    playback
+        .studio_action(&session, StudioPlayback::LaunchScene(1))
+        .unwrap();
+    until(&mut playback, &mut session, &|playback| {
+        slot(playback) > Some(100)
+    });
+    for (rate, closes_first) in [(96_000, false), (44_100, false), (48_000, true)] {
+        let before = slot(&playback).unwrap();
+        if closes_first {
+            // WASAPI exclusive mode releases the device before it opens the next stream.
+            playback.route.mode = OutputMode::WasapiExclusive;
+        }
+        playback.connect(&ctx, &session, route(rate)).unwrap();
+        until(&mut playback, &mut session, &|playback| {
+            !playback.preparing && slot(playback) > Some(before)
+        });
+        assert_eq!(playback.output.as_ref().unwrap().sample_rate(), rate);
+        assert!(playback.playing, "{rate}");
+    }
 }
 
 /// Two warped clips of a 440 Hz tone, the second slowed to half speed.
@@ -277,6 +371,17 @@ fn f0981_rate_changes_prepare_one_graph_and_carry_live_plugin_settings() {
     if !isolated(&[FIXTURE]) {
         return;
     }
+    // One block for each callback. A larger one waits for the plug-in's answers within itself.
+    let route = |rate| -> OutputRoute {
+        OutputSettings {
+            buffer_frames: Some(64),
+            ..route(rate).settings
+        }
+        .into()
+    };
+    let config = std::env::current_dir().unwrap().join("alsa.conf");
+    let paced = paced_device();
+    write_config(&config, &paced, 2);
     let path = std::path::PathBuf::from(std::env::var_os(FIXTURE).unwrap());
     let binary = StagedBinary::stage(BinaryFormat::Vst2, &path)
         .unwrap()
@@ -336,7 +441,7 @@ fn f0981_rate_changes_prepare_one_graph_and_carry_live_plugin_settings() {
                 return (jobs.len(), without_plugin);
             }
             playback.tick(&ctx, session, &tempo, 12.0, Default::default(), |_| {});
-            // The null device runs faster than real time, so the worker may miss blocks.
+            // A busy machine may still hold the worker for longer than a block.
             if let Some(error) = &playback.error {
                 assert_eq!(error, "A hosted plug-in missed its audio deadline.");
             }
@@ -424,13 +529,12 @@ fn f0981_rate_changes_prepare_one_graph_and_carry_live_plugin_settings() {
     assert_eq!(playback.beat, paused);
 
     // A failed reopen or a withdrawn approval leaves no plug-in process behind.
-    let config = std::env::current_dir().unwrap().join("alsa.conf");
-    write_config(&config, NO_DEVICE, 2);
+    write_config(&config, NO_DEVICE, 3);
     playback.release_output_to_reopen();
     assert_eq!(playback.hosted_workers.len(), 1);
     assert!(playback.connect(&ctx, &session, route(96_000)).is_err());
     assert!(playback.hosted_workers.is_empty());
-    write_config(&config, NULL_DEVICE, 3);
+    write_config(&config, &paced, 4);
     playback.connect(&ctx, &session, route(48_000)).unwrap();
     settle(&mut playback, &mut session);
     reopen(&mut playback, &session, 44_100);

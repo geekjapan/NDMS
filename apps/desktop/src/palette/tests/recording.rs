@@ -97,28 +97,75 @@ fn f1880_a_running_take_leaves_the_command_list_as_it_was() {
     }
 }
 
+/// Picks the first result of a search, as the Enter key does.
+fn choose(app: &mut Desktop, ctx: &Context, query: &str) {
+    app.notice = None;
+    open(app, ctx);
+    frame(app, ctx, vec![egui::Event::Text(query.into())]);
+    let (_, actions) = frame(app, ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(actions.len(), 1, "{query}");
+    for action in actions {
+        app.dispatch(action, ctx);
+    }
+    assert!(app.recording.capturing(), "{query}");
+}
+
+fn project(app: &Desktop) -> (Stamp, Value) {
+    let session = &app.workspace.as_ref().unwrap().session;
+    (session.stamp(), session.document().manifest().clone())
+}
+
+/// Nota ea4778c2 records on through every command of its list (MainWindow.Commands.cs 52-74).
 #[test]
-fn f1880_commands_from_the_list_act_or_say_why_not_during_a_take() {
+fn f1880_commands_from_the_list_edit_the_project_during_an_arrangement_take() {
     let ctx = Context::default();
     let recovery = tempfile::tempdir().unwrap();
     let mut app = desktop(&ctx);
     select_clip(&mut app);
     start_take(&mut app, &ctx, recovery.path());
-    let choose = |app: &mut Desktop, query: &str| {
-        app.notice = None;
-        open(app, &ctx);
-        frame(app, &ctx, vec![egui::Event::Text(query.into())]);
-        let (_, actions) = frame(app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
-        assert_eq!(actions.len(), 1, "{query}");
-        for action in actions {
-            app.dispatch(action, &ctx);
-        }
-        assert!(app.recording.capturing(), "{query}");
-    };
-    let project = |app: &Desktop| {
-        let session = &app.workspace.as_ref().unwrap().session;
-        (session.stamp(), session.document().manifest().clone())
-    };
+    wait(&mut app, &ctx, |app| app.take_follows_tempo());
+    for query in [
+        ">roll.octaveUp",
+        ">transport.tempoUp",
+        ">track.newAudio",
+        ">edit.undo",
+        ">edit.delete",
+        "+compressor",
+        "+phaser",
+    ] {
+        let before = project(&app);
+        select_clip(&mut app);
+        choose(&mut app, &ctx, query);
+        let expected = if query == ">edit.undo" { "Undo" } else { "" };
+        assert_eq!(notice(&app), expected, "{query}");
+        assert!(app.palette.is_none(), "{query}");
+        assert_ne!(project(&app).1, before.1, "{query}");
+        assert!(app.recording.can_retry_take(), "{query}");
+    }
+    // A note tool opens in the clip editor.
+    choose(&mut app, &ctx, ">edit.undo");
+    choose(&mut app, &ctx, ">edit.undo");
+    choose(&mut app, &ctx, ">edit.undo");
+    select_clip(&mut app);
+    choose(&mut app, &ctx, "randomize");
+    assert_eq!(notice(&app), "");
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    wait(&mut app, &ctx, |app| !app.recording.capturing());
+}
+
+#[test]
+fn f1880_commands_from_the_list_act_or_say_why_not_during_a_take() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    select_clip(&mut app);
+    // A slot that waits for its boundary keeps the project it started from.
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let stamp = session
+        .apply(session.stamp(), &[Command::SetArmed { track, value: true }])
+        .unwrap();
+    let pending = app.recording.test_pending_slot(stamp, track, 1);
+    let choose = |app: &mut Desktop, query: &str| choose(app, &ctx, query);
     let before = project(&app);
 
     // Views, the grid, settings and track selection work as they do without a take.
@@ -167,6 +214,17 @@ fn f1880_commands_from_the_list_act_or_say_why_not_during_a_take() {
     assert_eq!(reason(&app).as_deref(), Some(japanese));
     assert_eq!(project(&app), before);
     app.toggle_palette(&ctx);
+    drop(pending);
+}
+
+#[test]
+fn f1880_tempo_steps_from_the_list_write_to_the_master_tempo_lane_during_a_take() {
+    let ctx = Context::default();
+    let recovery = tempfile::tempdir().unwrap();
+    let mut app = desktop(&ctx);
+    start_take(&mut app, &ctx, recovery.path());
+    wait(&mut app, &ctx, |app| app.take_follows_tempo());
+    let choose = |app: &mut Desktop, query: &str| choose(app, &ctx, query);
 
     // Nota MainWindow.Commands.cs 137-138: transport.tempoUp and transport.tempoDown stay
     // available during a running Arrangement take and write steps into the master Tempo lane

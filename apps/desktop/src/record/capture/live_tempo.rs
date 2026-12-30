@@ -10,7 +10,6 @@ use ndms_recording::{
 use ndms_session::ProjectSession;
 use ndms_transport::TempoMap;
 
-use super::super::Origin;
 use super::slot_tempo::SlotClock;
 use super::{Capture, GraphStamp};
 
@@ -145,6 +144,11 @@ impl Capture {
             || self.tempo.slot.is_some()
     }
 
+    /// Whether the take records what the project plays, and not an input.
+    pub(in crate::record) fn records_playback(&self) -> bool {
+        self.bus.is_some()
+    }
+
     /// Whether a hand-set tempo writes to the master Tempo lane instead of changing the flat BPM.
     /// In Nota, only a running Arrangement take turns automation recording on
     /// (`EngineRecordingMidi.cpp:402-407`). Count-in and Session slot takes keep flat/held BPM.
@@ -184,9 +188,7 @@ impl Capture {
         lane: Option<TempoLane>,
         loss: Option<u64>,
     ) {
-        let mut origin = Origin::from_session(project);
-        origin.parameters = std::mem::take(&mut self.origin.parameters);
-        self.origin = origin;
+        self.follow_edit(project);
         let stamp = stamp(project);
         let bpm = match &lane {
             Some(lane) => lane.map.clock_bpm(0.0),
@@ -194,7 +196,6 @@ impl Capture {
                 .as_f64()
                 .unwrap_or(120.0),
         };
-        self.tempo.followed = true;
         self.tempo.count_in_edits += usize::from(self.count_in_waiting);
         self.tempo.edits.push(Edit {
             stamp,

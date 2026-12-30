@@ -4,6 +4,7 @@ use super::{
     Chain, Child, FPB, HEAP_OPS, ProjectDocument, RATE, RackKind, RackState, Renderer, Value,
     instrument, json, note, project, tap,
 };
+use ndms_engine::GraphMap;
 
 fn lane(id: &str, points: &[(f64, f32, f32)]) -> Value {
     let points: Vec<_> = points
@@ -430,9 +431,11 @@ fn bend_readback_follows_the_last_sample_until_suppression_or_cv_takes_over() {
 
 #[test]
 fn removing_the_bend_lane_on_a_held_voice_restores_the_patch() {
-    let mut playing = Renderer::prepare(&ramp(5), RATE).unwrap();
     let notes = json!([note(69, 127, 0, 4500)]);
-    let mut restored = Renderer::prepare(&song(5, json!([]), notes.clone()), RATE).unwrap();
+    let (bent, plain) = (ramp(5), song(5, json!([]), notes.clone()));
+    let map = GraphMap::in_place(&bent, &plain);
+    let mut playing = Renderer::prepare(&bent, RATE).unwrap();
+    let mut restored = Renderer::prepare(&plain, RATE).unwrap();
     let step = lane(
         "bend",
         &[(1024., 0.5, 0.), (1092., 0.765625, 0.), (1092., 0.5, 0.)],
@@ -443,8 +446,7 @@ fn removing_the_bend_lane_on_a_held_voice_restores_the_patch() {
     let mut actual = [[0.; 2]; 4096];
     HEAP_OPS.set(Some(0));
     playing.process(&mut actual[..1092]);
-    assert!(restored.continue_routing_from(&mut playing));
-    restored.continue_session_wires(&mut playing, true);
+    assert!(restored.continue_from(&mut playing, &map));
     restored.process(&mut actual[1092..]);
     assert_eq!(HEAP_OPS.replace(None), Some(0));
     assert_eq!(actual, expected);

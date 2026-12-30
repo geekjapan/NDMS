@@ -82,6 +82,11 @@ impl StepClock {
         );
     }
 
+    /// The interleaved samples of the last block.
+    pub fn samples(&self) -> &[f32] {
+        &self.buffer
+    }
+
     /// The interleaved samples that the last step sent to the device.
     pub fn block(&self) -> &[f32] {
         &self.buffer
@@ -90,7 +95,8 @@ impl StepClock {
 
 impl Output {
     /// A silent output whose transport moves only on [`StepClock::step`], so that a test can
-    /// place an action between two blocks however slowly the machine runs.
+    /// place an action between two blocks however slowly the machine runs. It runs at the rate
+    /// that the renderer was prepared for.
     #[doc(hidden)]
     pub fn open_stepped(renderer: Renderer, stamp: GraphStamp) -> (Self, StepClock) {
         Self::open_stepped_as(Self::negotiate_silent().config, renderer, stamp)
@@ -115,10 +121,11 @@ impl Output {
     }
 
     fn open_stepped_as(
-        config: OutputConfig,
+        mut config: OutputConfig,
         renderer: Renderer,
         stamp: GraphStamp,
     ) -> (Self, StepClock) {
+        config.sample_rate = renderer.whole_sample_rate().unwrap_or(config.sample_rate);
         let (control, endpoint) = ndms_realtime::connect(renderer, stamp);
         let counters = Arc::new(Counters::default());
         let (monitor, audition, monitor_endpoint) = monitor::connect();

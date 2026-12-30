@@ -93,6 +93,34 @@ impl TrackMonitor {
         })))
     }
 
+    pub(super) fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        track_before: impl Fn(usize) -> Option<usize>,
+    ) {
+        for (track, ring) in self.rings.iter_mut().enumerate() {
+            if let Some(old) = track_before(track).and_then(|track| previous.rings.get_mut(track))
+                && old.len() == ring.len()
+            {
+                std::mem::swap(ring, old);
+            }
+        }
+        self.cursor = previous.cursor;
+        self.lag = previous.lag;
+        self.previous = previous.previous;
+        self.peak = previous.peak;
+        self.window = previous.window;
+        self.fade = previous.fade;
+        self.elapsed = previous.elapsed;
+    }
+
+    /// How many inputs hear another track, and how far each of them is behind it.
+    pub(crate) fn taps(&self) -> (usize, usize) {
+        let taps = self.inputs.iter();
+        let taps = taps.filter(|input| matches!(input, Input::Tap(_))).count();
+        (taps, self.lag)
+    }
+
     pub(crate) fn reset(&mut self) {
         for ring in &mut self.rings {
             ring.fill([0.0; 2]);

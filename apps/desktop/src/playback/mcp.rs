@@ -340,7 +340,7 @@ fn slot_views(
     slots: &BTreeMap<usize, SlotState>,
 ) -> Option<Vec<SessionSlotView>> {
     let mut views = Vec::new();
-    for (&index, slot) in slots {
+    for (&index, slot) in slots.iter().filter(|(_, slot)| slot.current) {
         let track = session.track_id(index)?;
         if let Some(scene) = slot.active {
             views.push(SessionSlotView {
@@ -512,7 +512,7 @@ mod tests {
         let mut requests =
             std::collections::HashMap::from([(request, Some(StudioRequest::Strata))]);
         let mut error = None;
-        let (_, superseded) = poll_studio(
+        let superseded = poll_studio(
             &mut control,
             &mut session,
             &mut requests,
@@ -520,7 +520,8 @@ mod tests {
             &mut None,
             &mut BTreeMap::new(),
             &mut error,
-        );
+        )
+        .superseded_strata;
         // Strata.cpp:82 keeps the command pending and RenderBlockLoop.cpp runs inserts while stopped.
         assert_eq!(superseded, None);
         assert_eq!(error, None);
@@ -533,7 +534,6 @@ mod tests {
         let doc=ProjectDocument::new().with_manifest(serde_json::json!({
             "formatVersion":39,"sceneCount":1,
             "transport":{"bpm":120,"loopOn":true,"loopStart":1,"loopEnd":2},
-            // Only a scene that sets a tempo is refused while the song loops.
             "session":{"scenes":[{"index":0,"tempo":90}]},
             "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[]}]}]
         })).unwrap();
@@ -545,17 +545,13 @@ mod tests {
         );
         audio.process(&mut []);
         let current = control.snapshot();
-        assert!(
-            enqueue_current(
-                &mut control,
-                &session,
-                SessionAction::LaunchScene { scene: 0 },
-                current,
-                true,
-                None
-            )
-            .is_err()
+        // EngineSession.cpp 238-298: a scene that sets a tempo starts inside the loop as well.
+        let (mut other, _audio) = ndms_realtime::connect(
+            Renderer::prepare(session.document(), 48000).unwrap(),
+            stamp(&session),
         );
+        let scene = SessionAction::LaunchScene { scene: 0 };
+        assert!(enqueue_current(&mut other, &session, scene, current, true, None).is_ok());
         let mut requests = std::collections::HashMap::new();
         let mut replies = Vec::new();
         for scene in [0, 99] {
@@ -571,7 +567,7 @@ mod tests {
         }
         audio.process(&mut []);
         let mut error = None;
-        let (launches, _) = poll_studio(
+        let launches = poll_studio(
             &mut control,
             &mut session,
             &mut requests,
@@ -579,7 +575,8 @@ mod tests {
             &mut None,
             &mut Default::default(),
             &mut error,
-        );
+        )
+        .launches;
         assert!(control.play_after_group_launch(stamp(&session)) && launches.is_empty());
         assert_eq!(replies[0].try_recv().unwrap(), Ok(()));
         assert!(replies[1].try_recv().unwrap().is_err());
@@ -614,7 +611,7 @@ mod tests {
             assert_eq!(result.try_recv(), Err(mpsc::TryRecvError::Disconnected));
             assert!(requests.is_empty());
             audio.process(&mut []);
-            let (launches, _) = poll_studio(
+            let launches = poll_studio(
                 &mut control,
                 &mut session,
                 &mut requests,
@@ -622,7 +619,8 @@ mod tests {
                 &mut None,
                 &mut Default::default(),
                 &mut None,
-            );
+            )
+            .launches;
             assert!(launches.is_empty());
             assert!(!control.play_after_group_launch(target));
             assert!(!control.snapshot().playing);
@@ -656,7 +654,7 @@ mod tests {
                 &mut BTreeMap::new(),
                 &mut error,
             )
-            .0
+            .launches
         };
         let first = control.queue_slot(target, 0, 0).unwrap();
         requests.insert(first, Some(StudioRequest::Local(action)));
@@ -745,7 +743,7 @@ mod tests {
                 let mut requests =
                     std::collections::HashMap::from([(id, Some(StudioRequest::Script(reply)))]);
                 audio.process(&mut []);
-                let (launches, _) = poll_studio(
+                let launches = poll_studio(
                     &mut control,
                     &mut session,
                     &mut requests,
@@ -753,7 +751,8 @@ mod tests {
                     &mut None,
                     &mut Default::default(),
                     &mut None,
-                );
+                )
+                .launches;
                 assert!(requests.is_empty() && launches.is_empty());
                 let result = result.try_recv().unwrap();
                 if queued {
@@ -854,7 +853,13 @@ mod tests {
         let mut cursor = 0;
         for _ in 0..100 {
             let snapshot = control.snapshot();
-            super::super::request_slot_state(&mut control, &session, snapshot, &mut cursor);
+            super::super::request_slot_state(
+                &mut control,
+                &session,
+                snapshot,
+                &std::collections::BTreeMap::new(),
+                &mut cursor,
+            );
         }
         let requested = enqueue(&mut control, &session, launch).unwrap();
         audio.process(&mut []);

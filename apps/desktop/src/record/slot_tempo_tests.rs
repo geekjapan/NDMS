@@ -14,6 +14,9 @@ use ndms_recording::CaptureStream;
 use ndms_session::SessionTakePlan;
 use serde_json::{Value, json};
 
+#[path = "slot_edit_tests.rs"]
+mod slot_edit_tests;
+
 const BLOCK: u64 = 512;
 const AUDIO: usize = 0;
 const MIDI: usize = 1;
@@ -235,7 +238,11 @@ fn slot(app: &Desktop, track: usize) -> &Value {
 }
 
 fn heard(app: &Desktop) -> Vec<[f32; 2]> {
-    let sample = slot(app, AUDIO)["audio"]["sample"].as_str().unwrap();
+    samples(app, AUDIO)
+}
+
+fn samples(app: &Desktop, track: usize) -> Vec<[f32; 2]> {
+    let sample = slot(app, track)["audio"]["sample"].as_str().unwrap();
     let sample = session(app).document().resolve_sample(sample).unwrap();
     Audio::read(&sample).unwrap().frames
 }
@@ -358,7 +365,7 @@ fn f0140_a_tap_during_a_midi_slot_take_keeps_the_notes_on_the_beats_that_the_slo
         position_beats: 0.0,
         active_slots: vec![],
     };
-    take.app.recording.share_slot_capture(&mut view);
+    (take.app.recording).share_slot_capture(session(&take.app), &mut view);
     close(view.active_slots[0].position_beats, played);
     take.stop(MIDI);
     let landed = slot(&take.app, MIDI);

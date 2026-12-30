@@ -444,7 +444,7 @@ impl Desktop {
             }
             self.floating_clip_editor(ctx, actions);
             self.floating_device_editor(ctx, actions);
-            let blocked = self.device_editing_blocked() || self.pending_project_save.is_some();
+            let blocked = self.panels_blocked() || self.pending_project_save.is_some();
             if let Some(workspace) = &self.workspace {
                 self.articulation.show(
                     ctx,
@@ -1034,8 +1034,9 @@ impl Desktop {
         let overrides = workspace.session.automation_override_count();
         let dialog =
             self.settings.is_open() || self.modal.is_some() || self.pending_project_save.is_some();
-        let blocked = self.recording.busy() || dialog;
-        let tempo_blocked = blocked && (dialog || !self.take_follows_tempo());
+        let transport_blocked = self.recording.busy() || dialog;
+        let blocked = self.recording_locks_panels() || dialog;
+        let tempo_blocked = transport_blocked && (dialog || !self.take_follows_tempo());
         let detail = self.detail_docked().then(|| self.detail_least_height());
         let available = ctx.available_rect();
         let frame = panel(worn_surface(BASE, self.settings.preview().classic), 15, 0);
@@ -1048,6 +1049,7 @@ impl Desktop {
             app: self,
             clock,
             blocked,
+            transport_blocked,
             tempo_blocked,
             collapsed,
             overrides,
@@ -1101,7 +1103,7 @@ impl Desktop {
             quiet_button(play)
         };
         let play_button = ui
-            .add_enabled_ui((play_ready && !self.playback.preparing) || playing, |ui| {
+            .add_enabled_ui(play_ready || playing, |ui| {
                 ui.add_sized([64.0, 34.0], button)
             })
             .inner
@@ -2001,7 +2003,7 @@ impl Desktop {
         let can_toggle = self.can_toggle_clip_maximized(ctx);
         let show_toggle = self.can_maximize_clip();
         let maximized = self.clip_maximized;
-        let blocked = self.device_editing_blocked();
+        let blocked = self.panels_blocked();
         let window_blocked = self.device_window_blocked();
         let toggle_shortcut = self.settings.current.label(ctx, Shortcut::MaximizeClip);
         let workspace = self
@@ -2318,22 +2320,36 @@ impl Desktop {
                             .additional_midi_selections(&workspace.session, &workspace.song),
                     );
                 }
+                let session_recording = (self.view == View::Session)
+                    .then(|| {
+                        MidiTake::editor_target(
+                            &self.live_midi_takes,
+                            self.studio.session_selection(&workspace.session),
+                            None,
+                        )
+                    })
+                    .flatten();
                 let commands = if session_view
-                    && !live_midi
                     && let Some((track, scene)) = session_slot
                     && let Some((clip, row)) =
                         self.studio
                             .clip_detail_data(&workspace.session, track, scene)
                 {
                     ui.add_enabled_ui(!blocked, |ui| {
-                        workspace.editor.show_session_slot(
+                        workspace.editor.show_session_slot_with_recording(
                             ui,
                             &workspace.session,
                             &workspace.song,
                             &workspace.assets,
                             (track, scene, clip, row),
-                            self.playback
-                                .pattern_slot_position(&workspace.session, track, scene),
+                            (
+                                self.playback.pattern_slot_position(
+                                    &workspace.session,
+                                    track,
+                                    scene,
+                                ),
+                                session_recording,
+                            ),
                         )
                     })
                     .inner
@@ -2436,11 +2452,11 @@ impl Desktop {
         let language = preview.ui_language();
         let translation = preview.translation();
         let can_toggle_devices = !self.settings.is_open();
-        let device_blocked = self.device_editing_blocked() || self.pending_project_save.is_some();
+        let device_blocked = self.panels_blocked() || self.pending_project_save.is_some();
         let shortcuts = self
             .detached_keys_available()
             .then_some(&self.settings.current);
-        let editing = !self.recording.capturing();
+        let editing = !self.recording.capturing() || self.take_allows_edits();
         let window_shortcuts = shortcuts.filter(|_| floating && !ime && !toggle_palette);
         let mut window_actions = Vec::new();
         if let Some(prefs) = window_shortcuts
@@ -2564,8 +2580,6 @@ impl Desktop {
         let active = !docked && floating;
         if active {
             detached_keys::grid(ctx, window_shortcuts, &mut window_actions);
-        }
-        if active && editing {
             detached_keys::edits(ctx, window_shortcuts, &mut window_actions);
         }
         if can_toggle_devices {
@@ -2797,7 +2811,6 @@ impl Desktop {
                 let shortcuts =
                     (floating && !ime && !toggle_palette && self.detached_keys_available())
                         .then_some(&self.settings.current);
-                let editing = !self.recording.capturing();
                 let workspace = self
                     .workspace
                     .as_mut()
@@ -2902,7 +2915,7 @@ impl Desktop {
                             10,
                         ))
                         .show(ctx, &mut content);
-                    if !dock.get() && editing {
+                    if !dock.get() {
                         detached_keys::edits(ctx, shortcuts, &mut window_actions);
                     }
                 }
@@ -2968,6 +2981,11 @@ impl Desktop {
         self.recording.capturing() || self.device_window_blocked()
     }
 
+    /// Like `device_editing_blocked`, for panels whose edits a running take follows.
+    pub(super) fn panels_blocked(&self) -> bool {
+        self.recording.capturing() && !self.take_allows_edits() || self.device_window_blocked()
+    }
+
     pub(super) fn device_window_blocked(&self) -> bool {
         self.modal.is_some()
             || self.operation_modal_active()
@@ -2991,7 +3009,7 @@ impl Desktop {
         if hosts_palette {
             self.browser.pack_presets(ctx);
         }
-        let blocked = self.device_editing_blocked();
+        let blocked = self.panels_blocked();
         let shortcuts = self
             .detached_keys_available()
             .then_some(&self.settings.current);
@@ -3032,9 +3050,7 @@ impl Desktop {
                     );
                 } else if toggle.is_none() {
                     detached_keys::grid(ctx, shortcuts, &mut window_actions);
-                    if !blocked {
-                        detached_keys::edits(ctx, shortcuts, &mut window_actions);
-                    }
+                    detached_keys::edits(ctx, shortcuts, &mut window_actions);
                     let hosting = hosting && ctx.viewport_id() == host;
                     if let Some(contents) = contents.as_ref().filter(|_| hosting) {
                         palette_action = contents.show(
@@ -3081,7 +3097,7 @@ impl Desktop {
     }
 
     fn inspect(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        let blocked = self.device_editing_blocked();
+        let blocked = self.panels_blocked();
         let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);

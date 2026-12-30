@@ -288,6 +288,9 @@ pub trait Processor: Send + std::any::Any {
         }
     }
 
+    /// The key input was removed. Go on as without one.
+    fn disconnect_midi_key(&mut self) {}
+
     /// The numerator of the signature at the next processing span. Nota's Strata and Auto
     /// Shift count a bar as that many quarter beats, whatever the denominator, and every
     /// other device by [`ProcessContext::beats_per_bar`]. Without it they use that too.
@@ -554,6 +557,77 @@ fn factory(id: &str) -> Option<Factory> {
         "utility" => utility::prepare,
         _ => return None,
     })
+}
+
+/// How the device of a new graph takes over from the same device in the graph before.
+/// Build it on the control thread.
+#[derive(Clone, Debug)]
+pub enum EffectEdit {
+    /// The running device plays on with these controls set, as in Nota's
+    /// devices/EngineDeviceParams.cpp 116, `deviceSetParam`.
+    Controls(Box<[(u32, f32)]>),
+    /// The new device carries on the audio of the running one.
+    Morph,
+}
+
+impl Default for EffectEdit {
+    fn default() -> Self {
+        Self::Controls(Box::default())
+    }
+}
+
+/// The value of a control that an old song did not save.
+pub fn missing_parameter(kind: u32, index: usize, default: f32) -> f32 {
+    if (kind, index) == (16, 10) {
+        0.0
+    } else {
+        default
+    }
+}
+
+impl EffectEdit {
+    /// Compare the saved controls of one built-in device. Returns None when the new device has
+    /// to start again, because a control that sets it up or its binary state changed.
+    pub fn between(
+        kind: u32,
+        old: impl Fn(usize) -> Option<f32>,
+        next: impl Fn(usize) -> Option<f32>,
+        same_state: bool,
+    ) -> Option<Self> {
+        let parameters = builtin_parameters(kind)?;
+        let value = |row: &dyn Fn(usize) -> Option<f32>, index: usize| {
+            row(index).unwrap_or_else(|| missing_parameter(kind, index, parameters[index].default))
+        };
+        let changed: Vec<_> = (0..parameters.len())
+            .filter(|&index| value(&old, index) != value(&next, index))
+            .collect();
+        if changed.is_empty() && same_state {
+            return Some(Self::default());
+        }
+        if matches!(builtin_id(kind), Some("chamber" | "fusion")) {
+            return Some(Self::Morph);
+        }
+        let live = |index| builtin_parameter_mappable_with(kind, index);
+        (same_state && changed.iter().all(|&index| live(index))).then(|| {
+            Self::Controls(
+                (changed.into_iter())
+                    .map(|index| (index as u32, value(&next, index)))
+                    .collect(),
+            )
+        })
+    }
+
+    pub fn controls(&self) -> &[(u32, f32)] {
+        match self {
+            Self::Controls(controls) => controls,
+            Self::Morph => &[],
+        }
+    }
+
+    /// Whether the device sounds different from before, so that an idle tail has to wake.
+    pub fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Controls(controls) if controls.is_empty())
+    }
 }
 
 struct ParameterState {
@@ -997,6 +1071,14 @@ impl Effect {
         }
     }
 
+    /// Nota gives a device without a key source an empty key in every block
+    /// (render/RenderSessionAndMonitor.cpp 481-485).
+    pub fn disconnect_midi_key(&mut self) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.disconnect_midi_key();
+        }
+    }
+
     /// Set the signature's numerator for the next processing span.
     pub fn set_bar_numerator(&mut self, numerator: u32) {
         if let Some(processor) = self.processor.as_deref_mut() {
@@ -1139,12 +1221,13 @@ impl Effect {
     }
 
     /// Preserve DSP state for an unchanged effect when its observations can stay attached.
-    pub fn continue_observed_runtime_from(&mut self, previous: &mut Self) {
+    /// Returns whether the DSP moved.
+    pub fn continue_observed_runtime_from(&mut self, previous: &mut Self) -> bool {
         if self.id != previous.id
             || self.latency_frames() != previous.latency_frames()
             || self.observation.is_some() && previous.observation.is_none()
         {
-            return;
+            return false;
         }
         if let (Some(processor), Some(actions)) = (&mut previous.processor, &mut previous.actions) {
             actions.drain(|action| {
@@ -1158,18 +1241,79 @@ impl Effect {
             .any(observation::Observation::tracks_processor)
         {
             let (Some(next), Some(old)) = (&mut self.observation, &mut previous.observation) else {
-                return;
+                return false;
             };
             if !old.readback().is_strata() {
                 next.take_over(old);
-            } else if let (Some(next), Some(old)) = (&mut self.processor, &mut previous.processor)
-                && !next.swap_prepared_observation(old.as_mut())
-            {
-                return;
+            } else {
+                let (Some(next), Some(old)) = (&mut self.processor, &mut previous.processor) else {
+                    return false;
+                };
+                if !next.swap_prepared_observation(old.as_mut()) {
+                    return false;
+                }
             }
         }
         std::mem::swap(&mut self.processor, &mut previous.processor);
         std::mem::swap(&mut self.meters_fall, &mut previous.meters_fall);
+        true
+    }
+
+    /// Take over the state of the same device after an edit. Call it on the audio thread.
+    /// Returns false when this device starts again.
+    pub fn continue_edit_from(&mut self, previous: &mut Self, edit: &EffectEdit) -> bool {
+        self.continue_edit_with_change(previous, edit, |_| false)
+            .is_some()
+    }
+
+    /// Like [`Self::continue_edit_from`], skipping base restoration for parameters that `driven`
+    /// will write before processing, and returning `Some(changed)` when the device continued.
+    pub fn continue_edit_with_change(
+        &mut self,
+        previous: &mut Self,
+        edit: &EffectEdit,
+        driven: impl Fn(u32) -> bool,
+    ) -> Option<bool> {
+        match edit {
+            EffectEdit::Morph => self.continue_morph_from(previous).then_some(true),
+            EffectEdit::Controls(controls) => {
+                if self.id != previous.id
+                    || self.sample_rate != previous.sample_rate
+                    || self.processor.is_none()
+                    || previous.processor.is_none()
+                {
+                    return None;
+                }
+                let mut changed = false;
+                for &(index, value) in controls {
+                    if (index as usize) >= self.parameters.len() && !driven(index) {
+                        previous.set_parameter(index, value);
+                        changed = true;
+                    }
+                }
+                for (index, (next, old)) in self
+                    .parameters
+                    .iter_mut()
+                    .zip(&previous.parameters)
+                    .enumerate()
+                {
+                    if next.value == old.value {
+                        continue;
+                    }
+                    let index = index as u32;
+                    if driven(index) {
+                        next.value = old.value;
+                    } else if let Some(processor) = previous.processor.as_deref_mut()
+                        && processor.supports_parameter(index)
+                    {
+                        processor.set_parameter(index, next.value);
+                        changed = true;
+                    }
+                }
+                self.continue_with_prepared_observation_from(previous);
+                Some(changed)
+            }
+        }
     }
 
     /// Continue DSP while keeping the replacement's pre-published observation when possible.
@@ -1181,6 +1325,7 @@ impl Effect {
             return;
         };
         if let Some(observation) = &self.observation
+            && (previous.observation.is_some() || observation.tracks_processor())
             && !next.swap_prepared_observation(old.as_mut())
         {
             observation.disconnect();

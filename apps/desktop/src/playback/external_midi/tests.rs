@@ -182,7 +182,9 @@ fn switching_and_undo_release_only_on_the_previous_port_and_saved_routes_require
     let log = playback.capture_external_midi();
     let route = |p: &mut Playback, s: &ProjectSession| {
         let mut graph = Renderer::prepare(s.document(), 48_000).unwrap();
-        p.external_midi.attach(s, &mut graph, false).unwrap();
+        p.external_midi
+            .attach(s, &mut graph, None, Duration::ZERO)
+            .unwrap();
         p.external_midi.playing(true);
         graph.process(&mut [[0.; 2]; 128]);
         graph
@@ -325,7 +327,7 @@ fn hosted_attachment_keeps_sending_after_the_previous_audio_span() {
     let mut first = Renderer::prepare(session.document(), 48_000).unwrap();
     playback
         .external_midi
-        .attach(&session, &mut first, false)
+        .attach(&session, &mut first, None, Duration::ZERO)
         .unwrap();
     playback.external_midi.playing(true);
     first.process(&mut [[0.; 2]; 128]);
@@ -380,7 +382,7 @@ fn routing_mute_keeps_the_other_port_playing_without_retriggering() {
     session
         .apply_manual(session.stamp(), &[Command::SetMute { track, value: true }])
         .unwrap();
-    playback.update_graph_for_change(&ctx, &session, super::super::GraphChange::Routing);
+    playback.update_graph_for_change(&ctx, &session, super::super::GraphChange::Edit);
     wait_for_graph(&mut playback, &ctx, &mut session);
     until(|| log.lock().unwrap().contains(&(2, 0x2082_3c00)));
     let mut words = log.lock().unwrap().clone();
@@ -430,7 +432,7 @@ fn editing_a_destination_and_undoing_it_leave_the_other_track_sounding() {
             1 => session.undo(session.stamp()).unwrap(),
             _ => session.redo(session.stamp()).unwrap(),
         };
-        let change = crate::Desktop::classify_edit(Some(before), &session, playback.playing, false);
+        let change = crate::Desktop::classify_edit(Some(before), &session);
         playback.update_graph_for_change(&ctx, &session, change);
         wait_for_graph(&mut playback, &ctx, &mut session);
         until(|| log.lock().unwrap().contains(&expected_off));

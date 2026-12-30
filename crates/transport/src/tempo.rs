@@ -35,9 +35,7 @@ pub struct TempoMap {
 
 impl PartialEq for TempoMap {
     fn eq(&self, other: &Self) -> bool {
-        self.has_tempo_lane == other.has_tempo_lane
-            && self.sample_phase == other.sample_phase
-            && self.segments == other.segments
+        self.sample_phase == other.sample_phase && self.same_tempo(other)
     }
 }
 
@@ -254,6 +252,11 @@ impl TempoMap {
             sample_phase: 0.0,
             table,
         })
+    }
+
+    /// Whether both place every beat at the same time, wherever their playheads stand.
+    pub fn same_tempo(&self, other: &Self) -> bool {
+        self.has_tempo_lane == other.has_tempo_lane && self.segments == other.segments
     }
 
     /// Whether this map came from tempo automation, including a flat lane.

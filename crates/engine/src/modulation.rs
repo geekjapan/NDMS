@@ -627,6 +627,88 @@ impl Modulation {
         }))
     }
 
+    pub(crate) fn drives_audio(
+        &self,
+        insert: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> bool {
+        let target = Address {
+            endpoint: Endpoint::Audio { insert, child },
+            parameter,
+        };
+        self.ports
+            .iter()
+            .any(|port| port.address == target || port.mapped.iter().any(|&(a, _)| a == target))
+    }
+
+    pub(crate) fn drives_instrument_macro(&self, track: usize, parameter: usize) -> bool {
+        let target = Address {
+            endpoint: Endpoint::InstrumentParameter { track, outer: None },
+            parameter: parameter as u32,
+        };
+        self.ports
+            .iter()
+            .any(|port| port.address == target || port.mapped.iter().any(|&(a, _)| a == target))
+    }
+
+    pub(crate) fn drives_instrument_audio(
+        &self,
+        track: usize,
+        address: ndms_racks::HostedEffectAddress,
+        parameter: u32,
+    ) -> bool {
+        let target = Address {
+            endpoint: Endpoint::InstrumentAudio {
+                track,
+                outer: address.drum,
+                chain: address.chain,
+                slot: address.slot,
+            },
+            parameter,
+        };
+        self.ports
+            .iter()
+            .any(|port| port.address == target || port.mapped.iter().any(|&(a, _)| a == target))
+    }
+
+    /// Keep envelopes and held notes by strip and modulator ID. The closure finds a strip of
+    /// this graph in the previous one, counting Master as the last.
+    /// Nota copies the same values (automation/Modulation.cpp 31-60).
+    pub(crate) fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        strip_before: impl Fn(usize) -> Option<usize>,
+    ) {
+        self.timing = std::mem::take(&mut previous.timing);
+        self.interval = previous.interval;
+        self.beat = previous.beat;
+        self.seconds = previous.seconds;
+        for (&(strip, id), &index) in &self.indices {
+            if let Some(from) = strip_before(strip)
+                && let Some(&from) = previous.indices.get(&(from, id))
+            {
+                (self.program).continue_modulator(index, &previous.program, from);
+            }
+        }
+        for (strip, level) in self.level.iter_mut().enumerate() {
+            if let Some(level) = level
+                && let Some(from) = strip_before(strip)
+                && let Some(old) = previous.level[from]
+            {
+                *level = old;
+            }
+        }
+        for (track, signals) in self.midi.iter_mut().enumerate() {
+            if let Some(signals) = signals
+                && let Some(from) = strip_before(track)
+                && let Some(old) = &mut previous.midi[from]
+            {
+                *signals = std::mem::take(old);
+            }
+        }
+    }
+
     /// Frames left in the current CV control interval, when the graph has links.
     /// Whether a modulator of the track, or a link from or to one of its devices,
     /// needs the current block.

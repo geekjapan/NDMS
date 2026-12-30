@@ -18,11 +18,13 @@ pub use lanes::{LaneOutput, MAX_SEGMENT_FRAMES, TrackLanes};
 pub use moves::insert_in_order;
 pub use pedal::PedalRoutes;
 
+use std::hash::{Hash, Hasher};
+
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 
 pub use player::{
-    MidiPlayer, SceneClockChange, SessionAudioSegment, SessionAudioSource, SessionClock,
+    Handover, MidiPlayer, SceneClockChange, SessionAudioSegment, SessionAudioSource, SessionClock,
     SessionMeter, SlotCapture, SlotChange,
 };
 
@@ -348,6 +350,7 @@ struct Slot {
     scene: usize,
     content: SlotContent,
     rules: player::SlotRules,
+    voices: Voices,
 }
 
 /// A reversible note-only update for one Session slot. Prepare outside the audio callback.
@@ -360,6 +363,7 @@ pub struct SlotNotes {
     notes: Vec<clip::Note>,
     max_shift_ms: f64,
     tail: f64,
+    voices: Voices,
 }
 
 impl SlotNotes {
@@ -393,11 +397,59 @@ impl SlotNotes {
             notes: clip.notes,
             max_shift_ms: clip.max_shift_ms,
             tail: clip.tail,
+            voices: slot.voices,
         })
     }
 
     pub fn target(&self) -> (usize, usize) {
         (self.track, self.scene)
+    }
+}
+
+/// What the notes of one slot, or of the Arrangement clips of one track, sound like.
+#[derive(Clone, Copy, Default)]
+struct Voices {
+    hash: u64,
+    slot_notes: u64,
+    switches: u64,
+    /// The notes are numbered in a row from here.
+    first: u32,
+    count: u32,
+}
+
+impl Voices {
+    fn new<'a>(dest: Destination, clips: impl IntoIterator<Item = &'a clip::Clip>) -> Self {
+        let mut hash = std::hash::DefaultHasher::new();
+        (dest.role, dest.channel).hash(&mut hash);
+        let mut slot_notes = std::hash::DefaultHasher::new();
+        (dest.role, dest.channel).hash(&mut slot_notes);
+        let mut switches = std::hash::DefaultHasher::new();
+        let (mut first, mut count) = (None, 0);
+        for clip in clips {
+            let base = *first.get_or_insert(clip.notes.first().map_or(0, |note| note.id));
+            clip.hash_voices(base, &mut hash);
+            clip.hash_slot_notes(base, &mut slot_notes);
+            clip.hash_switches(&mut switches);
+            count += clip.notes.len() as u32;
+        }
+        Self {
+            hash: hash.finish(),
+            slot_notes: slot_notes.finish(),
+            switches: switches.finish(),
+            first: first.unwrap_or(0),
+            count,
+        }
+    }
+
+    /// Whether the voices of one can play on in the other. The notes may have other numbers.
+    fn same(self, other: Self) -> bool {
+        (self.hash, self.count) == (other.hash, other.count)
+    }
+
+    /// Like [`Self::same`], ignoring length and loop settings when a Session slot is still in
+    /// its first pass before either boundary.
+    fn same_slot_notes(self, other: Self) -> bool {
+        (self.slot_notes, self.count) == (other.slot_notes, other.count)
     }
 }
 
@@ -433,6 +485,7 @@ struct Track {
     no_stop: Vec<usize>,
     channels: u16,
     controllers: Vec<clip::Controller>,
+    arrangement_voices: Voices,
 }
 
 impl Track {
@@ -489,10 +542,16 @@ pub struct MidiTimeline {
     quant: f64,
     follow: bool,
     seed: u64,
-    tempo_lane: bool,
+    /// A scene's tempo is reported and does not change this timeline's.
+    fixed_tempo: bool,
 }
 
 impl MidiTimeline {
+    /// Leave a scene's tempo to the project, because other sources count by this timeline's.
+    pub fn fix_tempo(&mut self) {
+        self.fixed_tempo = true;
+    }
+
     /// Empty audio tracks have no Session renderer and cannot have a clip to stop.
     pub fn group_slot_target(&self, track: usize) -> bool {
         self.tracks.get(track).is_some_and(|track| {
@@ -570,7 +629,11 @@ impl MidiTimeline {
         if let Some(last) = arrangement.last() {
             timeline.duration = timeline.duration.max(last.frame.saturating_add(1));
         }
-        timeline.edit = player::EditIndex::prepare(&arrangement);
+        timeline.edit = player::EditIndex::prepare(
+            &arrangement,
+            timeline.tracks.len(),
+            timeline.articulation_chase.has_keys(),
+        );
         timeline.arrangement = arrangement;
         Ok(timeline)
     }
@@ -697,7 +760,7 @@ impl MidiTimeline {
     /// The render position of `sample` when the song started `phase` samples off the grid.
     /// Only positions read from a tempo lane carry the rounding of its table.
     pub(crate) fn displaced(&self, sample: f64, phase: f64) -> f64 {
-        clip::on_output_grid(sample, phase, self.tempo_lane)
+        clip::on_output_grid(sample, phase, self.fixed_tempo)
     }
 
     /// Play prepared events against an origin displaced from `start_frame` by up to half a sample.

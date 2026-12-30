@@ -71,7 +71,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Optional auxiliary output mix. The callback runs on the audio thread and must be realtime-safe.
@@ -455,6 +455,15 @@ impl OutputConfig {
     pub fn is_silent(&self) -> bool {
         self.device_id == SILENT_OUTPUT_ID
     }
+
+    /// How much later External MIDI is sent so it sounds together with this output. Only an ASIO
+    /// driver's own figure counts, as in Nota (IAudioOutputStream.h 33, AsioDriver_win.cpp 146).
+    pub fn midi_latency(&self) -> Duration {
+        let frames = self
+            .latency_frames
+            .filter(|_| self.device_id.starts_with("asio:"));
+        Duration::from_secs_f64(f64::from(frames.unwrap_or(0)) / f64::from(self.sample_rate.max(1)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -618,7 +627,8 @@ impl OutputNegotiation {
         self.start(renderer, stamp, None, Some(stereo))
     }
 
-    fn validate_prepared(&self, renderer: &Renderer) -> Result<(), IoError> {
+    /// Whether `renderer` can still start on this device.
+    pub fn validate_prepared(&self, renderer: &Renderer) -> Result<(), IoError> {
         verify_renderer_rate(self.config.sample_rate, renderer.sample_rate())?;
         #[cfg(target_os = "macos")]
         self.device.validate_prepared(&self.config)?;
@@ -765,10 +775,7 @@ impl Output {
     ) -> Result<OutputConfig, IoError> {
         negotiation.validate_prepared(&renderer)?;
         self.control.stop();
-        #[cfg(target_os = "macos")]
-        self.workgroup_host.detach();
-        drop(self.stream.take());
-        self.control.reclaim();
+        self.close();
         match negotiation.start(renderer, stamp, None, stereo) {
             Ok(replacement) => {
                 #[cfg(target_os = "macos")]
@@ -787,6 +794,14 @@ impl Output {
                 Err(error)
             }
         }
+    }
+
+    /// Close the device. Returns the graph that it was playing, at the last sample it played.
+    pub fn close(&mut self) -> Option<(GraphStamp, Renderer)> {
+        #[cfg(target_os = "macos")]
+        self.workgroup_host.detach();
+        drop(self.stream.take());
+        self.control.take_closed_graph()
     }
 
     /// A reopened device needs fresh permission, even when its name and sample rate match.
@@ -1230,6 +1245,21 @@ mod cue_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every other stream reports 0 in Nota (IAudioOutputStream.h 33).
+    #[test]
+    fn f1302_only_an_asio_output_delays_external_midi() {
+        let mut config = Output::negotiate_silent().config().clone();
+        config.sample_rate = 48_000;
+        config.latency_frames = Some(480);
+        for (id, expected) in [("asio:Interface", 10), ("coreaudio:1", 0), ("", 0)] {
+            config.device_id = id.into();
+            assert_eq!(config.midi_latency(), Duration::from_millis(expected));
+        }
+        config.device_id = "asio:Interface".into();
+        config.latency_frames = None;
+        assert_eq!(config.midi_latency(), Duration::ZERO);
+    }
 
     #[test]
     fn cue_pair_must_not_overlap_main() {

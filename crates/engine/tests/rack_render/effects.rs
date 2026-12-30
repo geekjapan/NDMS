@@ -146,18 +146,19 @@ fn removing_a_rack_effect_lane_restores_the_saved_value_without_a_restart() {
     let folder = tempfile::tempdir().unwrap();
     let make = |lanes: Value| {
         let doc = song(folder.path(), (RackKind::Instrument, false), None, lanes);
-        Renderer::prepare(&doc, RATE).unwrap()
+        let renderer = Renderer::prepare(&doc, RATE).unwrap();
+        (doc, renderer)
     };
-    let mut automated = make(lane(-1, GAIN, json!([{"beat":0,"value":-60.0}])));
-    let mut restored = make(json!([]));
-    let mut reference = make(json!([]));
+    let (auto_doc, mut automated) = make(lane(-1, GAIN, json!([{"beat":0,"value":-60.0}])));
+    let (restored_doc, mut restored) = make(json!([]));
+    let (_, mut reference) = make(json!([]));
     let mut first = [[0.; 2]; 4800];
     let (mut a, mut b) = (first, first);
     reference.process(&mut b);
     reference.process(&mut b);
     automated.process(&mut first);
-    assert!(restored.continue_routing_from(&mut automated));
-    restored.continue_session_wires(&mut automated, true);
+    let map = ndms_engine::GraphMap::in_place(&auto_doc, &restored_doc);
+    assert!(restored.continue_from(&mut automated, &map));
     restored.process(&mut a);
     let error = a[2400..]
         .iter()

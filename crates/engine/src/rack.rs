@@ -177,7 +177,6 @@ impl TrackInstrument {
             _ => false,
         }
     }
-
     pub(crate) fn can_attach_hosted_from(&self, previous: &Self) -> bool {
         match (self, previous) {
             #[cfg(any(
@@ -247,6 +246,60 @@ impl TrackInstrument {
                 true
             }
             (next, old) => next.continue_unchanged(old),
+        }
+    }
+
+    /// Take over the voices of the same device after an edit. Returns whether they play on.
+    pub(crate) fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        edit: &crate::continuity::InstrumentEdit,
+        macro_driven: impl Fn(usize) -> bool,
+        effect_driven: impl Fn(ndms_racks::HostedEffectAddress, u32) -> bool,
+    ) -> bool {
+        use crate::continuity::InstrumentEdit;
+
+        match (self, previous, edit) {
+            (Self::Leaf(next), Self::Leaf(old), InstrumentEdit::Kept) => {
+                next.continue_midi_routing_from(old);
+                true
+            }
+            (Self::Leaf(next), Self::Leaf(old), InstrumentEdit::Rebuilt) => {
+                next.continue_program_from(old)
+            }
+            (Self::Rack(next, _), Self::Rack(old, _), InstrumentEdit::Rack(map)) => {
+                next.continue_from_with(old, map, macro_driven, effect_driven);
+                true
+            }
+            (Self::Rack(next, _), Self::Leaf(old), InstrumentEdit::Grouped { .. }) => next
+                .grouped_instrument_mut()
+                .map(|next| next.continue_midi_routing_from(old))
+                .is_some(),
+            (Self::Leaf(next), Self::Rack(old, _), InstrumentEdit::Ungrouped { .. }) => old
+                .grouped_instrument_mut()
+                .map(|old| next.continue_midi_routing_from(old))
+                .is_some(),
+            (Self::Custom(next), Self::Custom(old), InstrumentEdit::Kept)
+                if next.has_same_grant(old) =>
+            {
+                std::mem::swap(next, old);
+                true
+            }
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (Self::Hosted(next), Self::Hosted(old), InstrumentEdit::Kept)
+                if next.can_continue_live_from(old) =>
+            {
+                crate::hosted::HostedProcessor::move_live_from(next, old);
+                true
+            }
+            // The output holds the notes. Both graphs write to the same one.
+            (Self::ExternalMidi(Some(next)), Self::ExternalMidi(Some(old)), _) => next
+                .route_identity()
+                .is_some_and(|route| old.route_identity() == Some(route)),
+            _ => false,
         }
     }
 
@@ -351,9 +404,19 @@ impl TrackInstrument {
         }
     }
 
+    /// The song loops `beats` away, to `beat`.
     pub(crate) fn midi_time_jump(&mut self, beats: f64) {
         if let Self::Rack(rack, _) = self {
             rack.midi_time_jump(beats);
+        }
+    }
+
+    /// The song looped to `beat`, with nothing cut off.
+    pub(crate) fn loop_to(&mut self, beat: f64) {
+        match self {
+            Self::Rack(rack, _) => rack.loop_to(beat),
+            Self::Leaf(leaf) => leaf.loop_to(beat),
+            _ => {}
         }
     }
 
@@ -647,6 +710,25 @@ impl TrackMidi {
         }
     }
 
+    /// Keep the notes held in the same MIDI effects after an edit of their controls.
+    pub(crate) fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        link: &crate::continuity::MidiLink,
+    ) {
+        self.continue_midi_routing_from(previous);
+        for (next, old) in self.stages.iter_mut().zip(&mut previous.stages) {
+            if let (MidiStage::Custom(slot, next), MidiStage::Custom(_, old)) = (next, old)
+                && next.has_same_grant(old)
+            {
+                std::mem::swap(next, old);
+                for &(_, index, value) in link.controls.iter().filter(|(at, ..)| at == slot) {
+                    ndms_effects::Processor::set_parameter(next.as_mut(), index, value);
+                }
+            }
+        }
+    }
+
     fn custom_stage(&self, device: usize) -> Option<&MidiStage> {
         self.stages.iter().find(|stage| {
             matches!(stage, MidiStage::Custom(slot, _) | MidiStage::Waiting(slot, _)
@@ -746,14 +828,6 @@ impl TrackMidi {
         }
     }
 
-    pub(crate) fn capture_held_boundaries(&mut self) {
-        for stage in &mut self.stages {
-            if let MidiStage::Leaf(_, chain) = stage {
-                chain.capture_held_boundaries();
-            }
-        }
-    }
-
     pub(crate) fn seed_grouped_midi_rack(
         &mut self,
         old: &Self,
@@ -819,6 +893,40 @@ impl TrackMidi {
             } else if let Some(destination) = destination
                 && let (Some(next), Some(before)) =
                     (self.midi_rack_mut(destination), old.midi_rack_mut(index))
+            {
+                std::mem::swap(next, before);
+            }
+        }
+    }
+
+    /// Take back the MIDI effects that a rack held. They keep their notes themselves.
+    pub(crate) fn continue_ungrouped(
+        &mut self,
+        old: &mut Self,
+        (first, moved, removed): (usize, usize, usize),
+        mut grouped: Option<&mut MidiChain>,
+    ) {
+        for index in 0..self.automation.len() {
+            let from = if index < first {
+                index
+            } else if index >= first + moved {
+                index - moved + removed
+            } else {
+                let held = match grouped.as_deref_mut() {
+                    Some(chain) => Some(chain),
+                    None => (old.midi_rack_mut(first)).and_then(MidiRack::grouped_midi_chain_mut),
+                };
+                if let (Some((next, to)), Some(held)) = (self.leaf_mut_at(index), held) {
+                    next.continue_processor(to, held, index - first);
+                }
+                continue;
+            };
+            if let (Some((next, to)), Some((before, from))) =
+                (self.leaf_mut_at(index), old.leaf_mut_at(from))
+            {
+                next.continue_processor(to, before, from);
+            } else if let (Some(next), Some(before)) =
+                (self.midi_rack_mut(index), old.midi_rack_mut(from))
             {
                 std::mem::swap(next, before);
             }
@@ -1107,12 +1215,6 @@ impl TrackMidi {
         self.stages.is_empty()
     }
 
-    pub(crate) fn supports_midi_loop(&self) -> bool {
-        self.stages
-            .iter()
-            .all(|stage| !matches!(stage, MidiStage::Custom(..)))
-    }
-
     pub(crate) fn forget_roll(&mut self) {
         for stage in &mut self.stages {
             match stage {
@@ -1122,7 +1224,6 @@ impl TrackMidi {
             }
         }
     }
-
     pub(crate) fn set_sample_phase(&mut self, phase: f64) {
         for stage in &mut self.stages {
             match stage {
@@ -1139,6 +1240,15 @@ impl TrackMidi {
                 MidiStage::Leaf(_, chain) => chain.time_jump(beats),
                 MidiStage::Rack(_, rack) => rack.time_jump(beats),
                 MidiStage::Custom(..) | MidiStage::Waiting(..) => {}
+            }
+        }
+    }
+
+    /// The song goes on at `start`, with nothing cut off. Custom effects count frames, not beats.
+    pub(crate) fn continue_at(&mut self, start: u64) {
+        for stage in &mut self.stages {
+            if let MidiStage::Custom(_, custom) = stage {
+                custom.continue_midi_at(start);
             }
         }
     }

@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use ndms_custom::{Approval, Program, ProgramDigest, SavedState};
-use ndms_engine::Renderer;
 use ndms_engine::custom::{
     CustomPrograms, CustomSample, CustomTelemetry, DIGEST_FIELD, INSTANCE_FIELD,
 };
+use ndms_engine::{GraphMap, Renderer};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
@@ -289,8 +289,8 @@ fn routing_chases_held_notes_for_custom_sources_and_midi_processors() {
             json!([reference("kind", 7, 2, TRANSPOSE)]),
         ),
     ] {
-        let render = |volume: f64| {
-            let doc = ProjectDocument::new()
+        let song = |volume: f64| {
+            ProjectDocument::new()
                 .with_manifest(json!({
                     "formatVersion":39,"transport":{"bpm":120},
                     "tracks":[{"type":1,"volume":volume,"pan":0,
@@ -298,19 +298,15 @@ fn routing_chases_held_notes_for_custom_sources_and_midi_processors() {
                         "midiClips":[{"startBeat":0.0,"lengthBeats":1.0,"active":true,
                         "notes":[{"pitch":60,"start":0.0,"length":0.25,"velocity":1.0}]}]}]
                 }))
-                .unwrap();
-            Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap()
+                .unwrap()
         };
-        let mut before = render(1.0);
-        let mut after = render(0.5);
+        let (loud, quiet) = (song(1.0), song(0.5));
+        let mut before = Renderer::prepare_with_custom(&loud, RATE, &programs).unwrap();
+        let mut after = Renderer::prepare_with_custom(&quiet, RATE, &programs).unwrap();
         let mut block = [[0.0; 2]; 128];
         before.process(&mut block);
         assert!(block.iter().flatten().any(|v| v.abs() > 1e-5));
-        if after.continue_routing_from(&mut before) {
-            after.continue_session_wires(&mut before, true);
-        } else {
-            after.seek_for_graph_install(before.position());
-        }
+        assert!(after.continue_from(&mut before, &GraphMap::in_place(&loud, &quiet)));
         after.process(&mut block);
         assert!(
             block.iter().flatten().any(|v| v.abs() > 1e-5),
@@ -410,6 +406,14 @@ const MIDI_WITH_ECHO: &str = r#"
 "#;
 
 fn midi_lifecycle_graph(script: &str, bypassed: bool) -> (Renderer, Arc<CustomTelemetry>) {
+    let (_, renderer, telemetry) = midi_lifecycle_song(script, bypassed);
+    (renderer, telemetry)
+}
+
+fn midi_lifecycle_song(
+    script: &str,
+    bypassed: bool,
+) -> (ProjectDocument, Renderer, Arc<CustomTelemetry>) {
     let voice = ndms_custom::compiler::compile(MIDI_LIFECYCLE_VOICE).unwrap();
     let script = ndms_custom::compiler::compile(script).unwrap();
     let mut programs = CustomPrograms::default();
@@ -426,10 +430,71 @@ fn midi_lifecycle_graph(script: &str, bypassed: bool) -> (Renderer, Arc<CustomTe
             }]}),
         )
         .unwrap();
-    (
-        Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap(),
-        telemetry,
-    )
+    let renderer = Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap();
+    (doc, renderer, telemetry)
+}
+
+/// A Custom MIDI effect counts its own samples (Nota CustomMidiEffectDsp.cpp 484), so what it
+/// queued before the seam plays after it, at the distance the script asked for.
+#[test]
+fn f0142_custom_midi_keeps_its_queue_and_held_notes_across_the_loop_seam() {
+    const SEAM: usize = 48_000;
+    let voice = ndms_custom::compiler::compile(MIDI_LIFECYCLE_VOICE).unwrap();
+    let script = ndms_custom::compiler::compile(MIDI_WITH_ECHO).unwrap();
+    let render = |script: &[u8], notes: Value, block: usize| {
+        let mut programs = CustomPrograms::default();
+        grant(&mut programs, 1, &voice);
+        let (_, telemetry) = grant(&mut programs, 2, script);
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "transport": {"bpm": 120, "loopOn": true, "loopStart": 1, "loopEnd": 2},
+                "tracks": [{
+                    "type": 1, "volume": 1, "pan": 0,
+                    "instrument": reference("kind", 20, 1, &voice),
+                    "midiEffects": [reference("kind", 7, 2, script)],
+                    "midiClips": [{"lengthBeats": 4, "notes": notes}]
+                }]
+            }))
+            .unwrap();
+        let mut graph = Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap();
+        let mut tap = vec![[0.0; 2]; SEAM + 24_000];
+        for tap in tap.chunks_mut(block) {
+            graph
+                .process_track_tap(&mut vec![[0.0; 2]; tap.len()], 0, tap)
+                .unwrap();
+        }
+        assert_eq!(telemetry.fault().0, 0);
+        tap
+    };
+
+    // The note plays 120 frames from 240 frames before the seam. Its echo is 515 frames later.
+    let short = json!([{"pitch": 60, "start": 1.99, "length": 0.005, "velocity": 1}]);
+    // Held over the seam, it ends there: the loop starts again before this note does.
+    let held = json!([{"pitch": 60, "start": 1.99, "length": 0.5, "velocity": 1}]);
+    for block in [512, 127] {
+        let tap = render(&script, short.clone(), block);
+        let at = SEAM - 240;
+        assert_eq!(tap[at - 1], [0.0; 2]);
+        assert_eq!(tap[at..at + 120], [gated_pitch(67); 120]);
+        assert_eq!(tap[at + 120..at + 515], [[0.0; 2]; 395]);
+        assert_eq!(tap[at + 515..at + 635], [gated_pitch(72); 120]);
+        assert!(
+            tap[at + 635..at + 24_000]
+                .iter()
+                .all(|&out| out == [0.0; 2])
+        );
+
+        let tap = render(&script, held.clone(), block);
+        assert_eq!(tap[at..SEAM], [gated_pitch(67); 240]);
+        assert_eq!(tap[SEAM..at + 515], [[0.0; 2]; 275]);
+        assert_eq!(tap[at + 515..at + 755], [gated_pitch(72); 240]);
+        assert!(
+            tap[at + 755..at + 24_000]
+                .iter()
+                .all(|&out| out == [0.0; 2])
+        );
+    }
 }
 
 fn live_note(graph: &mut Renderer, on: bool, id: u64, pitch: u8) {
@@ -473,6 +538,76 @@ fn gated_pitch(pitch: u8) -> [f32; 2] {
     [f32::from(pitch) / 127.0, 0.0]
 }
 
+/// Nota shares the running devices with the edited song (core/EngineLifecycle.cpp 166-219,
+/// `cloneTrack`), so a held voice, a pending MIDI echo and an audio delay go on.
+#[test]
+fn custom_devices_run_on_when_another_track_joins_in_front() {
+    use ndms_engine::{GraphIdentity, StripIds};
+
+    const DELAY: &str = r#"
+        const line = buffer(0.1);
+        export default device({
+            process(l, r) {
+                const late = line.read(3000);
+                line.write(l + late * 0.7);
+                return [l + late, r + late];
+            }
+        });
+    "#;
+    let [voice, echo, delay] = [MIDI_LIFECYCLE_VOICE, MIDI_WITH_ECHO, DELAY]
+        .map(|script| ndms_custom::compiler::compile(script).unwrap());
+    let mut programs = CustomPrograms::default();
+    for (id, bytes) in [(1, &voice), (2, &echo), (3, &delay)] {
+        grant(&mut programs, id, bytes);
+    }
+    let played = json!({
+        "type":1,"volume":1,"pan":0,
+        "instrument":reference("kind",20,1,&voice),
+        "midiEffects":[reference("kind",7,2,&echo)],
+        "devices":[reference("builtinKind",28,3,&delay)],
+        "midiClips":[{"startBeat":0,"lengthBeats":2,"active":true,
+            "notes":[{"pitch":60,"start":0,"length":0.015},{"pitch":50,"start":0.02,"length":1}]}]
+    });
+    let song = |tracks: Value| {
+        ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"transport":{"bpm":120},"tracks":tracks}))
+            .unwrap()
+    };
+    let prepare =
+        |doc: &ProjectDocument| Renderer::prepare_with_custom(doc, RATE, &programs).unwrap();
+    let play = |graph: &mut Renderer, blocks: usize| {
+        let mut pcm = vec![[0.0; 2]; blocks * 128];
+        pcm.chunks_mut(128).for_each(|block| graph.process(block));
+        pcm
+    };
+    let before = song(json!([played]));
+    let after = song(json!([{"type":1,"instrument":{"kind":0}}, played]));
+    let strip = |id| StripIds {
+        id,
+        instrument: id,
+        midi: vec![2; usize::from(id == 1)],
+        effects: vec![3; usize::from(id == 1)],
+    };
+    let (old_ids, new_ids) = ([strip(1)], [strip(9), strip(1)]);
+    let graph = |document, tracks| GraphIdentity {
+        document,
+        tracks,
+        master: &[],
+    };
+    let map = GraphMap::new(graph(&before, &old_ids), graph(&after, &new_ids));
+
+    // The echo of the second note is due 515 frames after it, on the other side of the edit.
+    let expected = play(&mut prepare(&before), 200);
+    let mut old = prepare(&before);
+    let mut actual = play(&mut old, 7);
+    let mut next = prepare(&after);
+    assert!(next.continue_from(&mut old, &map));
+    actual.extend(play(&mut next, 193));
+    assert!(expected[7 * 128..].iter().flatten().any(|v| v.abs() > 0.1));
+    let difference = actual.iter().zip(&expected).position(|(a, b)| a != b);
+    assert_eq!(difference, None);
+}
+
 #[test]
 fn f2372_live_graph_edit_discards_held_output_and_delayed_echo() {
     let replacement = r#"
@@ -484,11 +619,11 @@ fn f2372_live_graph_edit_discards_held_output_and_delayed_echo() {
     "#;
 
     for bypassed in [false, true] {
-        let (mut before, _) = midi_lifecycle_graph(MIDI_WITH_ECHO, false);
+        let (played, mut before, _) = midi_lifecycle_song(MIDI_WITH_ECHO, false);
         live_note(&mut before, true, 1, 60);
         assert_eq!(lifecycle_block(&mut before, false), [gated_pitch(67); 128]);
 
-        let (mut graph, _) = midi_lifecycle_graph(
+        let (edited, mut graph, _) = midi_lifecycle_song(
             if bypassed {
                 MIDI_WITH_ECHO
             } else {
@@ -496,11 +631,7 @@ fn f2372_live_graph_edit_discards_held_output_and_delayed_echo() {
             },
             bypassed,
         );
-        if graph.continue_routing_from(&mut before) {
-            graph.continue_session_wires(&mut before, true);
-        } else {
-            graph.seek_for_graph_install(before.position());
-        }
+        assert!(graph.continue_from(&mut before, &GraphMap::in_place(&played, &edited)));
         drop(before);
 
         assert_eq!(graph.position(), 128);

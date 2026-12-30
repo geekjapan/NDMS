@@ -986,7 +986,7 @@ impl ScriptPanel {
         self.poll_waiting_tools(session, ctx, transport, server);
         let edited = before != session.stamp();
         let change = self.poll_listeners(session, ctx, transport, playback);
-        if edited { GraphChange::Replace } else { change }
+        if edited { GraphChange::Edit } else { change }
     }
 
     /// Run the handlers whose events came. This goes on while the panel is hidden or a dialog
@@ -1011,7 +1011,7 @@ impl ScriptPanel {
         let before = clock(session);
         self.sync_listening(session);
         if self.listening.watches.is_empty() {
-            return GraphChange::Routing;
+            return GraphChange::Edit;
         }
         if let Err(error) = self.listening.refresh(session) {
             self.feedback = Some(Err(error));
@@ -1021,7 +1021,7 @@ impl ScriptPanel {
         // A run holds one revision of the project. Its handlers wait for it, as in Nota's queue.
         while !self.busy() && self.next_handler(session, ctx, transport) {}
         if before == clock(session) {
-            GraphChange::Routing
+            GraphChange::Edit
         } else {
             GraphChange::ListenerTempo
         }

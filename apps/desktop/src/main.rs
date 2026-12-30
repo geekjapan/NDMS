@@ -268,14 +268,6 @@ impl Workspace {
         matches!(self.assets.validation, Some(Ok(frames)) if frames > 0)
     }
 
-    fn can_play(&self) -> bool {
-        self.playable()
-            || matches!(self.assets.validation, Some(Ok(_)))
-                && song::array(&self.session.document().manifest()["tracks"])
-                    .iter()
-                    .any(|track| !song::array(&track["sessionSlots"]).is_empty())
-    }
-
     fn end_beat(&self) -> f64 {
         let Some(Ok(frames)) = self.assets.validation else {
             return self.song.end_beat;
@@ -900,6 +892,13 @@ impl Desktop {
         );
         app.playback.load_audio_settings(storage, &mut app.devices);
         app.recording.load_input_device(storage);
+        if app.settings.current.count_in_bars == 0
+            && let Some(bars) = storage
+                .and_then(|storage| eframe::get_value::<i32>(storage, "count_in_bars"))
+                .map(|bars| bars.clamp(0, 4) as u8)
+        {
+            app.settings.current.count_in_bars = bars;
+        }
         app.recording.restore_count_in(&app.settings.current);
         app
     }
@@ -1106,7 +1105,15 @@ impl Desktop {
 
     /// Says in the status line that a command does nothing until the take is finished.
     fn waits_for_recording(&mut self) -> bool {
-        let busy = self.recording.busy();
+        self.waits_while(self.recording.busy())
+    }
+
+    /// The same for a command whose edits a running take follows.
+    fn waits_for_locked_take(&mut self) -> bool {
+        self.waits_while(self.recording_locks_panels())
+    }
+
+    fn waits_while(&mut self, busy: bool) -> bool {
         if busy {
             self.status(self.settings.current.ui_language().text(FINISH_RECORDING));
         }
@@ -2045,7 +2052,7 @@ impl Desktop {
         {
             GraphChange::Presentation
         } else {
-            GraphChange::Replace
+            GraphChange::Edit
         };
         let assistant_previous = workspace.session.document_identity().upgrade();
         let adopted = match previous {
@@ -2151,7 +2158,34 @@ impl Desktop {
             &mut ProjectSession,
         ) -> Result<ndms_session::Stamp, ndms_session::SessionError>,
     ) {
-        self.edit_with_routing(ctx, false, edit);
+        if self.strata_busy() {
+            return;
+        }
+        let follows_tempo = self.take_follows_tempo();
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let previous = workspace.session.stamp();
+        let tempo = workspace.session.playback_tempo().ok();
+        let routing = self
+            .playback
+            .has_graph()
+            .then(|| RoutingEdit::before(&workspace.session));
+        match edit(&mut workspace.session) {
+            Ok(stamp) if stamp != previous => {
+                let moved = workspace.session.playback_tempo().ok() != tempo;
+                let mut change = Self::classify_edit(routing, &workspace.session);
+                if follows_tempo
+                    && moved
+                    && let Some(before) = tempo
+                {
+                    change = self.carry_take_tempo(before).unwrap_or(change);
+                }
+                self.revision_changed_for_graph(ctx, change);
+            }
+            Ok(_) => {}
+            Err(error) => self.error("Could not edit project", error),
+        }
     }
 
     /// Say what Undo or Redo did (MainWindow.Menu.cs:55-73).
@@ -2605,70 +2639,22 @@ impl Desktop {
         }
     }
 
-    fn edit_with_routing(
-        &mut self,
-        ctx: &Context,
-        route_while_stopped: bool,
-        edit: impl FnOnce(
-            &mut ProjectSession,
-        ) -> Result<ndms_session::Stamp, ndms_session::SessionError>,
-    ) {
-        if self.strata_busy() {
-            return;
-        }
-        let Some(workspace) = &mut self.workspace else {
-            return;
-        };
-        let previous = workspace.session.stamp();
-        let routing = self
-            .playback
-            .has_graph()
-            .then(|| RoutingEdit::before(&workspace.session));
-        match edit(&mut workspace.session) {
-            Ok(stamp) if stamp != previous => {
-                let change = Self::classify_edit(
-                    routing,
-                    &workspace.session,
-                    self.playback.playing,
-                    route_while_stopped,
-                );
-                self.revision_changed_for_graph(ctx, change);
-            }
-            Ok(_) => {}
-            Err(error) => self.error("Could not edit project", error),
-        }
-    }
-
-    fn classify_edit(
-        routing: Option<RoutingEdit>,
-        session: &ProjectSession,
-        playing: bool,
-        route_while_stopped: bool,
-    ) -> GraphChange {
+    fn classify_edit(routing: Option<RoutingEdit>, session: &ProjectSession) -> GraphChange {
         if let Some(change) = routing.as_ref().and_then(|r| r.tempo_change(session)) {
             return change;
         }
         match routing {
             Some(before) if before.presentation_only(session) => GraphChange::Presentation,
-            Some(before) if before.instrument_controls(session) => GraphChange::Routing,
-            Some(before) if before.morphing_inserts_only(session) => GraphChange::Routing,
-            Some(before) if (playing || route_while_stopped) && before.matches(session) => {
-                GraphChange::Routing
-            }
-            Some(before) if before.midi_notes_only(session) => GraphChange::MidiNotes,
-            Some(_) if !playing => GraphChange::Replace,
-            Some(before) => before
-                .resized_session_slot(session)
-                .map_or(GraphChange::Replace, GraphChange::SessionSlotLength),
-            None => GraphChange::Replace,
+            _ => GraphChange::Edit,
         }
     }
 
     fn revision_changed(&mut self, ctx: &Context) {
-        self.revision_changed_for_graph(ctx, GraphChange::Replace);
+        self.revision_changed_for_graph(ctx, GraphChange::Edit);
     }
 
     fn revision_changed_for_graph(&mut self, ctx: &Context, change: GraphChange) {
+        self.carry_take_edit();
         let Some(workspace) = &mut self.workspace else {
             return;
         };
@@ -2730,21 +2716,16 @@ impl Desktop {
             && self.after_export.is_none()
     }
 
+    /// Play needs nothing to play: Nota starts an empty song too (TransportViewModel.cs 299-303).
     fn play_ready(&self) -> bool {
-        if self.freeze.is_some() {
-            return false;
-        }
-        self.workspace.as_ref().is_some_and(|workspace| {
-            workspace.can_play()
-                || (workspace.end_beat() > 0.0
-                    || song::array(&workspace.session.document().manifest()["tracks"])
-                        .iter()
-                        .any(|track| !song::array(&track["sessionSlots"]).is_empty()))
-                    && self
+        self.freeze.is_none()
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                !matches!(workspace.assets.validation, Some(Err(_)))
+                    || self
                         .playback
                         .hosted_plan(&workspace.session)
                         .is_ok_and(|plan| plan.is_active())
-        })
+            })
     }
 
     /// Export to a new destination. An existing file stops the export.
@@ -3006,6 +2987,7 @@ impl Desktop {
             let rate = self.playback.active_render_sample_rate();
             workspace.session.set_render_sample_rate(rate);
         }
+        let follows_tempo = self.take_follows_tempo();
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &mut self.workspace) else {
             return;
         };
@@ -3051,7 +3033,8 @@ impl Desktop {
             };
             scripts.session_runtime = if self.mcp.host.shares_session() {
                 playback.session_view(&workspace.session).map(|mut view| {
-                    self.recording.share_slot_capture(&mut view);
+                    self.recording
+                        .share_slot_capture(&workspace.session, &mut view);
                     view
                 })
             } else {
@@ -3116,6 +3099,9 @@ impl Desktop {
                     TransportCommand::Play => {
                         playback.request_play(ctx, session, tempo, end_beat, can_play)?
                     }
+                    TransportCommand::Seek { .. } if strata && automation_recording => {
+                        return Err(FINISH_STRATA.into());
+                    }
                     TransportCommand::Stop | TransportCommand::Seek { .. } => {
                         let tempo = tempo_recording.finish_transport_drag(session, playback.beat);
                         if matches!(tempo, Ok(true)) {
@@ -3179,8 +3165,7 @@ impl Desktop {
                 scripts.finish(&mut workspace.session);
             }
             if workspace.session.stamp() != before {
-                let change =
-                    Self::classify_edit(routing, &workspace.session, self.playback.playing, false);
+                let change = Self::classify_edit(routing, &workspace.session);
                 self.revision_changed_for_graph(ctx, change);
             }
             if let Some((task, error)) = automation_error {
@@ -3195,14 +3180,28 @@ impl Desktop {
         {
             self.mcp.scripts.cancel_run();
             let mut host_requests = Vec::new();
+            let playing = self.playback.playing;
+            let before = workspace.session.stamp();
+            let tempo = workspace.session.playback_tempo().ok();
             server.poll_during_session_recording(
                 &mut workspace.session,
                 TransportView {
-                    playing: self.playback.playing,
+                    playing,
                     position_beats: self.playback.beat,
+                },
+                |_, edit| follows_tempo && matches!(edit, Command::SetTempo { .. }),
+                |_, _, command| match command {
+                    // The take already plays on from here.
+                    ndms_mcp::ProjectOwnerCommand::Transport(TransportCommand::Play) if playing => {
+                        Ok(())
+                    }
+                    _ => Err(FINISH_RECORDING.into()),
                 },
                 |_, request| host_requests.push(request),
             );
+            if workspace.session.stamp() != before {
+                self.tempo_changed(tempo, ctx);
+            }
             for request in host_requests {
                 self.route_mcp_request(ctx, request);
             }
@@ -3740,6 +3739,7 @@ impl Desktop {
     fn take_refuses(&self, action: &Action) -> bool {
         self.recording.capturing()
             && !self.arrangement_parameter_action(action)
+            && !self.take_follows(action)
             && matches!(
                 action,
                 Action::Commands(_)
@@ -3821,8 +3821,10 @@ impl Desktop {
                 return;
             }
         }
-        // The running processor owns the take until its complete loop has been copied.
+        // The running processor owns the take until its complete loop has been copied. It keeps its
+        // own time, so the playhead may move unless that would write automation.
         if self.strata_busy()
+            && (!matches!(action, Action::Seek(_)) || self.parameter_recording_pending())
             && !matches!(
                 action,
                 Action::Stop
@@ -3848,7 +3850,7 @@ impl Desktop {
             self.status(FINISH_STRATA);
             return;
         }
-        if self.mixer_history_during_take(&action, ctx) || self.step_take_tempo(&action, ctx) {
+        if self.step_take_tempo(&action, ctx) {
             return;
         }
         if let Action::PanelCommands(stamp, commands) = &action
@@ -4075,12 +4077,7 @@ impl Desktop {
                         },
                         meters.as_ref(),
                     ) {
-                        let change = Self::classify_edit(
-                            routing,
-                            &workspace.session,
-                            self.playback.playing,
-                            false,
-                        );
+                        let change = Self::classify_edit(routing, &workspace.session);
                         self.revision_changed_for_graph(ctx, change);
                     }
                 }
@@ -4182,7 +4179,7 @@ impl Desktop {
             }
             Action::ShowSelectionDetail(detail) => self.show_selection_detail(detail, ctx),
             Action::ClipEdit(stamp, edit) => {
-                if !self.arrangement_visible() || self.waits_for_recording() {
+                if !self.arrangement_visible() || self.waits_for_locked_take() {
                     return;
                 }
                 let Some(workspace) = &mut self.workspace else {
@@ -4423,7 +4420,7 @@ impl Desktop {
             Action::Grid(id, host) => self.step_grid(ctx, host, id),
             Action::WindowCommand(id) => self.window_command(id, ctx),
             Action::RollCommand(stamp, clip, id) => {
-                if self.waits_for_recording() || self.roll_target() != Some((stamp, clip)) {
+                if self.waits_for_locked_take() || self.roll_target() != Some((stamp, clip)) {
                     return;
                 }
                 let Some((open, ws)) = self.roll_clip().zip(self.workspace.as_mut()) else {
@@ -4683,7 +4680,8 @@ impl Desktop {
                         .playback
                         .session_view(&workspace.session)
                         .map(|mut view| {
-                            self.recording.share_slot_capture(&mut view);
+                            self.recording
+                                .share_slot_capture(&workspace.session, &mut view);
                             view
                         });
                     if self.scripts.dispatch_local(
@@ -4753,12 +4751,7 @@ impl Desktop {
                             )
                         },
                     ) {
-                        let change = Self::classify_edit(
-                            before,
-                            &workspace.session,
-                            self.playback.playing,
-                            false,
-                        );
+                        let change = Self::classify_edit(before, &workspace.session);
                         self.revision_changed_for_graph(ctx, change);
                     }
                 }
@@ -4816,7 +4809,8 @@ impl Desktop {
             }
             Action::Undo => {
                 self.assistant.cancel_turn();
-                if self.parameter_recording_pending() {
+                // A held control keeps writing into the take that is running.
+                if self.parameter_recording_pending() && !self.recording.capturing() {
                     let before = self.workspace.as_ref().map(|ws| ws.session.stamp());
                     if !self.finish_parameter_recording(ctx) {
                         return;
@@ -4833,7 +4827,7 @@ impl Desktop {
             }
             Action::Redo => {
                 self.assistant.cancel_turn();
-                if self.parameter_recording_pending() {
+                if self.parameter_recording_pending() && !self.recording.capturing() {
                     self.status("Finish the automation recording before redoing a project edit.");
                     return;
                 }
@@ -4922,7 +4916,7 @@ impl Desktop {
                 }
             }
             Action::ToggleMetronome => {
-                if !self.waits_for_recording() {
+                if !self.waits_for_locked_take() {
                     self.edit(ctx, |session| {
                         let enabled = session.document().manifest()["transport"]["metronomeOn"]
                             .as_bool()
@@ -5546,11 +5540,21 @@ impl Desktop {
                 .scripts
                 .show_listener_controls(workspace, self.listener_controls_visible);
             let session = &workspace.session;
+            let preview = self.scripts.listener_graph(session);
+            // A running take keeps the tempo that it has learned from the callback.
+            let dragged = (self.tempo_recording.heard())
+                .filter(|_| !self.recording.busy())
+                .map(|(bpm, written)| {
+                    preview
+                        .cloned()
+                        .unwrap_or_default()
+                        .with_tempo(bpm, written)
+                });
             self.playback.sync_listener_graph(
                 ctx,
                 session,
                 &workspace.song.tempo,
-                self.scripts.listener_graph(session),
+                dragged.as_ref().or(preview),
             );
         }
     }
@@ -5582,7 +5586,8 @@ impl Desktop {
             self.playback
                 .session_view(&workspace.session)
                 .map(|mut view| {
-                    self.recording.share_slot_capture(&mut view);
+                    self.recording
+                        .share_slot_capture(&workspace.session, &mut view);
                     view
                 });
         let playback = scripting::ListenerPlayback {
@@ -5605,7 +5610,7 @@ impl Desktop {
                     .poll_listeners(&mut workspace.session, ctx, transport, Some(playback));
             if workspace.session.stamp() != before_script {
                 let change = clock
-                    .filter(|_| change == GraphChange::Replace)
+                    .filter(|_| change == GraphChange::Edit)
                     .and_then(|clock| clock.tempo_change(&workspace.session))
                     .unwrap_or(change);
                 self.revision_changed_for_graph(ctx, change);
@@ -5622,10 +5627,10 @@ impl Desktop {
         );
         if workspace.session.stamp() != previous {
             let change = if previous != before_script {
-                GraphChange::Replace
+                GraphChange::Edit
             } else {
                 clock
-                    .filter(|_| change == GraphChange::Replace)
+                    .filter(|_| change == GraphChange::Edit)
                     .and_then(|clock| clock.tempo_change(&workspace.session))
                     .unwrap_or(change)
             };
@@ -7115,9 +7120,9 @@ impl WindowApp for Desktop {
         let last_check = self.settings.current.last_update_check;
         let automatic_checks = self.settings.current.automatic_update_checks;
         let showed_fps = self.settings.current.show_graphics_fps;
-        let count_in_bars = self.recording.count_in_bars();
         let kept_listeners = self.settings.current.kept_listeners();
         let kept_remote = self.settings.current.remote_listener;
+        let count_in_bars = self.recording.count_in_bars();
         self.settings.sample_graphics_frame_rate(ctx);
         let mut deferred = Vec::new();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
@@ -7328,6 +7333,7 @@ impl WindowApp for Desktop {
                 || self.settings.current.kept_listeners() != kept_listeners
                 || self.settings.current.remote_listener != kept_remote;
             if changed_preferences {
+                self.settings.current.count_in_bars = self.recording.count_in_bars();
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }
             let saved_profile = self.midi_monitor.save_pending_profile(storage);
@@ -7430,6 +7436,7 @@ impl eframe::App for Desktop {
         }
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;
         self.settings.current.dock_sizes.mixer_floating = self.detached;
+        self.settings.current.count_in_bars = self.recording.count_in_bars();
         self.settings.current.dock_sizes.scripts_shown = self.scripts_visible;
         self.settings.current.count_in_bars = self.recording.count_in_bars();
         eframe::set_value(storage, "preferences", &self.settings.current);
@@ -7924,9 +7931,20 @@ mod tests {
         let stop = call(&mut app, "stop", serde_json::json!({}));
         assert_eq!(stop["result"]["isError"], false);
         assert_eq!(app.playback.beat, 7.5);
-        let play = call(&mut app, "play", serde_json::json!({}));
-        assert_eq!(play["result"]["isError"], true);
-        assert!(!app.playback.playing);
+        // Nota plays an empty project too (TransportViewModel.cs 299-303).
+        #[cfg(target_os = "linux")]
+        {
+            app.playback.use_silent_test_route();
+            let play = call(&mut app, "play", serde_json::json!({}));
+            assert_eq!(play["result"]["isError"], false);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !app.playback.playing && Instant::now() < deadline {
+                app.tick_mcp(&ctx);
+                app.tick(&ctx);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.playback.playing, "{:?}", app.playback.error);
+        }
         assert!(!app.dirty());
         Ok(())
     }

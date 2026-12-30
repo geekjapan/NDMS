@@ -151,7 +151,11 @@ fn edits_that_keep_the_sound_wait_for_the_leads_and_match_the_live_graph() {
         let graph = device.graph(&louder);
         device
             .control
-            .publish_sound_edit(revision(1), graph, None)
+            .publish_edit(
+                revision(1),
+                graph,
+                ndms_engine::GraphMap::in_place(&doc, &louder),
+            )
             .unwrap();
     });
     let moved = song(|manifest| manifest["tracks"][1]["midiClips"] = notes(55));
@@ -159,7 +163,11 @@ fn edits_that_keep_the_sound_wait_for_the_leads_and_match_the_live_graph() {
         let graph = device.graph(&moved);
         device
             .control
-            .publish_midi_notes(revision(1), graph)
+            .publish_edit(
+                revision(1),
+                graph,
+                ndms_engine::GraphMap::in_place(&doc, &moved),
+            )
             .unwrap();
     });
     sounds_like_a_live_graph("note preview", &doc, true, |device| {

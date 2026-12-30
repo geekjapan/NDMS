@@ -138,7 +138,11 @@ fn chamber_import_is_one_edit_and_rejects_a_changed_project_and_wrong_device() {
     let choice = || EffectRequest::LoadIr(Some(path.clone()));
     let first = target(&app, choice());
     let stale = target(&app, choice());
-    let before = crate::RoutingEdit::before(&app.workspace.as_ref().unwrap().session);
+    let insert = ndms_engine::EffectId {
+        node: ndms_engine::NodeId::Track(0),
+        slot: Some(0),
+    };
+    let mut playing = crate::playback::Follower::new(&app.workspace.as_ref().unwrap().session);
     app.card_request(&ctx, first).unwrap();
     finish(&mut app, &ctx, false);
     assert!(app.card_request(&ctx, stale).is_err());
@@ -146,14 +150,13 @@ fn chamber_import_is_one_edit_and_rejects_a_changed_project_and_wrong_device() {
     let device = &session.document().manifest()["tracks"][0]["devices"][0];
     assert!(device["state"].is_string());
     assert_eq!(device["params"][6], 1.0);
-    assert!(before.morphing_inserts_only(session));
-    let loaded = crate::RoutingEdit::before(session);
+    assert_eq!(playing.follow(session).insert_before(insert), Some(insert));
     session.undo(session.stamp()).unwrap();
-    assert!(loaded.morphing_inserts_only(session));
+    assert_eq!(playing.follow(session).insert_before(insert), Some(insert));
     assert!(!session.can_undo());
     assert!(session.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
     session.redo(session.stamp()).unwrap();
-    assert!(before.morphing_inserts_only(session));
+    assert_eq!(playing.follow(session).insert_before(insert), Some(insert));
     session.undo(session.stamp()).unwrap();
     let request = target(&app, choice());
     let track = request.track;
@@ -959,16 +962,21 @@ mod capture {
     fn publish_session_edit(app: &mut Desktop, ctx: &Context) {
         let session = &mut app.workspace.as_mut().unwrap().session;
         let track = session.track_id(0).unwrap();
-        session
+        let before = session.stamp();
+        let after = session
             .apply(
-                session.stamp(),
+                before,
                 &[Command::RenameTrack {
                     track,
                     name: "Take".into(),
                 }],
             )
             .unwrap();
-        app.revision_changed_for_graph(ctx, crate::GraphChange::SessionGates);
+        // Like every edit of the app, a name that the track already has publishes no graph. A
+        // second graph for the same revision would be refused whenever it is ready in time.
+        if after != before {
+            app.revision_changed_for_graph(ctx, crate::GraphChange::Edit);
+        }
         wait(app, ctx, ready);
     }
 

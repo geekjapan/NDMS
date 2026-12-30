@@ -162,7 +162,6 @@ pub(super) fn renderer(
     let tempo = TempoMap::from_manifest(manifest)?;
     let loop_window = loop_window(transport, &tempo, sample_rate)?;
     let tracks = list(manifest, "tracks")?;
-    let chases_external_routes = tracks.iter().any(|track| track["instrument"]["kind"] == 19);
     for (index, track) in tracks.iter().enumerate() {
         if !track["frozenState"].is_null() && !frozen.contains_key(&index) {
             let state = Frozen::read_track(doc, index, sample_rate)?;
@@ -306,12 +305,6 @@ pub(super) fn renderer(
             let chain = TrackMidi::prepare(doc, track, sample_rate, &tempo, &location, custom)?;
             has_instruments = true;
             has_midi_effects |= !chain.is_empty();
-            if loop_window.is_some() && !chain.supports_midi_loop() {
-                return Err(unsupported(
-                    "Transport",
-                    "arrangement looping with custom MIDI effects",
-                ));
-            }
             staged_midi |= chain.uses_intermediate();
             // Nota has no custom instruments. Theirs keep the exact tempo of each frame.
             let dynamic_clock =
@@ -323,19 +316,13 @@ pub(super) fn renderer(
                 track["instrument"]["bypassed"].as_bool() == Some(true),
                 automation,
                 prepare_midi_clip_volume(track, &tempo, sample_rate)?,
-            );
+            )?;
             if instrument.bypassed
                 && track["instrument"]["kind"].as_i64() == Some(-1)
                 && track["instrument"]["pluginId"].is_string()
             {
                 instrument.loading_midi =
                     Some(ndms_racks::LoadingMidi::new().map_err(RenderError::MidiAllocation)?);
-            }
-            if chases_external_routes {
-                instrument.wire = Some(crate::instrument::SourceWire::new(matches!(
-                    instrument.instrument,
-                    TrackInstrument::ExternalMidi(_)
-                ))?);
             }
             prepared.push(TrackSource::Instrument(Box::new(instrument)));
             continue;
@@ -482,14 +469,13 @@ pub(super) fn renderer(
             .as_array()
             .is_some_and(|slots| slots.iter().any(|slot| !slot["audio"].is_null()))
     });
-    // Empty audio slots accept physical inputs. Arming an Arrangement bus alone
-    // must not defer control recording until the first Session snapshot.
-    let armed_input = tracks.iter().any(|track| {
-        track["armed"] == true
-            && track["type"].as_u64().unwrap_or(0) == 0
-            && track["recordInput"].as_i64().unwrap_or(0) == 0
+    // The empty slots of every audio track accept a physical input, armed or not
+    // (EngineSession.cpp 434-483). A track that records a bus has no use for the clock, and must
+    // not defer control recording until the first Session snapshot.
+    let physical_input = tracks.iter().any(|track| {
+        track["type"].as_u64().unwrap_or(0) == 0 && track["recordInput"].as_i64().unwrap_or(0) == 0
     });
-    let allow_audio_session = has_audio_slots || armed_input;
+    let allow_audio_session = has_audio_slots || physical_input;
     let scene_tempo = !tempo.has_tempo_lane()
         && list(&manifest["session"], "scenes")?
             .iter()
@@ -517,7 +503,10 @@ pub(super) fn renderer(
         scene["sigNum"].as_i64().is_some_and(|value| value > 0)
             && scene["sigDen"].as_i64().is_some_and(|value| value > 0)
     });
-    let session_clock_conflict = scene_tempo
+    // These count by the tempo that they were prepared at. Like Nota, whose UI thread sets the
+    // tempo once the row has started (EngineSessionScenes.cpp 372-387), the project then takes the
+    // scene's tempo and installs a graph for it.
+    let fixed_tempo = scene_tempo
         && (audio_clock
             || mix_clock
             || has_midi_effects
@@ -529,7 +518,10 @@ pub(super) fn renderer(
     let midi_sources = midi_sources(tracks, &prepared)?;
     let mut session_audio = None;
     let midi = if has_instruments || allow_audio_session || scene_meter {
-        let timeline = MidiTimeline::prepare(routed_doc, &tempo, sample_rate)?;
+        let mut timeline = MidiTimeline::prepare(routed_doc, &tempo, sample_rate)?;
+        if fixed_tempo {
+            timeline.fix_tempo();
+        }
         if allow_audio_session {
             let clock = ClipTempo::prepare(&tempo).map_err(|error| clip_error("Session", error))?;
             let mut by_track: Vec<Vec<SessionClip>> =
@@ -724,6 +716,7 @@ pub(super) fn renderer(
         sample_rate,
         position: 0,
         preview_frame: None,
+        routing_tail: 0,
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -736,7 +729,7 @@ pub(super) fn renderer(
         tap_pipeline,
         #[cfg(unix)]
         audio_units,
-        bypass_fade_track: None,
+        bypass_fade_pending: false,
         duration,
         insert_tail: tail.saturating_add(output_latency as u64),
         tracks: prepared,
@@ -766,7 +759,6 @@ pub(super) fn renderer(
         arrangement_running: true,
         offline_pool: None,
         session_audio,
-        session_clock_conflict,
         streams,
         streaming_observer,
         silent_clips: warps.into_silent(),

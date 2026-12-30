@@ -9,6 +9,8 @@ use serde_json::Value;
 pub(crate) struct ListenerGraph {
     tracks: Vec<(usize, &'static str, Value)>,
     pub(super) transport: Vec<(&'static str, Value)>,
+    /// A drag that is written into the Tempo lane leads over it from its first point.
+    written: bool,
     /// Where the device states that `tracks` names are kept.
     devices: Option<Box<ProjectDocument>>,
 }
@@ -16,7 +18,9 @@ pub(crate) struct ListenerGraph {
 impl PartialEq for ListenerGraph {
     fn eq(&self, other: &Self) -> bool {
         // The names of device states come from their content.
-        self.tracks == other.tracks && self.transport == other.transport
+        self.tracks == other.tracks
+            && self.transport == other.transport
+            && self.written == other.written
     }
 }
 
@@ -55,35 +59,46 @@ impl ListenerGraph {
         graph
     }
 
+    /// These controls with the tempo of a BPM drag.
+    pub(crate) fn with_tempo(mut self, bpm: f64, written: bool) -> Self {
+        self.transport.retain(|(key, _)| *key != "bpm");
+        self.transport.push(("bpm", Value::from(bpm)));
+        self.written = written;
+        self
+    }
+
+    fn has_tempo(&self) -> bool {
+        self.transport.iter().any(|(key, _)| *key == "bpm")
+    }
+
     /// The previewed tempo, and whether it leads over a Tempo lane.
     pub(super) fn tempo(&self, session: &ProjectSession) -> Option<(TempoMap, bool)> {
         let (_, bpm) = self.transport.iter().find(|(key, _)| *key == "bpm")?;
         let tempo = TempoMap::constant(bpm.as_f64()?).ok()?;
         Some((
             tempo,
-            session.tempo_automated() || session.tempo_overridden(),
+            self.written || session.tempo_automated() || session.tempo_overridden(),
         ))
     }
 
-    pub(super) fn apply(&self, document: ProjectDocument) -> Result<ProjectDocument, String> {
+    pub(super) fn apply(
+        &self,
+        session: &ProjectSession,
+        mut document: ProjectDocument,
+    ) -> Result<ProjectDocument, String> {
         if self.tracks.is_empty() && self.transport.is_empty() {
             return Ok(document);
+        }
+        if let Some((tempo, leads_lane)) = self.tempo(session) {
+            document = ndms_session::at_hand_tempo(document, tempo.clock_bpm(0.0), leads_lane)
+                .map_err(|error| error.to_string())?;
         }
         let mut data = document.manifest().clone();
         for (i, key, value) in &self.tracks {
             data["tracks"][*i][*key] = value.clone();
         }
-        for (key, value) in &self.transport {
+        for (key, value) in self.transport.iter().filter(|(key, _)| *key != "bpm") {
             data["transport"][*key] = value.clone();
-            if *key == "bpm"
-                && let Some(lanes) = data
-                    .pointer_mut("/master/automation")
-                    .and_then(Value::as_array_mut)
-            {
-                for lane in lanes.iter_mut().filter(|lane| lane["target"] == 6) {
-                    lane["points"] = Value::Array(Vec::new());
-                }
-            }
         }
         self.devices
             .as_deref()
@@ -126,7 +141,9 @@ impl Playback {
             let GraphDestination::Listener { preview, .. } = &job.destination else {
                 return;
             };
-            if job.target == stamp(session) && preview == desired {
+            // A drag moves faster than graphs are prepared. Let each one be heard.
+            let dragged = preview.has_tempo() && desired.has_tempo();
+            if job.target == stamp(session) && (preview == desired || dragged) {
                 self.poll_graph(ctx, session, tempo, false);
                 return;
             }
@@ -149,7 +166,7 @@ impl Playback {
             return;
         }
         let change = if self.listener_graph.transport == desired.transport {
-            GraphChange::Routing
+            GraphChange::Edit
         } else {
             GraphChange::Tempo
         };

@@ -29,18 +29,18 @@ const SEED: u32 = 0x9E37_79B9;
 type SidechainResolver<'audio, 'callback> =
     dyn FnMut(&[(usize, usize)]) -> Option<Sidechain<'audio>> + 'callback;
 
-enum Source {
+pub(crate) enum Source {
     Instrument(Instrument),
     Drum(Box<InstrumentRack>),
     Hosted(Box<dyn HostedInstrument>),
 }
 
-struct Pad {
+pub(crate) struct Pad {
     trigger: u8,
     group: i32,
     tune: Level,
     fall: Level,
-    gain: f32,
+    pub(crate) gain: f32,
 }
 
 struct Part {
@@ -51,28 +51,28 @@ struct Part {
 const MAX_SETTLE_SECONDS: f64 = 30.0;
 
 #[derive(Clone, Copy)]
-enum EffectTail {
+pub(crate) enum EffectTail {
     Idle,
     Fed,
     Ringing(u64),
     Settling(u64),
 }
 
-struct Branch {
+pub(crate) struct Branch {
     sampler: bool,
-    source: Option<Source>,
-    loading: Option<Box<LoadingMidi>>,
-    effects: Vec<AudioChild>,
-    tails: Vec<EffectTail>,
-    midi: Option<MidiChain>,
-    routed_pitches: u128,
+    pub(crate) source: Option<Source>,
+    pub(crate) loading: Option<Box<LoadingMidi>>,
+    pub(crate) effects: Vec<AudioChild>,
+    pub(crate) tails: Vec<EffectTail>,
+    pub(crate) midi: Option<MidiChain>,
+    pub(crate) routed_pitches: u128,
     active: bool,
     key: [i32; 2],
     velocity: [i32; 2],
     gains: [f32; 2],
     gain: Level,
     pan: Level,
-    pad: Option<Pad>,
+    pub(crate) pad: Option<Pad>,
     part: Option<Part>,
     /// Waits for the slowest worker of the other chains. See [`RackHosts::align_workers`].
     delay: Compensation,
@@ -81,7 +81,7 @@ struct Branch {
 }
 
 #[derive(Clone, Copy)]
-enum MacroTarget {
+pub(crate) enum MacroTarget {
     Gain(usize),
     Pan(usize),
     Tune(usize),
@@ -150,6 +150,17 @@ fn macro_target(
     }
 }
 
+/// The lowest tune that a drum pad or its macros can reach.
+pub(crate) fn lowest_tune(state: &RackState, chain: usize) -> i32 {
+    state
+        .mappings
+        .iter()
+        .filter(|m| m.chain == chain as i32 && m.device == -2 && m.parameter == 2)
+        .map(|m| m.min.min(m.max).round() as i32)
+        .fold(state.chains[chain].tune, i32::min)
+        .clamp(-48, 48)
+}
+
 /// The insert control of a link that `macro_target` refused.
 fn fixed_control(branches: &[Branch], mapping: &MacroMapping) -> Option<String> {
     branches
@@ -173,6 +184,26 @@ fn pad_fall(decay: f32, sample_rate: f64) -> f32 {
 }
 
 impl Branch {
+    /// End the notes that a chain's MIDI effects started, without rendering a frame.
+    pub(crate) fn release_source(&mut self) {
+        let event = MidiEvent {
+            track: 0,
+            role: 0,
+            channel: 0,
+            frame_offset: 0,
+            kind: MidiEventKind::AllNotesOff,
+        };
+        match &mut self.source {
+            Some(Source::Instrument(leaf)) => leaf.process(&mut [], &[event]),
+            Some(Source::Drum(rack)) => {
+                for branch in &mut rack.branches {
+                    branch.release_source();
+                }
+            }
+            Some(Source::Hosted(_)) | None => {}
+        }
+    }
+
     /// Whether a plug-in plays in this branch, or will once it has loaded.
     fn hosts_plugins(&self) -> bool {
         let source = match &self.source {
@@ -215,7 +246,7 @@ pub struct NoteTimelines<'a> {
 }
 
 pub struct InstrumentRack {
-    branches: Vec<Branch>,
+    pub(crate) branches: Vec<Branch>,
     /// Start and samples per beat of the host's call, for clip note lengths.
     midi_call: Option<(u64, f64)>,
     scratch: Vec<Frame>,
@@ -223,15 +254,15 @@ pub struct InstrumentRack {
     pad_groups: [u128; 128],
     loading_pad_groups: [u128; 128],
     volume: Level,
-    macros: [Vec<(MacroMapping, MacroTarget)>; 8],
+    pub(crate) macros: [Vec<(MacroMapping, MacroTarget)>; 8],
     skipped: Vec<SkippedMacro>,
     /// Macros with a saved link, also while the linked plug-in still loads.
     linked: [bool; 8],
     knobs: [Level; 8],
-    rate: f64,
+    pub(crate) rate: f64,
     track: usize,
-    drum_time: Option<DrumTime>,
-    mono: Option<Mono>,
+    pub(crate) drum_time: Option<DrumTime>,
+    pub(crate) mono: Option<Mono>,
     timed_events: Vec<MidiEvent>,
     mono_events: Vec<MidiEvent>,
     drum_events: Vec<MidiEvent>,
@@ -246,19 +277,19 @@ pub struct InstrumentRack {
     damaged: Vec<crate::DamagedDevice>,
 }
 
-struct DrumTime {
+pub(crate) struct DrumTime {
     swing: Level,
     humanize: Level,
-    rng: u32,
+    pub(crate) rng: u32,
 }
 
-struct Mono {
-    pressed: Vec<MidiEvent>,
+pub(crate) struct Mono {
+    pub(crate) pressed: Vec<MidiEvent>,
     glide: Level,
     /// Length of the bend in progress, fixed when its note started.
-    total: u64,
-    remaining: u64,
-    bend: f32,
+    pub(crate) total: u64,
+    pub(crate) remaining: u64,
+    pub(crate) bend: f32,
 }
 
 impl InstrumentRack {
@@ -405,7 +436,7 @@ impl InstrumentRack {
             for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
                 match (next, old) {
                     (AudioChild::Effect(next), AudioChild::Effect(old)) => {
-                        next.continue_observed_runtime_from(old)
+                        next.continue_observed_runtime_from(old);
                     }
                     (AudioChild::Custom(next), AudioChild::Custom(old)) if hosted => {
                         std::mem::swap(next, old)
@@ -416,6 +447,17 @@ impl InstrumentRack {
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// The built-in instrument of the single chain that grouping makes.
+    pub fn grouped_instrument_mut(&mut self) -> Option<&mut Instrument> {
+        match self.branches.as_mut_slice() {
+            [branch] => match branch.source.as_mut()? {
+                Source::Instrument(instrument) => Some(instrument),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -448,19 +490,6 @@ impl InstrumentRack {
                 next.continue_strata_from(old);
             }
         }
-    }
-
-    /// Move the native voice state when the original instrument becomes the first rack chain.
-    pub fn continue_grouped_instrument(&mut self, previous: &mut Instrument) -> bool {
-        let Some(Source::Instrument(next)) = self
-            .branches
-            .first_mut()
-            .and_then(|branch| branch.source.as_mut())
-        else {
-            return false;
-        };
-        std::mem::swap(next, previous);
-        true
     }
 
     /// A new rack must admit releases for notes that entered its chain before grouping.
@@ -533,6 +562,17 @@ impl InstrumentRack {
                             .iter()
                             .any(|tail| matches!(tail, EffectTail::Settling(_)))))
         })
+    }
+
+    /// A built-in effect of the single chain that grouping makes.
+    pub fn grouped_effect_mut(&mut self, slot: usize) -> Option<&mut ndms_effects::Effect> {
+        let [branch] = self.branches.as_mut_slice() else {
+            return None;
+        };
+        match branch.effects.get_mut(slot)? {
+            AudioChild::Effect(effect) => Some(effect),
+            _ => None,
+        }
     }
 
     /// Whether a chain insert is still ringing after a transport stop.
@@ -760,13 +800,7 @@ impl InstrumentRack {
                 if chain.instrument.kind == 1
                     && let Some(Source::Instrument(leaf)) = &mut source
                 {
-                    let lowest_tune = state
-                        .mappings
-                        .iter()
-                        .filter(|m| m.chain == index as i32 && m.device == -2 && m.parameter == 2)
-                        .map(|m| m.min.min(m.max).round() as i32)
-                        .fold(chain.tune, i32::min)
-                        .clamp(-48, 48);
+                    let lowest_tune = lowest_tune(state, index);
                     leaf.enable_sampler_pad_at((chain.trigger + lowest_tune).clamp(0, 127) as u8);
                     leaf.set_samples_per_beat(*longest_beat.get_or_insert_with(|| {
                         let slowest = tempo
@@ -987,7 +1021,7 @@ impl InstrumentRack {
                 midi.reset();
             }
             for effect in &mut branch.effects {
-                effect.reset();
+                effect.seek();
             }
             branch.tails.fill(EffectTail::Idle);
         }
@@ -1011,6 +1045,30 @@ impl InstrumentRack {
             match &mut branch.source {
                 Some(Source::Instrument(leaf)) => leaf.reset(),
                 Some(Source::Drum(nested)) => nested.reset_voices_for_stop(),
+                Some(Source::Hosted(host)) => host.reset(),
+                None => {}
+            }
+            if let Some(midi) = &mut branch.midi {
+                branch.routed_pitches = 0;
+                midi.reset();
+            }
+        }
+    }
+
+    /// End the notes of every chain when playback jumps. The effects of the chains ring on
+    /// (racks/RackInstrument.cpp 377-392 and racks/DrumRack.cpp 60-66).
+    pub fn release_for_playback_seek(&mut self) {
+        if let Some(mono) = &mut self.mono {
+            mono.pressed.clear();
+            mono.remaining = 0;
+        }
+        for branch in &mut self.branches {
+            if let Some(loading) = &mut branch.loading {
+                loading.clear();
+            }
+            match &mut branch.source {
+                Some(Source::Instrument(leaf)) => leaf.release_for_playback_seek(),
+                Some(Source::Drum(nested)) => nested.release_for_playback_seek(),
                 Some(Source::Hosted(host)) => host.reset(),
                 None => {}
             }
@@ -1056,6 +1114,20 @@ impl InstrumentRack {
         for branch in &mut self.branches {
             if let Some(midi) = &mut branch.midi {
                 midi.time_jump(beats);
+            }
+            if let Some(Source::Drum(nested)) = &mut branch.source {
+                nested.midi_time_jump(beats);
+            }
+        }
+    }
+
+    /// The song loops back to `beat`.
+    pub fn loop_to(&mut self, beat: f64) {
+        for branch in &mut self.branches {
+            match &mut branch.source {
+                Some(Source::Instrument(leaf)) => leaf.loop_to(beat),
+                Some(Source::Drum(nested)) => nested.loop_to(beat),
+                _ => {}
             }
         }
     }

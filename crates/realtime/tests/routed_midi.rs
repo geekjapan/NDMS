@@ -288,10 +288,13 @@ fn a_new_graph_says_whether_its_clips_play_on() {
         assert_eq!(keys(&items), notes);
     }
     let released = (1_024, Some(1_024), 60, false);
+    let previous = project(sustained());
     for (source, notes) in [(sustained(), &[][..]), (json!({}), &[released])] {
         let (mut control, mut audio) = holding();
-        let renderer = prepared(&project(source));
-        control.publish_midi_notes(next, renderer).unwrap();
+        let next_doc = project(source);
+        let renderer = prepared(&next_doc);
+        let map = ndms_engine::GraphMap::in_place(&previous, &next_doc);
+        control.publish_edit(next, renderer, map).unwrap();
         render(&mut audio, 1_024);
         let (items, _) = read(&mut control);
         assert_eq!(transport(&items), [graph]);

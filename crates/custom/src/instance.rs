@@ -456,6 +456,32 @@ impl Instance {
         Ok(())
     }
 
+    pub fn parameter_value(&self, slot: u8) -> f32 {
+        self.params[usize::from(slot)]
+    }
+
+    /// Restore any non-driven parameter whose current value differs from `authored` (for
+    /// instance after deleting an automation lane). Returns whether any parameter changed.
+    pub fn restore_parameters_from(
+        &mut self,
+        authored: &Self,
+        driven: impl Fn(u32) -> bool,
+    ) -> bool {
+        let mut changed = false;
+        for parameter in self.program.parameters() {
+            let slot = parameter.slot;
+            let index = usize::from(slot);
+            let next = authored.params[index];
+            if self.params[index] != next && !driven(u32::from(slot)) {
+                let display = parameter.display(f64::from(next));
+                self.machine.targets[index] = display;
+                self.params[index] = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Override the DSP target without replacing the underlying automation value.
     /// Passing None restores the last value set by the project or playback.
     pub fn preview_parameter(&mut self, slot: u8, normalized: Option<f32>) -> Result<(), Error> {
@@ -967,6 +993,13 @@ impl Instance {
             self.fault = true;
         }
         result
+    }
+
+    /// Keep queued and sounding notes when the song loops back to `start`.
+    pub fn continue_midi_at(&mut self, start: u64) {
+        if let Some(midi) = &mut self.midi {
+            midi.continue_at(start);
+        }
     }
 
     /// Take the place of a playing MIDI effect. Only the notes that it left sounding end.

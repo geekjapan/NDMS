@@ -3,7 +3,7 @@
 use crate::settings::loc;
 use ndms_mcp::RecorderAction;
 use ndms_scripts::RecorderCommand;
-use ndms_session::{SessionTakePlan, TrackId};
+use ndms_session::{SessionTakeKind, SessionTakePlan, TrackId};
 use std::time::Instant;
 
 use super::*;
@@ -15,15 +15,21 @@ pub(super) fn prompt(
     label: impl Fn(TrackId) -> String,
 ) -> (String, &'static str) {
     match action {
-        RecorderCommand::RecordSlot { track, scene } => (
-            format!(
-                "Record into {} in scene {} using its configured input?{}",
-                label(track),
-                scene + 1,
-                crate::record::over_clip_notice(session, track, scene)
-            ),
-            "Record slot",
-        ),
+        RecorderCommand::RecordSlot { track, scene } => {
+            let (label, number) = (label(track), scene + 1);
+            let message = match SessionTakePlan::changes_clip(session, track, scene) {
+                None => {
+                    format!("Record into {label} in scene {number} using its configured input?")
+                }
+                Some(SessionTakeKind::Midi) => {
+                    format!("Overdub into the MIDI clip of {label} in scene {number}?")
+                }
+                Some(SessionTakeKind::Audio) => {
+                    format!("Replace the audio clip of {label} in scene {number} with a new take?")
+                }
+            };
+            (message, "Record slot")
+        }
         RecorderCommand::RecordScene { scene } => {
             let message = SessionTakePlan::first_armed_empty_track(session, scene).map_or_else(
                 || format!("Scene {} has no empty armed slot.", scene + 1),

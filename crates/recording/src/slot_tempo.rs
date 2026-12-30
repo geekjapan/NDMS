@@ -3,7 +3,7 @@
 // a Session slot counts its own beats (render/RenderSessionAndMonitor.cpp 222-247).
 
 use ndms_session::{SessionTakeKind, SessionTakePlan};
-use ndms_transport::TempoMap;
+use ndms_transport::{LoopedTempo, TempoMap};
 
 use crate::spool::Event;
 use crate::{ProjectTempo, RecordingError, SessionTempoAnchor};
@@ -11,7 +11,7 @@ use crate::{ProjectTempo, RecordingError, SessionTempoAnchor};
 /// The tempos that a Session slot take records through. Frames count from the plan's transport
 /// position, whatever the edits do to the playhead.
 pub struct SlotTempo {
-    pub(crate) opening: TempoMap,
+    pub(crate) opening: LoopedTempo,
     rate: u32,
     pub(crate) playhead: Vec<SessionTempoAnchor>,
     /// The same clocks on the slot's own counter, which no edit moves.
@@ -19,7 +19,12 @@ pub struct SlotTempo {
 }
 
 impl SlotTempo {
+    /// The clocks of a take in a song that does not loop.
     pub fn new(opening: TempoMap, rate: u32) -> Self {
+        Self::running(LoopedTempo::new(opening, rate, None, 0), rate)
+    }
+
+    fn running(opening: LoopedTempo, rate: u32) -> Self {
         Self {
             opening,
             rate,
@@ -44,7 +49,7 @@ impl SlotTempo {
             Some(bpm) => TempoMap::constant(bpm)?,
             None => project,
         };
-        let mut tempo = Self::new(opening, plan.rate);
+        let mut tempo = Self::running(plan.running_tempo(opening), plan.rate);
         for change in changes {
             let frame = change.frame.saturating_sub(plan.count_in_frames);
             tempo.edit(ProjectTempo {
@@ -71,12 +76,23 @@ impl SlotTempo {
     }
 
     pub fn playhead_beat(&self, frame: u64) -> f64 {
-        SessionTempoAnchor::beat_at_frame(&self.playhead, frame, self.rate, &self.opening)
+        SessionTempoAnchor::beat_at_frame(&self.playhead, frame, self.rate, self.opening.map())
     }
 
     /// The beat that the slot's own counter gives a frame, from the beat that the take opened on.
     fn played_beat(&self, frame: u64) -> f64 {
-        SessionTempoAnchor::beat_at_frame(&self.slot, frame, self.rate, &self.opening)
+        if self.slot.is_empty() {
+            return self.opening.beat(frame);
+        }
+        SessionTempoAnchor::beat_at_frame(&self.slot, frame, self.rate, self.opening.map())
+    }
+
+    /// The frame at which the slot's own counter reaches `beat`.
+    pub(crate) fn played_frame(&self, beat: f64) -> u64 {
+        match self.slot.iter().rfind(|anchor| anchor.beat <= beat) {
+            Some(anchor) => anchor.frame + self.frames(beat - anchor.beat, anchor.bpm),
+            None => self.opening.frame(beat),
+        }
     }
 
     /// The beats that a take has recorded at `frame`. Audio is measured at the last tempo.
@@ -86,6 +102,7 @@ impl SlotTempo {
                 let frames = frame.saturating_sub(plan.start_frame);
                 frames as f64 * last.bpm / (60.0 * f64::from(self.rate))
             }
+            (_, None) => plan.recorded_beats(&self.opening, frame),
             _ => (self.played_beat(frame) - plan.start_beat).max(0.0),
         }
     }

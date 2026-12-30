@@ -158,7 +158,19 @@ fn f1037_play_is_learned_from_its_button_in_an_empty_song() {
     let mut app = Desktop::empty(None, vec![]);
     app.show_welcome = false;
     app.settings.current.language = Language::English;
-    app.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    let mut workspace = Workspace::new(ProjectDocument::new(), &ctx, false);
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while workspace.assets.validation.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "empty project validation timed out"
+        );
+        workspace.assets.poll();
+        std::thread::yield_now();
+    }
+    // An empty song can play; a rejected arrangement still disables Play while MIDI Learn stays open.
+    workspace.assets.validation = Some(Err("unsupported".into()));
+    app.workspace = Some(workspace);
     let mut window = Window { app, ctx };
     window.midi(&[]);
     assert!(node(&window.frame(vec![]), "Play").1.is_disabled());

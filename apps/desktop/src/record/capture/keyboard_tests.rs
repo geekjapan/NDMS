@@ -115,6 +115,53 @@ fn f0691_keyboard_alone_records_only_armed_all_inputs_channel_one() {
 }
 
 #[test]
+fn f0872_midi_records_when_the_audio_input_is_missing_or_cannot_open() {
+    // Nota ea4778c2 goes on with its MIDI lanes (recording/EngineRecording.cpp 100 and 163).
+    for device in [None, Some("cpal:gone")] {
+        let (ctx, mut app, _root) = fixture(json!([
+            {"type":0,"armed":true,"inputFirst":1,"inputWidth":1,"audioClips":[]},
+            {"type":1,"armed":true}
+        ]));
+        app.recording.settings.audio_device = device.map(str::to_owned);
+        app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+        assert!(app.recording.can_stop(), "{:?}", app.recording.message);
+        let notice = app.notice.as_ref().unwrap().message.clone();
+        assert!(notice.starts_with("Audio tracks are not recorded."));
+        frame(&mut app, &ctx, vec![key(Key::A, true)]);
+        std::thread::sleep(Duration::from_millis(10));
+        frame(&mut app, &ctx, vec![key(Key::A, false)]);
+        let saved = finish(app, &ctx);
+        assert_eq!(saved["tracks"][0]["audioClips"], json!([]));
+        let notes = saved["tracks"][1]["midiClips"][0]["notes"].clone();
+        assert_eq!(notes.as_array().unwrap().len(), 1);
+        assert_eq!(notes[0]["pitch"], 60);
+    }
+}
+
+#[test]
+fn f0872_a_refused_input_leaves_the_midi_tracks_recording() {
+    let (ctx, mut app, _root) = fixture(json!([
+        {"type":0,"armed":true,"inputFirst":1,"inputWidth":1},
+        {"type":1,"armed":true}
+    ]));
+    let (send, receive) = std::sync::mpsc::channel();
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    app.recording.settings.audio_device = Some("cpal:test".into());
+    app.recording.phase = Phase::Authorizing(receive, stamp, crate::record::Intent::Existing);
+    send.send(Err(ndms_io::IoError::InputPermissionDenied))
+        .unwrap();
+    app.recording_tick(&ctx);
+    assert!(app.recording.can_stop(), "{:?}", app.recording.message);
+    assert!(app.recording.settings.input_denied.is_none());
+    frame(&mut app, &ctx, vec![key(Key::A, true)]);
+    std::thread::sleep(Duration::from_millis(10));
+    frame(&mut app, &ctx, vec![key(Key::A, false)]);
+    let saved = finish(app, &ctx);
+    assert!(saved["tracks"][0]["audioClips"].is_null());
+    assert_eq!(saved["tracks"][1]["midiClips"][0]["notes"][0]["pitch"], 60);
+}
+
+#[test]
 fn f1014_the_a_key_records_c_while_the_lanes_are_shown() {
     let lane = json!([{"target":0,"deviceIndex":-1,"paramIndex":-1,
         "points":[{"beat":0.,"value":0.5}]}]);
@@ -309,6 +356,37 @@ fn f0383_an_armed_group_does_not_take_the_place_of_the_record_target() {
     assert_eq!(saved["tracks"][1]["midiClips"][0]["notes"][0]["pitch"], 60);
 }
 
+/// Record arms the selected or last row, tries again and says why it cannot start
+/// (TransportViewModel.cs 217-235). It writes automation all the same
+/// (EngineRecordingMidi.cpp 403-407).
+#[test]
+fn f0120_record_without_an_audio_input_arms_the_row_and_says_why() {
+    for (selected, expected) in [(Some(0), 0), (None, 1)] {
+        let (ctx, mut app, _root) = fixture(json!([{"type":0},{"type":0}]));
+        let ws = app.workspace.as_mut().unwrap();
+        ws.arrangement.selection = None;
+        if let Some(index) = selected {
+            ws.arrangement.select(ws.session.track_id(index).unwrap());
+        }
+        app.recording.settings.audio_device = None;
+        app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+        assert!(!app.recording.busy());
+        let session = &app.workspace.as_ref().unwrap().session;
+        // Nota arms without an undo step (EngineRecordingInputs.cpp 36-46).
+        assert!(!session.can_undo());
+        let tracks = &session.document().manifest()["tracks"];
+        for index in 0..2 {
+            assert_eq!(tracks[index]["armed"] == true, index == expected);
+        }
+        let notice = app.notice.as_ref().unwrap();
+        assert_eq!(
+            notice.message,
+            "No audio input was found. Connect one or select it in Recording."
+        );
+        assert!(app.tempo_recording.transport_armed);
+    }
+}
+
 #[test]
 fn f0120_record_does_not_replace_a_missing_explicit_input_or_arm_for_session_launches() {
     for launches in [false, true] {
@@ -477,7 +555,7 @@ fn f0691_session_slot_receives_a_held_key_through_count_in_on_its_own_track() {
         session,
         &app.recording.input_settings(&app.settings.current),
         None,
-        Target::Slot(plan, Some(clock.clone())),
+        Target::Slot(plan, Some(clock.clone()), None),
     )
     .unwrap();
     capture.place_slot(&plan);

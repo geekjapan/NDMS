@@ -186,7 +186,12 @@ impl RecordingState {
         }
     }
 
-    pub(crate) fn share_slot_capture(&self, view: &mut SessionRuntimeView) {
+    pub(crate) fn share_slot_capture(
+        &self,
+        session: &ProjectSession,
+        view: &mut SessionRuntimeView,
+    ) {
+        let tempo = session.playback_tempo().ok();
         for take in self
             .live_slot_takes()
             .filter(|take| view.stamp == take.plan.stamp)
@@ -205,7 +210,7 @@ impl RecordingState {
                 position_beats: if take.pending {
                     0.0
                 } else {
-                    take.position(view.position_beats)
+                    take.position(tempo.as_ref(), view.position_beats)
                 },
             });
         }
@@ -475,7 +480,7 @@ impl Desktop {
         ) {
             self.recording.phase = Phase::Idle;
         }
-        self.recording.clear_finished_slot_take();
+        self.clear_finished_slot_take();
     }
 
     pub(crate) fn revoke_mcp_recording(&mut self) {

@@ -735,8 +735,27 @@ impl Editor {
         session: &ProjectSession,
         song: &Song,
         assets: &Assets,
-        (track, scene, clip, row): (ndms_session::TrackId, usize, &Clip, &Value),
+        slot: (ndms_session::TrackId, usize, &Clip, &Value),
         pattern_position: Option<f64>,
+    ) -> Vec<Command> {
+        self.show_session_slot_with_recording(
+            ui,
+            session,
+            song,
+            assets,
+            slot,
+            (pattern_position, None),
+        )
+    }
+
+    pub(crate) fn show_session_slot_with_recording(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        song: &Song,
+        assets: &Assets,
+        (track, scene, clip, row): (ndms_session::TrackId, usize, &Clip, &Value),
+        (pattern_position, recording): (Option<f64>, Option<&crate::record::live_midi::MidiTake>),
     ) -> Vec<Command> {
         let Some(target) = SelectedClip::slot(session, song, (track, scene, clip, row)) else {
             return Vec::new();
@@ -746,13 +765,18 @@ impl Editor {
         } else {
             -1.
         };
+        let mut transport = EditorTransport {
+            beat,
+            arrangement: None,
+            recording,
+        };
         let (commands, _) = self.content(
             ui,
             session,
             song,
             assets,
             DetailSelection::Session(target),
-            &mut beat.into(),
+            &mut transport,
         );
         if !ui.is_enabled() {
             self.cancel_gestures();
@@ -924,13 +948,6 @@ impl Editor {
         self.audio_tools.context = None;
         self.roll_envelopes.context = None;
         self.adsr_value_preview = None;
-        if let Some(take) = transport.recording
-            && let Some(track) = song.track(take.track)
-        {
-            self.cancel_gestures();
-            take.piano_roll(ui, track);
-            return (Vec::new(), Some(track.id));
-        }
         let bounds = ui.available_rect_before_wrap();
         let generation = session.stamp().generation;
         if self
@@ -993,12 +1010,32 @@ impl Editor {
             }
             requested = Some(clip);
         }
-        let target = requested.or_else(|| {
-            let track = prior_track.filter(|_| self.floating)?;
-            track_mode
-                .then(|| Self::find_midi_clip(session, song, track, self.multi_clip.active))?
-        });
+        let target = requested
+            .or_else(|| {
+                let track = prior_track.filter(|_| self.floating)?;
+                track_mode
+                    .then(|| Self::find_midi_clip(session, song, track, self.multi_clip.active))?
+            })
+            .or_else(|| {
+                let take = transport.recording?;
+                let clip = take.target_clip?;
+                SelectedClip::resolve(
+                    session,
+                    song,
+                    Selection {
+                        track: take.track,
+                        clip: Some(clip),
+                    },
+                )
+            });
         let Some(mut target) = target else {
+            if let Some(take) = transport.recording
+                && let Some(track) = song.track(take.track)
+            {
+                self.cancel_gestures();
+                take.piano_roll(ui, track);
+                return (Vec::new(), Some(track.id));
+            }
             self.target = None;
             self.clip_mode_target = None;
             self.multi_clip = MultiClip::default();
@@ -2424,9 +2461,29 @@ impl Editor {
         {
             self.note_context_menu(&response, clips, grid, cancelled, out);
         }
+        let paint_live_take = |painter: &egui::Painter| {
+            if let Some(take) = transport.recording
+                && take.track == target.track.id
+            {
+                // Nota ea4778c2 keeps the piano roll editable during a take and draws
+                // live/held notes on top (managed/Nota.App/PianoRollView.cs 2816-2830).
+                take.paint_on_roll(
+                    painter,
+                    track_color(target.track.color),
+                    |beat| grid.x(beat - clips.origin),
+                    |pitch| grid.visible_pitch(pitch).then(|| grid.y(pitch)),
+                    (grid.row_height - 2.0).max(2.0),
+                );
+                let x = grid.x(take.now - clips.origin);
+                if canvas.x_range().contains(x) {
+                    painter.vline(x, canvas.y_range(), Stroke::new(1.5, themed(AMBER)));
+                }
+            }
+        };
         if clips.multi() {
             let visible = clips.visible(grid);
             self.paint_multi_notes(&body, clips, grid, &visible, &expression_preview);
+            paint_live_take(&body);
             if let Some(point) = handle_hover
                 && let Some(hit) = ClipSet::hit(&visible, point)
             {
@@ -2564,6 +2621,7 @@ impl Editor {
                 body.rect_stroke(rect, 2.0, Stroke::new(1.0, themed(INK)), StrokeKind::Inside);
             }
         }
+        paint_live_take(&body);
         if let Some(point) = handle_hover
             && let Some((index, rect)) = hit
             && let Some(note) = clips.active.note(index)

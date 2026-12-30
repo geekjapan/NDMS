@@ -27,8 +27,12 @@ pub(crate) fn host_time() -> u64 {
 
 impl SteppedClock {
     pub(crate) fn connect(app: &mut Desktop) -> Self {
+        Self::connect_at(app, 48_000)
+    }
+
+    pub(crate) fn connect_at(app: &mut Desktop, rate: u32) -> Self {
         let session = &app.workspace.as_ref().expect("open project").session;
-        let output = app.playback.connect_stepped_test_clock(session);
+        let output = app.playback.connect_stepped_test_clock_at(session, rate);
         Self::start(output, CHANNELS)
     }
 

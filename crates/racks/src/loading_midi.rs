@@ -35,8 +35,8 @@ struct LoadingNote {
 
 impl LoadingNote {
     fn matches(&self, event: MidiEvent, note_id: u64, pitch: u8) -> bool {
-        self.on.track == event.track
-            && self.on.channel == event.channel
+        // The index of the track can change while a note is held.
+        self.on.channel == event.channel
             && self.on.role == event.role
             && matches!(self.on.kind, MidiEventKind::NoteOn { note_id: id, pitch: key, .. }
                 if id == note_id && key == pitch)

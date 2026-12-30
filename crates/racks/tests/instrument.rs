@@ -816,6 +816,44 @@ fn observed_effects_ring_on_unchanged_in_an_equal_rack() {
     assert!(recounted.is_empty(), "{recounted:?}");
 }
 
+/// A reset for the playhead leaves a Strata take inside an instrument rack open,
+/// and a Strata stop command closes it while keeping the recorded audio.
+#[test]
+fn a_strata_command_closes_the_take_of_a_strata_inside_the_rack() {
+    let state = RackState {
+        chains: vec![Chain {
+            instrument: Child {
+                kind: 0,
+                ..Child::default()
+            },
+            effects: vec![Child {
+                kind: 15,
+                params: vec![100.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ..Child::default()
+            }],
+            ..Chain::default()
+        }],
+        ..RackState::empty(RackKind::Instrument)
+    };
+    let mut rack = prepare(&state, 24_000);
+    let readback = rack.observe();
+    let recording = || {
+        let status = readback.effect(0, 0).unwrap().strata_status();
+        status.unwrap().recording
+    };
+    assert!(readback.effect_actions(0, 0).unwrap().enqueue(0, 0, 0.0));
+    let mut frames = vec![[0.0; 2]; 2_400];
+    rack.process(&mut frames, &[note(0, 60, 100)], context(0));
+    assert!(recording());
+    rack.reset();
+    assert!(recording(), "a moved playhead leaves the take alone");
+    assert!(readback.effect_actions(0, 0).unwrap().enqueue(3, 0, 0.0));
+    no_allocations(|| rack.process(&mut frames, &[], context(2_400)));
+    assert!(!recording());
+    let stored = readback.effect(0, 0).unwrap().read_strata_loop(1 << 20);
+    assert!(stored.unwrap().len() >= 2_400 * 8, "the take is kept");
+}
+
 #[test]
 fn an_observed_loop_and_echo_play_on_in_an_equal_rack() {
     const LOOP: usize = 6_000;

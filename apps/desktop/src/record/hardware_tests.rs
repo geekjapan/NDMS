@@ -99,6 +99,75 @@ fn f0872_device_changes_skip_only_missing_lanes_and_keep_one_undo() {
 }
 
 #[test]
+fn f0872_input_lost_during_a_take_is_silent_in_the_song_and_named_on_the_screen() {
+    // Nota ea4778c2 fills what it lost with silence and lands the take
+    // (recording/EngineRecording.cpp 351-358).
+    let ctx = Context::default();
+    let root = tempfile::tempdir().unwrap();
+    let mut app = Desktop::empty(None, Vec::new());
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[
+                {"type":0,"name":"Voice","armed":true,"inputFirst":1,"inputWidth":1},
+                {"type":0,"armed":true,"inputFirst":2,"inputWidth":1}
+            ]
+        }))
+        .unwrap();
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    app.recording.recovery_root = Some(root.path().join("capture"));
+    app.recording
+        .set_test_audio_inputs(Some("two"), &[("two", 2)]);
+    let (mut writer, source) = port("two", &[true, true]);
+    app.recording.settings.test_device = Some(source);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.document().manifest().clone();
+    app.start_recording(session.stamp(), 0.0, false).unwrap();
+    let frames = |count: usize| [0.5, -0.25].repeat(count);
+    writer.push(42, 1_000_000, &frames(480));
+    writer.push(42 + 480 + 240, 1_000_000, &frames(960));
+    app.recording_tick(&ctx);
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while app.recording.capturing() {
+        app.recording_tick(&ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let Phase::Review(review) = &app.recording.phase else {
+        panic!("{:?}", app.recording.message)
+    };
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(review.applied, Some(session.stamp()));
+    assert_eq!(review.report.device_lost, 240);
+    let journal = review.recording.directory().to_owned();
+    let message = app.recording.message.clone().unwrap();
+    assert!(
+        message.contains("Lost input is silent in the take: 5.0 ms at 0:00.010 (Voice, Audio 2)."),
+        "{message}"
+    );
+    assert!(message.contains(journal.to_str().unwrap()));
+    for (track, level) in [(0, 0.5), (1, -0.25)] {
+        let clip = &session.document().manifest()["tracks"][track]["audioClips"][0];
+        assert_eq!(clip["startBeat"], 0.0);
+        let sample = (session.document())
+            .resolve_sample(clip["sample"].as_str().unwrap())
+            .unwrap();
+        let mut expected = vec![[level; 2]; 1_680];
+        expected[480..720].fill([0.0; 2]);
+        assert!(Audio::read(&sample).unwrap().frames == expected);
+    }
+    app.dispatch(Action::Undo, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &before);
+    let recovered = ndms_recording::recover(&journal).unwrap();
+    assert_eq!(
+        recovered.takes()[0].audio[0].gaps.as_slice(),
+        std::slice::from_ref(&(480..720))
+    );
+}
+
+#[test]
 fn f0872_all_unavailable_pair_arms_leave_no_empty_take_or_history() {
     let ctx = Context::default();
     let root = tempfile::tempdir().unwrap();
@@ -515,6 +584,172 @@ fn f0859_armed_auto_meters_only_the_approved_port_without_sending_input_to_maste
         &ctx,
     );
     assert!(app.recording.monitor.port().is_none());
+}
+
+#[test]
+fn f0872_disarming_one_audio_track_lands_it_and_continues_the_other() {
+    // Nota ea4778c2 finalizes a disarmed audio lane in place while the remaining armed lanes
+    // keep recording, and stops the take when the last lane is disarmed
+    // (recording/EngineRecordingInputs.cpp 62-66, EngineRecordingAudio.cpp 126-170).
+    let ctx = Context::default();
+    let root = tempfile::tempdir().unwrap();
+    let mut app = Desktop::empty(None, Vec::new());
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[
+                {"type":0,"armed":true,"inputFirst":1,"inputWidth":1},
+                {"type":0,"armed":true,"inputFirst":2,"inputWidth":1}
+            ]
+        }))
+        .unwrap();
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    app.recording.recovery_root = Some(root.path().join("capture"));
+    let mut input = app.recording.use_synthetic_audio("synth-disarm", 2);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let first_track = session.track_id(0).unwrap();
+    let second_track = session.track_id(1).unwrap();
+    let stamp = session.stamp();
+
+    app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+    app.recording_tick(&ctx);
+    assert!(
+        matches!(app.recording.phase, Phase::Capturing(_)),
+        "{:?}",
+        app.recording.message
+    );
+
+    // Push 2,048 frames to both tracks (ch 0 = 0.25, ch 1 = -0.5).
+    input.push(0, 1, &[0.25, -0.5].repeat(2_048));
+    app.recording_tick(&ctx);
+
+    // Disarm track 0 mid-take: track 0 lands immediately, track 1 keeps recording.
+    app.dispatch(
+        Action::PanelCommands(
+            stamp,
+            vec![ndms_session::Command::SetArmed {
+                track: first_track,
+                value: false,
+            }],
+        ),
+        &ctx,
+    );
+    assert!(app.recording.capturing(), "{:?}", app.recording.message);
+    let landed_first = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"][0]["audioClips"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(landed_first.len(), 1, "disarmed track should land at once");
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][1]["audioClips"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        0,
+        "remaining armed track should still be recording"
+    );
+    let first_path = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .resolve_sample(landed_first[0]["sample"].as_str().unwrap())
+        .unwrap();
+    let (first_wav, first_ch) = ndms_media::Audio::read_with_channels(&first_path).unwrap();
+    assert_eq!(first_ch, 1);
+    assert_eq!(first_wav.frames.len(), 2_048);
+    assert_eq!(first_wav.frames[0], [0.25, 0.25]);
+    assert_eq!(first_wav.frames[2_047], [0.25, 0.25]);
+
+    // Push 2,048 more frames (ch 0 = 0.75, ch 1 = -0.25); track 0 must not receive them.
+    input.push(2_048, 1, &[0.75, -0.25].repeat(2_048));
+    app.recording_tick(&ctx);
+
+    // Disarming the last remaining track ends the take and lands track 1.
+    let stamp2 = app.workspace.as_ref().unwrap().session.stamp();
+    app.dispatch(
+        Action::PanelCommands(
+            stamp2,
+            vec![ndms_session::Command::SetArmed {
+                track: second_track,
+                value: false,
+            }],
+        ),
+        &ctx,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(app.recording.phase, Phase::Review(_)) {
+        assert!(Instant::now() < deadline, "{:?}", app.recording.message);
+        app.recording_tick(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let tracks = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"]
+        .as_array()
+        .unwrap()
+        .clone();
+    // Track 0 was not landed a second time, and both tracks are now disarmed.
+    assert_eq!(tracks[0]["audioClips"].as_array().unwrap().len(), 1);
+    assert_eq!(tracks[1]["audioClips"].as_array().unwrap().len(), 1);
+    assert_eq!(tracks[0]["armed"], false);
+    assert_eq!(tracks[1]["armed"], false);
+    let second_path = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .resolve_sample(tracks[1]["audioClips"][0]["sample"].as_str().unwrap())
+        .unwrap();
+    let (second_wav, second_ch) = ndms_media::Audio::read_with_channels(&second_path).unwrap();
+    assert_eq!(second_ch, 1);
+    assert_eq!(second_wav.frames.len(), 4_096);
+    assert_eq!(second_wav.frames[0], [-0.5, -0.5]);
+    assert_eq!(second_wav.frames[2_047], [-0.5, -0.5]);
+    assert_eq!(second_wav.frames[2_048], [-0.25, -0.25]);
+    assert_eq!(second_wav.frames[4_095], [-0.25, -0.25]);
+
+    // Undo removes track 1's take, then the committed disarm, then track 0's take.
+    app.dispatch(Action::Undo, &ctx);
+    let after_one_undo = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"]
+        .clone();
+    assert_eq!(after_one_undo[0]["audioClips"].as_array().unwrap().len(), 1);
+    assert!(after_one_undo[1]["audioClips"].is_null());
+    app.dispatch(Action::Undo, &ctx);
+    app.dispatch(Action::Undo, &ctx);
+    let after_all_undos = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"]
+        .clone();
+    assert!(after_all_undos[0]["audioClips"].is_null());
+    assert!(after_all_undos[1]["audioClips"].is_null());
 }
 
 /// Neighbouring frames differ, and every value is exact in a take's file.

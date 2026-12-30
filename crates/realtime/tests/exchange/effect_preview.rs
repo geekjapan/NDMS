@@ -6,6 +6,10 @@ use ndms_realtime::{AudioEndpoint, Control};
 use super::*;
 
 fn graph(automated: bool) -> Renderer {
+    renderer(&song(automated))
+}
+
+fn song(automated: bool) -> ProjectDocument {
     let mut track = json!({
         "type": 1,
         "instrument": {"kind": 0},
@@ -20,10 +24,9 @@ fn graph(automated: bool) -> Renderer {
             "points": [{"beat": 0.0, "value": -3.0}]
         }]);
     }
-    let document = ProjectDocument::new()
+    ProjectDocument::new()
         .with_manifest(json!({"formatVersion": 39, "transport": {"bpm": 120}, "tracks": [track]}))
-        .unwrap();
-    Renderer::prepare(&document, RATE).unwrap()
+        .unwrap()
 }
 
 fn settled_audio(audio: &mut AudioEndpoint, reference: &mut AudioEndpoint) -> f32 {
@@ -72,12 +75,10 @@ fn f1022_effect_touches_override_live_audio_and_restore_without_callback_memory_
         assert!(touch(&mut control, FIRST));
         assert!((settled_audio(&mut audio, &mut reference_audio) - ratio).abs() < 1e-4);
 
-        control
-            .publish_routing_edit(revision(1), graph(automated))
-            .unwrap();
-        reference_control
-            .publish_routing_edit(revision(1), graph(automated))
-            .unwrap();
+        let song = song(automated);
+        for control in [&mut control, &mut reference_control] {
+            publish_version(control, revision(1), &song, &song);
+        }
         assert!(!touch(&mut control, FIRST));
         assert!((settled_audio(&mut audio, &mut reference_audio) - 1.0).abs() < 1e-4);
         assert!(touch(&mut control, revision(1)));

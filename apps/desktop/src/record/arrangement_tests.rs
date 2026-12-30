@@ -183,7 +183,7 @@ fn f0694_a_held_pickup_extends_the_clip_without_moving_the_authored_note() {
 }
 
 #[test]
-fn f0694_a_stale_stop_preserves_the_edit_and_allows_a_separate_recovery_save() {
+fn f0694_a_take_lands_on_a_project_that_was_edited_before_the_stop() {
     use super::live_midi::tests::{event, setup};
     let ctx = Context::default();
     let scratch = tempfile::tempdir().unwrap();
@@ -204,12 +204,58 @@ fn f0694_a_stale_stop_preserves_the_edit_and_allows_a_separate_recovery_save() {
         &[0],
         true,
     );
+    assert_eq!(input.push(stamp.generation, 1200, &[event(0, false)]), 1);
+    capture.preview_test_clock(12_000);
+    app.recording.phase = Phase::Capturing(Box::new(capture));
+    session
+        .apply(stamp, &[Command::SetVolume { track, value: 0.25 }])
+        .unwrap();
+    let edited = session.document().manifest().clone();
+    stop_take(&mut app, &ctx);
+    let landed = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    assert_eq!(landed["tracks"][0]["volume"], 0.25);
+    assert_eq!(landed["tracks"][0]["midiClips"][0]["notes"][0]["pitch"], 61);
+    app.dispatch(Action::Undo, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &edited);
+}
+
+#[test]
+fn f0694_a_stale_stop_preserves_the_edit_and_allows_a_separate_recovery_save() {
+    use super::live_midi::tests::{event, setup};
+    let ctx = Context::default();
+    let scratch = tempfile::tempdir().unwrap();
+    let mut app = setup(&ctx);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let stamp = session.stamp();
+    let (mut capture, mut input) = Capture::synthetic_midi_preview(
+        scratch.path(),
+        session,
+        ndms_recording::RecordingSpan {
+            start: 0,
+            punch_in: None,
+            punch_out: None,
+            loop_frames: None,
+            project_loop: None,
+        },
+        &[0],
+        true,
+    );
     let journal = capture.directory().to_owned();
     assert_eq!(input.push(stamp.generation, 1200, &[event(0, false)]), 1);
     capture.preview_test_clock(12_000);
     app.recording.phase = Phase::Capturing(Box::new(capture));
+    // Nota ea4778c2 lands a take after any other edit (EngineRecordingAudio.cpp:211). A tempo that
+    // the take did not follow still moves its samples off the beats.
     let changed = session
-        .apply(stamp, &[Command::SetVolume { track, value: 0.25 }])
+        .apply(stamp, &[Command::SetTempo { bpm: 90.0 }])
         .unwrap();
     let edited = session.document().manifest().clone();
     stop_take(&mut app, &ctx);

@@ -642,7 +642,10 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
             matches!(edit.commands.as_slice(), [Command::SetCvDepth { depth, .. }] if *depth == value)
         );
         session.apply(session.stamp(), &edit.commands).unwrap();
-        assert!(before_routing.matches(&session));
+        assert!(
+            crate::Desktop::classify_edit(Some(before_routing), &session)
+                == crate::GraphChange::Edit
+        );
         let (_, updated) = frame(&ctx, vec![], |ui| {
             panel.show_modular(
                 ui,
@@ -1351,17 +1354,19 @@ fn enabling_session_follow_on_screen_continues_the_playing_slot_at_its_original_
     click("Enable follow actions");
     let change = click("Save Session settings");
     let before = RoutingEdit::before(&session);
+    let old = session.document().clone();
     session
         .apply_manual(session.stamp(), &change.commands)
         .unwrap();
     assert_eq!(session.document().manifest()["session"]["follow"], true);
     assert!(matches!(
-        Desktop::classify_edit(Some(before), &session, true, false),
-        GraphChange::Routing
+        Desktop::classify_edit(Some(before), &session),
+        GraphChange::Edit
     ));
-    live.publish_routing_edit(
+    live.publish_edit(
         graph(&session),
         Renderer::prepare(session.document(), 48000).unwrap(),
+        ndms_engine::GraphMap::in_place(&old, session.document()),
     )
     .unwrap();
     for _ in 0..101 {

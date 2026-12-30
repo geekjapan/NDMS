@@ -18,7 +18,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use ndms_session::{ProjectSession, SampleInstrumentKind, Stamp, TrackId};
+use ndms_session::{Command, ProjectSession, SampleInstrumentKind, Stamp, TrackId};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -82,10 +82,13 @@ pub struct McpServer {
     worker: Option<JoinHandle<()>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Recording {
+#[derive(Clone, Copy)]
+enum Recording<'a> {
     Idle,
-    Session,
+    Session {
+        /// Whether the take continues through a clock edit.
+        follows: &'a dyn Fn(&ProjectSession, &Command) -> bool,
+    },
     /// Strata owns the running processor. `open` until its loop stops recording.
     Loop {
         open: bool,
@@ -1440,26 +1443,36 @@ impl McpServer {
         )
     }
 
-    /// Keep approved reads and Session stop requests responsive during a take.
+    /// Answer reads and the controls of Session playback and recording during a take. The owner
+    /// says which clock edits the take `follows` and answers Play and Seek.
     pub fn poll_during_session_recording(
         &mut self,
         session: &mut ProjectSession,
         transport: TransportView,
+        follows: impl Fn(&ProjectSession, &Command) -> bool,
+        mut owner: impl FnMut(
+            &mut ProjectSession,
+            &mut TransportView,
+            ProjectOwnerCommand,
+        ) -> Result<(), String>,
         host: impl FnMut(&mut ProjectSession, HostRequest),
     ) {
         self.poll_owner(
             session,
             transport,
-            |_, _, _| Err("Session recording is active".into()),
+            |session, transport, command| match command {
+                ProjectOwnerCommand::Tempo(bpm) => tools::set_tempo(session, bpm),
+                other => owner(session, transport, other),
+            },
             |session, request| {
                 request.finish(Err("Session recording is active".into()), session.stamp())
             },
             host,
-            Recording::Session,
+            Recording::Session { follows: &follows },
         );
     }
 
-    /// Answer reads, Play and Stop while a Strata loop records or is being stored. The owner
+    /// Answer reads, Play, Stop and Seek while a Strata loop records or is being stored. The owner
     /// reviews a stop that would end the loop, so `open` says whether it still records.
     pub fn poll_during_loop_recording(
         &mut self,
@@ -1511,7 +1524,7 @@ impl McpServer {
         ) -> Result<(), String>,
         mut invoke: impl FnMut(&mut ProjectSession, UserToolInvocation),
         mut host: impl FnMut(&mut ProjectSession, HostRequest),
-        recording: Recording,
+        recording: Recording<'_>,
     ) -> bool {
         let before = session.stamp();
         self.catalogs
@@ -1603,13 +1616,17 @@ impl McpServer {
                     .accept(pending.call.expected.or(pending.observed));
                 if matches!(
                     recording,
-                    Recording::Session | Recording::Loop { open: true }
+                    Recording::Session { .. } | Recording::Loop { open: true }
                 ) {
                     self.review_take_stop(&mut pending.call.target);
                 }
                 let refused = match recording {
-                    Recording::Session => (!allowed_during_session_recording(&pending.call.target))
-                        .then_some(SESSION_RECORDING),
+                    Recording::Session { follows } => {
+                        (!(allowed_during_session_recording(&pending.call.target)
+                            || clock_edit(&pending.call)
+                                .is_some_and(|edit| follows(session, &edit))))
+                        .then_some(SESSION_RECORDING)
+                    }
                     Recording::Loop { open } => {
                         (!allowed_during_loop_recording(&pending.call.target, open))
                             .then_some(LOOP_RECORDING)
@@ -1635,7 +1652,7 @@ impl McpServer {
                             | "add_macro_mapping"
                             | "add_effect_rack_mapping"
                     )
-                    && recording == Recording::Idle
+                    && matches!(recording, Recording::Idle)
                 {
                     let catalog = self
                         .catalogs
@@ -1663,7 +1680,7 @@ impl McpServer {
                 match pending.call.target {
                     Target::Builtin(_) | Target::Automation(_, _) | Target::Sidechain(_, _) => {
                         let mut published = self.catalogs.lock().expect("MCP catalog lock").clone();
-                        published.automation_recording = recording == Recording::Automation;
+                        published.automation_recording = matches!(recording, Recording::Automation);
                         let consolidation_sample_rate = self
                             .consolidation_sample_rate
                             .filter(|(generation, _)| *generation == session.stamp().generation)
@@ -1822,7 +1839,8 @@ impl McpServer {
 
 const SESSION_RECORDING: &str =
     "Only reads, Session playback and recording controls are available during an active take";
-const LOOP_RECORDING: &str = "Only reads, play and stop are available while Strata records a loop";
+const LOOP_RECORDING: &str =
+    "Only reads, play, stop and seek are available while Strata records a loop";
 
 fn stops_transport(target: &Target) -> bool {
     matches!(target, Target::Builtin(tool)
@@ -1833,7 +1851,7 @@ fn allowed_during_loop_recording(target: &Target, open: bool) -> bool {
     reads(target)
         || match target {
             Target::Builtin(tool) if tool.access == crate::tools::Access::Transport => {
-                tool.name == "play" || tool.name == "stop" && !open
+                matches!(tool.name, "play" | "seek") || tool.name == "stop" && !open
             }
             Target::Host {
                 action:
@@ -1871,8 +1889,20 @@ fn reads(target: &Target) -> bool {
     }
 }
 
+/// The edit of the clock or the click that a request makes. The screen offers these in a take.
+fn clock_edit(call: &Call) -> Option<Command> {
+    let Target::Builtin(tool) = &call.target else {
+        return None;
+    };
+    tools::clock_command(tool.name, &call.arguments)
+}
+
 fn allowed_during_session_recording(target: &Target) -> bool {
     match target {
+        // The owner knows whether these leave the take as it is.
+        Target::Builtin(tool) if tool.access == crate::tools::Access::Transport => {
+            matches!(tool.name, "play" | "seek")
+        }
         Target::Host {
             action:
                 HostAction::Recorder(

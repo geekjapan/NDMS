@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod track_moves;
+
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
@@ -2116,9 +2118,9 @@ fn pattern_clearing_a_playing_slot_releases_the_last_channel_and_keeps_queued_la
             json!({"launchQuant":0}),
         )
     };
-    let old = prepare(json!([{"pitch":60,"start":0,"length":0.9,
+    let mut old = prepare(json!([{"pitch":60,"start":0,"length":0.9,"channel":7,
         "velocity":0.8,"mpe":{"bendRoute":[0,71],"pressure":[0.0,0.5,0.75,0.9]}}]));
-    let cleared = prepare(json!([]));
+    let mut cleared = prepare(json!([]));
     let mut player = old.new_player();
     player.queue_slot(&old, 0, 1).unwrap();
     let mut events = vec![];
@@ -2138,7 +2140,8 @@ fn pattern_clearing_a_playing_slot_releases_the_last_channel_and_keeps_queued_la
         }
     )));
     player.queue_slot(&old, 0, 0).unwrap();
-    assert!(player.rebind_resized_slot(&old, &cleared, &mut cleared.new_player(), (0, 1)));
+    let mut prepared = cleared.new_player();
+    assert!(player.rebind_session_tracks(&old, &mut cleared, &mut prepared, Some, Some));
     events.clear();
     player
         .process(&cleared, 125, |event| events.push(event))
@@ -2155,7 +2158,8 @@ fn pattern_clearing_a_playing_slot_releases_the_last_channel_and_keeps_queued_la
             .iter()
             .any(|e| matches!(e.kind, MidiEventKind::NoteOn { .. }))
     );
-    assert!(player.rebind_resized_slot(&cleared, &old, &mut old.new_player(), (0, 1)));
+    let mut prepared = old.new_player();
+    assert!(player.rebind_session_tracks(&cleared, &mut old, &mut prepared, Some, Some));
     events.clear();
     player.process(&old, 1, |event| events.push(event)).unwrap();
     assert!(
@@ -2187,7 +2191,7 @@ fn resizing_an_active_midi_slot_releases_old_notes_and_chases_the_new_loop_phase
         )
     };
     let old = prepare(1.0);
-    let next = prepare(0.5);
+    let mut next = prepare(0.5);
     let mut active = old.new_player();
     active.queue_slot(&old, 0, 0).unwrap();
     let mut old_events = Vec::new();
@@ -2204,8 +2208,7 @@ fn resizing_an_active_midi_slot_releases_old_notes_and_chases_the_new_loop_phase
     assert_eq!(active.queue_slot(&old, 0, 1).unwrap(), 1000);
 
     let mut prepared = next.new_player();
-    assert!(!active.rebind_resized_slot(&old, &next, &mut prepared, (0, 1)));
-    assert!(active.rebind_resized_slot(&old, &next, &mut prepared, (0, 0)));
+    assert!(active.rebind_session_tracks(&old, &mut next, &mut prepared, Some, Some));
     assert_eq!(active.active_slot_position(&next, 0), Some(0.25));
     assert_eq!(active.pending_slot(0), Some(1));
     let mut events = Vec::new();
@@ -2302,6 +2305,105 @@ fn live_follow_bypass_skips_elapsed_cycles_even_while_queued_and_globally_disabl
     assert_eq!(player.active_slot(&enabled, 0), Some((0, 0.)));
     player.process(&enabled, 1, |_| {}).unwrap();
     assert_eq!(player.active_slot(&enabled, 0), Some((1, 8.)));
+}
+
+/// EngineSessionScenes.cpp 421-427: a row queues the next one a launch quantum before its own time
+/// runs out, and SessionPlayer.cpp 41-53 starts that one at the first boundary after it.
+#[test]
+fn a_scene_follow_is_queued_one_quantum_early_and_counts_from_the_time_it_was_given() {
+    let run = |quant: f64, beats: [f64; 2], slot_quant: f64, moves: &[(f64, f64)]| {
+        let midi = timeline(
+            json!([{"type":1,"sessionSlots":[
+                {"scene":0,"lengthBeats":1},
+                {"scene":1,"lengthBeats":1,"quant":slot_quant},
+                {"scene":2,"lengthBeats":1}
+            ]}]),
+            json!({"launchQuant":quant,"scenes":[
+                {"index":0,"follow":true,"followBeats":beats[0]},
+                {"index":1,"follow":true,"followBeats":beats[1]}, {"index":2}
+            ]}),
+        );
+        let mut player = midi.new_player();
+        player.queue_scene(&midi, 0).unwrap();
+        let mut started = Vec::new();
+        let mut run = |player: &mut MidiPlayer, frames: u64| {
+            let from = player.position();
+            player
+                .process_with_changes(
+                    &midi,
+                    frames as u32,
+                    |_| {},
+                    |change| {
+                        if change.started {
+                            let frame = from + u64::from(change.frame_offset);
+                            started.push((change.scene, frame as f64 / 500.0));
+                        }
+                    },
+                )
+                .unwrap();
+        };
+        let frame = |beat: f64| (beat * 500.0) as u64;
+        for &(at, landing) in moves {
+            let frames = frame(at) - player.position();
+            run(&mut player, frames);
+            if landing == 0.0 {
+                player.wrap_session(0);
+            } else {
+                player.seek_session(frame(landing));
+            }
+        }
+        run(&mut player, 10_000);
+        started
+    };
+    // A row's time that ends between two boundaries hands over at the earlier one, and the
+    // following row's time still counts from where the first one ran out.
+    assert_eq!(run(4., [6., 4.], -1., &[]), [(0, 0.), (1, 4.), (2, 8.)]);
+    assert_eq!(run(4., [8., 6.], -1., &[]), [(0, 0.), (1, 8.), (2, 12.)]);
+    assert_eq!(run(1., [2.5, 2.], -1., &[]), [(0, 0.), (1, 2.), (2, 4.)]);
+    // A row shorter than the quantum plays until the next boundary.
+    assert_eq!(run(4., [2., 2.], -1., &[]), [(0, 0.), (1, 4.), (2, 8.)]);
+    assert_eq!(run(0., [2.5, 2.], -1., &[]), [(0, 0.), (1, 2.5), (2, 4.5)]);
+    // A slot with its own quantum takes its own first boundary after the row was queued.
+    assert_eq!(run(4., [8., 8.], 1., &[]), [(0, 0.), (1, 5.), (2, 16.)]);
+
+    // The time is a position in the song: a loop that ends before it never gets there.
+    let loops = [(3., 0.); 4];
+    assert_eq!(run(4., [8., 8.], -1., &loops), [(0, 0.), (1, 8.), (2, 16.)]);
+    // A row that was queued before the loop's end starts where the loop lands.
+    assert_eq!(
+        run(4., [8., 8.], -1., &[(6., 0.)]),
+        [(0, 0.), (1, 0.), (2, 16.)]
+    );
+    // A seek past the time lets the next boundary start the row.
+    assert_eq!(
+        run(4., [8., 4.], -1., &[(1., 9.)]),
+        [(0, 0.), (1, 12.), (2, 16.)]
+    );
+}
+
+/// EngineSession.cpp 269-284 and EngineSessionScenes.cpp 387: the tempo and signature wait for
+/// their own position in the song, after the row has started.
+#[test]
+fn a_scene_clock_waits_for_its_position_in_the_song() {
+    let midi = timeline(
+        json!([{"type":1,"sessionSlots":[{"scene":0,"lengthBeats":1}]}]),
+        json!({"launchQuant":4,"scenes":[{"index":0,"tempo":60,"sigNum":3,"sigDen":4}]}),
+    );
+    let mut player = midi.new_player();
+    player.process(&midi, 2_500, |_| {}).unwrap();
+    player.queue_scene(&midi, 0).unwrap();
+    player.process(&midi, 500, |_| {}).unwrap();
+    // The loop ends on beat 6, before the boundary on beat 8.
+    player.wrap_session(1_000);
+    player.process(&midi, 2_000, |_| {}).unwrap();
+    assert_eq!(player.active_scene(), Some(0));
+    assert_eq!((player.bpm(), player.scene_meter()), (120.0, None));
+    player.wrap_session(1_000);
+    player.process(&midi, 2_999, |_| {}).unwrap();
+    assert_eq!((player.bpm(), player.scene_meter()), (120.0, None));
+    player.process(&midi, 2, |_| {}).unwrap();
+    assert_eq!(player.bpm(), 60.0);
+    assert!(player.scene_meter().is_some());
 }
 
 #[test]

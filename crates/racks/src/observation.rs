@@ -142,6 +142,20 @@ impl RackReadback {
         self.1.get(chain)?.get(index)?.0.as_ref()
     }
 
+    /// Read the effects that play on from the rack before, through their own observers.
+    pub fn follow(&self, previous: &Self, map: &crate::RackMap) {
+        for (chain, effects) in self.1.iter().enumerate() {
+            for (slot, (observer, _)) in effects.iter().enumerate() {
+                if let Some(observer) = observer
+                    && let Some((chain, slot)) = map.effect_before(chain, slot)
+                    && let Some(previous) = previous.effect(chain, slot)
+                {
+                    observer.follow(previous);
+                }
+            }
+        }
+    }
+
     pub fn effect_actions(&self, chain: usize, index: usize) -> Option<&ActionSender> {
         self.1.get(chain)?.get(index)?.1.as_ref()
     }

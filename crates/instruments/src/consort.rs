@@ -1736,12 +1736,13 @@ impl VoiceEngine for Consort {
     }
 
     fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {
-        let previous = self.current_beat();
+        // Counted in samples (Consort.cpp 258-259): a tempo change that keeps the sample is no jump.
+        let previous = self.transport_beat * self.samples_per_beat + self.transport_frames as f64;
         self.set_samples_per_beat(samples_per_beat);
         if !beat.is_finite() {
             return;
         }
-        if (playing && self.playing && (previous - beat).abs() * self.samples_per_beat > 2.0)
+        if (playing && self.playing && (previous - beat * self.samples_per_beat).abs() > 2.0)
             || (playing
                 && !self.playing
                 && !self.voices.iter().any(|voice| voice.active)

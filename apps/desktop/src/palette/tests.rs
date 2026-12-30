@@ -400,6 +400,7 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
+    let mut tapped_beat = 0.0;
     for (time, bpm) in [(10.0, 120.0), (10.6, 100.0)] {
         open(&mut app, &ctx);
         let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("bpm tap".into())]);
@@ -413,6 +414,7 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
         assert!(app.recording.capturing());
         // Nota EngineRecordingMidi.cpp 402-407: tapping during a running Arrangement take writes
         // a step to the master Tempo lane rather than changing base_bpm.
+        tapped_beat = app.playback.beat;
         let tempo = app
             .workspace
             .as_ref()
@@ -420,7 +422,7 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
             .session
             .playback_tempo()
             .unwrap()
-            .clock_bpm(app.playback.beat);
+            .clock_bpm(tapped_beat);
         assert!((tempo - bpm).abs() < 1e-9, "{tempo} BPM");
     }
     app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
@@ -437,7 +439,7 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
         .playback_tempo()
         .unwrap();
     assert!(map.has_tempo_lane());
-    assert!((map.clock_bpm(app.playback.beat) - 100.0).abs() < 1e-9);
+    assert!((map.clock_bpm(tapped_beat) - 100.0).abs() < 1e-9);
 }
 
 fn activate_device(app: &mut Desktop, ctx: &Context, modifiers: Modifiers) {

@@ -87,6 +87,16 @@ impl LiveMidiEvent {
         self
     }
 
+    /// Address the event to the track's index in a later graph.
+    pub fn on_track(mut self, track: usize) -> Self {
+        self.event.track = track;
+        self
+    }
+
+    pub fn track(self) -> usize {
+        self.event.track
+    }
+
     pub fn is_key_release(self) -> bool {
         matches!(
             self.event.kind,
@@ -533,12 +543,17 @@ impl LiveMidi {
         self.engaged
     }
 
-    pub(crate) fn continue_input_observation_from(&mut self, previous: &mut Self, track: usize) {
+    /// The pair names the track here and in the previous graph.
+    pub(crate) fn continue_input_observation_from(
+        &mut self,
+        previous: &mut Self,
+        (track, from): (usize, usize),
+    ) {
         self.pressed[track]
-            .continue_from(&mut previous.pressed[track], &self.receipts.pressed[track]);
+            .continue_from(&mut previous.pressed[from], &self.receipts.pressed[track]);
         for (slot, old) in self.receipts.values[track]
             .iter()
-            .zip(&previous.receipts.values[track])
+            .zip(&previous.receipts.values[from])
         {
             slot.store(old.load(Relaxed), Relaxed);
         }
@@ -547,14 +562,18 @@ impl LiveMidi {
         }
     }
 
-    pub(crate) fn continue_observation_from(&mut self, previous: &mut Self, track: usize) {
-        self.continue_input_observation_from(previous, track);
+    pub(crate) fn continue_observation_from(
+        &mut self,
+        previous: &mut Self,
+        (track, from): (usize, usize),
+    ) {
+        self.continue_input_observation_from(previous, (track, from));
         let (Some(next), Some(old)) = (&mut self.instruments, &mut previous.instruments) else {
             return;
         };
-        std::mem::swap(&mut next.state[track], &mut old.state[track]);
+        std::mem::swap(&mut next.state[track], &mut old.state[from]);
         let next = &next.shared.tracks[track];
-        let old = &old.shared.tracks[track];
+        let old = &old.shared.tracks[from];
         for (slot, old) in next.sounding.iter().zip(&old.sounding) {
             slot.store(old.load(Relaxed), Relaxed);
         }
@@ -570,18 +589,6 @@ impl LiveMidi {
         next.held_count.store(held_count, Relaxed);
         next.active_voices
             .store(old.active_voices.load(Relaxed), Relaxed);
-    }
-
-    pub(crate) fn discard_track_presses(&mut self, track: usize) {
-        self.replayed_notes
-            .retain(|queued| queued.event.track != track);
-        self.pending.retain(|queued| {
-            queued.event.track != track
-                || !matches!(
-                    queued.event.kind,
-                    MidiEventKind::NoteOn { velocity, .. } if velocity > 0.0
-                )
-        });
     }
 
     pub(crate) fn finish_block(&mut self, frames: usize) {
@@ -1057,8 +1064,24 @@ impl Renderer {
         }
     }
 
+    /// Keep the stopped preview clock and the input that no block has read yet.
+    pub(crate) fn continue_live_preview_with(
+        &mut self,
+        previous: &mut Self,
+        track_after: impl Fn(usize) -> Option<usize>,
+    ) {
+        if let Some(midi) = &mut previous.midi {
+            midi.live.pending.retain_mut(|queued| {
+                let next = track_after(queued.event.track);
+                next.map(|track| queued.event.track = track).is_some()
+            });
+        }
+        self.continue_live_preview(previous);
+    }
+
     pub(crate) fn continue_live_preview(&mut self, previous: &mut Self) {
         self.preview_frame = previous.preview_frame;
+        self.routing_tail = previous.routing_tail;
         let _ = self.inherit_pending_live_midi(previous);
         if let (Some(next), Some(old)) = (&mut self.midi, &previous.midi) {
             next.live.engaged |= old.live.engaged;
@@ -1066,8 +1089,12 @@ impl Renderer {
     }
 
     fn has_audible_preview(&self) -> bool {
+        self.routing_tail != 0 || self.has_sounding_preview()
+    }
+
+    fn has_sounding_preview(&self) -> bool {
         self.effects.has_ringing_inserts()
-            || self.bypass_fade_track.is_some()
+            || self.bypass_fade_pending
             || self.modulation.is_some()
             || self.has_live_input()
             || self.tracks.iter().any(|source| {
@@ -1129,8 +1156,9 @@ impl Renderer {
                 self.mixer.hold_automation_at(Some(self.position));
             }
         }
-        let audible =
-            monitor.is_some() || !self.stopped_click.is_empty() || self.has_audible_preview();
+        let sounding =
+            monitor.is_some() || !self.stopped_click.is_empty() || self.has_sounding_preview();
+        let audible = sounding || self.routing_tail != 0;
         if (!audible && !self.needs_stopped_idle_render())
             || cue.as_ref().is_some_and(|cue| cue.len() != main.len())
         {
@@ -1140,6 +1168,12 @@ impl Renderer {
             }
             return;
         }
+        // Nota renders its graph while it is stopped too, so the delay lines run empty.
+        self.routing_tail = if sounding {
+            self.mixer.tail_frames()
+        } else {
+            self.routing_tail.saturating_sub(main.len() as u64)
+        };
         let transport_frame = self.position;
         #[cfg(any(
             unix,

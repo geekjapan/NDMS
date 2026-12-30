@@ -195,7 +195,8 @@ impl Insert {
         }
     }
 
-    fn reset(&mut self) {
+    /// Start over for a move of the playhead.
+    fn seek(&mut self) {
         match self {
             Self::Leaf(leaf) => leaf.reset_for_seek(),
             Self::Custom(custom) => custom.reset(),
@@ -209,36 +210,52 @@ impl Insert {
     }
 }
 
+impl Insert {
+    /// Take over the state of the same device after an edit. Returns `Some(changed)` when it
+    /// continues, or `None` when it starts again.
+    fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        link: &crate::continuity::InsertLink,
+        driven: impl Fn(Option<(usize, usize)>, u32) -> bool,
+    ) -> Option<bool> {
+        match (self, previous) {
+            (Self::Leaf(next), Self::Leaf(old)) => {
+                next.continue_edit_with_change(old, &link.edit, |param| driven(None, param))
+            }
+            (Self::Rack(next), Self::Rack(old)) => {
+                Some(next.continue_from_with(old, &link.rack, driven))
+            }
+            (Self::Custom(next), Self::Custom(old)) if next.has_same_grant(old) => {
+                let mut changed = old.restore_parameters_from(next, |param| driven(None, param));
+                std::mem::swap(next, old);
+                for &(index, value) in link.edit.controls() {
+                    if !driven(None, index) {
+                        next.set_parameter(index, value);
+                        changed = true;
+                    }
+                }
+                Some(changed)
+            }
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (Self::Hosted(next), Self::Hosted(old)) if next.can_continue_live_from(old) => {
+                HostedProcessor::move_live_from(next, old);
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+}
+
 fn tail_without_latency(tail: u64, latency: usize) -> u64 {
     if tail == u64::MAX {
         tail
     } else {
         tail.saturating_sub(latency as u64)
     }
-}
-
-/// A control-side edit that can retain an already-running built-in insert.
-#[derive(Clone, Copy, Debug)]
-pub enum InsertContinuation {
-    Parameter {
-        index: u32,
-        value: f32,
-    },
-    GroupAudio {
-        count: usize,
-    },
-    GroupInstrument {
-        effects: usize,
-        midi_first: usize,
-        midi_count: usize,
-    },
-    GroupMidi {
-        first: usize,
-        count: usize,
-    },
-    AppendInstrumentChain {
-        outer: Option<usize>,
-    },
 }
 
 // Stopped inserts retain their own tail budget so that a silent delayed
@@ -259,6 +276,8 @@ pub(crate) struct Effects {
     pub(crate) midi_keys: crate::midi_keys::MidiKeys,
     tracks: Vec<Vec<Option<Insert>>>,
     master: Vec<Option<Insert>>,
+    // One list per track, then Master.
+    parked: Vec<Vec<Option<Insert>>>,
     clock: EffectClock,
     tails: Vec<Vec<Tail>>,
     held_beat: Option<f64>,
@@ -321,43 +340,20 @@ struct AppliedRackParameter {
     value: AppliedValue,
 }
 
-impl crate::Renderer {
-    /// The caller has verified the track and insert identities for a routing edit.
-    /// Keep each new graph's controls, observations and worker ownership.
-    pub fn continue_morphing_inserts_from(&mut self, previous: &mut Self) {
-        if self.sample_rate != previous.sample_rate
-            || self.position != previous.position
-            || self.tracks.len() != previous.tracks.len()
-        {
-            return;
-        }
-        let next = &mut self.effects;
-        let old = &mut previous.effects;
-        let strips = next.tracks.iter_mut().chain([&mut next.master]);
-        let old_strips = old.tracks.iter_mut().chain([&mut old.master]);
-        for ((strip, prior), (tails, prior_tails)) in strips
-            .zip(old_strips)
-            .zip(next.tails.iter_mut().zip(&old.tails))
-        {
-            if strip.len() != prior.len() {
-                continue;
-            }
-            for ((next, old), (tail, prior_tail)) in strip
-                .iter_mut()
-                .zip(prior)
-                .zip(tails.iter_mut().zip(prior_tails))
-            {
-                if let (Some(Insert::Leaf(next)), Some(Insert::Leaf(old))) = (next, old)
-                    && matches!(next.id(), Some("chamber" | "fusion"))
-                    && next.continue_morph_from(old)
-                {
-                    if matches!(prior_tail, Tail::Fed | Tail::Ringing(_)) {
-                        *tail = Tail::Fed;
-                    }
-                    self.preview_frame = previous.preview_frame;
-                }
-            }
-        }
+/// Move an effect into a rack or out of it, and keep the receiving insert awake.
+fn swap_regrouped(
+    (inner, rack_tail): (&mut Effect, &mut Tail),
+    (leaf, tail): (&mut Effect, &mut Tail),
+    grouped: bool,
+) {
+    let edit = ndms_effects::EffectEdit::default();
+    let (moved, tail) = if grouped {
+        (inner.continue_edit_from(leaf, &edit), rack_tail)
+    } else {
+        (leaf.continue_edit_from(inner, &edit), tail)
+    };
+    if moved && matches!(tail, Tail::Idle) {
+        *tail = Tail::Fed;
     }
 }
 
@@ -424,6 +420,7 @@ impl Effects {
             master: Vec::new(),
             clock: self.clock.clone(),
             tails: self.tails.iter().map(|_| Vec::new()).collect(),
+            parked: self.parked.iter().map(|_| Vec::new()).collect(),
             held_beat: None,
             held_from: 0,
             segments: [HostCall::default(); 2],
@@ -529,116 +526,6 @@ impl Effects {
                 }
             }
         }
-    }
-
-    pub(crate) fn continue_strip(
-        &mut self,
-        previous: &mut Self,
-        id: EffectId,
-        removed: usize,
-        inserted: usize,
-        mut move_child: impl FnMut(usize, &mut Effect),
-    ) {
-        let (Some(next), Some(old)) = (self.strip_mut(id.node), previous.strip_mut(id.node)) else {
-            return;
-        };
-        let first = id.slot.unwrap_or(0);
-        if first.saturating_add(removed) > old.len()
-            || first.saturating_add(inserted) > next.len()
-            || old.len() - removed != next.len() - inserted
-        {
-            return;
-        }
-
-        let (next_prefix, next_rest) = next.split_at_mut(first);
-        let (old_prefix, old_rest) = old.split_at_mut(first);
-        let (next_group, next_suffix) = next_rest.split_at_mut(inserted);
-        let (old_group, old_suffix) = old_rest.split_at_mut(removed);
-        for (current, previous) in next_prefix
-            .iter_mut()
-            .zip(old_prefix)
-            .chain(next_suffix.iter_mut().zip(old_suffix))
-        {
-            match (current, previous) {
-                (Some(Insert::Leaf(current)), Some(Insert::Leaf(previous))) => {
-                    ndms_racks::continue_builtin_effect(current, previous);
-                }
-                (Some(Insert::Rack(current)), Some(Insert::Rack(previous)))
-                    if current.is_builtin() && previous.is_builtin() =>
-                {
-                    std::mem::swap(current, previous);
-                }
-                _ => {}
-            }
-        }
-        let mut rack = if inserted == 1 {
-            match &mut next_group[0] {
-                Some(Insert::Rack(rack)) => Some(rack),
-                _ => return,
-            }
-        } else {
-            None
-        };
-        for (slot, previous) in old_group.iter_mut().enumerate() {
-            if let Some(Insert::Leaf(previous)) = previous {
-                if let Some(rack) = rack.as_deref_mut() {
-                    rack.continue_effect(0, slot, previous);
-                } else {
-                    move_child(slot, previous);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn continue_other_strips(&mut self, previous: &mut Self, edited: NodeId) {
-        for node in (0..self.tracks.len())
-            .map(NodeId::Track)
-            .chain([NodeId::Master])
-        {
-            if node != edited {
-                self.continue_strip(previous, EffectId { node, slot: None }, 0, 0, |_, _| {});
-            }
-        }
-    }
-
-    pub(crate) fn continue_parameter(
-        &mut self,
-        previous: &mut Self,
-        id: EffectId,
-        index: u32,
-        value: f32,
-    ) -> bool {
-        let (Some(Insert::Leaf(new)), Some(Insert::Leaf(old))) =
-            (self.insert_mut(id), previous.insert_mut(id))
-        else {
-            return false;
-        };
-        // Fusion aligns a change of window internally. The requested latency
-        // matches the new graph only after the mode is set on the live path.
-        let fusion_mode = old.id() == Some("fusion") && matches!(index, 4 | 5);
-        if new.id() != old.id()
-            || (!fusion_mode
-                && !old.moves_look_ahead(index)
-                && new.latency_frames() != old.latency_frames())
-            || !old.supports_parameter(index)
-        {
-            return false;
-        }
-        old.set_parameter(index, value);
-        if old.moves_look_ahead(index) {
-            // Nota keeps the device and aligns the tracks again (EngineDeviceParams.cpp 126-131).
-            old.adopt_latency_of(new);
-        }
-        let strip = match id.node {
-            NodeId::Track(track) => track,
-            NodeId::Master => previous.tails.len() - 1,
-        };
-        let tail = &mut previous.tails[strip][id.slot.expect("insert slot")];
-        if matches!(tail, Tail::Ringing(_)) {
-            *tail = Tail::Fed;
-        }
-        self.continue_unchanged(previous);
-        true
     }
 
     pub(crate) fn rack_readback(
@@ -995,6 +882,9 @@ impl Effects {
         }
         Self::register_rack_controls(sources, &tracks, &master, &mut parameter_previews);
         let active_parameter_previews = Vec::with_capacity(parameter_previews.len());
+        let parked = (tracks.iter().chain([&master]))
+            .map(|strip| strip.iter().map(|_| None).collect())
+            .collect();
         let keyed = |route: &Value| route["sidechainSource"].as_i64().unwrap_or(-1) >= 0;
         let nested = |route: &Value| route["source"].as_i64().unwrap_or(-1) >= 0;
         let master_keyed = array(&manifest["master"], "devices")?.iter().any(keyed)
@@ -1004,6 +894,7 @@ impl Effects {
         Ok(Self {
             tracks,
             master,
+            parked,
             clock,
             tails,
             held_beat: None,
@@ -1271,10 +1162,6 @@ impl Effects {
             || self.audio_rack(id).is_some_and(AudioRack::has_strata)
     }
 
-    pub(crate) fn continues_audio_rack(&self, id: EffectId) -> bool {
-        self.audio_rack(id).is_some_and(AudioRack::is_builtin)
-    }
-
     pub(crate) fn continue_strata(&mut self, previous: &mut Self, id: EffectId) {
         let (Some(Insert::Leaf(next)), Some(Insert::Leaf(old))) =
             (self.insert_mut(id), previous.insert_mut(id))
@@ -1455,6 +1342,181 @@ impl Effects {
         });
     }
 
+    /// Move every insert that the map links, with its tail.
+    pub(crate) fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        map: &crate::GraphMap,
+        mixer: &ndms_mixer::Mixer,
+        modulation: Option<&crate::modulation::Modulation>,
+        midi_cc: &[Vec<crate::midi_effects::CcRoute>],
+    ) {
+        self.midi_keys.continue_from(&mut previous.midi_keys, map);
+        for (index, parameter) in self.applied_rack_parameters.iter_mut().enumerate() {
+            let old = &previous.applied_rack_parameters;
+            let Some((effect, child)) = map.device_before(parameter.effect, Some(parameter.child))
+            else {
+                continue;
+            };
+            let same = |old: &&AppliedRackParameter| {
+                (old.effect, Some(old.child), old.parameter) == (effect, child, parameter.parameter)
+            };
+            // An unmoved row is at the same index.
+            let old = old
+                .get(index)
+                .filter(same)
+                .or_else(|| old.iter().find(same));
+            parameter.value.set(old.and_then(|old| old.value.get()));
+        }
+        for regroup in map.regrouped() {
+            self.continue_regrouped(previous, regroup);
+        }
+        let master = self.tracks.len();
+        for strip in 0..=master {
+            for slot in 0..self.tails[strip].len() {
+                let node = if strip == master {
+                    NodeId::Master
+                } else {
+                    NodeId::Track(strip)
+                };
+                let id = EffectId {
+                    node,
+                    slot: Some(slot),
+                };
+                let Some(link) = map.insert(id) else {
+                    continue;
+                };
+                let (next, tail, parked) = self.place(id);
+                let (old, old_tail, old_parked) = previous.place(map.insert_place(link));
+                // A seek marks every tail idle, but a bypassed device keeps what it holds.
+                let resumed = old.is_none();
+                let old = if resumed { old_parked } else { old };
+                if let (Some(next), Some(old)) = (next.as_mut(), old.as_mut()) {
+                    let is_rack = matches!(next, Insert::Rack(_));
+                    let cc = match node {
+                        NodeId::Track(track) => midi_cc.get(track).map_or(&[][..], Vec::as_slice),
+                        NodeId::Master => &[],
+                    };
+                    let driven = |child: Option<(usize, usize)>, param: u32| {
+                        mixer.automates_effect(id, child, |lane| match lane {
+                            Parameter::Builtin(index) => index as u32 == param,
+                            Parameter::Plugin(name) if is_rack && child.is_none() => {
+                                name.strip_prefix("macro")
+                                    .and_then(|rest| rest.parse::<u32>().ok())
+                                    == Some(param)
+                            }
+                            Parameter::Plugin(_) => false,
+                        }) || modulation
+                            .is_some_and(|modulation| modulation.drives_audio(id, child, param))
+                            || cc
+                                .iter()
+                                .any(|route| route.drives_insert(slot, child, param))
+                    };
+                    if let Some(changed) = next.continue_from(old, link, driven) {
+                        std::mem::swap(tail, old_tail);
+                        if (resumed || changed || !link.edit.is_unchanged())
+                            && matches!(tail, Tail::Idle | Tail::Ringing(_))
+                        {
+                            *tail = Tail::Fed;
+                        }
+                    }
+                } else if link.parked && matches!(link.rack, ndms_racks::RackMap::Unchanged) {
+                    // The hosted worker of a bypassed plug-in is stopped.
+                    if let Some(Insert::Leaf(_) | Insert::Rack(_) | Insert::Custom(_)) = old
+                        && !matches!(link.edit, ndms_effects::EffectEdit::Morph)
+                    {
+                        std::mem::swap(parked, old);
+                        std::mem::swap(tail, old_tail);
+                        for &(index, value) in link.edit.controls() {
+                            if let Some(insert) = parked {
+                                insert.set_parameter(index, value);
+                            }
+                        }
+                    }
+                }
+                let keyed = |child| self.midi_keys.at(id).any(|key| key.child() == child);
+                let row = match node {
+                    NodeId::Track(track) => &mut self.tracks[track],
+                    NodeId::Master => &mut self.master,
+                };
+                match &mut row[slot] {
+                    Some(Insert::Leaf(leaf)) if !keyed(None) => leaf.disconnect_midi_key(),
+                    Some(Insert::Rack(rack)) => {
+                        rack.disconnect_midi_keys(|chain, slot| keyed(Some((chain, slot))));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Move the inserts that went into a new rack, or came out of one.
+    fn continue_regrouped(&mut self, previous: &mut Self, regroup: &crate::continuity::Regroup) {
+        let place = |node, slot| EffectId {
+            node,
+            slot: Some(slot),
+        };
+        let (racked, flat, rack, leaves) = if regroup.grouped {
+            (&mut *self, &mut *previous, regroup.next, regroup.old)
+        } else {
+            (&mut *previous, &mut *self, regroup.old, regroup.next)
+        };
+        let (Some(Insert::Rack(rack)), rack_tail, _) = racked.place(place(rack, regroup.slot))
+        else {
+            return;
+        };
+        for index in 0..regroup.count {
+            let (leaf, tail, _) = flat.place(place(leaves, regroup.slot + index));
+            if let (Some(inner), Some(Insert::Leaf(leaf))) = (rack.grouped_effect_mut(index), leaf)
+            {
+                swap_regrouped((inner, rack_tail), (leaf, tail), regroup.grouped);
+            }
+        }
+    }
+
+    /// The same for the effects that an instrument rack holds.
+    pub(crate) fn regroup_with_instrument(
+        &mut self,
+        (track, next): (usize, &mut crate::rack::TrackInstrument),
+        (previous, old_track, old): (&mut Self, usize, &mut crate::rack::TrackInstrument),
+        edit: &crate::continuity::InstrumentEdit,
+    ) {
+        use crate::{continuity::InstrumentEdit, rack::TrackInstrument};
+
+        let (count, grouped, instrument, flat, track) = match *edit {
+            InstrumentEdit::Grouped { effects } => (effects, true, next, previous, old_track),
+            InstrumentEdit::Ungrouped { effects } => (effects, false, old, self, track),
+            _ => return,
+        };
+        let TrackInstrument::Rack(rack, _) = instrument else {
+            return;
+        };
+        for slot in 0..count {
+            let (leaf, tail, _) = flat.place(EffectId {
+                node: NodeId::Track(track),
+                slot: Some(slot),
+            });
+            if let (Some(inner), Some(Insert::Leaf(leaf))) = (rack.grouped_effect_mut(slot), leaf) {
+                // The rack plays its own tail out.
+                swap_regrouped((inner, &mut Tail::Untracked), (leaf, tail), grouped);
+            }
+        }
+    }
+
+    /// An insert, its tail, and the state that it keeps while it is bypassed.
+    fn place(&mut self, id: EffectId) -> (&mut Option<Insert>, &mut Tail, &mut Option<Insert>) {
+        let slot = id.slot.expect("insert slot");
+        let (strip, inserts) = match id.node {
+            NodeId::Track(track) => (track, &mut self.tracks[track]),
+            NodeId::Master => (self.tails.len() - 1, &mut self.master),
+        };
+        (
+            &mut inserts[slot],
+            &mut self.tails[strip][slot],
+            &mut self.parked[strip][slot],
+        )
+    }
+
     fn continue_matching_inserts(
         &mut self,
         previous: &mut Self,
@@ -1479,7 +1541,7 @@ impl Effects {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub(crate) fn seek(&mut self) {
         for tail in self.tails.iter_mut().flatten() {
             if !matches!(tail, Tail::Untracked) {
                 *tail = Tail::Idle;
@@ -1496,7 +1558,7 @@ impl Effects {
             .chain(&mut self.master)
             .flatten()
         {
-            effect.reset();
+            effect.seek();
         }
     }
 

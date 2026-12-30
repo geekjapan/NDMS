@@ -4,11 +4,11 @@ use std::sync::{
     Arc,
     atomic::{
         AtomicU64,
-        Ordering::{AcqRel, Acquire},
+        Ordering::{AcqRel, Acquire, Release},
     },
 };
 
-use ndms_engine::{NodeId, Renderer, SessionObserver};
+use ndms_engine::{NodeId, Renderer, SessionObserver, TrackMap};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{GraphStamp, SessionRequestId, Shared};
@@ -20,6 +20,8 @@ const FRAMES_MASK: u64 = (1 << STATUS_SHIFT) - 1;
 const SEALED: u64 = 1 << STATUS_SHIFT;
 
 type Frame = [f32; 2];
+
+const SILENCE: [Frame; 256] = [[0.0; 2]; 256];
 
 struct Sample {
     index: u64,
@@ -51,11 +53,15 @@ pub enum BusCaptureFault {
 }
 
 #[derive(Default)]
-struct Publication(AtomicU64);
+struct Publication {
+    state: AtomicU64,
+    // One more than the frames committed before the source was deleted, or zero while it exists.
+    source_end: AtomicU64,
+}
 
 impl Publication {
     fn load(&self) -> u64 {
-        self.0.load(Acquire)
+        self.state.load(Acquire)
     }
 
     fn open(&self) -> bool {
@@ -72,7 +78,7 @@ impl Publication {
                 end | status
             };
             // The control thread can only win by sealing this prefix, so no retry is needed.
-            let _ = self.0.compare_exchange(current, next, AcqRel, Acquire);
+            let _ = self.state.compare_exchange(current, next, AcqRel, Acquire);
         }
     }
 
@@ -81,7 +87,7 @@ impl Publication {
     }
 
     fn seal(&self, status: u64) {
-        let _ = self.0.fetch_update(AcqRel, Acquire, |current| {
+        let _ = self.state.fetch_update(AcqRel, Acquire, |current| {
             (current <= FRAMES_MASK).then_some(current | status)
         });
     }
@@ -103,9 +109,65 @@ impl BusCapture {
         usize::try_from(end - self.consumed).unwrap_or(usize::MAX)
     }
 
+    /// Committed frames after the source track was deleted. They read as silence.
+    pub fn silent_frames(&self) -> u64 {
+        match self.publication.source_end.load(Acquire) {
+            0 => 0,
+            end => (self.publication.load() & FRAMES_MASK) + 1 - end,
+        }
+    }
+
     /// Number of dropped frames read as silence in this capture.
     pub fn dropped_frames(&self) -> u64 {
         self.dropped
+    }
+
+    /// Skip any leading dropped frames, then copy the next contiguous run of present frames.
+    /// Returns `(dropped, present)`. Both are 0 when no published frames remain.
+    pub fn read_run(&mut self, dst: &mut [Frame]) -> (usize, usize) {
+        let available = self.available_frames();
+        if available == 0 {
+            return (0, 0);
+        }
+        let end = self.consumed + available as u64;
+        let slots = self.samples.slots().min(available);
+        if slots == 0 {
+            self.consumed = end;
+            self.dropped += available as u64;
+            return (available, 0);
+        }
+        let chunk = self.samples.read_chunk(slots).expect("available bus slots");
+        let (first, second) = chunk.as_slices();
+        let mut iter = first.iter().chain(second);
+        let Some(head) = iter.next().filter(|sample| sample.index < end) else {
+            chunk.commit(0);
+            self.consumed = end;
+            self.dropped += available as u64;
+            return (available, 0);
+        };
+        let dropped = (head.index - self.consumed) as usize;
+        let head_index = head.index;
+        if dst.is_empty() {
+            chunk.commit(0);
+            self.consumed = head_index;
+            self.dropped += dropped as u64;
+            return (dropped, 0);
+        }
+        dst[0] = head.pcm;
+        let mut copied = 1;
+        let mut expected = head_index + 1;
+        for sample in iter {
+            if copied == dst.len() || sample.index >= end || sample.index != expected {
+                break;
+            }
+            dst[copied] = sample.pcm;
+            copied += 1;
+            expected += 1;
+        }
+        chunk.commit(copied);
+        self.consumed = expected;
+        self.dropped += dropped as u64;
+        (dropped, copied)
     }
 
     /// Copy the available prefix, filling dropped frames with silence. The rest of `dst` is unchanged.
@@ -303,6 +365,17 @@ impl Audio {
         head.iter().chain(tail).any(Request::blocks_graph_attach)
     }
 
+    fn retire(&mut self) -> bool {
+        if self.retired.slots() <= 1 {
+            return false;
+        }
+        self.retired
+            .write_chunk_uninit(1)
+            .expect("reserved bus retirement slot")
+            .fill_from_iter(self.active.take());
+        true
+    }
+
     pub(super) fn refresh(&mut self, stamp: GraphStamp, intent: crate::Intent, playing: bool) {
         for _ in 0..QUEUE_CAPACITY {
             if self.active.is_none() {
@@ -314,7 +387,7 @@ impl Audio {
             let valid = if let Some(rolling) = &mut active.rolling {
                 // A seek and its take can arrive after this block read intent.
                 if rolling.state == RollingState::Pending
-                    && intent.render_stamp() == active.stamp
+                    && intent.keeps_take(active.stamp)
                     && intent.seek_version < rolling.seek_version
                 {
                     return;
@@ -323,7 +396,7 @@ impl Audio {
                     && stamp == active.stamp
                     // A running take ends with its graph, not with the publication of the next.
                     && (rolling.state == RollingState::Started
-                        || intent.render_stamp() == active.stamp)
+                        || intent.keeps_take(active.stamp))
                     && intent.seek_version == rolling.seek_version
                     && playing;
                 if valid && rolling.state == RollingState::Pending {
@@ -346,22 +419,59 @@ impl Audio {
                     },
                     |writer| writer.publication.open(),
                 );
-            if open || self.retired.slots() <= 1 {
+            if open || !self.retire() {
                 return;
             }
-            self.retired
-                .write_chunk_uninit(1)
-                .expect("reserved bus retirement slot")
-                .fill_from_iter(self.active.take());
         }
     }
 
-    /// Continue the running take on the graph that replaces its own.
-    pub(super) fn carry(&mut self, from: GraphStamp, to: GraphStamp) {
-        if let Some(active) = &mut self.active
-            && active.stamp == from
+    /// Continue the running take on the graph that replaces its own, on the same source track.
+    /// `source` finds that track again after it was deleted and restored.
+    /// A take armed just before that graph was published may still be queued.
+    pub(super) fn carry(
+        &mut self,
+        from: GraphStamp,
+        to: GraphStamp,
+        tracks: Option<&TrackMap>,
+        source: Option<usize>,
+    ) {
+        for _ in 0..QUEUE_CAPACITY {
+            if self.active.is_none() {
+                self.active = self.pending.pop().ok();
+            }
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            let finished = match &active.writer {
+                Some(writer) => !writer.publication.open(),
+                None => active.rolling.as_ref().is_none_or(|rolling| {
+                    matches!(
+                        rolling.state,
+                        RollingState::Started | RollingState::Rejected
+                    )
+                }),
+            };
+            if !finished || !self.retire() {
+                break;
+            }
+        }
+        let Some(active) = self.active.as_mut().filter(|active| active.stamp == from) else {
+            return;
+        };
+        active.stamp = to;
+        if let Some(tracks) = tracks
+            && let Some(writer) = &mut active.writer
+            && let NodeId::Track(track) = writer.node
         {
-            active.stamp = to;
+            let deleted = writer.publication.source_end.load(Acquire) != 0;
+            let next = (!deleted).then(|| tracks.next(track)).flatten().or(source);
+            if let Some(track) = next {
+                writer.node = NodeId::Track(track);
+                writer.publication.source_end.store(0, Release);
+            } else if !deleted {
+                let frames = writer.publication.load() & FRAMES_MASK;
+                writer.publication.source_end.store(frames + 1, Release);
+            }
         }
     }
 
@@ -456,16 +566,16 @@ impl Writer {
         emit: impl SessionObserver,
         monitor: Option<&mut ndms_engine::MonitorSource<'_>>,
     ) -> bool {
-        let source = self.node;
+        let source = (self.publication.source_end.load(Acquire) == 0).then_some(self.node);
         let start = self.publication.load() & FRAMES_MASK;
         let mut received = 0;
         let mut written = 0;
-        renderer.set_device_recording_source(Some(source));
+        renderer.set_device_recording_source(source);
         let result = renderer.process_device_with_track_monitor(
             frames,
             cue,
             |node, _, samples| {
-                if node == source && source != NodeId::Master {
+                if source == Some(node) && node != NodeId::Master {
                     if written == received {
                         written += self.stage(start + received as u64, samples);
                     }
@@ -480,9 +590,18 @@ impl Writer {
             self.publication.fail(BusCaptureFault::RenderFailed);
             return false;
         }
-        if source == NodeId::Master {
-            received = frames.len();
-            self.stage(start, frames);
+        match source {
+            Some(NodeId::Master) => {
+                received = frames.len();
+                self.stage(start, frames);
+            }
+            Some(_) => {}
+            None => {
+                for block in frames.chunks(SILENCE.len()) {
+                    self.stage(start + received as u64, &SILENCE[..block.len()]);
+                    received += block.len();
+                }
+            }
         }
         if received != frames.len() {
             self.publication.fail(BusCaptureFault::SourceUnavailable);
@@ -621,5 +740,37 @@ mod tests {
         assert_eq!(capture.read(&mut rejected), 1);
         assert_eq!(rejected, [[0.5; 2]]);
         assert_eq!(capture.read(&mut rejected), 0);
+    }
+
+    #[test]
+    fn read_run_reports_dropped_spans_separately_from_present_frames() {
+        let stamp = GraphStamp {
+            generation: 1,
+            revision: 0,
+        };
+        let (control, _endpoint) = crate::connect(
+            Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap(),
+            stamp,
+        );
+        let (mut commands, mut audio) = connect();
+        let mut capture = commands
+            .start(&control.shared, stamp, Some((NodeId::Master, 4)), None)
+            .unwrap()
+            .unwrap();
+        audio.refresh(stamp, control.intent, true);
+        let writer = audio.writer(stamp, 0, false, |_| unreachable!()).unwrap();
+
+        writer.stage(0, &[[0.25; 2]]);
+        writer.stage(3, &[[0.5; 2], [0.75; 2]]);
+        writer.publication.publish(6, 0);
+
+        let mut pcm = [[0.0; 2]; 4];
+        assert_eq!(capture.read_run(&mut pcm), (0, 1));
+        assert_eq!(pcm[..1], [[0.25; 2]]);
+        assert_eq!(capture.read_run(&mut pcm), (2, 2));
+        assert_eq!(pcm[..2], [[0.5; 2], [0.75; 2]]);
+        assert_eq!(capture.read_run(&mut pcm), (1, 0));
+        assert_eq!(capture.read_run(&mut pcm), (0, 0));
+        assert_eq!(capture.dropped_frames(), 3);
     }
 }

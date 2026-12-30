@@ -40,6 +40,8 @@ pub(crate) struct TempoRecording {
 enum DragPass {
     #[default]
     Idle,
+    /// Not recorded: the tempo is only heard until its release sets it.
+    Moving(f64),
     Writing(Pass),
     Cancelled,
 }
@@ -344,9 +346,21 @@ impl TempoRecording {
         !matches!(self.drag, DragPass::Idle)
     }
 
+    /// The tempo of the drag so far, and whether it is being written into the Tempo lane.
+    pub(crate) fn heard(&self) -> Option<(f64, bool)> {
+        match &self.drag {
+            DragPass::Moving(bpm) => Some((*bpm, false)),
+            DragPass::Writing(pass) => Some((pass.values.last()?.value, true)),
+            DragPass::Idle | DragPass::Cancelled => None,
+        }
+    }
+
     pub(crate) fn cancel(&mut self) {
-        if self.in_progress() {
-            self.drag = DragPass::Cancelled;
+        match self.drag {
+            // The release of an unrecorded drag still sets its tempo.
+            DragPass::Moving(_) => self.drag = DragPass::Idle,
+            DragPass::Writing(_) => self.drag = DragPass::Cancelled,
+            DragPass::Idle | DragPass::Cancelled => {}
         }
     }
 }
@@ -390,13 +404,13 @@ impl Desktop {
         } else {
             matches!(&self.recording.phase, super::Phase::Capturing(capture)
                 if capture.takes_tempo(&workspace.session))
+                && self.take_allows_edits()
         };
         takes
             && self.recording.joining_slot.is_none()
             && self.recording.slot_landings.is_empty()
             && self.recording.retry.is_none()
             && self.pending_project_save.is_none()
-            && !self.strata_busy()
     }
 
     /// The tempo currently playing or shown in the transport readout.
@@ -540,20 +554,7 @@ impl Desktop {
         {
             Ok(after) => {
                 if after != stamp {
-                    let mut change = GraphChange::ListenerTempo;
-                    if follows && let Ok(before) = before {
-                        let loss = self.playback.recording_session_loss();
-                        if self.recording.slot_take_in_progress() {
-                            (self.recording).slots_follow_tempo(&workspace.session, &before, loss);
-                            change = GraphChange::TakeTempo;
-                        } else if let super::Phase::Capturing(capture) = &mut self.recording.phase {
-                            capture.follow_tempo(&workspace.session, before, None, loss);
-                            if capture.follows_graph() {
-                                change = GraphChange::TakeTempo;
-                            }
-                        }
-                    }
-                    self.revision_changed_for_graph(ctx, change);
+                    self.tempo_changed(before.ok().filter(|_| follows), ctx);
                 }
                 true
             }
@@ -562,6 +563,12 @@ impl Desktop {
                 false
             }
         }
+    }
+
+    /// Install the project's new tempo. `followed` is the tempo that a take continues from.
+    pub(crate) fn tempo_changed(&mut self, followed: Option<TempoMap>, ctx: &Context) {
+        let change = followed.and_then(|before| self.carry_take_tempo(before));
+        self.revision_changed_for_graph(ctx, change.unwrap_or(GraphChange::ListenerTempo));
     }
 
     fn write_take_tempo(&mut self, stamp: Stamp, bpm: f64, ctx: &Context) -> bool {
@@ -654,7 +661,6 @@ impl Desktop {
             }
         }
     }
-
     pub(crate) fn tempo_gesture(
         &mut self,
         stamp: Stamp,
@@ -701,14 +707,20 @@ impl Desktop {
         let active = self.tempo_recording.write_armed() && self.playback.playing && !follows;
         if !active {
             let bpm = match (drag, gesture) {
-                (DragPass::Idle, Gesture::Set(bpm) | Gesture::Release { bpm, changed: true }) => {
-                    bpm
-                }
                 (DragPass::Writing(_), Gesture::Drag { .. }) => {
                     self.tempo_recording.drag = DragPass::Cancelled;
                     return false;
                 }
-                _ => return false,
+                (DragPass::Writing(_), _) => return false,
+                (_, Gesture::Drag { bpm, changed }) => {
+                    if changed {
+                        self.tempo_recording.drag = DragPass::Moving(bpm);
+                        ctx.request_repaint();
+                    }
+                    return false;
+                }
+                (_, Gesture::Set(bpm) | Gesture::Release { bpm, changed: true }) => bpm,
+                (_, Gesture::Release { changed: false, .. }) => return false,
             };
             return self.apply_manual_tempo(stamp, bpm, ctx);
         }
@@ -734,10 +746,11 @@ impl Desktop {
             || self.script_scene_capture.is_some()
             || !self.playback.tempo_write_available(&workspace.session)
         {
-            let message =
-                self.settings.preview().ui_language().text(
-                    "Tempo automation recording needs Arrangement playback without count-in.",
-                );
+            let message = self
+                .settings
+                .preview()
+                .ui_language()
+                .text("Tempo automation recording needs playback without count-in.");
             self.status(message);
             if !finished {
                 self.tempo_recording.drag = DragPass::Cancelled;
@@ -750,7 +763,10 @@ impl Desktop {
         }
         if !finished {
             match pass.sample(beat, bpm) {
-                Ok(()) => self.tempo_recording.drag = DragPass::Writing(pass),
+                Ok(()) => {
+                    self.tempo_recording.drag = DragPass::Writing(pass);
+                    ctx.request_repaint();
+                }
                 Err(error) => {
                     self.tempo_recording.drag = DragPass::Cancelled;
                     self.error("Could not record tempo", error);
@@ -762,7 +778,7 @@ impl Desktop {
             Ok(after) => {
                 if after != stamp {
                     self.playback.release_recorded_tempo();
-                    self.revision_changed_for_graph(ctx, GraphChange::Tempo);
+                    self.revision_changed_for_graph(ctx, GraphChange::ListenerTempo);
                 }
                 true
             }

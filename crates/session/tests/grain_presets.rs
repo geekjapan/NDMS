@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_engine::Renderer;
+use ndms_engine::{GraphMap, Renderer};
 use ndms_project::ProjectDocument;
 use ndms_session::{
     Command, DeviceKind, ProjectSession, SampleInstrumentKind,
@@ -369,8 +369,7 @@ fn factory_grain_edits_and_undo_keep_playing_the_same_source() {
             sampler
         );
         let mut next = Renderer::prepare(&muted, 48_000).unwrap();
-        assert!(next.continue_routing_from(&mut playing));
-        next.continue_session_wires(&mut playing, true);
+        assert!(next.continue_from(&mut playing, &GraphMap::in_place(&original, &muted)));
         next.process(&mut actual[6000..9000]);
         assert!(
             actual[6000..9000].iter().all(|&x| x == [0.; 2]),
@@ -380,8 +379,8 @@ fn factory_grain_edits_and_undo_keep_playing_the_same_source() {
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), original.manifest());
         let mut restored = Renderer::prepare(session.document(), 48_000).unwrap();
-        assert!(restored.continue_routing_from(&mut next));
-        restored.continue_session_wires(&mut next, true);
+        let map = GraphMap::in_place(&muted, session.document());
+        assert!(restored.continue_from(&mut next, &map));
         restored.process(&mut actual[9000..]);
         assert!(actual[9000..] == full[9000..], "{}", preset.id);
         assert!(

@@ -13,7 +13,7 @@ use crate::edit::{
     Candidate, list, object, set_number, validate_note_expression_length, validate_number,
     validate_span,
 };
-use crate::identity::{ClipIdentity, ClipPosition, items};
+use crate::identity::{ClipIdentity, ClipPosition, NoteId, items};
 use crate::section_edit::SessionMedia;
 use crate::{ClipKind, ClipSnapshot, Command, SessionError, SessionNote, TrackId, TrackKind};
 
@@ -396,6 +396,21 @@ impl Slot {
         Ok(index)
     }
 
+    pub(crate) fn clip<'a>(self, edit: &'a Candidate<'_>) -> Result<&'a Value, SessionError> {
+        Ok(&edit.manifest["tracks"][self.track][SLOTS][self.existing(edit)?])
+    }
+
+    /// Put a changed clip back in its place. Notes that were added to it follow its own.
+    pub(crate) fn replace(self, edit: &mut Candidate<'_>, clip: Value) -> Result<(), SessionError> {
+        let index = self.existing(edit)?;
+        let notes = items(&clip[NOTES]).len();
+        edit.ids.0[self.track].slots[index]
+            .notes
+            .resize_with(notes, NoteId::new);
+        edit.manifest["tracks"][self.track][SLOTS][index] = clip;
+        Ok(())
+    }
+
     pub(crate) fn vacant(self, edit: &Candidate<'_>) -> Result<(), SessionError> {
         if self.index(edit)?.is_some() {
             return Err(SessionError::InvalidEdit(
@@ -421,33 +436,6 @@ impl Slot {
             .push(ClipIdentity::from_clip(&clip));
         list(track, SLOTS)?.push(clip);
         self.restore_stop_button(track)
-    }
-
-    /// Puts what a take recorded into the clip that the slot holds, which keeps its name,
-    /// colour, launch settings and loop (EngineRecordingAudio.cpp:258-276).
-    pub(crate) fn record_over(
-        self,
-        edit: &mut Candidate<'_>,
-        mut take: Value,
-    ) -> Result<(), SessionError> {
-        let index = self.existing(edit)?;
-        let row = &mut edit.manifest["tracks"][self.track][SLOTS][index];
-        for key in ["lengthBeats", "audio", "notes", "controllers", "events"] {
-            if let Some(value) = take.get_mut(key) {
-                row[key] = value.take();
-            }
-        }
-        let recorded = ClipIdentity::from_clip(row);
-        let held = &mut edit.ids.0[self.track].slots[index];
-        if self.kind == ClipKind::Audio {
-            *held = recorded;
-        } else {
-            // Recorded notes follow the ones that the clip held.
-            let kept = held.notes.len().min(recorded.notes.len());
-            held.notes.truncate(kept);
-            held.notes.extend(&recorded.notes[kept..]);
-        }
-        Ok(())
     }
 
     fn remove(self, edit: &mut Candidate<'_>) -> Result<(), SessionError> {

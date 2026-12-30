@@ -4,22 +4,25 @@ mod arming;
 pub(crate) mod automation_loop;
 mod capture;
 mod default_input;
-mod history;
+mod edits;
 pub(crate) mod input_setup;
 pub(crate) mod live_audio;
 pub(crate) mod live_midi;
+mod lost_input;
 mod mcp;
 mod monitor;
 pub(crate) use mcp::{ScriptRecorderRequest, ScriptRecorderSnapshot};
 mod retry;
-pub(crate) use capture::{hardware_channels, host_time, midi_source_uid};
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(crate) use capture::host_time;
+pub(crate) use capture::{hardware_channels, midi_source_uid};
 pub(crate) mod parameters;
 mod previous;
 mod slot;
 #[cfg(test)]
 pub(crate) mod stepped;
 pub(crate) mod tempo;
-pub(crate) use slot::{RemoteSlotTake, elapsed, over_clip_notice};
+pub(crate) use slot::{RemoteSlotTake, elapsed};
 
 #[derive(Clone, Copy)]
 pub(crate) struct SessionClipPreview {
@@ -38,6 +41,7 @@ use ndms_io::AudioDeviceInfo;
 use ndms_project::ProjectDocument;
 use ndms_recording::{Recording, RecordingError};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_transport::TempoMap;
 
 use self::capture::{AudioSource, Capture, CaptureReport, Settings};
 use self::input_setup::{InputLayout, physical_label};
@@ -51,6 +55,8 @@ use crate::{Action, Desktop, Workspace, files};
 mod arrangement_tests;
 #[cfg(test)]
 mod count_in_tempo_tests;
+#[cfg(test)]
+mod live_edit_tests;
 #[cfg(test)]
 mod live_tempo_tests;
 #[cfg(test)]
@@ -66,10 +72,14 @@ mod slot_tempo_tests;
 #[cfg(test)]
 mod tapped_tempo_tests;
 #[cfg(test)]
+mod tempo_drag_tests;
+#[cfg(test)]
 pub(crate) mod tempo_follow_tests;
 #[cfg(test)]
 mod transport_tests;
 
+/// A take's laps and punch points are fixed in samples when it starts.
+const LOOP_REGION: [&str; 3] = ["loopOn", "loopStart", "loopEnd"];
 const RECORDING_STOP_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
@@ -119,6 +129,11 @@ struct Origin {
     manual_bpm: Option<f64>,
     parameter_snapshot: ndms_session::CommandSnapshot,
     parameters: std::collections::BTreeMap<usize, Vec<parameters::Write>>,
+    tempo: Option<TempoMap>,
+    /// The tracks by the take's own indices: the order it started with, then later additions.
+    tracks: Vec<TrackId>,
+    /// Where those tracks are now, once the project was edited during the take.
+    landing: Option<Vec<Option<usize>>>,
 }
 
 impl Origin {
@@ -129,7 +144,49 @@ impl Origin {
             manual_bpm: session.manual_tempo_bpm(),
             parameter_snapshot: session.command_snapshot(),
             parameters: Default::default(),
+            tempo: session.playback_tempo().ok(),
+            tracks: crate::playback::track_order(session),
+            landing: None,
         }
+    }
+
+    /// Whether an edit after this origin leaves the take's clock and loop region alone.
+    fn same_clock(&self, session: &ProjectSession) -> bool {
+        let before = &self.document.manifest()["transport"];
+        let after = &session.document().manifest()["transport"];
+        self.stamp.generation == session.stamp().generation
+            && self.tempo == session.playback_tempo().ok()
+            && LOOP_REGION.iter().all(|&key| before[key] == after[key])
+    }
+
+    /// Land the same take on an edited project.
+    fn follow(&mut self, session: &ProjectSession) {
+        let next = Self::from_session(session);
+        for track in next.tracks {
+            if !self.tracks.contains(&track) {
+                self.tracks.push(track);
+            }
+        }
+        let landing = self.tracks.iter().map(|&track| session.track_index(track));
+        *self = Self {
+            parameters: std::mem::take(&mut self.parameters),
+            landing: Some(landing.collect()),
+            tracks: std::mem::take(&mut self.tracks),
+            ..next
+        };
+    }
+
+    /// The take's index of every track in the project's order.
+    fn take_order(&self, session: &ProjectSession) -> Vec<usize> {
+        crate::playback::track_order(session)
+            .into_iter()
+            .map(|track| {
+                self.tracks
+                    .iter()
+                    .position(|&own| own == track)
+                    .expect("a take track")
+            })
+            .collect()
     }
 
     fn prepare(
@@ -138,15 +195,47 @@ impl Origin {
     ) -> Result<(ProjectDocument, ndms_session::RecordedPass), RecordingError> {
         let writes = recording
             .selected_take()
-            .and_then(|index| self.parameters.get(&index));
+            .and_then(|index| self.landing_parameters().remove(&index));
         if let Some(writes) = writes {
             let (parameters, _) = self
                 .parameter_snapshot
-                .prepare_recorded_parameters(writes)?;
+                .prepare_recorded_parameters(&writes)?;
             recording.prepare_with_parameters(&parameters)
         } else {
             let snapshot = ProjectSession::new(self.document.clone());
             recording.prepare_for_adoption(&snapshot, snapshot.stamp())
+        }
+    }
+
+    /// The recorded automation of each pass, without the controls that were deleted since.
+    fn landing_parameters(&self) -> std::collections::BTreeMap<usize, Vec<parameters::Write>> {
+        let mut passes = self.parameters.clone();
+        if self.landing.is_some() {
+            passes.retain(|_, writes| {
+                writes.retain(|(command, _)| self.parameter_snapshot.records_parameter(command));
+                !writes.is_empty()
+            });
+        }
+        passes
+    }
+
+    fn place_tracks(&self, recording: &mut Recording) {
+        if let Some(landing) = &self.landing {
+            recording.follow_tracks(landing.clone());
+        }
+    }
+
+    /// What the project calls one of the take's tracks now.
+    fn track_title(&self, track: usize) -> String {
+        let index = match &self.landing {
+            Some(landing) => landing[track],
+            None => Some(track),
+        };
+        match index {
+            Some(index) => {
+                crate::song::track_title(&self.document.manifest()["tracks"][index], index)
+            }
+            None => "a deleted track".into(),
         }
     }
 
@@ -404,6 +493,14 @@ impl RecordingState {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_prevent_auto_apply(&mut self) {
+        let Phase::Capturing(capture) = &mut self.phase else {
+            panic!("no open capture");
+        };
+        capture.test_prevent_auto_apply();
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_test_count_in(&mut self, bars: u8) {
         self.settings.count_in_bars = bars;
     }
@@ -441,13 +538,7 @@ impl RecordingState {
         send
     }
 
-    #[cfg(all(
-        test,
-        any(
-            target_os = "macos",
-            all(target_os = "linux", target_pointer_width = "64")
-        )
-    ))]
+    #[cfg(test)]
     pub(crate) fn use_test_recording_input(&mut self, recovery: &Path) {
         self.recovery_root = Some(recovery.to_owned());
         self.settings.gamepad = true;
@@ -693,6 +784,8 @@ fn is_armed_input(track: &serde_json::Value) -> bool {
 enum RecordTarget {
     Current,
     Arm(TrackId),
+    /// An audio track to arm although no input device is selected.
+    ArmWithoutInput(TrackId),
     Automation,
 }
 
@@ -714,17 +807,33 @@ impl RecordingState {
         else {
             return RecordTarget::Automation;
         };
+        let Some(track) = session.track_id(index) else {
+            return RecordTarget::Automation;
+        };
         let row = &tracks[index];
         if row["type"] != 1
             && !self.may_have_input()
             && (row["recordInput"].is_null() || row["recordInput"] == 0)
         {
-            return RecordTarget::Automation;
+            RecordTarget::ArmWithoutInput(track)
+        } else {
+            RecordTarget::Arm(track)
         }
-        session
-            .track_id(index)
-            .map_or(RecordTarget::Automation, RecordTarget::Arm)
     }
+}
+
+/// Whether a launch could change what the song plays, or a physical input waits for the Session's
+/// first sample. The empty slots of an audio track accept a take of their own, but they must not
+/// defer control recording until the first Session snapshot.
+fn session_can_play(manifest: &serde_json::Value) -> bool {
+    use crate::song::array;
+    array(&manifest["tracks"]).iter().any(|track| {
+        track["type"].as_u64().unwrap_or(0) != 0
+            || !array(&track["sessionSlots"]).is_empty()
+            || track["armed"] == true && track["recordInput"].as_i64().unwrap_or(0) == 0
+    }) || array(&manifest["session"]["scenes"])
+        .iter()
+        .any(|scene| !scene["tempo"].is_null() || !scene["sigNum"].is_null())
 }
 
 impl Desktop {
@@ -753,9 +862,13 @@ impl Desktop {
                     self.finish_transport_automation(ctx);
                     return;
                 }
-                if !self.recording.busy()
-                    && matches!(self.record_target(), RecordTarget::Automation)
-                {
+                let target = (!self.recording.busy()).then(|| self.record_target());
+                if let Some(RecordTarget::ArmWithoutInput(track)) = target {
+                    self.arm_without_input(track, ctx);
+                }
+                // Record writes automation even when no take can start
+                // (EngineRecordingMidi.cpp 403-407).
+                if let Some(RecordTarget::Automation | RecordTarget::ArmWithoutInput(_)) = target {
                     self.tempo_recording.transport_armed = true;
                     ctx.request_repaint();
                     return;
@@ -886,6 +999,23 @@ impl Desktop {
         self.recording.arrangement_target(workspace)
     }
 
+    /// Nota arms the row, tries again and says why the take cannot start
+    /// (TransportViewModel.cs 217-235).
+    fn arm_without_input(&mut self, track: TrackId, ctx: &Context) {
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let session = &mut workspace.session;
+        let edit = Command::SetArmed { track, value: true };
+        match session.apply_manual(session.stamp(), &[edit]) {
+            Ok(_) => self.revision_changed(ctx),
+            Err(error) => return self.error("Could not arm the track", error),
+        }
+        if let Err(reason) = self.recording.settings.input_device() {
+            self.status(reason);
+        }
+    }
+
     fn start_from_transport(&mut self, ctx: &Context) -> Result<(), String> {
         if self.playback.connecting_output() {
             return Err("Wait for the audio output connection before recording.".into());
@@ -906,7 +1036,7 @@ impl Desktop {
             let stamp = session
                 .apply_manual(session.stamp(), &[Command::SetArmed { track, value: true }])
                 .map_err(|error| error.to_string())?;
-            let change = Self::classify_edit(Some(before), session, self.playback.playing, false);
+            let change = Self::classify_edit(Some(before), session);
             self.revision_changed_for_graph(ctx, change);
             self.playback.record_armed_a_track();
             if connected {
@@ -946,11 +1076,7 @@ impl Desktop {
                 if self.recording.settings.session_slots {
                     false
                 } else {
-                    capture::arrangement_bus(
-                        &workspace.session,
-                        &self.recording.settings,
-                        self.playback.beat,
-                    )?;
+                    capture::arrangement_bus(&workspace.session, &self.recording.settings)?;
                     capture::has_armed_hardware(
                         &workspace.session,
                         &self.recording.input_settings(&self.settings.current),
@@ -958,7 +1084,14 @@ impl Desktop {
                 }
             }
             Intent::Slot { track, scene } => {
-                self.plan_slot(track, scene)?.0.kind == ndms_session::SessionTakeKind::Audio
+                let plan = self.plan_slot(track, scene)?.0;
+                let session = &self
+                    .workspace
+                    .as_ref()
+                    .ok_or("Open or create a project first.")?
+                    .session;
+                plan.kind == ndms_session::SessionTakeKind::Audio
+                    && capture::slot_bus(session, plan.track_index)?.is_none()
             }
         };
         self.midi_monitor.cancel_profile_setup();
@@ -969,11 +1102,17 @@ impl Desktop {
         if let Some(workspace) = &self.workspace {
             self.scripts.pause_listeners(&workspace.session);
         }
-        let receive = if hardware {
-            if self.recording.default_input_unknown() {
-                self.recording
-                    .find_default_input(self.playback.asio_input());
-            }
+        if hardware && self.recording.default_input_unknown() {
+            self.recording
+                .find_default_input(self.playback.asio_input());
+        }
+        // `Capture::start` says why the input is missing, and records the armed MIDI tracks.
+        let without_input = hardware
+            && self.midi_goes_on(intent)
+            && (self.recording.input_settings(&self.settings.current))
+                .input_device()
+                .is_err();
+        let receive = if hardware && !without_input {
             self.request_recording_permission(ctx)?
         } else if self.playback.listener_restore_pending() {
             // No input permission is required. Wait only for the original playback clock.
@@ -986,6 +1125,16 @@ impl Desktop {
         };
         self.recording.phase = Phase::Authorizing(receive, stamp, intent);
         Ok(())
+    }
+
+    /// Whether an Arrangement take has MIDI tracks to record without the audio input.
+    fn midi_goes_on(&self, intent: Intent) -> bool {
+        matches!(intent, Intent::Existing | Intent::Rolling)
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                crate::song::array(&workspace.session.document().manifest()["tracks"])
+                    .iter()
+                    .any(|track| track["armed"] == true && track["type"] == 1)
+            })
     }
 
     fn request_recording_permission(
@@ -1067,7 +1216,8 @@ impl Desktop {
             });
         // A performance take opens a Session pass even while no slot can sound yet.
         // EngineRecording.cpp starts one without asking for a Session clock.
-        let follow_session = performance_only || session_clock.is_some();
+        let follow_session = performance_only
+            || session_clock.is_some() && session_can_play(workspace.session.document().manifest());
         if performance_only {
             if !self.playback.playing {
                 return Err("Start playback before recording Session launches.".into());
@@ -1080,14 +1230,14 @@ impl Desktop {
                 self.playback.accept_scene_snapshot_event(event);
             }
         }
-        let mut capture = if self.playback.playing {
+        let (mut capture, source) = if self.playback.playing {
             let plan = self
                 .playback
                 .plan_arrangement_rolling(&workspace.session, rolling_retake.then_some(beat))?;
             let (target, bus) = if performance_only {
                 (capture::Target::Performance(plan), None)
             } else {
-                let bus = capture::arrangement_bus(&workspace.session, &input_settings, beat)?;
+                let bus = capture::arrangement_bus(&workspace.session, &input_settings)?;
                 (
                     capture::Target::Rolling {
                         plan,
@@ -1110,10 +1260,10 @@ impl Desktop {
                 bus.is_some(),
                 |capture, playback| capture.arm_rolling(playback, bus, follow_session),
             )?;
-            capture
+            (capture, bus)
         } else {
             let bars = self.recording.settings.count_in_bars;
-            let source = capture::arrangement_bus(&workspace.session, &input_settings, beat)?;
+            let source = capture::arrangement_bus(&workspace.session, &input_settings)?;
             // A zero-bar lead-in still starts all inputs on the first rendered sample.
             let count_in = (bars != 0
                 || follow_session
@@ -1150,13 +1300,19 @@ impl Desktop {
                 }
                 Ok(())
             })?;
-            capture
+            (capture, source)
         };
         if capture.takes_parameters() {
             self.midi_monitor.end_automation_pass();
         }
+        if let Some(note) = &capture.report().input_note {
+            self.status(note.clone());
+        }
         capture.hold(&self.playback.held_presses());
         self.recording.phase = Phase::Capturing(Box::new(capture));
+        if let Some(workspace) = &self.workspace {
+            self.playback.follow_take(&workspace.session, source);
+        }
         Ok(())
     }
 
@@ -1309,9 +1465,15 @@ impl Desktop {
             match receiver.try_recv() {
                 Ok(result) => {
                     self.recording.phase = Phase::Idle;
-                    let result = result
-                        .map_err(|error| error.to_string())
-                        .and_then(|()| self.start_intent(expected, intent));
+                    let result = match result {
+                        Err(error) if self.midi_goes_on(intent) => {
+                            self.recording.settings.input_denied = Some(error.to_string());
+                            Ok(())
+                        }
+                        result => result.map_err(|error| error.to_string()),
+                    };
+                    let result = result.and_then(|()| self.start_intent(expected, intent));
+                    self.recording.settings.input_denied = None;
                     self.finish_mcp_authorization(
                         result
                             .as_ref()
@@ -1389,6 +1551,9 @@ impl Desktop {
                         }
                     }
                 }
+                if self.recording.active_slot.is_none() {
+                    self.playback.leave_take();
+                }
                 let mut stopped = capture.stop_streams();
                 if self.recording.retry.is_none()
                     && let Some(origin) = stopped.arrangement_origin_mut()
@@ -1446,17 +1611,19 @@ impl Desktop {
             }
             Phase::Finishing(receiver, journal) => match receiver.try_recv() {
                 Ok(finished) => {
+                    let journal = journal.clone();
+                    let Some(finished) = self.land_on_edited_project(ctx, finished) else {
+                        return;
+                    };
                     self.recording.open = true;
                     if let Some(retry) = self.recording.retry.take() {
-                        let journal = journal.clone();
                         self.finish_retry(retry, finished, &journal);
                         return;
                     }
                     if let Some(active) = self.recording.active_slot.take() {
-                        let journal = journal.clone();
                         self.recording.phase = Phase::Idle;
                         self.finish_slot_recording(ctx, active, finished, &journal);
-                        self.recording.clear_finished_slot_take();
+                        self.clear_finished_slot_take();
                         return;
                     }
                     let empty = finished.captured_nothing();
@@ -1526,7 +1693,7 @@ impl Desktop {
                         "The recording worker stopped. Recovery journal: {}",
                         journal.display()
                     ));
-                    self.recording.clear_finished_slot_take();
+                    self.clear_finished_slot_take();
                     self.recording.phase = Phase::Idle;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -1621,7 +1788,11 @@ impl Desktop {
         self.recording.message = Some(match result {
             Ok(stamp) => {
                 review.applied = Some(stamp);
-                "Recording added to this project. Undo removes the take.".into()
+                let added = "Recording added to this project. Undo removes the take.";
+                match lost_input::describe(&review.origin, &review.recording) {
+                    Some(lost) => format!("{added} {lost}"),
+                    None => added.into(),
+                }
             }
             Err(error) => format!(
                 "Recording could not be applied. {error} Recovery journal: {}",
@@ -2014,7 +2185,7 @@ impl RecordingState {
             } else {
                 "Arm an audio or MIDI track."
             })
-        } else if physical_armed && !has_input_device {
+        } else if physical_armed && !has_input_device && !midi_armed {
             Some("No audio input was found. Connect one or select it in Recording.")
         } else if midi_armed
             && !cfg!(any(
@@ -2031,9 +2202,7 @@ impl RecordingState {
         {
             Some("Select a MIDI source.")
         } else {
-            error.or_else(|| {
-                capture::arrangement_bus(&workspace.session, &self.settings, playback.beat).err()
-            })
+            error.or_else(|| capture::arrangement_bus(&workspace.session, &self.settings).err())
         };
         ui.horizontal_wrapped(|ui| {
             let hint = preferences
@@ -2166,13 +2335,8 @@ impl RecordingState {
         } else {
             ui.label(strong(loc("Recorded takes"), 16.0).color(role("Success")));
         }
-        if recording.stats().dropped_session_events > 0 {
-            ui.label(
-                RichText::new(loc(
-                    "Session transitions were lost. This take contains the recorded inputs.",
-                ))
-                .color(role("Warning")),
-            );
+        if let Some(lost) = lost_input::describe(&review.origin, recording) {
+            ui.label(RichText::new(lost).color(role("Warning")));
         }
         if review.report.device_lost > 0 {
             ui.label(
@@ -2269,6 +2433,9 @@ impl RecordingState {
 }
 
 fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
+    if let Some(note) = &report.input_note {
+        ui.label(RichText::new(note).color(role("Warning")));
+    }
     if report.disabled_tracks != 0 {
         ui.label(
             RichText::new(format!(
@@ -2759,3 +2926,5 @@ fn f2269_recording_lists_physical_midi_alongside_gamepad_and_opens_shared_settin
 
 #[cfg(test)]
 mod hardware_tests;
+#[cfg(test)]
+mod input_rate_tests;

@@ -131,6 +131,15 @@ impl Default for LfoPlayback {
     }
 }
 
+/// The card size is stored with the controls for the editor, and the voices never read it.
+fn is_view_parameter(kind: i32, index: usize) -> bool {
+    REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == kind)
+        .and_then(|entry| entry.parameters.get(index))
+        .is_some_and(|parameter| parameter.id == "view")
+}
+
 /// Built-in parameters that can change without resetting voices or render topology.
 pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
     match kind {
@@ -233,6 +242,9 @@ pub(crate) trait VoiceEngine: Send {
     fn sampler_mut(&mut self) -> Option<&mut sampler::Sampler> {
         None
     }
+    fn grain_mut(&mut self) -> Option<&mut grain::Grain> {
+        None
+    }
     fn rhythm_mut(&mut self) -> Option<&mut rhythm::Rhythm> {
         None
     }
@@ -281,8 +293,15 @@ pub(crate) trait VoiceEngine: Send {
         self.render_with_key(output, key);
     }
     fn reset(&mut self);
+    /// What Nota's `allNotesOff` ends. The device's own effects ring on.
     fn release_for_playback_seek(&mut self) {
-        self.reset();
+        self.event(&MidiEvent {
+            track: 0,
+            role: 0,
+            channel: 0,
+            frame_offset: 0,
+            kind: MidiEventKind::AllNotesOff,
+        });
     }
     fn tail_frames(&self) -> u64;
     fn tail_frames_with_automation(&self, _: &AutomationBounds) -> u64 {
@@ -368,6 +387,9 @@ pub(crate) trait VoiceEngine: Send {
     fn set_transport(&mut self, _: f64, samples_per_beat: f64, _: bool) {
         self.set_samples_per_beat(samples_per_beat);
     }
+    /// The song loops back to `beat`. An engine that does nothing here takes the next
+    /// `set_transport` as any other jump.
+    fn loop_to(&mut self, _beat: f64) {}
     fn set_scene_meter(&mut self, _: Option<MeterMarker>) {}
 }
 
@@ -424,7 +446,7 @@ pub struct Instrument {
     // Initially authored values, then the last values applied by the timeline. A graph
     // arriving without a former lane must restore its authored value on the held voice.
     control_values: Box<[f32]>,
-    // Rack chains prepare their values only so that a released preview can return to them.
+    // Some devices prepare their values only so that a released preview can return to them.
     follows_control_edits: bool,
     previewed: Vec<usize>,
     actions: Option<ActionQueue>,
@@ -655,23 +677,22 @@ impl Instrument {
         instrument.kind = Some(registration.kind);
         instrument.state_damaged = state_damaged;
         if registration.kind == grain::REGISTRATION.kind {
-            instrument.control_values =
-                Box::new(grain::Grain::parameters(&node["sampler"], state)?);
-        } else if matches!(state_source, StateSource::Bundle)
-            && supports_control_edits(registration.kind)
+            instrument
+                .prepare_previews(grain::Grain::parameters(&node["sampler"], state)?.to_vec());
+        } else if supports_control_edits(registration.kind)
             && registration.kind != rhythm::REGISTRATION.kind
         {
-            instrument.control_values = if registration.kind == sampler::REGISTRATION.kind {
+            instrument.prepare_previews(if registration.kind == sampler::REGISTRATION.kind {
                 sampler::read_parameter_values(&node["sampler"], state)?
             } else {
                 parameter_values(registration.kind, state)?
-            }
-            .into_boxed_slice();
+            });
         } else if matches!(state_source, StateSource::Inline(_))
             && registration.kind != rhythm::REGISTRATION.kind
         {
             instrument
                 .prepare_previews(parameter_values(registration.kind, state).unwrap_or_default());
+            instrument.follows_control_edits = false;
         }
         // Audio holds a control without allocating.
         instrument.previewed = Vec::with_capacity(instrument.control_values.len());
@@ -681,7 +702,6 @@ impl Instrument {
     fn prepare_previews(&mut self, values: Vec<f32>) {
         self.previewed = Vec::with_capacity(values.len());
         self.control_values = values.into_boxed_slice();
-        self.follows_control_edits = false;
     }
 
     /// Renders ordered events for a single track. An event at the end of the block
@@ -811,7 +831,9 @@ impl Instrument {
             && (self.control_values.iter().zip(&previous.control_values))
                 .enumerate()
                 .all(|(index, (next, old))| {
-                    next == old || twin_authoring::twin_automation_parameter_supported(index)
+                    next == old
+                        || twin_authoring::twin_automation_parameter_supported(index)
+                        || is_view_parameter(twin::REGISTRATION.kind, index)
                 });
         let (Some(next), Some(old)) = (
             self.device.as_deref_mut().and_then(VoiceEngine::twin_mut),
@@ -953,6 +975,12 @@ impl Instrument {
                 }
             }
         }
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::grain_mut),
+            (previous.device.as_deref_mut()).and_then(VoiceEngine::grain_mut),
+        ) {
+            old.root = next.root;
+        }
         self.swap_voices(previous);
     }
 
@@ -1047,6 +1075,13 @@ impl Instrument {
     pub fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {
         if let Some(device) = &mut self.device {
             device.set_transport(beat, samples_per_beat, playing);
+        }
+    }
+
+    /// The song loops back to `beat`: the next transport is there, and it is not a seek.
+    pub fn loop_to(&mut self, beat: f64) {
+        if let Some(device) = &mut self.device {
+            device.loop_to(beat);
         }
     }
 
@@ -1487,14 +1522,27 @@ pub fn compatible_control_edit(
     }
     let old = load_state(before.0, before.1)?;
     let next = load_state(after.0, after.1)?;
+    compatible_state_edit(kind, (before.1, old.as_deref()), (after.1, next.as_deref()))
+}
+
+/// The same check for state bytes that the caller has read, such as those of a rack chain.
+pub fn compatible_state_edit(
+    kind: i32,
+    before: (&Value, Option<&[u8]>),
+    after: (&Value, Option<&[u8]>),
+) -> Result<bool, InstrumentError> {
+    if !supports_control_edits(kind) {
+        return Ok(false);
+    }
+    let (old, next) = (before.1, after.1);
     if kind == twin::REGISTRATION.kind {
-        return twin_authoring::same_patterns(old.as_deref(), next.as_deref());
+        return twin_authoring::same_patterns(old, next);
     }
     if kind == rhythm::REGISTRATION.kind {
-        if before.1["voiceSamples"] != after.1["voiceSamples"] {
+        if before.0["voiceSamples"] != after.0["voiceSamples"] {
             return Ok(false);
         }
-        return rhythm::compatible_control_edit(old.as_deref(), next.as_deref());
+        return rhythm::compatible_control_edit(old, next);
     }
     let (old, next) = if kind == sampler::REGISTRATION.kind {
         let sampler = |node: &Value, bytes: Option<&[u8]>| {
@@ -1505,31 +1553,28 @@ pub fn compatible_control_edit(
                 data["sample"].as_str().is_some_and(|path| !path.is_empty()),
             )
         };
-        let (program, values) = sampler(before.1, old.as_deref())?;
-        let (new_program, new_values) = sampler(after.1, next.as_deref())?;
+        let (program, values) = sampler(before.0, old)?;
+        let (new_program, new_values) = sampler(after.0, next)?;
         if program != new_program {
             return Ok(false);
         }
         (values.to_vec(), new_values.to_vec())
     } else if kind == grain::REGISTRATION.kind {
         (
-            grain_controls(&before.1["sampler"], old.as_deref())?,
-            grain_controls(&after.1["sampler"], next.as_deref())?,
+            grain_controls(&before.0["sampler"], old)?,
+            grain_controls(&after.0["sampler"], next)?,
         )
     } else {
-        if parameter_state(kind, old.as_deref())?.1 != parameter_state(kind, next.as_deref())?.1 {
+        if parameter_state(kind, old)?.1 != parameter_state(kind, next)?.1 {
             return Ok(false);
         }
-        (
-            parameter_values(kind, old.as_deref())?,
-            parameter_values(kind, next.as_deref())?,
-        )
+        (parameter_values(kind, old)?, parameter_values(kind, next)?)
     };
-    Ok(old
-        .iter()
-        .zip(next)
-        .enumerate()
-        .all(|(index, (&a, b))| a == b || named_automation_parameter(kind, index).is_some()))
+    Ok(old.iter().zip(next).enumerate().all(|(index, (&a, b))| {
+        a == b
+            || named_automation_parameter(kind, index).is_some()
+            || is_view_parameter(kind, index)
+    }))
 }
 
 /// Resolves a project's instrument state and reads its normalized controls.

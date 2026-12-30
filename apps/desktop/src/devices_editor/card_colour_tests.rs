@@ -146,10 +146,16 @@ fn open_card(ctx: &Context, stage: DeviceKind, kind: i32, slug: &str) -> FullOut
         })
     };
     let closed = frame(vec![]).platform_output.accesskit_update.unwrap();
+    // A tab, a field or the instrument selector of a card can carry its name too. egui lists the
+    // nodes by id, and ids follow how many the other tests have taken, so take the header by its
+    // place: the topmost button with that name.
     let (header, _) = closed
         .nodes
         .iter()
-        .find(|(_, node)| node.label().or(node.value()) == Some(&title))
+        .filter(|(_, node)| {
+            node.role() == accesskit::Role::Button && node.label() == Some(title.as_str())
+        })
+        .min_by(|(_, a), (_, b)| a.bounds().unwrap().y0.total_cmp(&b.bounds().unwrap().y0))
         .unwrap_or_else(|| panic!("missing card {title}"));
     frame(vec![Event::AccessKitActionRequest(
         accesskit::ActionRequest {

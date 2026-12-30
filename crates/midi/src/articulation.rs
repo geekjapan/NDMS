@@ -68,6 +68,8 @@ pub(crate) struct State {
     releases: Vec<Scheduled>,
     limit: usize,
     overflow: bool,
+    /// `releases` already holds keys that the next span must let go.
+    carried: bool,
 }
 
 impl State {
@@ -84,6 +86,7 @@ impl State {
             releases: Vec::new(),
             limit,
             overflow: false,
+            carried: false,
         }
     }
 
@@ -100,6 +103,65 @@ impl State {
         }
     }
 
+    /// Continue on a graph with other tracks, in the storage prepared for it. Keys of a deleted
+    /// track are forgotten with its instrument.
+    pub fn move_tracks(
+        &mut self,
+        replacement: &mut Self,
+        frame: u64,
+        previous_track: impl Fn(usize) -> Option<usize>,
+        next_note: impl Fn(u64) -> u64,
+    ) {
+        let count = replacement.latch.len();
+        for track in 0..count {
+            if let Some(from) = previous_track(track) {
+                replacement.latch[track] = self.latch[from];
+                replacement.enabled[track] = self.enabled[from];
+                replacement.flush[track] |= self.flush[from];
+            }
+        }
+        replacement.serial = self.serial;
+        let moved = |key: Key| {
+            let track = (0..count).find(|&next| previous_track(next) == Some(key.track))?;
+            Some(Key { track, ..key })
+        };
+        // Only a graph with articulations has room for held keys. Any other lets them go.
+        let holds = replacement.pending.capacity() > 0;
+        if !holds && self.has_holds() {
+            std::mem::swap(&mut self.releases, &mut replacement.releases);
+            if !std::mem::take(&mut self.carried) {
+                replacement.releases.clear();
+            }
+            replacement.releases.retain_mut(|entry| {
+                let track = &mut entry.event.track;
+                let next = (0..count).find(|&next| previous_track(next) == Some(*track));
+                next.map(|next| *track = next).is_some()
+            });
+            replacement.carried = true;
+        }
+        for (key, mut held) in self.held.drain() {
+            let Some(key) = moved(key) else { continue };
+            held.event.track = key.track;
+            if holds {
+                replacement.held.insert(key, held);
+            } else {
+                replacement.add_release(frame, held.event);
+            }
+        }
+        if holds {
+            let momentary = self.momentary.drain();
+            (replacement.momentary)
+                .extend(momentary.filter_map(|(key, note)| Some((moved(key)?, next_note(note)))));
+            for Reverse((frame, serial, key)) in self.pending.drain() {
+                if let Some(key) = moved(key) {
+                    replacement.pending.push(Reverse((frame, serial, key)));
+                    replacement.pending_count[key.track] += 1;
+                }
+            }
+        }
+        std::mem::swap(self, replacement);
+    }
+
     pub fn clear(&mut self) {
         self.latch.fill(None);
         self.held.clear();
@@ -108,6 +170,7 @@ impl State {
         self.pending_count.fill(0);
         self.flush.fill(false);
         self.releases.clear();
+        self.carried = false;
     }
 
     pub fn set_enabled(&mut self, track: usize, enabled: bool) {
@@ -131,7 +194,19 @@ impl State {
     }
 
     pub fn has_holds(&self) -> bool {
-        !self.held.is_empty()
+        !self.held.is_empty() || self.carried
+    }
+
+    /// The releases of the keys that are down.
+    pub fn held_keys(&self) -> impl Iterator<Item = MidiEvent> + '_ {
+        let carried = self.releases.iter().filter(|_| self.carried);
+        let held = self.held.values().map(|held| held.event);
+        held.chain(carried.map(|entry| entry.event))
+    }
+
+    /// Let the held keys of a track go at the start of the next block.
+    pub fn flush_track(&mut self, track: usize) {
+        self.flush[track] = true;
     }
 
     fn restore(
@@ -182,7 +257,9 @@ impl State {
         window: Range<u64>,
         capacity: usize,
     ) -> Result<(), MidiError> {
-        self.releases.clear();
+        if !std::mem::take(&mut self.carried) {
+            self.releases.clear();
+        }
         self.overflow = false;
         for track in 0..self.flush.len() {
             if std::mem::take(&mut self.flush[track]) {
@@ -553,6 +630,29 @@ impl ChaseIndex {
         self.keys
             .values()
             .filter_map(move |spans| active_key(spans, frame))
+    }
+
+    /// The ID under which the key of `event` is let go, if it is down at `frame`.
+    pub fn held_key(&self, event: &MidiEvent, pitch: u8, frame: u64) -> Option<u64> {
+        let lookup = |addressed| Key {
+            track: event.track,
+            channel: event.channel,
+            addressed,
+            pitch,
+        };
+        let is_addressed = addressed(event);
+        let spans = self.keys.get(&lookup(is_addressed)).or_else(|| {
+            is_addressed
+                .then(|| self.keys.get(&lookup(false)))
+                .flatten()
+        })?;
+        match active_key(spans, frame)?.kind {
+            MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOff { note_id, .. },
+                ..
+            } => Some(note_id),
+            _ => None,
+        }
     }
 
     pub fn restore(

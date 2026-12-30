@@ -176,7 +176,7 @@ struct Voice {
 
 pub(crate) struct Grain {
     audio: Arc<Audio>,
-    root: i32,
+    pub(super) root: i32,
     sample_rate: f64,
     source_ratio: f64,
     dry_end: f64,
@@ -406,6 +406,10 @@ impl Grain {
 }
 
 impl VoiceEngine for Grain {
+    fn grain_mut(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         if let Some(param) = self.params.get_mut(index)
             && *param != value

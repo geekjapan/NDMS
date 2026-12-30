@@ -3043,7 +3043,10 @@ mod tests {
         let frame = dock.frame(vec![]);
         let routing = crate::playback::RoutingEdit::before(dock.session());
         dock.frame(vec![click(&frame, "Stereo")]);
-        assert!(routing.matches(dock.session()));
+        assert!(
+            crate::Desktop::classify_edit(Some(routing), dock.session())
+                == crate::GraphChange::Edit
+        );
         let stereo = dock.frame(vec![]);
         assert_eq!(
             control(&stereo, "Stereo").1.toggled(),

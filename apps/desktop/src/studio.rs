@@ -136,6 +136,26 @@ pub(crate) enum StudioPlayback {
     ReturnToArrangement,
 }
 
+impl StudioPlayback {
+    /// The same action after an edit, unless its scene is gone.
+    pub(crate) fn after(mut self, map: &ndms_engine::GraphMap) -> Option<Self> {
+        match &mut self {
+            Self::LaunchScene(scene)
+            | Self::LaunchSlot { scene, .. }
+            | Self::LaunchSlotWithVelocity { scene, .. }
+            | Self::ToggleSlot { scene, .. }
+            | Self::ReleaseSlot { scene, .. }
+            | Self::CancelScene(scene)
+            | Self::CancelSlot { scene, .. } => *scene = map.scene_after(*scene)?,
+            Self::StopSlot(_)
+            | Self::StopAll
+            | Self::ReturnTrack(_)
+            | Self::ReturnToArrangement => {}
+        }
+        Some(self)
+    }
+}
+
 pub(crate) struct StudioRuntime {
     pub(crate) launch: Result<StudioLaunch, String>,
     pub(crate) session_recording: bool,

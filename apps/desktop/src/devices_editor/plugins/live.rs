@@ -780,11 +780,11 @@ impl crate::Desktop {
         }
         if before.0 != after.0 {
             let change = if settings.reload {
-                Self::classify_edit(routing, session, self.playback.playing, false)
+                Self::classify_edit(routing, session)
             } else if before.1 == after.1 {
                 crate::playback::GraphChange::PreserveRender
             } else {
-                crate::playback::GraphChange::Routing
+                crate::playback::GraphChange::Edit
             };
             self.revision_changed_for_graph(ctx, change);
         }

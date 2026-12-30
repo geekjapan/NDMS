@@ -978,6 +978,10 @@ impl Processor for Shifter {
         }
     }
 
+    fn disconnect_midi_key(&mut self) {
+        self.key = Default::default();
+    }
+
     fn set_parameter(&mut self, index: u32, value: f32) {
         if self.supports_parameter(index) {
             self.p[index as usize] = value.clamp(0.0, 1.0);

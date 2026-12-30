@@ -31,24 +31,24 @@ enum Mode {
 }
 
 pub struct AudioRack {
-    chains: Vec<PreparedChain>,
+    pub(crate) chains: Vec<PreparedChain>,
     mode: Mode,
     volume: Level,
     wet: Level,
     selector: Level,
     selector_follow: bool,
-    mappings: [Vec<Binding>; 8],
+    pub(crate) mappings: [Vec<Binding>; 8],
     skipped: Vec<SkippedMacro>,
     macros: [Level; 8],
     buffers: [Vec<Frame>; 3],
     /// One for each chain that can sound beside others. Empty until something splits the rack.
     lanes: Vec<Lane>,
-    dry_delay: Compensation,
+    pub(crate) dry_delay: Compensation,
     latency: usize,
     compensated: bool,
     reported: usize,
     tail: u64,
-    sample_rate: f64,
+    pub(crate) sample_rate: f64,
     ramp_frames: usize,
     readback: Option<RackReadback>,
     damaged: Vec<crate::DamagedDevice>,
@@ -96,8 +96,8 @@ fn numbered(parameter: u32) -> String {
     format!("Parameter {}", u64::from(parameter) + 1)
 }
 
-struct PreparedChain {
-    devices: Vec<AudioChild>,
+pub(crate) struct PreparedChain {
+    pub(crate) devices: Vec<AudioChild>,
     /// Shorter ramp spans set by the devices' own automation for the next call.
     calls: Vec<ChildCall>,
     gain: Level,
@@ -106,7 +106,7 @@ struct PreparedChain {
     zone: [f32; 2],
     /// Latency at the start and at the end of the current call.
     call_latency: [usize; 2],
-    delay: Compensation,
+    pub(crate) delay: Compensation,
 }
 
 pub(crate) enum AudioChild {
@@ -117,12 +117,12 @@ pub(crate) enum AudioChild {
     Hosted(Box<dyn HostedEffect>),
 }
 
-struct Binding {
-    target: Target,
+pub(crate) struct Binding {
+    pub(crate) target: Target,
     mapping: MacroMapping,
 }
 
-enum Target {
+pub(crate) enum Target {
     Selector,
     Gain(usize),
     Pan(usize),
@@ -188,7 +188,7 @@ impl Compensation {
         }
     }
 
-    fn continue_from(&mut self, previous: &mut Self) {
+    pub(crate) fn continue_from(&mut self, previous: &mut Self) {
         // Nota invalidates queued frames when the compensation delay changes.
         if self.ring.len() == previous.ring.len() {
             std::mem::swap(self, previous);
@@ -383,13 +383,14 @@ impl AudioRack {
     }
 
     /// Replace a freshly prepared built-in child with the matching live processor.
-    pub fn continue_effect(&mut self, chain: usize, slot: usize, previous: &mut Effect) {
-        if let Some(AudioChild::Effect(current)) = self
-            .chains
-            .get_mut(chain)
-            .and_then(|chain| chain.devices.get_mut(slot))
-        {
-            continue_builtin_effect(current, previous);
+    /// A built-in device of the single chain that grouping makes.
+    pub fn grouped_effect_mut(&mut self, slot: usize) -> Option<&mut Effect> {
+        let [chain] = self.chains.as_mut_slice() else {
+            return None;
+        };
+        match chain.devices.get_mut(slot)? {
+            AudioChild::Effect(effect) => Some(effect),
+            _ => None,
         }
     }
 
@@ -868,6 +869,19 @@ impl AudioRack {
             for device in &mut chain.devices {
                 if let AudioChild::Effect(effect) = device {
                     effect.begin_call();
+                }
+            }
+        }
+    }
+
+    /// Let go of the keys that `keyed` does not name by chain and slot.
+    pub fn disconnect_midi_keys(&mut self, keyed: impl Fn(usize, usize) -> bool) {
+        for (index, chain) in self.chains.iter_mut().enumerate() {
+            for (slot, device) in chain.devices.iter_mut().enumerate() {
+                if let AudioChild::Effect(device) = device
+                    && !keyed(index, slot)
+                {
+                    device.disconnect_midi_key();
                 }
             }
         }
@@ -1448,7 +1462,8 @@ impl AudioChild {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    /// Start over for a move of the playhead.
+    pub(crate) fn seek(&mut self) {
         match self {
             Self::Bypassed | Self::UnavailableHosted => {}
             Self::Custom(effect) => effect.reset(),
@@ -1561,7 +1576,7 @@ impl Processor for AudioRack {
         self.dry_delay.invalidate();
         for chain in &mut self.chains {
             chain.delay.invalidate();
-            chain.devices.iter_mut().for_each(AudioChild::reset);
+            chain.devices.iter_mut().for_each(AudioChild::seek);
         }
     }
 
@@ -1590,3 +1605,6 @@ impl Processor for AudioRack {
         self.tail
     }
 }
+
+#[cfg(test)]
+mod tests;

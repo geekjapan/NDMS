@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ndms_engine::{Renderer, SceneError, SessionObserver, SessionTransition};
+use ndms_engine::{Renderer, SceneError, SessionObserver, SessionTransition, TrackMap};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::GraphStamp;
@@ -233,6 +233,12 @@ pub enum SessionEventKind {
         frame: u64,
         clock: SessionTempo,
     },
+    /// The take continues on an edited graph from this position.
+    /// Transitions after this event use the track order of `next`.
+    TakeCarried {
+        next: GraphStamp,
+        frame: u64,
+    },
     RenderFault {
         frame: u64,
     },
@@ -384,6 +390,21 @@ pub(crate) struct Request {
     pub seek_version: u64,
     pub command: Command,
     reviewed: Option<(u64, u64)>,
+}
+
+impl Request {
+    /// Whether the transport moved after this request. Devices keep no playhead
+    /// (Nota's EngineDeviceParams.cpp:151-153), so only a stop withdraws their commands,
+    /// while Strata keeps its own clock across transport changes.
+    pub fn moved_past(self, seek: u64, stop: u64) -> bool {
+        if self.command.outlives_transport() {
+            return false;
+        }
+        match self.command {
+            Command::DeviceAction(_) => stop.wrapping_sub(self.seek_version) as i64 > 0,
+            _ => self.seek_version != seek,
+        }
+    }
 }
 
 pub(crate) struct SessionControl {
@@ -615,22 +636,32 @@ impl SessionAudio {
         self.capture_wrap_offset = self.capture_wrap_offset.wrapping_add(from).wrapping_sub(to);
     }
 
-    /// Keep the pass open across a tempo change. Slots the next graph could not continue stop.
-    pub fn carry_tempo(
+    /// Keep the pass open on the next graph. Slots that graph could not continue stop.
+    /// Without `tracks`, both graphs have the same track order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn carry_take(
         &mut self,
         stamp: GraphStamp,
         previous: &Renderer,
         frame: u64,
         next: GraphStamp,
         renderer: &Renderer,
+        tempo: bool,
+        tracks: Option<&TrackMap>,
     ) {
         let landing = renderer.position();
         self.shift_capture_clock(frame, landing);
-        let clock = SessionTempo::new(landing, renderer.session_beat(), renderer.session_bpm());
-        self.event(stamp, SessionEventKind::TakeTempo { next, frame, clock });
+        if tempo {
+            let clock = SessionTempo::new(landing, renderer.session_beat(), renderer.session_bpm());
+            self.event(stamp, SessionEventKind::TakeTempo { next, frame, clock });
+        }
         for track in 0..previous.session_track_count() {
+            let continued = match tracks {
+                Some(tracks) => tracks.next(track),
+                None => Some(track),
+            };
             if let Some(scene) = previous.active_slot(track)
-                && renderer.active_slot(track).is_none()
+                && continued.is_none_or(|track| renderer.active_slot(track).is_none())
             {
                 self.transition(
                     stamp,
@@ -643,6 +674,15 @@ impl SessionAudio {
                     },
                 );
             }
+        }
+        if tracks.is_some() {
+            self.event(
+                stamp,
+                SessionEventKind::TakeCarried {
+                    next,
+                    frame: landing,
+                },
+            );
         }
     }
 
@@ -702,6 +742,7 @@ impl SessionAudio {
             }
             SessionEventKind::Transition(_)
             | SessionEventKind::TakeTempo { .. }
+            | SessionEventKind::TakeCarried { .. }
             | SessionEventKind::RenderFault { .. } => self.recording_stamp().unwrap_or(stamp),
             _ => stamp,
         };

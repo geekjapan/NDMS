@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use ndms_engine::LiveMidiEvent;
+use ndms_engine::{LiveMidiEvent, TrackMap};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 use ndms_session::{ProjectSession, TrackId};
@@ -27,9 +27,25 @@ pub(super) struct Live<'a> {
 }
 
 impl HeldKeys {
-    pub(super) fn advance_fold(&mut self, old: GraphStamp, next: GraphStamp) {
+    /// Follow a continuing graph and keep held notes on their moved track rows.
+    pub(super) fn follow(
+        &mut self,
+        old: GraphStamp,
+        next: GraphStamp,
+        tracks: Option<&TrackMap>,
+        order: Option<Vec<TrackId>>,
+    ) {
         if self.graph == Some(old) {
             self.graph = Some(next);
+            if let Some(tracks) = tracks {
+                self.tracks = std::mem::take(&mut self.tracks)
+                    .into_iter()
+                    .filter_map(|(track, held)| Some((tracks.next(track)?, held)))
+                    .collect();
+            }
+        }
+        if let Some(order) = order {
+            self.order = order;
         }
     }
 

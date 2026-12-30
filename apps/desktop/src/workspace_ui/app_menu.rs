@@ -699,6 +699,11 @@ impl Desktop {
                 }
             }
             ShowScripts => self.toggle_scripts_dock(ctx),
+            Loop | LoopRecordMode => {
+                if let Ok(action) = self.command_action(id, ctx, ctx.viewport_id()) {
+                    self.dispatch(action, ctx);
+                }
+            }
             FocusNext | FocusPrevious => {
                 self.step_device(ctx, if id == FocusNext { 1 } else { -1 })
             }

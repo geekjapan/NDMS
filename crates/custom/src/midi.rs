@@ -81,6 +81,15 @@ impl Midi {
         }
     }
 
+    /// The transport went back to `start` without a break: what is queued keeps its distance.
+    pub(crate) fn continue_at(&mut self, start: u64) {
+        if let Some(expected) = self.next_frame.replace(start) {
+            for scheduled in &mut self.pending {
+                scheduled.frame = start.saturating_add(scheduled.frame.saturating_sub(expected));
+            }
+        }
+    }
+
     pub(crate) fn request_reset(&mut self) {
         self.reset = true;
     }
@@ -675,8 +684,8 @@ fn note_off(note: MidiEvent, frame_offset: u32, velocity: u8) -> MidiEvent {
 }
 
 fn same_note(a: MidiEvent, b: MidiEvent) -> bool {
-    (a.track, a.role, a.channel, note_id(a), pitch(a))
-        == (b.track, b.role, b.channel, note_id(b), pitch(b))
+    // The index of the track can change while a note is held.
+    (a.role, a.channel, note_id(a), pitch(a)) == (b.role, b.channel, note_id(b), pitch(b))
 }
 
 fn note_id(event: MidiEvent) -> Option<u64> {

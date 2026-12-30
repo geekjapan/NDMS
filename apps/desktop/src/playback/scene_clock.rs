@@ -54,6 +54,17 @@ impl Pending {
 }
 
 impl Playback {
+    /// A song with audio, effects or a loop plays on at its own tempo until the project has the
+    /// scene's. Every other song already plays at it.
+    fn scene_tempo_unheard(&self) -> bool {
+        let bpm = self
+            .scene_clock
+            .as_ref()
+            .and_then(|pending| pending.clock.bpm);
+        bpm.zip(self.snapshot)
+            .is_some_and(|(bpm, snapshot)| bpm != snapshot.session_bpm)
+    }
+
     /// The values to keep. One that was edited by hand since the scene set it stays edited.
     fn take_scene_clock(&mut self, session: &ProjectSession) -> Option<SceneClock> {
         let pending = self.scene_clock.take()?;
@@ -77,10 +88,18 @@ impl Desktop {
             && !ctx.input(|input| input.pointer.any_down())
     }
 
-    /// Keep the clock of a launched scene once the project can be edited. A take, a dialog
-    /// or a drag that began before the launch boundary finishes on its own revision.
+    /// Keep the clock of a launched scene once the project can be edited. A dialog or a drag that
+    /// began before the launch boundary finishes on its own revision. So does a take, unless it
+    /// has to follow a tempo that only the project can give it.
     pub(crate) fn keep_scene_clock(&mut self, ctx: &Context) {
-        if self.playback.scene_clock.is_none() || !self.keeps_played_values(ctx) {
+        let follows = self.take_follows_tempo() && self.playback.scene_tempo_unheard();
+        if self.playback.scene_clock.is_none()
+            || !self.controller_launch_available()
+            || self.recording.busy() && !follows
+            || self.parameter_recording_pending()
+            || self.freeze.is_some()
+            || ctx.input(|input| input.pointer.any_down())
+        {
             return;
         }
         let Some(workspace) = &mut self.workspace else {
@@ -90,7 +109,7 @@ impl Desktop {
         let Some(clock) = self.playback.take_scene_clock(session) else {
             return;
         };
-        let (before, tempo) = (session.stamp(), bpm(session));
+        let (before, tempo, map) = (session.stamp(), bpm(session), session.playback_tempo());
         let meter = clock
             .meter
             .map(|meter| (meter.numerator, meter.denominator));
@@ -98,12 +117,11 @@ impl Desktop {
             Ok(after) if after != before => {
                 // The running graph already counts by the signature. A tempo needs new audio
                 // positions, which the launched clips cross without a restart.
-                let change = if tempo == bpm(session) {
-                    GraphChange::PreserveRender
+                if tempo == bpm(session) {
+                    self.revision_changed_for_graph(ctx, GraphChange::PreserveRender);
                 } else {
-                    GraphChange::ListenerTempo
-                };
-                self.revision_changed_for_graph(ctx, change);
+                    self.tempo_changed(map.ok().filter(|_| follows), ctx);
+                }
             }
             Ok(_) => {}
             Err(error) => self.error("Could not keep the scene tempo", error),
@@ -113,12 +131,16 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput, pos2};
+    use eframe::egui::{Context, Event, Key, Modifiers, PointerButton, RawInput, pos2};
     use ndms_project::ProjectDocument;
     use ndms_session::Command;
     use serde_json::{Value, json};
 
-    use crate::{Action, Desktop, record::stepped::SteppedClock, studio::StudioPlayback};
+    use crate::{
+        Action, Desktop,
+        record::{RecordingAction, stepped::SteppedClock},
+        studio::StudioPlayback,
+    };
 
     /// Frames in a beat at 120 BPM.
     const BEAT: u64 = 24_000;
@@ -131,6 +153,19 @@ mod tests {
 
     impl Stage {
         fn new(transport: Value) -> Self {
+            Self::with(transport, Value::Null)
+        }
+
+        /// A song with another track beside the one that holds the clips.
+        fn with(transport: Value, track: Value) -> Self {
+            let mut tracks = vec![json!({
+                "type": 1, "instrument": {"kind": 0}, "sessionSlots": [
+                    {"scene": 0, "lengthBeats": 4, "notes": []},
+                    {"scene": 1, "lengthBeats": 4, "notes": []},
+                    {"scene": 2, "lengthBeats": 4, "notes": []}
+                ]
+            })];
+            tracks.extend((!track.is_null()).then_some(track));
             let document = ProjectDocument::new()
                 .with_manifest(json!({
                     "formatVersion": 39,
@@ -141,11 +176,7 @@ mod tests {
                         {"index": 1, "sigNum": 3, "sigDen": 4},
                         {"index": 2}
                     ]},
-                    "tracks": [{"type": 1, "instrument": {"kind": 0}, "sessionSlots": [
-                        {"scene": 0, "lengthBeats": 4, "notes": []},
-                        {"scene": 1, "lengthBeats": 4, "notes": []},
-                        {"scene": 2, "lengthBeats": 4, "notes": []}
-                    ]}]
+                    "tracks": tracks
                 }))
                 .unwrap();
             let ctx = Context::default();
@@ -198,6 +229,23 @@ mod tests {
                 }
             }
             panic!("the project kept changing");
+        }
+
+        /// Hold the computer keyboard's first piano key.
+        fn press_key(&mut self) {
+            let input = RawInput {
+                focused: true,
+                events: vec![Event::Key {
+                    key: Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let ctx = self.ctx.clone();
+            let _ = ctx.run(input, |ctx| self.app.typing_input(ctx));
         }
 
         fn scene_runs(&mut self, scene: usize) {
@@ -265,6 +313,83 @@ mod tests {
         stage.scene_runs(2);
         assert_eq!(stage.saved(), (160.0, 3, 4));
         assert_eq!(stage.heard().session_bpm, 160.0);
+    }
+
+    /// EngineSession.cpp 238-298 and EngineSessionScenes.cpp 372-387 ask nothing of the song.
+    #[test]
+    fn a_scene_sets_the_tempo_of_a_song_with_a_loop_effects_and_automation() {
+        let mut stage = Stage::with(
+            json!({"bpm": 120, "loopOn": true, "loopStart": 0, "loopEnd": 12}),
+            json!({"type": 1, "instrument": {"kind": 0},
+            "midiEffects": [{"kind": 0}], "devices": [{"builtinKind": 3}],
+            "automation": [{"target": 0, "points": [{"beat": 0, "value": 0.5}]}],
+            "midiClips": [{"startBeat": 0, "lengthBeats": 4, "notes": [
+                {"pitch": 60, "start": 0, "length": 3, "velocity": 0.75}
+            ]}]}),
+        );
+        stage.app.playback.play_recording_test_clock();
+        stage.settle();
+        stage.launch(0);
+        stage.scene_runs(0);
+        assert_eq!(stage.saved(), (160.0, 7, 8));
+        assert_eq!(stage.heard().session_bpm, 160.0);
+        assert!(stage.heard().session_slots_active && !stage.can_undo());
+        // Beat 4 at 120 BPM is beat 16/3 at 160, and the loop still ends on beat 12.
+        let beat = stage.heard().session_beat;
+        assert!((16.0 / 3.0..6.0).contains(&beat), "{beat}");
+        let mut last = beat;
+        stage.run("the loop's end", |app| {
+            let beat = app.playback.snapshot.unwrap().session_beat;
+            let wrapped = beat < last;
+            assert!(!wrapped || last > 11.9, "{last}");
+            last = beat;
+            wrapped
+        });
+        assert_eq!(stage.heard().active_scene, Some(0));
+    }
+
+    /// Nota has one clock, so a scene's tempo never keeps a slot from recording.
+    #[test]
+    fn a_slot_records_at_the_tempo_that_a_scene_set() {
+        for loops in [false, true] {
+            let mut stage = Stage::with(
+                json!({"bpm": 120, "loopOn": loops, "loopStart": 0, "loopEnd": 16}),
+                json!({"type": 1, "armed": true, "instrument": {"kind": 0}}),
+            );
+            stage.launch(0);
+            stage.scene_runs(0);
+            assert_eq!(stage.saved(), (160.0, 7, 8));
+            let session = &stage.app.workspace.as_ref().unwrap().session;
+            let track = session.track_id(1).unwrap();
+            stage.act(Action::Recording(RecordingAction::RecordSlot {
+                track,
+                scene: 2,
+            }));
+            assert!(stage.app.recording.capturing(), "loop {loops}");
+            // The take starts on the next launch boundary, beat 4. A key that is down there is
+            // recorded from it.
+            let at = |beat: f64| {
+                move |app: &Desktop| app.playback.snapshot.unwrap().session_beat >= beat
+            };
+            stage.run("beat 2", at(2.0));
+            stage.press_key();
+            stage.run("beat 6", at(6.0));
+            stage.act(Action::Recording(RecordingAction::Stop));
+            stage.run("the end of the take", |app| !app.recording.capturing());
+            stage.run("the landed take", |app| {
+                let session = &app.workspace.as_ref().unwrap().session;
+                session.document().manifest()["tracks"][1]["sessionSlots"].is_array()
+            });
+            let session = &stage.app.workspace.as_ref().unwrap().session;
+            let slot = &session.document().manifest()["tracks"][1]["sessionSlots"][0];
+            assert_eq!(slot["scene"], 2, "loop {loops}: {slot}");
+            let note = &slot["notes"][0];
+            for (field, expected) in [("start", 0.0), ("length", 2.0)] {
+                let beats = note[field].as_f64().unwrap();
+                assert!((beats - expected).abs() < 0.1, "loop {loops}: {note}");
+            }
+            assert_eq!(stage.saved(), (160.0, 7, 8));
+        }
     }
 
     #[test]

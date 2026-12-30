@@ -742,10 +742,8 @@ impl Desktop {
                     },
                     (true, None) => crate::GraphChange::Tempo,
                     (false, Some(_)) => crate::GraphChange::PreserveRender,
-                    (false, None) => crate::GraphChange::Replace,
+                    (false, None) => crate::GraphChange::Edit,
                 };
-                let routing = (change == crate::GraphChange::Replace && self.playback.has_graph())
-                    .then(|| crate::RoutingEdit::before(&workspace.session));
                 if let Some(device) = custom_sample {
                     self.playback.custom_approvals().cover_own_edit(
                         &workspace.session,
@@ -757,13 +755,6 @@ impl Desktop {
                 match workspace.session.commit_preview(*edit) {
                     Ok(after) => {
                         if after != expected {
-                            let change = if routing.is_some_and(|before| {
-                                before.morphing_inserts_only(&workspace.session)
-                            }) {
-                                crate::GraphChange::Routing
-                            } else {
-                                change
-                            };
                             self.revision_changed_for_graph(ctx, change);
                         }
                         if storing_loop {

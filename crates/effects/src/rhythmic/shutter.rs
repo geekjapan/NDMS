@@ -450,6 +450,10 @@ impl Processor for Shutter {
         self.takes_notes = steps(self.params[16], 2) != 0 && self.params[24] >= 0.5;
     }
 
+    fn disconnect_midi_key(&mut self) {
+        self.midi_trigger = false;
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         self.reduction = 0.0;
         let p = &self.params;

@@ -569,8 +569,18 @@ impl Desktop {
                     Ok(())
                 })
         };
-        if let Err(error) = result {
-            self.error("Could not record automation", error);
+        match result {
+            Ok(()) => self.guard_take_automation(),
+            Err(error) => self.error("Could not record automation", error),
+        }
+    }
+
+    /// Undo and Redo may not go back past what the take has just written.
+    fn guard_take_automation(&mut self) {
+        if let (Phase::Capturing(capture), Some(workspace)) =
+            (&mut self.recording.phase, &self.workspace)
+        {
+            capture.wrote_parameters(workspace.session.history_depth());
         }
     }
 
@@ -1283,9 +1293,9 @@ impl Desktop {
         if workspace.session.stamp() != before {
             let change = if matches!(tempo, Ok(true)) {
                 self.playback.release_recorded_tempo();
-                crate::playback::GraphChange::Tempo
+                crate::playback::GraphChange::ListenerTempo
             } else {
-                crate::playback::GraphChange::Replace
+                crate::playback::GraphChange::Edit
             };
             self.revision_changed_for_graph(ctx, change);
         }
@@ -1358,6 +1368,7 @@ impl Desktop {
             && let Some(position) = position
         {
             capture.write_parameters(position.index, writes);
+            self.guard_take_automation();
             if simplified {
                 self.status(AUTOMATION_POINTS_REDUCED);
             }

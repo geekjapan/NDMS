@@ -229,17 +229,13 @@ fn recorder_requests_require_opt_in_and_owner_and_only_allow_stop_during_capture
             )
         },
         |server, session| {
-            server.poll_during_session_recording(
-                session,
-                TransportView::default(),
-                |session, request| {
-                    assert_eq!(
-                        request.action(),
-                        &HostAction::Recorder(RecorderAction::StopSlot { track })
-                    );
-                    request.finish(Ok(HostOutcome::RecorderDone), session.stamp());
-                },
-            );
+            take_controls::poll_take(server, session, |session, request| {
+                assert_eq!(
+                    request.action(),
+                    &HostAction::Recorder(RecorderAction::StopSlot { track })
+                );
+                request.finish(Ok(HostOutcome::RecorderDone), session.stamp());
+            });
         },
     );
     assert!(result(&stopped).is_null());

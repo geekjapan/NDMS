@@ -164,6 +164,14 @@ pub trait CustomEffect: ndms_effects::Processor {
     fn normalized_parameter(&self, _slot: u32) -> Option<f32> {
         None
     }
+    /// Restore any non-driven parameter whose running value differs from `authored`.
+    fn restore_parameters_from(
+        &mut self,
+        _authored: &dyn CustomEffect,
+        _driven: &dyn Fn(u32) -> bool,
+    ) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]

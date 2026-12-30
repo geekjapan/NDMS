@@ -535,6 +535,11 @@ impl ProjectSession {
 }
 
 impl CommandSnapshot {
+    /// Whether the control that a recorded write moves exists in this revision.
+    pub fn records_parameter(&self, command: &Command) -> bool {
+        CheckpointTarget::write(&self.current, command).is_some()
+    }
+
     pub fn checkpoint_parameters(
         &self,
         takes: &BTreeMap<usize, Vec<(Command, Vec<AutomationBreakpoint>)>>,

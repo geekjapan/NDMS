@@ -309,6 +309,7 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
     assert!(ui.app.recording.capturing());
     // Nota EngineRecordingMidi.cpp 402-407: tapping during a running Arrangement take writes a
     // step to the master Tempo lane rather than changing base_bpm.
+    let beat = ui.app.playback.beat;
     let map = ui
         .app
         .workspace
@@ -318,7 +319,7 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
         .playback_tempo()
         .unwrap();
     assert!(map.has_tempo_lane());
-    assert_eq!(map.clock_bpm(ui.app.playback.beat), 138.0);
+    assert_eq!(map.clock_bpm(beat), 138.0);
     assert_ne!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
     ui.app.dispatch(Action::Stop, &ui.ctx);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
@@ -327,7 +328,7 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
-    let map = ui
+    let after = ui
         .app
         .workspace
         .as_ref()
@@ -335,8 +336,62 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
         .session
         .playback_tempo()
         .unwrap();
-    assert!(map.has_tempo_lane());
-    assert_eq!(map.clock_bpm(ui.app.playback.beat), 138.0);
+    assert!(after.has_tempo_lane());
+    assert_eq!(after.clock_bpm(beat), 138.0);
+}
+
+/// Nota ea4778c2 edits the project while it records (MainWindow.Commands.cs 52-74).
+#[test]
+fn a_running_take_opens_the_project_controls_and_keeps_the_clock_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":0,"armed":true,"recordInput":-1}]
+        }))
+        .unwrap();
+    let mut ui = TransportUi::new(document);
+    ui.width = 1_800.0;
+    ui.app.recording = crate::record::RecordingState::with_recovery_root(Some(tmp.path()));
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    ui.app.playback.connect_recording_test_clock(session);
+    ui.app.dispatch(
+        Action::Recording(crate::record::RecordingAction::Start),
+        &ui.ctx,
+    );
+    assert!(ui.app.recording.capturing());
+    assert!(!ui.app.panels_blocked());
+    assert!(ui.app.device_editing_blocked());
+
+    ui.frame(0.0, vec![]);
+    let output = ui.frame(0.1, vec![]);
+    let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+    let control = |label: &str| {
+        nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap_or_else(|| {
+                let labels = nodes.iter().filter_map(|(_, node)| node.label());
+                panic!("{label}: {:?}", labels.collect::<Vec<_>>())
+            })
+            .1
+            .clone()
+    };
+    assert!(!control("Click").is_disabled());
+    assert!(control("Metronome settings").is_disabled());
+    assert!(control("Playhead beat").is_disabled());
+
+    let rect = control("Click").bounds().unwrap();
+    let click = pos2(
+        (rect.x0 + rect.x1) as f32 / 2.0,
+        (rect.y0 + rect.y1) as f32 / 2.0,
+    );
+    ui.frame(0.2, vec![Event::PointerMoved(click), pointer(click, true)]);
+    ui.frame(0.3, vec![pointer(click, false)]);
+    let manifest = ui.app.workspace.as_ref().unwrap().session.document();
+    assert_eq!(manifest.manifest()["transport"]["metronomeOn"], true);
+    ui.app.recording_tick(&ui.ctx);
+    assert!(ui.app.recording.capturing());
 }
 
 #[test]
@@ -387,6 +442,7 @@ fn the_tempo_field_changes_a_running_take_at_once_unless_the_take_holds_its_temp
         ui.frame(0.3, vec![pointer(to, false)]);
         ui.app.recording_tick(&ui.ctx);
         assert!(ui.app.recording.capturing());
+        let beat = ui.app.playback.beat;
         let map = ui
             .app
             .workspace
@@ -396,7 +452,7 @@ fn the_tempo_field_changes_a_running_take_at_once_unless_the_take_holds_its_temp
             .playback_tempo()
             .unwrap();
         assert_eq!(map.has_tempo_lane(), !held);
-        let bpm = map.clock_bpm(ui.app.playback.beat);
+        let bpm = map.clock_bpm(beat);
         assert_eq!(bpm > 120.0, !held, "{bpm} BPM");
 
         ui.app.dispatch(Action::Stop, &ui.ctx);
@@ -414,7 +470,7 @@ fn the_tempo_field_changes_a_running_take_at_once_unless_the_take_holds_its_temp
             .session
             .playback_tempo()
             .unwrap()
-            .clock_bpm(ui.app.playback.beat);
+            .clock_bpm(beat);
         assert_eq!(after, bpm);
     }
 }

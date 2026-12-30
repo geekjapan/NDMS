@@ -64,7 +64,7 @@ impl Desktop {
             ctx.request_repaint_after(LOOK);
         }
         if !rested.is_empty() {
-            self.edit_with_routing(ctx, false, |session| {
+            self.edit(ctx, |session| {
                 let before = session.stamp();
                 // The wheel plays on where the project cannot take it, as on a frozen track.
                 Ok(session.keep_mod_wheels(before, &rested).unwrap_or(before))
