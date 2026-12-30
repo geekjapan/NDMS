@@ -6,6 +6,8 @@ use super::*;
 use egui::accesskit::{Action, ActionRequest, NodeId};
 use egui::{FullOutput, Vec2};
 
+mod envelopes;
+
 const SAMPLE: &str = "samples/synthetic-panel.wav";
 
 struct ClipView {
