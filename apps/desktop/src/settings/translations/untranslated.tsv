@@ -3,6 +3,7 @@ open	+ Group
 open	+ Row
 open	+ lane
 open	0 follows the note\'s channel. 1–16 explicitly select a MIDI channel.
+open	1 tool is waiting.
 open	A new MIDI input is unavailable. Reconnect it or clear its channels.
 open	A shared MIDI port disconnected or changed. Check the port list.
 open	ADSR
@@ -47,6 +48,7 @@ open	Allow resuming overridden automation
 open	Allow this song’s transport buttons this session
 open	Allow virtual controller tests
 open	Allowed client IPv4 addresses (comma-separated)
+open	Any
 open	Appearance permissions
 open	Applies to local runs and event watches. Only shared labels, metadata and opaque references are returned.
 open	Apply MIDI inputs
@@ -94,6 +96,9 @@ open	Bytes
 open	CC74 replaces slide.
 open	CV sends
 open	Calibrated input frames
+open	Can: Change
+open	Can: Destroy
+open	Can: Read
 open	Cancel LILT generation
 open	Cancel analysis
 open	Cancel approval
@@ -167,6 +172,7 @@ open	Closing the panel ends access and temporary try-ons.
 open	Combine with envelope
 open	Command
 open	Compile without running or saving
+open	Condition: {0}
 open	Confirm removal
 open	Confirm the device in the next dialog. Saving a preset is outside project undo.
 open	Confirm the source clip in the next dialog. The script receives only track IDs, clip index or note count.
@@ -180,6 +186,7 @@ open	Connect an output to see the negotiated stream settings.
 open	Connect audio and select an instrument track to play notes.
 open	Connecting WASAPI shared output.
 open	Connecting plug-in to playback…
+open	Consecutive failures: {0} / {1}
 open	Control grants transport, session launch, MIDI controller and mixer access. It can end a take.
 open	Controller assignments
 open	Controller profiles
@@ -223,6 +230,7 @@ open	Dock clip editor
 open	Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead.
 open	Download a model or install it from a local folder. NDMS checks file sizes and SHA-256 before installation. Analysis runs on this computer.
 open	Download and install
+open	Draft
 open	Drag to adjust, or press Enter to confirm an entered value
 open	Drag to resize. Up and Down resize the focused divider.
 open	Drag to scroll the arrangement
@@ -259,6 +267,7 @@ open	Files and SHA-256
 open	Filter models
 open	Finalizing recorded takes…
 open	Find a block
+open	Find in all scripts
 open	Find scripts
 open	Finish editing before opening this draft.
 open	Finish recording and verify this MIDI input to start setup.
@@ -352,6 +361,9 @@ open	Link tracks for arming and Arrangement clip edits.
 open	Linked track
 open	List models
 open	List the functions without a control. Learning one moves on to the next.
+open	Listener changes kept without an Undo step.
+open	Listening
+open	Listening while this project is open
 open	Load a Drum Rack pad to add Pattern steps.
 open	Load a Mosaic preset for MCP?
 open	Load a factory kit for the local MCP client?
@@ -424,6 +436,7 @@ open	New seed
 open	New tool patch
 open	New track name
 open	Next script
+open	No
 open	No ASIO drivers found.
 open	No CV sends on this track.
 open	No Cue output
@@ -457,12 +470,15 @@ open	Now
 open	Octave −
 open	Offer tools
 open	On another computer
+open	On stop: Keep
+open	On stop: Restore
 open	One channel per note (2–16)
 open	Only checked ports share a name and ID with MCP. Reconnects require sharing again.
 open	Only shared presets, plug-ins, downloads, fonts and model status. No installation or state access.
 open	Only the result IDs and count are sent to the local MCP client.
 open	Open MPE & CC to edit this loop’s source controllers.
 open	Open a project to preview an edit.
+open	Open a script
 open	Open clip editor in a separate window
 open	Open clips
 open	Open local index…
@@ -480,6 +496,8 @@ open	Output frames
 open	Paired Remote players use the MIDI input of their target track.
 open	Paired clients
 open	Pairs use adjacent channels. Drivers may buffer all available inputs.
+open	Palette, keys and MIDI. Not published to MCP.
+open	Palette, keys, MIDI and MCP as {0}
 open	Pan · L / R
 open	Parent folder
 open	Partial palette. This theme cannot be selected in Appearance.
@@ -498,6 +516,8 @@ open	Pre-fader
 open	Preset folders changed. Select the collection again to continue.
 open	Preview details
 open	Preview loop off
+open	Preview loop {0} – {1} beats
+open	Preview tempo {0} BPM
 open	Preview theme
 open	Previous script
 open	Primary route
@@ -645,7 +665,9 @@ open	Scale in dB
 open	Scan sample packs for Mosaic presets?
 open	Scan to pair a phone
 open	Script arguments
+open	Script completed without edits.
 open	Script library
+open	Script: {0}
 open	Scroll arrangement overview
 open	Search manual
 open	Search manual with this request
@@ -735,10 +757,10 @@ open	Stop Remote
 open	Stop allowing this server
 open	Stop event watch
 open	Stop here
+open	Stop listening with {0}
 open	Stop local server
 open	Stop script preview
 open	Stop tool
-open	Stopping event watch…
 open	Stored in the NDMS catalog.
 open	Streamable HTTP endpoint on IPv4 loopback
 open	Swap assignments
@@ -748,7 +770,8 @@ open	Target device
 open	Target track
 open	Tempo lane maximum BPM
 open	Tempo lane minimum BPM
-open	Temporary changes clear on playback start, stop or watch exit.
+open	Temporary changes clear when playback or the event watch stops. Starting playback keeps those made while it was stopped.
+open	Temporary preview updated.
 open	Temporary project preview
 open	The client only receives a receipt or a file count. It cannot choose a path.
 open	The first armed audio track chooses the input mode.
@@ -784,6 +807,7 @@ open	This can change an edit made outside this script.
 open	This chat is too long to send whole. The model first summarizes these messages
 open	This clip plays a part of an older warp or loop.
 open	This model cannot use tools. Choose another model to work with the project.
+open	This panel, after approval
 open	This project has no VST3 plug-ins.
 open	This project has no embedded scripts.
 open	This project uses VST3 plug-ins that need review. Saved states are kept.
@@ -798,6 +822,7 @@ open	Tool definitions shared with this request
 open	Tool options
 open	Toolsets
 open	Track arming
+open	Track {0} · Send {1} · {2}
 open	Tracks hold different copies of this map.
 open	Transforms
 open	Turn a relative encoder for the jog wheel.
@@ -825,7 +850,7 @@ open	Waiting for input permission. Uncheck to cancel.
 open	Waiting for model discovery to finish.
 open	Waiting for the cancelled model request to end.
 open	Waiting for the local host…
-open	Watches playback, meter, tempo, sections, MIDI, selection and Session launches while this panel is open. Restore previews appear here. Keep changes stay in the project without an Undo step.
+open	Watches playback, meter, tempo, sections, MIDI, selection and Session launches until you stop it. Restore previews appear here. Keep changes stay in the project without an Undo step.
 open	Wave
 open	With playback commands allowed, this includes a stop that ends the current take.
 open	Withdraw
@@ -847,6 +872,8 @@ open	note
 open	preset
 open	root
 open	zone
+open	{0} line
+open	{0} tools are waiting.
 open	{:.0} dB
 raw	 and ONNX Runtime
 raw	 beats
@@ -1103,7 +1130,6 @@ raw	Compact card
 raw	Compare and share {} samples or fewer.
 raw	Compare: {}
 raw	Computer keyboard and gamepad notes record on armed MIDI tracks with All inputs and channel 1 enabled.
-raw	Condition: {condition}
 raw	Confirm each request separately, up to {} per run. Closing Scripts ends access.
 raw	Confirm install or update
 raw	Confirm removal
@@ -1113,7 +1139,6 @@ raw	Connect the output and stop playback and recording to enable it.
 raw	Connect {origin}.{port} to an input
 raw	Connected
 raw	Connected clients are disconnected and need the new address.
-raw	Consecutive failures: {} / {FAILURE_LIMIT}
 raw	Consort patch bay
 raw	Controller
 raw	Controller profiles
@@ -1473,7 +1498,6 @@ raw	Linked track {name}
 raw	Linked · {}
 raw	Listen for a key and scale
 raw	Listen while recording, or allow live input monitoring to listen at any time.
-raw	Listener changes kept without an Undo step.
 raw	Listening · {}
 raw	Live
 raw	Live ball and note readouts appear when the instrument is running
@@ -1679,8 +1703,6 @@ raw	Offset pan
 raw	Offset {:.0}/16 · Gate {:.0}/16
 raw	Offset · 3 × 120°
 raw	Old fade (ms)
-raw	On stop: Keep
-raw	On stop: Restore
 raw	One opening {:.1} ms
 raw	Open a project first.
 raw	Open client at {address}
@@ -1801,8 +1823,6 @@ raw	Preset · {preset}
 raw	Presets will appear in Nota Mosaic → Packs → {}. {destination}
 raw	Press the button you want to assign.
 raw	Preview DSP code
-raw	Preview loop {} – {} beats
-raw	Preview tempo {bpm} BPM
 raw	Preview · {} clips
 raw	Previous page
 raw	Private network · unencrypted HTTP
@@ -2160,7 +2180,6 @@ raw	Target {target:.1} {unit}
 raw	Target {}
 raw	Targets: {count}
 raw	Tempo
-raw	Temporary preview updated.
 raw	Test controller · {name}
 raw	TextHeading
 raw	TextStrong
@@ -2176,6 +2195,7 @@ raw	There are no audio files here. Use WAV, AIFF, FLAC or MP3 samples.
 raw	These samples could not be read, so their zones are silent.
 raw	This approval applies only to the open project.
 raw	This box is already on the board.
+raw	This computer is now at {address}.
 raw	This computer’s private IPv4 address
 raw	This device cannot be activated from the rack inspector.
 raw	This plug-in does not match the selected device type.
@@ -2185,7 +2205,6 @@ raw	To clip
 raw	To save a card picture on X11, close the editor and enable capture before reopening it.
 raw	Toggle 90° stereo phase · Right-click to advance 45°
 raw	Toggle repeat
-raw	Track {} · Send {} · {value:.2}
 raw	Track {} · device {}. This replaces its saved settings. You can undo the change.
 raw	Transcribe to MIDI
 raw	Transfer curve

@@ -19,6 +19,15 @@ pub enum EffectTarget {
         rack: RackAddress,
         control: RackControl,
     },
+    /// A parameter of a track's own instrument.
+    Instrument {
+        track: usize,
+    },
+    /// A parameter of a MIDI device in the track's own chain.
+    Midi {
+        track: usize,
+        slot: usize,
+    },
     /// An insert on one voice of a track's Rhythm instrument.
     RhythmVoice {
         track: usize,
@@ -33,7 +42,9 @@ impl EffectTarget {
         match *self {
             Self::Insert(id) | Self::Rack { host: id, .. } => id.node,
             Self::RackControl { node, .. } => node,
-            Self::RhythmVoice { track, .. } => NodeId::Track(track),
+            Self::Instrument { track }
+            | Self::Midi { track, .. }
+            | Self::RhythmVoice { track, .. } => NodeId::Track(track),
         }
     }
 }

@@ -181,6 +181,7 @@ fn forge_main_scrolls_while_stopped_and_marks_the_selected_tracks_peak() {
                         name: "Amount".into(),
                         normalized: 0.0,
                         text: "0%".into(),
+                        units: None,
                         automated: false,
                         binding: ControlBinding::DeviceParameter {
                             device,
@@ -203,12 +204,13 @@ fn forge_main_scrolls_while_stopped_and_marks_the_selected_tracks_peak() {
     let kind = DisplayDevice::Audio("forge");
     let profile = DisplayProfile {
         kind,
-        authored_pages: 1,
+        pictures: vec![Some(0)],
+        unpaged: vec![],
     };
     hub.set_controls_with_displays(
         stamp,
         controls,
-        BTreeMap::from([(devices[0], profile), (devices[1], profile)]),
+        BTreeMap::from([(devices[0], profile.clone()), (devices[1], profile)]),
     );
 
     let mut phone = Socket::open(addr);

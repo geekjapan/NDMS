@@ -728,6 +728,19 @@ impl TrackMidi {
         })
     }
 
+    pub(crate) fn visit_devices(
+        &self,
+        mut visit: impl FnMut(usize, ndms_midi_effects::MidiEffectKind),
+    ) {
+        for stage in &self.stages {
+            if let MidiStage::Leaf(first, chain) = stage {
+                for (offset, kind) in (0..).map_while(|i| Some((i, chain.kind(i)?))) {
+                    visit(first + offset, kind);
+                }
+            }
+        }
+    }
+
     pub(crate) fn visit_racks(&self, mut visit: impl FnMut(usize, &MidiRack)) {
         for stage in &self.stages {
             if let MidiStage::Rack(slot, rack) = stage {
