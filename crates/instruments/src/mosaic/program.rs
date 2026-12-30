@@ -100,8 +100,11 @@ pub struct MosaicLayout {
     pub source_kind: String,
     pub source_preset: Option<(u16, u16)>,
     pub pack_id: String,
+    pub pack_name: String,
     /// Project sample slot per file record. External files have no slot.
     pub file_slots: Vec<Option<usize>>,
+    /// Unescaped file references in program order.
+    pub file_references: Vec<String>,
     pub summary: MosaicSummary,
     pub groups: Vec<MosaicGroupLayout>,
     pub zones: Vec<MosaicZoneLayout>,
@@ -119,6 +122,12 @@ pub struct ImportInfo {
     pub preset_index: Option<usize>,
     pub preset_address: Option<(u16, u16)>,
     pub controllers: BTreeMap<u8, u8>,
+    pub regions: Option<usize>,
+    pub imported: Option<usize>,
+    pub groups: Option<usize>,
+    pub includes: Option<usize>,
+    pub paths_fixed: Option<usize>,
+    pub missing: Option<usize>,
     pub ignored: Vec<(String, usize)>,
 }
 
@@ -154,6 +163,12 @@ impl ImportInfo {
                             "file" => info.file = unescape(value).ok()?,
                             "label" => info.label = unescape(value).ok()?,
                             "catalog" => info.catalog = value.parse().ok(),
+                            "reg" => info.regions = value.parse().ok(),
+                            "imp" => info.imported = value.parse().ok(),
+                            "grp" => info.groups = value.parse().ok(),
+                            "inc" => info.includes = value.parse().ok(),
+                            "pf" => info.paths_fixed = value.parse().ok(),
+                            "miss" => info.missing = value.parse().ok(),
                             _ => {}
                         }
                     }
@@ -223,7 +238,10 @@ impl MosaicLayout {
                 |value: Option<&str>| value.and_then(|s| unescape(s).ok()).unwrap_or_default();
             match fields.next() {
                 Some("name") => layout.name = label(fields.next()),
-                Some("pack") => layout.pack_id = label(fields.next()),
+                Some("pack") => {
+                    layout.pack_id = label(fields.next());
+                    layout.pack_name = label(fields.next());
+                }
                 Some("source") => {
                     layout.source_kind = label(fields.next());
                     layout.source_preset = fields.nth(1).and_then(|address| {
@@ -269,11 +287,20 @@ impl MosaicLayout {
                     .or_else(|| bundle_sample_index(&file.reference).ok().flatten())
             })
             .collect();
+        layout.file_references = files.iter().map(|file| file.reference.clone()).collect();
         layout.summary = program.describe();
         layout.zones = program.zone_layout(&files);
         layout.import = ImportInfo::read(text);
         layout.soundfont = relink::LinkedFont::read(text, files);
         Ok(layout)
+    }
+
+    /// The basename of the first file record, independent of platform path separators.
+    pub fn first_file_name(&self) -> Option<&str> {
+        let reference = self.file_references.first()?;
+        let scheme = reference.find(':').filter(|&at| at >= 2);
+        let cut = reference.rfind(['/', '\\']).max(scheme);
+        Some(cut.map_or(reference.as_str(), |cut| &reference[cut + 1..]))
     }
 }
 

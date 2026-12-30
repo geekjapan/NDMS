@@ -10,8 +10,10 @@ use serde_json::json;
 
 use super::*;
 mod drops;
+mod missing;
 mod picker;
 mod pitch_tools;
+mod priority3;
 mod sample_tools;
 mod sounds;
 use crate::devices_editor::{

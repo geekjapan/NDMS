@@ -223,7 +223,7 @@ impl Map {
         commands: &mut Vec<Command>,
     ) -> Option<Drag> {
         let id = response.id.with("mosaic-capture");
-        let frame = ui.ctx().cumulative_frame_nr();
+        let frame = ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT);
         let (pressed, down, released, origin, pos, lost, cancel) = ui.input(|input| {
             let pointer = &input.pointer;
             (
@@ -279,10 +279,7 @@ impl Map {
                     cycle: selection.zone == Some(index) && matches!(part, Part::Move),
                 }));
                 selection.zone = Some(index);
-            } else if matches!(target, Target::Track { .. })
-                && ui.ctx().viewport_id() == egui::ViewportId::ROOT
-                && let Some(pitch) = self.key_at(origin)
-            {
+            } else if let Some(pitch) = self.key_at(origin) {
                 capture = Some(Capture::Key(HeldKey {
                     frame,
                     target,

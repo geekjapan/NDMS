@@ -511,6 +511,11 @@ impl Desktop {
             actions.push(Action::Transition(Transition::Open(path)));
         }
         if self.modal.is_none() && !self.operation_modal_active() {
+            if let Some(pack_id) = crate::devices_editor::take_mosaic_pack_install(ctx) {
+                self.downloads_visible = true;
+                self.downloads.open_sample_pack(&pack_id);
+                ctx.request_repaint();
+            }
             self.downloads
                 .set_sample_folder(self.browser.sample_pack_folder().map(PathBuf::as_path));
             if self.show_downloads(ctx) {

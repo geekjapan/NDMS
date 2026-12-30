@@ -20,6 +20,7 @@ common.output	Output
 common.paste	Paste
 common.paste_bounced_audio	Paste bounced audio
 common.pattern	Pattern
+common.pattern_n	{0} · {1}
 common.pitch	Pitch
 common.play_stop	Play / Stop
 common.quantize	Quantize
@@ -862,12 +863,38 @@ device.mosaic.blends_the_loops_end_into	Blends the loop's end into its start (fo
 device.mosaic.click_a_key_to_make	Click a key to make it the selected zone's root
 device.mosaic.detect_from_file_name	Detect from file name
 device.mosaic.empty	Empty
+device.mosaic.import_cc_sets	CC sets
+device.mosaic.import_cc_sets_value	{0} · via set_cc
+device.mosaic.import_groups	Groups
+device.mosaic.import_ignored	Ignored
+device.mosaic.import_imported	Imported
+device.mosaic.import_include	#include
+device.mosaic.import_missing	Missing
+device.mosaic.import_nothing	nothing
+device.mosaic.import_paths_fixed	Paths ..\ → /
+device.mosaic.import_regions	Regions
+device.mosaic.import_report_btn	Report
+device.mosaic.imported_zones	Imported {0} zones	plural
+device.mosaic.imported_zones_ignored	{0}; ignored: {1}
+device.mosaic.install_pack	Install pack
+device.mosaic.layers	{0} layers	plural
+device.mosaic.loading	Loading {0}
+device.mosaic.locate_folder	Locate folder…
+device.mosaic.locate_the_samples	Locate the samples
 device.mosaic.make_the_note_in_the	Make the note in the zone's file name its root
 device.mosaic.move_start_and_end_to	Move Start and End to where the sound begins and fades out (−48 dB)
 device.mosaic.move_start_end_and_the	Move Start, End and the loop to the nearest zero crossing
+device.mosaic.none_of_its_samples_were	None of its {0} samples were found. Zone settings are kept — point Mosaic at the folder that holds them.
 device.mosaic.open_in_sample	Open in Sample
+device.mosaic.pack_is_not_installed	Pack “{0}” is not installed
+device.mosaic.pick_the_folder_that_holds	Pick the folder that holds the samples — Mosaic finds each file in it by its path or its name
+device.mosaic.settings_downloads_sample_packs	Settings → Downloads → Sample packs
 device.mosaic.snap_to_zero	Snap to zero
+device.mosaic.the_samples_arent_where_the	The samples aren't where the program says
+device.mosaic.this_preset_uses_samples_from	This preset uses {0} samples from the pack. Zone settings are kept, no sound until installed.
 device.mosaic.trim_silence	Trim silence
+device.mosaic.zones	{0} zones	plural
+device.mosaic.zones_n	{0} · {1} zones
 device.pentad.re_roll_the_vintage_seed	Re-roll the vintage seed
 device.plugin.close_editor	Close editor
 device.plugin.load.failed	Failed

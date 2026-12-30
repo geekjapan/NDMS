@@ -151,6 +151,25 @@ impl Downloads {
             crate::record::stepped::wait_for_result(&mut worker.result);
         }
     }
+
+    pub(crate) fn set_test_catalog(&mut self, catalog: Catalog) {
+        self.initializing = false;
+        self.catalog = Some(catalog);
+    }
+
+    pub(crate) fn select_focused_for_test(&mut self) {
+        if let Some(key) = self.focus_package.clone() {
+            self.selected_catalog.insert(key);
+        }
+    }
+
+    pub(crate) fn type_confirmation_for_test(&mut self, text: &str) {
+        self.typed = text.to_owned();
+    }
+
+    pub(crate) fn wait_for_worker_for_test(&mut self) {
+        self.wait_for_worker();
+    }
 }
 
 struct Worker {
@@ -240,6 +259,28 @@ impl Downloads {
             notice: None,
             preview: None,
             mcp: mcp::Sharing::default(),
+        }
+    }
+
+    pub(crate) fn open_sample_pack(&mut self, pack_id: &str) {
+        self.view = View::Catalog;
+        self.kind = Some(Kind::SamplePack);
+        self.category = Category::All;
+        let matched = self.catalog.as_ref().and_then(|catalog| {
+            catalog
+                .packages()
+                .iter()
+                .find(|package| {
+                    package.key.kind == Kind::SamplePack && package.key.id == pack_id
+                })
+                .map(|package| package.key.clone())
+        });
+        if let Some(key) = matched {
+            self.focus_package = Some(key);
+            self.query.clear();
+        } else {
+            self.focus_package = None;
+            self.query = pack_id.to_owned();
         }
     }
 
