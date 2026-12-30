@@ -1805,6 +1805,8 @@ impl Renderer {
             if let TrackSource::Instrument(source) = track {
                 if rolling {
                     source.release_for_playback_seek();
+                } else if keep_effects {
+                    source.stop_keeping_effects();
                 } else {
                     source.reset();
                 }

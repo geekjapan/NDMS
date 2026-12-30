@@ -978,7 +978,9 @@ impl Renderer {
                 match &source.instrument {
                     TrackInstrument::Leaf(instrument) => instrument.audition_active(),
                     TrackInstrument::Rack(rack, _) => {
-                        rack.audition_active() || rack.sounds_without_input()
+                        rack.audition_active()
+                            || rack.sounds_without_input()
+                            || rack.has_ringing_effects()
                     }
                     _ => false,
                 }
