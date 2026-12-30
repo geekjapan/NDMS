@@ -383,6 +383,8 @@ impl Playback {
             super::stamp(session),
             crate::studio::RoutingMeters::observe(&mut renderer, session),
         ));
+        self.device_meters =
+            super::DeviceMeters::observe(&mut renderer, super::stamp(session)).unwrap();
         self.unpublished_non_routing_edit = None;
         renderer
     }
