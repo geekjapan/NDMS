@@ -2380,6 +2380,11 @@ impl Language {
             }
             "View audio output and MIDI ports" => "音声出力と MIDI ポートを表示",
             "Import SF2 or SFZ instrument…" => "SF2 または SFZ 音源を読み込む…",
+            "Choose an instrument in the browser" => "ブラウザーから音源を選択",
+            "Drop an instrument here, or press to browse instruments" => {
+                "ここに音源をドロップするか、押してブラウザーから選択"
+            }
+            "Copy to track…" => "別のトラックへコピー…",
             "Local MCP · Running" => "ローカル MCP · 実行中",
             "Local MCP…" => "ローカル MCP…",
             "Theme, scale, text and waveforms" => "テーマ、拡大率、文字、波形",

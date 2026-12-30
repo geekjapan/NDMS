@@ -557,12 +557,13 @@ impl DeviceEditor {
     fn empty_instrument(&mut self, ui: &mut Ui, height: f32) -> Rect {
         let (rect, response) =
             ui.allocate_exact_size(vec2(EMPTY_INSTRUMENT, height), Sense::click());
-        let response = response.on_hover_text("Choose an instrument in the browser");
+        let response =
+            response.on_hover_text(crate::settings::loc("Choose an instrument in the browser"));
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 response.enabled(),
-                "Drop an instrument here, or press to browse instruments",
+                crate::settings::loc("Drop an instrument here, or press to browse instruments"),
             )
         });
         let edge = if response.hovered() || response.has_focus() {

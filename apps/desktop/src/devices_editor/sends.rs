@@ -78,7 +78,10 @@ impl DeviceEditor {
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.add_space(3.0);
-                    ui.label(egui::RichText::new("Sends").font(theme::display(12.0)));
+                    ui.label(
+                        egui::RichText::new(crate::settings::loc("Sends"))
+                            .font(theme::display(12.0)),
+                    );
                 },
             );
             let section = ui.available_rect_before_wrap();
