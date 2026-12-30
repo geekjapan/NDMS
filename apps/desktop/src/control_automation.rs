@@ -365,7 +365,10 @@ fn menu_inner(
     }: Menu<'_>,
     entry: Option<ValueEntry<'_>>,
 ) -> Option<Choice> {
-    marks(ui, response, control, overridden, automated);
+    // A graph shows several parameters, so the number of a controller's knob goes to the
+    // parameter's own control beside it.
+    let numbered = control.filter(|_| !matches!(entry, Some(ValueEntry::Graph(_))));
+    marks(ui, response, numbered, overridden, automated);
     if !response.enabled() {
         return None;
     }

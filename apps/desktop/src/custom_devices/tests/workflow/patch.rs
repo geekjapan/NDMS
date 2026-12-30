@@ -53,7 +53,7 @@ impl Editor {
             (bounds.y0 + bounds.y1) as f32 / 2.0,
         );
         assert!(
-            (720.0..1200.0).contains(&point.x) && (0.0..1000.0).contains(&point.y),
+            (930.0..1200.0).contains(&point.x) && (0.0..2400.0).contains(&point.y),
             "{label}: {point:?}"
         );
         self.click_at(point);

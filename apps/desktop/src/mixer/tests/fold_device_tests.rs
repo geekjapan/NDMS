@@ -153,7 +153,11 @@ fn mixer_devices_open_the_current_card_without_editing_the_chain() {
             dock.frame(vec![click(&open_mixer, "Add device to Lead")]);
             let ready = dock.frame(vec![]);
             assert!(named(&ready, "Delay"));
-            assert!(!named(&ready, "Feedback"));
+            // Every card of the row is open (DeviceChainView.cs:230), and none is chosen.
+            assert_eq!(
+                dock.app.device_editor.palette_anchor(dock.session(), track),
+                None
+            );
             let chord = control(&ready, "Chord on Lead").0;
             dock.frame(vec![action(chord, Action::Focus, None)]);
             dock.frame(vec![key(egui::Key::Enter)]);

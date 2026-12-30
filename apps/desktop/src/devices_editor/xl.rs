@@ -2,14 +2,15 @@
 // EQ, Auto Filter and Lens XL follow Nota DeviceChainView.Xl at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use eframe::egui::{self, Rect, Ui};
+use eframe::egui::{Rect, Ui};
 use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde_json::Value;
 
 use super::{Card, Chain, effect_panel, kind, stage_values, window::controls};
-use crate::settings::Language;
 
 pub(super) const DOCK_HEIGHT: f32 = 765.0;
+/// The smallest panel over the row of cards.
+pub(super) const MIN_HEIGHT: f32 = 180.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Size {
@@ -20,12 +21,24 @@ pub(super) enum Size {
 
 #[derive(Clone, Copy)]
 pub(super) enum Placement {
+    /// In the row of cards.
     Inline,
+    /// In the panel over the row.
     Panel,
+    /// In the row, while the panel shows its editor.
     Placeholder(Rect),
-    /// The editor is in a window of its own.
+    /// In the row, while a separate window shows its editor.
+    Away,
+    /// In the separate window.
     Window,
 }
+
+/// The keys that choose a size: label, size, and what they are called.
+pub(super) const SIZES: [(&str, Size, &str, &str); 3] = [
+    ("S", Size::Small, "Small device view", "小さいデバイス表示"),
+    ("L", Size::Large, "Large device view", "大きいデバイス表示"),
+    ("XL", Size::Xl, "XL device view", "特大デバイス表示"),
+];
 
 pub(super) fn view(card: Card<'_>) -> Option<(usize, Size)> {
     if !matches!(kind(card), Some(0 | 7 | 13 | 22)) {
@@ -96,29 +109,6 @@ pub(super) fn set_size(
         index,
         value: f64::from(size as u8),
     });
-}
-
-pub(super) fn choose(ui: &mut Ui, language: Language, size: Size) -> Option<Size> {
-    let mut selected = size;
-    for (label, value, english, japanese) in [
-        ("S", Size::Small, "Small device view", "小さいデバイス表示"),
-        ("L", Size::Large, "Large device view", "大きいデバイス表示"),
-        ("XL", Size::Xl, "XL device view", "特大デバイス表示"),
-    ] {
-        let help = controls::localized(language, english, japanese);
-        let response = ui
-            .selectable_value(&mut selected, value, label)
-            .on_hover_text(help);
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::SelectableLabel,
-                response.enabled(),
-                selected == value,
-                help,
-            )
-        });
-    }
-    (selected != size).then_some(selected)
 }
 
 pub(super) fn presets(ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, commands: &mut Vec<Command>) {

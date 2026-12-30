@@ -123,7 +123,8 @@ fn legacy_synth_preset_and_graph_edits_survive_project_save() {
     let (shapes, _) = frame(&ctx, &mut editor, &session, width, Vec::new());
     frame(&ctx, &mut editor, &session, width, click(&shapes, "Synth"));
     let (compact, _) = frame(&ctx, &mut editor, &session, width, Vec::new());
-    assert!((filter_plot(&compact).width() - 260.0).abs() < 1.0);
+    // The whole card is 260 wide (SynthInstrumentCard.cs:41), and its edge and padding take 14.
+    assert!((filter_plot(&compact).width() - 246.0).abs() < 1.0);
 
     let (_, edits) = frame(&ctx, &mut editor, &session, width, click(&compact, "L"));
     session.apply(session.stamp(), &edits).unwrap();
@@ -139,9 +140,10 @@ fn legacy_synth_preset_and_graph_edits_survive_project_save() {
 
     let (osc, _) = frame(&ctx, &mut editor, &session, width, Vec::new());
     tests::text_position(&osc, "Warm Pad");
+    // The L card is 700 wide, which leaves the wave 480.
     assert!(osc.iter().any(|shape| matches!(&shape.shape,
         egui::Shape::Path(path) if path.points.len() == 481
-            && path.points.last().unwrap().x - path.points[0].x > 480.0
+            && (path.points.last().unwrap().x - path.points[0].x - 480.0).abs() < 0.5
     )));
     frame(&ctx, &mut editor, &session, width, click(&osc, "Env"));
     let (env, _) = frame(&ctx, &mut editor, &session, width, Vec::new());

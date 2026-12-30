@@ -193,6 +193,16 @@ impl Inspector {
         }
     }
 
+    /// Whether the card's controls stand where its author put them. Such a card is as wide as
+    /// FreeCard whatever it processes (CustomDeviceCard.cs:43).
+    pub(super) fn has_free_card(&self, device: ndms_session::DeviceId) -> bool {
+        self.current
+            .iter()
+            .chain(&self.others)
+            .find(|state| state.device.id == device)
+            .is_some_and(|state| state.faceplate.is_placed())
+    }
+
     pub(super) fn clear_stale_proposal(&mut self, stamp: Option<Stamp>) {
         self.proposal.take_if(|p| Some(p.draft.stamp) != stamp);
     }

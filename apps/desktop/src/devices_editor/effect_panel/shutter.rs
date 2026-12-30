@@ -1018,14 +1018,14 @@ mod tests {
         let mut song = session(19);
         let original = song.document().manifest().clone();
         let card_width = |song: &ndms_session::ProjectSession| {
-            use super::super::super::{Card, Chain, DeviceEditor, Language, array};
+            use super::super::super::{Card, Chain, DeviceEditor, Language, array, xl::Placement};
 
             let body = test_context();
             let track = song.track_id(0).unwrap();
             let tracks = array(&song.document().manifest()["tracks"]);
             let node = &tracks[0];
             let device = song.device_id(track, DeviceKind::Audio, 0).unwrap();
-            let mut editor = DeviceEditor {
+            let editor = DeviceEditor {
                 selected: Some(device),
                 ..Default::default()
             };
@@ -1037,27 +1037,24 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        result = editor
-                            .card(
-                                ui,
-                                Card {
-                                    id: device,
-                                    stage: DeviceKind::Audio,
-                                    slot: 0,
-                                    value: &node["devices"][0],
-                                },
-                                Chain {
-                                    session: song,
-                                    track,
-                                    tracks,
-                                    node,
-                                    len: 1,
-                                    language: Language::English,
-                                },
-                                &mut Vec::new(),
-                                None,
-                            )
-                            .width();
+                        result = editor.card_width(
+                            ui,
+                            Card {
+                                id: device,
+                                stage: DeviceKind::Audio,
+                                slot: 0,
+                                value: &node["devices"][0],
+                            },
+                            Chain {
+                                session: song,
+                                track,
+                                tracks,
+                                node,
+                                len: 1,
+                                language: Language::English,
+                            },
+                            Placement::Inline,
+                        );
                     });
                 },
             );
@@ -1066,7 +1063,8 @@ mod tests {
         let wide = frame_with_live(&ctx, &song, vec![], 820.0, None).0;
         assert_eq!(plot(&wide).width(), 700.0);
         let wide_card = card_width(&song);
-        assert!((700.0..730.0).contains(&wide_card));
+        // The whole card, with its edge (ShutterDeviceBody.cs:72).
+        assert_eq!(wide_card, 700.0);
         let small = text_position(&wide.shapes, "S");
         let edits = frame_with_live(&ctx, &song, click(small), 820.0, None).1;
         assert_eq!(changed(&edits, VIEW), 1.0);

@@ -295,8 +295,11 @@ fn f2392_loading_and_removing_a_sample_keeps_the_approval() {
     let bound = super::text_positions(&shapes, "Slot 1 · Bound")
         .next()
         .unwrap();
+    // The key wraps under the name of the slot in the narrow card.
     let remove = super::text_positions(&shapes, "Remove")
-        .find(|pos| (pos.y - bound.y).abs() < 5.0)
+        .filter(|pos| pos.y > bound.y - 5.0)
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .filter(|pos| pos.y - bound.y < 60.0)
         .unwrap();
     editor.click_at(remove);
     editor.frame(vec![]);

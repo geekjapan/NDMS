@@ -633,6 +633,11 @@ impl Desktop {
             self.browser.find_audio_effect();
             ctx.request_repaint();
         }
+        if self.device_editor.take_find_instrument() {
+            self.browser_visible = true;
+            self.browser.find_instrument();
+            ctx.request_repaint();
+        }
         if let Some(focus) = self.device_editor.take_hosted_focus()
             && let Some(workspace) = &mut self.workspace
             && workspace

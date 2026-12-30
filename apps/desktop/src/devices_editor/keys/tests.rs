@@ -584,9 +584,25 @@ fn only_tremolo_expands_between_the_fixed_fx_sections() {
                 ..Default::default()
             },
             |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    h.editor.show(ui, &h.session, Some(h.track), &mut commands)
-                });
+                // The row keeps the card 700 wide (KeysInstrumentCard.cs:40). Its window can grow.
+                let tracks = super::super::array(&h.session.document().manifest()["tracks"]);
+                let stage = DeviceKind::Instrument;
+                let card = super::super::Card {
+                    id: h.session.device_id(h.track, stage, 0).unwrap(),
+                    stage,
+                    slot: 0,
+                    value: &tracks[0]["instrument"],
+                };
+                let chain = super::super::Chain {
+                    session: &h.session,
+                    track: h.track,
+                    tracks,
+                    node: &tracks[0],
+                    len: 1,
+                    language: crate::settings::Language::English,
+                };
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| h.editor.card(ui, card, chain, &mut commands));
             },
         );
         assert!(commands.is_empty());

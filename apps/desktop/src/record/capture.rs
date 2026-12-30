@@ -919,6 +919,8 @@ impl Capture {
                         });
                     }
                 }
+                // Armed groups do not record (Nota EngineRecording.cpp:62-73).
+                3 => continue,
                 _ => return Err("Only audio and MIDI tracks can be recorded.".into()),
             }
         }

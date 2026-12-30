@@ -55,16 +55,26 @@ struct Surface {
     ctx: egui::Context,
     editor: DeviceEditor,
     track: TrackId,
+    width: f32,
 }
 
 impl Surface {
     fn new(song: &ProjectSession, track: TrackId) -> Self {
+        Self::with_width(song, track, 700.0)
+    }
+
+    fn with_width(song: &ProjectSession, track: TrackId, width: f32) -> Self {
         let mut editor = DeviceEditor::default();
         editor.track_selection(Some((song.stamp().generation, track)));
         editor.select_one(song.device_id(track, DeviceKind::Audio, 0));
         let ctx = test_context();
         ctx.enable_accesskit();
-        let mut surface = Self { ctx, editor, track };
+        let mut surface = Self {
+            ctx,
+            editor,
+            track,
+            width,
+        };
         for _ in 0..3 {
             surface.frame(song, vec![]);
         }
@@ -78,7 +88,10 @@ impl Surface {
             _ => None,
         });
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(700., 2400.))),
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(self.width, 2400.),
+            )),
             modifiers: modifiers.unwrap_or_default(),
             events,
             ..Default::default()

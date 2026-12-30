@@ -355,3 +355,94 @@ fn f0377_arm_during_a_take_keeps_the_other_tracks_armed() {
     dock.app.dispatch(crate::Action::Undo, &dock.ctx);
     assert_eq!(armed_tracks(&dock), ["Lead", "Double", "Other"]);
 }
+
+/// Every strip but a Return's has an arm key, and a Group's stands before its Link
+/// (MixerView.cs:1195-1196, MixerView.Compact.cs:212-213).
+#[test]
+fn f0383_a_group_strip_arms_the_group_itself() {
+    let mut dock = Dock::new(project(), vec2(1700.0, 850.0));
+    let bounds =
+        |output: &egui::FullOutput, label: &str| control(output, label).1.bounds().unwrap();
+    let mixer = dock.frame(vec![]);
+    assert!(!checked(&mixer, "Arm Outer") && !checked(&mixer, "Arm Inner"));
+    assert!(!has_node(&mixer, "Arm Room"));
+    dock.frame(vec![click(&mixer, "Compact")]);
+    dock.frame(vec![]);
+    let compact = dock.frame(vec![]);
+    for output in [&mixer, &compact] {
+        for name in ["Outer", "Inner"] {
+            let arm = bounds(output, &format!("Arm {name}"));
+            let link = bounds(output, &format!("Link tracks in {name}"));
+            assert!(
+                arm.width() >= 16.0 && link.width() >= 16.0,
+                "{arm:?} {link:?}"
+            );
+            assert!(arm.x1 <= link.x0 && arm.y0 == link.y0, "{arm:?} {link:?}");
+        }
+        // The keys of a strip end before the next strip begins.
+        let next = bounds(output, "Mixer · Inner");
+        assert!(bounds(output, "Link tracks in Outer").x1 < next.x0);
+    }
+
+    // A plain click arms the group alone, as on any track (TrackArm.cs:24-41).
+    let stamp = dock.session().stamp();
+    dock.frame(vec![click(&compact, "Arm Outer")]);
+    assert_eq!(armed_tracks(&dock), ["Outer"]);
+    assert_eq!(dock.session().stamp().revision, stamp.revision + 1);
+    assert!(!dock.session().can_undo());
+    // Its Link ties the tracks inside, not the groups (GroupLink.cs, Build).
+    let armed = dock.frame(vec![]);
+    assert!(checked(&armed, "Arm Outer"));
+    dock.frame(vec![click(&armed, "Arm Lead")]);
+    assert_eq!(armed_tracks(&dock), ["Lead", "Double"]);
+    let linked = dock.frame(vec![]);
+    dock.frame_with_modifiers(
+        vec![click(&linked, "Arm Inner")],
+        egui::Modifiers {
+            command: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(armed_tracks(&dock), ["Inner", "Lead", "Double"]);
+
+    // The Session columns and the Arrangement headers keep the key to tracks with an input
+    // (SessionView.Mixer.cs:230-243, ArrangementView.cs:2462-2465).
+    dock.app.show_mixer = false;
+    let arrangement = dock.frame(vec![]);
+    assert!(!has_node(&arrangement, "Arrangement arm Inner"));
+    dock.app.view = crate::View::Session;
+    dock.frame(vec![]);
+    let session = dock.frame(vec![]);
+    assert!(has_node(&session, "Arm Lead") && !has_node(&session, "Arm Inner"));
+}
+
+#[test]
+fn f0383_a_group_arms_and_disarms_during_a_take_without_stopping_it() {
+    let mut dock = Dock::new(project(), vec2(1700., 1050.));
+    let root = tempfile::tempdir().unwrap();
+    dock.app.recording = crate::record::RecordingState::with_recovery_root(Some(root.path()));
+    dock.app.dispatch(
+        crate::Action::Recording(crate::record::RecordingAction::Toggle),
+        &dock.ctx,
+    );
+    assert!(dock.app.recording.accepts_live_input());
+    for armed in [true, false, true] {
+        let mixer = dock.frame(vec![]);
+        dock.frame(vec![click(&mixer, "Arm Outer")]);
+        let mixer = dock.frame(vec![]);
+        assert_eq!(checked(&mixer, "Arm Outer"), armed);
+        assert!(checked(&mixer, "Arm Other"));
+        assert!(dock.app.recording.accepts_live_input());
+    }
+    dock.app.dispatch(
+        crate::Action::Recording(crate::record::RecordingAction::Stop),
+        &dock.ctx,
+    );
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while dock.app.recording.capturing() {
+        dock.app.recording_tick(&dock.ctx);
+        assert!(std::time::Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert_eq!(armed_tracks(&dock), ["Outer", "Other"]);
+}

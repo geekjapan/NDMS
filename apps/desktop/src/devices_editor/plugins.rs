@@ -1259,6 +1259,9 @@ impl PluginInspector {
                 view.full = !view.full;
                 view.store(ui);
             }
+            if modular_small.is_none() {
+                super::row::remember_plugin_size(ui, card.id, view.full);
+            }
             full_picture_bottom = info_bottom.filter(|_| view.full);
             if self.editor.is_some() {
                 self.show_editor_controls(ui, session, plugin, view);

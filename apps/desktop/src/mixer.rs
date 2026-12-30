@@ -671,25 +671,24 @@ fn strip(
 ) {
     let compact = layout == StripLayout::Compact;
     let has_track_control = matches!(track.kind, "Audio" | "MIDI" | "Group");
-    let track_control = |ui: &mut Ui, height, input: &mut MixerInput| {
+    let track_control = |ui: &mut Ui, size, input: &mut MixerInput| {
+        group_links.arm_button_sized(
+            ui,
+            stamp,
+            track.id,
+            &format!("Arm {}", track.title),
+            size,
+            &mut input.commands,
+        );
         if track.kind == "Group" {
-            input.commands.extend(group_link::link_button(
+            input.commands.extend(group_link::link_button_sized(
                 ui,
                 stamp,
                 track.id,
                 &track.title,
                 routing["editLink"] == true,
-                height,
+                size,
             ));
-        } else {
-            group_links.arm_button(
-                ui,
-                stamp,
-                track.id,
-                &format!("Arm {}", track.title),
-                height,
-                &mut input.commands,
-            );
         }
     };
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -765,17 +764,18 @@ fn strip(
             });
             if compact {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    let width = if has_track_control {
-                        37.0
-                    } else {
-                        layout.content_width()
+                    let group = track.kind == "Group";
+                    ui.spacing_mut().item_spacing.x = if group { 2.0 } else { 3.0 };
+                    let width = match (has_track_control, group) {
+                        (true, true) => 22.0,
+                        (true, false) => 37.0,
+                        (false, _) => layout.content_width(),
                     };
                     if shown.sends {
                         sends(ui, track, routing, returns, stamp, input, [width, 18.0]);
                     }
                     if has_track_control {
-                        track_control(ui, 18.0, input);
+                        track_control(ui, [if group { 18.0 } else { 22.0 }, 18.0], input);
                     }
                 });
             }
@@ -886,7 +886,7 @@ fn strip(
                 );
                 if !compact {
                     if has_track_control {
-                        track_control(ui, 21.0, input);
+                        track_control(ui, [22.0, 21.0], input);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         gain_db(ui, values.gain);
@@ -1309,6 +1309,23 @@ pub(crate) fn number_response_with_unit(
         )
     })
     .inner
+}
+
+/// Draws the sends of a device row. Tab goes round their amounts alone.
+pub(crate) fn send_amounts<R>(ui: &mut Ui, stamp: Stamp, add: impl FnOnce(&mut Ui) -> R) -> R {
+    numeric::apart(ui, stamp, add)
+}
+
+/// The amount of a send as the mixer types and shows it.
+pub(crate) fn send_amount(
+    ui: &mut Ui,
+    value: f64,
+    name: &str,
+    stamp: Stamp,
+) -> (Option<f64>, egui::Response) {
+    let scale = numeric::Scale::Send;
+    let (edit, field, _) = mixer_number(ui, value, 0.0..=2.0, scale, name, stamp);
+    (edit, field)
 }
 
 fn mixer_number(

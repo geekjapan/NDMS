@@ -70,10 +70,11 @@ impl Desktop {
             let Some(index) = session.track_index(track) else {
                 return false;
             };
-            if !matches!(rows[index]["type"].as_u64().unwrap_or(0), 0 | 1) {
+            let kind = rows[index]["type"].as_u64().unwrap_or(0);
+            if !matches!(kind, 0 | 1 | 3) {
                 return false;
             }
-            if !value && rows[index]["armed"] == true && rows[index]["type"] != 1 {
+            if !value && rows[index]["armed"] == true && kind == 0 {
                 self.status("Stop the audio recording before disarming its input.");
                 return true;
             }

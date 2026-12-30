@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Device window identity adapted from Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
 
+use std::collections::BTreeMap;
+
 use eframe::egui::{
     self, Context, Id, LayerId, Order, ScrollArea, Ui, ViewportBuilder, ViewportClass,
     ViewportCommand, ViewportId,
@@ -41,7 +43,6 @@ impl Target {
         }
     }
 
-    /// The device, the name of its track or the Master, and the row that holds it.
     fn resolve(self, session: &ProjectSession) -> Option<(Card<'_>, String, &serde_json::Value)> {
         if self.generation != session.stamp().generation {
             return None;
@@ -74,6 +75,13 @@ impl Windows {
         self.open.iter().any(|window| {
             window.child.is_none() && (window.target.track, window.target.device) == (track, device)
         })
+    }
+
+    /// Whether any separate window shows this device or a child inside it.
+    pub(super) fn has_device(&self, device: DeviceId) -> bool {
+        self.open
+            .iter()
+            .any(|window| window.target.device == device)
     }
 
     pub(super) fn surfaces(&mut self) -> impl Iterator<Item = &mut Surface> {
@@ -115,24 +123,28 @@ impl DeviceWindow {
 #[derive(Default)]
 pub(super) struct Surface {
     pub(super) racks: super::RackInspector,
+    rack_owner: Option<DeviceId>,
     pub(super) mosaic: mosaic::Editor,
     transfer: Option<super::transfer::InstrumentTransfer>,
     instrument_values: Option<super::InstrumentValues>,
+    instrument_owner: Option<DeviceId>,
     aurora: super::aurora::Editor,
     sampler: super::sampler::Editor,
     rhythm_waveform: super::sampler::source::Source,
     grain: super::grain::Editor,
-    automation_support: Option<super::AutomationSupport>,
-    automation: super::AutomationEditor,
+    automation_support: BTreeMap<DeviceId, super::AutomationSupport>,
+    automation: BTreeMap<DeviceId, super::AutomationEditor>,
 }
 
 impl Surface {
     fn swap(&mut self, editor: &mut DeviceEditor) {
         use std::mem::swap;
         swap(&mut self.racks, &mut editor.racks);
+        swap(&mut self.rack_owner, &mut editor.rack_owner);
         swap(&mut self.mosaic, &mut editor.mosaic);
         swap(&mut self.transfer, &mut editor.instrument_transfer);
         swap(&mut self.instrument_values, &mut editor.instrument_values);
+        swap(&mut self.instrument_owner, &mut editor.instrument_owner);
         swap(&mut self.aurora, &mut editor.aurora);
         swap(&mut self.sampler, &mut editor.sampler);
         swap(&mut self.rhythm_waveform, &mut editor.rhythm_waveform);
@@ -148,11 +160,12 @@ impl Surface {
         } else {
             // The instrument of the track stays in the dock.
             std::mem::swap(&mut self.racks, &mut editor.racks);
+            std::mem::swap(&mut self.rack_owner, &mut editor.rack_owner);
+            std::mem::swap(&mut self.automation_support, &mut editor.automation_support);
             std::mem::swap(&mut self.automation, &mut editor.automation);
         }
     }
 }
-
 #[derive(Clone, Copy)]
 pub(super) struct DockControls {
     pub(super) language: Language,
@@ -322,27 +335,66 @@ impl DeviceEditor {
         );
     }
 
-    pub(super) fn pop_out_control(
+    /// Whether a separate window shows this card in place of the row.
+    pub(super) fn is_in_window(&self, track: TrackId, device: DeviceId) -> bool {
+        self.windows.hold(track, device)
+    }
+
+    /// The key that opens the card in a separate window, or brings that window forward.
+    pub(super) fn pop_out_key(
         &mut self,
         ui: &mut Ui,
         card: Card<'_>,
         chain: Chain<'_>,
         dock: DockControls,
+        size: egui::Vec2,
     ) -> bool {
         let target = Target::new(card, chain, None);
-        let (caption, help) = if self.windows.hold(chain.track, card.id) {
-            (
-                controls::localized(dock.language, "Show window", "ウィンドウを表示"),
-                controls::localized(
-                    dock.language,
-                    "Show the device's window",
-                    "このデバイスのウィンドウを表示",
-                ),
+        let open = self.windows.hold(chain.track, card.id);
+        let help = if open {
+            controls::localized(
+                dock.language,
+                "Show the device's window",
+                "このデバイスのウィンドウを表示",
             )
         } else {
-            (dock.language.text("Pop out"), pop_out_hint(dock.language))
+            pop_out_hint(dock.language)
         };
-        let button = ui.small_button(caption).on_hover_text(help);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let button = response.on_hover_text(help);
+        let style = ui.style().interact(&button);
+        if button.hovered() || button.has_focus() {
+            ui.painter().rect(
+                rect.shrink(1.0),
+                style.corner_radius,
+                style.weak_bg_fill,
+                style.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        // A window with an arrow that leaves it. The bundled fonts have no such glyph.
+        let stroke = egui::Stroke::new(1.2, style.text_color());
+        let frame = egui::Rect::from_center_size(rect.center(), egui::vec2(9.0, 9.0));
+        let painter = ui.painter();
+        painter.line(
+            vec![
+                frame.center_top(),
+                frame.left_top(),
+                frame.left_bottom(),
+                frame.right_bottom(),
+                frame.right_center(),
+            ],
+            stroke,
+        );
+        painter.line_segment([frame.center(), frame.right_top()], stroke);
+        painter.line(
+            vec![
+                frame.right_top() - egui::vec2(3.5, 0.0),
+                frame.right_top(),
+                frame.right_top() + egui::vec2(0.0, 3.5),
+            ],
+            stroke,
+        );
         button.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
@@ -354,11 +406,35 @@ impl DeviceEditor {
             button.request_focus();
             button.scroll_to_me(None);
         }
-        let clicked = button.clicked();
-        if clicked {
-            self.open_detached(ui.ctx(), target, card.stage, None);
+        if !button.clicked() {
+            return false;
         }
-        clicked
+        self.open_detached(ui.ctx(), target, card.stage, None);
+        !open
+    }
+
+    /// What the row shows in place of a card that is in the separate window.
+    pub(super) fn show_away(&mut self, ui: &mut Ui, card: Card<'_>, chain: Chain<'_>) {
+        let caption = chain.language.text("Open in its own window");
+        let help = chain.language.text(
+            "The editor is open in its own window. Click to bring it forward; \
+             close the window to bring the editor back to the card.",
+        );
+        let mut size = ui.available_size();
+        if super::row::is_stacked(ui) {
+            size.y = 0.0;
+        }
+        let place = ui
+            .add(
+                egui::Button::new(theme::secondary(caption))
+                    .frame_when_inactive(false)
+                    .min_size(size),
+            )
+            .on_hover_text(help);
+        if place.clicked() {
+            self.select_one(Some(card.id));
+            self.show_device_window_again(ui.ctx(), card, chain);
+        }
     }
 
     pub(super) fn open_child(
@@ -689,8 +765,7 @@ impl DeviceEditor {
                 .with_min_inner_size([280.0, 240.0]),
             language,
             |ctx, class| {
-                let has_dialog =
-                    self.racks.has_confirmation() || self.instrument_transfer.is_some();
+                let has_dialog = self.owns_dialog(true);
                 let mut content = |ui: &mut Ui| {
                     if blocked {
                         ui.label(language.text("Finish the active operation to edit devices."));
@@ -925,7 +1000,7 @@ impl DeviceEditor {
                                 );
                             }
                         } else {
-                            self.card(ui, card, chain, edits, None);
+                            self.card(ui, card, chain, edits);
                         }
                     });
                 };
@@ -948,17 +1023,14 @@ impl DeviceEditor {
                     egui::CentralPanel::default().show(ctx, &mut content);
                 }
                 if open && !dock {
-                    let showing_dialog =
-                        self.racks.has_confirmation() || self.instrument_transfer.is_some();
+                    let showing_dialog = self.owns_dialog(true);
                     if !blocked {
                         let rack_edits = if child_page.is_some() {
                             &mut child_commands
                         } else {
                             &mut *commands
                         };
-                        self.racks
-                            .show_confirmation(ctx, session, target.track, rack_edits);
-                        self.show_instrument_transfer(ctx, session, target.track, commands);
+                        self.show_dialogs(ctx, session, target.track, true, rack_edits);
                     }
                     if class != ViewportClass::Embedded && !has_dialog && !showing_dialog {
                         shortcuts(ctx, false);

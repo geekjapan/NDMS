@@ -87,11 +87,12 @@ fn click_above(output: &FullOutput, label: &str, limit: f64) -> Event {
         .filter_map(|(id, node)| {
             (node.supports_action(Action::Click)
                 && node.label().is_some_and(|text| text.ends_with(label)))
-            .then(|| node.bounds().map(|bounds| (id, bounds.y0)))
+            .then(|| node.bounds().map(|bounds| (id, bounds.y0, bounds.x0)))
             .flatten()
         })
-        .filter(|(_, y)| *y < limit)
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .filter(|(_, y, _)| *y < limit)
+        // The last card is the lowest in the stack and the furthest right in the row.
+        .max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
         .unwrap_or_else(|| panic!("missing {label}"))
         .0;
     Event::AccessKitActionRequest(ActionRequest {
@@ -150,8 +151,9 @@ fn f1376_xl_dock_moves_the_graph_and_preserves_edits_and_preset_view() {
     dock.editor.select_one(Some(device));
 
     let (large, _) = dock.draw(&song, track, vec![]);
-    let [l] = &plots(&large)[..] else {
-        panic!("expected one L graph")
+    // Both cards of the row are open (DeviceChainView.cs:230). This one is the second.
+    let [_, l] = &plots(&large)[..] else {
+        panic!("expected the L graphs of both cards")
     };
     let activate = click(&large, "XL device view");
     let (_, edits) = dock.draw(&song, track, vec![activate]);
@@ -160,13 +162,12 @@ fn f1376_xl_dock_moves_the_graph_and_preserves_edits_and_preset_view() {
 
     let (expanded, no_edits) = dock.draw(&song, track, vec![]);
     assert!(no_edits.is_empty());
-    let [xl] = plots(&expanded)[..] else {
-        panic!("expected one XL graph")
+    let [xl, _] = plots(&expanded)[..] else {
+        panic!("expected one XL graph over the other card")
     };
     assert!(xl.width() > l.width() + 100.0 && xl.height() > l.height() + 50.0);
-    let chain = editor::text_position(&expanded.shapes, "Audio Effects");
-    assert!(xl.bottom() < chain.y);
-    assert!(editor::find_text_position(&expanded.shapes, "Show XL editor above").is_some());
+    let place = editor::text_position(&expanded.shapes, "Show XL editor above");
+    assert!(xl.bottom() < place.y);
     let after_size = song.document().manifest().clone();
 
     let start = xl.center();
@@ -252,8 +253,8 @@ fn f1376_xl_dock_replaces_its_owner_and_can_pop_out() {
     let (elsewhere, _) = dock.draw(&song, song.track_id(1).unwrap(), vec![]);
     assert!(editor::find_text_position(&elsewhere.shapes, "Close XL").is_none());
     let (expanded, _) = dock.draw(&song, track, vec![]);
-    let [graph] = plots(&expanded)[..] else {
-        panic!("expected the new owner's XL graph")
+    let [graph, _] = plots(&expanded)[..] else {
+        panic!("expected the new owner's XL graph over the other card")
     };
     let pop_out = click_above(
         &expanded,

@@ -334,7 +334,8 @@ fn pages(kind: i32) -> &'static [&'static [&'static str]] {
 #[test]
 fn every_sound_control_offers_automation_and_cv_on_its_card() {
     for kind in [PHYSICAL, AURORA, BASS] {
-        for width in [260.0, 720.0] {
+        // The stack, and a row that holds the L card, 700 wide, with all that follows it.
+        for width in [260.0, 1040.0] {
             let mut rig = Rig::new(kind, width);
             let mut offered = BTreeSet::new();
             for clicks in pages(kind) {

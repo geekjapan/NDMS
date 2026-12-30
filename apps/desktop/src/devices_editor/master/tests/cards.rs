@@ -50,7 +50,8 @@ impl Side {
         } else {
             song.track_id(0).unwrap()
         };
-        let surface = Surface::new(&song, track);
+        // The four cards stand side by side (DeviceChainView.cs:230).
+        let surface = Surface::with_width(&song, track, 3200.0);
         surface.ctx.set_embed_viewports(true);
         Self {
             song,
@@ -115,7 +116,7 @@ impl Side {
                 && !self.covered.contains(id)
         });
         let mut places: Vec<_> = named.filter_map(|(_, node)| node.bounds()).collect();
-        places.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+        places.sort_by(|a, b| a.y0.total_cmp(&b.y0).then_with(|| a.x0.total_cmp(&b.x0)));
         let place = if lower { places.last() } else { places.first() };
         let bounds = place.unwrap_or_else(|| {
             let names: Vec<_> = tree.nodes.iter().filter_map(|(_, n)| n.label()).collect();
@@ -250,13 +251,14 @@ fn a_master_card_folds_moves_and_leaves_like_a_track_card() {
     let mut pair = Pair::new();
     pair.alike("start");
     pair.click("Delay");
-    // The card's own buttons.
-    pair.click("Move down");
+    // Cards stand in a row (DeviceChainView.cs:230), so the menu moves left/right
+    // and the header × removes the card (DeviceChainView.Shell.cs:267-274).
+    pair.choose("Delay", "Move right");
     assert_eq!(pair.kinds(), [7, 3, 2, 7]);
-    pair.choose("Delay", "Move down");
+    pair.choose("Delay", "Move right");
     assert_eq!(pair.kinds(), [7, 2, 3, 7]);
     assert_eq!(pair.0[1].bus()["automation"][0]["deviceIndex"], 1);
-    pair.choose("Delay", "Move up");
+    pair.choose("Delay", "Move left");
     pair.choose("Delay", "Fold");
     assert_eq!(pair.0[1].bus()["devices"][1]["folded"], true);
     // A double-click on the header opens it again.
@@ -271,7 +273,7 @@ fn a_master_card_folds_moves_and_leaves_like_a_track_card() {
     }
     pair.alike("unfold");
     assert_eq!(pair.0[1].bus()["devices"][1]["folded"], false);
-    pair.click("Remove");
+    pair.click("Remove Delay");
     assert_eq!(pair.kinds(), [7, 2, 7]);
     pair.history(6);
 }
@@ -355,7 +357,8 @@ fn a_master_card_opens_in_its_own_window_and_returns() {
     assert!(docked.iter().any(|name| name == "Dock device editor"));
     // DeviceChainView.Window.cs / RackCardView.cs:263: the chain stays usable and the card links to its window.
     assert!(docked.iter().any(|name| name == "Open in its own window"));
-    pair.click("Bypass Delay");
+    // Both the row placeholder and the separate window have Bypass; click the window's control.
+    pair.click_lower("Bypass Delay");
     assert_eq!(pair.0[1].bus()["devices"][0]["bypassed"], true);
     let returned = pair.click("Dock device editor");
     assert!(!returned.iter().any(|name| name == "Dock device editor"));

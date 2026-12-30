@@ -840,13 +840,14 @@ fn f2356_desktop_live_replacement_locks_the_draft_until_callback_accepts_or_reje
         let mut commands = Vec::new();
         let output = player.ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 1000.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 2400.0))),
                 events,
                 ..Default::default()
             },
             |ctx| {
                 egui::SidePanel::right("pending-custom-replacement")
-                    .exact_width(480.0)
+                    // The Inspector opens the selected card alone, so a label names one control.
+                    .exact_width(270.0)
                     .show(ctx, |ui| {
                         editor.show(ui, session, Some(track), &mut commands)
                     });

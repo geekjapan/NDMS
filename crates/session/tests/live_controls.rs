@@ -85,3 +85,27 @@ fn f0377_f0418_arming_and_cue_add_no_step_and_outlive_undo() {
             .is_none_or(|v| v == 1.)
     );
 }
+
+/// A Group has the key too (MixerView.cs:1195), and keeps its state in the song
+/// (ProjectService.cs:176, 1099). A Return has none.
+#[test]
+fn f0383_a_group_arms_and_a_return_does_not() {
+    let mut session = fixture(json!([
+        {"type":3,"name":"Band"},
+        {"type":1,"name":"Keys","groupId":0},
+        {"type":2,"name":"Room"},
+    ]));
+    let [band, _, room] = [0, 1, 2].map(|index| session.track_id(index).unwrap());
+    let arm = |track, value| [Command::SetArmed { track, value }];
+    session
+        .apply_manual(session.stamp(), &arm(band, true))
+        .unwrap();
+    let armed = |session: &ProjectSession, index: usize| {
+        session.document().manifest()["tracks"][index]["armed"] == true
+    };
+    assert!(armed(&session, 0) && !armed(&session, 1));
+    assert!(!session.can_undo());
+    let stamp = session.stamp();
+    assert!(session.apply_manual(stamp, &arm(room, true)).is_err());
+    assert_eq!(session.stamp(), stamp);
+}

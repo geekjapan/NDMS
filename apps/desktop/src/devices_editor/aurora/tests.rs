@@ -331,7 +331,7 @@ fn an_import_outlasts_edits_and_a_visit_to_another_track_but_not_its_instrument(
     let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
     let mut devices = DeviceEditor::default();
     let ctx = editor::test_context();
-    let mut card = open(&ctx, &mut devices, &session, track, 360.0);
+    let mut card = open(&ctx, &mut devices, &session, track, 280.0);
     let parameter = |value| Command::SetDeviceParameter {
         device,
         index: 0,
@@ -353,7 +353,7 @@ fn an_import_outlasts_edits_and_a_visit_to_another_track_but_not_its_instrument(
             &mut devices,
             &session,
             track,
-            360.0,
+            280.0,
             vec![Event::PointerMoved(point)],
             drop_file(&file),
         );
@@ -365,7 +365,7 @@ fn an_import_outlasts_edits_and_a_visit_to_another_track_but_not_its_instrument(
         session.apply(session.stamp(), &[edit]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !devices.aurora.jobs.is_empty() {
-            let (_, commands) = frame(&ctx, &mut devices, &session, shown, 360.0, vec![], vec![]);
+            let (_, commands) = frame(&ctx, &mut devices, &session, shown, 280.0, vec![], vec![]);
             assert!(Instant::now() < deadline, "the import never ended");
             if !commands.is_empty() {
                 assert!(!removed);
@@ -384,10 +384,10 @@ fn an_import_outlasts_edits_and_a_visit_to_another_track_but_not_its_instrument(
         session.redo(session.stamp()).unwrap();
         session.undo(session.stamp()).unwrap();
         for _ in 0..2 {
-            card = frame(&ctx, &mut devices, &session, track, 360.0, vec![], vec![]).0;
+            card = frame(&ctx, &mut devices, &session, track, 280.0, vec![], vec![]).0;
         }
         if plot_rects(&card).is_empty() {
-            card = open(&ctx, &mut devices, &session, track, 360.0);
+            card = open(&ctx, &mut devices, &session, track, 280.0);
         }
     }
 }
