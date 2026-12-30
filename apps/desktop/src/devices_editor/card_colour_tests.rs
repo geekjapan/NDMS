@@ -191,9 +191,9 @@ fn foreign(ctx: &Context, given: &[Color32]) -> BTreeMap<&'static str, Vec<Strin
             .filter(|color| {
                 let wash =
                     |ink: &Color32| near(*color, ink.to_opaque().gamma_multiply_u8(color.a()));
-                !given.iter().any(wash)
-                    && !inks.iter().any(wash)
-                    && !(slug == "color" && wash(&tuned))
+                !(given.iter().any(wash)
+                    || inks.iter().any(wash)
+                    || (slug == "color" && wash(&tuned)))
             })
             .map(|color| format!("{color:?}"))
             .collect();
