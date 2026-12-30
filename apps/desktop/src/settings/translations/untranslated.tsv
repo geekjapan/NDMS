@@ -1,3 +1,59 @@
+name	All layers	StrataDeviceBody.cs:529
+name	Analyzer	LensDeviceBody.cs:75
+name	Balls	PendulumInstrumentCard.cs:56
+name	Below off	PrismViews.cs:392
+name	CC64	MosaicInstrumentCard.cs:984
+name	Detune	ChorusDeviceBody.cs:229
+name	EQ	Eq3DeviceBody.cs:41
+name	FX	KeysInstrumentCard.cs:61
+name	Fed by convolution	ChamberDeviceBody.cs:504
+name	Filter 2	VoltInstrumentCard.cs:83
+name	Gain match	UtilityDeviceBody.cs:420
+name	Groove	ArpMidiBody.cs:191
+name	Images	CrushViews.cs:273
+name	Key silent	CompressorDeviceBody.cs:469
+name	Key trk	OperatorInstrumentCard.cs:414
+name	Keytrack	MosaicInstrumentCard.cs:639
+name	LFO · Delay	ConsortInstrumentCard.cs:912
+name	Lower	TwinInstrumentCard.cs:94
+name	Macros	RackCard.cs:135
+name	Mallet	PhysicalInstrumentCard.cs:218
+name	Map	ShutterDeviceBody.cs:570
+name	Match	ValveDeviceBody.cs:47
+name	Matrix	TwinInstrumentCard.cs:82
+name	Motion	CompressorDeviceBody.cs:481
+name	Noise	VocoderDeviceBody.cs:162
+name	Noise gate	ValveDeviceBody.cs:236
+name	Note map	ScaleMidiBody.cs:224
+name	OVERSAMPLE	ForgeDeviceBody.cs:341
+name	Osc	TwinInstrumentCard.cs:82
+name	Osc · Mix	ConsortInstrumentCard.cs:912
+name	Oscillators	PentadInstrumentCard.cs:526
+name	Oversample	ForgeDeviceBody.cs:341
+name	PW	VoltInstrumentCard.cs:409
+name	Patch bay	ConsortInstrumentCard.cs:961
+name	Perform	RhythmInstrumentCard.cs:503
+name	Plays	TwinInstrumentCard.cs:893
+name	Poly Mod	PentadInstrumentCard.cs:526
+name	Predelay	ChamberDeviceBody.cs:338
+name	Re-arm	LensDeviceBody.cs:370
+name	React	FluxInstrumentCard.cs:279
+name	Routing	OperatorAlgoViz.cs:248
+name	Sequencer	TwinInstrumentCard.cs:897
+name	Sibilant	AutoShiftDeviceBody.cs:389
+name	Signal	ShutterDeviceBody.cs:720
+name	Sound	KeysInstrumentCard.cs:61
+name	Spread by	TwinInstrumentCard.cs:1010
+name	Src → dst	ConsortViews.cs:768
+name	Stages	DeviceDisplays.Effects.cs:492
+name	Sub	AuroraInstrumentCard.cs:749
+name	Synth	RackCardView.Drum.cs:613
+name	Tie	ConsortInstrumentCard.cs:597
+name	Transfer curve	VintageViews.cs:150
+name	Upper	TwinInstrumentCard.cs:94
+name	Wavetable	AuroraInstrumentCard.cs:57
+name	Zone	MosaicInstrumentCard.cs:508
+name	root off	ChordMidiBody.cs:262
 open	+ Command…
 open	+ Group
 open	+ Row
@@ -1182,7 +1238,6 @@ raw	All 12 cable slots are in use
 raw	All MIDI channels
 raw	All files
 raw	All inputs
-raw	All layers
 raw	All types
 raw	All types ({})
 raw	Allow
@@ -1204,7 +1259,6 @@ raw	Amount +{:.1} dB
 raw	Amount {:.0}% · {:.2}–{:.2} ms · ±{max_cents:.1} ct
 raw	Analog delay · BBD
 raw	Analyze
-raw	Analyzer
 raw	Another plug-in editor is open.
 raw	Apple Lowpass was not found.
 raw	Applied {db:+.1} dB
@@ -1243,7 +1297,6 @@ raw	Balance C
 raw	Balance {side} {:.0} %
 raw	Ball count · {count}
 raw	Ball {} · {} · {:+.0}% rate · {:.0}% phase · {}
-raw	Balls
 raw	Band input
 raw	Band labels
 raw	Bar {:.0} · beat {:.1}
@@ -1251,7 +1304,6 @@ raw	Bar {:.0} · {:.0} notes · {:.0} changed · {:.0} dropped
 raw	Bark H2 {bark:.0} dB
 raw	Basic Pitch converts the selected audio into editable MIDI notes.
 raw	Beat {beat:.3} · {value:.3}
-raw	Below off
 raw	Below {:.1} dB
 raw	Bend
 raw	Bend range (±st)
@@ -1260,7 +1312,6 @@ raw	Bypass band
 raw	Bypass {name}
 raw	Bypassed
 raw	CARGO_PKG_VERSION
-raw	CC64
 raw	CV {value:+.3}
 raw	Cabinet off
 raw	Call nota.create_multisample with folder \'published-samples\'.
@@ -1373,7 +1424,6 @@ raw	Description
 raw	Destructive operations in this run: {}
 raw	Detected
 raw	Detecting…
-raw	Detune
 raw	Device dropouts: {} frames
 raw	Device dropouts: {} frames    ·    Audio queue: {} lost frames    ·    MIDI queue: {} lost events
 raw	Dice
@@ -1417,7 +1467,6 @@ raw	Duo {count}/2
 raw	Duplicate
 raw	Duplicate linked
 raw	Duplicate with content
-raw	EQ
 raw	EQ at {} · Click to move
 raw	EXT · VCA feedback
 raw	EXT · patched
@@ -1448,20 +1497,17 @@ raw	Export WAV
 raw	Expression pad. X {x:.2}, Y {y:.2}, Z {z:.2}
 raw	External
 raw	FFT {:.0} · {:.2} ms · {:.2} Hz/bin
-raw	FX
 raw	Factory
 raw	Factory presets
 raw	Fade (ms)
 raw	Fader pickup
 raw	Failed block {id}
 raw	Fast
-raw	Fed by convolution
 raw	Feedback also sends the setup messages of {}.
 raw	Feedback {:+.0}%
 raw	Feedback {:.0}%
 raw	Fetch Nota plug-ins
 raw	Filter 1
-raw	Filter 2
 raw	Filter cuts the images
 raw	Filter off
 raw	Find similar samples
@@ -1490,7 +1536,6 @@ raw	Full card
 raw	GR peak {} dB
 raw	GR {} · S {}
 raw	GR {} · peak {}
-raw	Gain match
 raw	Gain {:+.1} dB
 raw	Gain {db:+.1} dB
 raw	Gain {gain:.1}
@@ -1502,7 +1547,6 @@ raw	GitHub · @{}
 raw	Glide
 raw	Grant a Mosaic instrument
 raw	Grid accent at subdivision {}
-raw	Groove
 raw	Group routing
 raw	Group {group} · Take {}
 raw	Group · {label}
@@ -1527,7 +1571,6 @@ raw	Host requests completed. Undo applies separately to project edits.
 raw	Host time {}
 raw	IR waveform unavailable
 raw	IR {:.3} s
-raw	Images
 raw	Images above {:.0} Hz {}
 raw	Import a Mosaic instrument
 raw	Imported zones: {zones}
@@ -1565,20 +1608,16 @@ raw	Keep candidate audio for reviewed MCP loading before comparing samples.
 raw	Keep zones and save the SF2 path and WAV copies in this project.
 raw	Key audible · program muted
 raw	Key in
-raw	Key silent
 raw	Key source
-raw	Key trk
 raw	Key {db:.1} dBFS · Gain {delta:+.1} dB
 raw	Key {} dB{peak} · {rate:.1} triggers / bar
 raw	Keyboard layout · {corrected}
 raw	Keys {keys} · Vel {low}–{high}
 raw	Keyswitch {} · velocity {velocity}
-raw	Keytrack
 raw	Kill {name}
 raw	L {left:.0} · R {right:.0} ms
 raw	LFO 1
 raw	LFO 2
-raw	LFO · Delay
 raw	LP
 raw	LP · BP · HP · Notch
 raw	LRA {} · PLR {plr}
@@ -1646,7 +1685,6 @@ raw	Low / high
 raw	Low cut {low_label} · High cut {high_label}
 raw	Low cut {low_label} · High cut {}
 raw	Low {:.0} Hz
-raw	Lower
 raw	MCP install request
 raw	MCP removal request
 raw	MIDI Learn
@@ -1670,9 +1708,6 @@ raw	MPE
 raw	Macro level
 raw	Macro {}
 raw	Macro {} · {} mappings
-raw	Macros
-raw	Mallet
-raw	Map
 raw	Map selector to macro
 raw	Map the samples of this folder by their names
 raw	Mapping Macro {}
@@ -1684,9 +1719,7 @@ raw	Master bias %
 raw	Master tone %
 raw	Master width %
 raw	Master · Audio Effects
-raw	Match
 raw	Match input · Target {target:.1} {unit}
-raw	Matrix
 raw	Max GR {}
 raw	Max ±{max:.1} dB
 raw	Medium
@@ -1719,7 +1752,6 @@ raw	Morph {:.0}%
 raw	Mosaic Packs · {}
 raw	Mosaic · {}
 raw	Most recent sounding voices · {}
-raw	Motion
 raw	Move a Remote knob, XY or tilt axis, or a MIDI control.
 raw	Move a control or press a button.
 raw	Move a controller or press a button.
@@ -1769,19 +1801,15 @@ raw	No sample
 raw	No sample is bound.
 raw	No source assigned
 raw	No target
-raw	Noise
-raw	Noise gate
 raw	None
 raw	Not available for this computer ({count})
 raw	Nota mutes groups and members in separate passes. Both can be silent.
 raw	Nota はグループとメンバーを交互にミュートするため、両方とも無音になることがあります。
-raw	Note map
 raw	Note: {note}
 raw	Nothing to map.
 raw	Now ±{:.0} ¢ · {band} · {hiss}
 raw	Nyquist {nyquist:.0} Hz
 raw	Nyquist {nyquist:.0} Hz · filter above
-raw	OVERSAMPLE
 raw	Off
 raw	Offer {}
 raw	Offset pan
@@ -1798,15 +1826,12 @@ raw	Open version {version_id} in a new project copy?
 raw	Open version {version_id}. Undo history will start fresh.
 raw	Opening isolated editor…
 raw	Original assignment: {}
-raw	Osc
 raw	Osc {}
-raw	Osc · Mix
 raw	Oscillator 1
 raw	Oscillator 2
 raw	Oscillator and sub level together
 raw	Oscillator {n}
 raw	Oscillator {}
-raw	Oscillators
 raw	Out +
 raw	Out {}
 raw	Output
@@ -1819,9 +1844,7 @@ raw	Outputs
 raw	Over ceiling {:.1}% · last 4 s
 raw	Overdub
 raw	Override
-raw	Oversample
 raw	Overview
-raw	PW
 raw	Packs
 raw	Page {} / {pages} · Beat {}
 raw	Paint step
@@ -1830,7 +1853,6 @@ raw	Para {count}/4
 raw	Parallel
 raw	Parameters {first}–{last}
 raw	Pass input through
-raw	Patch bay
 raw	Patch from
 raw	Patch to
 raw	Pattern · played notes
@@ -1842,7 +1864,6 @@ raw	Peak {peak:.1} dBFS
 raw	Pedal
 raw	Pedal ↓
 raw	Per key
-raw	Perform
 raw	Phase (rad)
 raw	Physical inputs · {channels}
 raw	Piano roll
@@ -1862,7 +1883,6 @@ raw	Play a key
 raw	Play the computer keyboard to record on armed MIDI tracks with All inputs and channel 1 enabled. See Settings for the note keys.
 raw	Playback request accepted.
 raw	Playing {}
-raw	Plays
 raw	Plug-in cannot play this automation
 raw	Plug-in couldn\'t load.
 raw	Plug-in is busy. Try again.
@@ -1870,7 +1890,6 @@ raw	Plug-in isn\'t responding.
 raw	Plug-in unavailable. Saved state is retained.
 raw	Plug-ins
 raw	Poly
-raw	Poly Mod
 raw	Poly {count}/16
 raw	Polyphony
 raw	Port
@@ -1879,7 +1898,6 @@ raw	Post filter {filter:.0} Hz
 raw	Pre
 raw	Pre {} · RT60 {}
 raw	Preamp harmonic and folding estimate · 2.5 kHz alias probe
-raw	Predelay
 raw	Preparing Rhythm preview…
 raw	Preparing recording…
 raw	Preparing the armed track…
@@ -1911,9 +1929,7 @@ raw	Range {lo:.0}–{hi:.0} Hz
 raw	Range · Keep each gain in dB, limited to the new range
 raw	Rate (Hz)
 raw	Rate · {:.2} BPM
-raw	Re-arm
 raw	Re-roll
-raw	React
 raw	Read
 raw	Read and clear virtual test port feedback
 raw	Read only
@@ -2036,7 +2052,6 @@ raw	Revoke processing approval
 raw	Rhythm
 raw	Right
 raw	Ring time · {time}
-raw	Routing
 raw	Routing · {description}
 raw	Row name · {}
 raw	Running in sandbox…
@@ -2082,7 +2097,6 @@ raw	Send shares this message with {}
 raw	Send the selected model name to Ollama for its details.
 raw	Sends for {}
 raw	Separate stems
-raw	Sequencer
 raw	Series
 raw	Server running
 raw	Server stopped
@@ -2106,12 +2120,10 @@ raw	Show or hide · {label}
 raw	Show problem in {id}
 raw	Show {name} even when the Mixer is short
 raw	Show {} recording in piano roll
-raw	Sibilant
 raw	Side panel
 raw	Side {label} · {} / {SLOTS} routes
 raw	Sidechain collision
 raw	Sidechain source
-raw	Signal
 raw	Skip
 raw	Skipped {} armed tracks unavailable on this device.
 raw	Skipped {} armed tracks with switched-off inputs.
@@ -2124,15 +2136,11 @@ raw	Solo {}
 raw	Some saved channels are unavailable. Main · {main}    Cue · {cue}
 raw	Someone who can observe or interfere with this network can read pairing codes, session tokens, project data and control messages. Start only on a network you trust. Control approval permits transport and editing actions.
 raw	Song · {source} → {title}
-raw	Sound
 raw	Source digest: {}
 raw	Source: {}
 raw	Speed
 raw	Split key
-raw	Spread by
-raw	Src → dst
 raw	Stage {}
-raw	Stages
 raw	Star this version
 raw	Start at beat {} · {} beats
 raw	Start playback with Strata enabled
@@ -2152,14 +2160,12 @@ raw	Stopping…
 raw	Straight
 raw	Strength %
 raw	Structure
-raw	Sub
 raw	Suggested file · {}.{}
 raw	Sum bus {label}
 raw	Sum {db:.1} dB
 raw	Sum −∞ dB
 raw	Sustain pedal
 raw	Sym {:+.0}% · Dist {:.0}%
-raw	Synth
 raw	THD {:.1}%
 raw	THD {:.1}% · aliasing {alias:.0} dBc
 raw	THD+N {:.1}%
@@ -2182,13 +2188,11 @@ raw	The primary input skipped {} armed audio tracks.
 raw	The project changed during editing. Copy the draft before reopening the source.
 raw	There are no audio files here. Use WAV, AIFF, FLAC or MP3 samples.
 raw	This plug-in does not match the selected device type.
-raw	Tie
 raw	Tilt
 raw	Toggle repeat
 raw	Track {} · Send {} · {value:.2}
 raw	Track {} · device {}. This replaces its saved settings. You can undo the change.
 raw	Transcribe to MIDI
-raw	Transfer curve
 raw	Transfer curve · heard at Mix and Output
 raw	Transfer unavailable
 raw	Transient activity unavailable
@@ -2214,7 +2218,6 @@ raw	Update annotation for {version_id}.
 raw	Update available
 raw	Update version {}?
 raw	Update {} from {}
-raw	Upper
 raw	Use independently published values from the trusted provider. Each decoder must be a standalone ONNX file, up to {limit} MiB.
 raw	Use notes from the selected sidechain track
 raw	Use this collection for the next script run
@@ -2249,7 +2252,6 @@ raw	Warp mode
 raw	Warp waveform
 raw	Waveform unavailable
 raw	Waveform unavailable · {error}
-raw	Wavetable
 raw	Wear {:.0}% · {loudest}
 raw	Wet {:.1} dB
 raw	Wheel → Cutoff
@@ -2268,7 +2270,6 @@ raw	X-fade {:.0}%
 raw	Xf vel {}
 raw	Zero
 raw	Zero every modulation route
-raw	Zone
 raw	aarch64
 raw	all matching Custom DSP in the open project.
 raw	bar
@@ -2309,7 +2310,6 @@ raw	outpan
 raw	output
 raw	pan
 raw	preview
-raw	root off
 raw	sample-keys
 raw	samples
 raw	st
