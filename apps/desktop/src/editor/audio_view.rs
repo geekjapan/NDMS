@@ -765,7 +765,7 @@ pub(crate) fn adsr_interaction(
     result.hot = pointer.and_then(|pos| frame.hit(pos, a, alt, double));
     if let Some(hot) = result
         .hot
-        .filter(|hot| double && !(alt && !matches!(hot, Handle::Bend(_))))
+        .filter(|hot| double && (!alt || matches!(hot, Handle::Bend(_))))
     {
         let next = hot.reset(a);
         result.preview = next;

@@ -763,14 +763,12 @@ fn f2062_picking_an_output_switches_to_it_with_its_own_pairs() {
         !format!("{:?}", locked.platform_output.accesskit_update).contains("\"Wide\""),
         "a take keeps its device"
     );
-    let pick = |frame: &mut dyn FnMut(
+    type FrameFn<'a> = &'a mut dyn FnMut(
         &mut Devices,
         Vec<egui::Event>,
         bool,
-    ) -> (egui::FullOutput, Option<Action>),
-                devices: &mut Devices,
-                from: &str,
-                to: &str| {
+    ) -> (egui::FullOutput, Option<Action>);
+    let pick = |frame: FrameFn<'_>, devices: &mut Devices, from: &str, to: &str| {
         let (view, _) = frame(devices, vec![], false);
         let (menu, _) = frame(devices, click_label(&view, from), false);
         let action = frame(devices, click_label(&menu, to), false).1;

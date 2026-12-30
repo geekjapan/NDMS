@@ -60,7 +60,8 @@ impl Harness {
     fn heading(&mut self, track: &str) {
         let frame = self.frame(vec![]);
         let row = bounds(control(&frame, track).1);
-        self.press_at(pos2(row.left() + 55., row.top() + 23.));
+        // Click the track number, left of the name box that double-click renames.
+        self.press_at(pos2(row.left() + 12., row.top() + 23.));
     }
 
     fn shows(&mut self, text: &str) -> bool {

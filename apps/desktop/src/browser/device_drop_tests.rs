@@ -43,6 +43,28 @@ fn bounds(output: &egui::FullOutput, label: &str) -> Rect {
     )
 }
 
+/// The Arrangement's clickable Master track header, skipping the top transport bar's Master label
+/// (which fits at 1200 px once the fader has Nota's 120 px bar, MainWindow.axaml 435).
+fn master_header(output: &egui::FullOutput) -> Pos2 {
+    let bounds = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter(|(_, node)| {
+            node.label() == Some("Master") && node.supports_action(accesskit::Action::Click)
+        })
+        .filter_map(|(_, node)| node.bounds())
+        .find(|bounds| bounds.x1 > bounds.x0 && bounds.y1 > bounds.y0)
+        .expect("missing clickable Master track header");
+    Pos2::new(
+        bounds.x0.midpoint(bounds.x1) as f32,
+        bounds.y0.midpoint(bounds.y1) as f32,
+    )
+}
+
 fn search(ctx: &Context, app: &mut Desktop, query: &str) -> egui::FullOutput {
     let frame = desktop_draw(ctx, app, Vec::new());
     let field = text_position(&frame, "Search devices").unwrap();
@@ -389,7 +411,7 @@ fn f1799_master_accepts_a_bypassed_catalog_effect_and_retains_existing_devices()
     }];
     let frame = search(&ctx, &mut app, "Fixture");
     let before = session(&app).document().manifest().clone();
-    let master = text_position(&frame, "Master").unwrap();
+    let master = master_header(&frame);
     drop(
         &ctx,
         &mut app,
@@ -524,7 +546,7 @@ fn f1799_factory_preset_drops_on_return_and_master_with_one_undo_each() {
     assert_eq!(session(&app).document().manifest(), &before);
 
     let frame = desktop_draw(&ctx, &mut app, Vec::new());
-    let master = text_position(&frame, "Master").unwrap();
+    let master = master_header(&frame);
     drop(
         &ctx,
         &mut app,
@@ -1196,7 +1218,7 @@ fn f0463_master_headers_move_copy_reorder_and_restore_master_in_the_dock() {
         .device_id(source, DeviceKind::Audio, 1)
         .unwrap();
     let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
-    let master = text_position(&frame, "Master").unwrap();
+    let master = master_header(&frame);
     transfer_drag(
         &ctx,
         &mut app,
@@ -1253,7 +1275,7 @@ fn f0463_master_headers_move_copy_reorder_and_restore_master_in_the_dock() {
         &ctx,
         &mut app,
         text_position(&frame, "Delay").unwrap(),
-        text_position(&frame, "Master").unwrap(),
+        master_header(&frame),
         true,
     );
     assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
@@ -1317,7 +1339,7 @@ fn f0463_browser_master_drop_still_selects_master_and_reopens_its_headers_in_ins
         &ctx,
         &mut app,
         text_position(&frame, "Master Tilt").unwrap(),
-        text_position(&frame, "Master").unwrap(),
+        master_header(&frame),
     );
     assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
     assert_eq!(
@@ -1334,7 +1356,7 @@ fn f0463_browser_master_drop_still_selects_master_and_reopens_its_headers_in_ins
         app.workspace.as_ref().unwrap().selected_track(),
         Some(track)
     );
-    let master = text_position(&frame, "Master").unwrap();
+    let master = master_header(&frame);
     desktop_draw(&ctx, &mut app, pointer(master, PRIMARY, true));
     desktop_draw(&ctx, &mut app, pointer(master, PRIMARY, false));
     let frame = desktop_draw(&ctx, &mut app, vec![]);
@@ -2079,7 +2101,7 @@ fn preset_drop_desktop(
 fn drop_preset(ctx: &Context, app: &mut Desktop, name: &str, lane: &str) {
     let frame = desktop_draw(ctx, app, Vec::new());
     let target = if lane == "Master" {
-        text_position(&frame, "Master").unwrap()
+        master_header(&frame)
     } else {
         bounds(&frame, &format!("{lane} arrangement lane")).center()
     };

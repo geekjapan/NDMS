@@ -992,7 +992,7 @@ mod tests {
     fn f2062_asio_pairs_start_on_an_odd_output() {
         let labels = |outputs: &[bool], other| {
             asio_choices(outputs, other)
-                .map(|pair| channel_label(pair))
+                .map(channel_label)
                 .collect::<Vec<_>>()
         };
         assert_eq!(labels(&[true; 4], None), ["1/2", "3/4"]);
