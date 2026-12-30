@@ -12,7 +12,7 @@ use crate::arrangement::Arrangement;
 use crate::project_view::{ProjectView, RETURN_BUSES, RETURN_TRACK_TYPE, Track};
 use crate::{
     ScriptError,
-    wire::{Edit, MAX_EDITS},
+    wire::{Edit, MAX_BATCH_ITEMS},
 };
 
 pub(crate) enum TrackOrder {
@@ -39,7 +39,7 @@ impl TrackOrder {
         members: &[u32],
         group: u32,
     ) -> Result<(), &'static str> {
-        if members.is_empty() || members.len() > MAX_EDITS {
+        if members.is_empty() || members.len() > MAX_BATCH_ITEMS {
             return Err("invalid group member count");
         }
         let positions: BTreeMap<_, _> = project

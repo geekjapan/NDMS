@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::{collections::BTreeSet, fs::File, io, sync::Arc};
 
 use ndms_media::Audio;
+use ndms_project::PreparedAudio;
 use ndms_session::{
     EditPreview, PreparedFactoryMosaicPreset, PreparedMosaicProgram, ProjectSession, Stamp, TrackId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{HostAction, HostRequest, HostRequestError, protocol, tools};
+use crate::{HostAction, HostRequest, HostRequestError, SfzSamples, protocol, tools};
 
 pub(crate) mod mapping;
 mod sheet;
@@ -20,6 +20,8 @@ pub use sheet::{
     MultisampleOptions, MultisampleSheet, NoteOrigin, SheetFile, SheetInstrument,
     multisample_note_name, multisample_pitch, multisample_pitches_wanted, multisample_title,
 };
+
+const MOSAIC: i32 = 17;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MultisampleRequest {
@@ -38,6 +40,25 @@ pub struct MultisampleSource {
     pub name: String,
     pub audio: Arc<Audio>,
     pub channels: u16,
+}
+
+/// A file of a shared folder. It is opened only when the mapping or the instrument needs it.
+pub struct MultisampleFile {
+    pub reference: String,
+    pub name: String,
+    pub open: Box<dyn Fn() -> io::Result<File> + Send>,
+}
+
+impl MultisampleFile {
+    fn decode(&self, max_frames: usize) -> Option<MultisampleSource> {
+        let (audio, channels) = ndms_import::decode_import((self.open)().ok()?, max_frames).ok()?;
+        Some(MultisampleSource {
+            reference: self.reference.clone(),
+            name: self.name.clone(),
+            audio: Arc::new(audio),
+            channels,
+        })
+    }
 }
 
 pub struct GeneratedMultisamplePreset {
@@ -60,16 +81,17 @@ pub struct PreparedMultisample {
 
 pub(crate) fn parse(
     args: &Value,
-    approved: &BTreeMap<String, String>,
+    members: impl FnOnce(&str) -> Result<Vec<String>, String>,
     allow_save: bool,
 ) -> Result<MultisampleRequest, String> {
-    if args["folder"] != "published-samples" || approved.is_empty() {
-        return Err(
-            "Use the published-samples collection explicitly shared by the project owner".into(),
-        );
+    let references = members(args["folder"].as_str().unwrap_or_default())?;
+    if references.len() > MAX_MULTISAMPLE_SOURCES {
+        return Err(format!(
+            "A multisample folder can hold at most {MAX_MULTISAMPLE_SOURCES} files"
+        ));
     }
     let mut request = parse_options(args, allow_save)?;
-    request.references = approved.keys().cloned().collect();
+    request.references = references;
     Ok(request)
 }
 
@@ -77,25 +99,8 @@ fn parse_options(args: &Value, allow_save: bool) -> Result<MultisampleRequest, S
     let dry_run = args["dryRun"].as_bool().unwrap_or(true);
     let save_presets = !dry_run && args["savePresets"] == true;
     if save_presets && !allow_save {
-        if cfg!(windows) {
-            return Err("Saving Mosaic presets from multisamples is unsupported on Windows".into());
-        }
         return Err("Mosaic preset saving requires the owner to share the selected Samples and Mosaic Packs folders".into());
     }
-    let instrument = args["instrument"]
-        .as_str()
-        .map(|value| {
-            if value.is_empty()
-                || value.len() > 255
-                || value.contains(['/', '\\'])
-                || value.chars().any(char::is_control)
-            {
-                Err("Invalid Mosaic instrument name")
-            } else {
-                Ok(value.to_owned())
-            }
-        })
-        .transpose()?;
     let track =
         if args["trackId"].is_null() || args["trackId"].as_i64().is_some_and(|value| value <= 0) {
             None
@@ -104,38 +109,42 @@ fn parse_options(args: &Value, allow_save: bool) -> Result<MultisampleRequest, S
         };
     let octave = args["octave"]
         .as_str()
-        .map(|value| match value.trim().to_ascii_uppercase().as_str() {
-            "C3" => Ok(12),
-            "C4" => Ok(0),
-            _ => Err("Specify C3 or C4 for octave"),
-        })
-        .transpose()?;
+        .map(|value| 12 * i16::from(value.trim().eq_ignore_ascii_case("C3")));
     let edge = args["edgeStretch"].as_i64().unwrap_or(12).clamp(0, 48) as i16;
     Ok(MultisampleRequest {
         references: Vec::new(),
         dry_run,
         save_presets,
         track,
-        instrument,
+        instrument: args["instrument"].as_str().map(str::to_owned),
         octave,
         edge,
     })
 }
 
+/// `CreateMultisample` in MosaicTools.cs:271-315.
 impl MultisampleRequest {
+    /// The Mosaic track that the instrument replaces. Any other track gets a new one instead.
+    pub fn target(&self, session: &ProjectSession) -> Option<TrackId> {
+        self.track.filter(|&track| {
+            session.track_index(track).is_some_and(|index| {
+                let instrument = &session.document().manifest()["tracks"][index]["instrument"];
+                instrument["kind"] == MOSAIC
+                    && instrument["pluginId"].as_str().is_none_or(str::is_empty)
+            })
+        })
+    }
+
+    /// The named instrument, or the first one. `None` when no file could be mapped.
     fn instrument<'a, 'b>(
         &self,
         proposal: &'a mapping::Proposal<'b>,
-    ) -> Result<&'a mapping::Instrument<'b>, &'static str> {
-        if let Some(name) = &self.instrument {
-            proposal
-                .instruments
-                .iter()
-                .find(|entry| entry.name.eq_ignore_ascii_case(name))
-        } else {
-            proposal.instruments.first()
-        }
-        .ok_or("The selected multisample instrument was not found")
+    ) -> Option<&'a mapping::Instrument<'b>> {
+        let mut instruments = proposal.instruments.iter();
+        self.instrument
+            .as_ref()
+            .and_then(|name| instruments.clone().find(|entry| entry.name == *name))
+            .or_else(|| instruments.next())
     }
 
     fn presets(
@@ -143,21 +152,32 @@ impl MultisampleRequest {
         proposal: &mapping::Proposal<'_>,
         sources: &[MultisampleSource],
     ) -> Vec<GeneratedMultisamplePreset> {
+        self.presets_with::<std::convert::Infallible>(proposal, |index| Ok(sources[index].clone()))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    fn presets_with<E>(
+        &self,
+        proposal: &mapping::Proposal<'_>,
+        mut source: impl FnMut(usize) -> Result<MultisampleSource, E>,
+    ) -> Result<Vec<GeneratedMultisamplePreset>, E> {
         if !self.save_presets {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         proposal
             .instruments
             .iter()
             .filter_map(|instrument| {
                 let (program, samples) = instrument.program("published-samples");
-                (!samples.is_empty()).then(|| GeneratedMultisamplePreset {
-                    name: instrument.name.clone(),
-                    program,
-                    samples: samples
-                        .into_iter()
-                        .map(|index| sources[index].clone())
-                        .collect(),
+                (!samples.is_empty()).then(|| {
+                    Ok(GeneratedMultisamplePreset {
+                        name: instrument.name.clone(),
+                        program,
+                        samples: samples
+                            .into_iter()
+                            .map(&mut source)
+                            .collect::<Result<_, _>>()?,
+                    })
                 })
             })
             .collect()
@@ -178,6 +198,9 @@ impl mapping::Proposal<'_> {
 
 /// Samples a script may map from one reviewed collection.
 pub const MAX_SCRIPT_MULTISAMPLE_SOURCES: usize = 32;
+/// Decoded audio that the presets of one folder may copy into the library.
+const MAX_PRESET_FRAMES: usize = 32 * 1024 * 1024;
+const CHANGED: &str = "A sample of the shared folder changed or could not be decoded";
 /// Files one Mosaic program can hold.
 pub const MAX_MULTISAMPLE_SOURCES: usize = 4096;
 
@@ -242,7 +265,7 @@ impl ScriptMultisampleCatalog {
         if args["folder"] != "published-samples" {
             return Err("Use the published-samples collection selected for this run".into());
         }
-        parse_options(&args, cfg!(unix) && self.preset_collection.is_some())
+        parse_options(&args, self.preset_collection.is_some())
     }
 
     fn map(&self, action: &MultisampleRequest) -> mapping::Proposal<'_> {
@@ -280,14 +303,15 @@ impl ScriptMultisampleCatalog {
     pub fn project(&self, args: Value) -> Result<(Value, Option<String>), String> {
         let action = self.options(args)?;
         let proposal = self.map(&action);
-        let program = if action.dry_run {
-            None
-        } else {
-            let (program, samples) = action.instrument(&proposal)?.program("published-samples");
+        let instrument = action.instrument(&proposal).filter(|_| !action.dry_run);
+        let program = if let Some(instrument) = instrument {
+            let (program, samples) = instrument.program("published-samples");
             if samples.is_empty() {
                 return Err("The selected instrument has no mapped samples".into());
             }
             Some(program)
+        } else {
+            None
         };
         Ok((self.report(&action, &proposal), program))
     }
@@ -317,7 +341,10 @@ impl ScriptMultisampleCatalog {
             return Err("The reviewed collection or apply request changed".into());
         }
         let proposal = self.map(&action);
-        let (program, assets) = action.instrument(&proposal)?.build(sources, cancelled)?;
+        let instrument = action
+            .instrument(&proposal)
+            .ok_or("The reviewed collection has no mapped instrument")?;
+        let (program, assets) = instrument.build(sources, cancelled)?;
         let prepared = PreparedFactoryMosaicPreset::from_import(program, assets, Vec::new())
             .map_err(tools::session_error)?;
         Ok((
@@ -364,7 +391,7 @@ impl HostRequest {
         let target = if action.dry_run {
             None
         } else {
-            match session.prepare_mosaic_program(self.stamp, action.track) {
+            match session.prepare_mosaic_program(self.stamp, action.target(session)) {
                 Ok(target) => Some(target),
                 Err(_) => {
                     self.finish(Err(HostRequestError::Failed), session.stamp());
@@ -384,6 +411,86 @@ impl MultisampleWork {
         self,
         sources: Vec<MultisampleSource>,
     ) -> Result<PreparedMultisample, HostRequestError> {
+        self.finish(
+            sources
+                .iter()
+                .map(|source| (&source.reference, &source.name)),
+            |action, target, cancelled| {
+                let proposal = mapping::map(&sources, action.octave, action.edge);
+                let edit = target
+                    .zip(action.instrument(&proposal))
+                    .map(|(target, instrument)| {
+                        let (program, assets) = instrument.build(&sources, cancelled)?;
+                        target
+                            .prepare(&instrument.name, &program, assets, &[])
+                            .map_err(tools::session_error)
+                    })
+                    .transpose()?;
+                let presets = action.presets(&proposal, &sources);
+                Ok(Mapped::new(&proposal, edit, presets))
+            },
+        )
+    }
+
+    /// Map the files of a shared folder. Only the files that the pitch detector or the chosen
+    /// instrument needs are read, and the instrument keeps private WAV copies instead of memory.
+    pub fn prepare_files(
+        self,
+        files: Vec<MultisampleFile>,
+    ) -> Result<PreparedMultisample, HostRequestError> {
+        self.finish(
+            files.iter().map(|file| (&file.reference, &file.name)),
+            |action, target, cancelled| {
+                let pitch = |index: usize| {
+                    if cancelled() {
+                        return None;
+                    }
+                    let source = files[index].decode(PreparedAudio::MAX_VERIFIED_FRAMES)?;
+                    mapping::detect_pitch(&source.audio)
+                };
+                let names = files.iter().map(|file| file.name.as_str());
+                let proposal = mapping::map_estimates(names, pitch, action.octave, action.edge);
+                let edit = target
+                    .zip(action.instrument(&proposal))
+                    .map(|(target, instrument)| {
+                        if !instrument.has_samples() {
+                            return Err("The selected instrument has no mapped samples".to_owned());
+                        }
+                        let (program, sources) = instrument.program("shared-folder");
+                        let mut samples = SfzSamples::default();
+                        for index in sources {
+                            let file = (files[index].open)().map_err(|_| CHANGED)?;
+                            if !samples.add(file, cancelled)? {
+                                return Err(CHANGED.into());
+                            }
+                        }
+                        target
+                            .prepare(&instrument.name, &program, samples.into_files(), &[])
+                            .map_err(tools::session_error)
+                    })
+                    .transpose()?;
+                let mut frames = MAX_PRESET_FRAMES;
+                let presets = action.presets_with(&proposal, |index| {
+                    let source = files[index].decode(frames).ok_or(
+                        "The samples of the presets changed or exceed the decoded frame limit",
+                    )?;
+                    frames -= source.audio.frames.len();
+                    Ok::<_, String>(source)
+                })?;
+                Ok(Mapped::new(&proposal, edit, presets))
+            },
+        )
+    }
+
+    fn finish<'a>(
+        self,
+        sources: impl Iterator<Item = (&'a String, &'a String)> + Clone,
+        map: impl FnOnce(
+            &MultisampleRequest,
+            Option<PreparedMosaicProgram>,
+            &dyn Fn() -> bool,
+        ) -> Result<Mapped, String>,
+    ) -> Result<PreparedMultisample, HostRequestError> {
         let request = self.request;
         let HostAction::Multisample(action) = request.action() else {
             unreachable!()
@@ -394,35 +501,29 @@ impl MultisampleWork {
             }
             let expected: BTreeSet<_> = action.references.iter().map(String::as_str).collect();
             let given: BTreeSet<_> = sources
-                .iter()
-                .map(|source| source.reference.as_str())
+                .clone()
+                .map(|(reference, _)| reference.as_str())
                 .collect();
             if expected != given
-                || sources.len() != expected.len()
-                || sources
-                    .iter()
-                    .any(|source| !valid_source_name(&source.name))
+                || sources.clone().count() != expected.len()
+                || sources.clone().any(|(_, name)| !valid_source_name(name))
             {
                 return Err(
                     "The reviewed sample collection is incomplete or has invalid names".into(),
                 );
             }
-            let proposal = mapping::map(&sources, action.octave, action.edge);
-            let (preview, track) = if let Some(target) = self.target {
-                let instrument = action.instrument(&proposal)?;
-                let (program, assets) = instrument.build(&sources, || request.is_cancelled())?;
-                let (preview, track) = target
-                    .prepare(&instrument.name, &program, assets, &[])
-                    .map_err(tools::session_error)?;
-                (Some(preview), json!(track))
-            } else {
-                (None, json!(-1))
-            };
-            let presets = action.presets(&proposal, &sources);
-            Ok((proposal.report(track), preview, presets))
+            let mapped = map(action, self.target, &|| request.is_cancelled())?;
+            if request.is_cancelled() {
+                return Err(HostRequestError::Disconnected.message().into());
+            }
+            Ok(mapped)
         })();
         match prepared {
-            Ok((result, preview, presets)) => Ok(PreparedMultisample {
+            Ok(Mapped {
+                result,
+                preview,
+                presets,
+            }) => Ok(PreparedMultisample {
                 request,
                 result,
                 preview,
@@ -442,6 +543,27 @@ impl MultisampleWork {
                     HostRequestError::Failed
                 })
             }
+        }
+    }
+}
+
+struct Mapped {
+    result: Value,
+    preview: Option<EditPreview>,
+    presets: Vec<GeneratedMultisamplePreset>,
+}
+
+impl Mapped {
+    fn new(
+        proposal: &mapping::Proposal<'_>,
+        edit: Option<(EditPreview, ndms_session::TrackId)>,
+        presets: Vec<GeneratedMultisamplePreset>,
+    ) -> Self {
+        let (preview, track) = edit.unzip();
+        Self {
+            result: proposal.report(track.map_or(json!(-1), |track| json!(track))),
+            preview,
+            presets,
         }
     }
 }
@@ -494,8 +616,9 @@ impl PreparedMultisample {
             {
                 return Err(HostRequestError::Disconnected);
             }
-            let save =
-                matches!(&request.action, HostAction::Multisample(action) if action.save_presets);
+            // A folder without a playable file returns only the proposal.
+            let save = self.preview.is_some()
+                && matches!(&request.action, HostAction::Multisample(action) if action.save_presets);
             let files = if save {
                 if !published
                     .host

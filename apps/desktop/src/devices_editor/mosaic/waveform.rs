@@ -24,6 +24,8 @@ type Loaded = Result<Option<Sample>, String>;
 
 #[derive(Default)]
 pub(super) struct Editor {
+    /// Where the selected zone sounds in its sample, from 0 to 1.
+    pub(super) playhead: Option<f32>,
     ready: Option<(Selection, Loaded)>,
     pending: Option<Pending>,
 }
@@ -44,9 +46,111 @@ struct Sample {
     waveform: Waveform,
     markers: [f64; 4],
     loop_mode: u8,
+    /// Loop crossfade in frames.
+    crossfade: f64,
+    edges: Option<Edges>,
+}
+
+/// The markers after "Snap to zero" and "Trim silence". A marker without a frame stays.
+#[derive(Clone, Copy)]
+struct Edges {
+    snapped: [Option<u32>; 4],
+    trimmed: Option<[Option<u32>; 4]>,
+}
+
+impl Edges {
+    // MosaicWaveSection.cs 77-119. A marker at its default stays there, except for the start.
+    fn read(
+        len: usize,
+        markers: [f64; 4],
+        mut read: impl FnMut(&mut dyn FnMut(&[[f32; 2]])) -> Result<(), String>,
+    ) -> Result<Option<Self>, String> {
+        if len < 2 {
+            return Ok(None);
+        }
+        let position = |marker: f64, default| {
+            if marker < 0.0 {
+                default
+            } else {
+                (marker / len as f64).clamp(0.0, 1.0)
+            }
+        };
+        let frame = |position: f64| Some((position * len as f64).round_ties_even() as u32);
+        let start = position(markers[0], 0.0);
+        let end = position(markers[1], 1.0);
+        let window = [
+            start,
+            end,
+            position(markers[2], start),
+            position(markers[3], end),
+        ];
+        let snapped = ndms_instruments::snap_to_zero_with(len, window, &mut read)?;
+        let trimmed = ndms_instruments::trim_silence_with(len, read)?;
+        Ok(Some(Self {
+            snapped: std::array::from_fn(|i| {
+                frame(snapped[i]).filter(|&at| i == 0 || markers[i] >= 0.0 && (i == 2 || at > 0))
+            }),
+            trimmed: trimmed.map(|(start, end)| [frame(start), frame(end), None, None]),
+        }))
+    }
 }
 
 impl Editor {
+    /// The zone's loop crossfade, and the buttons that find better places for its markers.
+    pub(super) fn tools(
+        &self,
+        ui: &mut Ui,
+        selection: Selection,
+        crossfade: f32,
+        commands: &mut Vec<Command>,
+    ) {
+        let (_, target, index) = selection;
+        let edges = match &self.ready {
+            Some((key, Ok(Some(sample)))) if *key == selection => sample.edges,
+            _ => None,
+        };
+        ui.horizontal(|ui| {
+            const NAME: &str = "Loop crossfade (ms)";
+            let ms = f64::from(crossfade) * 1000.0;
+            // Short fades need the finer steps.
+            let speed = 0.25 + 5.0 * (ms / 500.0).min(1.0).sqrt();
+            if let Some(ms) = mixer::number(ui, ms, 0.0..=500.0, speed, 1, NAME) {
+                commands.push(target.command(MosaicEdit::Zone {
+                    index,
+                    changes: Some(MosaicZoneEdit {
+                        crossfade: Some(ms / 1000.0),
+                        ..Default::default()
+                    }),
+                }));
+            }
+            ui.add(egui::Label::new(NAME).truncate())
+                .on_hover_text(loc("Blends the loop's end into its start (forward loops)"));
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (name, help, frames) in [
+                (
+                    loc("Snap to zero"),
+                    loc("Move Start, End and the loop to the nearest zero crossing"),
+                    edges.map(|edges| edges.snapped),
+                ),
+                (
+                    loc("Trim silence"),
+                    loc("Move Start and End to where the sound begins and fades out (−48\u{2009}dB)"),
+                    edges.and_then(|edges| edges.trimmed),
+                ),
+            ] {
+                if ui
+                    .add_enabled(frames.is_some(), egui::Button::new(name))
+                    .on_hover_text(help)
+                    .clicked()
+                    && let Some(frames) = frames
+                {
+                    commands.push(target.command(MosaicEdit::ZoneSampleMarkers { index, frames }));
+                }
+            }
+        });
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -79,7 +183,7 @@ impl Editor {
             match result {
                 Ok(Some(sample)) => {
                     ui.push_id(selection.0.revision, |ui| {
-                        sample.show(ui, selection, commands)
+                        sample.show(ui, selection, self.playhead, commands)
                     });
                 }
                 Ok(None) => {
@@ -200,20 +304,39 @@ struct Drag {
 
 impl Sample {
     fn load(sample: MosaicZoneSample, cancelled: &AtomicBool) -> Result<Self, String> {
-        let waveform = match sample.source {
-            MosaicWaveformSource::Audio(audio) => {
-                Waveform::from_frames(audio.sample_rate, &audio.frames)
+        let markers = sample.markers;
+        let (waveform, edges) = match sample.source {
+            MosaicWaveformSource::Audio(audio) => (
+                Waveform::from_frames(audio.sample_rate, &audio.frames),
+                Edges::read(audio.frames.len(), markers, |feed| {
+                    feed(&audio.frames);
+                    Ok(())
+                })?,
+            ),
+            MosaicWaveformSource::Wav(path) => {
+                let waveform = Waveform::from_wav(&path, cancelled)?;
+                let edges = Edges::read(waveform.frames, markers, |feed| {
+                    Waveform::read_wav(&path, cancelled, feed)
+                })?;
+                (waveform, edges)
             }
-            MosaicWaveformSource::Wav(path) => Waveform::from_wav(&path, cancelled)?,
         };
         Ok(Self {
+            crossfade: f64::from(sample.crossfade) * f64::from(waveform.sample_rate),
             waveform,
-            markers: sample.markers,
+            markers,
             loop_mode: sample.loop_mode,
+            edges,
         })
     }
 
-    fn show(&self, ui: &mut Ui, (_, target, index): Selection, commands: &mut Vec<Command>) {
+    fn show(
+        &self,
+        ui: &mut Ui,
+        (_, target, index): Selection,
+        playhead: Option<f32>,
+        commands: &mut Vec<Command>,
+    ) {
         let mut edit = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(loc("Loop"));
@@ -337,6 +460,13 @@ impl Sample {
             }
             let shown = effective_markers(preview, frame_count);
             self.draw(ui, bounds, plot, shown, looping);
+            if let Some(at) = playhead {
+                ui.painter().vline(
+                    egui::lerp(plot.x_range(), at),
+                    plot.y_range(),
+                    Stroke::new(1.0, theme::color(theme::INK)),
+                );
+            }
             ui.push_id(id.with("marker-values"), |ui| {
                 for &(marker, name) in markers {
                     let limits = marker_limits(marker, initial, frame_count);
@@ -381,6 +511,15 @@ impl Sample {
                 loop_end,
                 theme::color(theme::SOLO).gamma_multiply(0.22),
             );
+            // Only a forward loop has a crossfade, of at most half its length.
+            let fade = self.crossfade.min((markers[3] - markers[2]) / 2.0);
+            if self.loop_mode == 1 && fade > 0.0 {
+                shade(
+                    x(markers[3] - fade),
+                    loop_end,
+                    theme::color(theme::SOLO).gamma_multiply(0.3),
+                );
+            }
         }
         let columns = (plot.width().ceil() as usize).clamp(1, 1200);
         for i in 0..columns {

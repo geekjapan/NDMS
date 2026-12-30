@@ -271,3 +271,104 @@ fn f2269_named_outputs_check_edit_permission_on_both_direct_and_role_routes() {
     });
     assert_eq!(settings(&session), after);
 }
+
+/// Only a rebind needs a stopped transport (MidiOutputRoles.cs:80).
+#[test]
+fn f2269_output_routes_change_while_the_song_plays_except_a_rebind() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "midiOutputRoles":[{"id":"stage","name":"Stage","outputUid":"","outputName":""}],
+            "tracks":[
+                {"type":1,"name":"Lead","instrument":{"kind":19,"externalMidi":{"channel":6}}},
+                {"type":1,"name":"Bass","instrument":{"kind":19,"externalMidi":{"channel":0,"outputUid":"host-b"}}}
+            ]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let [lead, bass] = [0, 1].map(|index| session.track_id(index).unwrap());
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("arrangement").unwrap()).unwrap();
+    let output = |uid: &str, handle, allow_edit| SelectedMidiOutput {
+        project_uid: uid.into(),
+        handle,
+        name: "Twin".into(),
+        allow_edit,
+    };
+    server.set_midi_route_view(Some(MidiRouteView {
+        generation: session.stamp().generation,
+        selected_inputs: vec![],
+        selected_outputs: vec![output("host-a", 8, true), output("host-b", 9, false)],
+        allow_input_edit: false,
+        allow_role_edit: true,
+        allow_role_delete: true,
+    }));
+    server.set_midi_output_drops([(bass, 3)].into());
+    let before = session.stamp();
+    owner(&mut server, &mut session, |client| {
+        let call = |tool, args| client.tool(tool, args, None);
+        let read = |track| result(&call("get_external_midi", json!({"trackId":track})));
+        // An External MIDI track without an output is a row, not a local instrument.
+        let routes = result(&call("get_midi_routes", json!({})));
+        assert_eq!(
+            routes[0]["destination"],
+            json!({"key":"","name":"","detail":"6","availability":"unbound"})
+        );
+        assert_eq!(routes[1]["destination"]["detail"], "keep");
+        assert_eq!(read(lead)["availability"], "none");
+        assert_eq!(read(lead)["dropped"], 0);
+        assert_eq!(read(bass)["dropped"], 3);
+
+        let rebind = json!({"role":"Stage","outputUid":"midi-output-8"});
+        assert!(throws(&call("rebind_midi_output_role", rebind)));
+        // An output without the owner's edit permission cannot be bound to a new role either.
+        for uid in ["midi-output-9", "host-a"] {
+            let role = json!({"name":"Keys","outputUid":uid});
+            assert!(throws(&call("create_midi_output_role", role)));
+        }
+        let keys = result(&call(
+            "create_midi_output_role",
+            json!({"name":"Keys","outputUid":"midi-output-8"}),
+        ));
+        let roles = result(&call("list_midi_output_roles", json!({})));
+        assert_eq!(roles[1]["id"], keys);
+        assert_eq!(roles[1]["outputUid"], "midi-output-8");
+        assert_eq!(roles[1]["availability"], "available");
+        let follow = json!({"trackId":lead,"role":"keys"});
+        result(&call("set_external_midi_role", follow));
+        assert_eq!(read(lead)["availability"], "available");
+        assert_eq!(read(lead)["channel"], "6");
+        let refused = call("delete_midi_output_role", json!({"role":"Keys"}));
+        assert!(throws(&refused) && refused.to_string().contains("Lead"));
+        result(&call(
+            "rename_midi_output_role",
+            json!({"role":keys,"name":"Pads"}),
+        ));
+        let clear = json!({"trackId":lead,"outputUid":"","channel":"2"});
+        result(&call("set_external_midi", clear));
+        assert_eq!(read(lead)["availability"], "none");
+        assert_eq!(read(lead)["channel"], "2");
+        result(&call("delete_midi_output_role", json!({"role":"Pads"})));
+    });
+    // A bound role is one undo step.
+    for _ in 0..5 {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert!(!session.can_undo());
+    assert_eq!(session.stamp().generation, before.generation);
+    assert_eq!(
+        session.document().manifest()["midiOutputRoles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    stopped(&mut server, &mut session, |client| {
+        for uid in ["midi-output-8", ""] {
+            let rebind = json!({"role":"Stage","outputUid":uid});
+            result(&client.tool("rebind_midi_output_role", rebind, None));
+        }
+        let roles = result(&client.tool("list_midi_output_roles", json!({}), None));
+        assert_eq!(roles[0]["availability"], "unbound");
+    });
+}

@@ -6,6 +6,10 @@ use ndms_engine::Renderer;
 use ndms_realtime::{AudioEndpoint, Control, GraphStamp, connect};
 use std::time::{Duration, Instant};
 
+mod keys;
+#[cfg(target_os = "linux")]
+mod plugins;
+
 struct Player {
     preview: PianoPreview,
     control: Control,
@@ -258,8 +262,126 @@ fn f1014_horizontal_point_moves_follow_the_latest_beat_and_cancel_on_return() {
     assert!(!ui.session().can_undo());
 }
 
+/// The second press of a double-click, held down.
+fn press_twice(ui: &mut Harness, from: Pos2) {
+    ui.time += 1.;
+    ui.click(from, PointerButton::Primary);
+    ui.frame(
+        vec![pointer(from, PointerButton::Primary, true, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+}
+
 #[test]
-fn f1014_stop_and_project_replacement_discard_device_edits_in_flight() {
+fn f1014_a_double_press_adds_a_point_and_keeps_hold_of_it() {
+    let (_dir, mut ui, canvas) = panel(0.);
+    let original = ui.session().document().manifest().clone();
+    let points = |ui: &Harness| {
+        ui.session().document().manifest()["tracks"][0]["automation"][0]["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["beat"].as_f64().unwrap(), p["value"].as_f64().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let (from, to) = (at(canvas, 6., 0.), at(canvas, 5., 1.));
+    for cancel in [true, false] {
+        let mut player = Player::new(ui.session(), 5.);
+        assert!(player.sample() > 0.1);
+        press_twice(&mut ui, from);
+        assert_eq!(ui.session().document().manifest(), &original);
+        ui.frame(vec![Event::PointerMoved(to)], Modifiers::NONE);
+        player.hear(&ui, true);
+        assert!(!ui.session().can_undo());
+        if cancel {
+            ui.frame(
+                vec![key(egui::Key::Escape, Modifiers::NONE)],
+                Modifiers::NONE,
+            );
+            assert!(!player.update(&ui));
+            assert!(player.sample() > 0.1);
+        }
+        release(&mut ui, to, Modifiers::NONE);
+        assert!(!player.update(&ui));
+        if cancel {
+            assert_eq!(ui.session().document().manifest(), &original);
+        }
+    }
+    assert_eq!(points(&ui), [(4., 0.), (5., 1.), (8., 0.)]);
+    let edited = ui.session().document().manifest().clone();
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &original);
+    assert!(!ui.session().can_undo());
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &edited);
+
+    // A new point stops at its neighbours.
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    press_twice(&mut ui, from);
+    let past = at(canvas, 11., 0.);
+    ui.frame(vec![Event::PointerMoved(past)], Modifiers::NONE);
+    release(&mut ui, past, Modifiers::NONE);
+    assert_eq!(points(&ui), [(4., 0.), (8., 0.), (8., 0.)]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+
+    // On a point the second press removes it, and the rest of the press does nothing.
+    press_twice(&mut ui, at(canvas, 8., 0.));
+    assert_eq!(points(&ui), [(4., 0.)]);
+    let away = at(canvas, 7., 1.);
+    ui.frame(vec![Event::PointerMoved(away)], Modifiers::NONE);
+    release(&mut ui, away, Modifiers::NONE);
+    assert_eq!(points(&ui), [(4., 0.)]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    press_twice(&mut ui, at(canvas, 8., 0.));
+    release(&mut ui, at(canvas, 8., 0.), Modifiers::NONE);
+    assert_eq!(points(&ui), [(4., 0.)]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &original);
+
+    // Two clicks far apart are two clicks.
+    ui.time += 1.;
+    ui.click(at(canvas, 2., 0.5), PointerButton::Primary);
+    ui.click(at(canvas, 6., 0.5), PointerButton::Primary);
+    assert_eq!(ui.session().document().manifest(), &original);
+}
+
+#[test]
+fn f1014_a_lane_drag_is_heard_over_a_playing_session_slot() {
+    let mut track = signal();
+    track["devices"] = json!([utility()]);
+    track["automation"] = json!([{"target":2,"deviceIndex":0,"paramIndex":7,"points":[
+        {"beat":4.,"value":0.},{"beat":64.,"value":0.}]}]);
+    track["sessionSlots"] = json!([{"scene":0,"lengthBeats":8,"loop":true,
+        "audio":{"sample":"samples/test.wav","startBeat":0,"lengthFrames":192000}}]);
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([track]);
+    manifest["session"]["launchQuant"] = json!(0.01);
+    let (_dir, mut ui, canvas) = show(manifest, "Signal automation · Invert L");
+    let mut player = Player::new(ui.session(), 1.);
+    let stamp = player.control.snapshot().stamp;
+    player.control.queue_slot(stamp, 0, 0).unwrap();
+    for _ in 0..40 {
+        player.audio.process(&mut [[0.; 2]; 128]);
+    }
+    assert!(player.control.snapshot().session_slots_active);
+    assert!(player.sample() > 0.1);
+    let (start, end) = (at(canvas, 4., 0.), at(canvas, 4., 1.));
+    press(&mut ui, start, Modifiers::NONE);
+    ui.frame(vec![Event::PointerMoved(end)], Modifiers::NONE);
+    player.hear(&ui, true);
+    assert!(player.control.snapshot().session_slots_active);
+    ui.frame(
+        vec![key(egui::Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert!(!player.update(&ui));
+    assert!(player.sample() > 0.1);
+    release(&mut ui, end, Modifiers::NONE);
+    assert!(!ui.session().can_undo());
+}
+
+#[test]
+fn f1014_stop_keeps_and_project_replacement_discards_device_edits_in_flight() {
     let (_dir, mut ui, canvas) = panel(0.);
     let mut player = Player::new(ui.session(), 5.);
     let start = at(canvas, 4., 0.);
@@ -274,7 +396,9 @@ fn f1014_stop_and_project_replacement_discard_device_edits_in_flight() {
     player.update(&ui);
     player.control.play();
     player.audio.process(&mut [[0.; 2]; 256]);
-    assert!(player.sample() > 0.1);
+    // Nota writes the held point into the engine lane (ArrangementView.Automation.cs:478-516),
+    // which it reads on every block, stopped or not (RenderMainAudio.cpp:71-74).
+    assert!(player.sample() < -0.1);
     assert!(player.update(&ui));
     let (_next_dir, next, _) = panel(0.);
     let mut next_player = Player::new(next.session(), 5.);
@@ -287,6 +411,55 @@ fn f1014_stop_and_project_replacement_discard_device_edits_in_flight() {
     assert!(next_player.sample() > 0.1);
     assert!(!next.session().can_undo());
     assert!(!ui.session().can_undo());
+}
+
+/// A control that took over stops the lane from being read, edited or not, until it is resumed
+/// (EngineAutomationWrite.cpp:174-200).
+#[test]
+fn f1028_a_control_moved_during_a_lane_drag_wins_until_the_lane_is_resumed() {
+    let (_dir, mut ui, canvas) = panel(0.);
+    let track = ui.session().track_id(0).unwrap();
+    let kind = ndms_session::DeviceKind::Audio;
+    let device = ui.session().device_id(track, kind, 0).unwrap();
+    let (start, end) = (at(canvas, 4., 0.), at(canvas, 4., 1.));
+    press(&mut ui, start, Modifiers::NONE);
+    ui.frame(vec![Event::PointerMoved(end)], Modifiers::NONE);
+    let mut player = Player::new(ui.session(), 5.);
+    player.hear(&ui, true);
+    // A MIDI controller sets the parameter while the pointer still holds the point.
+    let controller = Action::ControllerCommands(vec![ndms_session::Command::SetDeviceParameter {
+        device,
+        index: 7,
+        value: 0.,
+    }]);
+    ui.app.dispatch(controller, &ui.ctx);
+    let mut player = Player::new(ui.session(), 5.);
+    let mut stays_manual = |ui: &Harness| {
+        for _ in 0..20 {
+            assert!(!player.update(ui));
+            assert!(player.sample() > 0.1);
+        }
+    };
+    ui.frame(vec![Event::PointerMoved(end)], Modifiers::NONE);
+    stays_manual(&ui);
+    release(&mut ui, end, Modifiers::NONE);
+    // The overridden lane can still be drawn, silently.
+    press(&mut ui, start, Modifiers::NONE);
+    ui.frame(vec![Event::PointerMoved(end)], Modifiers::NONE);
+    stays_manual(&ui);
+    release(&mut ui, end, Modifiers::NONE);
+    assert_eq!(
+        ui.session().document().manifest()["tracks"][0]["automation"][0]["points"][0]["value"],
+        1.
+    );
+    assert!(Player::new(ui.session(), 5.).sample() > 0.1);
+    let stamp = ui.session().stamp();
+    let workspace = ui.app.workspace.as_mut().unwrap();
+    workspace
+        .session
+        .reenable_automation(stamp, Some(track), Some(0))
+        .unwrap();
+    assert!(Player::new(ui.session(), 5.).sample() < -0.1);
 }
 
 #[test]

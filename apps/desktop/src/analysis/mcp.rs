@@ -177,9 +177,9 @@ impl AnalysisPanel {
         let HostAction::Analysis(action) = request.action() else {
             unreachable!("only reviewed analysis runs on this worker");
         };
-        if busy
-            || request.is_cancelled()
-            || request.expected_stamp() != stamp
+        // Other edits of this project do not end the work, as in the original.
+        if request.is_cancelled()
+            || request.expected_stamp().generation != stamp.generation
             || !self.mcp_analysis_allowed(model_for(action.kind))
         {
             self.mcp.completed = None;
@@ -189,11 +189,13 @@ impl AnalysisPanel {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return false;
         }
-        if let Some(result) = self.mcp.completed.take() {
+        // A finished result waits for the end of a recording or an export.
+        if !busy && let Some(result) = self.mcp.completed.take() {
             return match result {
                 Ok(edit) => request.commit_audio_analysis(session, edit).is_ok(),
                 Err(error) => {
-                    request.finish(Err(error), stamp);
+                    // The project may have moved on since the request.
+                    request.finish_at(Err(error), stamp);
                     false
                 }
             };

@@ -103,7 +103,7 @@ fn lit_dots(output: &FullOutput, tap: Rect) -> usize {
 }
 
 #[test]
-fn f0140_tap_tempo_uses_press_time_and_keeps_the_playhead_and_undo_history() {
+fn f0140_tap_tempo_uses_press_time_and_keeps_the_playhead_time_and_undo_history() {
     let mut ui = TransportUi::new(ProjectDocument::new());
     ui.app.dispatch(Action::Seek(7.25), &ui.ctx);
     ui.app.playback.playing = true;
@@ -133,9 +133,11 @@ fn f0140_tap_tempo_uses_press_time_and_keeps_the_playhead_and_undo_history() {
         assert_eq!(ui.bpm(), 100.0);
     }
     assert!(ui.app.playback.playing);
-    assert_eq!(ui.app.playback.beat, 7.25);
+    // The playhead keeps its time, and Undo brings its beat back: reference Transport.h 47-59.
+    assert!((ui.app.playback.beat - 7.25 * 100.0 / 120.0).abs() < 1e-9);
 
     ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert!((ui.app.playback.beat - 7.25).abs() < 1e-9);
     assert_eq!(ui.bpm(), 120.0);
     assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
     ui.app.dispatch(Action::Redo, &ui.ctx);
@@ -221,6 +223,177 @@ fn f0140_tap_tempo_discards_gaps_older_than_the_last_eight() {
     assert_eq!(ui.bpm(), 123.0);
     ui.frame(5.15, vec![pointer(pos, true), pointer(pos, false)]);
     assert_eq!(ui.bpm(), 122.0);
+}
+
+#[test]
+fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":0,"armed":true,"recordInput":-1}]
+        }))
+        .unwrap();
+    let mut ui = TransportUi::new(document);
+    ui.app.recording = crate::record::RecordingState::with_recovery_root(Some(tmp.path()));
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    ui.app.playback.connect_recording_test_clock(session);
+    ui.app.dispatch(
+        Action::Recording(crate::record::RecordingAction::Start),
+        &ui.ctx,
+    );
+    assert!(ui.app.recording.capturing());
+
+    let press = |ui: &mut TransportUi, time, pos| {
+        ui.frame(time, vec![Event::PointerMoved(pos), pointer(pos, true)]);
+        ui.app.recording_tick(&ui.ctx);
+        ui.frame(time + 0.01, vec![pointer(pos, false)])
+    };
+    let chip = tap_control(&ui.frame(0.0, vec![])).1;
+    press(&mut ui, 0.1, chip.center());
+    let output = press(&mut ui, 0.6, chip.center());
+    assert_eq!(lit_dots(&output, chip), 2);
+
+    ui.width = 470.0;
+    ui.frame(0.7, vec![]);
+    let output = ui.frame(0.8, vec![]);
+    let menu = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("More transport controls"))
+        .and_then(|(_, node)| node.bounds())
+        .unwrap();
+    let menu = pos2(
+        (menu.x0 + menu.x1) as f32 / 2.0,
+        (menu.y0 + menu.y1) as f32 / 2.0,
+    );
+    press(&mut ui, 0.9, menu);
+    let entry = tap_control(&ui.frame(0.95, vec![])).1;
+    press(&mut ui, 1.0, entry.center());
+    press(&mut ui, 1.4, entry.center());
+    let output = ui.frame(1.5, vec![]);
+    assert_eq!(lit_dots(&output, tap_control(&output).1), 4);
+    assert_eq!(
+        ui.app.notice.as_ref().unwrap().message,
+        "Tap tempo · 138 BPM"
+    );
+
+    assert!(ui.app.recording.capturing());
+    // Nota EngineRecordingMidi.cpp 402-407: tapping during a running Arrangement take writes a
+    // step to the master Tempo lane rather than changing base_bpm.
+    let map = ui
+        .app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .playback_tempo()
+        .unwrap();
+    assert!(map.has_tempo_lane());
+    assert_eq!(map.clock_bpm(ui.app.playback.beat), 138.0);
+    assert_ne!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    ui.app.dispatch(Action::Stop, &ui.ctx);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while ui.app.recording.capturing() {
+        ui.app.recording_tick(&ui.ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let map = ui
+        .app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .playback_tempo()
+        .unwrap();
+    assert!(map.has_tempo_lane());
+    assert_eq!(map.clock_bpm(ui.app.playback.beat), 138.0);
+}
+
+#[test]
+fn the_tempo_field_changes_a_running_take_at_once_unless_the_take_holds_its_tempo() {
+    for held in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39,
+                "transport":{"bpm":120,"loopOn":held,"loopStart":0,"loopEnd":64},
+                "tracks":[{"type":0,"armed":true,"recordInput":-1}]
+            }))
+            .unwrap();
+        let mut ui = TransportUi::new(document);
+        ui.app.recording = crate::record::RecordingState::with_recovery_root(Some(tmp.path()));
+        let session = &ui.app.workspace.as_ref().unwrap().session;
+        ui.app.playback.connect_recording_test_clock(session);
+        ui.app.dispatch(
+            Action::Recording(crate::record::RecordingAction::Start),
+            &ui.ctx,
+        );
+        assert!(ui.app.recording.capturing());
+        // The take opens on the first callback.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while (ui.app.playback.input_clock()).is_none_or(|(_, frame)| frame < 4_800) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        ui.app.recording_tick(&ui.ctx);
+
+        let output = ui.frame(0.0, vec![]);
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let (_, field) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Tempo in BPM"))
+            .unwrap();
+        assert_eq!(field.is_disabled(), held);
+        let rect = field.bounds().unwrap();
+        let from = pos2(
+            (rect.x0 + rect.x1) as f32 / 2.0,
+            (rect.y0 + rect.y1) as f32 / 2.0,
+        );
+        let to = from - vec2(0.0, 40.0);
+        ui.frame(0.1, vec![Event::PointerMoved(from), pointer(from, true)]);
+        ui.frame(0.2, vec![Event::PointerMoved(to)]);
+        ui.app.recording_tick(&ui.ctx);
+        ui.frame(0.3, vec![pointer(to, false)]);
+        ui.app.recording_tick(&ui.ctx);
+        assert!(ui.app.recording.capturing());
+        let map = ui
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .playback_tempo()
+            .unwrap();
+        assert_eq!(map.has_tempo_lane(), !held);
+        let bpm = map.clock_bpm(ui.app.playback.beat);
+        assert_eq!(bpm > 120.0, !held, "{bpm} BPM");
+
+        ui.app.dispatch(Action::Stop, &ui.ctx);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ui.app.recording.capturing() {
+            ui.app.recording_tick(&ui.ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let after = ui
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .playback_tempo()
+            .unwrap()
+            .clock_bpm(ui.app.playback.beat);
+        assert_eq!(after, bpm);
+    }
 }
 
 #[test]

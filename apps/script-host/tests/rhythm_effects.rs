@@ -10,7 +10,9 @@
 ))]
 
 mod common;
+mod refused;
 
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -47,6 +49,37 @@ fn execute(
     host.approve(Fingerprint::of(source).unwrap());
     let run = host.prepare(session, source, json!({})).unwrap();
     host.execute(run, cancel)
+}
+
+/// RhythmMachine.cpp:310-324 removes the mappings that target the removed effect.
+#[test]
+fn removing_a_mapped_effect_takes_its_mapping_and_undoes_in_one_step() {
+    let host = host();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:'destroy', run() {
+            const trackId = nota.get_overview().tracks[0].id;
+            nota.add_rhythm_voice_fx({trackId, voice:'kick', kind:4});
+            nota.add_rhythm_voice_fx({trackId, voice:'kick', kind:4});
+            for (const device of [0, 1])
+                nota.map_rhythm_macro({trackId, macro:0, voice:'kick', param:'Gain', device});
+            return nota.remove_rhythm_voice_fx({trackId, voice:'kick', index:0});
+        }});
+    "#;
+    let staged = execute(&host, &session, source, &cancel).unwrap();
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    assert_eq!(result.result, true);
+    assert_eq!(session.rhythm_voice_fx(track, 0).unwrap().len(), 1);
+    let targets = &session.rhythm_macros(track).unwrap()[0].targets;
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].device, 0);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
 }
 
 #[test]
@@ -213,7 +246,7 @@ fn invalid_controls_reject_the_entire_batch() {
         ),
         (
             "destroy",
-            "nota.map_rhythm_macro({trackId, macro:0, voice:'kick', param:'Gain', device:0}); nota.remove_rhythm_voice_fx({trackId, voice:'kick', index:0})",
+            "nota.map_rhythm_macro({trackId, macro:0, voice:'kick', param:'Gain', device:0}); nota.remove_rhythm_voice_fx({trackId, voice:'kick', index:1})",
         ),
     ] {
         let setup = if can == "read" {
@@ -231,13 +264,7 @@ fn invalid_controls_reject_the_entire_batch() {
             }}}});
             "#
         );
-        assert!(
-            matches!(
-                execute(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{call}"
-        );
+        refused(&source, |source| execute(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp, "{call}");
         assert!(!session.can_undo());
     }

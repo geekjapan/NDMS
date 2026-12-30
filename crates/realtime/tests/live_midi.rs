@@ -81,6 +81,63 @@ fn stopped_endpoint_consumes_live_events_and_rejects_superseded_events() {
     assert_eq!(control.live_midi_stats().rejected, 2);
 }
 
+/// Nota writes a held control to the device itself, whether or not the transport runs.
+#[test]
+fn a_held_control_changes_the_note_played_while_the_transport_is_stopped() {
+    use ndms_engine::{EffectId, EffectTarget, NodeId};
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{
+            "type":1,
+            "instrument":{"kind":0},
+            "devices":[{"builtinKind":4,"params":[0.0]}]
+        }]}))
+        .unwrap();
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 1,
+    };
+    let gain = EffectTarget::Insert(EffectId {
+        node: NodeId::Track(0),
+        slot: Some(0),
+    });
+    let render = |touches: &[(EffectTarget, u32, f32)]| {
+        let graph = Renderer::prepare(&doc, 48_000).unwrap();
+        let (mut control, mut audio) = connect(graph, stamp);
+        let press = event(MidiEventKind::NoteOn {
+            note_id: u64::MAX,
+            pitch: 69,
+            velocity: 0.75,
+        });
+        control.enqueue_live_midi(stamp, &[press]).unwrap();
+        let mut peak = |control: &mut ndms_realtime::Control, touches: &[_]| {
+            assert!(control.preview_effect_parameters(stamp, touches));
+            let mut last = 0.0_f32;
+            for _ in 0..40 {
+                let mut output = [0.0; 1024];
+                check_callback(|| audio.process_interleaved(&mut output, 2));
+                last = output
+                    .iter()
+                    .fold(0.0, |peak, sample| peak.max(sample.abs()));
+            }
+            assert!(!control.snapshot().playing);
+            last
+        };
+        [peak(&mut control, touches), peak(&mut control, &[])]
+    };
+    let saved = render(&[]);
+    assert!(saved.iter().all(|peak| *peak > 0.001), "{saved:?}");
+    let [held, released] = render(&[(gain, 0, -24.0)]);
+    let ratio = 10.0_f32.powf(-24.0 / 20.0);
+    assert!(
+        (held / saved[0] - ratio).abs() < 1e-3,
+        "held {held} of {saved:?}"
+    );
+    assert!(
+        (released / saved[1] - 1.0).abs() < 1e-3,
+        "released {released} of {saved:?}"
+    );
+}
+
 #[test]
 fn switching_projects_drops_midi_already_queued_during_playback() {
     let old = GraphStamp {

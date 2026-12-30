@@ -34,6 +34,10 @@ pub(super) enum Unit {
     Seconds(f64, f64),
     /// Seconds, or off at the bottom of the range.
     Glide(f64, f64),
+    /// Seconds, or off in the lowest 0.2 % of the range.
+    Late(f64, f64),
+    /// Seconds along a straight line, or along a square when the flag is set.
+    Span(f64, bool),
     /// Percent, or off at the bottom of the range.
     Amount,
     Pan,
@@ -41,12 +45,26 @@ pub(super) enum Unit {
     Mix,
     /// A position among this many wavetable frames.
     Frame(usize),
+    /// A linear gain in decibels.
+    Gain,
+    /// Whole cents to either side.
+    Within(f64),
+    /// A MIDI key.
+    Key,
+    /// How this many voices divide between two layers.
+    Voices(usize),
+    /// A continuous value whose regions have names. Each reads up to its limit, and an
+    /// empty name reads as a percentage.
+    Regions(&'static [(f64, &'static str)]),
+    /// An entry of a list, stored as its index over the scale.
+    Entry(&'static [&'static str], f64),
 }
 
 pub(super) const PERCENT: Unit = Unit::Range(0., 100., "%", 0);
 pub(super) const BIPOLAR: Unit = Unit::Range(-100., 100., "%", 0);
 const BEND_STOPS: &[(f64, &str)] = &[(1. / 11., "±2"), (4. / 11., "±5"), (1., "±12")];
 const OFF: f64 = 0.001;
+const LATE: f64 = 0.002;
 
 impl Unit {
     pub(super) fn format(self, raw: f64) -> String {
@@ -78,7 +96,19 @@ impl Unit {
                 seconds => format!("{seconds:.2} s"),
             },
             Self::Glide(..) | Self::Amount if raw <= OFF => "off".into(),
-            Self::Glide(lo, hi) => Self::Seconds(lo, hi).format(raw),
+            Self::Late(..) if raw < LATE => "off".into(),
+            Self::Glide(lo, hi) | Self::Late(lo, hi) => Self::Seconds(lo, hi).format(raw),
+            Self::Span(max, square) => {
+                match max
+                    * if square {
+                        raw * raw
+                    } else {
+                        raw.max(0.001 / max)
+                    } {
+                    seconds if seconds < 0.9995 => format!("{:.0} ms", seconds * 1000.),
+                    seconds => format!("{seconds:.2} s"),
+                }
+            }
             Self::Amount => PERCENT.format(raw),
             Self::Pan => match ((raw - 0.5) * 200.).round() {
                 0. => "C".into(),
@@ -93,6 +123,23 @@ impl Unit {
             Self::Frame(frames) => {
                 format!("{:.0}/{frames}", 1. + (raw * (frames - 1) as f64).round())
             }
+            Self::Gain => match 20. * raw.log10() {
+                db if db > -99. => format!("{db:.1} dB").replace('-', "−"),
+                _ => "−∞ dB".into(),
+            },
+            Self::Within(max) => format!("±{:.0} c", raw * max),
+            Self::Key => crate::editor::note_name((raw * 127.).round() as u8),
+            Self::Voices(all) => {
+                let lower = Self::lower_voices(raw, all);
+                format!("{lower} + {}", all - lower)
+            }
+            Self::Regions(regions) => match regions.iter().find(|&&(limit, _)| raw <= limit) {
+                Some((_, name)) if !name.is_empty() => (*name).into(),
+                _ => PERCENT.format(raw),
+            },
+            Self::Entry(names, scale) => names
+                .get((raw * scale).round() as usize)
+                .map_or_else(|| "—".into(), |name| (*name).into()),
         }
     }
 
@@ -110,9 +157,19 @@ impl Unit {
                 (number(text, unit)? - lo) / (hi - lo)
             }
             Self::Hertz(lo, hi) | Self::Synced(_, lo, hi) => ratio(number(text, "hz")?, lo, hi),
-            Self::Glide(..) | Self::Amount if text.eq_ignore_ascii_case("off") => 0.,
+            Self::Glide(..) | Self::Late(..) | Self::Amount if text.eq_ignore_ascii_case("off") => {
+                0.
+            }
             Self::Seconds(lo, hi) | Self::Glide(lo, hi) => {
                 ratio(number(text, "ms")? / 1000., lo, hi)
+            }
+            Self::Late(lo, hi) => match number(text, "ms")? / 1000. {
+                seconds if seconds <= 0. => 0.,
+                seconds => ratio(seconds, lo, hi).max(LATE),
+            },
+            Self::Span(max, square) => {
+                let raw = (number(text, "ms")? / 1000. / max).max(0.);
+                if square { raw.sqrt() } else { raw }
             }
             Self::Amount => number(text, "%")? / 100.,
             Self::Pan => 0.5 + number(text, "balance")? / 200.,
@@ -120,6 +177,53 @@ impl Unit {
                 let (first, second) = text.split_once('/')?;
                 let (first, second) = (number(first, "%")? / 200., number(second, "%")? / 200.);
                 if first < 0.5 { 1. - first } else { second }
+            }
+            Self::Gain => {
+                let text = text.to_lowercase().replace('−', "-");
+                if matches!(text.trim_end_matches("db").trim(), "-∞" | "-inf") {
+                    0.
+                } else {
+                    10_f64.powf(number(&text, "db")? / 20.)
+                }
+            }
+            Self::Within(max) => {
+                let text = text.trim_start_matches('±').replace('¢', "c");
+                number(&text, "c")?.round() / max
+            }
+            Self::Key => {
+                let named = |key: &u8| crate::editor::note_name(*key).eq_ignore_ascii_case(text);
+                match (0..=127).find(named) {
+                    Some(key) => f64::from(key) / 127.,
+                    None => number(text, "")?.round() / 127.,
+                }
+            }
+            Self::Voices(all) => {
+                let lower = text.split_once('+').map_or(text, |(lower, _)| lower);
+                let lower = number(lower, "")?.round() as usize;
+                (0..=4)
+                    .map(|step| f64::from(step) / 4.)
+                    .find(|&raw| Self::lower_voices(raw, all) == lower)?
+            }
+            Self::Regions(regions) => {
+                let mut start = 0.;
+                for &(limit, name) in regions {
+                    if !name.is_empty() && name.eq_ignore_ascii_case(text) {
+                        // The ends of the range are exact, a region between them its middle.
+                        return Some(match (start == 0., limit >= 1.) {
+                            (true, _) => 0.,
+                            (_, true) => 1.,
+                            _ => (start + limit) / 2.,
+                        });
+                    }
+                    start = limit;
+                }
+                number(text, "%")? / 100.
+            }
+            Self::Entry(names, scale) => {
+                let entry = names
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(text))?;
+                entry as f64 / scale
             }
             Self::Frame(0 | 1) => return None,
             Self::Frame(frames) => {
@@ -133,8 +237,14 @@ impl Unit {
     pub(super) fn snap(self, raw: f64) -> f64 {
         match self {
             Self::Steps(lo, hi, _) => (raw * (hi - lo)).round() / (hi - lo),
+            Self::Key => (raw * 127.).round() / 127.,
             _ => raw,
         }
+    }
+
+    /// Two to all but two, in pairs (Twin::lowerShare).
+    pub(super) fn lower_voices(raw: f64, all: usize) -> usize {
+        (2 + 2 * (raw * 4.).round() as usize).clamp(2, all.max(4) - 2)
     }
 
     fn width(self) -> f32 {

@@ -476,3 +476,92 @@ fn f0840_melody_selects_by_amplitude_times_duration_and_keeps_touching_notes() {
     assert_eq!(notes[1]["pitch"], 74);
     assert_eq!(notes[1]["velocity"], 32. / 127.);
 }
+
+// MainWindow.Convert.cs:28 converts every clip over its displayed length. Moving a bar line onto
+// the recording leaves a clip with a clock of its own, and it still converts.
+#[test]
+fn f0840_a_clip_that_kept_its_timing_after_a_tempo_edit_converts() {
+    for warp in [false, true] {
+        // The clip was two seconds, or four beats at 120. The song now has one beat in the
+        // first of them and two in the second.
+        let (_scratch, mut session) = project(|manifest| {
+            manifest["master"]["automation"] = json!([{
+                "target": 6,
+                "points": [
+                    {"beat": 0, "value": 60}, {"beat": 2, "value": 60}, {"beat": 2, "value": 120},
+                ],
+            }]);
+            let clip = &mut manifest["tracks"][0]["audioClips"][0];
+            clip["startBeat"] = json!(1);
+            clip["retainedTiming"] = json!({
+                "originalStartBeat": 2, "flatBpm": 120, "startSeconds": 1, "endSeconds": 3,
+                "tempoPoints": [],
+            });
+            if warp {
+                clip["warpEnabled"] = json!(1);
+                clip["warpMarkers"] = json!([{"src": 8000, "beat": 0}, {"src": 24000, "beat": 4}]);
+            }
+        });
+        let mut job = Job {
+            cancellation: &Cancellation::default(),
+            progress: &mut |_| {},
+        };
+        for (timing, start, length) in [
+            (Timing::Playback, 1.5, 1.0),
+            // The model's notes spread evenly, as the original spreads all of them.
+            (Timing::Source, 1.875, 0.75),
+        ] {
+            let source = source(&session);
+            let tempo = session.playback_tempo().unwrap();
+            let input = MidiInput::open(&source, tempo, timing, &mut job).unwrap();
+            let found = vec![note(60, 1.25, 1.75)];
+            input
+                .prepare_edit(source, MidiMode::Harmony, found, &mut job)
+                .unwrap()
+                .commit(&mut session)
+                .unwrap();
+            let result = &session.document().manifest()["tracks"][1]["midiClips"][0];
+            assert_eq!(result["startBeat"], 1.0, "{warp}");
+            assert!(
+                (number(result, "lengthBeats") - 3.0).abs() < 1e-9,
+                "{result}"
+            );
+            let note = &result["notes"][0];
+            assert!((number(note, "start") - start).abs() < 1e-9, "{result}");
+            assert!((number(note, "length") - length).abs() < 1e-9, "{result}");
+            session.undo(session.stamp()).unwrap();
+        }
+    }
+}
+
+// The same rule for a repeated clip: the source once, over all of its length.
+#[test]
+fn f0840_a_repeated_clip_converts_over_its_whole_length() {
+    let (_scratch, mut session) = project(|manifest| {
+        manifest["tracks"][0]["audioClips"][0]["loop"] =
+            json!({"begin": 0, "end": 4, "offset": 0, "duration": 8});
+    });
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |_| {},
+    };
+    let source = source(&session);
+    playback_input(&source, &session, &mut job)
+        .prepare_edit(
+            source,
+            MidiMode::Harmony,
+            vec![note(60, 0.5, 0.75)],
+            &mut job,
+        )
+        .unwrap()
+        .commit(&mut session)
+        .unwrap();
+    let result = &session.document().manifest()["tracks"][1]["midiClips"][0];
+    assert_eq!(number(result, "lengthBeats"), 8.0);
+    assert_eq!(number(&result["notes"][0], "start"), 2.0);
+    assert_eq!(number(&result["notes"][0], "length"), 1.0);
+}
+
+fn number(row: &Value, field: &str) -> f64 {
+    row[field].as_f64().unwrap()
+}

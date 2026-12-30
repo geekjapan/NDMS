@@ -50,3 +50,7 @@ done
 ```
 
 Run `cargo test -p ndms-instruments --test grain --test mosaic` against those checkpoints.
+
+## Replaced programs
+
+`swap.cpp` renders `crossfade`, `crossfade-limited`, `swap` and `limit` at the same revision, with the same 37-frame checkpoints. It makes its two samples itself, so it needs no codec. Build it with Clang C++20 and `-ffp-contract=off`. Include every `modules/*/include` directory and `modules/devices/src`. Link `modules/devices/src/instruments/mosaic/*.cpp`, `modules/dsp/src/{Instrument,Capabilities,Device}.cpp`, `modules/dsp/src/{capabilities,rt}/*.cpp`, `modules/media/src/SampleBuffer.cpp` and `modules/soundfont/src/{Sf2Samples,Sf2Reader}.cpp`. Run it in a directory that holds an `oracle.wav` and an `other.wav`; only their names count.

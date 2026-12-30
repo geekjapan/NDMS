@@ -906,3 +906,14 @@ fn f2204_approved_pendulum_restart_reaches_the_playing_instrument() {
     renderer.process(&mut [[0.; 2]; 128]);
     assert_eq!(phase(&f), first);
 }
+
+#[test]
+fn f1273_assistant_has_no_external_preset_file_loader() {
+    let tools = ndms_mcp::Toolsets::default().assistant_tools();
+    for forbidden in ["import_preset", "apply_user_preset", "load_mosaic_preset"] {
+        assert!(
+            !tools.iter().any(|tool| tool.name == forbidden),
+            "assistant should not expose {forbidden}"
+        );
+    }
+}

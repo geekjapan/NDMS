@@ -59,7 +59,7 @@ fn shaped() -> Value {
 }
 
 #[test]
-fn bypassed_warp_survives_a_noop_but_a_new_source_region_retires_the_mapping() {
+fn bypassed_warp_survives_a_noop_and_waits_while_another_source_region_plays() {
     let (root, mut session, clip) = fixture(shaped());
     let source = root.path().join("source.wav");
     let original_bytes = std::fs::read(&source).unwrap();
@@ -85,10 +85,10 @@ fn bypassed_warp_survives_a_noop_but_a_new_source_region_retires_the_mapping() {
     let mut expected = original["tracks"][0]["audioClips"][0].clone();
     expected["sourceOffsetFrames"] = json!(12_000.);
     expected["lengthFrames"] = json!(24_000);
-    for key in ["warpMarkers", "warpBeats", "warpPlayStart", "warpPlayEnd"] {
-        expected.as_object_mut().unwrap().remove(key);
-    }
+    // ClipWarpOps.cpp:183-193 keeps the markers with the region that they were placed on.
+    expected["warpMarkedRegion"] = json!([0., 48_000]);
     assert_eq!(edited["tracks"][0]["audioClips"][0], expected);
+    assert!(!ndms_session::warp_markers_fit(&expected));
     let trimmed = render(session.document());
     assert!(trimmed[6000][0].abs() > audio[6000][0].abs());
     assert!(trimmed[24_000..].iter().all(|frame| *frame == [0.; 2]));
@@ -102,12 +102,67 @@ fn bypassed_warp_survives_a_noop_but_a_new_source_region_retires_the_mapping() {
     ndms_storage::save_as(session.document(), &saved).unwrap();
     let reopened = ProjectDocument::open(&saved).unwrap();
     assert!(render(&reopened) == trimmed);
-    assert!(
-        reopened.manifest()["tracks"][0]["audioClips"][0]
-            .get("warpMarkers")
-            .is_none()
-    );
+    let mut kept = reopened.manifest()["tracks"][0]["audioClips"][0].clone();
+    let sample = kept["sample"].clone();
+    kept["sample"] = expected["sample"].clone();
+    assert_eq!(kept, expected);
     assert_eq!(std::fs::read(source).unwrap(), original_bytes);
+
+    // The markers come back with their region, also after a reload.
+    let mut session = ProjectSession::new(reopened);
+    let clip = session
+        .clip_id(session.track_id(0).unwrap(), ClipKind::Audio, 0)
+        .unwrap();
+    let trim = |source_offset_frames, length_frames| Command::SetAudioClipTrim {
+        clip,
+        source_offset_frames,
+        length_frames,
+    };
+    let warp = |markers: &[(f64, f64)]| Command::SetAudioClipWarp {
+        clip,
+        warp: Some(ndms_session::ClipWarp {
+            beats: markers.last().unwrap().1,
+            markers: markers
+                .iter()
+                .map(|&(source_frame, beat)| ndms_session::WarpMarker { source_frame, beat })
+                .collect(),
+        }),
+    };
+    for (offset, length) in [(6_000., 40_000), (0., 48_000)] {
+        session
+            .apply(session.stamp(), &[trim(offset, length)])
+            .unwrap();
+        let clip = &session.document().manifest()["tracks"][0]["audioClips"][0];
+        assert_eq!(ndms_session::warp_markers_fit(clip), offset == 0.);
+        assert_eq!(clip.get("warpMarkedRegion").is_none(), offset == 0.);
+    }
+    let mut back = original["tracks"][0]["audioClips"][0].clone();
+    back["sample"] = sample;
+    back["lengthFrames"] = json!(48_000);
+    back["sourceOffsetFrames"] = json!(0.);
+    let clip = &session.document().manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(clip, &back);
+    let same = [(0., 0.), (20_000., 1.), (48_000., 4.)];
+    session.apply(session.stamp(), &[warp(&same)]).unwrap();
+    back["warpEnabled"] = json!(1);
+    let clip = &session.document().manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(clip, &back);
+
+    // New markers for the trimmed region leave the old ones and their trim behind.
+    session.undo(session.stamp()).unwrap();
+    session
+        .apply(session.stamp(), &[trim(12_000., 24_000)])
+        .unwrap();
+    let fresh = [(12_000., 0.), (36_000., 1.)];
+    session.apply(session.stamp(), &[warp(&fresh)]).unwrap();
+    let clip = &session.document().manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(
+        clip["warpMarkers"],
+        json!([{"beat":0., "src":12_000.}, {"beat":1., "src":36_000.}])
+    );
+    for key in ["warpMarkedRegion", "warpPlayStart", "warpPlayEnd"] {
+        assert!(clip.get(key).is_none(), "{key}");
+    }
 }
 
 #[test]
@@ -133,8 +188,10 @@ fn splitting_or_resizing_with_warp_off_does_not_restore_the_old_source() {
             let edited = session.document().manifest().clone();
             let clips = edited["tracks"][0]["audioClips"].as_array().unwrap();
             for part in clips {
-                assert!(part.get("warpMarkers").is_none());
-                assert!(part.get("warpPlayEnd").is_none());
+                // audioCarveLeft and audioCarveRight (ClipHelpers.h) copy the markers, which
+                // wait for their region (ClipWarpOps.cpp:188-193).
+                assert_eq!(part["warpMarkers"].as_array().unwrap().len(), 3);
+                assert_eq!(part["warpMarkedRegion"], json!([0., 48_000]));
                 assert_eq!(part["warpMode"], 5);
                 assert_eq!(part["extension"]["v"], 42);
             }

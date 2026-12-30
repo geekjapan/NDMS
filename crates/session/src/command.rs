@@ -143,7 +143,10 @@ impl ClipWarpMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClipEnvelopeLane {
     Volume,
+    /// An audio clip only.
     Pan,
+    /// A MIDI clip only. It scales the velocity of the notes.
+    Velocity,
 }
 
 impl ClipEnvelopeLane {
@@ -151,6 +154,7 @@ impl ClipEnvelopeLane {
         match self {
             Self::Volume => "volumeEnvelope",
             Self::Pan => "panEnvelope",
+            Self::Velocity => "velocityEnvelope",
         }
     }
 }
@@ -473,6 +477,12 @@ pub enum Command {
     LoadRhythmVoiceSample {
         track: TrackId,
         voice: u8,
+        sample: PreparedDeviceSample,
+    },
+    #[serde(skip)]
+    AddMosaicZone {
+        track: TrackId,
+        changes: crate::MosaicZoneEdit,
         sample: PreparedDeviceSample,
     },
     #[serde(skip)]
@@ -984,6 +994,16 @@ pub enum Command {
         fade_ms: f64,
         replace_bend: bool,
     },
+    /// Write a manual vibrato depth envelope to an unused continuous MIDI CC lane on `clip`
+    /// (Nota PianoRollView.Vibrato.cs:63-99).
+    GenerateNoteVibratoController {
+        clip: ClipId,
+        notes: Vec<NoteId>,
+        controller: u8,
+        depth_percent: f64,
+        delay_ms: f64,
+        fade_ms: f64,
+    },
     #[serde(skip)]
     StoreNoteLilt {
         clip: ClipId,
@@ -1207,6 +1227,11 @@ pub enum Command {
     AppendMasterBuiltinEffect {
         kind: i32,
         preset: Option<(crate::preset::PresetPatch, (String, String))>,
+    },
+    /// Put the effect that was just appended to the Master at this position.
+    #[serde(skip)]
+    PlaceMasterEffect {
+        index: usize,
     },
     MoveDevice {
         device: DeviceId,
@@ -1585,6 +1610,16 @@ pub enum Command {
         expected_state: Option<String>,
         bytes: Vec<u8>,
     },
+    /// One mapped move that automation recording writes to a lane. The plug-in plays it already.
+    #[serde(skip)]
+    RecordHostedParameter {
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
+        value: f64,
+        /// The value a new lane starts from. The plug-in reports it shortly after the move.
+        before: Option<f64>,
+    },
     #[serde(skip)]
     SetHostedPluginPreview {
         device: DeviceId,
@@ -1662,6 +1697,21 @@ impl Command {
             track,
             voice,
             sample: PreparedDeviceSample::new(asset, 60, name),
+        }
+    }
+
+    /// Add a new zone with owner-approved audio to a native Mosaic instrument (F2315-9).
+    pub fn add_mosaic_zone(
+        track: TrackId,
+        changes: crate::MosaicZoneEdit,
+        asset: PreparedAudio,
+        root: u8,
+        name: String,
+    ) -> Self {
+        Self::AddMosaicZone {
+            track,
+            changes,
+            sample: PreparedDeviceSample::new(asset, root, name),
         }
     }
 

@@ -244,6 +244,21 @@ impl ProjectSession {
         )
     }
 
+    /// A pressed plug-in control takes over its lane. The plug-in keeps the value it last heard.
+    pub fn touch_hosted_parameter(
+        &mut self,
+        expected: Stamp,
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
+    ) -> Result<Stamp, SessionError> {
+        self.apply_with_overrides(
+            expected,
+            std::iter::once(ManualTarget::HostedParameter(device, plugin, parameter)),
+            |_| Ok(expected),
+        )
+    }
+
     /// Hold the tempo at the project BPM without editing its lane.
     pub fn hold_tempo(&mut self, expected: Stamp) -> Result<Stamp, SessionError> {
         self.apply_with_overrides(expected, std::iter::once(ManualTarget::Tempo), |_| {
@@ -465,6 +480,14 @@ impl ProjectSession {
         Ok(self.stamp)
     }
 
+    /// The curve that still plays the control set by `command`.
+    pub fn playing_lane(&self, command: &Command) -> Option<&Value> {
+        let target = ManualTarget::from_command(command)?;
+        let (owner, lane) = target.locate(&self.current)?;
+        let owner = automation_owner(self.document().manifest(), owner);
+        (!self.manual_automation.contains(&target)).then(|| &owner["automation"][lane])
+    }
+
     pub fn overridden_automation(
         &self,
         track: Option<TrackId>,
@@ -507,6 +530,18 @@ impl ProjectSession {
     pub fn track_mix_overrides(&self, track: TrackId) -> [bool; 2] {
         [ManualTarget::Volume(track), ManualTarget::Pan(track)]
             .map(|target| self.manual_automation.contains(&target))
+    }
+
+    /// Whether a lane with points addresses this plug-in parameter.
+    pub fn hosted_parameter_automated(
+        &self,
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
+    ) -> bool {
+        ManualTarget::HostedParameter(device, plugin, parameter)
+            .locate(&self.current)
+            .is_some()
     }
 
     pub fn has_automation_overrides(&self) -> bool {
@@ -556,7 +591,7 @@ impl ProjectSession {
 
     pub fn playback_document(&self) -> Result<Cow<'_, ProjectDocument>, SessionError> {
         let document = self.document();
-        if self.manual_automation.is_empty() {
+        if self.manual_automation.is_empty() && self.direct_parameters.is_empty() {
             return Ok(Cow::Borrowed(document));
         }
         let mut manifest = document.manifest().clone();
@@ -574,11 +609,13 @@ impl ProjectSession {
         if self.tempo_overridden() {
             super::mapping::place_starts(&mut manifest, None)?;
         }
+        self.mark_direct_parameters(&mut manifest);
         Ok(Cow::Owned(document.with_manifest(manifest)?))
     }
 
     pub(crate) fn prune_manual_automation(&mut self) {
         self.manual_automation
             .retain(|target| target.locate(&self.current).is_some());
+        self.prune_direct_parameters();
     }
 }

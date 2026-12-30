@@ -37,6 +37,7 @@ pub(super) struct Preferences {
     pub(super) preset_preview: super::audition::Preferences,
     pub(super) warp_loops: Option<bool>,
     pub(super) match_key: bool,
+    pub(super) folded: bool,
     pub(super) presets: Vec<Preset>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) preset_trash: Vec<Preset>,

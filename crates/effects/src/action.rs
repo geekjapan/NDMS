@@ -118,7 +118,7 @@ pub(crate) fn effect_filter(effect: &str) -> Option<ActionFilter> {
         "utility" => |id, _| id == 1,
         "delay" | "reverb" | "auto-filter" | "auto-pan" | "beat-repeat" => |id, _| id <= 1,
         "shutter" => |id, index| matches!((id, index), (0, 0) | (1, 0..=2)),
-        "auto-shift" => |id, index| id == 0 || (id == 1 && matches!(index, 1 | 2)),
+        "auto-shift" => |id, _| id <= 1,
         _ => return None,
     })
 }
@@ -126,7 +126,7 @@ pub(crate) fn effect_filter(effect: &str) -> Option<ActionFilter> {
 /// Actions for an effect inside a rack or a Rhythm voice, which graph commands cannot address.
 pub(crate) fn nested_filter(effect: &str) -> Option<ActionFilter> {
     Some(match effect {
-        "eq" | "vintage" | "crush" | "eq3" | "auto-gain" => |id, _| id == 0,
+        "eq" | "dynamic-eq" | "vintage" | "crush" | "eq3" | "auto-gain" => |id, _| id == 0,
         "ceiling" => |id, _| id <= 1,
         "lens" => |id, _| id <= 2,
         "strata" => |id, layer| id <= 5 || (id <= 7 && (0..8).contains(&layer)),

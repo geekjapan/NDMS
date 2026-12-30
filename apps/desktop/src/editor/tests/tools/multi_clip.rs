@@ -10,7 +10,7 @@ fn select_arrangement_clips(roll: &mut Roll) {
         roll.tick += 1;
         roll.ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                 time: Some(f64::from(roll.tick) / 60.0),
                 events,
                 modifiers,

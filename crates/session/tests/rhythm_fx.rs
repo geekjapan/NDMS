@@ -125,7 +125,7 @@ fn removing_an_unmapped_insert_reindexes_remaining_macros_and_preserves_opaque_d
             values: vec![(0, 1.)],
             bypassed: None,
         },
-        RhythmEdit::RemoveVoiceFx { voice: 0, index: 1 },
+        RhythmEdit::RemoveVoiceFx { voice: 0, index: 2 },
     ] {
         assert!(session.apply(stamp, &[edit(operation)]).is_err());
         assert_eq!(session.stamp(), stamp);
@@ -168,6 +168,81 @@ fn removing_an_unmapped_insert_reindexes_remaining_macros_and_preserves_opaque_d
         session.rhythm_macros(track).unwrap()[0].targets[0].device,
         0
     );
+}
+
+/// Nota ea4778c2, RhythmMachine.cpp:310-324: a mapping follows its device. The removed one's
+/// mappings go and the later devices' shift.
+#[test]
+fn removing_a_mapped_insert_takes_its_mappings_along() {
+    let (mut session, bytes) = fixture(true);
+    let track = session.track_id(0).unwrap();
+    let edit = |edit| Command::EditRhythm { track, edit };
+    let mapping = |target| RhythmEdit::MapMacro {
+        index: 1,
+        target,
+        minimum: 0.,
+        maximum: 1.,
+    };
+    let map = |target| edit(mapping(target));
+    let on_voice = |device| RhythmMacroDestination::VoiceEffect {
+        voice: 0,
+        device,
+        parameter: 0,
+    };
+    session
+        .apply(
+            session.stamp(),
+            &[
+                edit(RhythmEdit::AddVoiceFx { voice: 0, kind: 4 }),
+                edit(RhythmEdit::AddVoiceFx { voice: 1, kind: 4 }),
+                edit(RhythmEdit::AddVoiceFx { voice: 1, kind: 4 }),
+                map(on_voice(2)),
+                map(on_voice(0)),
+                map(RhythmMacroDestination::VoiceEffect {
+                    voice: 1,
+                    device: 1,
+                    parameter: 0,
+                }),
+                map(RhythmMacroDestination::Parameter { index: 5 }),
+            ],
+        )
+        .unwrap();
+    let before = read_blob(&session);
+    let remove = RhythmEdit::RemoveVoiceFx { voice: 0, index: 1 };
+    session.apply(session.stamp(), &[edit(remove)]).unwrap();
+    assert_eq!(session.rhythm_voice_fx(track, 0).unwrap().len(), 2);
+    let macros = session.rhythm_macros(track).unwrap();
+    assert_eq!(
+        (macros[0].name.as_str(), macros[0].targets.len()),
+        ("Drive", 0)
+    );
+    let targets: Vec<_> = (macros[1].targets.iter())
+        .map(|target| (target.voice, target.device, target.parameter))
+        .collect();
+    assert_eq!(targets, [(0, 1, 0), (0, 0, 0), (1, 1, 0), (0, -1, 5)]);
+    assert!(session.undo(session.stamp()).is_ok());
+    assert_eq!(read_blob(&session), before);
+    assert_ne!(before, bytes);
+
+    // Scripts stage the same edit.
+    let (mut session, _) = fixture(false);
+    let track = session.track_id(0).unwrap();
+    let edit = |edit| Command::EditRhythm { track, edit };
+    let mut edits = vec![edit(RhythmEdit::AddVoiceFx { voice: 0, kind: 4 }); 3];
+    edits.extend([1, 0, 2, 1].map(|device| edit(mapping(on_voice(device)))));
+    session.apply(session.stamp(), &edits).unwrap();
+    let mut script = session.script_rhythm_controls(track).unwrap();
+    let remove = RhythmEdit::RemoveVoiceFx { voice: 0, index: 1 };
+    script.stage(&remove).unwrap();
+    session.apply(session.stamp(), &[edit(remove)]).unwrap();
+    let macros = session.rhythm_macros(track).unwrap();
+    let devices: Vec<_> = macros[1]
+        .targets
+        .iter()
+        .map(|target| target.device)
+        .collect();
+    assert_eq!(devices, [0, 1]);
+    assert_eq!(script.macros(), macros);
 }
 
 #[test]
