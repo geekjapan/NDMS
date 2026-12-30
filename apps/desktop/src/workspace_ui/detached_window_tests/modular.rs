@@ -489,7 +489,7 @@ fn f0317_cables_inside_racks_follow_the_device_they_leave() {
                 ("Pad · Out · Audio out", "Drum Rack · Out · Audio in"),
                 ("Drum Rack · Out · Audio out", "Kit · Out · Audio in"),
                 ("Key · Output · Sidechain out", "Compressor · Sidechain in"),
-                ("Key · Output · Sidechain out", "Choir · Sidechain in"),
+                ("Key · Input · MIDI out", "Choir · MIDI key in"),
             ],
         )
     };

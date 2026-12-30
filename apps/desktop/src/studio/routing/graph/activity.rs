@@ -221,7 +221,7 @@ impl Activity<'_> {
             };
             return Some(left.max(right) * gain.max(0.));
         }
-        if signal == Jack::Sidechain {
+        if signal == Jack::Sidechain || wire.to.1 == Jack::MidiKey {
             if let NodeId::Rack(host, drum, part) = wire.to.0 {
                 let rack = meters.racks.get(&(host, drum))?;
                 return rack.key(part, meters.levels.block(), now);
