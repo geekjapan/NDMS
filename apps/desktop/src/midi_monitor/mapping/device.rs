@@ -8,7 +8,10 @@ mod rhythm;
 use std::collections::HashMap;
 
 use ndms_plugins::PluginId;
-use ndms_session::{ChildMidiTarget, DeviceId, DeviceKind, ProjectSession, RackState, TrackId};
+use ndms_session::{
+    ChildMidiTarget, DeviceId, DeviceKind, MidiProgram, PluginMidiParameter, ProjectSession,
+    RackHostedAddress, RackState, SongMidiTarget, TrackId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -26,6 +29,8 @@ pub(in crate::midi_monitor) struct Target {
     kind: Kind,
     child: Option<ChildPath>,
     index: usize,
+    /// `index` is a position in a plug-in's list, as Nota saves it, and not the plug-in's ID.
+    listed: bool,
 }
 
 /// Racks read once for all the song mappings that point into them.
@@ -47,12 +52,15 @@ enum ChildPath {
     /// The rack's own macro at the target's index.
     Macro,
     Rhythm(rhythm::Path),
+    /// A plug-in inside this rack. The target's ID is that of the plug-in.
+    Plugin(DeviceId),
 }
 
 impl ChildPath {
     fn label(self) -> String {
         match self {
             Self::Custom(path) => path.label(),
+            Self::Plugin(_) => "Rack · Plug-in".into(),
             Self::Rack(path) => format!("Rack · {}", path.label()),
             Self::Gain(path) => path.label(),
             Self::Macro => "Rack".into(),
@@ -75,21 +83,31 @@ impl ChildPath {
                 Some(rack::macros(id, &rack).collect())
             }
             Self::Rhythm(path) => path.read(session, track, id),
+            Self::Plugin(_) => None,
         }
     }
 }
 
 impl Target {
-    pub fn song_target(
-        self,
-        session: &ProjectSession,
-    ) -> Option<(ndms_session::SongMidiTarget, String)> {
+    pub fn song_target(self, session: &ProjectSession) -> Option<(SongMidiTarget, String)> {
         let inner = match self.child {
             Some(ChildPath::Rack(path)) => Some(path.song(self.stage, self.index)?),
             Some(ChildPath::Gain(path)) => Some(path.song()),
             Some(ChildPath::Macro) => Some(ChildMidiTarget::Macro { index: self.index }),
             Some(ChildPath::Rhythm(path)) => Some(path.song(self.index)),
-            Some(ChildPath::Custom(_)) | None => None,
+            Some(ChildPath::Custom(path)) => match path.song(self.index) {
+                Some(target) => {
+                    let target = SongMidiTarget::ChildProgram {
+                        device: self.id,
+                        target,
+                        program: MidiProgram::Custom(Some(path.stored())),
+                    };
+                    return Some((target, self.parameter(session)?.name));
+                }
+                None => None,
+            },
+            Some(ChildPath::Plugin(_)) => return None,
+            None => None,
         };
         if let Some(target) = inner {
             let parameter = self.parameter(session)?;
@@ -103,7 +121,7 @@ impl Target {
                 _ => parameter.name,
             };
             return Some((
-                ndms_session::SongMidiTarget::Child {
+                SongMidiTarget::Child {
                     device: self.id,
                     target,
                 },
@@ -116,13 +134,138 @@ impl Target {
             _ => return None,
         };
         Some((
-            ndms_session::SongMidiTarget::Device {
+            SongMidiTarget::Device {
                 device: self.id,
                 parameter: self.index,
                 custom,
             },
             self.parameter(session)?.name,
         ))
+    }
+
+    /// The row of a plug-in's parameter at `position` in its list.
+    pub fn song_plugin(self, session: &ProjectSession, position: usize) -> Option<SongMidiTarget> {
+        let Kind::Hosted(plugin) = self.kind else {
+            return None;
+        };
+        let parameter = PluginMidiParameter {
+            plugin,
+            id: Some(u32::try_from(self.index).ok().filter(|_| !self.listed)?),
+        };
+        let Some(ChildPath::Plugin(rack)) = self.child else {
+            return Some(SongMidiTarget::Plugin {
+                device: self.id,
+                parameter: position,
+                plugin: parameter,
+            });
+        };
+        let child = session.hosted_rack_child(self.track, rack, self.id, plugin)?;
+        let RackHostedAddress { drum, chain, slot } = child.address;
+        Some(SongMidiTarget::ChildProgram {
+            device: rack,
+            target: match slot {
+                Some(slot) => ChildMidiTarget::Effect {
+                    outer: drum,
+                    chain,
+                    slot,
+                    parameter: position,
+                },
+                None => ChildMidiTarget::Instrument {
+                    outer: drum,
+                    chain,
+                    parameter: position,
+                },
+            },
+            program: MidiProgram::Plugin(parameter),
+        })
+    }
+
+    /// A plug-in of the track, or the one at `child` in the rack `device`.
+    pub fn from_song_plugin(
+        session: &ProjectSession,
+        device: DeviceId,
+        child: Option<ChildMidiTarget>,
+        position: usize,
+        parameter: PluginMidiParameter,
+    ) -> Option<Self> {
+        let (track, stage) = session.song_midi_place(device)?;
+        let plugin = parameter.plugin;
+        let (id, stage, child) = match child {
+            None => (device, stage, None),
+            Some(child) => {
+                let (address, stage) = match child {
+                    ChildMidiTarget::Effect {
+                        outer: drum,
+                        chain,
+                        slot,
+                        ..
+                    } => {
+                        let slot = Some(slot);
+                        (RackHostedAddress { drum, chain, slot }, DeviceKind::Audio)
+                    }
+                    ChildMidiTarget::Instrument {
+                        outer: drum, chain, ..
+                    } => {
+                        let slot = None;
+                        let address = RackHostedAddress { drum, chain, slot };
+                        (address, DeviceKind::Instrument)
+                    }
+                    _ => return None,
+                };
+                let id = session.rack_hosted_id(device, address)?;
+                (id, stage, Some(ChildPath::Plugin(device)))
+            }
+        };
+        let target = Self {
+            track,
+            stage,
+            id,
+            kind: Kind::Hosted(plugin),
+            child,
+            index: parameter.id.map_or(position, |id| id as usize),
+            listed: parameter.id.is_none(),
+        };
+        target.slot(session).map(|_| target)
+    }
+
+    /// The Custom device inside a rack that a row names. A row of Nota has no binding.
+    pub fn from_song_custom(
+        session: &ProjectSession,
+        rack: DeviceId,
+        child: ChildMidiTarget,
+        saved: Option<ndms_session::CustomMidiParameter>,
+    ) -> Option<Self> {
+        let (track, stage, code) = session.song_midi_device(rack)?;
+        let ChildMidiTarget::Effect {
+            outer,
+            chain,
+            slot,
+            parameter,
+        } = child
+        else {
+            return None;
+        };
+        let host = Self {
+            track,
+            stage,
+            id: rack,
+            kind: Kind::Builtin(code),
+            child: None,
+            index: parameter,
+            listed: false,
+        };
+        let place = custom::Place { outer, chain, slot };
+        match saved {
+            Some(saved) => Some(Self {
+                child: Some(ChildPath::Custom(custom::Path::restore(
+                    stage,
+                    Some(place),
+                    saved,
+                ))),
+                ..host
+            }),
+            None => custom::from_nota(session, host, Some(place), None),
+        }
     }
 
     pub fn from_song_child(
@@ -184,6 +327,7 @@ impl Target {
             kind: Kind::Builtin(code),
             child: Some(child),
             index,
+            listed: false,
         })
     }
 
@@ -202,16 +346,17 @@ impl Target {
             index,
             kind: Kind::Builtin(code),
             child: None,
+            listed: false,
         };
         let (_, node) = target.slot(session)?;
         match (crate::custom_devices::kind(stage, node), custom) {
             (Some(_), Some(saved)) => {
-                target.child = Some(ChildPath::Custom(custom::Path::restore(stage, saved)))
+                target.child = Some(ChildPath::Custom(custom::Path::restore(stage, None, saved)))
             }
             (Some(_), None) => {
                 // Resolve a native Nota row without an NDMS program binding against
                 // the reviewed controls. Dispatch still requires the local grant.
-                return custom::from_nota(session, target, parameter_id);
+                return custom::from_nota(session, target, None, parameter_id);
             }
             (None, None) => {}
             (None, Some(_)) => return None,
@@ -234,6 +379,7 @@ impl Target {
             kind: Kind::Builtin(code),
             child: None,
             index,
+            listed: false,
         };
         if owner != track || !target.on_card() {
             return None;
@@ -257,35 +403,74 @@ impl Target {
         if session.stamp().generation != device.generation {
             return None;
         }
-        let (slot, _) = session.hosted_device(device.track, device.id, device.plugin)?;
+        let (track, id, plugin) = (device.track, device.id, device.plugin);
+        let (effect, child) = match session.hosted_device(track, id, plugin) {
+            Some((slot, _)) => (slot.is_some(), None),
+            None => {
+                let (rack, child) = session.rack_with_hosted(track, id, plugin)?;
+                let effect = child.address.slot.is_some();
+                (effect, Some(ChildPath::Plugin(rack)))
+            }
+        };
         Some(Self {
-            track: device.track,
-            stage: if slot.is_some() {
+            track,
+            stage: if effect {
                 DeviceKind::Audio
             } else {
                 DeviceKind::Instrument
             },
-            id: device.id,
-            kind: Kind::Hosted(device.plugin),
-            child: None,
+            id,
+            kind: Kind::Hosted(plugin),
+            child,
             index: usize::try_from(address.parameter).ok()?,
+            listed: false,
         })
     }
 
-    pub fn hosted(self, session: &ProjectSession) -> Option<hosted::Address> {
+    fn hosted_device(self, session: &ProjectSession) -> Option<hosted::Device> {
         let Kind::Hosted(plugin) = self.kind else {
             return None;
         };
         self.slot(session)?;
-        Some(hosted::Address {
-            device: hosted::Device {
-                generation: session.stamp().generation,
-                track: self.track,
-                id: self.id,
-                plugin,
-            },
-            parameter: u32::try_from(self.index).ok()?,
+        Some(hosted::Device {
+            generation: session.stamp().generation,
+            track: self.track,
+            id: self.id,
+            plugin,
         })
+    }
+
+    pub fn hosted(self, session: &ProjectSession) -> Option<hosted::Address> {
+        Some(hosted::Address {
+            device: self.hosted_device(session)?,
+            parameter: u32::try_from(self.index).ok().filter(|_| !self.listed)?,
+        })
+    }
+
+    /// The parameter in the open editor of the plug-in that this target names.
+    pub fn hosted_parameter<'a>(
+        self,
+        session: &ProjectSession,
+        surface: &hosted::Surface<'a>,
+        name: &str,
+    ) -> Option<(hosted::Address, &'a ndms_plugins::ParameterInfo)> {
+        if !self.listed {
+            let address = self.hosted(session)?;
+            return Some((address, surface.mapped_parameter(address, name)?));
+        }
+        let address = hosted::Address {
+            device: self.hosted_device(session)?,
+            parameter: surface.info.parameters.get(self.index)?.id,
+        };
+        Some((address, surface.parameter(address)?))
+    }
+
+    /// Whether this names the same parameter as `address`.
+    pub fn is_hosted_at(self, address: hosted::Address) -> bool {
+        self.kind == Kind::Hosted(address.device.plugin)
+            && self.id == address.device.id
+            && !self.listed
+            && u32::try_from(self.index) == Ok(address.parameter)
     }
 
     pub fn is_hosted(self) -> bool {
@@ -293,6 +478,15 @@ impl Target {
     }
 
     fn slot(self, session: &ProjectSession) -> Option<(usize, &Value)> {
+        if let (Kind::Hosted(plugin), Some(ChildPath::Plugin(rack))) = (self.kind, self.child) {
+            let child = session.hosted_rack_child(self.track, rack, self.id, plugin)?;
+            let track = tracks(session).get(session.track_index(self.track)?)?;
+            let (stage, slot) = match child.rack_slot {
+                Some(slot) => (DeviceKind::Audio, slot),
+                None => (DeviceKind::Instrument, 0),
+            };
+            return Some((slot, stage_values(track, stage).get(slot)?));
+        }
         if let Kind::Hosted(plugin) = self.kind {
             let (slot, node) = session.hosted_device(self.track, self.id, plugin)?;
             let expected = if slot.is_some() {
@@ -312,7 +506,7 @@ impl Target {
 
     pub(super) fn child_edit(self, value: f64) -> Option<ndms_session::Command> {
         Some(match self.child? {
-            ChildPath::Custom(path) => path.command(self.id, value),
+            ChildPath::Custom(path) => path.command(self.id, self.index, value)?,
             ChildPath::Rack(path) => path.command(self.id, self.index, value),
             ChildPath::Gain(path) => path.command(self.id, value),
             ChildPath::Macro => ndms_session::Command::EditRack {
@@ -324,6 +518,7 @@ impl Target {
                 },
             },
             ChildPath::Rhythm(path) => path.command(self.track, self.index, value),
+            ChildPath::Plugin(_) => return None,
         })
     }
 
@@ -432,6 +627,7 @@ pub(in crate::midi_monitor) fn choices(
                 kind: Kind::Builtin(kind),
                 child: None,
                 index: 0,
+                listed: false,
             };
             if crate::custom_devices::kind(stage, node).is_some() {
                 custom::choices(session, host, slot, &mut choices);
@@ -446,6 +642,7 @@ pub(in crate::midi_monitor) fn choices(
             ) {
                 if let Ok(state) = session.rack_state_with_budget(id, &mut budget) {
                     rack::choices(&state, host, slot, &mut choices);
+                    custom::rack_choices(session, &state, host, slot, &mut choices);
                 }
                 continue;
             }
@@ -535,14 +732,11 @@ impl Location {
                 _ => None,
             },
             parameter,
-            values: snapshot(
-                target.kind,
-                node,
-                target.child,
-                session,
-                target.track,
-                target.id,
-            ),
+            // A plug-in inside a rack has no snapshot that finds it again. The song keeps it.
+            values: match target.child {
+                Some(ChildPath::Plugin(_)) => None,
+                child => snapshot(target.kind, node, child, session, target.track, target.id),
+            },
             plugin_name: node["pluginName"].as_str().map(str::to_owned),
         })
     }
@@ -599,6 +793,7 @@ impl Location {
             kind: self.kind,
             child: self.child_path(),
             index: self.index,
+            listed: false,
         };
         if target.is_hosted() {
             return target.hosted(session).map(|_| target);

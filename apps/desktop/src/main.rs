@@ -4542,19 +4542,28 @@ impl Desktop {
             Action::ControllerCommands(mut commands) => {
                 // Remembering a MIDI binding never grants permission to change a
                 // custom program. Check again at dispatch, including after reopen.
-                commands.retain(|command| match *command {
-                    Command::SetCustomDeviceParameter {
-                        device,
-                        parameter_id,
-                        ..
-                    } => self.workspace.as_ref().is_some_and(|workspace| {
-                        self.playback.allows_custom_controller_parameter(
-                            &workspace.session,
+                commands.retain(|command| {
+                    let session = self.workspace.as_ref().map(|w| &w.session);
+                    let playback = &self.playback;
+                    if let Some((rack, control, _)) = command.custom_rack_parameter() {
+                        return session.is_some_and(|session| {
+                            playback.allows_custom_rack_controller_parameter(session, rack, control)
+                        });
+                    }
+                    match *command {
+                        Command::SetCustomDeviceParameter {
                             device,
                             parameter_id,
-                        )
-                    }),
-                    _ => true,
+                            ..
+                        } => session.is_some_and(|session| {
+                            playback.allows_custom_controller_parameter(
+                                session,
+                                device,
+                                parameter_id,
+                            )
+                        }),
+                        _ => true,
+                    }
                 });
                 self.follow_controller(&commands, ctx);
                 let commands = self.controller_parameter_commands(commands);

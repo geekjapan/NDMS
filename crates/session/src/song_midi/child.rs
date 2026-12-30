@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use ndms_plugins::PluginId;
 use ndms_project::ProjectDocument;
 use ndms_racks::{Child, RackKind, RackState};
 use serde::{Deserialize, Serialize};
@@ -16,9 +17,10 @@ use crate::{
 const SLOTS: usize = 1024;
 const INSTRUMENT: i32 = -1;
 const MIDI_BASE: i32 = -1000;
-// They run a program, so a row needs the binding that only NdmsCustom records.
+// They run a program, so a row of NDMS adds its binding as NdmsCustom.
 const CUSTOM_INSTRUMENT: i32 = 20;
 const CUSTOM_EFFECT: i32 = 28;
+const CUSTOM_MIDI_EFFECT: i32 = 7;
 
 /// A level or a parameter inside a rack or a Rhythm voice.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -187,15 +189,31 @@ pub(super) struct Hosts {
     voices: BTreeMap<(usize, usize), Vec<RhythmFx>>,
 }
 
+/// The device a target controls. A level has none.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Leaf {
+    pub code: Option<i64>,
+    pub custom: bool,
+    pub plugin: Option<PluginId>,
+}
+
+impl Leaf {
+    fn builtin(code: i64) -> Self {
+        Self {
+            code: Some(code),
+            ..Self::default()
+        }
+    }
+}
+
 impl Hosts {
-    /// The device a target controls. A level has none.
-    pub(super) fn builtin(
+    pub(super) fn leaf(
         &mut self,
         document: &ProjectDocument,
         manifest: &Value,
         position: DevicePosition,
         target: ChildMidiTarget,
-    ) -> Option<Option<i64>> {
+    ) -> Option<Leaf> {
         let node = device::node(manifest, position);
         if let ChildMidiTarget::VoiceEffect { voice, slot, .. } = target {
             if position.kind != DeviceKind::Instrument || node["kind"] != 12 {
@@ -210,7 +228,7 @@ impl Hosts {
                         .and_then(|voice| device::rhythm::read_fx(document, node, voice).ok())
                         .unwrap_or_default()
                 });
-            return Some(Some(i64::from(effects.get(slot)?.kind)));
+            return Some(Leaf::builtin(i64::from(effects.get(slot)?.kind)));
         }
         let host = crate::rack_edit::host(position).ok()?;
         let rack = self
@@ -219,25 +237,28 @@ impl Hosts {
             .or_insert_with(|| crate::rack_edit::read_at(document, node, position).ok())
             .as_ref()?;
         match target {
-            ChildMidiTarget::RackVolume => (rack.kind != RackKind::Midi).then_some(None),
+            ChildMidiTarget::RackVolume => (rack.kind != RackKind::Midi).then(Leaf::default),
             ChildMidiTarget::Macro { index } => {
                 let code = device::code(node, position.kind).ok().map(i64::from);
-                (index < rack.macro_values.len()).then_some(code)
+                (index < rack.macro_values.len()).then_some(Leaf {
+                    code,
+                    ..Leaf::default()
+                })
             }
             ChildMidiTarget::ChainGain { chain } => {
-                (rack.kind != RackKind::Midi && chain < rack.chains.len()).then_some(None)
+                (rack.kind != RackKind::Midi && chain < rack.chains.len()).then(Leaf::default)
             }
             ChildMidiTarget::Effect {
                 outer, chain, slot, ..
             } => {
                 let rack = nested(rack, outer)?;
                 let chain = rack.chains.get(chain)?;
-                let children = if rack.kind == RackKind::Midi {
-                    &chain.midi
+                let (children, custom) = if rack.kind == RackKind::Midi {
+                    (&chain.midi, CUSTOM_MIDI_EFFECT)
                 } else {
-                    &chain.effects
+                    (&chain.effects, CUSTOM_EFFECT)
                 };
-                leaf(children.get(slot)?, CUSTOM_EFFECT)
+                leaf(children.get(slot)?, custom)
             }
             ChildMidiTarget::Instrument { outer, chain, .. } => {
                 let rack = nested(rack, outer)?;
@@ -275,12 +296,17 @@ fn nested(rack: &RackState, outer: Option<usize>) -> Option<&RackState> {
     }
 }
 
-fn leaf(child: &Child, custom: i32) -> Option<Option<i64>> {
-    (child.kind >= 0
-        && child.kind != custom
-        && child.plugin_id.is_empty()
-        && child.payload.rack().is_none())
-    .then_some(Some(i64::from(child.kind)))
+fn leaf(child: &Child, custom: i32) -> Option<Leaf> {
+    if !child.plugin_id.is_empty() {
+        return Some(Leaf {
+            plugin: Some(child.plugin_id.parse().ok()?),
+            ..Leaf::default()
+        });
+    }
+    (child.kind >= 0 && child.payload.rack().is_none()).then(|| Leaf {
+        custom: child.kind == custom,
+        ..Leaf::builtin(child.kind.into())
+    })
 }
 
 /// Which children of one rack an edit moved.

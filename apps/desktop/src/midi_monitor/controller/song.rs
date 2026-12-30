@@ -14,7 +14,9 @@ use crate::midi_monitor::cue_learn::Transport;
 use crate::midi_monitor::mapping;
 use crate::midi_monitor::mapping::MappingRange;
 use crate::midi_monitor::profiles::{Address, ProfileInput, Target as Key};
-use ndms_session::{ChildMidiTarget, LaunchSource, SongMidiMapping, SongMidiTarget};
+use ndms_session::{
+    ChildMidiTarget, DeviceKind, LaunchSource, MidiProgram, SongMidiMapping, SongMidiTarget,
+};
 
 mod phone;
 
@@ -422,12 +424,13 @@ impl Song {
         session: &ProjectSession,
         source: LaunchSource,
         target: LearnTarget,
+        surface: Option<&hosted::Surface<'_>>,
     ) -> Result<Command, &'static str> {
         let button = match target {
             LearnTarget::Transport(button) => Some(button),
             _ => None,
         };
-        let command = bind(session, source, target)?;
+        let command = bind(session, source, target, surface)?;
         self.own_transport
             .extend(button.map(|button| (source, button)));
         Ok(command)
@@ -479,6 +482,37 @@ fn resolve(
         SongMidiTarget::Child { device, target } => Some(LearnTarget::Device(
             device::Target::from_song_child(session, device, target, racks)?,
         )),
+        SongMidiTarget::ChildProgram {
+            device,
+            target,
+            program: MidiProgram::Custom(saved),
+        } => Some(LearnTarget::Device(device::Target::from_song_custom(
+            session, device, target, saved,
+        )?)),
+        SongMidiTarget::ChildProgram {
+            device,
+            target,
+            program: MidiProgram::Plugin(plugin),
+        } => {
+            let (ChildMidiTarget::Effect { parameter, .. }
+            | ChildMidiTarget::Instrument { parameter, .. }) = target
+            else {
+                return None;
+            };
+            let target = Some(target);
+            let target =
+                device::Target::from_song_plugin(session, device, target, parameter, plugin)?;
+            Some(LearnTarget::Hosted(target, row.name.clone()))
+        }
+        SongMidiTarget::Plugin {
+            device,
+            parameter,
+            plugin,
+        } => {
+            let target =
+                device::Target::from_song_plugin(session, device, None, parameter, plugin)?;
+            Some(LearnTarget::Hosted(target, row.name.clone()))
+        }
     }
 }
 
@@ -512,8 +546,9 @@ pub(super) fn bind(
     session: &ProjectSession,
     source: LaunchSource,
     target: LearnTarget,
+    surface: Option<&hosted::Surface<'_>>,
 ) -> Result<Command, &'static str> {
-    let (target, name) = song_target(session, target)?;
+    let (target, name) = song_target(session, target, surface)?;
     Ok(Command::SetSongMidiMapping {
         target,
         mapping: Some(LaunchMapping::new(source)),
@@ -524,6 +559,7 @@ pub(super) fn bind(
 fn song_target(
     session: &ProjectSession,
     target: LearnTarget,
+    surface: Option<&hosted::Surface<'_>>,
 ) -> Result<(SongMidiTarget, String), &'static str> {
     Ok(match target {
         LearnTarget::Fixed(track, param) if session.track_index(track).is_some() => (
@@ -549,6 +585,16 @@ fn song_target(
         LearnTarget::Device(d) => d
             .song_target(session)
             .ok_or("Select an available built-in or Custom device parameter. Use a rack macro for a MIDI effect in an Instrument Rack.")?,
+        LearnTarget::Hosted(target, name) => {
+            let saved = surface.and_then(|surface| {
+                let (address, parameter) = target.hosted_parameter(session, surface, &name)?;
+                let mut listed = surface.info.parameters.iter();
+                let position = listed.position(|p| p.id == address.parameter)?;
+                let target = target.song_plugin(session, position)?;
+                Some((target, parameter.name.clone()))
+            });
+            saved.ok_or("The plug-in parameter is no longer available for MIDI Learn.")?
+        }
         _ => return Err("Select a fixed track, Cue level, transport button or device parameter."),
     })
 }
@@ -567,7 +613,7 @@ impl Controller {
             egui::Checkbox::new(&mut self.song.learn, "Save MIDI Learn in song"),
         );
         if learn
-            .on_hover_text("Save fixed mixer, Cue, transport, rack and built-in or Custom device controls with the song. Use a MIDI CC or note or a gamepad control, or grant a phone Control access in Remote.")
+            .on_hover_text("Save fixed mixer, Cue, transport, rack and device controls with the song. A plug-in follows the control while its editor is open. Use a MIDI CC or note or a gamepad control, or grant a phone Control access in Remote.")
             .changed()
         {
             self.pending = None;
@@ -602,11 +648,22 @@ impl Controller {
                                 )
                             })
                             .unwrap_or_else(|| name.clone()),
-                        SongMidiTarget::Child { device, target } => {
+                        SongMidiTarget::Child { device, target }
+                        | SongMidiTarget::ChildProgram { device, target, .. } => {
                             let track = session
-                                .song_midi_device(*device)
-                                .and_then(|(track, ..)| track_name(session, track));
+                                .song_midi_place(*device)
+                                .and_then(|(track, _)| track_name(session, track));
                             let place = place(*target);
+                            format!("{} · {place} · {name}", track.unwrap_or_default())
+                        }
+                        SongMidiTarget::Plugin { device, .. } => {
+                            let place = session.song_midi_place(*device);
+                            let (track, stage) = place.unzip();
+                            let track = track.and_then(|track| track_name(session, track));
+                            let place = match stage {
+                                Some(DeviceKind::Instrument) => "Plug-in instrument",
+                                _ => "Plug-in effect",
+                            };
                             format!("{} · {place} · {name}", track.unwrap_or_default())
                         }
                     };

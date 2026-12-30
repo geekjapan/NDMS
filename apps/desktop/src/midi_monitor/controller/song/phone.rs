@@ -18,7 +18,7 @@ impl Controller {
         if matches!(target, LearnTarget::Transport(_)) {
             return None;
         }
-        song_target(session, target).ok()
+        song_target(session, target, None).ok()
     }
 }
 

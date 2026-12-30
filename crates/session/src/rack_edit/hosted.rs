@@ -237,6 +237,20 @@ impl ProjectSession {
         (self.rack_owner(leaf.track) == Some(track)).then_some(leaf)
     }
 
+    /// The rack of a track that holds an activated plug-in.
+    pub fn rack_with_hosted(
+        &self,
+        track: TrackId,
+        device: DeviceId,
+        plugin: PluginId,
+    ) -> Option<(DeviceId, RackHostedPosition)> {
+        let mut racks = self.current.ids.1.keys();
+        racks.find_map(|&rack| {
+            let child = self.hosted_rack_child(track, rack, device, plugin)?;
+            Some((rack, child))
+        })
+    }
+
     pub fn hosted_rack_effect(
         &self,
         track: TrackId,

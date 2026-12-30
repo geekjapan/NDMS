@@ -44,7 +44,10 @@ pub use live_mix::{ListenerEdit, ListenerTarget, MixerStep};
 mod midi_import;
 pub use midi_import::{MidiImportTarget, MidiImportWork, PreparedMidiImport, read_midi_audition};
 mod song_midi;
-pub use song_midi::{ChildMidiTarget, CustomMidiParameter, SongMidiMapping, SongMidiTarget};
+pub use song_midi::{
+    ChildMidiTarget, CustomMidiParameter, MidiProgram, PluginMidiParameter, SongMidiMapping,
+    SongMidiTarget,
+};
 mod midi_input;
 pub use midi_input::{MidiInputPort, MidiInputRouting};
 mod midi_output_role;

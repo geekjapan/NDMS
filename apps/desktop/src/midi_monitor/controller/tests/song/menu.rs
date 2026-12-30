@@ -72,6 +72,8 @@ impl Menu {
     }
 
     fn open_on(&mut self, label: &str, keyboard: bool) -> FullOutput {
+        // The mixer settles its strips in the second frame.
+        self.frame(vec![]);
         let initial = self.frame(vec![]);
         let (id, bounds) = node(&initial, label);
         if keyboard {
@@ -152,7 +154,9 @@ fn node(frame: &FullOutput, label: &str) -> (egui::accesskit::NodeId, egui::acce
     nodes
         .iter()
         .find_map(|(id, n)| {
-            (n.label().or(n.value())?.trim_end_matches(" ⏵") == label).then_some((*id, n.bounds()?))
+            (n.label().or(n.value())?.trim_end_matches(" ⏵") == label
+                && (label != "Cue gain" || n.role() == egui::accesskit::Role::Slider))
+                .then_some((*id, n.bounds()?))
         })
         .unwrap_or_else(|| {
             panic!(
@@ -281,6 +285,7 @@ fn f1009_controller_menu_leaves_active_learning_and_existing_bindings_alone() {
         &m.session,
         cc(106).launch_source().unwrap(),
         LearnTarget::Fixed(track, Parameter::Solo),
+        None,
     )
     .unwrap();
     m.session

@@ -2,17 +2,45 @@
 // Nota CustomDeviceBody and CustomInstrumentCard bind knobs to parameter slots.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
+use ndms_racks::{Chain, RackState};
+use ndms_session::{
+    ChildMidiTarget, Command, DeviceKind, ProjectSession, RackCustomParameter, TrackId,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{ChildPath, DeviceId, Parameter, Target};
-use crate::custom_devices::{Device, Review};
+use crate::custom_devices::{Device, RackOwner, Review, Target as Location};
+
+/// An audio effect in a rack chain. `outer` is the chain that holds a nested Drum Rack.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Place {
+    pub outer: Option<usize>,
+    pub chain: usize,
+    pub slot: usize,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Path {
     stage: DeviceKind,
     binding: [u8; 32],
     parameter: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rack: Option<Place>,
+}
+
+/// The device or the rack `id` of a track, and the effect inside that rack.
+fn location(track: TrackId, id: DeviceId, stage: DeviceKind, rack: Option<Place>) -> Location {
+    let device = Device { track, id, stage };
+    match rack {
+        None => Location::Track(device),
+        Some(Place { outer, chain, slot }) => Location::Rack {
+            owner: RackOwner::Track(device),
+            outer_chain: outer,
+            chain,
+            slot,
+        },
+    }
 }
 
 impl Path {
@@ -23,16 +51,37 @@ impl Path {
         }
     }
 
-    pub(super) fn restore(stage: DeviceKind, parameter: ndms_session::CustomMidiParameter) -> Self {
+    pub(super) fn restore(
+        stage: DeviceKind,
+        rack: Option<Place>,
+        parameter: ndms_session::CustomMidiParameter,
+    ) -> Self {
         Self {
             stage,
             binding: parameter.binding,
             parameter: parameter.parameter,
+            rack,
         }
     }
 
+    /// The place in a rack, with the parameter slot that Nota saves.
+    pub(super) fn song(self, parameter: usize) -> Option<ChildMidiTarget> {
+        let Place { outer, chain, slot } = self.rack?;
+        Some(ChildMidiTarget::Effect {
+            outer,
+            chain,
+            slot,
+            parameter,
+        })
+    }
+
     pub(super) fn label(self) -> String {
-        label(self.stage).into()
+        let Some(Place { outer, chain, slot }) = self.rack else {
+            return label(self.stage).into();
+        };
+        let outer = outer.map_or_else(String::new, |outer| format!("Chain {} · ", outer + 1));
+        let effect = label(DeviceKind::Audio);
+        format!("Rack · {outer}Chain {} · {} {effect}", chain + 1, slot + 1)
     }
 
     pub(super) fn read(
@@ -41,11 +90,7 @@ impl Path {
         track: TrackId,
         id: DeviceId,
     ) -> Option<Vec<Parameter>> {
-        let device = Device {
-            track,
-            id,
-            stage: self.stage,
-        };
+        let device = location(track, id, self.stage, self.rack);
         let controls = Review::controller_parameters(session, device)?;
         if self.binding != controls.binding {
             return None;
@@ -64,12 +109,27 @@ impl Path {
         }])
     }
 
-    pub(super) fn command(self, device: DeviceId, normalized: f64) -> Command {
-        Command::SetCustomDeviceParameter {
-            device,
-            parameter_id: self.parameter,
-            normalized: normalized as f32,
-        }
+    pub(super) fn command(
+        self,
+        device: DeviceId,
+        parameter: usize,
+        normalized: f64,
+    ) -> Option<Command> {
+        let normalized = normalized as f32;
+        let Some(Place { outer, chain, slot }) = self.rack else {
+            return Some(Command::SetCustomDeviceParameter {
+                device,
+                parameter_id: self.parameter,
+                normalized,
+            });
+        };
+        let control = RackCustomParameter {
+            outer_chain: outer,
+            chain,
+            slot,
+            parameter: u8::try_from(parameter).ok()?,
+        };
+        Some(control.command(device, normalized))
     }
 }
 
@@ -84,13 +144,10 @@ fn label(stage: DeviceKind) -> &'static str {
 pub(super) fn from_nota(
     session: &ProjectSession,
     host: Target,
+    rack: Option<Place>,
     parameter_id: Option<&str>,
 ) -> Option<Target> {
-    let device = Device {
-        track: host.track,
-        id: host.id,
-        stage: host.stage,
-    };
+    let device = location(host.track, host.id, host.stage, rack);
     let controls = Review::controller_parameters(session, device)?;
     let slot = |index: usize| {
         controls
@@ -111,6 +168,7 @@ pub(super) fn from_nota(
             stage: host.stage,
             binding: controls.binding,
             parameter: parameter.id,
+            rack,
         })),
         index: usize::from(parameter.slot),
         ..host
@@ -123,11 +181,50 @@ pub(super) fn choices(
     slot: usize,
     choices: &mut Vec<(Target, String)>,
 ) {
-    let device = Device {
-        track: host.track,
-        id: host.id,
-        stage: host.stage,
+    add_controls(session, host, None, choices, |_, control| {
+        format!("{} {} · {control}", slot + 1, label(host.stage))
+    });
+}
+
+/// The Custom effects in the chains of a rack and of the Drum Racks inside it.
+pub(super) fn rack_choices(
+    session: &ProjectSession,
+    root: &RackState,
+    host: Target,
+    host_slot: usize,
+    choices: &mut Vec<(Target, String)>,
+) {
+    let mut effects = |outer, chains: &[Chain]| {
+        for (chain, row) in chains.iter().enumerate() {
+            for (slot, child) in row.effects.iter().enumerate() {
+                let node = serde_json::json!({"builtinKind": child.kind});
+                let custom = crate::custom_devices::kind(DeviceKind::Audio, &node).is_some();
+                if !custom || !child.plugin_id.is_empty() {
+                    continue;
+                }
+                let place = Place { outer, chain, slot };
+                add_controls(session, host, Some(place), choices, |path, control| {
+                    format!("{} {} · {control}", host_slot + 1, path.label())
+                });
+            }
+        }
     };
+    effects(None, &root.chains);
+    for (outer, chain) in root.chains.iter().enumerate() {
+        if let Some(rack) = chain.instrument.payload.rack() {
+            effects(Some(outer), &rack.chains);
+        }
+    }
+}
+
+fn add_controls(
+    session: &ProjectSession,
+    host: Target,
+    rack: Option<Place>,
+    choices: &mut Vec<(Target, String)>,
+    title: impl Fn(Path, &str) -> String,
+) {
+    let device = location(host.track, host.id, host.stage, rack);
     let Some(controls) = Review::controller_parameters(session, device) else {
         return;
     };
@@ -136,15 +233,13 @@ pub(super) fn choices(
             stage: host.stage,
             binding: controls.binding,
             parameter: control.id,
+            rack,
         };
         let target = Target {
             child: Some(ChildPath::Custom(path)),
             index: usize::from(control.slot),
             ..host
         };
-        choices.push((
-            target,
-            format!("{} {} · {}", slot + 1, label(host.stage), control.name),
-        ));
+        choices.push((target, title(path, &control.name)));
     }
 }

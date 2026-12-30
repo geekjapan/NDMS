@@ -412,6 +412,7 @@ fn f1037_gamepad_mappings_learned_into_a_song_work_on_another_computer() {
                 number: 31,
             },
             LearnTarget::Fixed(track, Parameter::Gain),
+            None,
         )
         .unwrap();
     session.apply_manual(session.stamp(), &[gain]).unwrap();
@@ -1053,6 +1054,7 @@ fn shared_cc_in_a_saved_song_is_one_hardware_edit_then_relearn_moves_only_one_ta
             p,
             cc(number).launch_source().unwrap(),
             LearnTarget::Fixed(p.track_id(track).unwrap(), parameter),
+            None,
         )
         .unwrap()
     };
@@ -1239,6 +1241,7 @@ fn a_song_rebind_takes_over_one_fixed_target_until_removed_or_undone() {
             &project,
             cc(31).launch_source().unwrap(),
             LearnTarget::Fixed(track, Parameter::Pan),
+            None,
         )
         .unwrap();
     project.apply_manual(project.stamp(), &[move_pan]).unwrap();
@@ -1375,6 +1378,7 @@ fn f0772_phone_learn_requires_local_consent_and_binds_only_the_first_new_touch()
 }
 
 mod menu;
+mod programs;
 
 // MidiLearnService.SaveMappings writes every rack control to midimap.json, so a song opens
 // with them on another computer. NDMS kept them in this computer's settings only.

@@ -252,19 +252,41 @@ impl Approvals {
         id: DeviceId,
         parameter: u32,
     ) -> bool {
-        let Some(grant) = self.active.get(&GrantKey::Track(id)) else {
-            return false;
+        self.allows_controller(session, GrantKey::Track(id), |p| p.id == parameter)
+    }
+
+    pub(crate) fn allows_rack_controller_parameter(
+        &self,
+        session: &ProjectSession,
+        rack: DeviceId,
+        control: ndms_session::RackCustomParameter,
+    ) -> bool {
+        let path = ndms_racks::HostedEffectAddress {
+            drum: control.outer_chain,
+            chain: control.chain,
+            slot: control.slot,
         };
-        let super::Target::Track(device) = grant.review.target else {
+        self.allows_controller(session, GrantKey::RackTrack(rack, path), |p| {
+            p.slot == control.parameter
+        })
+    }
+
+    fn allows_controller(
+        &self,
+        session: &ProjectSession,
+        key: GrantKey,
+        parameter: impl Fn(&ndms_custom::Parameter) -> bool,
+    ) -> bool {
+        let Some(grant) = self.active.get(&key) else {
             return false;
         };
         grant.source_stamp == session.stamp()
-            && grant.program.parameters().iter().any(|p| p.id == parameter)
+            && grant.program.parameters().iter().any(parameter)
             // An approved device can still be waiting for its first renderer
             // while stopped. Only the untrusted fault closes the grant here.
             && grant.telemetry.fault().0 != 3
             && grant.review.matches(session)
-            && Review::controller_parameters(session, device)
+            && Review::controller_parameters(session, grant.review.target)
                 .is_some_and(|controls| controls.binding == grant.key.binding)
     }
 }

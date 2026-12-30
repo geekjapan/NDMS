@@ -9,6 +9,7 @@ use crate::{
     identity::{DevicePosition, Identities},
     launch_mapping::{editable, global, row_index},
 };
+use ndms_plugins::PluginId;
 use ndms_project::ProjectDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,6 +27,23 @@ pub struct CustomMidiParameter {
     pub parameter: u32,
 }
 
+/// A parameter of a hosted plug-in. Nota saves its position in the plug-in's list and, for a
+/// plug-in of the track, the plug-in's own ID (MidiLearnService.cs:456).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PluginMidiParameter {
+    pub plugin: PluginId,
+    /// Not in a row that Nota wrote for a plug-in inside a rack.
+    pub id: Option<u32>,
+}
+
+/// What a device that runs a program needs beside its place in a rack.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum MidiProgram {
+    /// A row of Nota names only the parameter slot of a Custom device.
+    Custom(Option<CustomMidiParameter>),
+    Plugin(PluginMidiParameter),
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum SongMidiTarget {
     Mixer(ControllerTarget),
@@ -37,6 +55,18 @@ pub enum SongMidiTarget {
     Child {
         device: DeviceId,
         target: ChildMidiTarget,
+    },
+    /// A Custom device or a plug-in inside the rack `device`.
+    ChildProgram {
+        device: DeviceId,
+        target: ChildMidiTarget,
+        program: MidiProgram,
+    },
+    /// A plug-in of the track. `parameter` is its position in the plug-in's list.
+    Plugin {
+        device: DeviceId,
+        parameter: usize,
+        plugin: PluginMidiParameter,
     },
 }
 
@@ -83,6 +113,25 @@ fn builtin(node: &Value, kind: DeviceKind) -> Option<i64> {
         "kind"
     }]
     .as_i64()
+}
+
+fn track_plugin(node: &Value) -> Option<PluginId> {
+    node["pluginId"].as_str()?.parse().ok()
+}
+
+/// The parameter that a row stores for this plug-in. A row of NDMS names the plug-in too, so
+/// that another one in its place does not take the control over.
+fn plugin_parameter(row: &Value, plugin: PluginId) -> Option<PluginMidiParameter> {
+    let saved = &row["NdmsPlugin"];
+    if saved.is_null() {
+        let id = row["ParamId"].as_str().filter(|_| row["Kind"] == 1);
+        // VST2 numbers its parameters by position, which the row has too.
+        let id = id.filter(|_| !matches!(plugin, PluginId::Vst2(_)));
+        let id = id.and_then(|id| plugin.automation_parameter_number(id));
+        return Some(PluginMidiParameter { plugin, id });
+    }
+    let saved: PluginMidiParameter = serde_json::from_value(saved.clone()).ok()?;
+    (saved.plugin == plugin).then_some(saved)
 }
 
 /// The saved ID of a built-in instrument's control, as `GetPluginParameterId` in Nota DAW.
@@ -142,6 +191,12 @@ fn read_control(row: &Value, ids: &Identities) -> Option<LaunchMapping> {
 }
 
 impl ProjectSession {
+    /// The track and place of a device that a mapping names, whatever it runs.
+    pub fn song_midi_place(&self, device: DeviceId) -> Option<(crate::TrackId, DeviceKind)> {
+        let pos = self.current.ids.device_position(device)?;
+        Some((self.track_id(pos.track)?, pos.kind))
+    }
+
     pub fn song_midi_device(&self, device: DeviceId) -> Option<(crate::TrackId, DeviceKind, i32)> {
         let pos = self.current.ids.device_position(device)?;
         let node = device::node(self.document().manifest(), pos);
@@ -157,21 +212,49 @@ impl ProjectSession {
             .filter_map(move |row| {
                 let mapping = read_control(row, &self.current.ids)?;
                 let kind = row["Kind"].as_i64()?;
-                let target = if let Some((pos, target)) =
-                    child::position(row).filter(|(pos, target)| {
-                        !matches!(target, ChildMidiTarget::Macro { .. })
-                            || child::is_rack(
-                                device::node(self.document().manifest(), *pos),
-                                pos.kind,
-                            )
-                    }) {
+                let manifest = self.document().manifest();
+                let place = child::position(row);
+                let plugin = place.and_then(|(pos, target)| {
+                    matches!(target, ChildMidiTarget::Macro { .. }).then_some(())?;
+                    Some((pos, track_plugin(device::node(manifest, pos))?))
+                });
+                let target = if let Some((pos, plugin)) = plugin {
+                    SongMidiTarget::Plugin {
+                        device: self.device_id_at_track_index(pos.track, pos.kind, pos.index)?,
+                        parameter: row_index(row, "ParamIndex")?,
+                        plugin: plugin_parameter(row, plugin)?,
+                    }
+                } else if let Some((pos, target)) = place.filter(|(pos, target)| {
+                    !matches!(target, ChildMidiTarget::Macro { .. })
+                        || child::is_rack(device::node(manifest, *pos), pos.kind)
+                }) {
                     let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
-                    let code =
-                        hosts.builtin(self.document(), self.document().manifest(), pos, target)?;
-                    if row.get("NdmsBuiltin").is_some_and(|k| k.as_i64() != code) {
+                    let leaf = hosts.leaf(self.document(), manifest, pos, target)?;
+                    if row
+                        .get("NdmsBuiltin")
+                        .is_some_and(|k| k.as_i64() != leaf.code)
+                    {
                         return None;
                     }
-                    SongMidiTarget::Child { device, target }
+                    let program = match (leaf.plugin, row.get("NdmsCustom")) {
+                        (Some(plugin), _) => {
+                            Some(MidiProgram::Plugin(plugin_parameter(row, plugin)?))
+                        }
+                        (None, custom) if leaf.custom => Some(MidiProgram::Custom(match custom {
+                            Some(c) => Some(serde_json::from_value(c.clone()).ok()?),
+                            None => None,
+                        })),
+                        (None, Some(_)) => return None,
+                        (None, None) => None,
+                    };
+                    match program {
+                        Some(program) => SongMidiTarget::ChildProgram {
+                            device,
+                            target,
+                            program,
+                        },
+                        None => SongMidiTarget::Child { device, target },
+                    }
                 } else if matches!(kind, 0..=2) {
                     let pos = direct_position(row)?;
                     let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
@@ -228,6 +311,11 @@ pub(crate) fn edit(
         return Err(SessionError::InvalidEdit("invalid MIDI control"));
     }
     let mut parameter_id = None;
+    let mut hosted = None;
+    let program = match target {
+        SongMidiTarget::ChildProgram { program, .. } => Some(program),
+        _ => None,
+    };
     let (kind, track, slot, param, sub, custom, builtin) = match target {
         SongMidiTarget::Mixer(t) => {
             if !allowed(t) {
@@ -271,11 +359,49 @@ pub(crate) fn edit(
                 Some(code),
             )
         }
-        SongMidiTarget::Child { device, target } => {
+        SongMidiTarget::Plugin {
+            device,
+            parameter,
+            plugin,
+        } => {
             let pos = device::position(candidate, device)?;
-            let code = child::Hosts::default()
-                .builtin(&candidate.document, &candidate.manifest, pos, target)
+            if pos.kind == DeviceKind::Midi
+                || track_plugin(device::get(candidate, pos)) != Some(plugin.plugin)
+            {
+                return Err(SessionError::InvalidEdit("missing plug-in"));
+            }
+            let parameter = i32::try_from(parameter)
+                .map_err(|_| SessionError::InvalidEdit("invalid plug-in mapping"))?;
+            parameter_id = plugin
+                .id
+                .map(|id| plugin.plugin.automation_parameter_id(id));
+            hosted = Some(plugin);
+            (
+                1,
+                pos.track as i64,
+                i64::from(crate::rack_edit::host(pos)?),
+                i64::from(parameter),
+                -1,
+                None,
+                None,
+            )
+        }
+        SongMidiTarget::Child { device, target }
+        | SongMidiTarget::ChildProgram { device, target, .. } => {
+            let pos = device::position(candidate, device)?;
+            let leaf = child::Hosts::default()
+                .leaf(&candidate.document, &candidate.manifest, pos, target)
                 .ok_or(SessionError::InvalidEdit("missing rack control"))?;
+            let custom = match program {
+                Some(MidiProgram::Plugin(plugin)) if leaf.plugin == Some(plugin.plugin) => {
+                    hosted = Some(plugin);
+                    None
+                }
+                Some(MidiProgram::Custom(Some(custom))) if leaf.custom => Some(custom),
+                None if leaf.plugin.is_none() && !leaf.custom => None,
+                _ => return Err(SessionError::InvalidEdit("missing rack program")),
+            };
+            let code = leaf.code;
             let address = target
                 .address(crate::rack_edit::host(pos)?)
                 .ok_or(SessionError::InvalidEdit("invalid rack mapping"))?;
@@ -288,7 +414,7 @@ pub(crate) fn edit(
                 address.device,
                 address.parameter,
                 address.sub,
-                None,
+                custom,
                 code,
             )
         }
@@ -308,7 +434,12 @@ pub(crate) fn edit(
                 Some(code) if kind == 1 && sub < 0 && custom.is_none() => {
                     instrument_parameter(r, code).map(|index| index as i64) == Some(param)
                 }
-                _ => r.get("ParamIndex").map_or(Some(-1), Value::as_i64) == Some(param),
+                _ => match hosted.and_then(|asked: PluginMidiParameter| {
+                    asked.id.zip(plugin_parameter(r, asked.plugin)?.id)
+                }) {
+                    Some((asked, saved)) => asked == saved,
+                    None => r.get("ParamIndex").map_or(Some(-1), Value::as_i64) == Some(param),
+                },
             }
             && (sub < 0 || r["Sub"].as_i64() == Some(sub))
             && read_control(r, ids).is_some()
@@ -331,6 +462,9 @@ pub(crate) fn edit(
             update["ParamId"] = json!(name);
         }
     }
+    if let Some(plugin) = hosted {
+        update["NdmsPlugin"] = json!(plugin);
+    }
     if sub >= 0 {
         update["Sub"] = json!(sub);
     }
@@ -351,6 +485,7 @@ pub(crate) fn edit(
     rows.retain(|row| !matches(row) || !std::mem::replace(&mut kept, true));
     let fields = rows[first].as_object_mut().unwrap();
     fields.remove("NdmsCustom");
+    fields.remove("NdmsPlugin");
     fields.remove("ScopeTrackIndex");
     fields.extend(update.as_object().unwrap().clone());
     if move_after_peers {

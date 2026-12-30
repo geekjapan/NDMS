@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // MidiLearn.cs MidiTargetKind 11, 12, 23, 24 and 27 to 29 at ea4778c2.
 
+use ndms_plugins::PluginId;
 use ndms_project::ProjectDocument;
 use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
 use ndms_session::{
-    ChildMidiTarget as Inner, Command, DeviceId, DeviceKind, LaunchMapping, LaunchSource,
-    ProjectSession, RackEdit, RhythmEdit, SongMidiTarget,
+    ChildMidiTarget as Inner, Command, CustomMidiParameter, DeviceId, DeviceKind, LaunchMapping,
+    LaunchSource, MidiProgram, PluginMidiParameter, ProjectSession, RackEdit, RhythmEdit,
+    SongMidiTarget,
 };
 use serde_json::{Value, json};
 
@@ -691,4 +693,222 @@ fn a_twin_control_from_its_first_layout_is_found_where_it_is_now() {
     assert_eq!(parameter(&document), now);
     document.edit_midi_map().unwrap()[0]["ParamId"] = json!(twin.parameters[old].id);
     assert_eq!(parameter(&document), old);
+}
+
+const VST3: PluginId = PluginId::Vst3([7; 16]);
+const VST2: PluginId = PluginId::Vst2(9);
+
+/// A plug-in as the instrument and the effect of a chain, a Custom effect after them, and a
+/// plug-in effect on the track.
+fn programs() -> ProjectSession {
+    let hosted = |plugin: PluginId| Child {
+        plugin_id: plugin.to_string(),
+        ..child(-1)
+    };
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: hosted(VST3),
+        effects: vec![hosted(VST2), child(28)],
+        ..Default::default()
+    });
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let manifest = json!({"formatVersion": 39, "tracks": [
+        {"type": 1, "name": "Rack", "instrument": {"kind": 3, "state": state},
+         "devices": [{"builtinKind": -1, "pluginId": VST3}]}]});
+    ProjectSession::new(document.with_manifest(manifest).unwrap())
+}
+
+fn in_rack(device: DeviceId, target: Inner, program: MidiProgram) -> SongMidiTarget {
+    SongMidiTarget::ChildProgram {
+        device,
+        target,
+        program,
+    }
+}
+
+fn plugin(plugin: PluginId, id: Option<u32>) -> PluginMidiParameter {
+    PluginMidiParameter { plugin, id }
+}
+
+fn program_targets(session: &ProjectSession) -> [SongMidiTarget; 4] {
+    let rack = device(session, 0, DeviceKind::Instrument, 0);
+    let at = |slot, parameter| Inner::Effect {
+        outer: None,
+        chain: 0,
+        slot,
+        parameter,
+    };
+    let instrument = Inner::Instrument {
+        outer: None,
+        chain: 0,
+        parameter: 5,
+    };
+    let custom = CustomMidiParameter {
+        binding: [3; 32],
+        parameter: 41,
+    };
+    [
+        in_rack(
+            rack,
+            instrument,
+            MidiProgram::Plugin(plugin(VST3, Some(900))),
+        ),
+        in_rack(rack, at(0, 2), MidiProgram::Plugin(plugin(VST2, Some(2)))),
+        in_rack(rack, at(1, 1), MidiProgram::Custom(Some(custom))),
+        SongMidiTarget::Plugin {
+            device: device(session, 0, DeviceKind::Audio, 0),
+            parameter: 6,
+            plugin: plugin(VST3, Some(901)),
+        },
+    ]
+}
+
+#[test]
+fn plug_ins_and_custom_effects_are_saved_at_their_nota_address() {
+    // MidiLearnService.cs:446-540. Only a plug-in of the track (kind 1) gets a ParamId.
+    let mut session = programs();
+    let targets = program_targets(&session);
+    for (number, target) in targets.iter().enumerate() {
+        learn(&mut session, *target, number as u8);
+    }
+    let addresses = [
+        json!([24, 0, -1, 5, 0, 0]),
+        json!([23, 0, -1, 2, 0, 1]),
+        json!([23, 0, -1, 1, 1, 2]),
+        json!([1, 0, 0, 6, null, 3]),
+    ];
+    assert_eq!(rows(&session), addresses);
+    assert_eq!(learned(&session), targets);
+    let ids: Vec<_> = session
+        .document()
+        .midi_map_rows()
+        .iter()
+        .map(|row| row["ParamId"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        ids,
+        [None, None, None, Some(VST3.automation_parameter_id(901))]
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("programs.nota");
+    let saved = ndms_storage::save_as(session.document(), &path).unwrap();
+    let mut reopened = ProjectSession::new(saved);
+    assert_eq!(rows(&reopened), addresses);
+    let targets = program_targets(&reopened);
+    assert_eq!(learned(&reopened), targets);
+    for (index, target) in targets.iter().enumerate() {
+        learn(&mut reopened, *target, 60 + index as u8);
+        assert_eq!(rows(&reopened).len(), 4);
+        assert_eq!(rows(&reopened)[index][5], 60 + index);
+        reopened.undo(reopened.stamp()).unwrap();
+        assert_eq!(rows(&reopened), addresses);
+    }
+}
+
+#[test]
+fn a_row_of_nota_finds_the_plug_in_and_the_custom_effect_by_position() {
+    let session = programs();
+    let expected = program_targets(&session);
+    let mut document = session.document().clone();
+    let row = |kind: i64, device: i64, parameter: i64, sub: Value, id: Value| {
+        json!({"Kind": kind, "TrackIndex": 0, "DeviceIndex": device, "ParamIndex": parameter,
+            "Sub": sub, "ParamId": id, "SourceKind": 0, "Channel": 0, "Number": 20})
+    };
+    document.edit_midi_map().unwrap().extend([
+        row(24, -1, 5, json!(0), Value::Null),
+        row(23, -1, 2, json!(0), Value::Null),
+        row(23, -1, 1, json!(1), Value::Null),
+        row(
+            1,
+            0,
+            6,
+            Value::Null,
+            json!(VST3.automation_parameter_id(901)),
+        ),
+    ]);
+    let session = ProjectSession::new(document);
+    let racks = learned(&session);
+    let stored = |target: SongMidiTarget, program| match target {
+        SongMidiTarget::ChildProgram { target, .. } => (target, program),
+        target => panic!("{target:?}"),
+    };
+    let found: Vec<_> = racks[..3]
+        .iter()
+        .map(|target| match *target {
+            SongMidiTarget::ChildProgram {
+                target, program, ..
+            } => (target, program),
+            target => panic!("{target:?}"),
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            stored(expected[0], MidiProgram::Plugin(plugin(VST3, None))),
+            stored(expected[1], MidiProgram::Plugin(plugin(VST2, None))),
+            stored(expected[2], MidiProgram::Custom(None)),
+        ]
+    );
+    assert!(matches!(
+        racks[3],
+        SongMidiTarget::Plugin { parameter: 6, plugin: found, .. } if found == plugin(VST3, Some(901))
+    ));
+}
+
+#[test]
+fn another_plug_in_in_the_same_place_does_not_take_the_control_over() {
+    let mut session = programs();
+    for (number, target) in program_targets(&session).iter().enumerate() {
+        learn(&mut session, *target, number as u8);
+    }
+    let mut document = session.document().clone();
+    let other = PluginMidiParameter {
+        plugin: PluginId::Vst3([8; 16]),
+        id: Some(900),
+    };
+    for index in [0, 1, 3] {
+        document.edit_midi_map().unwrap()[index]["NdmsPlugin"] = json!(other);
+    }
+    let changed = ProjectSession::new(document);
+    assert_eq!(learned(&changed), [program_targets(&changed)[2]]);
+    assert_eq!(rows(&changed).len(), 4);
+
+    // The plug-in and the kind of program must be those of the place.
+    let [instrument, effect, custom, track] = program_targets(&session);
+    let swap = |target: SongMidiTarget, with: SongMidiTarget| match (target, with) {
+        (
+            SongMidiTarget::ChildProgram { device, target, .. },
+            SongMidiTarget::ChildProgram { program, .. },
+        ) => in_rack(device, target, program),
+        targets => panic!("{targets:?}"),
+    };
+    let SongMidiTarget::Plugin { device, .. } = track else {
+        panic!("{track:?}")
+    };
+    for target in [
+        swap(instrument, effect),
+        swap(custom, effect),
+        swap(effect, custom),
+        SongMidiTarget::Plugin {
+            device,
+            parameter: 0,
+            plugin: plugin(VST2, Some(0)),
+        },
+    ] {
+        let command = Command::SetSongMidiMapping {
+            target,
+            mapping: Some(LaunchMapping::new(LaunchSource::Cc {
+                channel: 0,
+                number: 1,
+            })),
+            name: "Knob".into(),
+        };
+        let stamp = session.stamp();
+        let result = session.apply_manual(stamp, &[command]);
+        assert!(result.is_err(), "{target:?}");
+        assert_eq!(session.stamp(), stamp);
+    }
 }

@@ -33,6 +33,16 @@ impl Playback {
             .allows_controller_parameter(session, id, parameter)
     }
 
+    pub(crate) fn allows_custom_rack_controller_parameter(
+        &self,
+        session: &ProjectSession,
+        rack: ndms_session::DeviceId,
+        control: ndms_session::RackCustomParameter,
+    ) -> bool {
+        self.custom_permissions
+            .allows_rack_controller_parameter(session, rack, control)
+    }
+
     pub(crate) fn review_custom_replacement(
         &self,
         session: &ProjectSession,

@@ -2096,11 +2096,11 @@ impl Controller {
                                         .and_then(|source| session_launch::learn_command(learn, LaunchMapping::new(source), session))
                                         .map(|command| edits.launch_mappings.push(command))
                                 }
-                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::Master | LearnTarget::CueLevel | LearnTarget::Transport(_) if learn_in_song => {
+                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::Hosted(..) | LearnTarget::Master | LearnTarget::CueLevel | LearnTarget::Transport(_) if learn_in_song => {
                                     learned_source = Some(signal.control);
                                     signal.control.launch_source()
                                         .ok_or("Use a MIDI CC or note to learn into a song.")
-                                        .and_then(|source| self.song.learn(session, source, target))
+                                        .and_then(|source| self.song.learn(session, source, target, surface))
                                         .map(|command| edits.song_mappings.push(command))
                                 }
                                 _ => self.preferences.bind(
