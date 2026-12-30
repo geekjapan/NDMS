@@ -57,7 +57,7 @@ pub(crate) mod time_ruler;
 ))]
 mod transport_learn_tests;
 pub(super) mod transport_overflow;
-mod transport_readouts;
+pub(crate) mod transport_readouts;
 #[cfg(test)]
 mod transport_readouts_tests;
 

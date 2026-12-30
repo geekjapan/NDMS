@@ -3,6 +3,7 @@
 // ea4778c2 (Transport.h 47-59, RenderBlockLoop.cpp 284-325 and 536-555).
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
@@ -86,7 +87,7 @@ impl LoopRegion {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Epoch {
     passes: Passes,
     /// The lap that plays on the first frame.
@@ -96,9 +97,9 @@ struct Epoch {
     edit: Option<Tempo>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Tempo {
-    bpm: f64,
+    map: Arc<TempoMap>,
     /// The beat that a passed loop end took the playhead back from.
     left: Option<f64>,
 }
@@ -169,12 +170,13 @@ impl LoopClock {
             return Err(RecordingError::Data("project tempo order"));
         }
         if change.count_in.is_some() {
-            self.count_in.push(*change);
+            self.count_in.push(change.clone());
         }
-        let left = if change.held {
+        let map = change.clock()?;
+        let left = if change.keeps_beat() {
             change.beat
         } else {
-            self.linear(change.bpm, self.position(frame))
+            map.frame_to_beat(self.position(frame), self.rate)
         };
         let replaced = (last.edit.is_some() && last.passes.begin() == frame)
             .then(|| self.epochs.pop().expect("the replaced edit"));
@@ -183,10 +185,10 @@ impl LoopClock {
         // A lap that an earlier edit opened on this frame stays open.
         let opened = replaced.and_then(|epoch| epoch.edit).and_then(|edit| {
             let left = edit.left?;
-            Some(if change.held {
+            Some(if change.keeps_beat() {
                 left
             } else {
-                left * change.bpm / edit.bpm
+                map.beat_at_sample(edit.map.sample_at(left, self.rate), self.rate)
             })
         });
         let wrapped = !opens && (region.wrapped || opened.is_some());
@@ -195,15 +197,11 @@ impl LoopClock {
             lap: lap + u64::from(wrapped),
             opens: opens || wrapped,
             edit: Some(Tempo {
-                bpm: change.bpm,
+                map,
                 left: wrapped.then_some(opened.unwrap_or(left)),
             }),
         });
         Ok(())
-    }
-
-    fn linear(&self, bpm: f64, position: u64) -> f64 {
-        position as f64 * bpm / (60.0 * f64::from(self.rate))
     }
 
     fn epoch_at(&self, frame: u64) -> &Epoch {
@@ -242,10 +240,9 @@ impl LoopClock {
 
     fn beat_from(&self, opening: &TempoMap, frame: u64, after: u64) -> f64 {
         let position = self.position(frame) + after;
-        match self.epoch_at(frame).edit {
-            Some(tempo) => self.linear(tempo.bpm, position),
-            None => opening.frame_to_beat(position, self.rate),
-        }
+        let edit = self.epoch_at(frame).edit.as_ref();
+        edit.map_or(opening, |tempo| &tempo.map)
+            .frame_to_beat(position, self.rate)
     }
 
     /// The beat of a capture frame. Before the take, the opening map runs back from its start.
@@ -260,10 +257,10 @@ impl LoopClock {
     pub fn reached(&self, opening: &TempoMap, frame: u64) -> f64 {
         let epoch = self.epoch_at(frame);
         if epoch.passes.begin() == frame {
-            match epoch.edit {
+            match &epoch.edit {
                 Some(Tempo {
                     left: Some(left), ..
-                }) => return left,
+                }) => return *left,
                 Some(_) if !epoch.opens => return self.beat(opening, frame),
                 _ => {}
             }
@@ -275,10 +272,9 @@ impl LoopClock {
     }
 
     pub fn bpm(&self, opening: &TempoMap, frame: u64) -> f64 {
-        match self.epoch_at(frame).edit {
-            Some(tempo) => tempo.bpm,
-            None => opening.clock_bpm(self.beat(opening, frame)),
-        }
+        let edit = self.epoch_at(frame).edit.as_ref();
+        edit.map_or(opening, |tempo| &tempo.map)
+            .clock_bpm(self.beat(opening, frame))
     }
 
     /// The frames in `frames` where a slower tempo takes the playhead back within a lap, with
@@ -428,7 +424,8 @@ impl LoopClock {
     pub(crate) fn unrolled_end(&self, opening: &TempoMap, end: u64) -> f64 {
         let frame = end - self.lap_of_unrolled(end);
         let epoch = self.epoch_at(frame);
-        let wrapped = epoch.passes.begin() == frame && epoch.edit.is_some_and(|t| t.left.is_some());
+        let wrapped = epoch.passes.begin() == frame
+            && (epoch.edit.as_ref()).is_some_and(|t| t.left.is_some());
         match frame.checked_sub(1).filter(|_| wrapped) {
             Some(last) => self.beat_from(opening, last, 1),
             None => self.unrolled_beat(opening, end),

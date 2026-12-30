@@ -60,7 +60,7 @@ impl Capture {
         // `tick` ends the take where its length ends at the new tempo.
         self.recorder.open_end();
         slot.end = self.span.punch_out.take().or(slot.end);
-        self.follow_tempo(project, before.clone(), None);
+        self.follow_tempo(project, before.clone(), None, None);
     }
 
     /// The callback started to play the graph `next` at a transport frame of its old graph.
@@ -97,7 +97,7 @@ impl Capture {
         let Some(slot) = &mut self.tempo.slot else {
             return;
         };
-        if self.recorder.project_tempo(change).is_err() {
+        if self.recorder.project_tempo(change.clone()).is_err() {
             self.report
                 .problem
                 .get_or_insert_with(|| "The new tempo could not be recorded.".into());

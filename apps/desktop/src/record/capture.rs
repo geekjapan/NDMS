@@ -1886,7 +1886,9 @@ impl Capture {
                         .sink
                         .tempo(session.stamp.generation, frame, beat, bpm, false)
                     {
-                        session.clock.push(SessionTempoAnchor { frame, beat, bpm });
+                        session
+                            .clock
+                            .push(SessionTempoAnchor::fixed(frame, beat, bpm));
                     } else {
                         session.invalidate();
                         if exclusive {
@@ -1922,11 +1924,9 @@ impl Capture {
                     clock.bpm(),
                     true,
                 ) {
-                    session.clock.push(SessionTempoAnchor {
-                        frame,
-                        beat: clock.beat(),
-                        bpm: clock.bpm(),
-                    });
+                    session
+                        .clock
+                        .push(SessionTempoAnchor::fixed(frame, clock.beat(), clock.bpm()));
                     if let Some(tempo) = &mut self.parameter_tempo
                         && !tempo.has_tempo_lane()
                         && tempo.bpm_at(0.0) != clock.bpm()

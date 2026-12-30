@@ -110,7 +110,7 @@ impl Desktop {
         let Phase::Capturing(capture) = &mut self.recording.phase else {
             return None;
         };
-        capture.follow_tempo(&workspace.session, before, loss);
+        capture.follow_tempo(&workspace.session, before, None, loss);
         capture.follows_graph().then_some(GraphChange::TakeTempo)
     }
 

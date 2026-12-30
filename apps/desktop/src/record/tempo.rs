@@ -2,7 +2,10 @@
 // Tempo write behavior adapted from Nota's EngineAutomationWrite.cpp at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::sync::Arc;
+
 use eframe::egui::Context;
+use ndms_recording::{LaneLead, TempoLane};
 use ndms_session::{
     AutomationBreakpoint as Point, AutomationLaneKey, Command, MAX_BUILTIN_AUTOMATION_POINTS,
     ProjectSession, SessionError, Stamp,
@@ -12,9 +15,10 @@ use serde_json::Value;
 
 use super::automation_loop::LoopWrites;
 use crate::{
-    Desktop,
+    Action, Desktop,
     playback::{GraphChange, GraphReadiness},
     song::array,
+    workspace_ui::transport_readouts::Clock,
 };
 
 #[derive(Clone, Copy)]
@@ -129,10 +133,20 @@ impl Pass {
     }
 
     fn commit(
+        self,
+        session: &mut ProjectSession,
+        end: f64,
+        bpm: f64,
+    ) -> Result<Stamp, SessionError> {
+        self.commit_from(session, end, bpm, None)
+    }
+
+    fn commit_from(
         mut self,
         session: &mut ProjectSession,
         end: f64,
         bpm: f64,
+        base: Option<f64>,
     ) -> Result<Stamp, SessionError> {
         if self.stamp != session.stamp() {
             return Err(SessionError::Stale {
@@ -142,8 +156,18 @@ impl Pass {
         }
         self.sample(end, bpm)?;
         let manifest = session.document().manifest();
-        let mut original = TempoMap::from_manifest(manifest)?;
         let lane = tempo_lane(manifest);
+        let mut original = match (lane, base) {
+            (None, Some(bpm)) => TempoMap::constant(bpm.clamp(20.0, 300.0))?,
+            (None, None) => {
+                let bpm = manifest["transport"]["bpm"]
+                    .as_f64()
+                    .unwrap_or(120.0)
+                    .clamp(20.0, 300.0);
+                TempoMap::constant(bpm)?
+            }
+            (Some(_), _) => TempoMap::from_manifest(manifest)?,
+        };
         let mut old = lane
             .map_or(&[][..], |lane| array(&lane["points"]))
             .iter()
@@ -348,8 +372,34 @@ impl Desktop {
             && self.recording.joining_slot.is_none()
             && self.recording.slot_landings.is_empty()
             && self.recording.retry.is_none()
-            && !self.tempo_recording.write_armed()
             && self.pending_project_save.is_none()
+    }
+
+    /// The tempo currently playing or shown in the transport readout.
+    fn playing_tempo_bpm(&self) -> Option<f64> {
+        let workspace = self.workspace.as_ref()?;
+        if let super::Phase::Capturing(capture) = &self.recording.phase
+            && !capture.follows_graph()
+        {
+            return Some(capture.live_bpm(&workspace.song.tempo));
+        }
+        Some(Clock::read(workspace, &self.playback).bpm)
+    }
+
+    /// Step the shown tempo as Nota's `transport.tempoDown` / `transport.tempoUp` do:
+    /// `MainWindow.Commands.cs:137-138` and `TransportViewModel.cs:379-396`.
+    pub(crate) fn stepped_tempo_bpm(&self, direction: i8) -> Option<f64> {
+        let bpm = self.playing_tempo_bpm()?;
+        let shown = (bpm * 100.0).round_ties_even() / 100.0;
+        Some((shown.round_ties_even() + f64::from(direction)).clamp(20.0, 999.0))
+    }
+
+    fn running_arrangement_take(&self) -> bool {
+        !self.recording.slot_take_in_progress()
+            && matches!(
+                &self.recording.phase,
+                super::Phase::Capturing(capture) if capture.writes_tempo_lane()
+            )
     }
 
     /// The take fails with its data kept if the edited graph cannot play.
@@ -401,6 +451,29 @@ impl Desktop {
         }
     }
 
+    /// A tempo step from a controller changes a running take at once, as in the reference:
+    /// MainWindow.Commands.cs 137-138.
+    pub(crate) fn step_take_tempo(&mut self, action: &Action, ctx: &Context) -> bool {
+        let Action::ControllerCommands(commands) = action else {
+            return false;
+        };
+        let [Command::SetTempo { bpm }] = commands[..] else {
+            return false;
+        };
+        if self.take_follows_tempo() {
+            if let Some(stamp) = self.workspace.as_ref().map(|w| w.session.stamp()) {
+                self.apply_manual_tempo(stamp, bpm, ctx);
+            }
+            return true;
+        }
+        let refused = self.recording.holds_tempo();
+        if refused {
+            let language = self.settings.current.ui_language();
+            self.status(language.text(crate::FINISH_RECORDING));
+        }
+        refused
+    }
+
     pub(super) fn commit_tapped_tempo(&mut self, ctx: &Context) {
         if self.recording.holds_tempo() && !self.take_follows_tempo()
             || self.strata_busy()
@@ -423,12 +496,16 @@ impl Desktop {
     }
 
     /// The playhead keeps its time, or its beat while a manual tempo leads over the Tempo lane.
-    /// Launched Session slots keep playing.
+    /// Launched Session slots keep playing. During a running Arrangement take, Nota writes the
+    /// change as a step on the master Tempo lane (`EngineRecordingMidi.cpp:402-407`).
     fn apply_manual_tempo(&mut self, stamp: Stamp, bpm: f64, ctx: &Context) -> bool {
         if self.strata_busy() {
             return false;
         }
         let follows = self.take_follows_tempo();
+        if follows && self.running_arrangement_take() {
+            return self.write_take_tempo(stamp, bpm, ctx);
+        }
         let Some(workspace) = &mut self.workspace else {
             return false;
         };
@@ -457,15 +534,111 @@ impl Desktop {
         }
     }
 
+    fn write_take_tempo(&mut self, stamp: Stamp, bpm: f64, ctx: &Context) -> bool {
+        let Some(workspace) = &self.workspace else {
+            return false;
+        };
+        let super::Phase::Capturing(capture) = &self.recording.phase else {
+            return false;
+        };
+        let target = bpm.clamp(20.0, 300.0);
+        let beat = if capture.follows_graph() {
+            self.playback.beat
+        } else {
+            capture.live_beat(&workspace.song.tempo)
+        };
+        let was_held = workspace.session.tempo_overridden();
+        let current = if capture.follows_graph() {
+            Clock::read(workspace, &self.playback).bpm
+        } else {
+            capture.live_bpm(&workspace.song.tempo)
+        };
+        if !was_held && (target - current).abs() < 1e-9 {
+            return true;
+        }
+        let manifest = workspace.session.document().manifest();
+        let has_lane = tempo_lane(manifest).is_some();
+        let before = match workspace.session.playback_tempo() {
+            Ok(tempo) => tempo,
+            Err(error) => {
+                self.error("Could not edit project", error);
+                return false;
+            }
+        };
+        let lead = if has_lane {
+            let previous_lane = match TempoMap::from_manifest(manifest) {
+                Ok(lane) => Arc::new(lane),
+                Err(error) => {
+                    self.error("Could not edit project", error);
+                    return false;
+                }
+            };
+            if was_held {
+                LaneLead::Held(previous_lane)
+            } else {
+                LaneLead::Lane(previous_lane)
+            }
+        } else {
+            LaneLead::Fixed(current.clamp(20.0, 300.0))
+        };
+        let flat_base = (!has_lane).then_some(current.clamp(20.0, 300.0));
+        let Some(workspace) = &mut self.workspace else {
+            return false;
+        };
+        let pass = Pass {
+            stamp,
+            source: TempoSource::new(&workspace.session),
+            values: Vec::new(),
+            playback_loop: LoopWrites::new(&workspace.session, beat),
+            last_beat: beat,
+        };
+        match pass.commit_from(&mut workspace.session, beat, target, flat_base) {
+            Ok(after) => {
+                if after != stamp {
+                    let lane = workspace
+                        .session
+                        .playback_tempo()
+                        .ok()
+                        .map(|map| TempoLane {
+                            map: Arc::new(map),
+                            before: lead,
+                        });
+                    let loss = self.playback.recording_session_loss();
+                    let mut change = GraphChange::ListenerTempo;
+                    if let super::Phase::Capturing(capture) = &mut self.recording.phase {
+                        capture.follow_tempo(&workspace.session, before, lane, loss);
+                        if capture.follows_graph() {
+                            change = GraphChange::TakeTempo;
+                        }
+                    }
+                    if was_held {
+                        self.playback.release_recorded_tempo();
+                    }
+                    self.revision_changed_for_graph(ctx, change);
+                }
+                true
+            }
+            Err(error) => {
+                self.error("Could not record tempo", error);
+                false
+            }
+        }
+    }
+
     pub(crate) fn tempo_gesture(
         &mut self,
         stamp: Stamp,
         gesture: Option<Gesture>,
         ctx: &Context,
     ) -> bool {
-        let held = self.recording.busy() && !self.take_follows_tempo();
+        let follows = self.take_follows_tempo();
+        let held = self.recording.busy() && !follows;
         if held || self.modal.is_some() || self.settings.is_open() {
             self.tempo_recording.cancel();
+            if held && matches!(gesture, Some(Gesture::Set(_))) {
+                let language = self.settings.current.ui_language();
+                self.status(language.text(crate::FINISH_RECORDING));
+            }
             return false;
         }
         let Some(gesture) = gesture else {
@@ -495,7 +668,7 @@ impl Desktop {
             }
             return false;
         }
-        let active = self.tempo_recording.write_armed() && self.playback.playing;
+        let active = self.tempo_recording.write_armed() && self.playback.playing && !follows;
         if !active {
             let bpm = match (drag, gesture) {
                 (DragPass::Idle, Gesture::Set(bpm) | Gesture::Release { bpm, changed: true }) => {
@@ -518,9 +691,13 @@ impl Desktop {
         let (bpm, finished, changed) = match gesture {
             Gesture::Drag { bpm, changed } => (bpm, false, changed),
             Gesture::Release { bpm, changed } => (bpm, true, changed),
-            Gesture::Set(bpm) => (bpm, true, true),
+            Gesture::Set(bpm) => (bpm.clamp(20.0, 300.0), true, true),
         };
-        if pass.is_none() && (!changed || bpm == workspace.song.tempo.clock_bpm(beat)) {
+        if pass.is_none()
+            && (!changed
+                || (!workspace.session.tempo_overridden()
+                    && bpm == workspace.song.tempo.clock_bpm(beat)))
+        {
             return false;
         }
         if self.freeze.is_some()

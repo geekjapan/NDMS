@@ -36,7 +36,7 @@ impl SlotTempo {
     ) -> Result<Self, RecordingError> {
         let mut changes = (events.iter())
             .filter_map(|event| match event {
-                Event::ProjectTempo(change) => Some(*change),
+                Event::ProjectTempo(change) => Some(change),
                 _ => None,
             })
             .peekable();
@@ -47,7 +47,10 @@ impl SlotTempo {
         let mut tempo = Self::new(opening, plan.rate);
         for change in changes {
             let frame = change.frame.saturating_sub(plan.count_in_frames);
-            tempo.edit(ProjectTempo { frame, ..change });
+            tempo.edit(ProjectTempo {
+                frame,
+                ..change.clone()
+            });
         }
         Ok(tempo)
     }
@@ -57,21 +60,14 @@ impl SlotTempo {
         if self.slot.is_empty()
             && let Some(bpm) = change.previous
         {
-            let start = SessionTempoAnchor {
-                frame: 0,
-                beat: 0.0,
-                bpm,
-            };
-            self.playhead.push(start);
+            let start = SessionTempoAnchor::fixed(0, 0.0, bpm);
+            self.playhead.push(start.clone());
             self.slot.push(start);
         }
         let (frame, bpm) = (change.frame, change.bpm);
         let beat = self.played_beat(frame);
-        self.slot.push(SessionTempoAnchor { frame, beat, bpm });
-        self.playhead.push(SessionTempoAnchor {
-            beat: change.beat,
-            ..self.slot[self.slot.len() - 1]
-        });
+        (self.slot).push(SessionTempoAnchor::fixed(frame, beat, bpm));
+        (self.playhead).push(SessionTempoAnchor::fixed(frame, change.beat, bpm));
     }
 
     pub fn playhead_beat(&self, frame: u64) -> f64 {

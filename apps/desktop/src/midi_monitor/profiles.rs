@@ -106,7 +106,13 @@ impl ProfileAction {
         // The palette refuses its own commands one by one.
         matches!(
             self,
-            Self::Stop | Self::Record | Self::ToggleSlot | Self::TapTempo | Self::Palette(_)
+            Self::Stop
+                | Self::Record
+                | Self::ToggleSlot
+                | Self::TapTempo
+                | Self::Tempo(_)
+                | Self::Steps(functions::Pair::Tempo, _)
+                | Self::Palette(_)
         )
     }
 }

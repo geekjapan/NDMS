@@ -270,14 +270,156 @@ fn assert_lands(
     start
 }
 
+fn lane_points(app: &Desktop) -> Vec<(f64, f64)> {
+    manifest(app)["master"]["automation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|lane| lane["target"] == 6)
+        .and_then(|lane| lane["points"].as_array())
+        .into_iter()
+        .flatten()
+        .map(|p| (p["beat"].as_f64().unwrap(), p["value"].as_f64().unwrap()))
+        .collect()
+}
+
+fn assert_lane_lands(
+    app: &mut Desktop,
+    ctx: &Context,
+    root: &Path,
+    source: &[[f32; 2]],
+    original: &Value,
+    tempos: &[f64],
+    was_held: bool,
+) -> u64 {
+    assert!(!session(app).tempo_overridden());
+    let directory = capture(app).directory().to_owned();
+    stop_take(app, ctx);
+
+    let review = review(app);
+    assert!(
+        review.report.problem.is_none(),
+        "{:?}",
+        app.recording.message
+    );
+    assert_eq!(review.report.bus_dropped, 0);
+    let take = &review.recording.takes()[0];
+    assert_eq!(take.audio[0].missing_frames, 0);
+    let recorded = Audio::read(&take.audio[0].path).unwrap().frames;
+    let edits = journal(&directory);
+    assert_eq!(edits.len(), tempos.len(), "{edits:?}");
+    let start = take.start_frame;
+    let map = session(app).playback_tempo().unwrap();
+    assert!(map.has_tempo_lane());
+    let last_edit = edits.last().unwrap();
+    close(last_edit.2, map.clock_bpm(last_edit.1));
+    let origin = original["tracks"][0]["audioClips"][0]["startBeat"]
+        .as_f64()
+        .unwrap();
+    let origin_sample = if was_held {
+        origin * 12_000.0
+    } else {
+        ndms_transport::TempoMap::from_manifest(original)
+            .unwrap()
+            .sample_at(origin, RATE)
+    };
+    let first_lane = std::fs::read_to_string(directory.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find_map(|event| {
+            let points = event.get("ProjectTempo")?["lane"]["map"]
+                .as_array()?
+                .iter()
+                .map(|p| ndms_transport::TempoPoint {
+                    beat: p[0].as_f64().unwrap(),
+                    bpm: p[1].as_f64().unwrap(),
+                    curve: p[2].as_f64().unwrap(),
+                })
+                .collect::<Vec<_>>();
+            Some(ndms_transport::TempoMap::from_points(&points).unwrap())
+        })
+        .unwrap();
+    for (index, frame) in recorded.iter().enumerate() {
+        let at = start + index as u64;
+        let position = if was_held && at >= edits[0].0 {
+            let (from, beat, _) = edits[0];
+            first_lane.sample_at(beat, RATE) - first_lane.sample_at(origin, RATE)
+                + (at - from) as f64
+        } else {
+            at as f64 - origin_sample
+        };
+        let expected = heard(source, position);
+        assert!(
+            (frame[0] - expected).abs() < 1e-4,
+            "frame {index}: {frame:?}, expected {expected}, edits {edits:?}"
+        );
+    }
+
+    let landed = manifest(app).clone();
+    let clip = &landed["tracks"][1]["audioClips"][0];
+    assert_eq!(clip["lengthFrames"], recorded.len());
+    let expected_start = if was_held {
+        start as f64 / 12_000.0
+    } else {
+        map.frame_to_beat(start, RATE)
+    };
+    close(clip["startBeat"].as_f64().unwrap(), expected_start);
+    close(
+        landed["tracks"][0]["audioClips"][0]["startBeat"]
+            .as_f64()
+            .unwrap(),
+        origin,
+    );
+    let points = lane_points(app);
+    for &tempo in tempos {
+        assert!(
+            points.iter().any(|&(_, v)| (v - tempo).abs() < 1e-6),
+            "missing step {tempo} in {points:?}"
+        );
+    }
+
+    // The take and each tempo step are separate undoable steps.
+    let undo_count = 1 + tempos.len() + usize::from(was_held);
+    for _ in 0..=tempos.len() {
+        app.dispatch(Action::Undo, ctx);
+        assert!(manifest(app)["tracks"][1]["audioClips"].is_null());
+    }
+    if was_held {
+        app.dispatch(Action::Undo, ctx);
+    }
+    assert_eq!(manifest(app), original);
+    assert!(!session(app).can_undo());
+    for _ in 0..undo_count {
+        app.dispatch(Action::Redo, ctx);
+    }
+    assert_eq!(manifest(app), &landed);
+
+    let path = root.join("landed.nota");
+    assert!(app.save_to(ctx, &path, false));
+    let reopened = ProjectDocument::open(&path).unwrap();
+    assert_eq!(
+        reopened.manifest()["master"]["automation"],
+        landed["master"]["automation"]
+    );
+    let clip = &reopened.manifest()["tracks"][1]["audioClips"][0];
+    let sample = reopened
+        .resolve_sample(clip["sample"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(Audio::read(&sample).unwrap().frames, recorded);
+    start
+}
+
 #[test]
 fn f0140_a_tap_during_an_audio_take_changes_the_tempo_at_once_without_losing_a_frame() {
-    let lane = json!([{"target":6,"points":[{"beat":0,"value":240,"curve":0}]}]);
-    for (automation, held, origin) in [
+    // Nota EngineRecordingMidi.cpp 402-407: a running Arrangement take writes manual tempo edits
+    // to the master Tempo lane rather than setting a flat or held BPM.
+    let lane = json!([{"target":6,"points":[{"beat":0,"value":240,"curve":0},{"beat":32,"value":180,"curve":0}]}]);
+    for (automation, hold_before, origin) in [
         (json!([]), false, 0.0),
         (json!([]), false, 2.5),
-        (lane.clone(), true, 0.0),
-        (lane, true, 2.5),
+        (lane.clone(), false, 0.0),
+        (lane, true, 0.0),
     ] {
         let ctx = Context::default();
         let tmp = tempfile::tempdir().unwrap();
@@ -288,27 +430,123 @@ fn f0140_a_tap_during_an_audio_take_changes_the_tempo_at_once_without_losing_a_f
         let document = document.with_manifest(project).unwrap();
         let mut app = open(document, &ctx, tmp.path());
         let original = manifest(&app).clone();
-        start_rolling(&mut app, &ctx, 4.0);
+        if hold_before {
+            app.playback
+                .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
+            let stamp = session(&app).stamp();
+            app.dispatch(
+                Action::TempoGesture(stamp, Some(tempo::Gesture::Set(240.0))),
+                &ctx,
+            );
+            assert!(session(&app).tempo_overridden());
+            play_to(&mut app, &ctx, 0.0);
+            app.playback.seek(4.0);
+            app.playback.play_recording_test_clock();
+            play_to(&mut app, &ctx, 4.1);
+            app.recording_action(RecordingAction::Start, &ctx);
+            while capture(&app).rolling_waiting() {
+                tick(&mut app, &ctx);
+            }
+        } else {
+            start_rolling(&mut app, &ctx, 4.0);
+        }
 
         play_to(&mut app, &ctx, 6.0);
         for tempo in [150.0, 200.0] {
             tap(&mut app, &ctx, tempo);
-            assert_eq!(bpm(&app), tempo, "the tap waited for the take to end");
-            assert_eq!(session(&app).tempo_overridden(), held);
+            let map = session(&app).playback_tempo().unwrap();
+            assert!(map.has_tempo_lane(), "the tap waited for the take to end");
+            assert!(!session(&app).tempo_overridden());
             assert_eq!(
                 app.notice.as_ref().unwrap().message,
                 format!("Tap tempo · {tempo:.0} BPM")
             );
-            assert_eq!(play_on(&mut app, &ctx), tempo);
+            let heard_bpm = play_on(&mut app, &ctx);
+            let beat = app.playback.recording_test_snapshot().session_beat;
+            close(heard_bpm, map.clock_bpm(beat));
             assert!(!capture(&app).stopping());
         }
-        assert_lands(
+        assert_lane_lands(
             &mut app,
             &ctx,
             tmp.path(),
             &source,
             &original,
             &[150.0, 200.0],
+            hold_before,
+        );
+    }
+}
+
+#[test]
+fn f0140_a_tempo_step_from_a_controller_changes_a_running_take() {
+    // Nota MainWindow.Commands.cs 137-138 + EngineRecordingMidi.cpp 402-407: controller tempo
+    // steps round ties to even, work on fractional tempos and Tempo lanes, and write steps into
+    // the master Tempo lane during a running Arrangement take.
+    for (opening, automation, steps, expected) in [
+        (
+            240.0,
+            json!([]),
+            &[1i8, 1, -1][..],
+            &[241.0, 242.0, 241.0][..],
+        ),
+        (240.5, json!([]), &[1i8], &[241.0]),
+        (241.5, json!([]), &[1i8], &[243.0]),
+        (
+            120.0,
+            json!([{"target":6,"points":[{"beat":0,"value":200,"curve":0},{"beat":32,"value":200,"curve":0}]}]),
+            &[1i8, -1],
+            &[201.0, 200.0],
+        ),
+    ] {
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let source = noise(tmp.path());
+        let document = bus_project(tmp.path(), source.len(), opening, automation);
+        let mut app = open(document, &ctx, tmp.path());
+        let original = manifest(&app).clone();
+        start_rolling(&mut app, &ctx, 4.0);
+        play_to(&mut app, &ctx, 5.0);
+
+        for (&dir, &bpm_after) in steps.iter().zip(expected) {
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            app.dispatch_profile_action(
+                &ctx,
+                crate::midi_monitor::profiles::ProfileAction::Tempo(dir),
+                false,
+            );
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            {
+                let stamp = session(&app).stamp();
+                let next = app.stepped_tempo_bpm(dir).unwrap();
+                app.dispatch(
+                    Action::TempoGesture(stamp, Some(tempo::Gesture::Set(next))),
+                    &ctx,
+                );
+            }
+            assert!(!session(&app).tempo_overridden());
+            assert!(
+                lane_points(&app)
+                    .iter()
+                    .any(|&(_, v)| (v - bpm_after).abs() < 1e-6),
+                "missing {bpm_after} in {:?}",
+                lane_points(&app)
+            );
+            let heard_bpm = play_on(&mut app, &ctx);
+            let map = session(&app).playback_tempo().unwrap();
+            let beat = app.playback.recording_test_snapshot().session_beat;
+            close(heard_bpm, map.clock_bpm(beat));
+        }
+        assert!(!capture(&app).stopping());
+
+        assert_lane_lands(
+            &mut app,
+            &ctx,
+            tmp.path(),
+            &source,
+            &original,
+            expected,
+            false,
         );
     }
 }
@@ -340,7 +578,7 @@ fn f0140_stopping_before_the_new_tempo_plays_still_keeps_the_take_at_its_time() 
             play_on(&mut app, &ctx);
         }
         tap(&mut app, &ctx, 150.0);
-        assert_eq!(bpm(&app), 150.0);
+        assert!(lane_points(&app).iter().any(|&(_, v)| v == 150.0));
         stop_at_once(&mut app, &ctx);
 
         let edits = journal(&directory);
@@ -357,9 +595,10 @@ fn f0140_stopping_before_the_new_tempo_plays_still_keeps_the_take_at_its_time() 
         }
         let clip = &manifest(&app)["tracks"][1]["audioClips"][0];
         assert_eq!(clip["lengthFrames"], recorded.len());
+        let map = session(&app).playback_tempo().unwrap();
         close(
-            clip["startBeat"].as_f64().unwrap() * 60.0 / 150.0,
-            start as f64 / f64::from(RATE),
+            clip["startBeat"].as_f64().unwrap(),
+            map.frame_to_beat(start, RATE),
         );
     }
 }
@@ -375,7 +614,7 @@ fn f0140_stopping_before_the_new_tempo_plays_keeps_a_slot_on_its_beats() {
     app.recording_action(RecordingAction::Start, &ctx);
     run(&mut app, &ctx);
     tap(&mut app, &ctx, 180.0);
-    assert_eq!(bpm(&app), 180.0);
+    assert!(lane_points(&app).iter().any(|&(_, v)| v == 180.0));
     stop_at_once(&mut app, &ctx);
     let review = review(&app);
     assert!(review.report.problem.is_none());
@@ -405,9 +644,12 @@ fn f0140_notes_keep_the_beats_they_are_played_at_when_a_take_changes_tempo() {
     assert_eq!(input.push(generation, 6_000, &[event(0, false)]), 1);
     take.preview_test_clock(12_000);
     app.recording.phase = Phase::Capturing(Box::new(take));
-    // A quarter of a second at 120 BPM, then 60 BPM. No output is connected.
+    // A quarter of a second at 120 BPM (beat 0.5), then 60 BPM written to the Tempo lane.
     tap(&mut app, &ctx, 60.0);
-    assert_eq!(bpm(&app), 60.0);
+    assert_eq!(
+        lane_points(&app),
+        vec![(0.0, 120.0), (0.5, 120.0), (0.5, 60.0)]
+    );
     assert_eq!(input.push(generation, 36_000, &[event(0, true)]), 1);
     let Phase::Capturing(take) = &mut app.recording.phase else {
         panic!("the tap ended the take");
@@ -424,7 +666,7 @@ fn f0140_notes_keep_the_beats_they_are_played_at_when_a_take_changes_tempo() {
             .flat_map(MidiTake::note_spans)
             .collect::<Vec<_>>()
             .first()
-            && note.1 < 1.25
+            && note.1 < 1.5
         {
             break note;
         }
@@ -432,19 +674,19 @@ fn f0140_notes_keep_the_beats_they_are_played_at_when_a_take_changes_tempo() {
         std::thread::sleep(Duration::from_millis(1));
     };
     close(preview.0, 0.25);
-    // Released at 0.75 seconds: reference RenderLiveMidi.cpp 765-771 takes the beat it sees then.
-    close(preview.1, 0.75);
+    // Released 0.5s after beat 0.5 at 60 BPM -> beat 1.0.
+    close(preview.1, 1.0);
     let at = capture(&app).parameter_position().unwrap();
-    close(at.beat, 1.25);
+    close(at.beat, 1.5);
     assert_eq!(at.stamp, session(&app).stamp());
 
     stop_take(&mut app, &ctx);
     let clip = manifest(&app)["tracks"][0]["midiClips"][0].clone();
     assert_eq!(clip["startBeat"], 0.0);
     close(clip["notes"][0]["start"].as_f64().unwrap(), 0.25);
-    close(clip["notes"][0]["length"].as_f64().unwrap(), 0.5);
+    close(clip["notes"][0]["length"].as_f64().unwrap(), 0.75);
     app.dispatch(Action::Undo, &ctx);
-    assert_eq!(bpm(&app), 60.0);
+    assert!(lane_points(&app).iter().any(|&(_, v)| v == 60.0));
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(manifest(&app), &original);
 }
@@ -532,8 +774,8 @@ fn f0140_a_retry_right_after_a_tap_restarts_where_play_was_pressed_at_the_new_te
     assert!(journal(&second).is_empty());
     let take = &review(&app).recording.takes()[0];
     let recorded = Audio::read(&take.audio[0].path).unwrap().frames;
-    // Beat 4 at 240 BPM is one second, or beat 2.5 at 150 BPM. A take that joined running playback
-    // restarts on the transport's anchor: reference EngineTakeRetry.cpp 336-339, Transport.h 47-59.
+    // The tap at beat 5 wrote a step to the Tempo lane; beat 4 stays at 240 BPM (1 second),
+    // while beats past the step play at 150 BPM.
     assert_eq!(take.start_frame, u64::from(RATE));
     for (index, frame) in recorded.iter().enumerate() {
         let expected = source[take.start_frame as usize + index][0] * CENTRE;
@@ -541,10 +783,10 @@ fn f0140_a_retry_right_after_a_tap_restarts_where_play_was_pressed_at_the_new_te
     }
     assert_eq!(
         manifest(&app)["tracks"][1]["audioClips"][0]["startBeat"],
-        2.5
+        4.0
     );
     app.dispatch(Action::Undo, &ctx);
-    assert_eq!(bpm(&app), 150.0);
+    assert!(lane_points(&app).iter().any(|&(_, v)| v == 150.0));
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(manifest(&app), &original);
 }
@@ -564,7 +806,7 @@ fn f0140_a_performance_take_keeps_its_playing_slot_through_a_tap() {
         if early {
             // The callback has not started the take yet.
             tap(&mut app, &ctx, 180.0);
-            assert_eq!(bpm(&app), 120.0);
+            assert!(lane_points(&app).is_empty());
             assert_eq!(
                 app.notice.as_ref().unwrap().message,
                 "Tap tempo · 180 BPM · Applies when recording starts"
@@ -572,7 +814,7 @@ fn f0140_a_performance_take_keeps_its_playing_slot_through_a_tap() {
         } else {
             run(&mut app, &ctx);
             tap(&mut app, &ctx, 180.0);
-            assert_eq!(bpm(&app), 180.0);
+            assert!(lane_points(&app).iter().any(|&(_, v)| v == 180.0));
             // The outgoing graph still plays until the new one is published.
             app.recording_tick(&ctx);
             assert!(!capture(&app).stopping());
@@ -582,7 +824,7 @@ fn f0140_a_performance_take_keeps_its_playing_slot_through_a_tap() {
                 "the take lost its playing slot"
             );
         }
-        while bpm(&app) != 180.0 {
+        while !lane_points(&app).iter().any(|&(_, v)| v == 180.0) {
             tick(&mut app, &ctx);
             assert!(capture(&app).session_request().is_some());
         }
@@ -603,20 +845,19 @@ fn f0140_a_performance_take_keeps_its_playing_slot_through_a_tap() {
         let [(frame, beat, tempo)] = journal(&directory)[..] else {
             panic!("{:?}", journal(&directory));
         };
+        let map = session(&app).playback_tempo().unwrap();
         assert_eq!(tempo, 180.0);
-        close(beat, frame as f64 / 16_000.0);
+        close(beat, map.frame_to_beat(frame, RATE));
         let clips = manifest(&app)["tracks"][0]["midiClips"].as_array().unwrap();
         assert_eq!(clips.len(), 1, "{clips:?}");
         close(
             clips[0]["startBeat"].as_f64().unwrap(),
-            start as f64 / 24_000.0,
+            map.frame_to_beat(start, RATE),
         );
-        // The span runs to the beat that Stop sees: reference EngineSessionPass.cpp 139-145.
-        let length = end as f64 / 16_000.0 - start as f64 / 24_000.0;
+        let length = map.frame_to_beat(end, RATE) - map.frame_to_beat(start, RATE);
         close(clips[0]["lengthBeats"].as_f64().unwrap(), length);
-        assert_eq!(manifest(&app)["master"], original["master"]);
         app.dispatch(Action::Undo, &ctx);
-        assert_eq!(bpm(&app), 180.0);
+        assert!(lane_points(&app).iter().any(|&(_, v)| v == 180.0));
         app.dispatch(Action::Undo, &ctx);
         assert_eq!(manifest(&app), &original);
     }
@@ -656,11 +897,13 @@ fn f0140_a_take_keeps_its_data_when_the_new_tempo_cannot_play() {
     let (saved, _) = review
         .save_to(&tmp.path().join("kept.nota"), false)
         .unwrap();
-    assert_eq!(saved.manifest()["transport"]["bpm"], 150.0);
+    let map = ndms_transport::TempoMap::from_manifest(saved.manifest()).unwrap();
+    assert!(map.has_tempo_lane());
+    assert!(lane_points(&app).iter().any(|&(_, v)| v == 150.0));
     let clip = &saved.manifest()["tracks"][1]["audioClips"][0];
     close(
-        clip["startBeat"].as_f64().unwrap() * 60.0 / 150.0,
-        take.start_frame as f64 / f64::from(RATE),
+        clip["startBeat"].as_f64().unwrap(),
+        map.frame_to_beat(take.start_frame, RATE),
     );
 }
 
@@ -743,15 +986,18 @@ fn f0140_a_tap_replaces_the_tempo_that_a_scene_set_during_the_take() {
         close(clock.session_beat, clock.position as f64 / 48_000.0);
         play_on(&mut app, &ctx);
         if tapped {
+            let tap_beat = app.playback.beat;
             tap(&mut app, &ctx, 150.0);
-            assert_eq!(bpm(&app), 150.0);
+            // Nota EngineAutomationWrite.cpp 342: the lane starts from the scene's 60 BPM.
+            assert_eq!(
+                lane_points(&app),
+                vec![(0.0, 60.0), (tap_beat, 60.0), (tap_beat, 150.0)]
+            );
             assert_eq!(app.notice.as_ref().unwrap().message, "Tap tempo · 150 BPM");
             assert_eq!(play_on(&mut app, &ctx), 150.0);
+            let map = session(&app).playback_tempo().unwrap();
             let clock = app.playback.recording_test_snapshot();
-            close(
-                clock.session_beat,
-                clock.position as f64 * 150.0 / 2_880_000.0,
-            );
+            close(clock.session_beat, map.frame_to_beat(clock.position, RATE));
         }
         stop_take(&mut app, &ctx);
         let review = review(&app);
@@ -788,16 +1034,15 @@ fn f0140_a_tap_replaces_the_tempo_that_a_scene_set_during_the_take() {
             .sum();
         let lane = &landed["master"]["automation"];
         if tapped {
+            let map = session(&app).playback_tempo().unwrap();
             let [(edit, beat, 150.0)] = step("ProjectTempo")[..] else {
                 panic!("{:?}", step("ProjectTempo"));
             };
-            close(beat, edit as f64 * 150.0 / 2_880_000.0);
-            // The tapped tempo is the project's, so the scene leaves no step behind.
-            assert_eq!(landed["transport"]["bpm"], 150.0);
-            assert_eq!(lane, &original["master"]["automation"]);
-            close(at + length, end as f64 * 150.0 / 2_880_000.0);
+            close(beat, map.frame_to_beat(edit, RATE));
+            assert_eq!(landed["transport"]["bpm"], 120);
+            close(at + length, map.frame_to_beat(end, RATE));
             app.dispatch(Action::Undo, &ctx);
-            assert_eq!(bpm(&app), 150.0);
+            assert!(lane_points(&app).iter().any(|&(_, v)| v == 150.0));
         } else {
             close(length, (end - launch) as f64 / 48_000.0);
             let points = lane[0]["points"].as_array().unwrap();
