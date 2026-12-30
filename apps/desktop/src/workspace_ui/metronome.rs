@@ -333,10 +333,23 @@ impl Editor {
                         for (bars, label) in
                             [(0, "Off"), (1, "1 bar"), (2, "2 bars"), (4, "4 bars")]
                         {
+                            let label = tr(label);
                             let bars_now = &mut preferences.count_in_bars;
-                            ui.selectable_value(bars_now, bars, tr(label));
+                            let response = ui.selectable_value(bars_now, bars, label);
+                            let selected = *bars_now == bars;
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::RadioButton,
+                                    response.enabled(),
+                                    selected,
+                                    label,
+                                )
+                            });
                         }
                     });
+                    if let Some(recording) = recording {
+                        recording.restore_count_in(preferences);
+                    }
                     if let Some(edited) = crate::edit_grid::meter_accent_editor(ui, marker) {
                         actions.push(Action::PanelCommands(
                             stamp,

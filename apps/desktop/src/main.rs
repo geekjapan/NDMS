@@ -862,6 +862,13 @@ impl Desktop {
         );
         app.playback.load_audio_settings(storage, &mut app.devices);
         app.recording.load_input_device(storage);
+        if app.settings.current.count_in_bars == 0
+            && let Some(bars) = storage
+                .and_then(|storage| eframe::get_value::<i32>(storage, "count_in_bars"))
+                .map(|bars| bars.clamp(0, 4) as u8)
+        {
+            app.settings.current.count_in_bars = bars;
+        }
         app.recording.restore_count_in(&app.settings.current);
         app
     }
@@ -6784,6 +6791,7 @@ impl WindowApp for Desktop {
                 || self.settings.current.kept_listeners() != kept_listeners
                 || self.settings.current.remote_listener != kept_remote;
             if changed_preferences {
+                self.settings.current.count_in_bars = self.recording.count_in_bars();
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }
             let saved_profile = self.midi_monitor.save_pending_profile(storage);
@@ -6886,6 +6894,7 @@ impl eframe::App for Desktop {
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;
         self.settings.current.dock_sizes.mixer_floating = self.detached;
         self.settings.current.dock_sizes.scripts_shown = self.scripts_visible;
+        self.settings.current.count_in_bars = self.recording.count_in_bars();
         eframe::set_value(storage, "preferences", &self.settings.current);
         eframe::set_value(storage, "count_in_bars", &self.recording.count_in_bars());
         self.settings.save_language_index(storage);
