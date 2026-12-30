@@ -841,6 +841,41 @@ fn one_minute_stereo_import_latency() {
     assert!(ready < Duration::from_secs(5));
 }
 
+/// Nota streams a file of any size (AudioImport.cpp:147).
+#[test]
+#[ignore = "release-mode import that writes 4.4 GB"]
+fn f0903_an_import_past_4_gib_keeps_its_last_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("long.wav");
+    let frames = 1_100_000_000_u32;
+    let mut header = Vec::new();
+    Audio::write_wav_header(&mut header, 192_000, 0, 1).unwrap();
+    // 16-bit PCM, silent up to its last four frames.
+    header[20..22].copy_from_slice(&1_u16.to_le_bytes());
+    header[28..32].copy_from_slice(&384_000_u32.to_le_bytes());
+    header[32..36].copy_from_slice(&[2, 0, 16, 0]);
+    header[4..8].copy_from_slice(&(36 + frames * 2).to_le_bytes());
+    header[40..].copy_from_slice(&(frames * 2).to_le_bytes());
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.set_len(44 + u64::from(frames) * 2).unwrap();
+    file.seek(SeekFrom::End(-8)).unwrap();
+    for sample in [4096_i16, -8192, 12_288, -16_384] {
+        file.write_all(&sample.to_le_bytes()).unwrap();
+    }
+    drop(file);
+
+    let staged = stage_import(&path, root.path()).unwrap();
+    assert_eq!(staged.source.frames, Some(u64::from(frames)));
+    let file = File::open(&staged.wav_path).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 80 + u64::from(frames) * 4);
+    let mut reader = ndms_media::WavReader::open(file).unwrap();
+    assert_eq!(reader.len(), frames as usize);
+    let mut tail = [[0.0; 2]; 4];
+    reader.read_frames(frames as usize - 4, &mut tail).unwrap();
+    assert_eq!(tail.map(|frame| frame[0]), [0.125, -0.25, 0.375, -0.5]);
+}
+
 #[test]
 fn staging_measures_pitch_and_reclassifies_renamed_audio_on_cache_hits() {
     use ndms_import::{SampleFactSource, SampleKind};
