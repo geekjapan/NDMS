@@ -48,6 +48,7 @@ pub(crate) use typing::TypingInput;
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
 mod wasapi;
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, HashMap};
 #[cfg(any(
     unix,
@@ -2334,6 +2335,26 @@ impl Playback {
         )
     }
 
+    /// The renderer plays only while the returned workers live.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn prepare_test_renderer(
+        &self,
+        session: &ProjectSession,
+    ) -> (Renderer, impl Sized + use<>) {
+        let graph = self
+            .hosted_plan(session)
+            .unwrap()
+            .prepare_live(
+                session.document(),
+                48_000,
+                Some(64),
+                Vec::new(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        (graph.renderer, graph.workers)
+    }
+
     #[cfg(all(
         test,
         any(
@@ -4420,15 +4441,15 @@ impl Playback {
             return;
         }
         let Some(output) = &self.output else {
-            ui.label(secondary(
+            ui.label(secondary(loc(
                 "Connect an output to see the negotiated stream settings.",
-            ));
+            )));
             return;
         };
         let cfg = output.config();
         let status = output.status();
         if status.needs_reconnect {
-            ui.label(secondary("Audio output needs reconnect."));
+            ui.label(secondary(loc("Audio output needs reconnect.")));
             return;
         }
         #[cfg(all(windows, target_pointer_width = "64"))]
@@ -4477,9 +4498,9 @@ impl Playback {
                     stats.invalidations, stats.drop_ticks
                 ));
             } else {
-                ui.label(secondary(
+                ui.label(secondary(loc(
                     "Lookahead set to Auto · no buffered tracks in the current mix.",
-                ));
+                )));
             }
         }
         egui::Grid::new("output-settings-live")
@@ -4510,7 +4531,7 @@ impl Playback {
                     && let Some(total) =
                         round_trip_frames(input.config.latency_frames, latency, buffer)
                 {
-                    ui.label(secondary("ASIO round trip"));
+                    ui.label(secondary(loc("ASIO round trip")));
                     ui.label(digits(frame_duration(Some(total), cfg.sample_rate), 11.0));
                     ui.end_row();
                 }
@@ -4880,9 +4901,13 @@ fn request_slot_state(
     }
     for _ in 0..tracks.len() {
         let track = *cursor % tracks.len();
+        let filled = !array(&tracks[track]["sessionSlots"]).is_empty();
+        if filled && control.observe_slot(expected, track).is_err() {
+            // The same track is next once the callback has caught up.
+            break;
+        }
         *cursor = (track + 1) % tracks.len();
-        if !array(&tracks[track]["sessionSlots"]).is_empty() {
-            let _ = control.read_slot(expected, track);
+        if filled {
             break;
         }
     }
@@ -4974,7 +4999,7 @@ impl Devices {
         let has_project = session.is_some();
         let mut visible = self.visible;
         let mut action = None;
-        egui::Window::new("Audio and MIDI devices")
+        egui::Window::new(loc("Audio and MIDI devices"))
             .open(&mut visible)
             .default_width(500.0)
             .resizable(true)
@@ -4993,12 +5018,12 @@ impl Devices {
                     .as_ref()
                     .and_then(|value| value.as_ref().ok());
                 ui.separator();
-                ui.label(strong("MIDI ports", 16.0));
+                ui.label(strong(loc("MIDI ports"), 16.0));
                 if let Some(inventory) = inventory {
                     if inventory.midi.backend.is_none() {
-                        ui.label(secondary(
+                        ui.label(secondary(loc(
                             "MIDI enumeration is unavailable on this platform.",
-                        ));
+                        )));
                     } else {
                         #[cfg(any(
                             target_os = "macos",

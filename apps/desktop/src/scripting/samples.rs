@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -70,7 +71,7 @@ pub(super) fn choose(
         *selection = None;
         return;
     };
-    egui::ComboBox::from_label("Sample assignment · next run only")
+    egui::ComboBox::from_label(loc("Sample assignment · next run only"))
         .selected_text(
             selection
                 .as_ref()
@@ -111,7 +112,7 @@ pub(super) fn choose(
             }
         });
     if selection.is_some() {
-        ui.small("The next run can request a preview on the active output after confirmation, place this sample in a vacant Session audio slot or load it into Sampler, Grain, a rack Sampler, a Rhythm voice or Chamber. The script receives no audio bytes or file paths.");
+        ui.small(loc("The next run can request a preview on the active output after confirmation, place this sample in a vacant Session audio slot or load it into Sampler, Grain, a rack Sampler, a Rhythm voice or Chamber. The script receives no audio bytes or file paths."));
     }
 }
 
@@ -260,7 +261,7 @@ impl MultisampleSelection {
         }) {
             *selection = None;
         }
-        ui.collapsing("Multisample collection · next run only", |ui| {
+        ui.collapsing(loc("Multisample collection · next run only"), |ui| {
             ui.small(concat!(
                 "Call nota.create_multisample with folder 'published-samples'. ",
                 "Return the dry-run result to inspect the proposal here."
@@ -336,9 +337,9 @@ impl MultisampleSelection {
             if let Some(selected) = selection.as_mut() {
                 let Some(destination) = destination else {
                     if selected.destination.is_some() {
-                        ui.small(
+                        ui.small(loc(
                             "Preset folders changed. Select the collection again to continue.",
-                        );
+                        ));
                     }
                     return;
                 };
@@ -348,9 +349,9 @@ impl MultisampleSelection {
                         &mut save,
                         "Allow this run to stage generated Mosaic presets",
                     )
-                    .on_hover_text(
+                    .on_hover_text(loc(
                         "Review and confirm the preset destinations before the run applies.",
-                    )
+                    ))
                     .changed()
                 {
                     selected.destination = save.then(|| Arc::downgrade(destination));
@@ -444,7 +445,7 @@ pub(super) fn show_multisample_proposal(ui: &mut egui::Ui, result: &serde_json::
                         }
                     }
                 });
-            if ui.button("Copy full proposal").clicked() {
+            if ui.button(loc("Copy full proposal")).clicked() {
                 ui.ctx().copy_text(result.to_string());
             }
         });

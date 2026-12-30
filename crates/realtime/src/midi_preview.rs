@@ -84,6 +84,10 @@ impl Control {
         self.shared.wanted.store(self.version, Ordering::Release);
     }
 
+    pub(super) fn wanted(&self) -> bool {
+        self.version & 1 == 1
+    }
+
     pub(super) fn rejected(&self) -> bool {
         let wanted = self.shared.wanted.load(Ordering::Acquire);
         wanted & 1 == 1 && self.shared.rejected.load(Ordering::Acquire) == wanted

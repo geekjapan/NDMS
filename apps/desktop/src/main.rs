@@ -829,6 +829,7 @@ impl Desktop {
         );
         app.playback.load_audio_settings(storage, &mut app.devices);
         app.recording.load_input_device(storage);
+        app.recording.restore_count_in(&app.settings.current);
         app
     }
 
@@ -844,7 +845,7 @@ impl Desktop {
             self.finish_open_project(project, ctx);
         } else {
             self.replace(project_template::new(), ctx);
-            self.show_welcome = true;
+            self.show_welcome = self.settings.current.show_welcome_on_startup;
         }
         #[cfg(all(target_os = "linux", not(test)))]
         self.playback.probe_startup_output(ctx);
@@ -1041,6 +1042,7 @@ impl Desktop {
             self.modal = None;
         }
         self.show_welcome = false;
+        self.recent.cancel_opening();
         if !document.root().as_os_str().is_empty() {
             self.remember(document.root().to_path_buf());
         }
@@ -2061,7 +2063,9 @@ impl Desktop {
                 workspace.arrangement.select(track);
                 Some((track, scene))
             }
-            Target::Rack { track, .. } if track != TrackId::MASTER => {
+            Target::RhythmVoice { track, .. } | Target::Rack { track, .. }
+                if track != TrackId::MASTER =>
+            {
                 workspace.arrangement.select(track);
                 Some((track, 0))
             }
@@ -2071,7 +2075,7 @@ impl Desktop {
                     (track, 0)
                 })
             }
-            Target::Master | Target::Rack { .. } => {
+            Target::Master | Target::Rack { .. } | Target::RhythmVoice { .. } => {
                 workspace.arrangement.select_master();
                 None
             }
@@ -3459,6 +3463,7 @@ impl Desktop {
         }
         match action {
             Action::Transition(transition) => self.request_transition(transition, ctx),
+            Action::DismissWelcome if self.recent.opening().is_some() => {}
             Action::DismissWelcome => {
                 self.show_welcome = false;
                 ctx.request_repaint();
@@ -5704,6 +5709,12 @@ impl Desktop {
                         .midi_event(ctx, selected, note, channel, number, value)
                 },
             );
+            if self.midi_monitor.take_reveal_mappings() {
+                self.browser.reveal_manual_tab("ui:browser.tab.midi-map");
+                self.browser_visible = true;
+                self.clip_maximized = false;
+                ctx.request_repaint();
+            }
             let profile_action = self.midi_monitor.take_profile_action();
             for launch in launches {
                 self.controller_launch(ctx, launch);
@@ -6295,13 +6306,23 @@ impl Desktop {
                     && !browser_focused
                     && input.focused
                 {
-                    if track_headers_focused {
-                        if input.consume_key(egui::Modifiers::COMMAND, egui::Key::A) {
+                    let track_keys = [
+                        EditSelectAll,
+                        EditCopy,
+                        EditCut,
+                        EditPaste,
+                        EditDuplicate,
+                        EditDelete,
+                    ];
+                    if track_headers_focused
+                        && let Some(key) = shortcuts.cell_key(input, &track_keys)
+                    {
+                        if key == EditSelectAll {
                             workspace
                                 .arrangement
                                 .select_all_headers(&workspace.session, &workspace.song);
                         }
-                        if let Some(edit) = arrangement::TrackEdit::shortcut(input) {
+                        if let Some(edit) = arrangement::TrackEdit::of(key) {
                             let tracks = workspace.arrangement.track_edit_targets(
                                 &workspace.session,
                                 &workspace.song,
@@ -6689,10 +6710,7 @@ impl WindowApp for Desktop {
             }
             let mut previews = Vec::new();
             previews.extend_from_slice(self.scripts.mix_previews(&workspace.session));
-            let mut effects = devices_editor::take_effect_previews(ctx, &workspace.session);
-            if self.device_editing_blocked() {
-                effects.clear();
-            }
+            let mut effects = self.effect_touches(ctx, &workspace.session);
             // A live gesture wins while the user is touching that fader.
             if self.remote.running() {
                 previews.extend(self.remote.mix_previews());
@@ -7080,7 +7098,17 @@ mod tests {
                 assert_eq!(endpoint.port(), port);
             }
 
-            // Wait for the server to accept the request while withholding its body.
+            eframe::App::save(&mut app, &mut storage);
+            let restored = reopen();
+            assert!(restored.mcp.server.is_none());
+            assert!(!restored.mcp.allow_transport);
+            assert_eq!(
+                (restored.mcp.port, restored.mcp.toolsets.as_str()),
+                (port, toolsets)
+            );
+
+            // Wait for the server to accept the request while withholding its body. The server
+            // answers a body that is three seconds late, so stop it at once.
             let timeout = Duration::from_secs(3);
             let mut connection = TcpStream::connect_timeout(&endpoint, timeout)?;
             connection.set_read_timeout(Some(timeout))?;
@@ -7091,15 +7119,6 @@ mod tests {
             let mut continued = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
             connection.read_exact(&mut continued)?;
             assert_eq!(&continued, b"HTTP/1.1 100 Continue\r\n\r\n");
-
-            eframe::App::save(&mut app, &mut storage);
-            let restored = reopen();
-            assert!(restored.mcp.server.is_none());
-            assert!(!restored.mcp.allow_transport);
-            assert_eq!(
-                (restored.mcp.port, restored.mcp.toolsets.as_str()),
-                (port, toolsets)
-            );
 
             app.dispatch(Action::StopMcp, &ctx);
             assert!(app.mcp.server.is_none());

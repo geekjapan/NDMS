@@ -168,7 +168,6 @@ impl Song<'_> {
                 // SAFETY: the caller guarantees finished keying tracks.
                 let mut keys =
                     unsafe { InstrumentKeys::new(self.tracks, track, key, rack_keys, start) };
-                keys.stopped = self.preview;
                 keys.offline = self.effects.offline;
                 match aid {
                     Aid::None => {}

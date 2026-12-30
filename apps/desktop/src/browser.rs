@@ -3177,6 +3177,39 @@ impl BrowserState {
         self.factory_kits.take_revealed_track()
     }
 
+    /// Names of the files indexed in the user's folders and packs, without the synthesized kits.
+    #[cfg(test)]
+    pub fn library_names(&self) -> Vec<String> {
+        self.library
+            .iter()
+            .map(|entry| {
+                entry
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    /// Block until the requested factory kit is prepared. The next pump loads it.
+    #[cfg(test)]
+    pub(crate) fn wait_for_kit(&mut self) {
+        self.factory_kits.wait_for_worker();
+    }
+
+    /// Add every requested file, however long its worker takes.
+    #[cfg(test)]
+    fn finish_import(&mut self, ctx: &Context, session: &mut ProjectSession, track: TrackId) {
+        while !self.pump(ctx, session, Some(track), 0.).unwrap() {
+            let running = &self.pending.as_ref().expect("a running audio import").job;
+            while !running.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     pub(crate) fn pump(
         &mut self,
         ctx: &Context,
@@ -5406,11 +5439,7 @@ mod tests {
             session.stamp(),
             AudioImportTarget::Arrangement { track, beat: 0. },
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
-            assert!(Instant::now() < deadline, "sample import timed out");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        browser.finish_import(&ctx, &mut session, track);
         let project = root.join("Song.nota");
         ndms_storage::save_as(session.document(), &project).unwrap();
         let reopened = ProjectDocument::open(&project).unwrap();
@@ -5478,10 +5507,7 @@ mod tests {
                     beat: 4. + i as f64 * 4.,
                 },
             );
-            while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
-                assert!(Instant::now() < deadline, "sample import timed out");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            browser.finish_import(&ctx, &mut session, track);
         }
         let mut app = crate::Desktop::empty(None, Vec::new());
         app.browser.configure(Some(state));
@@ -5604,11 +5630,7 @@ mod tests {
                 before,
                 AudioImportTarget::Arrangement { track, beat: 0. },
             );
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
-                assert!(Instant::now() < deadline, "sample import timed out");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            browser.finish_import(&ctx, &mut session, track);
             assert_eq!(session.stamp().revision, before.revision + 1);
             let path = temp.path().join(format!("song-{case}.nota"));
             ndms_storage::save_as(session.document(), &path).unwrap();
@@ -5871,6 +5893,66 @@ mod tests {
         assert_eq!(session.document().manifest(), &imported);
     }
 
+    /// The wheel steps the demo input of an effect preset. BrowserView.PresetPreview.cs.
+    #[test]
+    fn f2154_wheel_over_the_demo_input_steps_through_the_demos() {
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let mut desktop = crate::Desktop::empty(None, Vec::new());
+        desktop.workspace = Some(crate::Workspace::new(ProjectDocument::new(), &ctx, false));
+        desktop.browser_visible = true;
+        desktop.show_mixer = false;
+        desktop.show_inspector = false;
+        let effect: Vec<_> = ndms_effects::builtin_parameters(4)
+            .unwrap()
+            .iter()
+            .map(|parameter| parameter.default)
+            .collect();
+        desktop.browser.preferences.presets = serde_json::from_value(serde_json::json!([
+            {"name": "Preview utility", "family": "Audio", "kind": 4, "params": effect},
+        ]))
+        .unwrap();
+        assert!(desktop.browser.reveal_manual_tab("ui:browser.tab.presets"));
+        let _ = desktop_frame(&ctx, &mut desktop, vec![]);
+        click_label(&ctx, &mut desktop, "Preview utility");
+        let choices: Vec<_> = audition::Demo::CHOICES
+            .into_iter()
+            .filter(|choice| *choice != audition::Demo::Sample)
+            .collect();
+        let start = desktop.browser.preferences.preset_preview.demo;
+        let first = choices.iter().position(|choice| *choice == start).unwrap();
+        for (notches, step) in [(-1.0, 1), (-1.0, 2), (1.0, 1)] {
+            // Wait until the row with the demo input is drawn.
+            let at = (0..200).find_map(|_| {
+                let frame = desktop_frame(&ctx, &mut desktop, vec![]);
+                let at = frame.shapes.iter().find_map(|paint| match &paint.shape {
+                    egui::Shape::Text(text) if text.galley.text().starts_with("Demo input · ") => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                });
+                if at.is_none() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                at
+            });
+            let at = at.expect("demo input");
+            desktop_frame(&ctx, &mut desktop, vec![egui::Event::PointerMoved(at)]);
+            desktop_frame(
+                &ctx,
+                &mut desktop,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, notches),
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let demo = desktop.browser.preferences.preset_preview.demo;
+            assert_eq!(demo, choices[(first + step) % choices.len()]);
+        }
+        assert!(!desktop.workspace.as_ref().unwrap().session.can_undo());
+    }
+
     #[test]
     fn preset_audition_leaves_the_open_song_and_its_undo_and_redo_unchanged() {
         let ctx = Context::default();
@@ -5951,27 +6033,22 @@ mod tests {
             click_label(&ctx, &mut desktop, "Audition preset");
             let session = &mut desktop.workspace.as_mut().unwrap().session;
             let mut block = None;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while block.is_none() {
-                let changed = desktop
-                    .browser
-                    .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
-                        block = audition.render_prepared()?;
-                        Ok(block.is_none())
-                    })
-                    .unwrap();
-                assert!(!changed);
-                assert_eq!(session.stamp(), stamp);
-                assert_eq!(*session.document().manifest(), expected);
-                assert!(!session.is_dirty());
-                assert!(session.can_undo() && session.can_redo());
-                assert!(
-                    Instant::now() < deadline,
-                    "preset \"{label}\" did not reach the synthetic endpoint"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let pcm = block.unwrap();
+            let changed = desktop
+                .browser
+                .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
+                    audition.wait_until_prepared();
+                    block = audition.render_prepared()?;
+                    Ok(block.is_none())
+                })
+                .unwrap();
+            assert!(!changed);
+            assert_eq!(session.stamp(), stamp);
+            assert_eq!(*session.document().manifest(), expected);
+            assert!(!session.is_dirty());
+            assert!(session.can_undo() && session.can_redo());
+            let pcm = block.unwrap_or_else(|| {
+                panic!("preset \"{label}\" did not reach the synthetic endpoint")
+            });
             assert!(pcm.frames.iter().flatten().all(|sample| sample.is_finite()));
             assert!(
                 pcm.frames

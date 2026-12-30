@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, Button, Key, Label, Rect, Response, RichText, Stroke, Ui};
@@ -1511,10 +1512,7 @@ impl GridControls<'_> {
             }
             let capture = tr("Capture playing clips below");
             if menu::item(ui, Glyph::Copy, capture, room && !active.is_empty(), "") {
-                let name = match language {
-                    Language::English => "Captured",
-                    Language::Japanese => "キャプチャ",
-                };
+                let name = language.text("Captured");
                 self.input.commands.extend([
                     Command::CaptureSessionScene {
                         at: scene + 1,
@@ -2268,7 +2266,7 @@ fn show_slot(
         None => {
             return ui.add_sized(
                 [width, ROW_HEIGHT],
-                Label::new(theme::secondary("Empty").color(MUTED)),
+                Label::new(theme::secondary(loc("Empty")).color(MUTED)),
             );
         }
     };
@@ -2490,6 +2488,12 @@ fn show_track(
     mark_color(ui, &header, track.effective_color);
     if header.clicked() {
         input.select_track = Some(track.id);
+    }
+    if crate::workspace_ui::pointer_double_click(&header) && track.kind != TrackKind::Return {
+        input.track_navigation = Some((
+            track.id,
+            crate::arrangement::add_track::TrackNavigation::Rename,
+        ));
     }
     TrackMenu::context(&header, |ui| {
         let kind = language.text(match track.kind {

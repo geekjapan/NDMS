@@ -119,6 +119,11 @@ pub fn prepare_mixer_automation(
     Ok(Mixer::prepare_track_automation(manifest, target)?)
 }
 
+/// Value of one saved lane at a beat, as playback reads it. None without points.
+pub fn automation_value_at(lane: &serde_json::Value, beat: f64) -> Option<f32> {
+    midi_preview::lane_curve(lane).map(|curve| curve.value_at(beat))
+}
+
 /// Upper bound for authored Master volume and transient Master fader touches.
 pub const MAX_MASTER_VOLUME: f64 = 4.0;
 #[cfg(any(
@@ -709,6 +714,19 @@ impl Renderer {
         telemetry
     }
 
+    /// Simulated callbacks have no device deadline. Let each one wait for the replies of its
+    /// hosted plug-ins, for `limit` at most, instead of a share of the callback period.
+    #[doc(hidden)]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub fn wait_for_hosted_replies(&mut self, limit: std::time::Duration) {
+        if let Some(clock) = &self.hosted_clock {
+            clock.wait_for_replies(limit);
+        }
+    }
+
     /// Wait for direct hosted effects between whole-tile simulated callbacks.
     #[doc(hidden)]
     #[cfg(any(
@@ -930,7 +948,7 @@ impl Renderer {
         self.start_ahead(callback, preview);
         if let Some(midi) = &mut self.midi {
             let ahead = self.ahead.as_deref();
-            midi.begin_live_block(self.position, preview, &self.tracks, |track| {
+            midi.begin_live_block(self.position, preview_position, &self.tracks, |track| {
                 ahead.is_some_and(|ahead| ahead.is_away(track))
             });
         }
@@ -2633,6 +2651,8 @@ pub(crate) struct InstrumentKeys<'a> {
     pub notes: ndms_racks::NoteTimelines<'a>,
     pub helpers: Option<&'a dyn ndms_instruments::Helpers>,
     pub prepared: Option<(&'a [Frame], &'a [ndms_midi::MidiEvent])>,
+    /// The beat automation reads while the transport is stopped.
+    pub parked: Option<f64>,
     pub stopped: bool,
     pub offline: bool,
     pub rack_replays: &'a [LiveMidiEvent],

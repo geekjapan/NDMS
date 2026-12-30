@@ -412,7 +412,8 @@ pub(crate) struct LiveMidi {
     instruments: Option<InstrumentObserver>,
     block_start: u64,
     block_len: usize,
-    pub(crate) preview: bool,
+    /// The transport frame held while only live input plays.
+    pub(crate) parked: Option<u64>,
     engaged: bool,
 }
 
@@ -454,7 +455,7 @@ impl LiveMidi {
             instruments: None,
             block_start: 0,
             block_len: 0,
-            preview: false,
+            parked: None,
             engaged: false,
         })
     }
@@ -760,12 +761,12 @@ impl crate::instrument::MidiRender {
     pub(crate) fn begin_live_block(
         &mut self,
         start: u64,
-        preview: bool,
+        parked: Option<u64>,
         tracks: &[TrackSource],
         away: impl Fn(usize) -> bool,
     ) {
         self.live.block_start = start;
-        self.live.preview = preview;
+        self.live.parked = parked;
         // A tap at offset zero needs one whole callback of attack. Keep everything
         // after its release in FIFO order, even if modulation splits the callback.
         self.live.block_len = self.live.pending.len();

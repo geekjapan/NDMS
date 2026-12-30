@@ -5,7 +5,7 @@ use std::{
     cell::Cell,
 };
 
-use ndms_engine::Renderer;
+use ndms_engine::{MidiPreview, Renderer};
 use ndms_project::ProjectDocument;
 use ndms_racks::{Chain, Child, MacroMapping, RackKind, RackState};
 use serde_json::{Value, json};
@@ -113,6 +113,7 @@ fn rolling_device_preview_uses_the_prepared_midi_stage_and_named_instrument() {
         let mut preview = MidiPreview::prepare_device_automation(
             &changed,
             48_000.,
+            None,
             NodeId::Track(0),
             index,
             parameter,
@@ -138,6 +139,195 @@ fn rolling_device_preview_uses_the_prepared_midi_stage_and_named_instrument() {
             assert_eq!(HEAP_OPS.replace(None), Some(0));
             match_pcm(&actual, if restore { &plain } else { &expected });
         }
+    }
+}
+
+fn chain_rack(kind: RackKind, midi: Child, mapping: Option<MacroMapping>) -> RackState {
+    let mut rack = RackState::empty(kind);
+    rack.thru = false;
+    let mut chain = Chain {
+        midi: vec![midi],
+        ..Chain::default()
+    };
+    if kind == RackKind::Instrument {
+        chain.instrument.kind = 0;
+    }
+    rack.chains = vec![chain];
+    rack.mappings = mapping.into_iter().collect();
+    rack
+}
+
+/// Hold two live keys on a stopped transport, the second long after the first.
+fn play_stopped(
+    doc: &ProjectDocument,
+    at: u64,
+    preview: Option<&mut ndms_engine::MidiPreview>,
+) -> Vec<[f32; 2]> {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+
+    let mut renderer = Renderer::prepare(doc, 48_000).unwrap();
+    renderer.seek(at);
+    if let Some(preview) = preview {
+        assert!(renderer.swap_midi_preview(preview));
+    }
+    let mut pcm = vec![[0.; 2]; 48_000];
+    for (index, block) in pcm.chunks_mut(128).enumerate() {
+        if let Some(pitch) = [(0, 57), (250, 64)]
+            .iter()
+            .find_map(|&(at, pitch)| (at == index).then_some(pitch))
+        {
+            let press = LiveMidiEvent::new(MidiWireEvent {
+                frame_offset: 0,
+                track: 0,
+                role: 0,
+                channel: 0,
+                kind: LiveMidiKind::NoteOn {
+                    note_id: pitch.into(),
+                    pitch,
+                    velocity: 0.8,
+                },
+            });
+            renderer.queue_live_midi(&[press]).unwrap();
+        }
+        HEAP_OPS.set(Some(0));
+        renderer.process_live_preview(block, None);
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+    }
+    assert!(!renderer.faulted());
+    assert_eq!(renderer.position(), at);
+    pcm
+}
+
+#[test]
+fn stopped_keys_hear_each_lane_at_the_parked_playhead() {
+    let transpose = || Child {
+        kind: 2,
+        params: vec![0., 0., 0.],
+        ..Child::default()
+    };
+    let project = ProjectDocument::new();
+    let (project, midi_rack) = project
+        .with_plugin_state(
+            &chain_rack(
+                RackKind::Midi,
+                transpose(),
+                Some(MacroMapping {
+                    macro_index: 0,
+                    chain: 0,
+                    device: -1000,
+                    parameter: 2,
+                    min: 0.,
+                    max: 12.,
+                    curve: 0,
+                }),
+            )
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    let (project, instrument_rack) = project
+        .with_plugin_state(
+            &chain_rack(RackKind::Instrument, transpose(), None)
+                .encode()
+                .unwrap(),
+        )
+        .unwrap();
+    let scale = json!([{"kind":2,"params":[0,0,0]}]);
+    let rack = json!([{"kind":6,"state":midi_rack}]);
+    let analog = json!({"kind":0});
+    for (name, instrument, effects, target, value) in [
+        (
+            "MIDI effect",
+            analog.clone(),
+            scale,
+            json!({"target":4,"deviceIndex":0,"paramIndex":2}),
+            12.,
+        ),
+        (
+            "MIDI rack macro",
+            analog.clone(),
+            rack.clone(),
+            json!({"target":4,"deviceIndex":0,"paramIndex":0}),
+            1.,
+        ),
+        (
+            "MIDI rack child",
+            analog,
+            rack,
+            json!({"target":4,"deviceIndex":-1000,"chain":0,"slot":-1000,"paramIndex":2}),
+            12.,
+        ),
+        (
+            "instrument rack MIDI child",
+            json!({"kind":3,"state":instrument_rack}),
+            json!([]),
+            json!({"target":4,"deviceIndex":-1,"chain":0,"slot":-1000,"paramIndex":2}),
+            12.,
+        ),
+        (
+            "instrument parameter",
+            json!({"kind":5}),
+            json!([]),
+            json!({"target":3,"deviceIndex":-1,"pluginParamId":"bend"}),
+            0.75,
+        ),
+        (
+            "instrument level",
+            json!({"kind":5}),
+            json!([]),
+            json!({"target":3,"deviceIndex":-1,"pluginParamId":"gain"}),
+            0.25,
+        ),
+    ] {
+        let doc = |points: Value| {
+            let mut lane = target.clone();
+            lane["points"] = points;
+            project
+                .with_manifest(json!({
+                    "formatVersion":39, "transport":{"bpm":120},
+                    "tracks":[{"type":1,"instrument":instrument,"midiEffects":effects,
+                        "automation":[lane]}]
+                }))
+                .unwrap()
+        };
+        let edited = doc(json!([{"beat":0,"value":value}]));
+        let held = play_stopped(&edited, 24_000, None);
+        let peak = held.iter().flatten().fold(0_f32, |a, b| a.max(b.abs()));
+        assert!(peak > 0.01, "{name} reached only {peak}");
+        let saved = doc(json!([{"beat":0,"value":0.5}]));
+        let idle = play_stopped(&saved, 24_000, None);
+        assert!(held != idle, "{name} lane has no effect");
+        // The curve leaves this value half a beat past the parked playhead.
+        let moving = doc(json!([
+            {"beat":0,"value":0},{"beat":1,"value":0},{"beat":1,"value":value},
+            {"beat":1.5,"value":value},{"beat":1.75,"value":0}
+        ]));
+        let actual = play_stopped(&moving, 24_000, None);
+        let split = actual.iter().zip(&held).position(|(a, b)| a != b);
+        assert_eq!(split, None, "{name} moved away from the parked playhead");
+
+        let parameter = match target["paramIndex"].as_u64() {
+            Some(index) => index as usize,
+            None => (0..)
+                .find(|&index| {
+                    ndms_instruments::named_automation_parameter(5, index)
+                        == target["pluginParamId"].as_str()
+                })
+                .unwrap(),
+        };
+        let mut preview = ndms_engine::MidiPreview::prepare_device_automation(
+            &edited,
+            48_000.,
+            None,
+            ndms_engine::NodeId::Track(0),
+            0,
+            parameter,
+        )
+        .unwrap();
+        assert!(
+            play_stopped(&saved, 24_000, Some(&mut preview)) == held,
+            "{name} preview is not audible while stopped"
+        );
     }
 }
 
@@ -731,6 +921,69 @@ fn automated_arp_rate_and_gate_match_nota_0641_note_edges() {
     assert!(reference[6100..6500].iter().any(|f| f[0].abs() > 0.01));
     for block in [23, 128, 257] {
         match_pcm(&render(&automated, block), &reference);
+    }
+}
+
+/// Nota sends a controller lane at the playhead only when its value changes, whoever plays the
+/// notes, and leaves the notes alone (`RenderMidiAndSynth.cpp:711-722`).
+#[test]
+fn controller_lane_previews_bend_held_notes_in_the_arrangement_and_in_session() {
+    const BLOCK: usize = 128;
+    let beat = |block: usize| (block * BLOCK) as f64 / 24_000.0;
+    let (drag, back) = (40, 90);
+    let run = |session: bool, points: Value, preview: Option<Value>| {
+        let doc = |points: &Value| {
+            let notes = json!([{"pitch":57,"start":0,"length":4,"velocity":0.8}]);
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39, "transport":{"bpm":120},
+                    "session":{"launchQuantBeats":0,"scenes":[{"name":"Synthetic"}]},
+                    "tracks":[{"type":1,"instrument":{"kind":0},
+                        "automation":[{"target":7,"paramIndex":128,"points":points}],
+                        "midiClips": if session { json!([]) } else {
+                            json!([{"startBeat":0,"lengthBeats":4,"notes":notes}]) },
+                        "sessionSlots": if session {
+                            json!([{"scene":0,"lengthBeats":4,"notes":notes}])
+                        } else { json!([]) }}]
+                }))
+                .unwrap()
+        };
+        let mut renderer = Renderer::prepare(&doc(&points), 48_000).unwrap();
+        if session {
+            renderer.queue_slot(0, 0).unwrap();
+        }
+        let mut edit = preview.map(|points| {
+            MidiPreview::prepare_controller_automation(&doc(&points), 48_000., None).unwrap()
+        });
+        let mut pcm = vec![[0.0; 2]; 140 * BLOCK];
+        HEAP_OPS.set(Some(0));
+        for (index, block) in pcm.chunks_mut(BLOCK).enumerate() {
+            if let Some(edit) = &mut edit
+                && (index == drag || index == back)
+            {
+                assert!(renderer.swap_midi_preview(edit), "session {session}");
+            }
+            renderer.process(block);
+        }
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+        assert!(!renderer.faulted());
+        assert_eq!(renderer.active_slot(0), session.then_some(0));
+        pcm
+    };
+    let bent = json!([{"beat":0,"value":-0.75}]);
+    // The first point of an empty lane gives the wheel back when the drag is cancelled.
+    for (rest, before) in [(0.25, json!([{"beat":0,"value":0.25}])), (0.0, json!([]))] {
+        let steps = json!([
+            {"beat":0,"value":rest}, {"beat":beat(drag),"value":rest},
+            {"beat":beat(drag),"value":-0.75}, {"beat":beat(back),"value":-0.75},
+            {"beat":beat(back),"value":rest}
+        ]);
+        for session in [false, true] {
+            let still = run(session, before.clone(), None);
+            let expected = run(session, steps.clone(), None);
+            assert!(still[drag * BLOCK..] != expected[drag * BLOCK..]);
+            match_pcm(&run(session, before.clone(), Some(bent.clone())), &expected);
+        }
     }
 }
 

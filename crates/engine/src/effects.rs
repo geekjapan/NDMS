@@ -321,6 +321,17 @@ impl Effects {
         self.strip_mut(id.node)?.get_mut(id.slot?)?.as_mut()
     }
 
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub(crate) fn hosted_mut(&mut self, id: EffectId) -> Option<&mut HostedProcessor> {
+        match self.insert_mut(id)? {
+            Insert::Hosted(hosted) => Some(hosted),
+            _ => None,
+        }
+    }
+
     pub(crate) fn parameter_previews(&self) -> &[ParameterPreview] {
         &self.parameter_previews
     }
