@@ -408,7 +408,7 @@ mod tests {
             .companion
             .profile
             .rematch(&monitor.profiles, "Synthetic HUI", true);
-        app.remote_event(&ctx, HostAction::SelectTrack { track: target });
+        app.remote_event(&ctx, 1, HostAction::SelectTrack { track: target });
         let workspace = app.workspace.as_ref().unwrap();
         let session = &workspace.session;
         assert_eq!(workspace.selected_track(), Some(target));
@@ -423,6 +423,7 @@ mod tests {
         assert_eq!(app.midi_monitor.companion.profile.bank_origin(session), 0);
         app.remote_event(
             &ctx,
+            1,
             HostAction::FocusDevice {
                 track: target,
                 device: second,
@@ -433,13 +434,14 @@ mod tests {
             device,
             page,
         };
-        app.remote_event(&ctx, page(second, 1));
+        app.remote_event(&ctx, 1, page(second, 1));
         assert_eq!(app.midi_monitor.controller.profile.surface_page, 1);
         assert_eq!(app.midi_monitor.companion.profile.surface_page, 1);
-        app.remote_event(&ctx, HostAction::SelectTrack { track: target });
-        app.remote_event(&ctx, page(first, 0));
+        app.remote_event(&ctx, 1, HostAction::SelectTrack { track: target });
+        app.remote_event(&ctx, 1, page(first, 0));
         app.remote_event(
             &ctx,
+            1,
             HostAction::FocusDevice {
                 track: other,
                 device: second,
@@ -455,6 +457,7 @@ mod tests {
         app.midi_monitor.companion.profile.set_mode(Mode::Pan);
         app.remote_event(
             &ctx,
+            1,
             HostAction::FocusDevice {
                 track: target,
                 device: first,
@@ -463,9 +466,9 @@ mod tests {
         assert_eq!(app.midi_monitor.controller.profile.surface_page, 0);
         assert_eq!(app.midi_monitor.companion.profile.surface_page, 1);
         app.midi_monitor.controller.disconnect();
-        app.remote_event(&ctx, page(first, 1));
+        app.remote_event(&ctx, 1, page(first, 1));
         assert_eq!(app.midi_monitor.controller.profile.surface_page, 0);
-        app.remote_event(&ctx, HostAction::SelectTrack { track: target });
+        app.remote_event(&ctx, 1, HostAction::SelectTrack { track: target });
         let session = &app.workspace.as_ref().unwrap().session;
         assert_eq!(app.midi_monitor.companion.profile.bank_origin(session), 2);
         assert_eq!(session.stamp(), stamp);
@@ -497,10 +500,12 @@ mod tests {
                 orientation: app.settings.current.session_grid,
                 take: None,
                 plugin: None,
+                pages: Default::default(),
             },
         );
         app.remote_event(
             &ctx,
+            1,
             HostAction::SetDevicePage {
                 track,
                 device,

@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -170,7 +173,7 @@ fn session_clip_settings_reject_invalid_cancelled_and_stale_batches() {
         source.replace("can:'change'", "can:'read'"),
         source.replace("scene:0", "scene:1"),
         source.replace("name:'Verse'", "name:'Verse', unknown:true"),
-        source.replace("name:'Verse'", "name:'x'.repeat(512)"),
+        source.replace("name:'Verse'", "name:'x'.repeat(64*1024)"),
         "nota.set_session_clip({trackId:1,scene:0,name:'Verse'});".into(),
     ] {
         assert!(
@@ -511,13 +514,7 @@ fn unsupported_and_stale_clip_edits_leave_project_untouched() {
             try {{ {refusal}; }} catch (_) {{}}
         }}}})"#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{refusal}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
         assert_eq!(session.document().manifest(), &before);
         assert_eq!(session.stamp(), stamp);
         assert!(!session.can_undo());

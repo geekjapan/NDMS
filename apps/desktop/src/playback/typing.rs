@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use eframe::egui::{Context, Event, Id, Key, Modifiers, ViewportId};
+use eframe::egui::{Context, Event, Id, Key, KeyboardShortcut, Modifiers, ViewportId};
 use ndms_engine::LiveMidiEvent;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
@@ -8,6 +8,7 @@ use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 use super::held_keys::Live;
 use super::{array, stamp};
 use crate::held_input::{Input, Press};
+use crate::settings::keys::is_pressed;
 use crate::{Desktop, devices_editor::VoltBendPreview, focused_text};
 
 mod gamepad;
@@ -25,7 +26,7 @@ type Presses = std::collections::BTreeMap<u8, (u64, MidiEventKind)>;
 #[derive(Clone, Default)]
 pub(crate) struct TypingInput {
     viewport: ViewportId,
-    keys: Vec<(Key, bool)>,
+    keys: Vec<(Key, Modifiers, bool)>,
 }
 
 impl TypingInput {
@@ -69,7 +70,7 @@ impl TypingInput {
                         else {
                             return None;
                         };
-                        (!pressed || *modifiers == Modifiers::NONE).then_some((*key, *pressed))
+                        Some((*key, *modifiers, *pressed))
                     })
                     .collect(),
             })
@@ -101,7 +102,7 @@ pub(super) struct Typing {
     armed_by_record: bool,
     audition: Option<(usize, u8)>,
     volt_bend: VoltBendPreview,
-    keys: Option<[Option<Key>; PIANO_KEYS]>,
+    keys: Option<[Option<KeyboardShortcut>; PIANO_KEYS]>,
     holds: [[Option<u8>; PIANO_KEYS]; 3],
     key_events: Vec<MidiEventKind>,
     presses: Presses,
@@ -143,7 +144,7 @@ impl Typing {
         &mut self,
         mut live: Option<&mut Live<'_>>,
         ready: Option<&ndms_session::ProjectSession>,
-        keys: [Option<Key>; PIANO_KEYS],
+        keys: [Option<KeyboardShortcut>; PIANO_KEYS],
         keep_held: bool,
     ) -> bool {
         let target = ready.map(stamp);
@@ -355,10 +356,10 @@ impl super::Playback {
                 "Keyboard {}–{}  ·  Octave {:+}  ·  Velocity {}",
                 keys[0]
                     .or(keys[PIANO_ACTIONS])
-                    .map_or("—", |key| key.name()),
+                    .map_or("—", |key| key.logical_key.name()),
                 keys[12]
                     .or(keys[PIANO_ACTIONS + 12])
-                    .map_or("—", |key| key.name()),
+                    .map_or("—", |key| key.logical_key.name()),
                 self.typing.octave,
                 self.typing.velocity
             )
@@ -543,7 +544,7 @@ impl Desktop {
             self.workspace.as_ref().map(|workspace| &workspace.session),
             editing && ready.is_some(),
         );
-        let claims = keys.map(|key| key.map(typing_key_token));
+        let claims = keys.map(|key| key.and_then(typing_key_token));
         let editor = self.device_editor.editor_input(
             ctx,
             (keyboard_available && !typing.armed.is_empty()).then_some(&claims),
@@ -572,9 +573,18 @@ impl Desktop {
         };
         for (hand, input) in [(LOCAL, local), (DETACHED, detached)] {
             if let Some(input) = input {
-                for (key, down) in input.keys {
-                    if let Some(step) = keys.iter().position(|&k| k == Some(key)) {
-                        submit(hand, step, down);
+                for (key, modifiers, down) in input.keys {
+                    for (step, binding) in keys.iter().enumerate() {
+                        // A note ends with its key, whatever else is still held.
+                        if binding.is_some_and(|binding| {
+                            if down {
+                                is_pressed(binding, key, modifiers)
+                            } else {
+                                binding.logical_key == key
+                            }
+                        }) {
+                            submit(hand, step, down);
+                        }
                     }
                 }
             }
@@ -707,8 +717,14 @@ fn keyboard_tracks<'a>(
         })
 }
 
-fn typing_key_token(key: Key) -> i32 {
-    i32::from(key.name().as_bytes()[0])
+/// A plug-in's window passes on single letters only.
+fn typing_key_token(binding: KeyboardShortcut) -> Option<i32> {
+    match binding.logical_key.name().as_bytes() {
+        &[letter] if letter.is_ascii_alphabetic() && binding.modifiers == Modifiers::NONE => {
+            Some(letter.into())
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -945,7 +961,7 @@ mod tests {
         let input = frame(
             true,
             Event::Key {
-                key: keys[0].unwrap(),
+                key: keys[0].unwrap().logical_key,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
@@ -953,7 +969,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(input.keys, [(keys[0].unwrap(), true)]);
+        assert_eq!(
+            input.keys,
+            [(keys[0].unwrap().logical_key, Modifiers::NONE, true)]
+        );
         typing
             .key(Some(&mut held.on(&mut control)), LOCAL, 0, true)
             .unwrap();
@@ -968,7 +987,7 @@ mod tests {
             .key(Some(&mut held.on(&mut control)), EDITOR, 12, true)
             .unwrap();
         assert!(peak(&mut audio, 4) > 1e-3);
-        keys[12] = Some(Key::R);
+        keys[12] = Some(KeyboardShortcut::new(Modifiers::NONE, Key::R));
         typing.bind(
             Some(&mut held.on(&mut control)),
             Some(&session),

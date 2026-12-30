@@ -3,10 +3,13 @@
 use eframe::egui::{Context, Id, Key, Response};
 use ndms_engine::{EffectId, EffectTarget, EffectTouch, NodeId, RackAddress, RackControl};
 use ndms_racks::HostedEffectAddress;
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{
+    AutomationTarget, Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId,
+};
 
 use super::Panel;
 use crate::devices_editor::RackChild;
+use crate::devices_editor::racks::builtin_rack;
 
 type Pending = Option<(Stamp, Vec<EffectTouch>)>;
 const KEY: &str = "effect-card-previews";
@@ -55,7 +58,7 @@ pub(in crate::devices_editor) struct Audition {
     stamp: Stamp,
     /// The track device whose automation lane a held control may record.
     device: Option<DeviceId>,
-    target: Option<EffectTarget>,
+    pub(in crate::devices_editor) target: Option<EffectTarget>,
     /// The device in a chain that a controller's knobs can be on.
     child: Option<RackChild>,
 }
@@ -174,6 +177,7 @@ impl Audition {
         value: f64,
         released: bool,
     ) {
+        self.moved(ctx, index, value);
         if let Some(device) = self.device
             && crate::record::parameters::graph_recording(ctx, self.stamp)
         {
@@ -189,6 +193,14 @@ impl Audition {
             );
         } else if !released {
             self.preview(ctx, index, value);
+        }
+    }
+
+    /// A press that a curve plays under leaves this value, even when no edit follows.
+    pub(super) fn moved(self, ctx: &Context, index: usize, value: f64) {
+        if let Some(target) = self.target {
+            let touch = (target, index as u32, value as f32);
+            crate::control_automation::moved(ctx, self.stamp, touch);
         }
     }
 
@@ -231,6 +243,48 @@ pub(crate) fn insert_id(session: &ProjectSession, device: DeviceId) -> Option<Ef
         node,
         slot: Some(slot),
     })
+}
+
+/// The playing control behind a device's automation lane.
+pub(crate) fn lane_target(
+    session: &ProjectSession,
+    target: AutomationTarget,
+) -> Option<(EffectTarget, u32)> {
+    let manifest = session.document().manifest();
+    let (node, owner, kind, slot, param) = match target {
+        AutomationTarget::Device { device, param } => {
+            let (track, kind, slot) = session.device_slot(device)?;
+            let owner = &manifest["tracks"][track];
+            (NodeId::Track(track), owner, kind, slot, param)
+        }
+        AutomationTarget::MasterDevice { index, param } => {
+            let owner = &manifest["master"];
+            (NodeId::Master, owner, DeviceKind::Audio, index, param)
+        }
+        _ => return None,
+    };
+    let row = match kind {
+        DeviceKind::Instrument => &owner["instrument"],
+        DeviceKind::Audio => &owner["devices"][slot],
+        DeviceKind::Midi => &owner["midiEffects"][slot],
+    };
+    let target = match (kind, node) {
+        _ if builtin_rack(kind, row).is_some() => {
+            let rack = match target {
+                AutomationTarget::Device { device, .. } => device,
+                _ => session.master_audio_device_id(slot)?,
+            };
+            rack_macros(session, rack)?
+        }
+        (DeviceKind::Audio, _) => EffectTarget::Insert(EffectId {
+            node,
+            slot: Some(slot),
+        }),
+        (DeviceKind::Instrument, NodeId::Track(track)) => EffectTarget::Instrument { track },
+        (DeviceKind::Midi, NodeId::Track(track)) => EffectTarget::Midi { track, slot },
+        (_, NodeId::Master) => return None,
+    };
+    Some((target, u32::try_from(param).ok()?))
 }
 
 /// Where the macros of a rack on a track or the Master are heard while one is held.
