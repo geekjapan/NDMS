@@ -177,6 +177,7 @@ struct Drag {
     frame: u64,
     edge: usize,
     values: [f32; 2],
+    moved: bool,
 }
 
 pub(super) struct BarResponse {
@@ -184,15 +185,16 @@ pub(super) struct BarResponse {
     pub(super) axis: Rect,
     pub(super) values: [f32; 2],
     pub(super) committed: Option<[f32; 2]>,
-    held: bool,
+    /// Set while the pointer drags the bar, and true on its release.
+    released: Option<bool>,
 }
 
 impl BarResponse {
     /// Let playback hear a point while the pointer holds it.
     pub(super) fn hold(&self, audition: Audition, index: usize) {
-        if self.held {
+        if let Some(released) = self.released {
             let value = f64::from(self.values[0]);
-            audition.number_touch(&self.response.ctx, index, value, false);
+            audition.number_touch(&self.response.ctx, index, value, released);
         }
     }
 }
@@ -244,6 +246,7 @@ pub(super) fn bar(
             frame,
             edge: choose(at(axis, origin.x)),
             values: original,
+            moved: false,
         });
     }
     let update = |values: &mut [f32; 2], edge, raw: f32| {
@@ -261,7 +264,7 @@ pub(super) fn bar(
     };
     let mut values = original;
     let mut committed = None;
-    let mut held = false;
+    let mut released = None;
     if let Some(mut drag) = drag
         && let Some(pos) = response.interact_pointer_pos()
     {
@@ -269,9 +272,12 @@ pub(super) fn bar(
         values = drag.values;
         if response.dragged_by(egui::PointerButton::Primary) {
             drag.frame = frame;
-            held = true;
+            // A long press on the saved value has not moved it.
+            drag.moved |= values != original;
+            released = drag.moved.then_some(false);
             ui.data_mut(|data| data.insert_temp(key, drag));
         } else if response.drag_stopped_by(egui::PointerButton::Primary) {
+            released = drag.moved.then_some(true);
             committed = (values != original).then_some(values);
         }
     } else if !canceled
@@ -334,7 +340,7 @@ pub(super) fn bar(
         axis,
         values,
         committed,
-        held,
+        released,
     }
 }
 

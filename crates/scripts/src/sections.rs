@@ -7,16 +7,16 @@ use serde::{Deserialize, Serialize, de};
 use serde_json::{Value, json};
 
 use crate::arrangement::EditResult;
-use crate::wire::{Edit, MAX_EDITS};
+use crate::wire::{Edit, MAX_BATCH_ITEMS};
 
 const MAX_SECTIONS: usize = 1024;
 const MAX_SECTION_NAME_BYTES: usize = 32 * 1024;
 const SNAPSHOT_LIMIT: &str = "sections exceed the script snapshot limit";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Sections(Option<Vec<StoredSection>>);
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct StoredSection {
     start: Option<f64>,
     length: Option<f64>,
@@ -178,7 +178,7 @@ pub(crate) fn section_arguments<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<SectionInput>, D::Error> {
     let sections = Vec::<SectionInput>::deserialize(deserializer)?;
-    if sections.len() > MAX_EDITS {
+    if sections.len() > MAX_BATCH_ITEMS {
         return Err(de::Error::custom("too many sections"));
     }
     Ok(sections)

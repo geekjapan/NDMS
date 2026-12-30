@@ -18,6 +18,7 @@ const KEY: &str = "synthetic-key-0001";
 const DEADLINE: Duration = Duration::from_secs(5);
 
 struct Request {
+    #[cfg_attr(not(unix), allow(dead_code))]
     line: String,
     key: Option<String>,
     body: Value,

@@ -8,14 +8,14 @@ use serde::Deserialize;
 
 use crate::{project_view::ProjectView, wire::Edit};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Publication {
     pub(super) stamp: Stamp,
     effects: Vec<Effect>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Effect {
     effect: HostedEffect,

@@ -5,8 +5,41 @@ use std::io;
 
 #[cfg(not(windows))]
 fn main() -> io::Result<()> {
-    enter_sandbox()?;
-    ndms_scripts::worker::serve(io::stdin().lock(), io::stdout().lock())
+    let listener = std::env::var_os(ndms_scripts::LISTENER_WORKER).is_some();
+    let mut deadline = enter_sandbox(listener)?;
+    let (input, output) = (io::stdin().lock(), io::stdout().lock());
+    if listener {
+        ndms_scripts::worker::serve_listener(input, output, |start| deadline.watch(start))
+    } else {
+        ndms_scripts::worker::serve(input, output)
+    }
+}
+
+/// The host ends a run that does not answer. Only Linux also stops it from inside.
+#[cfg(all(
+    not(windows),
+    not(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))
+))]
+struct Deadline;
+
+#[cfg(all(
+    not(windows),
+    not(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))
+))]
+impl Deadline {
+    fn watch(&mut self, _start: bool) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(all(
@@ -27,7 +60,7 @@ fn main() -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn enter_sandbox() -> io::Result<()> {
+fn enter_sandbox(_listener: bool) -> io::Result<Deadline> {
     use std::ffi::{c_char, c_int, c_void};
 
     #[derive(Clone, Copy, Default)]
@@ -82,7 +115,7 @@ fn enter_sandbox() -> io::Result<()> {
         unsafe { sandbox_free_error(error) };
     }
     if status == 0 {
-        Ok(())
+        Ok(Deadline)
     } else {
         Err(io::Error::other("could not enter the script sandbox"))
     }
@@ -130,7 +163,7 @@ fn main() -> std::io::Result<()> {
         )
     ))
 ))]
-fn enter_sandbox() -> io::Result<()> {
+fn enter_sandbox(_listener: bool) -> io::Result<Deadline> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "script sandbox unavailable on this platform",
@@ -149,7 +182,7 @@ mod tests {
         const TEST_FIXTURE: &str = "NDMS_SEATBELT_FIXTURE";
         if let Some(fixture) = std::env::var_os(TEST_FIXTURE) {
             let inherited = File::open(&fixture).unwrap().into_raw_fd();
-            super::enter_sandbox().unwrap();
+            super::enter_sandbox(false).unwrap();
             unsafe extern "C" {
                 fn fcntl(fd: i32, command: i32, ...) -> i32;
             }

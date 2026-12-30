@@ -8,7 +8,9 @@ use std::sync::{
 
 use crate::{CompressorObserver, Processor};
 
+pub(crate) mod clock;
 pub(crate) mod cpu;
+pub use clock::HeldMeterClock;
 pub use cpu::{CpuReadback, CpuTimer, DeviceTelemetryMode, DeviceTelemetryPolicy};
 
 /// Maximum supported scalar and history scope payload, in floats.

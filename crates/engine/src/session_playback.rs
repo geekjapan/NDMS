@@ -133,8 +133,7 @@ impl Renderer {
             .ok_or(SceneError::Unavailable)?
             .queue_empty_recording(
                 self.position,
-                track,
-                scene,
+                (track, scene),
                 immediate,
                 use_clip_quant,
                 arrangement_running,

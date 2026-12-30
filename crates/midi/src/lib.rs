@@ -555,6 +555,42 @@ impl MidiTimeline {
         self.duration
     }
 
+    /// Exchange two timelines that differ only in their controller lanes, and report the values
+    /// that change at `beat`. The player bound to this timeline keeps its voices and launches.
+    /// The same operation rolls back the edit.
+    pub fn swap_controllers(
+        &mut self,
+        edit: &mut Self,
+        beat: f64,
+        mut changed: impl FnMut(MidiEvent),
+    ) {
+        use std::mem::swap;
+
+        for (track, next) in self.tracks.iter().zip(&edit.tracks) {
+            let same = |a: &clip::Controller, b: &clip::Controller| {
+                (a.number, a.channel) == (b.number, b.channel)
+            };
+            for lane in &next.controllers {
+                let event = lane.timeline_event(next.destination, beat);
+                if !track.controllers.iter().any(|old| {
+                    same(old, lane) && old.timeline_event(track.destination, beat) == event
+                }) {
+                    changed(event);
+                }
+            }
+            for lane in &track.controllers {
+                if !next.controllers.iter().any(|next| same(next, lane))
+                    && let Some(event) = lane.reset(track.destination, beat)
+                {
+                    changed(event);
+                }
+            }
+        }
+        swap(self, edit);
+        swap(&mut self.identity, &mut edit.identity);
+        self.edit.swap_note_edit(&mut edit.edit);
+    }
+
     fn contains_articulations(&self) -> bool {
         self.tracks.iter().any(|track| {
             track

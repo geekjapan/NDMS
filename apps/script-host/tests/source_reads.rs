@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 use std::sync::{
     Arc,
@@ -308,13 +311,20 @@ fn caught_draft_errors_still_discard_edits_and_read_only_proposals() {
     ] {
         let source =
             format!("tool({{name:'Propose',can:'{can}',run(){{try{{{body}}}catch(_){{}}}}}})");
-        host.approve(Fingerprint::of(&source).unwrap());
-        let run = host
-            .prepare(&session, &source, json!({}))
-            .unwrap()
-            .with_tool_drafts()
-            .unwrap();
-        assert!(host.execute(run, &cancel).is_err(), "{can}: {body}");
+        let stage = |source: &str| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host
+                .prepare(&session, source, json!({}))
+                .unwrap()
+                .with_tool_drafts()
+                .unwrap();
+            host.execute(run, &cancel)
+        };
+        if can == "read" {
+            assert!(stage(&source).is_err(), "{can}: {body}");
+        } else {
+            refused(&source, stage);
+        }
     }
     assert!(!session.can_undo());
 }

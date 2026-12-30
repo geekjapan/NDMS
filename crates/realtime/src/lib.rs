@@ -152,6 +152,8 @@ pub struct Snapshot {
     pub pending_scene_frame: Option<u64>,
     pub session_audio_available: bool,
     pub session_slots_active: bool,
+    /// The song itself plays, not only launched clips.
+    pub arrangement_active: bool,
     pub session_available: bool,
     pub scene_readiness: Result<(), SceneError>,
     pub session_beat: f64,
@@ -401,6 +403,7 @@ impl Graph {
             },
             session_audio_available: session_valid && renderer.session_audio_available(),
             session_slots_active: session_valid && renderer.has_active_or_pending_slots(),
+            arrangement_active: session_valid && renderer.arrangement_active(),
             session_available: session_valid && renderer.session_available(),
             scene_readiness: if session_valid {
                 renderer.scene_readiness()
@@ -485,6 +488,7 @@ impl Snapshot {
             | (u64::from(self.session_available) << 8)
             | (u64::from(self.scene_readiness.is_ok()) << 9)
             | (u64::from(self.session_slots_active) << 10)
+            | (u64::from(self.arrangement_active) << 11)
             | packed_meter;
         [
             self.stamp.generation,
@@ -554,6 +558,7 @@ impl Snapshot {
         self.hosted_callback_exceeds_pipeline = flags & 128 != 0;
         self.session_available = flags & 256 != 0;
         self.session_slots_active = flags & 1024 != 0;
+        self.arrangement_active = flags & 2048 != 0;
         self.scene_readiness = if flags & 512 != 0 {
             Ok(())
         } else {
@@ -961,7 +966,8 @@ impl Control {
         self.mix.replace(&[]);
     }
 
-    /// Replace the built-in insert touches on this exact playing graph.
+    /// Replace the held device controls on this exact graph. A stopped transport still
+    /// sounds live notes and monitored inputs, so it takes them too.
     /// Unknown controls and out-of-range values are ignored.
     pub fn preview_effect_parameters(
         &mut self,
@@ -969,10 +975,7 @@ impl Control {
         values: &[ndms_engine::EffectTouch],
     ) -> bool {
         self.finish_hosted_attach();
-        if stamp != self.intent.stamp
-            || !self.intent.playing
-            || !self.shared.accepting_graphs.load(Acquire)
-        {
+        if stamp != self.intent.stamp || !self.shared.accepting_graphs.load(Acquire) {
             return false;
         }
         self.effect_preview.replace(values);
@@ -1008,6 +1011,11 @@ impl Control {
 
     pub fn cancel_midi_preview(&mut self) {
         self.midi_preview.cancel();
+    }
+
+    /// False once a transport or Session request dropped the last preview.
+    pub fn midi_preview_wanted(&self) -> bool {
+        self.midi_preview.wanted()
     }
 
     pub fn midi_preview_rejected(&self) -> bool {
@@ -2107,6 +2115,7 @@ impl Control {
             snapshot.session_audio_available = false;
             snapshot.session_available = false;
             snapshot.session_slots_active = false;
+            snapshot.arrangement_active = false;
             snapshot.scene_readiness = Err(SceneError::Unavailable);
             snapshot.session_beat = 0.0;
             snapshot.session_bpm = 0.0;

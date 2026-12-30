@@ -303,7 +303,7 @@ fn palette_form_checks_typed_arguments_and_does_not_submit_after_review_changes(
         "count": 3, "gain": 0.5, "name": "synthetic", "on": true, "shape": "bend", "track": track
     }).as_object().unwrap().clone());
 
-    form.fields[0] = Field::Number("1.75".into());
+    form.fields[0] = Field::Number("many".into());
     let (nodes, outcome) = show(
         &mut form,
         Some(&tool),
@@ -311,9 +311,20 @@ fn palette_form_checks_typed_arguments_and_does_not_submit_after_review_changes(
     );
     assert!(node(&nodes, "Run").is_disabled());
     assert!(matches!(outcome, FormOutcome::Wait));
-    form.fields[0] = Field::Number("-1".into());
-    let (nodes, _) = show(&mut form, Some(&tool), vec![]);
-    assert!(node(&nodes, "Run").is_disabled());
+    // Nota.App/Scripting/UserToolForm.cs 153-156 rounds an integer and keeps it in its range.
+    for (typed, count) in [("1.75", 2), ("-1", 0)] {
+        form.fields[0] = Field::Number(typed.into());
+        let (nodes, outcome) = show(
+            &mut form,
+            Some(&tool),
+            vec![key(Key::Enter, Modifiers::NONE)],
+        );
+        assert!(!node(&nodes, "Run").is_disabled());
+        let FormOutcome::Run(action) = outcome else {
+            panic!("Enter must submit {typed:?}");
+        };
+        assert_eq!(action.synthetic_form_arguments().unwrap()["count"], count);
+    }
     form.fields[0] = Field::Number("7".into());
     let (nodes, outcome) = show(&mut form, None, vec![key(Key::Enter, Modifiers::NONE)]);
     assert!(node(&nodes, "Run").is_disabled());
@@ -1689,5 +1700,32 @@ fn f0100_palette_finds_the_save_version_command_and_checks_history_settings() {
             frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
             assert!(app.modal.is_none());
         }
+    }
+}
+
+// Nota.App/Scripting/UserToolForm.cs 153-156 and 190-201.
+#[test]
+fn f2320_a_tool_form_names_its_fields_and_moves_numbers_into_their_range() {
+    for (name, label) in [
+        ("keepDownbeats", "Keep downbeats"),
+        ("keep_downbeats", "Keep downbeats"),
+        ("bpm", "Bpm"),
+        ("trackID", "Track id"),
+        ("_wet__mix_", "Wet mix"),
+    ] {
+        assert_eq!(parameter_label(name), label);
+    }
+    for (parameter, typed, value) in [
+        (json!({"type":"int","max":200}), "400", Ok(json!(200))),
+        (json!({"type":"int","min":10}), "-3", Ok(json!(10))),
+        (json!({"type":"int"}), "4.5", Ok(json!(4))),
+        (json!({"type":"int"}), "5.5", Ok(json!(6))),
+        (json!({"type":"number","min":0.5}), "0.25", Ok(json!(0.5))),
+        (json!({"type":"number","min":0.5}), "0.75", Ok(json!(0.75))),
+        (json!({"type":"number"}), "wide", Err("enter a number")),
+    ] {
+        let parameter: ToolParameter = serde_json::from_value(parameter).unwrap();
+        let value = value.map(Some);
+        assert_eq!(Field::Number(typed.into()).value(&parameter), value);
     }
 }

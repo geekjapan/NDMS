@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_engine::{Renderer, SceneError};
+use ndms_engine::Renderer;
 use ndms_project::ProjectDocument;
 use ndms_realtime::{GraphStamp, PublishError, SessionEventKind, SessionOutcome, connect};
 use serde_json::json;

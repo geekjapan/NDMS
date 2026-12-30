@@ -102,6 +102,7 @@ pub(crate) struct Sizes {
     pub(super) devices_xl: Option<f32>,
     pub(super) scripts_split: Option<f32>,
     pub(super) assistant_shown: bool,
+    pub(crate) scripts_shown: bool,
     pub(super) right_dock: Option<f32>,
 }
 
@@ -117,6 +118,7 @@ impl Default for Sizes {
             devices_xl: None,
             scripts_split: None,
             assistant_shown: false,
+            scripts_shown: false,
             right_dock: None,
         }
     }

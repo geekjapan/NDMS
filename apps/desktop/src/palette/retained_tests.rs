@@ -535,7 +535,8 @@ fn f2320_form_and_midi_use_the_same_declaration_order() {
             .unwrap()
             .y0
     };
-    assert!(y("toggle") < y("z_first") && y("z_first") < y("a_last"));
+    // Nota.App/Scripting/UserToolForm.cs 190-201 writes the names as words.
+    assert!(y("Toggle") < y("Z first") && y("Z first") < y("A last"));
     let actions = app.enter();
     app.apply(actions);
     assert_eq!(app.session().playback_tempo().unwrap().bpm_at(0.0), 121.);
@@ -820,4 +821,176 @@ fn f2327_midi_runs_another_rechecked_tool_and_coalesces_the_first_control() {
     run(&mut app, &[Some(0.75)]);
     assert!(!app.session().can_undo());
     assert!(app.desktop.scripts.mcp_publications().next().is_none());
+}
+
+// Nota.Scripting/Tools/ControlRuns.cs 119-124 cancels the undo group of the whole movement.
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2327_a_failed_run_takes_back_its_whole_movement() {
+    use crate::midi_monitor::tool_learn::Trigger;
+    use ndms_session::LaunchSource;
+
+    let mut app = PaletteFixture::new();
+    fs::write(
+        &app.paths[1],
+        r#"tool({name:'Ranged', can:'change', params:{bpm:int(80,160,120)}, run({bpm}){
+            if (bpm > 150) throw Error("too fast");
+            nota.set_tempo({bpm});
+        }});"#,
+    )
+    .unwrap();
+    app.reopen_with_state();
+    app.remember(1);
+    let id = entries(app.session().document())[1]["id"].clone();
+    let turn = |app: &mut PaletteFixture, value| {
+        let session = &app.desktop.workspace.as_ref().unwrap().session;
+        let input = Trigger {
+            stamp: session.stamp(),
+            id: id.as_str().unwrap().into(),
+            source: LaunchSource::Cc {
+                channel: 0,
+                number: 7,
+            },
+            value: Some(value),
+        };
+        let scripts = &mut app.desktop.scripts;
+        scripts.queue_midi_tools(session, &app.ctx, vec![input]);
+        app.desktop.poll_panels(&app.ctx);
+        app.settle();
+        let failed = matches!(&app.desktop.scripts.feedback, Some(Err(_)));
+        let bpm = app.session().playback_tempo().unwrap().bpm_at(0.);
+        (failed, bpm)
+    };
+    assert_eq!(turn(&mut app, 0.25), (false, 100.));
+    assert_eq!(turn(&mut app, 0.375), (false, 110.));
+    assert_eq!(turn(&mut app, 1.), (true, 120.));
+    assert!(!app.session().can_undo());
+
+    // An edit made after the movement is not part of it.
+    assert_eq!(turn(&mut app, 0.25), (false, 100.));
+    let session = app.session();
+    let volume = ndms_session::Command::SetMasterVolume { volume: 0.5 };
+    session.apply(session.stamp(), &[volume]).unwrap();
+    assert_eq!(turn(&mut app, 1.), (true, 100.));
+    let transport = &app.session().document().manifest()["transport"];
+    assert_eq!(transport["masterVolume"], 0.5);
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2320_saving_unchanged_scripts_keeps_their_approvals() {
+    let mut app = PaletteFixture::new();
+    app.reopen_with_state();
+    app.remember(1);
+    app.inspect(0);
+    let root = app.session().document().root().to_owned();
+    let copy = root.with_file_name("Copy.nota");
+    for first in [true, false] {
+        let ctx = app.ctx.clone();
+        let session = app.session();
+        let volume = if first { 0.5 } else { 0.6 };
+        session
+            .apply(
+                session.stamp(),
+                &[ndms_session::Command::SetMasterVolume { volume }],
+            )
+            .unwrap();
+        assert!(if first {
+            app.desktop.save_to(&ctx, &copy, false)
+        } else {
+            app.desktop.save_working_copy(&ctx)
+        });
+        assert!(!app.session().is_dirty());
+        assert_eq!(app.session().document().root(), copy);
+        app.assert_no_error();
+        let nodes = app.search("your tools");
+        assert!(has(&nodes, READ) && has(&nodes, EDIT) && !has(&nodes, DESTROY));
+        let actions = app.enter();
+        app.apply(actions);
+        assert_eq!(app.result().as_f64(), Some(120.));
+    }
+    // Text that was replaced outside NDMS is not approved by a save.
+    let changed = copy.join("scripting/00000000-0000-4000-8000-000000000001.js");
+    fs::write(changed, "tool({name:'RenameRetime',run(){}});").unwrap();
+    assert!(!has(&app.search("your tools"), EDIT));
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2327_tools_asked_for_during_a_run_wait_for_their_turn() {
+    use crate::midi_monitor::tool_learn::Trigger;
+    use ndms_session::LaunchSource;
+
+    let mut app = PaletteFixture::new();
+    let ranged = fs::read_to_string(&app.paths[1]).unwrap().replace(
+        "type:'int',default:146",
+        "type:'int',min:100,max:200,default:146",
+    );
+    fs::write(&app.paths[1], ranged).unwrap();
+    app.reopen_with_state();
+    app.remember(1);
+    app.remember(0);
+    let id = entries(app.session().document())[1]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let arguments = |bpm: u32, title: &str| {
+        Map::from_iter([("bpm".into(), json!(bpm)), ("title".into(), json!(title))])
+    };
+    let first = app.palette_action(EDIT, arguments(150, "First"));
+    app.desktop.dispatch(first, &app.ctx);
+    assert!(app.desktop.scripts.pending.is_some());
+    // The palette, a key and a control ask for more while the first tool runs.
+    assert!(has(&app.search("your tools"), EDIT));
+    app.desktop.dispatch(Action::TogglePalette, &app.ctx);
+    let second = app.palette_action(EDIT, arguments(160, "Second"));
+    app.desktop.dispatch(second, &app.ctx);
+    app.assert_no_error();
+    let controls = [Some(0.25), None, Some(0.75)]
+        .map(|value| Trigger {
+            stamp: app.session().stamp(),
+            id: id.clone(),
+            source: match value {
+                Some(_) => LaunchSource::Cc {
+                    channel: 0,
+                    number: 7,
+                },
+                None => LaunchSource::Note {
+                    channel: 0,
+                    number: 64,
+                },
+            },
+            value,
+        })
+        .into();
+    let session = &app.desktop.workspace.as_ref().unwrap().session;
+    app.desktop
+        .scripts
+        .queue_midi_tools(session, &app.ctx, controls);
+    app.settle();
+    app.assert_no_error();
+    // Every request is an undo step of its own. The control's button goes before its newest value.
+    let mut seen = Vec::new();
+    while app.session().can_undo() {
+        let session = app.session();
+        seen.push(session.document().manifest()["transport"]["bpm"].as_f64());
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(seen, [Some(175.), Some(146.), Some(160.), Some(150.)]);
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2320_tools_stay_available_beside_an_open_editor() {
+    let mut app = PaletteFixture::new();
+    app.reopen_with_state();
+    app.remember(1);
+    app.intent(Intent::Edit(0));
+    assert!(app.desktop.scripts.has_manual_editor());
+    assert!(has(&app.search("your tools"), EDIT));
+    app.desktop.dispatch(Action::TogglePalette, &app.ctx);
+    let run = app.palette_action(EDIT, Map::new());
+    app.apply(vec![run]);
+    assert_eq!(app.session().playback_tempo().unwrap().bpm_at(0.), 146.);
+    assert!(app.desktop.scripts.has_manual_editor());
 }
