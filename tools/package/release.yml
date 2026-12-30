@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Not active here. Copy it to .github/workflows/release.yml to run it on GitHub.
+# It has never run. packaging/README.md lists what has to be decided first.
+# It starts by hand only and leaves the draft as a file of the run. A tag trigger and the
+# step that sends the draft to the releases page are left out on purpose.
+name: Release packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Proposed tag (vX.Y.Z)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+
+env:
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  source:
+    name: Source archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo fetch --locked
+      - run: python3 -B tools/package/package.py source release/source
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: release/source
+
+  package:
+    name: ${{ matrix.system }} ${{ matrix.targets }}
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, system: macOS, targets: aarch64-apple-darwin x86_64-apple-darwin }
+          - { os: windows-2025, system: Windows, targets: x86_64-pc-windows-msvc aarch64-pc-windows-msvc }
+          - { os: ubuntu-24.04, system: Linux, targets: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, system: Linux, targets: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: release/source
+      - run: rustup toolchain install 1.95.0 --profile minimal --target ${{ matrix.targets }}
+      - run: cargo fetch --locked
+      - name: Install Windows packages
+        if: runner.os == 'Windows'
+        run: choco install nsis --yes --no-progress && echo "C:\Program Files (x86)\NSIS" >> "$GITHUB_PATH"
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: >-
+          sudo apt-get update && sudo apt-get install --yes binutils clang file libasound2-dev pkg-config squashfs-tools
+      # Repository variables hold the approved downloads and their SHA-256.
+      - name: Fetch the approved AppImage tools
+        if: runner.os == 'Linux'
+        run: |
+          arch=$(uname -m)
+          mkdir -p "$HOME/appimage"
+          cd "$HOME/appimage"
+          curl --fail --location --output appimagetool "$(jq -r ".[\"$arch\"].tool_url" <<< "$APPIMAGE")"
+          curl --fail --location --output "runtime-$arch" "$(jq -r ".[\"$arch\"].runtime_url" <<< "$APPIMAGE")"
+          printf '%s  %s\n' "$(jq -r ".[\"$arch\"].tool_sha256" <<< "$APPIMAGE")" appimagetool \
+            "$(jq -r ".[\"$arch\"].runtime_sha256" <<< "$APPIMAGE")" "runtime-$arch" | sha256sum --check
+          chmod +x appimagetool
+          echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
+          echo "$PWD" >> "$GITHUB_PATH"
+        env:
+          APPIMAGE: ${{ vars.APPIMAGE_TOOLS }}
+      # Exit status 2 means that the other machines still have to build their targets.
+      - name: Build and check the packages
+        run: |
+          options=()
+          for target in ${{ matrix.targets }}; do options+=(--target "$target"); done
+          if [ "$RUNNER_OS" = Linux ]; then
+            options+=(--appimage-runtime "$target" "$HOME/appimage/runtime-$(uname -m)")
+          fi
+          if [ "$target" = x86_64-unknown-linux-gnu ]; then
+            sysroot=$(env -i PATH=/usr/bin:/bin tools/package/bionic_sysroot.sh)
+            export CXX_x86_64_unknown_linux_gnu=clang++
+            export CXXFLAGS_x86_64_unknown_linux_gnu="--gcc-toolchain=$sysroot/usr"
+            options+=(--sysroot "$target" "$sysroot")
+          fi
+          python -B tools/package/release.py "$TAG" release "${options[@]}" || [ $? -eq 2 ]
+      - name: Show the log of a failed build
+        if: failure()
+        run: tail -n 200 release/*.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.os }}
+          path: |
+            release/*/artifact.json
+            release/*/distribution.json
+            release/*/NDMS-*
+            !release/source
+
+  draft:
+    name: Contents of the draft release
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "{source,packages-*}"
+          path: parts
+      - name: Join the targets and write the draft
+        run: |
+          mkdir -p release
+          mv parts/source release/source
+          cp -R parts/packages-*/. release/
+          python3 -B tools/package/release.py "$TAG" release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: draft
+          path: release/draft

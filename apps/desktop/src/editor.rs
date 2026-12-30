@@ -38,7 +38,7 @@ use clip_set::{ClipSet, MultiClip};
 use fold::{FoldPads, PitchRows, black_key};
 pub(crate) use lanes::controller::Preferences as ControllerLanePreferences;
 pub(crate) use lanes::range_move::TempoRange;
-pub(crate) use lanes::rows::{ArrangementLanes, LaneKind};
+pub(crate) use lanes::rows::{ArrangementLanes, LaneKind, LearnTarget};
 use side_panel::Section;
 pub(crate) use side_panel::{Preferences as ClipPanelPreferences, Side as ClipPanelSide};
 pub(crate) use tools::Options as ToolOptions;
@@ -1225,6 +1225,26 @@ impl Editor {
                         .changed()
                 {
                     self.lanes.cancel_gestures();
+                }
+                if self.page == Page::Clip
+                    && let ClipContent::Audio { reference, .. } = &clip.content
+                    && let Some(Ok(wave)) = assets.waveforms.get(reference)
+                    && wave.stereo
+                {
+                    let split = &mut self.clip_panel.split_channels;
+                    let response =
+                        ui.toggle_value(split, "L/R")
+                            .on_hover_text(crate::settings::loc(
+                                "Show the left and right channels separately",
+                            ));
+                    response.widget_info(|| {
+                        WidgetInfo::selected(
+                            WidgetType::SelectableLabel,
+                            true,
+                            *split,
+                            "Split channels",
+                        )
+                    });
                 }
                 if self.page == Page::Clip {
                     let panel = if midi {
@@ -3292,9 +3312,9 @@ impl Editor {
             (
                 Section::Clip,
                 if midi_loop(target.data).is_some() {
-                    14.0
+                    15.0
                 } else {
-                    7.0
+                    8.0
                 },
             ),
             (Section::Notes, if self.note.is_some() { 7.0 } else { 3.0 }),
@@ -3476,9 +3496,22 @@ impl Editor {
     ) {
         let clip = target.id;
         let length = (target.clip.end - target.clip.start).max(MIN_LENGTH);
-        if target.session_slot.is_some() {
-            ui.label(secondary(format!("Length  ·  {length} beats")));
+        if let Some(scene) = target.session_slot {
+            if let Some(length_beats) = field::slot_length(ui, target, length) {
+                out.push(Command::SetSessionSlotLength {
+                    track: target.track.id,
+                    scene,
+                    length_beats,
+                });
+            }
             return;
+        }
+        if let Some(start) = field::start(ui, target) {
+            let place = (clip, target.track.id, start);
+            out.push(target.session.arrangement_move(vec![place]));
+        }
+        if let Some(length_beats) = field::length(ui, target, length) {
+            out.push(Command::ResizeMidiClip { clip, length_beats });
         }
         let region = midi_loop(target.data);
         let mut enabled = region.is_some();
@@ -3549,9 +3582,6 @@ impl Editor {
                     start_beat: beat - 1.0,
                 });
             }
-            if let Some(length_beats) = field::length(ui, target, length) {
-                out.push(Command::ResizeMidiClip { clip, length_beats });
-            }
             let duplicate = ui.button("Duplicate linked").clicked();
             if duplicate {
                 out.push(Command::DuplicateClip {
@@ -3571,7 +3601,7 @@ impl Editor {
             }
         };
         if in_panel {
-            side_panel::more(ui, if region.is_some() { 12.0 } else { 5.0 }, details);
+            side_panel::more(ui, if region.is_some() { 11.0 } else { 4.0 }, details);
         } else {
             details(ui);
         }
@@ -3841,6 +3871,7 @@ impl Editor {
             );
             return;
         }
+        let split = wave.stereo && self.clip_panel.split_channels;
         let envelope = self.audio_tools.envelope();
         if let Some(mapping) = mapping {
             self.grid_scale = warp::waveform(
@@ -3851,7 +3882,7 @@ impl Editor {
                 (position, &mut self.seek),
                 target.song.tempo.clock_bpm(self.playhead),
                 &mut self.grid_settings,
-                self.show_time,
+                (self.show_time, split),
                 &mut self.warp_drag,
                 &mut self.audio_tools,
                 (&mut self.adsr_drag, adsr_handles, value_preview),
@@ -3998,11 +4029,10 @@ impl Editor {
             .audio_tools
             .envelopes(&response, target, edit_frame, position, out);
         let wave_area = wave_area(&painter, rect);
-        painter.hline(
-            wave_area.x_range(),
-            wave_area.center().y,
-            Stroke::new(1.0, themed(GRID)),
-        );
+        for (row, _) in audio_view::channel_areas(wave_area, split) {
+            let middle = Stroke::new(1.0, themed(GRID));
+            painter.hline(row.x_range(), row.center().y, middle);
+        }
         if envelope {
             self.grid_scale = Some(edit_frame.grid.scale());
             edit_frame.paint_grid(&painter);
@@ -4016,8 +4046,12 @@ impl Editor {
             &painter,
             wave_area,
             detail,
-            (WaveformStyle::Smooth, track_color(target.track.color)),
-            edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
+            audio_view::WaveLook {
+                style: WaveformStyle::Smooth,
+                ink: track_color(target.track.color),
+                shaped: edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
+                split,
+            },
             |x| source_at(x) - base,
             |x| {
                 let beat = local_at(x);

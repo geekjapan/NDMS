@@ -737,6 +737,7 @@ pub(super) fn renderer(
         metronome,
         click_sounds: Default::default(),
         tempo,
+        tempo_lead: super::TempoLead::Project,
         midi,
         midi_preview: false,
         faulted: false,

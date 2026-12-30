@@ -378,6 +378,9 @@ impl Arrangement {
                 egui::UiBuilder::new().max_rect(header.shrink2(vec2(10.0, 4.0))),
                 |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(header));
+                    let max_height = ui.max_rect().height();
+                    let control = &mut ui.spacing_mut().interact_size.y;
+                    *control = control.min(max_height.max(0.0));
                     let egui::InnerResponse {
                         inner: selected,
                         response: line,

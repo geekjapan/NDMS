@@ -64,6 +64,9 @@ pub fn preview_model_act(
     }
     let mut commands = Vec::new();
     if let Some(bpm) = draft.bpm {
+        if !(20.0..=300.0).contains(&bpm) {
+            return Err(AssistantError::InvalidModelResponse);
+        }
         commands.push(Command::SetTempo { bpm });
     }
     if let Some(name) = draft.name {

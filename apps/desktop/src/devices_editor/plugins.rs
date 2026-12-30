@@ -28,6 +28,7 @@ use crate::{
 
 mod binaries;
 mod card;
+mod lane_learn;
 mod live;
 mod mcp;
 mod picture;
@@ -59,6 +60,7 @@ pub(super) struct PluginInspector {
     parameter_job: Option<mcp::parameters::Job>,
     pending_open: Option<(Target, bool)>,
     live: live::Live,
+    learn: lane_learn::LaneLearn,
     pub(super) focus: Option<super::HostedFocus>,
     approval: Option<(HostedApproval, HostedProcessing)>,
     pub(super) rack_request: Option<(super::RackHostedRequest, Option<ApprovedBinary>)>,
@@ -152,10 +154,15 @@ struct EditorRequests {
 
 enum HostCommand {
     Claims(u64, Vec<i32>),
+    /// Report the next parameter that the plug-in's own editor touches.
+    Learn,
     Reopen,
     CloseWindow,
     ReadParameters(Vec<u32>),
-    SetParameter { id: u32, value: f32 },
+    SetParameter {
+        id: u32,
+        value: f32,
+    },
     SetMidiParameters(BTreeMap<u32, f32>),
     Save(Option<Vec<(u32, f32)>>),
     ReadPreset(SyncSender<Result<PluginState, String>>),
@@ -173,6 +180,7 @@ enum HostEvent {
         parameter_only: bool,
     },
     Parameters(Vec<(u32, Option<ParameterReading>)>),
+    Touched(u32),
     EditorUnavailable,
     PictureUnavailable,
     Saved {
@@ -895,6 +903,11 @@ impl PluginInspector {
             }
             Ok(HostEvent::Parameters(values)) => {
                 editor.parameters.values.extend(values);
+                ctx.request_repaint();
+                None
+            }
+            Ok(HostEvent::Touched(parameter)) => {
+                self.learn.touched = Some((editor.target.learn(), parameter));
                 ctx.request_repaint();
                 None
             }
@@ -1849,6 +1862,7 @@ fn run_editor(
     }
     let mut picture = None;
     let (mut claimed, mut version) = (Vec::new(), 0);
+    let mut learn = None;
     loop {
         let delay = if open && !claimed.is_empty() {
             Duration::from_millis(12)
@@ -1869,6 +1883,7 @@ fn run_editor(
                 version = next;
                 claimed = tokens;
             }
+            Ok(HostCommand::Learn) => learn = Some(lane_learn::Listener::start(&mut host)?),
             Ok(HostCommand::Reopen) => {
                 if remember {
                     host.set_editor_preview_capture(true)
@@ -1987,6 +2002,12 @@ fn run_editor(
                     take_card_picture(&mut host, event, &mut picture);
                 }
                 if !open && event.send(HostEvent::Window { open }).is_err() {
+                    break;
+                }
+                if let Some(id) = lane_learn::Listener::hear(&mut learn, &mut host)?
+                    && (!send_parameters(&mut host, [id], event)?
+                        || event.send(HostEvent::Touched(id)).is_err())
+                {
                     break;
                 }
             }

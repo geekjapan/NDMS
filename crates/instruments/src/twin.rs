@@ -62,6 +62,10 @@ struct Route {
 }
 
 impl Route {
+    fn reaches_morph(&self) -> bool {
+        self.destination == 1
+    }
+
     fn amount(self, morph: f32, value: f32) -> f32 {
         let [a, b] = self.depth;
         let depth = if morph <= 0.0 {
@@ -72,6 +76,48 @@ impl Route {
             a + (b - a) * morph
         };
         depth * value
+    }
+}
+
+/// The matrix's sum for one control interval.
+#[derive(Clone, Copy)]
+struct Shift {
+    morph: f32,
+    offsets: [f32; SIDE],
+    pitches: [f32; 2],
+    vibrato: f32,
+    any: bool,
+}
+
+impl Default for Shift {
+    fn default() -> Self {
+        Self {
+            morph: 0.0,
+            offsets: [0.0; SIDE],
+            pitches: [0.0; 2],
+            vibrato: 0.0,
+            any: false,
+        }
+    }
+}
+
+impl Shift {
+    fn add(&mut self, destination: usize, amount: f32) {
+        if amount == 0.0 {
+            return;
+        }
+        self.any = true;
+        match destination {
+            1 => self.morph += amount,
+            2 => {
+                self.pitches[0] += amount * 24.0;
+                self.pitches[1] += amount * 24.0;
+            }
+            3 => self.pitches[0] += amount * 24.0,
+            4 => self.pitches[1] += amount * 24.0,
+            5 => self.vibrato += amount,
+            index => self.offsets[DESTINATIONS[index - 6].index()] += amount,
+        }
     }
 }
 
@@ -244,7 +290,6 @@ impl Patch {
         let fm_filter = side(FmFilt);
         let volume = part(PartParam::Vol);
         Controls {
-            morph,
             fx: FxControls {
                 enable: part(PartParam::FxOn) >= 0.5,
                 modulation: side(ModFxOn) >= 0.5,
@@ -313,54 +358,69 @@ impl Patch {
             .map_or(self.fixed[index], |&(_, value)| value)
     }
 
-    fn modulate(
+    /// What the routes from patch-wide sources add to the whole part (`Twin::partModulation`).
+    /// Those to Morph go first, at the knob's position. The rest are weighed where that leads.
+    fn part_shift(&self, morph: f32, shared: impl Fn(usize) -> Option<f32>) -> Shift {
+        let mut shift = Shift::default();
+        for route in self.routes.iter().filter(|route| route.reaches_morph()) {
+            if let Some(value) = shared(route.source) {
+                shift.add(route.destination, route.amount(morph, value));
+            }
+        }
+        let morph = (morph + shift.morph).clamp(0.0, 1.0);
+        for route in self.routes.iter().filter(|route| !route.reaches_morph()) {
+            if let Some(value) = shared(route.source) {
+                shift.add(route.destination, route.amount(morph, value));
+            }
+        }
+        shift
+    }
+
+    /// A voice's own routes on top of its part's (`Twin::modulateVoice`). When they take the
+    /// voice to another morph, the patch-wide ones are weighed again at that position.
+    fn voice_shift(
         &self,
-        source: impl Fn(usize) -> f32,
-        rate: f64,
+        morph: f32,
+        part: &Shift,
+        shared: impl Fn(usize) -> Option<f32>,
+        own: impl Fn(usize) -> f32,
+    ) -> Shift {
+        let mut moved = 0.0;
+        for route in self.routes.iter().filter(|route| route.reaches_morph()) {
+            if shared(route.source).is_none() {
+                moved += route.amount(morph, own(route.source));
+            }
+        }
+        let shared_morph = (morph + part.morph).clamp(0.0, 1.0);
+        let morph = (morph + part.morph + moved).clamp(0.0, 1.0);
+        let apart = morph != shared_morph;
+        let mut shift = if apart { Shift::default() } else { *part };
+        shift.morph = moved;
+        shift.any = moved != 0.0;
+        for route in self.routes.iter().filter(|route| !route.reaches_morph()) {
+            let value = match shared(route.source) {
+                Some(value) if apart => value,
+                Some(_) => continue,
+                None => own(route.source),
+            };
+            shift.add(route.destination, route.amount(morph, value));
+        }
+        shift
+    }
+
+    fn eval_shifted(
+        &self,
+        morph: f32,
         tempo: f64,
-        current: Controls,
+        rate: f64,
+        shift: &Shift,
         motion: &MotionValues,
     ) -> Controls {
-        let morph = self.morph(motion);
-        let mut shift = 0.0;
-        for route in &self.routes {
-            if route.destination == 1 {
-                shift += route.amount(morph, source(route.source));
-            }
-        }
-        let morphed = (morph + shift).clamp(0.0, 1.0);
-        let mut offsets = [0.0; SIDE];
-        let mut pitches = [0.0; 2];
-        let mut vibrato = 0.0;
-        let mut changed = shift != 0.0;
-        for route in &self.routes {
-            if route.destination == 1 {
-                continue;
-            }
-            let amount = route.amount(morphed, source(route.source));
-            if amount == 0.0 {
-                continue;
-            }
-            changed = true;
-            match route.destination {
-                2 => {
-                    pitches[0] += amount * 24.0;
-                    pitches[1] += amount * 24.0;
-                }
-                3 => pitches[0] += amount * 24.0,
-                4 => pitches[1] += amount * 24.0,
-                5 => vibrato += amount,
-                index => offsets[DESTINATIONS[index - 6].index()] += amount,
-            }
-        }
-        if !changed {
-            return current;
-        }
-        let mut controls = self.eval(morphed, tempo, rate, &offsets, motion);
-        for (oscillator, pitch) in controls.oscs.iter_mut().zip(pitches) {
+        let mut controls = self.eval(morph.clamp(0.0, 1.0), tempo, rate, &shift.offsets, motion);
+        for (oscillator, pitch) in controls.oscs.iter_mut().zip(shift.pitches) {
             oscillator.semitones += pitch;
         }
-        controls.matrix_vibrato = vibrato;
+        controls.matrix_vibrato = shift.vibrato;
         controls
     }
 
@@ -438,7 +498,12 @@ struct Part {
     global_lfos: [Lfo; 3],
     vibrato: [f32; CONTROL],
     controls: Controls,
-    neutral_controls: Controls,
+    /// Morph and the patch-wide routes as of the last interval the part played in. Upper keeps
+    /// its last ones while its notes end after a switch to Single.
+    morph: f32,
+    shift: Shift,
+    /// The wheel, pressure and slide as of the part's last control interval (`PartCtl::exAdd`).
+    expression: [f32; 3],
     decimator: [Decimator<12>; 2],
     fx: Inserts,
     held_fx: Option<FxControls>,
@@ -464,7 +529,9 @@ impl Part {
             }),
             vibrato: [0.0; CONTROL],
             controls,
-            neutral_controls: controls,
+            morph: 0.0,
+            shift: Shift::default(),
+            expression: [0.0; 3],
             decimator: [Decimator::default(); 2],
         })
     }
@@ -481,17 +548,19 @@ impl Part {
     fn global_source(
         &self,
         source: usize,
+        controls: &Controls,
         pad: [f32; 3],
         wheel: f32,
         mod_wheel: f32,
         sequence: [f32; 2],
-    ) -> f32 {
-        match source {
+    ) -> Option<f32> {
+        Some(match source {
             1..=3 => {
                 let lfo = source - 1;
-                self.global_lfos[lfo].value
-                    * self.global_lfos[lfo].fade
-                    * self.neutral_controls.lfos[lfo].amount
+                if !controls.lfos[lfo].global {
+                    return None;
+                }
+                self.global_lfos[lfo].value * self.global_lfos[lfo].fade * controls.lfos[lfo].amount
             }
             13 => mod_wheel,
             14 => wheel,
@@ -500,11 +569,12 @@ impl Part {
             17 => pad[2],
             19..=26 => self.patch.fixed[8 + source - 19],
             27..=28 => sequence[source - 27],
-            _ => 0.0,
-        }
+            _ => return None,
+        })
     }
 }
 
+const SILENT_DB: f32 = -180.0;
 const BEND_RANGES: [f32; 4] = [2.0, 5.0, 12.0, 24.0];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -548,13 +618,15 @@ pub(crate) struct Twin {
     oversampling: usize,
     fade_length: usize,
     expression_coefficient: f32,
-    /// The wheel, pressure and slide that the voices follow, held over each control interval.
-    global_expression: [f32; 3],
     order: u64,
     clock: usize,
     initialized: bool,
     playing: bool,
     transport_frame: f64,
+    /// Loudest sample of either part after its effects, in the last block that played.
+    peak_db: f32,
+    /// Counts published patterns, so a card knows when to read them again.
+    pattern_revision: u32,
 }
 
 impl Twin {
@@ -565,6 +637,10 @@ impl Twin {
         sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
         let (values, patterns) = read_state(state)?;
+        let saved_patterns = match state {
+            Some(bytes) => parameters::layout(bytes)?.patterns.is_some(),
+            None => false,
+        };
         let global = |i: Global| values[i as usize];
         let sequence = Sequence::new(&values, patterns);
         let layout = Layout {
@@ -611,12 +687,14 @@ impl Twin {
             oversampling: if rate >= 88000.0 { 1 } else { 2 },
             fade_length: ((rate * 0.004) as usize).max(1),
             expression_coefficient: expression_coeff(rate),
-            global_expression: [0.0; 3],
             order: 0,
             clock: 0,
             initialized: false,
             playing: false,
             transport_frame: 0.0,
+            peak_db: SILENT_DB,
+            // Nota publishes the empty set when it builds the instrument, then the saved one.
+            pattern_revision: 1 + u32::from(saved_patterns),
         })
     }
 
@@ -647,8 +725,29 @@ impl Twin {
             }
         }
         self.order = self.order.wrapping_add(1);
-        let expression = self.global_expression;
+        let expression = self.parts[part].expression;
         self.voices[index].start(index, note, self.order, controls, self.rate, expression);
+    }
+
+    /// All notes off, and a start or jump with nothing sounding (`Twin::resetAll`). The mod
+    /// wheel, the playing pattern and the current controls stay.
+    fn silence(&mut self) {
+        self.commit_controls();
+        let lower = self.layout.lower();
+        let split = self.layout.mode != 0;
+        self.voices = std::array::from_fn(|i| {
+            Voice::new(i, self.parts[usize::from(split && i >= lower)].controls)
+        });
+        self.parts[0].reset(0);
+        self.parts[1].reset(1);
+        self.sequence.silence();
+        self.quiet_frames = 0;
+        self.upper_quiet_frames = None;
+        self.wheel = 0.0;
+        self.pressure = 0.0;
+        self.slide = 0.0;
+        self.clock = 0;
+        self.order = 0;
     }
 
     fn silent_hangover(&self, delay_on: bool) -> usize {
@@ -922,8 +1021,8 @@ impl Twin {
     }
 
     fn express(&mut self, pitch: u8, dimension: ExpressionDimension, value: f32) {
-        let global = self.global_expression;
         for voice in &mut self.voices {
+            let global = self.parts[voice.part].expression;
             if voice.gate && voice.note.pitch == pitch && voice.pending.is_none() {
                 voice.expr.set(dimension, value, global);
             }
@@ -942,7 +1041,7 @@ impl Twin {
 
     fn update(&mut self) {
         self.initialized = true;
-        self.global_expression = [self.wheel * self.bend_range, self.pressure, self.slide];
+        let expression = [self.wheel * self.bend_range, self.pressure, self.slide];
         let rate = self.rate;
         let tempo = self.samples_per_beat;
         let (mut pad, wheel, mod_wheel) = (self.pad, self.wheel, self.mod_wheel);
@@ -954,65 +1053,74 @@ impl Twin {
                 pad[target] = value;
             }
         }
-        for part_index in 0..if self.layout.mode == 0 { 1 } else { 2 } {
-            let part = &mut self.parts[part_index];
-            part.patch.refresh_routes();
-            let base = part.patch.eval(
-                part.patch.morph(&motion),
-                tempo,
-                rate,
-                &[0.0; SIDE],
-                &motion,
-            );
-            part.neutral_controls = base;
-            part.controls = part.patch.modulate(
-                |src| {
-                    if (1..=3).contains(&src) && !base.lfos[src - 1].global {
-                        0.0
-                    } else {
-                        part.global_source(src, pad, wheel, mod_wheel, sequence_values)
+        let playing_parts = if self.layout.mode == 0 { 1 } else { 2 };
+        for (part_index, part) in self.parts.iter_mut().enumerate() {
+            let plays = part_index < playing_parts;
+            if plays {
+                part.patch.refresh_routes();
+                part.expression = expression;
+                part.morph = part.patch.morph(&motion);
+                let base = part
+                    .patch
+                    .eval(part.morph, tempo, rate, &[0.0; SIDE], &motion);
+                part.shift = part.patch.part_shift(part.morph, |source| {
+                    part.global_source(source, &base, pad, wheel, mod_wheel, sequence_values)
+                });
+                part.controls = if part.shift.any {
+                    let morph = part.morph + part.shift.morph;
+                    part.patch
+                        .eval_shifted(morph, tempo, rate, &part.shift, &motion)
+                } else {
+                    base
+                };
+                for (index, (lfo, params)) in part
+                    .global_lfos
+                    .iter_mut()
+                    .zip(part.controls.lfos)
+                    .enumerate()
+                {
+                    lfo.fade_shared(rate, params);
+                    if params.global && index > 0 {
+                        lfo.step(rate, CONTROL, params);
                     }
-                },
-                rate,
-                tempo,
-                base,
-                &motion,
-            );
-            for (lfo, params) in part.global_lfos.iter_mut().zip(part.controls.lfos) {
-                if params.global {
-                    lfo.fade(rate, CONTROL, params.fade);
                 }
             }
-            for lfo in 1..3 {
-                let params = part.controls.lfos[lfo];
-                if params.global {
-                    part.global_lfos[lfo].step(rate, CONTROL, params);
-                }
-            }
-            let mut newest = None;
+            let mut newest: Option<&Voice> = None;
             for voice in self
                 .voices
                 .iter_mut()
                 .filter(|voice| voice.active && voice.part == part_index)
             {
+                // Without values of its own a voice follows the part's of this interval.
+                let current = if voice.own.is_some() {
+                    voice.controls
+                } else {
+                    part.controls
+                };
                 for lfo in 1..3 {
-                    let params = voice.controls.lfos[lfo];
+                    let params = current.lfos[lfo];
                     if !params.global {
                         voice.lfos[lfo].step(rate, CONTROL, params);
                     }
-                    voice.lfos[lfo].fade(rate, CONTROL, params.fade);
+                    voice.lfos[lfo].fade_in(CONTROL);
                 }
-                let controls = part.patch.modulate(
-                    |src| match src {
-                        1..=3 if !part.controls.lfos[src - 1].global => {
-                            let i = src - 1;
-                            voice.lfos[i].value * voice.lfos[i].fade * voice.controls.lfos[i].amount
+                let shift = part.patch.voice_shift(
+                    part.morph,
+                    &part.shift,
+                    |source| {
+                        let controls = &part.controls;
+                        part.global_source(source, controls, pad, wheel, mod_wheel, sequence_values)
+                    },
+                    |source| match source {
+                        1..=3 => {
+                            let lfo = &voice.lfos[source - 1];
+                            lfo.value * lfo.fade * current.lfos[source - 1].amount
                         }
                         4 => voice.envs[0].level,
                         5 => voice.envs[1].level,
                         6 => {
-                            voice.envs[2].level
-                                * (1.0 - voice.controls.envs[2].velocity * (1.0 - voice.velocity))
+                            let velocity = current.envs[2].velocity;
+                            voice.envs[2].level * (1.0 - velocity * (1.0 - voice.velocity))
                         }
                         7 => voice.velocity,
                         8 => voice.release_velocity,
@@ -1021,36 +1129,45 @@ impl Twin {
                         11 => voice.expr.slide(),
                         12 => (voice.expr.bend() as f32 / 24.0).clamp(-1.0, 1.0),
                         18 => voice.random,
-                        _ => part.global_source(src, pad, wheel, mod_wheel, sequence_values),
+                        _ => 0.0,
                     },
-                    rate,
-                    tempo,
-                    base,
-                    &motion,
                 );
+                voice.morph_shift = shift.morph;
+                voice.own = shift.any.then_some(part.expression);
+                let controls = if shift.any {
+                    let morph = part.morph + part.shift.morph + shift.morph;
+                    part.patch.eval_shifted(morph, tempo, rate, &shift, &motion)
+                } else {
+                    part.controls
+                };
                 voice.configure(controls, rate, false);
-                if newest.is_none_or(|(order, _)| voice.order > order) {
-                    newest = Some((voice.order, controls.fx));
+                if voice.own.is_some() && newest.is_none_or(|other| voice.order > other.order) {
+                    newest = Some(voice);
                 }
             }
+            if !plays {
+                continue;
+            }
+            // A per-note route to an insert follows the newest note that has values of its own.
+            // The insert keeps them once every note is gone, through its echo or reverb tail.
             let mut fx = part.controls.fx;
-            // A per-voice route targeted at an insert follows the latest sounding note and holds
-            // the parameter through its echo or reverb tail.
-            let held = newest.map(|(_, controls)| controls).or(part.held_fx);
-            let mut routed = false;
-            if let Some(voice_fx) = held {
-                for route in &part.patch.routes {
-                    let per_voice = match route.source {
-                        1..=3 => !part.controls.lfos[route.source - 1].global,
-                        4..=12 | 18 => true,
-                        _ => false,
-                    };
-                    if per_voice && route.destination >= 6 {
+            if fx.enable {
+                let per_note = |route: &&Route| {
+                    route.destination >= 6
+                        && match route.source {
+                            1..=3 => !part.controls.lfos[route.source - 1].global,
+                            source => matches!(source, 4..=12 | 18),
+                        }
+                };
+                let held = newest.map(|voice| voice.controls.fx).or(part.held_fx);
+                let mut routed = false;
+                if let Some(voice_fx) = held {
+                    for route in part.patch.routes.iter().filter(per_note) {
                         routed |= fx.hold(DESTINATIONS[route.destination - 6], voice_fx);
                     }
                 }
+                part.held_fx = held.filter(|_| routed);
             }
-            part.held_fx = held.filter(|_| routed);
             part.fx.update(fx);
             let params = part.controls.lfos[0];
             if params.global {
@@ -1182,39 +1299,65 @@ impl VoiceEngine for Twin {
         self.apply_control(index, value, true);
     }
 
+    /// The values Nota's card draws (`Twin::publishTelemetry`).
     fn synth_scope(&self) -> Option<crate::SynthScope> {
         let mut scope = [0.0; 38];
         scope[..3].copy_from_slice(&self.sequence.scope());
+        scope[3] = self.pattern_revision as f32;
         scope[24] = -1.0;
         scope[25] = self.last_key.map_or(-1.0, f32::from);
-        for part in 0..2 {
-            let active = || {
-                self.voices
-                    .iter()
-                    .filter(|voice| voice.active && voice.part == part)
-            };
-            scope[4 + part] = active().count() as f32;
-            scope[6 + part] = self.parts[part].controls.morph;
-            let newest = active().max_by_key(|voice| voice.order);
+        let newest = |part: usize| {
+            self.voices
+                .iter()
+                .filter(|voice| voice.active && voice.part == part)
+                .max_by_key(|voice| voice.order)
+        };
+        // The knob with what the matrix adds, not a motion lane's value. Upper reports it in
+        // Single too, where its routes stand still.
+        let morph = |part: &Part| {
+            let knob = part.patch.fixed[PartParam::Morph as usize];
+            (knob + part.shift.morph).clamp(0.0, 1.0)
+        };
+        for (index, part) in self.parts.iter().enumerate() {
+            scope[4 + index] = self
+                .voices
+                .iter()
+                .filter(|voice| voice.active && voice.part == index)
+                .count() as f32;
+            scope[6 + index] = morph(part);
+            let newest = newest(index);
             for env in 0..3 {
-                let at = 26 + part * 6 + env * 2;
+                let at = 26 + index * 6 + env * 2;
                 scope[at..at + 2]
                     .copy_from_slice(&newest.map_or([4.0, 0.0], |voice| voice.envs[env].scope()));
             }
         }
         for (slot, voice) in scope[8..20].iter_mut().zip(&self.voices) {
             *slot = if voice.active {
-                voice.controls.morph
+                (morph(&self.parts[voice.part]) + voice.morph_shift).clamp(0.0, 1.0)
             } else {
                 -1.0
             };
         }
+        // Lower's LFO when it is shared, else the newest voice of either part.
+        let voice = [newest(0), newest(1)]
+            .into_iter()
+            .flatten()
+            .max_by_key(|voice| voice.order);
         for lfo in 0..3 {
-            scope[20 + lfo] = self
-                .lfo_playback(0, lfo)
-                .map_or(0.0, |position| position.phase);
+            let lower = &self.parts[0];
+            scope[20 + lfo] = if lower.controls.lfos[lfo].global {
+                lower.global_lfos[lfo].phase as f32
+            } else {
+                voice.map_or(0.0, |voice| voice.lfos[lfo].phase as f32)
+            };
         }
+        scope[23] = self.peak_db;
         Some(crate::SynthScope::Twin(scope))
+    }
+
+    fn is_twin(&self) -> bool {
+        true
     }
 
     fn lfo_count(&self) -> usize {
@@ -1299,7 +1442,7 @@ impl VoiceEngine for Twin {
                 value,
                 ..
             } => self.express(pitch, dimension, value),
-            MidiEventKind::AllNotesOff => self.reset(),
+            MidiEventKind::AllNotesOff => self.silence(),
             _ => {}
         }
     }
@@ -1312,13 +1455,14 @@ impl VoiceEngine for Twin {
             self.transport_frame += output.len() as f64;
             return;
         }
-        let mut voice_frame = VoiceFrame {
+        let voice_frame = VoiceFrame {
             rate: self.rate,
             oversampling: self.oversampling,
-            global: self.global_expression,
             expression_coeff: self.expression_coefficient,
             mod_wheel: self.mod_wheel,
         };
+        // The loudest part, so two that cancel each other still count as sounding.
+        let mut peak = 0.0_f32;
         let mut cursor = 0;
         while cursor < output.len() {
             let parts = if self.layout.mode == 0 && self.upper_quiet_frames.is_none() {
@@ -1328,7 +1472,6 @@ impl VoiceEngine for Twin {
             };
             if self.clock == 0 {
                 self.update();
-                voice_frame.global = self.global_expression;
             }
             let count = (CONTROL - self.clock).min(output.len() - cursor);
             let mut part_buffers = [[[0.0; 2]; CONTROL]; 2];
@@ -1368,7 +1511,10 @@ impl VoiceEngine for Twin {
 
                     let part = self.voices[index].part;
                     let lfo = self.parts[part].vibrato[self.clock];
-                    let signal = self.voices[index].tick(voice_frame, fade, lfo);
+                    let expression = self.voices[index]
+                        .own
+                        .unwrap_or(self.parts[part].expression);
+                    let signal = self.voices[index].tick(voice_frame, expression, fade, lfo);
                     for (sum, signal) in mix[part].iter_mut().zip(signal) {
                         sum[0] += signal[0];
                         sum[1] += signal[1];
@@ -1402,9 +1548,10 @@ impl VoiceEngine for Twin {
             let destination = &mut output[cursor..cursor + count];
             for (part, buffer) in self.parts.iter_mut().zip(&mut part_buffers).take(parts) {
                 part.fx.process(&mut buffer[..count], context);
-                for (output, sample) in destination.iter_mut().zip(buffer) {
+                for (output, sample) in destination.iter_mut().zip(&buffer[..count]) {
                     output[0] += sample[0];
                     output[1] += sample[1];
+                    peak = peak.max(sample[0].abs()).max(sample[1].abs());
                 }
             }
             if parts == 2 {
@@ -1430,32 +1577,23 @@ impl VoiceEngine for Twin {
         }
         if !self.sequence.needs_service(self.playing)
             && !self.voices.iter().any(|voice| voice.active)
-            && output.iter().flatten().all(|sample| sample.abs() <= 1e-5)
+            && peak <= 1e-5
         {
             self.quiet_frames = self.quiet_frames.saturating_add(output.len());
         } else {
             self.quiet_frames = 0;
         }
+        self.peak_db = if peak > 1e-9 {
+            20.0 * peak.log10()
+        } else {
+            SILENT_DB
+        };
     }
 
     fn reset(&mut self) {
-        self.commit_controls();
-        let lower = self.layout.lower();
-        let split = self.layout.mode != 0;
-        self.voices = std::array::from_fn(|i| {
-            Voice::new(i, self.parts[usize::from(split && i >= lower)].controls)
-        });
-        self.parts[0].reset(0);
-        self.parts[1].reset(1);
+        self.silence();
         self.sequence.reset();
-        self.quiet_frames = 0;
-        self.upper_quiet_frames = None;
-        self.wheel = 0.0;
         self.mod_wheel = 0.0;
-        self.pressure = 0.0;
-        self.slide = 0.0;
-        self.clock = 0;
-        self.order = 0;
         self.initialized = false;
     }
 
@@ -1499,7 +1637,7 @@ impl VoiceEngine for Twin {
         let frame = (beat * self.samples_per_beat).round();
         let jumped = playing && self.playing && (frame - self.transport_frame).abs() > 2.0;
         if (jumped || (playing && !self.playing)) && self.voices.iter().all(|voice| !voice.active) {
-            self.reset();
+            self.silence();
         }
         self.sequence.transport(self.playing, playing, jumped);
         self.transport_frame = frame;

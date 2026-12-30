@@ -1431,6 +1431,10 @@ impl Palette {
                 if empty && !self.settings_only && group >= search::Group::Results {
                     return None;
                 }
+                // PaletteSearch.cs:385: an empty `>` command list hides unavailable actions.
+                if query.is_empty() && prefix == Some('>') && !item.enabled() {
+                    return None;
+                }
                 let (favorite, tags) = match &item {
                     ResultItem::Device(entry) if !contents.marks.is_empty() => entry
                         .browser_key()

@@ -136,7 +136,7 @@ pub(super) struct Source {
     gamepad_drained_to: Option<u64>,
     started: InputClock,
     output_clock: Option<ndms_io::RecordingClock>,
-    arrangement_lead_in: Option<i64>,
+    arrangement_lead_in: Option<ndms_realtime::CountInClock>,
 }
 
 struct Routes {
@@ -311,7 +311,7 @@ impl Source {
         start_frame: u64,
         quantized_start: Option<u64>,
         output_clock: Option<ndms_io::RecordingClock>,
-        arrangement_lead_in: Option<i64>,
+        arrangement_lead_in: Option<ndms_realtime::CountInClock>,
     ) -> Result<Self, IoError> {
         Self::open_with(
             plan,
@@ -330,7 +330,7 @@ impl Source {
         start_frame: u64,
         quantized_start: Option<u64>,
         output_clock: Option<ndms_io::RecordingClock>,
-        arrangement_lead_in: Option<i64>,
+        arrangement_lead_in: Option<ndms_realtime::CountInClock>,
         mut open: impl FnMut(i32) -> Result<Subscription, IoError>,
     ) -> Result<Self, IoError> {
         let started = InputClock {
@@ -509,20 +509,27 @@ impl Source {
             return Ok(self.started.frame);
         };
         let elapsed = ndms_io::midi_host_delta_frames(clock.host_time, host_time(), rate)?;
-        Ok(clock.frame.saturating_add_signed(
-            elapsed
-                .saturating_sub(self.arrangement_lead_in.unwrap_or(0))
-                .max(0),
-        ))
+        Ok(clock
+            .frame
+            .saturating_add_signed(self.after_lead_in(elapsed)))
+    }
+
+    /// The take frames at an offset from the first output sample of the take or its count-in.
+    fn after_lead_in(&self, offset: i64) -> i64 {
+        let lead_in = (self.arrangement_lead_in.as_ref())
+            .map_or(0, |clock| clock.frames().try_into().unwrap_or(i64::MAX));
+        offset.saturating_sub(lead_in).max(0)
     }
 
     pub(super) fn preview_sample(&self, rate: u32) -> Option<i128> {
         let clock = self.clock()?;
         let elapsed = ndms_io::midi_host_delta_frames(clock.host_time, host_time(), rate).ok()?;
-        Some(
-            i128::from(clock.frame) + i128::from(elapsed.max(0))
-                - i128::from(self.arrangement_lead_in.unwrap_or(0)),
-        )
+        let start = i128::from(clock.frame);
+        let Some(lead_in) = &self.arrangement_lead_in else {
+            return Some(start + i128::from(elapsed.max(0)));
+        };
+        let (frame, pickup) = arrangement_midi_time(clock.frame, lead_in, elapsed, None)?;
+        Some(i128::from(frame) - i128::from(pickup.unwrap_or(0)))
     }
 
     /// Move the start of a Session take that waited for playback to launch its slot.
@@ -642,7 +649,7 @@ impl Source {
             stop: stop.into_iter().chain(punch_out).min(),
             rolling,
             follows_output: self.output_clock.is_some(),
-            arrangement_lead_in: self.arrangement_lead_in,
+            arrangement_lead_in: self.arrangement_lead_in.clone(),
         };
         if self.gamepad_start().is_some() {
             while let Some((host_time, kind)) = self.gamepad_events.pop_front() {
@@ -651,9 +658,11 @@ impl Source {
             if let Some(host_time) = self.gamepad_through {
                 let offset = ndms_io::midi_host_delta_frames(clock.host_time, host_time, rate)
                     .map_err(|error| error.to_string())?;
-                let offset = self.arrangement_lead_in.map_or(offset, |lead_in| {
-                    offset.max(0).saturating_sub(lead_in).max(0)
-                });
+                let offset = if self.arrangement_lead_in.is_some() {
+                    self.after_lead_in(offset)
+                } else {
+                    offset
+                };
                 self.gamepad_drained_to = clock.frame.checked_add_signed(offset);
             }
             if let Some(frame) = self.gamepad_drained_to {
@@ -760,7 +769,7 @@ struct CaptureTime {
     stop: Option<u64>,
     rolling: bool,
     follows_output: bool,
-    arrangement_lead_in: Option<i64>,
+    arrangement_lead_in: Option<ndms_realtime::CountInClock>,
 }
 
 impl CaptureTime {
@@ -778,7 +787,7 @@ impl CaptureTime {
         else {
             return Ok(());
         };
-        if let Some(lead_in) = self.arrangement_lead_in {
+        if let Some(lead_in) = &self.arrangement_lead_in {
             if let Some((frame, pickup)) =
                 arrangement_midi_time(self.clock.frame, lead_in, offset, self.stop)
             {
@@ -857,19 +866,21 @@ fn capture_midi_offset(
     ndms_io::midi_host_delta_frames(origin, event, rate).map(Some)
 }
 
+/// The take frame of an event, and what was left of the count-in if it came before the take. That
+/// is in frames of the tempo that the count-in started with, whatever tempo it had by then.
 fn arrangement_midi_time(
     start: u64,
-    lead_in: i64,
+    lead_in: &ndms_realtime::CountInClock,
     offset: i64,
     stop: Option<u64>,
 ) -> Option<(u64, Option<u64>)> {
-    let relative = offset.max(0).saturating_sub(lead_in);
-    let frame = start.checked_add_signed(relative.max(0))?;
-    if stop.is_some_and(|stop| frame >= stop) {
-        return None;
-    }
-    let pickup = (relative < 0).then_some(relative.unsigned_abs());
-    Some((frame, pickup))
+    let offset = offset.max(0) as u64;
+    let (frame, pickup) = match offset.checked_sub(lead_in.frames()) {
+        Some(after) => (start.checked_add(after)?, None),
+        None => (start, Some((lead_in.left_at(offset).round() as u64).max(1))),
+    };
+    stop.is_none_or(|stop| frame < stop)
+        .then_some((frame, pickup))
 }
 
 /// Typing and gamepad notes carry an ID for the input that plays them. Phones address a track,
@@ -1340,7 +1351,8 @@ mod tests {
                 if end.is_none() && offset >= lead {
                     continue;
                 }
-                if let Some((frame, pickup)) = arrangement_midi_time(start, lead, offset, end) {
+                let clock = ndms_realtime::CountInClock::new(lead as u64);
+                if let Some((frame, pickup)) = arrangement_midi_time(start, &clock, offset, end) {
                     route_midi(
                         &mut lanes,
                         &[(0, 1)],

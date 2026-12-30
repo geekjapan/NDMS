@@ -1152,7 +1152,7 @@ impl crate::Desktop {
         }
     }
 
-    fn dispatch_profile_action(
+    pub(crate) fn dispatch_profile_action(
         &mut self,
         ctx: &Context,
         action: profiles::ProfileAction,
@@ -1376,9 +1376,13 @@ impl crate::Desktop {
                 Action::Studio(studio::StudioPlayback::StopSlot(track))
             }
             StopAll => Action::Studio(studio::StudioPlayback::StopAll),
-            Tempo(direction) => Action::ControllerCommands(vec![Command::SetTempo {
-                bpm: (workspace.song.base_bpm + f64::from(direction)).clamp(20.0, 300.0),
-            }]),
+            Tempo(direction) => {
+                let stamp = workspace.session.stamp();
+                let bpm = self
+                    .stepped_tempo_bpm(direction)
+                    .unwrap_or(workspace.song.base_bpm);
+                Action::TempoGesture(stamp, Some(crate::record::tempo::Gesture::Set(bpm)))
+            }
             Save => Action::Save,
             Undo => Action::Undo,
             Redo => Action::Redo,

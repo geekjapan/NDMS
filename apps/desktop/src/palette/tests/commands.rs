@@ -40,6 +40,143 @@ fn f1880_search_executes_track_transport_and_session_edits_with_history() {
 }
 
 #[test]
+fn f1880_tempo_steps_round_ties_to_even_and_clamp_to_20_through_999() {
+    // Nota MainWindow.Commands.cs 137-138: Math.Clamp(Math.Round(Bpm) ± 1, 20m, 999m).
+    for (initial, query, expected, edited) in [
+        (120.5, "transport.tempoUp", 121.0, true),
+        (120.5, "transport.tempoDown", 119.0, true),
+        (121.5, "transport.tempoUp", 123.0, true),
+        (121.5, "transport.tempoDown", 121.0, true),
+        (300.0, "transport.tempoUp", 301.0, true),
+        (999.0, "transport.tempoUp", 999.0, false),
+        (999.0, "transport.tempoDown", 998.0, true),
+        (20.0, "transport.tempoDown", 20.0, false),
+        (20.0, "transport.tempoUp", 21.0, true),
+    ] {
+        let ctx = Context::default();
+        let mut app = desktop(&ctx);
+        let ws = app.workspace.as_mut().unwrap();
+        let stamp = ws.session.stamp();
+        ws.session
+            .apply(stamp, &[ndms_session::Command::SetTempo { bpm: initial }])
+            .unwrap();
+        ws.refresh();
+        let before = ws.session.stamp();
+
+        run(&mut app, &ctx, query);
+        let ws = app.workspace.as_ref().unwrap();
+        assert_eq!(ws.song.base_bpm, expected, "{initial} {query}");
+        assert_eq!(ws.session.stamp() != before, edited, "{initial} {query}");
+
+        // Controller tempo steps follow the exact same rounding and clamping path.
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            let mut app = desktop(&ctx);
+            let ws = app.workspace.as_mut().unwrap();
+            let stamp = ws.session.stamp();
+            ws.session
+                .apply(stamp, &[ndms_session::Command::SetTempo { bpm: initial }])
+                .unwrap();
+            ws.refresh();
+            let before = ws.session.stamp();
+            let dir = if query.ends_with("Up") { 1 } else { -1 };
+            app.dispatch_profile_action(
+                &ctx,
+                crate::midi_monitor::profiles::ProfileAction::Tempo(dir),
+                false,
+            );
+            let ws = app.workspace.as_ref().unwrap();
+            assert_eq!(ws.song.base_bpm, expected, "controller {initial} {query}");
+            assert_eq!(
+                ws.session.stamp() != before,
+                edited,
+                "controller {initial} {query}"
+            );
+        }
+    }
+
+    // With a Tempo lane active (not recording), stepping takes over by hand from the lane's
+    // playing BPM at the playhead (TransportViewModel.cs 95-110, 379-396).
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let ws = app.workspace.as_mut().unwrap();
+    let points = vec![
+        ndms_session::AutomationBreakpoint {
+            beat: 0.0,
+            value: 100.0,
+            curve: 0.0,
+        },
+        ndms_session::AutomationBreakpoint {
+            beat: 16.0,
+            value: 140.0,
+            curve: 0.0,
+        },
+    ];
+    ws.session
+        .apply_recorded_tempo(ws.session.stamp(), points)
+        .unwrap();
+    ws.refresh();
+    // At beat 8.6, the linear ramp 100->140 is at 121.5 BPM (ties to even -> 122, +1 -> 123).
+    app.playback.beat = 8.6;
+    run(&mut app, &ctx, "transport.tempoUp");
+    let ws = app.workspace.as_ref().unwrap();
+    assert!(ws.session.tempo_overridden());
+    assert_eq!(ws.song.base_bpm, 123.0);
+
+    // A scene tempo applies only when no Tempo lane leads (TransportViewModel.cs 95-118).
+    // When a flat song plays at a scene's tempo, transport.tempoUp steps from the scene's BPM.
+    let mut app = desktop(&ctx);
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120.0},
+            "sceneCount": 1,
+            "session": {"launchQuant": 0, "scenes": [{"index": 0, "tempo": 135.5}]},
+            "tracks": [{"type": 1, "instrument": {"kind": 0}, "sessionSlots": [
+                {"scene": 0, "lengthBeats": 4, "loop": true, "notes": [
+                    {"pitch": 60, "start": 0, "length": 1, "velocity": 0.8}
+                ]}
+            ]}]
+        }))
+        .unwrap();
+    app.replace(doc, &ctx);
+    app.playback
+        .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
+    app.playback.play_recording_test_clock();
+    app.playback.launch_test_scene(0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let ws = app.workspace.as_mut().unwrap();
+        app.playback.tick(
+            &ctx,
+            &mut ws.session,
+            &ws.song.tempo,
+            1_000.0,
+            crate::playback::RecordingActivity {
+                transport: false,
+                strata: false,
+            },
+            |_| {},
+        );
+        if (crate::workspace_ui::transport_readouts::Clock::read(
+            app.workspace.as_ref().unwrap(),
+            &app.playback,
+        )
+        .bpm - 135.5)
+            .abs()
+            < 1e-6
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // 135.5 rounds to even (136) + 1 = 137.
+    run(&mut app, &ctx, "transport.tempoUp");
+    assert_eq!(app.workspace.as_ref().unwrap().song.base_bpm, 137.0);
+}
+
+#[test]
 fn f1880_search_by_japanese_and_id_changes_the_view_and_preserves_a_settings_draft() {
     let ctx = Context::default();
     let mut app = desktop(&ctx);

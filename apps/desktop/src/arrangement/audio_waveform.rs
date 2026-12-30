@@ -8,8 +8,10 @@ use super::*;
 use crate::song::Waveform;
 use ndms_session::{ClipAdsr, ClipEnvelopeLane, ClipEnvelopePoint, ClipLoop, ClipWarp};
 
+/// The channels of a stereo clip are stacked from this content height, a row of 80 px.
+pub(super) const MIN_SPLIT_HEIGHT: f32 = 56.0;
+
 pub(super) struct AudioWaveform<'a> {
-    pub(super) id: ClipId,
     reference: &'a str,
     wave: &'a Arc<Waveform>,
     start: f64,
@@ -68,7 +70,6 @@ impl<'a> AudioWaveform<'a> {
         };
         let timing = &authored["loopTiming"];
         Self {
-            id: item.id,
             reference,
             wave,
             start,
@@ -83,6 +84,13 @@ impl<'a> AudioWaveform<'a> {
             adsr: audio_view::read_adsr(authored),
             volume: audio_tools::read_points(authored, ClipEnvelopeLane::Volume),
         }
+    }
+
+    /// The clip with another loop and length, as a loop drag shows it.
+    pub(super) fn looped(mut self, region: Option<ClipLoop>, length: f64) -> Self {
+        self.region = region;
+        self.length = length;
+        self
     }
 
     pub(super) fn set_linear(&mut self, offset: f64, frames: f64, rate: f64) {
@@ -275,8 +283,13 @@ impl<'a> AudioWaveform<'a> {
             painter,
             area,
             wave,
-            (waveform_style(), ink),
-            self.adsr != ClipAdsr::default() || !self.volume.is_empty(),
+            audio_view::WaveLook {
+                style: waveform_style(),
+                ink,
+                shaped: self.adsr != ClipAdsr::default() || !self.volume.is_empty(),
+                // Retained takes and rows with less room keep one shape for both channels.
+                split: self.wave.stereo && retained.is_none() && area.height() >= MIN_SPLIT_HEIGHT,
+            },
             |x| source_at(x) - base,
             |x| {
                 let beat = local(x);

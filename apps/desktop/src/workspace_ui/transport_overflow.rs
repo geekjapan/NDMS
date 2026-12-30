@@ -142,6 +142,8 @@ pub(super) struct Bar<'a> {
     pub app: &'a mut Desktop,
     pub clock: transport_readouts::Clock,
     pub blocked: bool,
+    /// A take that follows the project tempo leaves its field open.
+    pub tempo_blocked: bool,
     pub collapsed: bool,
     pub overrides: usize,
     pub now: f64,
@@ -380,13 +382,13 @@ impl Bar<'_> {
             }
             Group::Secondary => {
                 self.app
-                    .transport_secondary(ui, &self.clock, self.blocked, actions);
+                    .transport_secondary(ui, &self.clock, self.tempo_blocked, actions);
                 self.app.metronome.show(
                     ui,
                     self.app.workspace.as_ref().unwrap(),
                     &mut self.app.playback,
                     &mut self.app.settings,
-                    self.blocked,
+                    (!self.blocked).then_some(&mut self.app.recording),
                     actions,
                 );
                 self.app

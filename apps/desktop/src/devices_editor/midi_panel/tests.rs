@@ -253,7 +253,7 @@ fn length_gate_preview_rerolls_at_the_bar_and_highlights_only_while_sounding() {
         use egui::epaint::Shape;
         let (shapes, _) = frame_at(&ctx, session, effect, None, vec![], Some(time));
         let height = if mini { 70.0 } else { 115.0 };
-        let top = shapes
+        let (top, well_width) = shapes
             .iter()
             .filter(|shape| shape.clip_rect.height() == height)
             .find_map(|shape| match &shape.shape {
@@ -262,12 +262,15 @@ fn length_gate_preview_rerolls_at_the_bar_and_highlights_only_while_sounding() {
                         && (5.0..25.0).contains(&rect.rect.height())
                         && rect.corner_radius == egui::CornerRadius::ZERO =>
                 {
-                    Some(rect)
+                    // LengthGateViz.cs:117 reserves a 44px note-label gutter in L (Full), none in S.
+                    let gutter = if mini { 0.0 } else { 44.0 };
+                    let well = (shape.clip_rect.width() - 8.0 - gutter).max(10.0);
+                    Some((rect, well))
                 }
                 _ => None,
             })
             .expect("first output gate");
-        (top.rect.width(), top.fill == accent)
+        (top.rect.width() / well_width, top.fill == accent)
     };
 
     let (first_bar, lit) = first(&session, 0.05, false);
@@ -277,7 +280,7 @@ fn length_gate_preview_rerolls_at_the_bar_and_highlights_only_while_sounding() {
     assert_eq!(same_bar, first_bar);
     let (second_bar, lit) = first(&session, 2.05, false);
     assert!(lit);
-    assert!((second_bar - first_bar).abs() > 1.0);
+    assert!((second_bar - first_bar).abs() > 0.01);
 
     let beat_id = egui::Id::new(crate::workspace_ui::PLAYING_BEAT_ID);
     ctx.data_mut(|data| data.insert_temp(beat_id, 0.1_f64));
@@ -290,7 +293,7 @@ fn length_gate_preview_rerolls_at_the_bar_and_highlights_only_while_sounding() {
     session.apply(session.stamp(), &commands).unwrap();
     let (mini, lit) = first(&session, 3.3, true);
     assert!(lit);
-    assert_eq!(mini, first_bar);
+    assert!((mini - first_bar).abs() < 1e-4, "{mini} vs {first_bar}");
 
     session
         .apply(
@@ -968,4 +971,679 @@ fn arp_free_rate_holds_until_release_records_touches_and_opens_menu() {
     let (menu, _) = frame(&ctx, &session, effect, None, vec![]);
     text_position(&menu, "Show automation");
     text_position(&menu, "Reset to default");
+}
+
+#[test]
+fn f1559_arp_octaves_swing_free_rate_and_pattern_gutter() {
+    let effect = MidiEffectKind::Arpeggiator;
+    let ctx = test_context();
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+
+    // Swing 1.0 displays as 50% (ArpMidiBody.cs:289), Free rate clamps display to 1000 ms (ArpMidiBody.cs:43).
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetDeviceParameter {
+                    device,
+                    index: 1,
+                    value: 0.0,
+                },
+                Command::SetDeviceParameter {
+                    device,
+                    index: 2,
+                    value: 0.5,
+                },
+                Command::SetDeviceParameter {
+                    device,
+                    index: 7,
+                    value: 1.0,
+                },
+            ],
+        )
+        .unwrap();
+
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    // L Pattern shows note names in left gutter and cycle info (ArpGrid.cs:286, ArpMidiBody.cs:148).
+    for expected in ["C3", "E3", "G3", "B3", "4 notes · 1 oct · cycle 4 steps"] {
+        text_position(&shapes, expected);
+    }
+    // Swing shows 50 (not 100) and Free rate clamps 0.5 Hz (2000 ms) to 1000 ms.
+    let row_texts = |anchor: &str| {
+        let pos = text_position(&shapes, anchor);
+        shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if (text.pos.y - pos.y).abs() < 12.0 => {
+                    Some(text.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let swing_row = row_texts("Swing · %");
+    assert!(swing_row.iter().any(|t| t == "50"), "{swing_row:?}");
+    assert!(!swing_row.iter().any(|t| t == "100"), "{swing_row:?}");
+    let rate_row = row_texts("Rate · ms");
+    assert!(rate_row.iter().any(|t| t == "1000"), "{rate_row:?}");
+    assert!(!rate_row.iter().any(|t| t == "2000"), "{rate_row:?}");
+
+    // Octaves chooses 1..=4 (ArpMidiBody.cs:291).
+    let oct3 = text_position(&shapes, "3");
+    let (_, commands) = frame(&ctx, &session, effect, None, click(oct3));
+    assert!(
+        matches!(commands.as_slice(), [Command::SetDeviceParameter { index: 4, value, .. }] if *value == 3.0),
+        "{commands:?}"
+    );
+    session.apply(session.stamp(), &commands).unwrap();
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    text_position(&shapes, "4 notes · 3 oct · cycle 12 steps");
+}
+
+#[test]
+fn f1566_scale_note_map_holds_and_fades_and_range_uses_note_names() {
+    use crate::playback::DeviceMeters;
+    use ndms_engine::Renderer;
+    use ndms_realtime::GraphStamp;
+
+    let effect = MidiEffectKind::Scale;
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let ctx = test_context();
+
+    // Note map lighting: stays lit while held > 1s, then fades gradually over ~0.22s on release (ScaleNoteMap.cs:27, 68).
+    let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+    let meters = DeviceMeters::observe(
+        &mut renderer,
+        GraphStamp {
+            generation: session.stamp().generation,
+            revision: session.stamp().revision,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let observer = meters.midi_effect(&session, track, 0).unwrap();
+
+    // Prime at t=0, then strike pitch 61 (C♯4, held for 2 beats = 48,000 frames).
+    frame_at(&ctx, &session, effect, Some(observer), vec![], Some(0.0));
+    renderer.process(&mut [[0.0; 2]; 256]);
+    let stroke_alpha = |time: f64| {
+        let (shapes, _) = frame_at(&ctx, &session, effect, Some(observer), vec![], Some(time));
+        let cell = text_position(&shapes, "C♯→D");
+        shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect.contains(cell) => Some(rect.stroke.color.a()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let at_hold_start = stroke_alpha(0.05);
+    let while_still_held = stroke_alpha(1.20);
+    assert_eq!(at_hold_start, 255, "held key is fully lit");
+    assert_eq!(
+        while_still_held, 255,
+        "held key stays lit past old 0.28s flash"
+    );
+
+    // Release the note (past 2 beats = 48,000 frames = ~188 blocks of 256 frames).
+    for _ in 0..200 {
+        renderer.process(&mut [[0.0; 2]; 256]);
+    }
+    let mid_fade = stroke_alpha(1.30);
+    assert!(
+        (1..255).contains(&mid_fade),
+        "fading smoothly at +0.10s: {mid_fade}"
+    );
+    let after_fade = stroke_alpha(1.60);
+    assert!(
+        after_fade < mid_fade,
+        "faded out by +0.40s: {after_fade} vs {mid_fade}"
+    );
+
+    // Range uses note names, ±12 octave buttons, and clamps low <= high (ScaleMidiBody.cs:378-395).
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let lo_text = text_position(&shapes, "C-1");
+    text_position(&shapes, "G9");
+    let lo_plus = shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "+" => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .min_by(|a, b| (a.y - lo_text.y).abs().total_cmp(&(b.y - lo_text.y).abs()))
+        .expect("range low + button");
+    let (_, commands) = frame(&ctx, &session, effect, None, click(lo_plus));
+    assert!(
+        matches!(commands.as_slice(), [Command::SetDeviceParameter { index: 17, value, .. }] if *value == 12.0),
+        "{commands:?}"
+    );
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetDeviceParameter {
+                    device,
+                    index: 17,
+                    value: 20.0,
+                },
+                Command::SetDeviceParameter {
+                    device,
+                    index: 18,
+                    value: 24.0,
+                },
+            ],
+        )
+        .unwrap();
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let lo_text = text_position(&shapes, "G♯0");
+    text_position(&shapes, "C1");
+    let lo_plus = shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "+" => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .min_by(|a, b| (a.y - lo_text.y).abs().total_cmp(&(b.y - lo_text.y).abs()))
+        .expect("range low + button");
+    let (_, commands) = frame(&ctx, &session, effect, None, click(lo_plus));
+    assert!(
+        matches!(commands.as_slice(), [Command::SetDeviceParameter { index: 17, value, .. }] if *value == 24.0),
+        "range low must clamp to range high: {commands:?}"
+    );
+}
+
+#[test]
+fn f1575_length_gate_shows_nota_demo_notes_tags_ruler_and_sync_ms() {
+    let effect = MidiEffectKind::NoteLength;
+    let ctx = test_context();
+    let session = project(effect);
+    let (shapes, _) = frame_at(&ctx, &session, effect, None, vec![], Some(0.05));
+    // Exact Nota demo notes (48, 55, 60, 67, 72) and velocities (LengthGateViz.cs:42).
+    for expected in [
+        "C3",
+        "vel 112",
+        "G3",
+        "vel 64",
+        "C4",
+        "vel 96",
+        "G4",
+        "vel 44",
+        "C5",
+        "vel 124",
+        "250\u{2009}ms",
+        "1/8 · 250\u{2009}ms",
+        "500\u{2009}ms",
+        "1.0\u{2009}s",
+        "2.5\u{2009}s",
+    ] {
+        text_position(&shapes, expected);
+    }
+}
+
+#[test]
+fn f1581_velocity_drive_fixed_range_random_and_transfer_motion() {
+    use crate::playback::DeviceMeters;
+    use ndms_engine::Renderer;
+    use ndms_realtime::GraphStamp;
+
+    // Drive log mapping puts 1.00 at exact midpoint 0.5 (VelocityMidiBody.cs:44-45).
+    assert!((velocity_drive_norm(1.0) - 0.5).abs() < 1e-9);
+    assert_eq!(velocity_drive_from_norm(0.5), 1.0);
+    assert_eq!(velocity_drive_from_norm(0.0), 0.25);
+    assert_eq!(velocity_drive_from_norm(1.0), 4.0);
+
+    let effect = MidiEffectKind::Velocity;
+    let ctx = test_context();
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+
+    // Random off in L still shows Random amount and Direction (VelocityMidiBody.cs:316).
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: 7,
+                value: 0.0,
+            }],
+        )
+        .unwrap();
+    let (shapes, _) = frame_at(&ctx, &session, effect, None, vec![], Some(0.0));
+    text_position(&shapes, "Drive");
+    text_position(&shapes, "1.00×");
+    text_position(&shapes, "Random amount");
+    text_position(&shapes, "Direction");
+
+    // Transfer curve glides smoothly on Drive change (VelocityTransferViz.cs:76).
+    let curve_mid_y = |shapes: &[egui::epaint::ClippedShape]| {
+        shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) if path.points.len() == 41 => Some(path.points[20].y),
+                _ => None,
+            })
+            .expect("velocity transfer curve")
+    };
+    let y_linear = curve_mid_y(&shapes);
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: 0,
+                value: 4.0,
+            }],
+        )
+        .unwrap();
+    let (after_one, _) = frame_at(&ctx, &session, effect, None, vec![], Some(0.02));
+    let y_glide = curve_mid_y(&after_one);
+    let mut y_settled = y_glide;
+    for step in 2..20 {
+        let (s, _) = frame_at(
+            &ctx,
+            &session,
+            effect,
+            None,
+            vec![],
+            Some(0.02 * step as f64),
+        );
+        y_settled = curve_mid_y(&s);
+    }
+    assert!(
+        (y_glide - y_linear).abs() > 1.0 && (y_glide - y_settled).abs() > 1.0,
+        "curve should glide: linear={y_linear}, glide={y_glide}, settled={y_settled}"
+    );
+
+    // Fixed mode clamps to 1..=127 (VelocityMidiBody.cs:198).
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetDeviceParameter {
+                    device,
+                    index: 4,
+                    value: 2.0,
+                },
+                Command::SetDeviceParameter {
+                    device,
+                    index: 1,
+                    value: 0.0,
+                },
+            ],
+        )
+        .unwrap();
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let mode_pos = text_position(&shapes, "Mode");
+    let fixed_label = shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text)
+                if text.galley.text() == "Fixed" && text.pos.y > mode_pos.y + 8.0 =>
+            {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .next()
+        .expect("Fixed parameter label");
+    let fixed_val = shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if (text.pos.y - fixed_label.y).abs() < 12.0 => {
+                Some(text.galley.text().to_owned())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        fixed_val.iter().any(|t| t == "1") && !fixed_val.iter().any(|t| t == "0"),
+        "Fixed must clamp at 1, not 0: {fixed_val:?}"
+    );
+
+    // Out low clamps strictly below Out high (VelocityMidiBody.cs:204).
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetDeviceParameter {
+                    device,
+                    index: 2,
+                    value: 60.0 / 127.0,
+                },
+                Command::SetDeviceParameter {
+                    device,
+                    index: 5,
+                    value: 70.0 / 127.0,
+                },
+            ],
+        )
+        .unwrap();
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let lo_label = text_position(&shapes, "Out low");
+    let lo_field = shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text)
+                if text.galley.text() == "60" && (text.pos.y - lo_label.y).abs() < 12.0 =>
+            {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .next()
+        .expect("Out low field");
+    let far_right = lo_field + egui::vec2(120.0, 0.0);
+    frame(
+        &ctx,
+        &session,
+        effect,
+        None,
+        vec![Event::PointerMoved(lo_field), pointer(lo_field, true)],
+    );
+    frame(
+        &ctx,
+        &session,
+        effect,
+        None,
+        vec![Event::PointerMoved(far_right)],
+    );
+    let (_, lo_cmds) = frame(
+        &ctx,
+        &session,
+        effect,
+        None,
+        vec![pointer(far_right, false)],
+    );
+    let new_lo = lo_cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::SetDeviceParameter {
+                index: 2, value, ..
+            } => Some((value * 127.0).round() as i32),
+            _ => None,
+        })
+        .expect("Out low edit");
+    assert_eq!(new_lo, 69, "Out low must stop at Out high - 1 (69)");
+    // Reset Out low/high back to 0..1 for the live bypassed check below.
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetDeviceParameter {
+                    device,
+                    index: 2,
+                    value: 0.0,
+                },
+                Command::SetDeviceParameter {
+                    device,
+                    index: 5,
+                    value: 1.0,
+                },
+            ],
+        )
+        .unwrap();
+
+    // Bypassed Velocity keeps last 12 notes dots and histogram in grey (VelocityTransferViz.cs:154).
+    let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+    let meters = DeviceMeters::observe(
+        &mut renderer,
+        GraphStamp {
+            generation: session.stamp().generation,
+            revision: session.stamp().revision,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let observer = meters.midi_effect(&session, track, 0).unwrap();
+    renderer.process(&mut [[0.0; 2]; 256]);
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceBypass {
+                device,
+                bypassed: true,
+            }],
+        )
+        .unwrap();
+    let accent = egui::Color32::from_rgb(255, 66, 145);
+    ctx.style_mut(|style| style.visuals.selection.stroke.color = accent);
+    let (shapes, _) = frame_at(&ctx, &session, effect, Some(observer), vec![], Some(1.0));
+    let last12: Vec<_> = shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().contains("Last 12") => {
+                Some(text.galley.text().to_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(last12, vec!["Last 12 notes · 102 → 1"], "{last12:?}");
+    let dots: Vec<_> = shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Circle(circle) if circle.fill != egui::Color32::TRANSPARENT => {
+                Some(circle.fill)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!dots.is_empty(), "bypassed velocity must keep note dots");
+    assert!(
+        dots.iter().all(|&fill| fill != accent),
+        "bypassed velocity dots must be grey, not accent: {dots:?}"
+    );
+
+    // In S mode, editing Random amount while Random is off turns Random On (VelocityMidiBody.cs:409).
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetDeviceBypass {
+                    device,
+                    bypassed: false,
+                },
+                Command::SetDeviceParameter {
+                    device,
+                    index: view_index(effect),
+                    value: 1.0,
+                },
+            ],
+        )
+        .unwrap();
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let rnd_label = text_position(&shapes, "Random amount");
+    let rnd_field = shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text)
+                if text.galley.text() == "16" && (text.pos.y - rnd_label.y).abs() < 12.0 =>
+            {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .next()
+        .expect("S random amount field");
+    let drag_end = rnd_field + egui::vec2(20.0, 0.0);
+    frame(
+        &ctx,
+        &session,
+        effect,
+        None,
+        vec![Event::PointerMoved(rnd_field), pointer(rnd_field, true)],
+    );
+    frame(
+        &ctx,
+        &session,
+        effect,
+        None,
+        vec![Event::PointerMoved(drag_end)],
+    );
+    let (_, commands) = frame(&ctx, &session, effect, None, vec![pointer(drag_end, false)]);
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, Command::SetDeviceParameter { index: 3, .. }))
+            && commands.iter().any(
+                |c| matches!(c, Command::SetDeviceParameter { index: 7, value, .. } if *value == 1.0)
+            ),
+        "S random amount drag should turn Random On: {commands:?}"
+    );
+}
+
+#[test]
+fn f1586_random_lock_bar_preview_eight_notes_and_bypassed_outlines() {
+    use crate::playback::DeviceMeters;
+    use ndms_engine::Renderer;
+    use ndms_realtime::GraphStamp;
+
+    let effect = MidiEffectKind::Random;
+    let ctx = test_context();
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+
+    // Without live input, Lock locks the displayed bar (bar 3 at beat 12.5), not bar 0 (RandomMidiBody.cs:98).
+    let beat_id = egui::Id::new(crate::workspace_ui::PLAYING_BEAT_ID);
+    ctx.data_mut(|data| data.insert_temp(beat_id, 12.5_f64));
+    let (shapes, _) = frame_at(&ctx, &session, effect, None, vec![], Some(0.1));
+    let lock_btn = text_position(&shapes, "Lock roll");
+    let (_, commands) = frame_at(&ctx, &session, effect, None, click(lock_btn), Some(0.2));
+    assert!(
+        commands.iter().any(
+            |c| matches!(c, Command::SetDeviceParameter { index: 9, value, .. } if *value == 1.0)
+        ) && commands.iter().any(
+            |c| matches!(c, Command::SetDeviceParameter { index: 12, value, .. } if *value == 3.0)
+        ),
+        "Lock should hold displayed bar 3: {commands:?}"
+    );
+    session.apply(session.stamp(), &commands).unwrap();
+    let (locked_shapes, _) = frame_at(&ctx, &session, effect, None, vec![], Some(0.3));
+    text_position(
+        &locked_shapes,
+        "Random output preview · waiting for MIDI · Lock 4",
+    );
+
+    // Unlock and bypass at bar 3: Lock still holds frozen bar 3 (not 0).
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetDeviceParameter {
+                    device,
+                    index: 9,
+                    value: 0.0,
+                },
+                Command::SetDeviceParameter {
+                    device,
+                    index: 12,
+                    value: 0.0,
+                },
+                Command::SetDeviceBypass {
+                    device,
+                    bypassed: true,
+                },
+            ],
+        )
+        .unwrap();
+    let (bypassed_shapes, _) = frame_at(&ctx, &session, effect, None, vec![], Some(0.4));
+    let lock_btn = text_position(&bypassed_shapes, "Lock roll");
+    let (_, commands) = frame_at(&ctx, &session, effect, None, click(lock_btn), Some(0.5));
+    assert!(
+        commands.iter().any(
+            |c| matches!(c, Command::SetDeviceParameter { index: 12, value, .. } if *value == 3.0)
+        ),
+        "bypassed Lock must hold displayed bar 3: {commands:?}"
+    );
+
+    // Bypassed Random after live MIDI keeps live input outlines and does not fall back to preview.
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceBypass {
+                device,
+                bypassed: false,
+            }],
+        )
+        .unwrap();
+    let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+    let meters = DeviceMeters::observe(
+        &mut renderer,
+        GraphStamp {
+            generation: session.stamp().generation,
+            revision: session.stamp().revision,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let observer = meters.midi_effect(&session, track, 0).unwrap();
+    renderer.process(&mut [[0.0; 2]; 256]);
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceBypass {
+                device,
+                bypassed: true,
+            }],
+        )
+        .unwrap();
+    let (shapes, _) = frame_at(&ctx, &session, effect, Some(observer), vec![], Some(0.6));
+    let has_live_caption = shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) => text.galley.text().starts_with("Bar 1 · 1 notes"),
+        _ => false,
+    });
+    assert!(
+        has_live_caption,
+        "bypassed Random must keep live bar instead of falling back to preview"
+    );
+}
+
+#[test]
+fn f1592_chord_custom_type_off_voice_edit_and_signed_intervals() {
+    let effect = MidiEffectKind::Chord;
+    let ctx = test_context();
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+
+    // TYPE list includes Custom and clicking it pins Type Custom (ChordMidiBody.cs:159).
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    text_position(&shapes, "Type Maj7");
+    let custom = text_position(&shapes, "Custom");
+    let (_, commands) = frame(&ctx, &session, effect, None, click(custom));
+    assert!(commands.is_empty());
+    let (pinned, _) = frame(&ctx, &session, effect, None, vec![]);
+    text_position(&pinned, "Type Custom");
+
+    // Negative shifts show a minus sign U+2212 (ChordMidiBody.cs:120).
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetDeviceParameter {
+                    device,
+                    index: 0,
+                    value: -3.0,
+                },
+                Command::SetDeviceParameter {
+                    device,
+                    index: 1,
+                    value: -12.0,
+                },
+            ],
+        )
+        .unwrap();
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    text_position(&shapes, "Shift 1 (−m3)");
+    text_position(&shapes, "Shift 2 (−P8)");
 }

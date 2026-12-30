@@ -117,7 +117,10 @@ impl Asset {
         let name = format!("NDMS-{version}-{target}{suffix}");
         let image = ReleaseFile::select(tag, assets, &name)?;
         let receipt = if apple {
-            let receipt = ReleaseFile::select(tag, assets, "artifact.json")?;
+            // One release holds both Macs, so its receipts carry the target in their names.
+            let named = format!("NDMS-{version}-{target}.artifact.json");
+            let receipt = ReleaseFile::select(tag, assets, &named)
+                .or_else(|| ReleaseFile::select(tag, assets, "artifact.json"))?;
             if receipt.size > 16 * 1024 * 1024 {
                 return None;
             }
@@ -718,6 +721,22 @@ pub(super) mod tests {
         let offer = select(&[image, file("artifact.json", "b")]).unwrap();
         assert!(!offer.approved(&"a".repeat(64)));
         assert!(offer.approved(&"b".repeat(64)));
+    }
+
+    #[test]
+    fn f2426_each_mac_takes_its_own_receipt_from_one_release() {
+        let macs = [("aarch64-apple-darwin", "a"), ("x86_64-apple-darwin", "b")];
+        let mut items = Vec::new();
+        for (triple, digit) in macs {
+            items.push(file(&format!("NDMS-2.1.0-{triple}.dmg"), "e"));
+            items.push(file(&format!("NDMS-2.1.0-{triple}.artifact.json"), digit));
+        }
+        for (triple, digit) in macs {
+            let offer = Asset::for_target("v2.1.0", &items, triple).unwrap();
+            assert!(offer.approved(&digit.repeat(64)));
+        }
+        items.pop();
+        assert!(Asset::for_target("v2.1.0", &items, macs[1].0).is_none());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

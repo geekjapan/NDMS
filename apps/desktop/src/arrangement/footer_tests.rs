@@ -91,6 +91,9 @@ fn f0170_many_returns_take_half_of_the_height_and_scroll_with_master() {
     // One pane holds the Returns and Master (ArrangementView.cs:479, 3331-3336).
     let bottom = master(&project(3, 1).frame(vec![])).bottom();
     let mut ui = project(3, 12);
+    // Keep 72 px rows here so 12 Returns plus Master exceed half the pane height and overflow.
+    let ws = ui.app.workspace.as_mut().unwrap();
+    ws.arrangement.sizing.set_all_heights(&ws.song, 72.);
     let first = ui.frame(vec![]);
     let track = lane(&first, "Audio 0").unwrap();
     let ruler = node(&first, "Seek using time ruler").unwrap();

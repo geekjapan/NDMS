@@ -120,13 +120,16 @@ impl Radii {
     }
 }
 
-const CONTROL_ROLES: [&str; 6] = [
+const CONTROL_ROLES: [&str; 9] = [
     "KeyWhite",
     "KeyBlack",
     "Well",
     "KnobTrack",
     "VizInk",
     "AccentBright",
+    "MarkerHot",
+    "TooltipBg",
+    "TooltipText",
 ];
 
 thread_local! {

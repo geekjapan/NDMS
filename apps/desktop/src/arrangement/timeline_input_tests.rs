@@ -146,10 +146,12 @@ fn drag_across_meter_change_commits_to_the_grid_line_used_by_the_preview() {
         ] {
             let preview = ui.frame(vec![Event::PointerMoved(point(cursor_beat))]);
             assert_grid_line(&preview, x(snapped), role);
+            // The clip itself moves along its track (ArrangementView.LaneControl.cs 568).
+            let tone = track_color(ui.workspace().song.tracks[0].color);
             assert!(
                 paints(&preview, |shape, clip| {
                     matches!(shape, Shape::Rect(rect)
-                        if rect.fill == themed(AMBER).linear_multiply(0.22)
+                        if rect.fill == mix(themed(CANVAS), tone, 0.18)
                             && (rect.rect.left() - x(snapped)).abs() < 0.05
                             && clip.contains(rect.rect.left_center()))
                 }),
@@ -214,7 +216,7 @@ fn paints_text(output: &FullOutput, value: &str, area: Rect) -> bool {
 }
 
 #[test]
-fn stopped_tempo_edit_preserves_playhead_beat_and_ruler_position() {
+fn stopped_tempo_edit_keeps_the_playhead_time_and_moves_it_on_the_ruler() {
     let mut ui = Harness::new(48.);
     let initial = ui.frame(vec![]);
     ui.frame(vec![set_number(&initial, "Playhead beat", 8.25)]);
@@ -227,15 +229,16 @@ fn stopped_tempo_edit_preserves_playhead_beat_and_ruler_position() {
         ui.workspace().session.document().manifest()["transport"]["bpm"],
         150.
     );
-    assert!((ui.workspace().song.tempo.seconds_at(7.25) - 2.9).abs() < 1e-12);
+    // The playhead keeps its 3.625 seconds: reference Transport.h 47-59.
+    assert!((ui.workspace().song.tempo.seconds_at(9.0625) - 3.625).abs() < 1e-12);
     assert!(!ui.app.playback.playing);
-    assert_eq!(ui.app.playback.beat, 7.25);
-    for output in [&before, &after] {
+    assert_eq!(ui.app.playback.beat, 9.0625);
+    for (output, beat, text) in [(&before, 7.25, "8.25"), (&after, 9.0625, "10.06")] {
         let (_, field) = control(output, "Playhead beat");
-        assert_eq!(field.numeric_value(), Some(8.25));
-        assert!(paints_text(output, "8.25", bounds(field)));
+        assert_eq!(field.numeric_value(), Some(beat + 1.));
+        assert!(paints_text(output, text, bounds(field)));
         let ruler = bounds(control(output, "Seek using time ruler").1);
-        let x = ruler.left() + 7.25 * 48.;
+        let x = ruler.left() + beat as f32 * 48.;
         assert!(paints(output, |shape, clip| {
             matches!(shape, Shape::LineSegment {points: [start, end], stroke}
                 if stroke.color == themed(AMBER) && (start.x - x).abs() < 0.05
@@ -442,6 +445,9 @@ mod loop_outline_tests;
 mod overview_tests;
 #[path = "sizing_tests.rs"]
 mod sizing_tests;
+
+#[path = "clip_content_tests.rs"]
+mod clip_content_tests;
 
 #[path = "header_routing_tests.rs"]
 mod header_routing_tests;
@@ -860,9 +866,12 @@ fn copy_drag_uses_press_modifiers_and_live_snap_then_selects_only_the_new_clip()
         let preview = ui.frame_with_modifiers(vec![Event::PointerMoved(end)], live);
         let start = if linked { 7.125 } else { 7. };
         let left = bounds(control(&initial, "Phrase").1).left() + (start as f32 - 1.) * 48.;
+        // The copy itself, half transparent (ArrangementView.LaneControl.cs 1600-1613).
+        let tone = track_color(ui.workspace().song.tracks[0].color);
+        let body = mix(themed(CANVAS), tone, 0.18).gamma_multiply(0.5);
         assert!(paints(
             &preview,
-            |shape, _| matches!(shape, Shape::Rect(r) if r.fill == themed(AMBER).linear_multiply(0.22) && (r.rect.left()-left).abs() < 0.05)
+            |shape, _| matches!(shape, Shape::Rect(r) if r.fill == body && (r.rect.left()-left).abs() < 0.05)
         ));
         assert_eq!(ui.workspace().session.stamp(), stamp);
         ui.frame_with_modifiers(vec![pointer(end, false)], live);
