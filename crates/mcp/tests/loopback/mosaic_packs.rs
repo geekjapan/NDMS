@@ -253,3 +253,60 @@ fn mosaic_packs_factory_pad_has_looped_pcm_and_can_be_cancelled() {
                 .any(|sample| sample.abs() > 0.001)
     }));
 }
+
+#[test]
+fn f2265_an_approved_factory_preset_plays_in_the_song() {
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("instruments").unwrap()).unwrap();
+    let client = Client(server.local_addr());
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,
+        "tracks":[{"type":1, "name":"Mosaic", "instrument":{"kind":17}, "midiClips":[{
+            "startBeat":0, "lengthBeats":1, "notes":[{"pitch":60,"start":0,"length":1,"velocity":0.8}]
+        }]}]
+    })).unwrap());
+    let track = session.track_id(0).unwrap();
+    server
+        .set_mosaic_preset_publication(Some((1, &[])), true)
+        .unwrap();
+    thread::scope(|scope| {
+        let handle = scope.spawn(move || {
+            let overview = client.tool("get_overview", json!({}), None);
+            let args = json!({"name":"Warm Pad","trackId":track});
+            let loaded = client.tool("load_mosaic_preset", args, Some(recent(&overview)));
+            assert_eq!(result(&loaded), json!(track));
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        while !handle.is_finished() && Instant::now() < deadline {
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    let HostAction::MosaicPack(MosaicPackAction::Load {
+                        preset: MosaicPresetSelection::Factory(index),
+                        ..
+                    }) = request.action()
+                    else {
+                        panic!("unrelated host action: {:?}", request.action());
+                    };
+                    let (plan, samples) = prepare_mosaic_factory(*index, || false).unwrap();
+                    let prepared = request.prepare_mosaic_preset(session, plan, samples);
+                    prepared.unwrap().commit(session).unwrap();
+                },
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        handle.join().unwrap();
+    });
+    let render = |document: &ProjectDocument| {
+        let renderer = ndms_engine::Renderer::prepare(document, 48_000);
+        renderer.unwrap().render(24_000, 120).unwrap().frames
+    };
+    let audio = render(session.document());
+    assert!(audio.iter().flatten().any(|sample| sample.abs() > 0.001));
+    session.undo(session.stamp()).unwrap();
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(render(session.document()), audio);
+}

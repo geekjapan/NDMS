@@ -1243,6 +1243,61 @@ fn clip_trim_is_one_revision_and_invalid_trim_changes_nothing() {
 }
 
 #[test]
+fn f2213_move_clip_replaces_what_it_covers_and_brings_its_automation() {
+    // Nota's move_clip runs ClipOps::moveClip (ClipArrangementOps.cpp:85-126).
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{
+        "type":1,
+        "midiClips":[
+            {"name":"A","startBeat":0,"lengthBeats":4,"active":true},
+            {"name":"B","startBeat":8,"lengthBeats":8,"active":true}
+        ],
+        "automation":[{"target":0,"points":[
+            {"beat":1,"value":0.25},{"beat":9,"value":0.5},{"beat":11,"value":0.75}
+        ]}]
+    }]);
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let to = |beat| json!({"trackId":track,"clipIndex":0,"newStartBeat":beat});
+        let clips = || {
+            let overview = result(&client.tool("get_overview", json!({}), None));
+            overview["tracks"][0]["clips"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|clip| json!([clip["name"], clip["startBeat"], clip["lengthBeats"]]))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            result(&client.tool("move_clip", to(10.), None)),
+            Value::Null
+        );
+        // The two sides of B stay, and the moved clip is the last one.
+        assert_eq!(
+            clips(),
+            [
+                json!(["B", 8.0, 2.0]),
+                json!(["B", 14.0, 2.0]),
+                json!(["A", 10.0, 4.0])
+            ]
+        );
+        // Out of range starts land on beat zero, as Math.Max(0, newStartBeat) does.
+        result(&client.tool("move_clip", to(-2.), None));
+        assert_eq!(clips()[2], json!(["B", 0.0, 2.0]));
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+    });
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"][0]["points"],
+        json!([{"beat":9,"value":0.5},{"beat":11.0,"value":0.25}])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
 fn audio_clip_trim_keeps_source_alignment_and_one_undo() {
     use ndms_project::PreparedAudio;
     use std::sync::Arc;
@@ -1478,13 +1533,18 @@ fn controller_routes_and_recorder_configuration_are_bounded_project_edits() {
             result(&client.tool("get_track_monitor", json!({"trackId":recorded}), None)),
             false
         );
+        // EngineRecordingInputs.cpp:108-113 saves the pick whatever the track records.
         assert_eq!(
             client.tool(
                 "set_input_channels",
                 json!({"trackId":recorded,"channels":2}),
                 None
             )["result"]["isError"],
-            true
+            false
+        );
+        assert_eq!(
+            result(&client.tool("get_record_input", json!({"trackId":recorded}), None)),
+            json!(source)
         );
 
         result(&client.tool("add_device", json!({"trackId":recorded,"kind":1}), None));
@@ -1575,7 +1635,13 @@ fn project_setup_and_automation_use_the_session_history() {
             ]}),
             None,
         );
-        assert_eq!(invalid["result"]["isError"], true);
+        // EngineHistory.cpp:561-567 drops the section without a length.
+        assert_eq!(invalid["result"]["isError"], false);
+        assert_eq!(
+            result(&client.tool("list_sections", json!({}), None)),
+            json!([{"startBeat":0.0,"lengthBeats":16.0,"name":"Verse","automatic":false}])
+        );
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         assert_eq!(
             result(&client.tool("list_sections", json!({}), None)),
             sections
@@ -2166,9 +2232,10 @@ fn mixer_telemetry_requires_publication_and_monitor_has_its_own_gate() {
             result(&client.tool("get_track_monitor", json!({"trackId":track}), None)),
             true
         );
+        // MixerTools.cs:41-51 reads the running levels, before and after an edit.
         assert_eq!(
             client.tool("get_master_meter", json!({}), None)["result"]["isError"],
-            true
+            false
         );
         assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         assert_eq!(
@@ -2283,8 +2350,11 @@ fn grouping_and_scene_authoring_keep_track_and_slot_identity() {
                 json!({"trackIds":[instrument,999999]}),
                 None
             )["result"]["isError"],
-            true
+            false
         );
+        // TrackLifecycle.cpp:393-402 groups the tracks it knows.
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(call("get_overview", json!({})), project);
         assert_eq!(call("undo", json!({})), true);
         assert_eq!(call("get_overview", json!({}))["tracks"][0]["id"], audio);
         assert_eq!(call("insert_scene", json!({"at":0})), 0);
@@ -4509,6 +4579,8 @@ fn project_key_is_a_library_tool_with_stamped_edits_and_undo() {
 
 #[path = "loopback/take_controls.rs"]
 mod take_controls;
+#[path = "loopback/track_tools.rs"]
+mod track_tools;
 
 #[cfg(feature = "local-models")]
 #[path = "loopback/audio_analysis.rs"]

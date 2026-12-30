@@ -16,7 +16,6 @@ open	ASIO timing already includes the latencies reported by the driver. If you p
 open	Accept MCP JavaScript, tool patch and DSP drafts
 open	Act · Project edits
 open	Actions are sent in this order.
-open	Active
 open	Add MIDI action
 open	Add a Mosaic track to the current project.
 open	Add a Return track to route a send.
@@ -370,7 +369,6 @@ open	Location
 open	Lock
 open	Lock envelopes to keep automation in place when moving or copying clips
 open	Lookahead set to Auto · no buffered tracks in the current mix.
-open	Loop clip
 open	Loop source
 open	Loop takes
 open	Loopback only
@@ -840,8 +838,15 @@ open	Zoom out piano roll
 open	bar.beat
 open	chain
 open	device
+open	duplicate
+open	file
 open	http://127.0.0.1:PORT/index.json
+open	layer
 open	macro
+open	note
+open	preset
+open	root
+open	zone
 open	{:.0} dB
 raw	 and ONNX Runtime
 raw	 beats
@@ -1023,7 +1028,6 @@ raw	Can delete project content. Destructive edits require confirmation.
 raw	Cancel
 raw	Cancel Learn
 raw	Cancel download
-raw	Cancel launch
 raw	Cancel rename
 raw	Cancel wiring
 raw	Capture {} · slice {:.0} ms
@@ -1128,6 +1132,8 @@ raw	Could not verify local addresses. Refresh to try again.
 raw	Count-in bars
 raw	Counting in
 raw	Create MIDI clip
+raw	Create multisample
+raw	Create multisample…
 raw	Crest {:.1} dB
 raw	Ctrl+S to save and review. Ctrl+Enter runs approved source.
 raw	Cue left
@@ -1289,6 +1295,7 @@ raw	Find a box to add
 raw	Find controls or parameters
 raw	Find patch nodes
 raw	Find similar samples
+raw	Finding notes in the samples… {done} / {total}
 raw	Finish reviewing the current preview first.
 raw	Finishing sandbox verification…
 raw	First
@@ -1376,7 +1383,6 @@ raw	Inactive until approved
 raw	Include a picture of this plug-in window with its settings in the project and its history.
 raw	Include members
 raw	Incomplete chord discarded
-raw	Init
 raw	Input envelope {db:.1} dB · {:.0} onsets{held}
 raw	Input monitoring
 raw	Input muted
@@ -1535,6 +1541,7 @@ raw	Macros
 raw	Mallet
 raw	Map
 raw	Map selector to macro
+raw	Map the samples of this folder by their names
 raw	Mapping Macro {}
 raw	Mapping range
 raw	Mapping samples…
@@ -1660,6 +1667,7 @@ raw	Nota はグループとメンバーを交互にミュートするため、�
 raw	Note map
 raw	Note source · manual notes or MIDI from another instrument track
 raw	Note: {note}
+raw	Nothing to map.
 raw	Now ±{:.0} ¢ · {band} · {hiss}
 raw	Nyquist {nyquist:.0} Hz
 raw	Nyquist {nyquist:.0} Hz · filter above
@@ -1696,6 +1704,7 @@ raw	Oscillators
 raw	Out +
 raw	Out {}
 raw	Output
+raw	Output of {name} · {text}
 raw	Output stage
 raw	Output {label} on this device. Main plays on its first pair.
 raw	Output {port}
@@ -1747,6 +1756,7 @@ raw	Pickup · {}
 raw	Pickup: {pickup}
 raw	Pinned · {label}
 raw	Pinned · {profile} · {label} ({control})
+raw	Pitch
 raw	Pitch bend
 raw	Pitch bend · Returns to center
 raw	Pitch drift · {seconds:.1} s · ±{range:.0} ¢
@@ -1788,6 +1798,7 @@ raw	Preparing the reviewed replacement for playback…
 raw	Preset bank:program or name (optional)
 raw	Preset · {name}
 raw	Preset · {preset}
+raw	Presets will appear in Nota Mosaic → Packs → {}. {destination}
 raw	Press the button you want to assign.
 raw	Preview DSP code
 raw	Preview loop {} – {} beats
@@ -1836,6 +1847,8 @@ raw	Reading plug-in settings for project save…
 raw	Reading plug-in settings…
 raw	Reading saved rack…
 raw	Reading saved waveforms…
+raw	Reading the files…
+raw	Reading the files… {done}
 raw	Reading {} / {} files · {:.1} MiB
 raw	Reading…
 raw	Reads the project
@@ -1845,7 +1858,6 @@ raw	Record Session launches
 raw	Record a rest and advance
 raw	Record arms the selected track or the last recordable track.
 raw	Record opens the selected inputs.
-raw	Record · {} beats
 raw	Recorded tempo. Drag to adjust or click to enter BPM.
 raw	Recorder request completed.
 raw	Recorder request completed. {}
@@ -2015,6 +2027,7 @@ raw	Save to the project and keep editing. Subsequent graph edits save automatica
 raw	Saved target is read-only.
 raw	Saved waveforms unavailable
 raw	Saved {}
+raw	Saving the presets and loading the samples…
 raw	Scan Apple Lowpass
 raw	Scan required · {name}
 raw	Script completed without edits.
@@ -2159,6 +2172,7 @@ raw	The picture may show private names or paths. Applies to this editor session.
 raw	The preset with this name would move to Preset Trash.
 raw	The primary input skipped {} armed audio tracks.
 raw	The project changed during editing. Copy the draft before reopening the source.
+raw	There are no audio files here. Use WAV, AIFF, FLAC or MP3 samples.
 raw	These samples could not be read, so their zones are silent.
 raw	This approval applies only to the open project.
 raw	This box is already on the board.
@@ -2409,6 +2423,7 @@ raw	{routes} active routes per voice
 raw	{routing} · {:.1} s IR
 raw	{scope} on {}
 raw	{selected} of {count} sources selected for approval
+raw	{sign}{pitch} st
 raw	{skipped} duplicate or unreadable candidates skipped.
 raw	{source} · {:.0} samples
 raw	{span} · {} BPM{pass}
@@ -2504,6 +2519,7 @@ raw	{}/{} {:.0} Hz
 raw	±{:.0}% · Phase {:.0}°
 raw	±{range} st
 raw	±{shown} st
+raw	±{} st
 raw	Δ {:+.1} dB
 raw	Δt {delta_ms:.3} ms · {hz:.1} Hz · ΔV {delta_v:+.3} · {}
 raw	→ cutoff · pitch

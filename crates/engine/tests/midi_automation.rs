@@ -779,7 +779,9 @@ fn a_gate_after_automated_length_uses_the_generated_note_pair() {
     let effects = json!([{"kind":3,"params":[1,1,1,20]}, {"kind":3,"params":[1,1,2,20,150]}]);
     let reference = fixture(&doc, effects.clone(), json!([]), 64);
     let automated = fixture(&doc, effects, json!([constant_lane(3, 20.)]), 64);
-    let expected = render(&reference, 128);
+    // At 120 BPM / 48 kHz, 0.02 + (0.06 - 0.02) * 1.5 is 1 ULP below 0.08 (frame 1920),
+    // which MidiNoteLength.cpp flushes at the end of a block ending on 1920 (15 * 128).
+    let expected = render(&reference, 256);
     let mut manual = fixture(&doc, json!([]), json!([]), 64).manifest().clone();
     for note in manual["tracks"][0]["midiClips"][0]["notes"]
         .as_array_mut()
@@ -789,6 +791,7 @@ fn a_gate_after_automated_length_uses_the_generated_note_pair() {
     }
     match_pcm(&expected, &render(&doc.with_manifest(manual).unwrap(), 128));
     match_pcm(&render(&automated, 31), &expected);
+    match_pcm(&render(&automated, 128), &render(&reference, 128));
 }
 
 #[test]

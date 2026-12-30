@@ -114,6 +114,41 @@ impl Outline {
             .take(self.parents.len())
     }
 
+    /// The groups around a visible row, outermost first and its own included, and how many of
+    /// them end with it.
+    pub(super) fn trays(&self, song: &Song, track: &Track) -> (Vec<usize>, usize) {
+        let chain = |index: usize| {
+            let own = (song.tracks[index].kind == "Group").then_some(index);
+            let mut groups: Vec<_> = own.into_iter().chain(self.ancestors(index)).collect();
+            groups.reverse();
+            groups
+        };
+        let groups = chain(track.number - 1);
+        let next = self.position(track) + 1;
+        let shared = if next < self.regular_count {
+            let next = chain(self.rows[next]);
+            groups.iter().zip(&next).take_while(|(a, b)| a == b).count()
+        } else {
+            0
+        };
+        let closing = groups.len() - shared;
+        (groups, closing)
+    }
+
+    /// The tracks in a group, those of its nested groups included but not the groups themselves.
+    pub(super) fn tracks_inside(&self, song: &Song, group: &Track) -> usize {
+        song.tracks
+            .iter()
+            .enumerate()
+            .filter(|(index, track)| {
+                track.kind != "Group"
+                    && self
+                        .ancestors(*index)
+                        .any(|owner| owner == group.number - 1)
+            })
+            .count()
+    }
+
     // Group membership is separate from the track's explicit Main output.
     fn move_to(
         &self,
