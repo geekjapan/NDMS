@@ -324,16 +324,19 @@ impl Editor {
             return self
                 .pattern
                 .preview(stamp)
-                .map(|(edit, commands)| (edit.wrapping_mul(3).wrapping_add(2), commands));
+                .map(|(edit, commands)| (edit.wrapping_mul(4).wrapping_add(2), commands));
+        }
+        if let Some((edit, commands)) = self.pitch_expression.lilt.preview(stamp) {
+            return Some((edit.wrapping_mul(4).wrapping_add(3), commands));
         }
         self.multi_clip.preview(stamp).map_or_else(
             || {
                 self.tools
                     .generate
                     .audition(stamp)
-                    .map(|(edit, commands)| (edit.wrapping_mul(3), commands))
+                    .map(|(edit, commands)| (edit.wrapping_mul(4), commands))
             },
-            |(edit, commands)| Some((edit.wrapping_mul(3).wrapping_add(1), commands)),
+            |(edit, commands)| Some((edit.wrapping_mul(4).wrapping_add(1), commands)),
         )
     }
 
@@ -1081,7 +1084,6 @@ impl Editor {
                     self.lanes.cancel_gestures();
                 }
                 if midi
-                    && !session_slot
                     && self.page == Page::Clip
                     && self.controller_lanes.roll_open
                     && ui
@@ -1225,11 +1227,13 @@ impl Editor {
         }
         if self.page == Page::Clip && midi && previous_track_mode == self.clip_panel.track_mode {
             let accept = commands.is_empty() && self.drag.is_none() && !self.tools.active();
-            if let Some(edits) =
-                self.pitch_expression
-                    .lilt
-                    .poll(target, &self.selected_notes, accept)
-            {
+            if let Some(edits) = self.pitch_expression.lilt.poll(
+                ui.ctx(),
+                clips.as_ref(),
+                target,
+                &self.selected_notes,
+                accept,
+            ) {
                 commands.extend(edits);
             }
         } else {
@@ -2962,10 +2966,16 @@ impl Editor {
     fn note_properties(&mut self, ui: &mut Ui, clips: &ClipSet<'_>, out: &mut Vec<Command>) {
         let members = self.selected_roll_notes(clips, self.note);
         let Some(primary) = members.first() else {
+            let mut opened_cc = None;
             ui.add_enabled_ui(!self.dragging_notes() && !self.tools.active(), |ui| {
-                self.pitch_expression
+                opened_cc = self
+                    .pitch_expression
                     .show(ui, clips, &self.selected_notes, out);
             });
+            if let Some(cc) = opened_cc {
+                self.lanes.roll_expression = false;
+                self.controller_lanes.show_controller(cc);
+            }
             return;
         };
         let note = primary.id;
@@ -3095,10 +3105,16 @@ impl Editor {
                 if ui.available_size_before_wrap().x < ui.spacing().combo_width {
                     ui.end_row();
                 }
+                let mut opened_cc = None;
                 ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
-                    self.pitch_expression
+                    opened_cc = self
+                        .pitch_expression
                         .show(ui, clips, &self.selected_notes, out);
                 });
+                if let Some(cc) = opened_cc {
+                    self.lanes.roll_expression = false;
+                    self.controller_lanes.show_controller(cc);
+                }
             })
         });
     }

@@ -1891,6 +1891,8 @@ impl Language {
             "Unavailable MIDI input" => "利用できない MIDI 入力",
             "Selected MIDI input" => "選択済みの MIDI 入力",
             "No MIDI inputs found." => "MIDI 入力が見つかりません。",
+            "Play new MIDI inputs automatically" => "新しい MIDI 入力を自動で使う",
+            "Switch an input off to stop listening to it." => "使わない入力はオフにしてください。",
             "Not connected ({limit} MIDI input limit)" => "未接続（MIDI 入力の上限は {limit} 台）",
             "Connected" => "接続済み",
             "Reserved by MIDI controller" => "MIDI コントローラーが使用中",
@@ -1983,8 +1985,12 @@ impl Language {
             "Audio input" => "オーディオ入力",
             "Refresh input devices" => "入力デバイスを更新",
             "Select a device" => "デバイスを選択",
+            "System default" => "システムの既定",
             "Select an audio input device to configure its channels." => {
                 "チャンネルを設定するオーディオ入力デバイスを選択してください。"
+            }
+            "Select or refresh an audio input device to configure its channels." => {
+                "チャンネルを設定するには、オーディオ入力デバイスを選択するか更新してください。"
             }
             "Finish recording before changing input setup." => {
                 "入力設定を変更する前に録音を終了してください。"
@@ -2079,6 +2085,19 @@ impl Language {
             "None" => "なし",
             "Clear input" => "入力を解除",
             "Selected device unavailable" => "選択したデバイスは利用できません",
+            "Depth (cents)" => "深さ (セント)",
+            "Depth (%)" => "深さ (%)",
+            "MIDI CC" => "MIDI コントローラー",
+            "Generate vibrato" => "ビブラートを生成",
+            "Use −1 for per-note pitch. Choose a CC for an instrument that responds to a vibrato depth controller." => {
+                "ノートごとのピッチには −1 を使います。ビブラート深さ CC に対応する音源には CC を選んでください。"
+            }
+            "Choose an unused continuous CC and non-overlapping notes in the active clip." => {
+                "現在のクリップ内で重なっていないノートと、未使用の連続 CC を選んでください。"
+            }
+            "No eligible notes. Select a sustained, editable note with no existing bend." => {
+                "対象のノートがありません。十分な長さがあり編集可能なノートを選んでください。"
+            }
             "Move project to Trash?" => "プロジェクトをゴミ箱に移動しますか？",
             "You can restore the project from Project Trash in the Projects tab." => {
                 "プロジェクトタブのプロジェクトのゴミ箱から復元できます。"
@@ -2856,6 +2875,16 @@ pub struct Preferences {
     performance_midi_inputs: BTreeSet<i32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     performance_midi_input_priority: Vec<i32>,
+    // As in Nota (io/AudioSessionManager.cpp:499-502), only the inputs that were switched off are
+    // remembered, and every other one plays. Settings from before this rule lack the second field.
+    // They keep the inputs that were chosen, and no others.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    disabled_midi_inputs: BTreeSet<i32>,
+    #[serde(default)]
+    play_new_midi_inputs: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) synthetic_midi: bool,
     // Live inventory is shared with the draft and never restored from saved preferences.
     #[serde(skip)]
     midi_inventory: Option<Arc<MidiSnapshot>>,
@@ -2932,6 +2961,10 @@ impl Default for Preferences {
             midi_mpe: Default::default(),
             performance_midi_inputs: BTreeSet::new(),
             performance_midi_input_priority: Vec::new(),
+            disabled_midi_inputs: BTreeSet::new(),
+            play_new_midi_inputs: true,
+            #[cfg(test)]
+            synthetic_midi: false,
             midi_inventory: None,
             audio_input_setups: BTreeMap::new(),
             #[cfg(test)]
@@ -2993,8 +3026,43 @@ impl Preferences {
         self.translations.translation(self.language)
     }
 
+    /// The inputs that are switched on. The first ones connect when there are too many.
     pub(crate) fn selected_midi_ports(&self) -> impl Iterator<Item = i32> + '_ {
-        self.performance_midi_input_priority.iter().copied()
+        let listed = self
+            .plays_new_midi_inputs()
+            .then(|| self.listed_midi_inputs())
+            .into_iter()
+            .flatten()
+            .filter(|id| {
+                !self.disabled_midi_inputs.contains(id)
+                    && !self.performance_midi_inputs.contains(id)
+            });
+        let chosen = self.performance_midi_input_priority.iter().copied();
+        chosen.chain(listed)
+    }
+
+    fn listed_midi_inputs(&self) -> impl Iterator<Item = i32> + '_ {
+        let ports = self.midi_devices().map_or(&[][..], |list| &list.inputs);
+        let listed = ports.iter().map(|port| port.id);
+        listed.filter(|&id| self.midi_input(id).is_some())
+    }
+
+    fn plays_new_midi_inputs(&self) -> bool {
+        #[cfg(test)]
+        let allowed = self.synthetic_midi;
+        #[cfg(not(test))]
+        let allowed = !crate::midi_inputs::no_devices();
+        self.play_new_midi_inputs && allowed
+    }
+
+    /// Choose whether an input plays from the moment it is connected. The listed ones stay as they are.
+    fn set_play_new_midi_inputs(&mut self, on: bool) {
+        let listed: Vec<_> = self.listed_midi_inputs().collect();
+        let selected: BTreeSet<_> = self.selected_midi_ports().collect();
+        self.play_new_midi_inputs = on;
+        for id in listed {
+            self.set_performance_midi_input(id, selected.contains(&id));
+        }
     }
 
     pub(crate) fn midi_devices(&self) -> Option<&ndms_io::MidiInventory> {
@@ -3021,10 +3089,17 @@ impl Preferences {
 
     pub(crate) fn set_performance_midi_input(&mut self, id: i32, enabled: bool) {
         if enabled {
-            if self.performance_midi_inputs.insert(id) {
+            self.disabled_midi_inputs.remove(&id);
+            let plays_anyway = self.plays_new_midi_inputs() && self.midi_input(id).is_some();
+            if !plays_anyway && self.performance_midi_inputs.insert(id) {
                 self.performance_midi_input_priority.push(id);
             }
-        } else if self.performance_midi_inputs.remove(&id) {
+            return;
+        }
+        if self.play_new_midi_inputs {
+            self.disabled_midi_inputs.insert(id);
+        }
+        if self.performance_midi_inputs.remove(&id) {
             self.performance_midi_input_priority
                 .retain(|&selected| selected != id);
         }
@@ -3984,7 +4059,7 @@ fn midi_input_choices(
         .filter(|id| draft.midi_input(*id).is_none())
         .collect();
     let mut choose = |ui: &mut egui::Ui, id, label: &str, available| {
-        let mut selected = draft.performance_midi_inputs.contains(&id);
+        let mut selected = draft.selected_midi_ports().any(|selected| selected == id);
         let over_limit =
             available && selected && !draft.approved_midi_ports().any(|approved| approved == id);
         let label = if selected && available {
@@ -4029,6 +4104,11 @@ fn midi_input_choices(
             ui.push_id(port.id, |ui| choose(ui, port.id, &name, true));
         }
     }
+    let mut play_new = draft.play_new_midi_inputs;
+    if settings_switch(ui, &mut play_new, tr("Play new MIDI inputs automatically")).changed() {
+        draft.set_play_new_midi_inputs(play_new);
+    }
+    ui.small(tr("Switch an input off to stop listening to it."));
     refresh
 }
 
@@ -4066,13 +4146,14 @@ impl Settings {
     }
 
     pub(crate) fn poll_midi_inventory(&mut self, ctx: &Context, sharing: bool) {
-        if !sharing
-            && self.current.performance_midi_inputs.is_empty()
-            && !(self.is_open() && self.page == Page::Midi)
-        {
+        let used = sharing
+            || self.current.selected_midi_ports().next().is_some()
+            || self.is_open() && self.page == Page::Midi;
+        if !used && !self.current.plays_new_midi_inputs() {
             return;
         }
-        let interval = std::time::Duration::from_secs(1);
+        // Without an input to follow, only a new keyboard matters.
+        let interval = std::time::Duration::from_secs(if used { 1 } else { 2 });
         if self
             .midi_refreshed
             .is_none_or(|last| last.elapsed() >= interval)
@@ -5637,6 +5718,159 @@ mod tests {
         );
         let prefs = Preferences::load(Some(&incomplete));
         assert_eq!(prefs.approved_midi_ports().collect::<Vec<_>>(), [8, -2]);
+    }
+
+    fn keyboards(ids: impl IntoIterator<Item = i32>) -> Result<ndms_io::MidiInventory, String> {
+        let port = |id| ndms_io::MidiPortInfo {
+            id,
+            name: format!("Keyboard {id}"),
+        };
+        Ok(ndms_io::MidiInventory {
+            backend: Some("synthetic"),
+            inputs: ids.into_iter().map(port).collect(),
+            outputs: Vec::new(),
+            error: None,
+        })
+    }
+
+    /// Settings read from `storage` on a machine that lists these keyboards.
+    fn with_keyboards(storage: &Store, ids: impl IntoIterator<Item = i32>) -> Settings {
+        let mut settings = Settings {
+            current: Preferences::load(Some(storage)),
+            ..Default::default()
+        };
+        settings.current.synthetic_midi = true;
+        settings.set_midi_inventory(keyboards(ids));
+        settings
+    }
+
+    fn active(preferences: &Preferences) -> Vec<i32> {
+        preferences.approved_midi_ports().collect()
+    }
+
+    /// io/AudioSessionManager.cpp:489-502 remembers only the inputs that were switched off, and
+    /// io/midi/MidiTypes.h:12 connects the first 16 of the others.
+    #[test]
+    fn f0691_f2070_every_input_plays_until_it_is_switched_off() {
+        let mut storage = Store(String::new());
+        let mut settings = with_keyboards(&storage, [1, 2, 3]);
+        assert_eq!(active(&settings.current), [1, 2, 3]);
+        assert_eq!(
+            settings.selected_midi_sources(),
+            [(1, true), (2, true), (3, true)]
+        );
+
+        settings.current.set_performance_midi_input(2, false);
+        settings.current.set_performance_midi_input(3, false);
+        settings.current.set_performance_midi_input(3, true);
+        assert_eq!(active(&settings.current), [1, 3]);
+        eframe::set_value(&mut storage, "preferences", &settings.current);
+        let saved = Preferences::load(Some(&storage));
+        assert_eq!(saved.disabled_midi_inputs, BTreeSet::from([2]));
+        assert!(saved.performance_midi_inputs.is_empty());
+
+        // A new keyboard plays, one that was switched off stays off, and one that left is gone.
+        let mut settings = with_keyboards(&storage, [2, 3, 4]);
+        assert_eq!(active(&settings.current), [3, 4]);
+        assert_eq!(settings.current.selected_midi_ports().count(), 2);
+        settings.set_midi_inventory(keyboards(1..=18));
+        let first = (1..=17).filter(|&id| id != 2).collect::<Vec<_>>();
+        assert_eq!(active(&settings.current), first);
+        assert!(settings.current.midi_input_limit_warning().is_some());
+        settings.set_midi_inventory(Err("Offline".into()));
+        assert!(active(&settings.current).is_empty());
+    }
+
+    #[test]
+    fn f2070_settings_from_before_keep_exactly_the_chosen_inputs() {
+        for (saved, chosen) in [
+            ("(classic:true)", vec![]),
+            ("(performance_midi_inputs:[2])", vec![2]),
+            (
+                "(performance_midi_inputs:[1,3],performance_midi_input_priority:[3,1])",
+                vec![3, 1],
+            ),
+        ] {
+            let mut storage = Store(saved.into());
+            for _ in 0..2 {
+                let settings = with_keyboards(&storage, [1, 2, 3, 4]);
+                assert_eq!(active(&settings.current), chosen, "{saved}");
+                eframe::set_value(&mut storage, "preferences", &settings.current);
+            }
+
+            // The switch changes what happens to the next keyboard, and no listed one.
+            let mut settings = with_keyboards(&storage, [1, 2, 3, 4]);
+            settings.current.set_play_new_midi_inputs(true);
+            assert_eq!(active(&settings.current), chosen, "{saved}");
+            eframe::set_value(&mut storage, "preferences", &settings.current);
+            let mut settings = with_keyboards(&storage, [1, 2, 3, 4, 5]);
+            let mut with_new = chosen.clone();
+            with_new.push(5);
+            assert_eq!(active(&settings.current), with_new, "{saved}");
+
+            settings.current.set_play_new_midi_inputs(false);
+            assert_eq!(active(&settings.current), with_new, "{saved}");
+            settings.set_midi_inventory(keyboards(1..=6));
+            assert_eq!(active(&settings.current), with_new, "{saved}");
+        }
+    }
+
+    #[test]
+    fn f2070_the_midi_page_switches_a_playing_input_off() {
+        use egui::{Event, RawInput, accesskit};
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let mut settings = with_keyboards(&Store(String::new()), [1, 2]);
+        settings.current.language = Language::English;
+        settings.open();
+        settings.open_midi();
+        let frame = |settings: &mut Settings, events| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 1000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                settings.show(ctx, true, &[], &[], None, |_, _, _| ())
+            })
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+        };
+        let click = |settings: &mut Settings, label| {
+            frame(settings, vec![]);
+            let nodes = frame(settings, vec![]);
+            let (target, _) = nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some(label) && node.supports_action(accesskit::Action::Click)
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            let press = Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: *target,
+                data: None,
+            });
+            frame(settings, vec![press]);
+        };
+        click(&mut settings, "Keyboard 2 · Waiting for connection");
+        assert_eq!(active(&settings.current), [1, 2]);
+        click(&mut settings, "Apply");
+        assert_eq!(active(&settings.current), [1]);
+
+        settings.open();
+        settings.open_midi();
+        click(&mut settings, "Keyboard 2");
+        click(&mut settings, "Play new MIDI inputs automatically");
+        click(&mut settings, "Apply");
+        assert_eq!(active(&settings.current), [1, 2]);
+        settings.set_midi_inventory(keyboards(1..=3));
+        assert_eq!(active(&settings.current), [1, 2]);
     }
 
     #[test]

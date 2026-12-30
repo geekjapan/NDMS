@@ -54,6 +54,14 @@ impl Preferences {
             true
         });
     }
+
+    /// Ensure `cc` is listed in the controller lanes and show the lanes area below the roll.
+    pub(in crate::editor) fn show_controller(&mut self, cc: u16) {
+        if valid(cc) && !self.controllers.contains(&cc) {
+            self.controllers.push(cc);
+        }
+        self.roll_open = true;
+    }
 }
 
 #[derive(Clone, Copy)]
