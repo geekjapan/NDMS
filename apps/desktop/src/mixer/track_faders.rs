@@ -269,6 +269,10 @@ pub(super) fn slider(
     )
     .or(takeover)
     {
+        if preview.is_some() {
+            let command = target.command(track.id, start);
+            crate::record::parameters::caught(ui.ctx(), stamp, command);
+        }
         input.commands.push(target.command(track.id, value));
     }
 }
@@ -471,6 +475,10 @@ pub(super) fn compact_gain(
     )
     .or(takeover)
     {
+        if preview.is_some() {
+            let command = target.command(track.id, start);
+            crate::record::parameters::caught(ui.ctx(), stamp, command);
+        }
         input.commands.push(target.command(track.id, value));
     }
 }

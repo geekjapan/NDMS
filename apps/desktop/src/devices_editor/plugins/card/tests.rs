@@ -755,3 +755,104 @@ fn f1028_pressing_a_plugin_knob_or_number_takes_over_its_lane() {
         );
     }
 }
+
+#[test]
+fn f1028_unmoved_press_on_a_plugin_control_records_a_lane() {
+    for with_existing_lane in [true, false] {
+        let (session, device, mut card) = touchable(false);
+        let mut manifest = session.document().manifest().clone();
+        manifest["tracks"][0]["devices"][0]["bypassed"] = serde_json::json!(false);
+        if !with_existing_lane {
+            manifest["tracks"][0]["automation"] = serde_json::json!([]);
+        }
+        let document = session.document().with_manifest(manifest).unwrap();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = crate::Desktop::empty(None, vec![]);
+        app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+        let device = {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let track = session.track_id(0).unwrap();
+            hosted::Device {
+                generation: session.stamp().generation,
+                track,
+                id: session.device_id(track, DeviceKind::Audio, 0).unwrap(),
+                ..device
+            }
+        };
+        let (request, _) = mpsc::sync_channel(64);
+        let mut view = ViewState::default();
+        let mut time = 0.;
+        let mut frame = |app: &mut crate::Desktop, events| {
+            time += 0.4;
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 500.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let session = &app.workspace.as_ref().unwrap().session;
+                    CentralPanel::default().show(ctx, |ui| {
+                        card.show(ui, &mut view, &request, None, Some((session, device)));
+                    });
+                },
+            );
+            app.record_parameter_drags(&ctx);
+            app.finish_parameter_pointer(&ctx);
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let tree = frame(&mut app, vec![]);
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some("Reset Band to default")
+                    && node.role() != egui::accesskit::Role::SpinButton
+            })
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let at = egui::pos2(
+            (bounds.x0 + bounds.x1) as f32 * 0.5,
+            (bounds.y0 + bounds.y1) as f32 * 0.5,
+        );
+        let primary = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        app.dispatch(crate::Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 2.0;
+        frame(&mut app, vec![Event::PointerMoved(at), primary(at, true)]);
+        app.playback.beat = 3.0;
+        frame(&mut app, vec![]);
+        app.playback.beat = 4.0;
+        frame(&mut app, vec![primary(at, false)]);
+
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!session.has_automation_overrides());
+        let lanes = session.document().manifest()["tracks"][0]["automation"]
+            .as_array()
+            .unwrap();
+        let lane = lanes
+            .iter()
+            .find(|lane| lane["target"] == 3 && lane["deviceIndex"] == 0)
+            .expect("hosted parameter lane must be recorded");
+        let expected = if with_existing_lane { 0.3 } else { 0.7 };
+        for beat in [2.0, 3.0, 4.0] {
+            let value = f64::from(ndms_engine::automation_value_at(lane, beat).unwrap());
+            assert!(
+                (value - expected).abs() < 1e-5,
+                "existing={with_existing_lane} beat={beat}: got {value}, expected {expected}"
+            );
+        }
+    }
+}

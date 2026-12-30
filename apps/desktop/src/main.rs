@@ -2316,6 +2316,13 @@ impl Desktop {
             self.device_editor
                 .begin_transfer(&workspace.session, commands)
         });
+        let caught = match (&self.workspace, manual) {
+            (Some(workspace), true) => {
+                let stamp = stamp.unwrap_or_else(|| workspace.session.stamp());
+                self.caught_curves(ctx, stamp, commands)
+            }
+            _ => Vec::new(),
+        };
         self.edit(ctx, |session| {
             let previous = destination.map(|_| {
                 session
@@ -2324,7 +2331,7 @@ impl Desktop {
             });
             let stamp = stamp.unwrap_or_else(|| session.stamp());
             let result = if manual {
-                session.apply_manual(stamp, commands)
+                session.apply_manual_from(stamp, &caught, commands)
             } else {
                 session.apply(stamp, commands)
             };

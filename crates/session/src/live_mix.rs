@@ -360,7 +360,7 @@ impl LiveMix {
     // owns its previous value. Defer manifest copies until the snapshot is needed.
     fn carry<'a>(self, before: &Snapshot, entries: impl Iterator<Item = &'a mut History>) {
         for entry in entries {
-            if let History::Snapshot(snapshot, mix) = entry {
+            if let History::Snapshot(snapshot, mix, _) = entry {
                 if mix.contains(&self) || !self.unchanged(before, snapshot) {
                     break;
                 }

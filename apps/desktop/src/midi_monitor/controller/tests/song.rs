@@ -602,7 +602,14 @@ fn custom_song_learn_validates_the_program_again_after_reopen() {
             }],
         )
         .unwrap();
-    assert!(poll(&mut c, session, &[[0xb1, 36, 127]]).is_empty());
+    // Nota CustomDeviceBody.cs:46 binds MIDI Learn to the parameter slot, so editing the
+    // script keeps the slot mapped (dispatch still requires approval).
+    let edited = poll(&mut c, session, &[[0xb1, 36, 127]]);
+    assert_eq!(edited.len(), 1);
+    let before_edited = session.stamp();
+    app.dispatch(crate::Action::ControllerCommands(edited), &ctx);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    assert_eq!(session.stamp(), before_edited);
     session.undo(session.stamp()).unwrap();
     assert_eq!(poll(&mut c, session, &[[0xb1, 36, 127]]).len(), 1);
 }

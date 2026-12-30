@@ -399,7 +399,28 @@ pub(super) fn show(
                 && let Some(drag) = gesture.take_if(|drag| drag.track == track)
                 && !response.double_clicked_by(PointerButton::Primary)
             {
-                drag.current.write(drag.held(), track, input);
+                let [pan, volume] = drag.held();
+                if pan {
+                    crate::record::parameters::caught(
+                        ui.ctx(),
+                        stamp,
+                        Command::SetPan {
+                            track,
+                            value: drag.from.pan,
+                        },
+                    );
+                }
+                if volume {
+                    crate::record::parameters::caught(
+                        ui.ctx(),
+                        stamp,
+                        Command::SetVolume {
+                            track,
+                            value: drag.from.volume,
+                        },
+                    );
+                }
+                drag.current.write([pan, volume], track, input);
             }
             response.context_menu(|ui| {
                 if ui.button("Type value…").clicked() {
