@@ -473,7 +473,10 @@ fn set_sample_root(
 }
 
 /// Add an audio effect at the end of the Master chain.
-fn append_master(edit: &mut Candidate<'_>, row: Value) -> Result<Location, SessionError> {
+pub(crate) fn append_master(
+    edit: &mut Candidate<'_>,
+    row: Value,
+) -> Result<Location, SessionError> {
     let master = object(&mut edit.manifest, "project")?
         .entry("master")
         .or_insert_with(|| json!({}));
@@ -814,7 +817,7 @@ pub(crate) fn insert(
     Ok(())
 }
 
-fn effect_row(kind: DeviceKind, builtin_kind: i32) -> Result<Value, SessionError> {
+pub(crate) fn effect_row(kind: DeviceKind, builtin_kind: i32) -> Result<Value, SessionError> {
     let params = defaults(kind, builtin_kind)
         .ok_or(SessionError::InvalidEdit("effect kind is unavailable"))?;
     let key = if kind == DeviceKind::Audio {

@@ -185,7 +185,7 @@ fn f2402_custom_card_writes_saved_device_packages_that_import_as_untrusted_draft
 }
 
 #[test]
-fn f2402_device_export_refuses_stale_missing_mismatched_and_occupied_inputs() {
+fn f2402_device_export_refuses_stale_mismatched_and_occupied_inputs() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let project_path = root.join("Invalid.nota");
@@ -280,10 +280,20 @@ fn f2402_device_export_refuses_stale_missing_mismatched_and_occupied_inputs() {
     let wav = mono_wav();
     let fingerprint = ProgramDigest::of(&wav).to_string();
     let sample = project_path.join(format!("custom/samples/{fingerprint}.wav"));
+    // The file names a WAV that the project has lost, and leaves it out (DeviceLibrary.cs:99-107).
+    let partial = |name: &str| {
+        let path = root.join(name);
+        library
+            .export_device(&session, stamp, instrument, None, &Destination::new(&path))
+            .unwrap();
+        let package: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(package["samples"][0], fingerprint.as_str());
+        assert!(package["sampleData"].get(&fingerprint).is_none());
+    };
     fs::remove_file(&sample).unwrap();
-    failure(&session, instrument, stamp, &destination);
+    partial("Missing.notadevice");
     fs::write(&sample, b"mismatched").unwrap();
-    assert!(failure(&session, instrument, stamp, &destination).contains("WAV fingerprint"));
+    partial("Mismatched.notadevice");
     fs::write(&sample, &wav).unwrap();
     let mut external = session.document().manifest().clone();
     let external_sample = root.join("External.wav");

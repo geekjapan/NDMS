@@ -272,37 +272,31 @@ pub(super) fn samples(
     Ok(result)
 }
 
+/// A WAV that is missing or damaged gives `None`. The device file then names the sample
+/// without its audio, as in Nota (DeviceLibrary.cs:99-107). A path that leaves the project
+/// is still an error.
 pub(super) fn package_sample(
     document: &ProjectDocument,
     fingerprint: [u8; 32],
     remaining: &mut usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Option<Vec<u8>>, String> {
     let digest = ProgramDigest::from_bytes(fingerprint);
-    let expected = format!("custom/samples/{digest}.wav");
-    let reference = reference(document, "samples", &digest.to_string(), &expected)?
-        .ok_or_else(|| format!("Missing embedded custom asset {expected}."))?;
-    let path = document
-        .resolve_bundle_file(reference)
-        .map_err(|error| error.to_string())?;
-    if std::fs::metadata(&path).is_ok_and(|file| file.len() > (*remaining + WAV_HEADER) as u64) {
+    let Some((file, size)) = open_sample(document, digest)? else {
+        return Ok(None);
+    };
+    let limit = *remaining + WAV_HEADER;
+    if size > limit {
         return Err(format!(
             "The samples exceed {} MiB, which is the limit of a device file. Shorten a sample or remove one.",
             PACKAGE_SAMPLE_BYTES >> 20
         ));
     }
-    let wav = asset(document, reference, *remaining + WAV_HEADER)?;
-    if ProgramDigest::of(&wav) != digest {
-        return Err(format!(
-            "{reference}: WAV fingerprint does not match the saved sample."
-        ));
+    let wav = read_bounded(file, "sample", limit)
+        .ok()
+        .filter(|wav| ProgramDigest::of(wav) == digest && valid_package_sample(wav));
+    if let Some(wav) = &wav {
+        *remaining -= wav.len() - WAV_HEADER;
     }
-    if !valid_package_sample(&wav) {
-        return Err(format!(
-            "{reference}: expected finite mono 32-bit float WAV, 8–384 kHz, at most {} seconds.",
-            ndms_custom::MAX_SAMPLE_SECONDS
-        ));
-    }
-    *remaining -= wav.len() - WAV_HEADER;
     Ok(wav)
 }
 

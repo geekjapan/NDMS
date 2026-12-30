@@ -2048,6 +2048,11 @@ impl Desktop {
             ctx.request_repaint();
             return;
         }
+        if let Some(added) = plan.added {
+            self.playback
+                .custom_approvals()
+                .expect_added(&workspace.session, [added]);
+        }
         if !self.edit_device_commands(ctx, Some(plan.stamp), &plan.commands, true) {
             return;
         }
@@ -2103,12 +2108,13 @@ impl Desktop {
         &mut self,
         commands: &'a [Command],
     ) -> std::borrow::Cow<'a, [Command]> {
-        let (commands, tracks) = custom_devices::starter::fill(commands);
-        if !tracks.is_empty()
+        let (commands, added) = custom_devices::starter::fill(commands);
+        if !added.is_empty()
             && let Some(workspace) = &self.workspace
         {
             self.playback
-                .expect_custom_starters(&workspace.session, tracks);
+                .custom_approvals()
+                .expect_added(&workspace.session, added);
         }
         commands
     }
@@ -2175,7 +2181,7 @@ impl Desktop {
             }
             result
         });
-        self.playback.forget_expected_custom_starters();
+        self.playback.custom_approvals().forget_expected();
         if accepted
             && manual
             && let Some(workspace) = &self.workspace
@@ -3308,7 +3314,7 @@ impl Desktop {
             let preview = session
                 .preview(stamp, std::slice::from_ref(&clear))
                 .map_err(|error| error.to_string())?;
-            self.playback.cover_own_custom_edit(
+            self.playback.custom_approvals().cover_own_edit(
                 session,
                 device.id,
                 preview.document(),
@@ -3343,6 +3349,14 @@ impl Desktop {
         {
             let used = matches!(intent, Card::UseSaved);
             let renames = matches!(intent, Card::SaveAs(_));
+            let approvals = self.playback.custom_approvals();
+            let mut approved = matches!(intent, Card::Save)
+                .then(|| approvals.approved_program(session, device.into()))
+                .flatten();
+            let known = expected
+                .as_deref()
+                .filter(|_| used)
+                .and_then(|entry| self.browser.saved_devices.known(entry));
             let preview = self.browser.saved_devices.apply_card(
                 session,
                 stamp,
@@ -3354,12 +3368,16 @@ impl Desktop {
             let library = self.browser.saved_devices.card(&review)?;
             if let Some(preview) = preview {
                 if renames {
-                    self.playback.cover_own_custom_edit(
+                    approved = approvals.cover_own_edit(
                         session,
                         device.id,
                         preview.document(),
                         custom_devices::OwnEdit::Rename,
                     );
+                }
+                if let Some(known) = known {
+                    let place = custom_devices::added::Place::Existing(device.id);
+                    approvals.expect_added(session, [(place, known)]);
                 }
                 let mut accepted = false;
                 self.edit(ctx, |session| {
@@ -3367,6 +3385,7 @@ impl Desktop {
                     accepted = result.is_ok();
                     result
                 });
+                self.playback.custom_approvals().forget_expected();
                 if !accepted {
                     return Err(if used {
                         "Could not use the saved device version in this project."
@@ -3376,6 +3395,10 @@ impl Desktop {
                     .into());
                 }
             }
+            // The user can add this copy without another review until the app closes.
+            if let Some(program) = approved {
+                self.browser.saved_devices.trust_saved(program);
+            }
             return Ok(Some(if used {
                 Notice::LibraryUsed(device)
             } else {
@@ -3384,7 +3407,16 @@ impl Desktop {
         }
         let inspect_library =
             matches!(action, Action::Inspect { .. }) && self.browser.saved_devices.available();
+        let revoked = if let Action::Revoke { device, .. } = &action {
+            let approvals = self.playback.custom_approvals();
+            approvals.approved_program(session, *device)
+        } else {
+            None
+        };
         let mut notice = self.playback.apply_custom_action(session, action)?;
+        if let Some(program) = revoked {
+            self.browser.saved_devices.distrust(|own| own == program);
+        }
         if inspect_library
             && let Some(Notice::Inspected {
                 review, library, ..
@@ -3546,6 +3578,7 @@ impl Desktop {
                 }
             }
             Action::ForgetCustomApprovals => {
+                self.browser.saved_devices.distrust(|_| true);
                 let session = self.workspace.as_ref().map(|workspace| &workspace.session);
                 if self.playback.forget_custom_approvals(session) {
                     self.cancel_freeze();

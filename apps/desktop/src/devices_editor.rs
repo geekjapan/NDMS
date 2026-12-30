@@ -1143,30 +1143,6 @@ impl DeviceEditor {
                                 Some(stage),
                                 None,
                             );
-                            // A Custom effect reaches the Master through its approval window.
-                            if !master
-                                && ui.is_enabled()
-                                && stage_label
-                                    .dnd_hover_payload::<crate::custom_devices::library::Drag>()
-                                    .is_some_and(|drag| drag.entry.stage() == stage)
-                            {
-                                ui.painter().rect_stroke(
-                                    stage_label.rect.expand(2.0),
-                                    2.0,
-                                    ui.visuals().selection.stroke,
-                                    egui::StrokeKind::Outside,
-                                );
-                                if let Some(drag) = stage_label
-                                    .dnd_release_payload::<crate::custom_devices::library::Drag>()
-                                {
-                                    match (*drag).clone().insert(session, track) {
-                                        Ok(command) => commands.push(command),
-                                        Err(error) => {
-                                            ui.label(RichText::new(error).color(WARNING));
-                                        }
-                                    }
-                                }
-                            }
                             let label = match stage {
                                 DeviceKind::Instrument => {
                                     if let Some(index) = session.track_index(track) {
@@ -1182,16 +1158,7 @@ impl DeviceEditor {
                             let choices = available_devices(stage)
                                 .into_iter()
                                 .filter(|(kind, _)| !master || *kind != 28);
-                            if let Some(builtin_kind) = device_picker(ui, label, choices, |ui| {
-                                if stage == DeviceKind::Audio
-                                    && ui.button("Search in the Browser…").clicked()
-                                {
-                                    ui.data_mut(|data| {
-                                        data.insert_temp(SEARCH_EFFECTS.into(), true)
-                                    });
-                                    ui.close();
-                                }
-                            }) {
+                            if let Some(builtin_kind) = device_picker(ui, label, choices) {
                                 commands.push(if master {
                                     Command::AppendMasterBuiltinEffect {
                                         kind: builtin_kind,
@@ -2470,17 +2437,6 @@ enum InstrumentMenu {
     Swap,
 }
 
-pub(crate) fn can_insert_custom_instrument(
-    session: &ProjectSession,
-    track: TrackId,
-    index: usize,
-) -> bool {
-    matches!(
-        instrument_menu(session, track, index),
-        Some(InstrumentMenu::Insert | InstrumentMenu::Choose { custom: true })
-    )
-}
-
 fn instrument_menu(
     session: &ProjectSession,
     track: TrackId,
@@ -2776,23 +2732,13 @@ pub(crate) fn available_devices(stage: DeviceKind) -> Vec<(i32, &'static str)> {
     available
 }
 
-const SEARCH_EFFECTS: &str = "search-effects-in-browser";
-
-/// Whether the "Add audio effect" menu asked for the Browser's search.
-pub(crate) fn take_effect_search(ctx: &egui::Context) -> bool {
-    ctx.data_mut(|data| data.remove_temp(SEARCH_EFFECTS.into()))
-        .unwrap_or_default()
-}
-
 fn device_picker(
     ui: &mut Ui,
     label: &str,
     devices: impl IntoIterator<Item = (i32, &'static str)>,
-    first: impl FnOnce(&mut Ui),
 ) -> Option<i32> {
     let mut selected = None;
     ui.menu_button(label, |ui| {
-        first(ui);
         ScrollArea::vertical().max_height(270.0).show(ui, |ui| {
             for (kind, slug) in devices {
                 if ui.button(device_name(slug)).clicked() {

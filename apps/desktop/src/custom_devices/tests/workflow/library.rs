@@ -4,19 +4,44 @@ use std::fs;
 
 use ndms_custom::Kind;
 use ndms_project::ProjectDocument;
-use ndms_session::{Command, ProjectSession, TrackKind};
+use ndms_session::{Command, ProjectSession, TrackId, TrackKind};
 
+use crate::browser::device_drop::{Request, Source, Target};
 use crate::custom_devices::{
-    Review,
+    self, Review,
     bundle::PACKAGE_SAMPLE_BYTES,
     export::Destination,
-    library::{Card, Library},
+    library::{Card, Entry, Library},
 };
 
 use super::{DeviceKind, Editor, ProgramDigest, device, mono_wav, project};
 
 const FIRST: &str = "export default device({name:'Fixture',process(l,r){return [l,r];}});";
 const SECOND: &str = "/* name:'unrelated' */ export default device({ 'name': ('Fixture'), process(l,r){return [r,l];}});";
+
+/// What a drop of a saved device, or a double-click on it, asks for.
+fn request(library: &Library, session: &ProjectSession, target: Target, entry: &Entry) -> Request {
+    let ctx = eframe::egui::Context::default();
+    let drag = library.drag(entry, session.stamp()).unwrap();
+    Source::Saved(drag).queue(&ctx, session.stamp(), target);
+    Request::take(&ctx).unwrap()
+}
+
+/// The commands that add a saved device to `track`, or to a new track.
+fn add(
+    library: &Library,
+    session: &ProjectSession,
+    track: Option<TrackId>,
+    entry: &Entry,
+) -> Result<Vec<Command>, String> {
+    let new = Target::NewTrack {
+        beat: 0.0,
+        after: None,
+    };
+    let target = track.map_or(new, Target::track);
+    let plan = request(library, session, target, entry).plan(session)?;
+    Ok(plan.commands)
+}
 
 #[test]
 fn f2402_card_saves_renames_uses_saved_version_and_preserves_undo() {
@@ -102,11 +127,9 @@ fn f2402_card_saves_renames_uses_saved_version_and_preserves_undo() {
         )
         .unwrap();
     let track = destination.track_id(0).unwrap();
-    let command = reopened
-        .activate(&destination, Some(track), &first_entry)
-        .unwrap();
+    let commands = add(&reopened, &destination, Some(track), &first_entry).unwrap();
     let before = destination.stamp();
-    destination.apply_manual(before, &[command]).unwrap();
+    destination.apply_manual(before, &commands).unwrap();
     let inserted = crate::custom_devices::Device {
         track,
         id: destination.device_id(track, DeviceKind::Audio, 0).unwrap(),
@@ -216,7 +239,7 @@ fn f2402_device_library_rejects_stale_entries_and_roundtrips_samples() {
             .is_err()
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), changed);
-    assert!(library.activate(&session, None, &saved).is_err());
+    assert!(add(&library, &session, None, &saved).is_err());
 
     library.refresh().unwrap();
     let current = library.entries()[0].clone();
@@ -254,10 +277,8 @@ fn f2402_device_library_rejects_stale_entries_and_roundtrips_samples() {
     assert_eq!(reopened.entries().len(), 2);
 
     let mut receiver = ProjectSession::new(ProjectDocument::new());
-    let command = reopened
-        .activate(&receiver, None, &reopened.entries()[0])
-        .unwrap();
-    receiver.apply_manual(receiver.stamp(), &[command]).unwrap();
+    let commands = add(&reopened, &receiver, None, &reopened.entries()[0]).unwrap();
+    receiver.apply_manual(receiver.stamp(), &commands).unwrap();
     let inserted = device(&receiver, DeviceKind::Instrument);
     let imported = Review::read(&receiver, inserted).unwrap();
     assert_eq!(imported.validation.as_ref().unwrap().kind, Kind::Instrument);
@@ -387,10 +408,8 @@ fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
     imported.refresh().unwrap();
 
     let mut receiver = ProjectSession::new(ProjectDocument::new());
-    let command = imported
-        .activate(&receiver, None, &imported.entries()[0])
-        .unwrap();
-    receiver.apply_manual(receiver.stamp(), &[command]).unwrap();
+    let commands = add(&imported, &receiver, None, &imported.entries()[0]).unwrap();
+    receiver.apply_manual(receiver.stamp(), &commands).unwrap();
     let received = Review::read(&receiver, device(&receiver, DeviceKind::Instrument)).unwrap();
     assert_eq!(received.source, review.source);
     assert_eq!(received.samples[0], *digest.as_bytes());
@@ -450,8 +469,7 @@ fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
     corrupt.write_all(b"B").unwrap();
     drop(corrupt);
     assert!(
-        reopened
-            .activate(&receiver, None, &restored)
+        add(&reopened, &receiver, None, &restored)
             .err()
             .unwrap()
             .contains("fingerprint")
@@ -965,12 +983,10 @@ fn f2402_only_remembered_content_runs_when_a_saved_device_is_added_again() {
     let entry = &library.entries()[0];
     let add = |editor: &mut Editor| {
         let session = editor.session();
-        let command = library
-            .activate(session, session.track_id(0), entry)
-            .unwrap();
+        let commands = add(&library, session, session.track_id(0), entry).unwrap();
         editor
             .app
-            .dispatch(crate::Action::Commands(vec![command]), &editor.ctx);
+            .dispatch(crate::Action::Commands(commands), &editor.ctx);
     };
     add(&mut editor);
     assert!(!editor.approved(audio, 1));
@@ -1114,14 +1130,11 @@ fn f2402_matching_names_and_ids_never_grant_changed_imported_code() {
     imported.import(&external).unwrap();
     imported.refresh().unwrap();
     let session = editor.session();
-    let command = imported
-        .drag(&imported.entries()[0], session.stamp())
-        .unwrap()
-        .insert(session, session.track_id(0).unwrap())
-        .unwrap();
+    let entry = &imported.entries()[0];
+    let commands = add(&imported, session, session.track_id(0), entry).unwrap();
     editor
         .app
-        .dispatch(crate::Action::Commands(vec![command]), &editor.ctx);
+        .dispatch(crate::Action::Commands(commands), &editor.ctx);
     assert!(editor.approved(DeviceKind::Audio, 0));
     assert!(!editor.approved(DeviceKind::Audio, 1));
     let copy = root.join("Reopened.nota");
@@ -1247,16 +1260,16 @@ fn f2402_library_roundtrips_inactive_source_and_unresolved_slots_without_running
         ] {
             assert_eq!(exported[field], item[field], "{field}");
         }
-        let add = library.activate(&session, session.track_id(0), &library.entries()[i]);
+        let track = session.track_id(0).filter(|_| i == 0);
+        let commands = add(&library, &session, track, &library.entries()[i]).unwrap();
         if i == 0 {
-            let error = session.apply_manual(stamp, &[add.unwrap()]).unwrap_err();
+            let error = session.apply_manual(stamp, &commands).unwrap_err();
             assert!(error.to_string().contains("unknown"), "{error}");
         } else {
-            assert!(
-                add.err()
-                    .unwrap()
-                    .contains("missing the WAV for sample slot 2")
-            );
+            // The slot without its WAV stays empty (CustomDeviceService.Library.cs:93-99).
+            assert!(commands.iter().any(|command| {
+                matches!(command, Command::InsertCustomDevice { samples, .. } if samples.is_empty())
+            }));
         }
         assert_eq!(session.stamp(), stamp);
         item["kind"] = "midiEffect".into();
@@ -1376,4 +1389,289 @@ fn f2402_save_as_keeps_approvals_separate_across_undo_redo_and_reopen() {
     assert!(reopened.app.playback.save_custom_approvals(&mut storage));
     assert!(!Editor::open_with_storage(&copy, Some(&storage)).approved(audio, 0));
     assert!(Editor::open_with_storage(&path, Some(&storage)).approved(audio, 0));
+}
+
+/// An editor on `project` with the device library of `root`.
+fn editor_with_library(project: &std::path::Path, root: &std::path::Path) -> Editor {
+    let mut editor = Editor::open(project);
+    let library = &mut editor.app.browser.saved_devices;
+    library.configure(Some(root)).unwrap();
+    editor
+}
+
+/// Drop the saved device with this name. The app does the rest.
+fn drop_saved(editor: &mut Editor, name: &str, target: Target) {
+    let library = &editor.app.browser.saved_devices;
+    let entry = library.entries().iter().find(|entry| entry.name == name);
+    let request = request(library, editor.session(), target, entry.unwrap());
+    let ctx = editor.ctx.clone();
+    editor.app.browser_device_drop(&ctx, request, false);
+    editor.frame(vec![]);
+}
+
+fn inspect(editor: &mut Editor) {
+    const INSPECT: &str = "Inspect saved source";
+    let shapes = editor.frame(vec![]);
+    if super::text_positions(&shapes, INSPECT).next().is_none() {
+        editor.click("Custom Audio Effect");
+    }
+    editor.click(INSPECT);
+}
+
+fn save_approved(editor: &mut Editor) {
+    inspect(editor);
+    editor.click("Approve this version");
+    editor.click("Save");
+    editor.frame(vec![]);
+}
+
+/// Nota plays a device at once if its text was applied there (CustomDeviceService.cs:256,
+/// CustomDeviceService.Library.cs:93). NDMS does so for the copies that the user saves from
+/// an approved device, until the app closes.
+#[test]
+fn f2402_a_saved_copy_of_an_approved_device_plays_when_it_is_added_in_the_same_run() {
+    let audio = DeviceKind::Audio;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("Local.nota");
+    super::super::project_with_effect(&path, FIRST);
+    let mut storage = super::MemoryStorage::default();
+    let mut editor = editor_with_library(&path, &root);
+    let track = Target::track(editor.session().track_id(0).unwrap());
+    save_approved(&mut editor);
+    drop_saved(&mut editor, "Fixture", track);
+    assert!(editor.approved(audio, 1));
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+    assert!(editor.approved(audio, 1));
+
+    // The Master takes it too, and keeps it approved when its inserts move.
+    let on_master = |editor: &mut Editor, slot| {
+        let session = &editor.app.workspace.as_ref().unwrap().session;
+        let approvals = editor.app.playback.custom_approvals();
+        approvals.approved_program(session, custom_devices::Target::Master(slot))
+    };
+    drop_saved(&mut editor, "Fixture", Target::Master);
+    let program = on_master(&mut editor, 0).unwrap();
+    let equalizer = Command::AppendMasterBuiltinEffect {
+        kind: 1,
+        preset: None,
+    };
+    let moved = vec![equalizer, Command::PlaceMasterEffect { index: 0 }];
+    editor
+        .app
+        .dispatch(crate::Action::Commands(moved), &editor.ctx);
+    assert!(on_master(&mut editor, 0).is_none());
+    assert_eq!(on_master(&mut editor, 1), Some(program));
+
+    // Save as gives a second copy. The new name has the same approval.
+    inspect(&mut editor);
+    editor.click("Save as…");
+    editor.replace_text("Second");
+    editor.click("Save copy");
+    editor.frame(vec![]);
+    drop_saved(&mut editor, "Second", track);
+    assert!(editor.approved(audio, 2));
+
+    // The saved version returns to a device whose source changed elsewhere.
+    let first = device(editor.session(), audio).id;
+    let edit = Command::SetCustomDeviceSource {
+        device: first,
+        source: FIRST.replace("Fixture", "Second").replace("[l,r]", "[r,l]"),
+    };
+    let edit = crate::Action::Commands(vec![edit]);
+    editor.app.dispatch(edit, &editor.ctx);
+    assert!(!editor.approved(audio, 0));
+    inspect(&mut editor);
+    editor.click("Use the saved version");
+    editor.frame(vec![]);
+    assert!(editor.approved(audio, 0));
+
+    // Nothing is stored, so the next run asks again.
+    assert!(!editor.app.playback.save_custom_approvals(&mut storage));
+    let mut later = editor_with_library(&path, &root);
+    let track = Target::track(later.session().track_id(0).unwrap());
+    for (slot, name) in ["Fixture", "Second"].into_iter().enumerate() {
+        drop_saved(&mut later, name, track);
+        assert!(!later.approved(audio, slot + 1));
+    }
+}
+
+#[test]
+fn f2402_only_the_unchanged_copy_of_an_approved_device_needs_no_review() {
+    let audio = DeviceKind::Audio;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("Local.nota");
+    super::super::project_with_effect(&path, FIRST);
+
+    // A copy of a device that nobody approved.
+    let mut editor = editor_with_library(&path, &root);
+    let track = Target::track(editor.session().track_id(0).unwrap());
+    inspect(&mut editor);
+    editor.click("Save");
+    editor.frame(vec![]);
+    drop_saved(&mut editor, "Fixture", track);
+    assert!(!editor.approved(audio, 1));
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+
+    // The same text from a script or MCP, which edit the session themselves.
+    save_approved(&mut editor);
+    let add_outside = |editor: &mut Editor, source: &str| {
+        let session = &mut editor.app.workspace.as_mut().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let insert = Command::InsertDevice {
+            track,
+            kind: audio,
+            builtin_kind: 28,
+            index: 1,
+        };
+        session.apply(session.stamp(), &[insert]).unwrap();
+        let source = Command::SetCustomDeviceSource {
+            device: session.device_id(track, audio, 1).unwrap(),
+            source: source.into(),
+        };
+        session.apply(session.stamp(), &[source]).unwrap();
+        editor.app.revision_changed(&editor.ctx);
+    };
+    add_outside(&mut editor, FIRST);
+    assert!(!editor.approved(audio, 1));
+    for _ in 0..2 {
+        editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    }
+
+    // Another program writes the library file, even if the source stays the same.
+    let folder = root.join("scripting/devices/library");
+    let library = &editor.app.browser.saved_devices;
+    let file = folder.join(&library.entries()[0].file);
+    let text = fs::read_to_string(&file).unwrap();
+    let mut package: serde_json::Value = serde_json::from_str(&text).unwrap();
+    package["author"] = "Elsewhere".into();
+    fs::write(&file, package.to_string()).unwrap();
+    editor.app.browser.saved_devices.refresh().unwrap();
+    drop_saved(&mut editor, "Fixture", track);
+    assert!(!editor.approved(audio, 1));
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+
+    // A new save is trusted again, until the user revokes the program.
+    save_again(&mut editor);
+    drop_saved(&mut editor, "Fixture", track);
+    assert!(editor.approved(audio, 1));
+    inspect(&mut editor);
+    editor.click("Revoke approval");
+    editor.frame(vec![]);
+    drop_saved(&mut editor, "Fixture", track);
+    assert!(!editor.approved(audio, 2));
+}
+
+fn save_again(editor: &mut Editor) {
+    inspect(editor);
+    assert!(editor.approved(DeviceKind::Audio, 0));
+    editor.click("Save");
+    editor.frame(vec![]);
+}
+
+/// Nota skips a sample that it does not have: when it adds a saved device, and when it
+/// writes one (CustomDeviceService.Library.cs:93-118, DeviceLibrary.cs:99-107).
+#[test]
+fn f2402_a_device_without_one_of_its_wavs_can_be_saved_exported_added_and_switched() {
+    let stage = DeviceKind::Instrument;
+    let source = "const a=sample(); const b=sample();
+        export default device({name:'Pair',kind:'instrument',voice:{process(){
+            return [a.read(0), b.read(0)];
+        }}});";
+    let mut other = mono_wav();
+    other[44..48].copy_from_slice(&0.125_f32.to_le_bytes());
+    let (kept, lost) = (ProgramDigest::of(&mono_wav()), ProgramDigest::of(&other));
+    for damaged in [None, Some(&b"invalid"[..])] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (mut session, _) = project(&root.join("Origin.nota"));
+        let instrument = device(&session, stage);
+        let sample = |slot, wav| Command::SetCustomDeviceSample {
+            device: instrument.id,
+            slot,
+            wav: Some(wav),
+        };
+        let write = |source: &str| Command::SetCustomDeviceSource {
+            device: instrument.id,
+            source: source.into(),
+        };
+        let setup = [
+            write(source),
+            sample(0, mono_wav()),
+            sample(1, other.clone()),
+        ];
+        session.apply(session.stamp(), &setup).unwrap();
+        let path = root.join("Pair.nota");
+        crate::files::save_copy(session.document(), &path, false).unwrap();
+        let file = path.join(format!("custom/samples/{lost}.wav"));
+        let lose = || match damaged {
+            Some(bytes) => fs::write(&file, bytes).unwrap(),
+            None => fs::remove_file(&file).unwrap(),
+        };
+        let mut session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let instrument = device(&session, stage);
+        let write = |source: &str| Command::SetCustomDeviceSource {
+            device: instrument.id,
+            source: source.into(),
+        };
+        let mut library = Library::default();
+        library.configure(Some(&root)).unwrap();
+        let card = |library: &mut Library, session: &ProjectSession, card| {
+            let review = Review::read(session, instrument).unwrap();
+            let entry = library.entries().first().cloned();
+            let stamp = session.stamp();
+            library
+                .apply_card(session, stamp, instrument, &review, entry.as_ref(), card)
+                .unwrap()
+        };
+        let exported = |library: &Library, name: &str| -> serde_json::Value {
+            let output = root.join(name);
+            library
+                .export(&Destination::new(&output), &library.entries()[0])
+                .unwrap();
+            serde_json::from_slice(&fs::read(output).unwrap()).unwrap()
+        };
+        let names = serde_json::json!([kept.to_string(), lost.to_string()]);
+
+        lose();
+        card(&mut library, &session, Card::Save);
+        let package = exported(&library, "Partial.notadevice");
+        assert_eq!(package["samples"], names);
+        let data = package["sampleData"].as_object().unwrap();
+        assert_eq!(data.keys().collect::<Vec<_>>(), [&kept.to_string()]);
+        let output = Destination::new(&root.join("Device.notadevice"));
+        library
+            .export_device(&session, session.stamp(), instrument, None, &output)
+            .unwrap();
+
+        // The new device has an empty slot there.
+        let mut receiver = ProjectSession::new(ProjectDocument::new());
+        let commands = add(&library, &receiver, None, &library.entries()[0]).unwrap();
+        receiver.apply_manual(receiver.stamp(), &commands).unwrap();
+        let added = Review::read(&receiver, device(&receiver, stage)).unwrap();
+        assert_eq!(added.source, source);
+        assert_eq!(added.samples[..2], [*kept.as_bytes(), [0; 32]]);
+
+        // The device keeps what it has where the saved version has no WAV.
+        let samples = Review::read(&session, instrument).unwrap().samples;
+        let edit = write(&source.replace("a.read(0),", "0,"));
+        session.apply(session.stamp(), &[edit]).unwrap();
+        let used = card(&mut library, &session, Card::UseSaved).unwrap();
+        session.commit_preview(used).unwrap();
+        let used = Review::read(&session, instrument).unwrap();
+        assert_eq!((used.source.as_str(), used.samples), (source, samples));
+
+        // A copy that has the WAV keeps it when the project has lost it.
+        fs::write(&file, &other).unwrap();
+        card(&mut library, &session, Card::Save);
+        lose();
+        let edit = write(&source.replace("b.read(0)]", "b.read(1)]"));
+        session.apply(session.stamp(), &[edit]).unwrap();
+        card(&mut library, &session, Card::Save);
+        let package = exported(&library, "Whole.notadevice");
+        assert_eq!(package["samples"], names);
+        assert_eq!(package["sampleData"].as_object().unwrap().len(), 2);
+    }
 }

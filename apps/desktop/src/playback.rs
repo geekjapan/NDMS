@@ -1800,29 +1800,9 @@ impl Playback {
             && self.custom_permissions.defer_live_audio(device)
     }
 
-    pub(crate) fn forget_expected_custom_starters(&mut self) {
-        self.custom_permissions.forget_expected_starters();
-    }
-
-    /// See [`custom_devices::Approvals::expect_starters`].
-    pub(crate) fn expect_custom_starters(
-        &mut self,
-        session: &ProjectSession,
-        tracks: Vec<TrackId>,
-    ) {
-        self.custom_permissions.expect_starters(session, tracks);
-    }
-
-    /// See [`custom_devices::Approvals::cover_own_edit`].
-    pub(crate) fn cover_own_custom_edit(
-        &mut self,
-        session: &ProjectSession,
-        device: ndms_session::DeviceId,
-        after: &ProjectDocument,
-        edit: custom_devices::OwnEdit,
-    ) {
-        self.custom_permissions
-            .cover_own_edit(session, device, after, edit);
+    /// The approvals of the Custom devices that the user adds or edits in the app.
+    pub(crate) fn custom_approvals(&mut self) -> &mut custom_devices::Approvals {
+        &mut self.custom_permissions
     }
 
     pub(crate) fn load_custom_approvals(&mut self, storage: Option<&dyn eframe::Storage>) {

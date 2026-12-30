@@ -731,7 +731,7 @@ impl Desktop {
                 let routing = (change == crate::GraphChange::Replace && self.playback.has_graph())
                     .then(|| crate::RoutingEdit::before(&workspace.session));
                 if let Some(device) = custom_sample {
-                    self.playback.cover_own_custom_edit(
+                    self.playback.custom_approvals().cover_own_edit(
                         &workspace.session,
                         device,
                         edit.document(),

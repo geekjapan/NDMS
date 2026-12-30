@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use super::mosaic_packs::{MOSAIC, PackPreset};
 use crate::arrangement::add_track::AddTrack;
+use crate::custom_devices::added::{Known, Place};
 use crate::devices_editor::{TrackDrop, pristine_instrument, stage_values};
 
 const REQUEST: &str = "browser-device-drop";
@@ -46,7 +47,7 @@ pub(crate) enum Source {
     SoundFont(PreparedFactoryMosaicPreset),
     User(PresetPatch, String),
     Whole(WholeDevice),
-    SavedInstrument(crate::custom_devices::library::Drag),
+    Saved(crate::custom_devices::library::Drag),
 }
 
 /// A preset that replaces the whole device, not only its controls.
@@ -143,9 +144,8 @@ impl Source {
             Self::Mosaic(preset, _) => preset.stage(),
             Self::User(patch, _) => patch.kind,
             Self::Whole(device) => device.kind(),
-            Self::SavedInstrument(_) | Self::Rhythm(_) | Self::Pack(_) | Self::SoundFont(_) => {
-                DeviceKind::Instrument
-            }
+            Self::Saved(saved) => saved.entry.stage(),
+            Self::Rhythm(_) | Self::Pack(_) | Self::SoundFont(_) => DeviceKind::Instrument,
         }
     }
 
@@ -166,7 +166,7 @@ impl Source {
             Self::Mosaic(preset, _) => preset.builtin(),
             Self::User(patch, _) => Some(patch.builtin_kind),
             Self::Whole(device) => Some(device.builtin()),
-            Self::Plugin(..) | Self::PluginPreset { .. } | Self::SavedInstrument(_) => None,
+            Self::Plugin(..) | Self::PluginPreset { .. } | Self::Saved(_) => None,
         }
     }
 
@@ -221,7 +221,7 @@ impl Source {
         index: usize,
     ) -> Result<Vec<Command>, String> {
         let append = match self {
-            Self::PluginPreset { .. } => {
+            Self::PluginPreset { .. } | Self::Saved(_) => {
                 return Ok(vec![self.insert(session, TrackId::MASTER, index)?]);
             }
             Self::Plugin(_, plugin_id, name) => Command::AppendMasterHostedEffect {
@@ -264,7 +264,7 @@ impl Source {
                 preset_name: preset_name.clone(),
                 bytes: state.as_bytes().to_vec(),
             },
-            Self::SavedInstrument(saved) => return saved.instrument_command(session, track),
+            Self::Saved(saved) => return saved.command(session, track, index),
             _ => Command::InsertDevice {
                 track,
                 kind: self.stage(),
@@ -401,8 +401,10 @@ impl Target {
                 track: TrackId::MASTER,
                 ..
             } => {
+                // A Custom effect needs its source here. A saved one brings it.
                 stage == DeviceKind::Audio
                     && (source.plugin().is_some()
+                        || matches!(source, Source::Saved(_))
                         || source.builtin().is_some_and(|kind| kind != 28))
             }
             Self::Track { track, .. } => unfrozen_track_node(session, track)
@@ -419,10 +421,13 @@ impl Target {
                         .rhythm_voice_fx(track, voice)
                         .is_ok_and(|effects| effects.len() < 8)
             }
-            Self::NewAudioTrack => matches!(
-                source,
-                Source::Builtin(DeviceKind::Audio, _) | Source::Plugin(DeviceKind::Audio, ..)
-            ),
+            Self::NewAudioTrack => {
+                stage == DeviceKind::Audio
+                    && matches!(
+                        source,
+                        Source::Builtin(..) | Source::Plugin(..) | Source::Saved(_)
+                    )
+            }
             Self::NewTrack { .. } | Self::AddTrack(_) => stage == DeviceKind::Instrument,
         }
     }
@@ -466,6 +471,8 @@ pub(crate) struct Plan {
     pub(crate) target: Target,
     pub(crate) confirmation: Option<&'static str>,
     pub(crate) created_track: Option<TrackId>,
+    /// A saved device that needs no other review.
+    pub(crate) added: Option<(Place, Known)>,
 }
 
 impl Request {
@@ -739,8 +746,13 @@ impl Request {
                 }
             }
         }
+        let added = match &self.source {
+            Source::Saved(saved) => commands.iter().find_map(|command| saved.added(command)),
+            _ => None,
+        };
         Ok(Plan {
             stamp: self.stamp,
+            added,
             commands,
             target,
             confirmation,

@@ -2254,37 +2254,6 @@ fn f1621_several_dropped_files_fill_the_pads_after_the_first_as_one_step() {
     assert_eq!(session(&app).rack_state(rack).unwrap(), after);
 }
 
-/// The "+" after a track's effects opens the Browser on Audio Effects with the keyboard in its
-/// search (DeviceChainView.cs:447-454, BrowserView.cs:426-432).
-#[test]
-fn f0463_adding_an_effect_can_search_the_browser() {
-    let ctx = context();
-    let mut app = desktop(
-        &ctx,
-        json!({"formatVersion":39,"tracks":[{"type":0,"name":"Voice"}]}),
-        Tab::Files,
-    );
-    app.browser_visible = false;
-    app.browser.devices.query = "old words".into();
-    let track = session(&app).track_id(0).unwrap();
-    app.dispatch(Action::SelectTrack(track), &ctx);
-    app.settings.current.dock_placement.detail = crate::workspace_ui::dock::DetailPlacement::Center;
-    app.show_devices_detail();
-    let mut output = desktop_draw(&ctx, &mut app, Vec::new());
-    let press = |at| [pointer(at, PRIMARY, true), pointer(at, PRIMARY, false)].concat();
-    let add = rack_drop_target(&ctx, &mut app, &mut output, "Add audio effect");
-    desktop_draw(&ctx, &mut app, press(add));
-    let output = desktop_draw(&ctx, &mut app, Vec::new());
-    let find = text_position(&output, "Search in the Browser…").expect("the Browser entry");
-    desktop_draw(&ctx, &mut app, press(find));
-    desktop_draw(&ctx, &mut app, Vec::new());
-    desktop_draw(&ctx, &mut app, Vec::new());
-    assert!(app.browser_visible);
-    assert_eq!(app.browser.tab, Tab::AudioEffects);
-    desktop_draw(&ctx, &mut app, vec![Event::Text("delay".into())]);
-    assert_eq!(app.browser.devices.query, "delay");
-}
-
 /// Import a preset file that Nota could have written.
 fn import_preset(app: &mut Desktop, folder: &std::path::Path, file: serde_json::Value) {
     let name = file["DisplayName"].as_str().unwrap();
@@ -2549,5 +2518,74 @@ fn dragged_custom_presets_wait_for_approval_or_a_script() {
         whole(preset).queue(&ctx, session(&app).stamp(), target);
         app.browser_device_drop(&ctx, Request::take(&ctx).unwrap(), false);
         assert_eq!(session(&app).document().manifest(), &before);
+    }
+}
+
+/// DeviceInsertService.cs:237-297: a saved device lands on a lane or a Session column like
+/// any other device. An instrument replaces one, or starts its own track.
+#[test]
+fn f2402_patch_rows_drop_on_lanes_and_session_columns() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    for (tab, kind, program) in [
+        (
+            Tab::AudioEffects,
+            "audioEffect",
+            "process(l,r){return [l,r];}",
+        ),
+        (
+            Tab::Instruments,
+            "instrument",
+            "kind:'instrument',voice:{process(){return [0,0];}}",
+        ),
+    ] {
+        let path = root.join(format!("{kind}.notadevice"));
+        let package = json!({
+            "format":"nota.device", "formatVersion":1, "id":"cb188481-6179-457a-a53b-cd1c824961c0",
+            "kind":kind, "name":"Saved Fixture", "source":format!("export default device({{{program}}});"),
+        });
+        std::fs::write(&path, package.to_string()).unwrap();
+        for (view, to, label) in [
+            (View::Arrangement, 0, "Keys arrangement lane"),
+            (View::Arrangement, 1, "Voice arrangement lane"),
+            (View::Session, 0, "Edit slot on Keys in scene 1"),
+            (View::Session, 1, "Edit slot on Voice in scene 1"),
+        ] {
+            let ctx = context();
+            let manifest = json!({"formatVersion":39,"tracks":[
+                {"type":1,"name":"Keys","instrument":{"kind":0}},
+                {"type":0,"name":"Voice"},
+                {"type":0,"name":"Last"},
+            ]});
+            let mut app = desktop(&ctx, manifest, tab);
+            let library = &mut app.browser.saved_devices;
+            library.configure(Some(&root.join(kind))).unwrap();
+            if library.entries().is_empty() {
+                library.import(&path).unwrap();
+            }
+            app.view = view;
+            let before = session(&app).document().manifest().clone();
+            let frame = search(&ctx, &mut app, "Saved Fix");
+            let row = text_position(&frame, "Saved Fixture").unwrap();
+            drop(&ctx, &mut app, row, bounds(&frame, label).center());
+            desktop_draw(&ctx, &mut app, vec![]);
+            let after = session(&app).document().manifest().clone();
+            let tracks = after["tracks"].as_array().unwrap();
+            if kind == "audioEffect" {
+                assert_eq!(tracks.len(), 3, "{label}");
+                assert_eq!(kinds(session(&app), to), [28], "{label}");
+            } else {
+                let landed = match (to, view) {
+                    (0, _) => 0,
+                    (_, View::Session) => 2,
+                    _ => 3,
+                };
+                assert_eq!(tracks.len(), 3 + to, "{label}");
+                assert_eq!(tracks[landed]["instrument"]["kind"], 20, "{label}");
+            }
+            app.dispatch(Action::Undo, &ctx);
+            assert_eq!(session(&app).document().manifest(), &before);
+            assert!(!session(&app).can_undo());
+        }
     }
 }

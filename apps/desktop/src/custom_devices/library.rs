@@ -12,6 +12,7 @@ use ndms_custom::{Kind, ProgramDigest};
 use ndms_scripts::{LibraryDirectory, LibraryDirectoryIdentity, LibraryFileIdentity};
 use ndms_session::{Command, DeviceKind, EditPreview, ProjectSession, Stamp, TrackId};
 
+use super::added::{Known, Place};
 use super::{Device, Review, export::Destination, package};
 use package::{DraftFile, Package};
 
@@ -24,6 +25,10 @@ pub(crate) struct Library {
     path: Option<PathBuf>,
     entries: Vec<Entry>,
     recovery: Option<RecoveryPage>,
+    /// Devices that the user saved from an approved device since the app started, with the
+    /// program that was approved. See [`Library::trust_saved`].
+    own: Vec<(Entry, ProgramDigest)>,
+    last_saved: Option<Entry>,
     #[cfg(test)]
     pub(crate) mock_system_trash: Option<fn(&std::process::Command) -> bool>,
 }
@@ -79,39 +84,49 @@ pub(crate) struct Drag {
     pub(crate) stamp: Stamp,
     path: PathBuf,
     pub(crate) entry: Entry,
+    program: Option<ProgramDigest>,
 }
 
 impl Drag {
-    pub(crate) fn insert(
-        self,
-        session: &ProjectSession,
-        track: TrackId,
-    ) -> Result<Command, String> {
-        if self.stamp != session.stamp() {
-            return Err("The project changed. Drag the saved device again.".into());
-        }
-        let stage = self.entry.stage();
-        let index = destination(session, track, stage)?;
-        self.insert_at(track, index)
-    }
-
-    pub(crate) fn instrument_command(
+    pub(crate) fn command(
         &self,
         session: &ProjectSession,
         track: TrackId,
+        index: usize,
     ) -> Result<Command, String> {
-        if self.stamp != session.stamp() || self.entry.stage() != DeviceKind::Instrument {
-            return Err("Select the saved instrument again.".into());
+        if self.stamp != session.stamp() {
+            return Err("The project changed. Select the saved device again.".into());
         }
-        self.insert_at(track, 0)
+        let directory = LibraryDirectory::open(&self.path, false).map_err(access)?;
+        let draft = recheck(&directory, &self.entry)?.draft(self.entry.kind)?;
+        Ok(Command::InsertCustomDevice {
+            track: Some(track),
+            kind: self.entry.stage(),
+            index,
+            source: draft.source,
+            samples: draft.samples.unwrap_or_default(),
+        })
     }
 
-    fn insert_at(&self, track: TrackId, index: usize) -> Result<Command, String> {
-        let library = Library {
-            path: Some(self.path.clone()),
-            ..Library::default()
+    /// Where `command` adds this device, and its content if it needs no other review.
+    pub(crate) fn added(&self, command: &Command) -> Option<(Place, Known)> {
+        let Command::InsertCustomDevice {
+            track,
+            kind,
+            index,
+            samples,
+            ..
+        } = command
+        else {
+            return None;
         };
-        library.insert(&self.entry, Some(track), index)
+        let place = Place::New {
+            track: (*track)?,
+            stage: *kind,
+            index: *index,
+        };
+        let slots = samples.iter().map(|(slot, _)| *slot);
+        Some((place, self.entry.known(self.program?, slots)))
     }
 }
 
@@ -125,6 +140,15 @@ impl Entry {
             Kind::Audio => DeviceKind::Audio,
             Kind::Midi => DeviceKind::Midi,
             Kind::Instrument => DeviceKind::Instrument,
+        }
+    }
+
+    fn known(&self, program: ProgramDigest, slots: impl Iterator<Item = u8>) -> Known {
+        let sample = |slot: u8| (slot, self.samples[usize::from(slot)].clone());
+        Known {
+            source: self.source,
+            program,
+            samples: slots.map(sample).collect(),
         }
     }
 }
@@ -159,7 +183,32 @@ impl Library {
             stamp,
             path: self.path.clone()?,
             entry: entry.clone(),
+            program: self.own_program(entry),
         })
+    }
+
+    /// The device that was saved last had an approval for `program`. The user can add the
+    /// saved copy without another review while the app runs and its file stays the same.
+    pub(crate) fn trust_saved(&mut self, program: ProgramDigest) {
+        if let Some(entry) = self.last_saved.take() {
+            self.own.retain(|(own, _)| own.file != entry.file);
+            self.own.push((entry, program));
+        }
+    }
+
+    pub(crate) fn distrust(&mut self, program: impl Fn(ProgramDigest) -> bool) {
+        self.own.retain(|(_, own)| !program(*own));
+    }
+
+    fn own_program(&self, entry: &Entry) -> Option<ProgramDigest> {
+        let (_, program) = self.own.iter().find(|(own, _)| own == entry)?;
+        Some(*program)
+    }
+
+    /// The content of `entry` if it needs no other review.
+    pub(crate) fn known(&self, entry: &Entry) -> Option<Known> {
+        let slots = (0..).zip(&entry.samples).filter(|(_, wav)| !wav.is_empty());
+        Some(entry.known(self.own_program(entry)?, slots.map(|(slot, _)| slot)))
     }
 
     fn directory(&self, create: bool) -> Result<Option<LibraryDirectory>, String> {
@@ -241,6 +290,7 @@ impl Library {
         expected: Option<&Entry>,
         intent: Card,
     ) -> Result<Option<EditPreview>, String> {
+        self.last_saved = None;
         if stamp != session.stamp() || review.target != device.into() || !review.matches(session) {
             return Err("The project device changed. Inspect it again.".into());
         }
@@ -249,12 +299,17 @@ impl Library {
                 .filter(|entry| differs(entry, review, ProgramDigest::of(review.source.as_bytes())))
                 .ok_or("There is no different saved copy to use.")?;
             let draft = self.draft(entry)?;
-            let commands = super::source_edit(
+            let mut commands = super::source_edit(
                 device,
                 &draft.source,
                 draft.samples.map(Arc::from),
                 Some(review),
             );
+            // A slot that the saved copy cannot fill keeps what the device has.
+            commands.retain(|command| {
+                !matches!(command, Command::SetCustomDeviceSample { slot, wav: None, .. }
+                    if draft.absent.contains(slot))
+            });
             return session
                 .preview(stamp, &commands)
                 .map(Some)
@@ -296,12 +351,12 @@ impl Library {
             None
         };
         if let Some(entry) = replacing {
-            package.keep_metadata(recheck_index(&directory, entry)?);
+            package.keep(recheck_for(&directory, entry, &package)?);
         }
         let file = replacing.map_or_else(|| filename(&package.id), |entry| entry.file.clone());
         let (text, payload) =
             samples::publish(&directory, &current, replacing, &file, &mut package)?;
-        self.record(&directory, file, &text, payload, &package)?;
+        self.last_saved = Some(self.record(&directory, file, &text, payload, &package)?);
         Ok(preview)
     }
 
@@ -334,6 +389,7 @@ impl Library {
         let current = listing(&directory)?;
         let (text, payload) = samples::publish(&directory, &current, None, &file, &mut package)?;
         self.record(&directory, file, &text, payload, &package)
+            .map(drop)
     }
 
     pub(crate) fn export_device(
@@ -357,16 +413,17 @@ impl Library {
         }
         let mut package = package::from_project(session.document(), &review, &review.source)?;
         // Only a unique saved copy with identical source can supply attribution.
-        // Samples always come from the project, even if its slots have changed.
+        // Samples come from the project, even if its slots have changed. The saved copy
+        // supplies only a WAV that the project names but has lost.
         let mut copies = named(&self.entries, package.kind()?, &package.name);
         if let Some(entry) = copies.next()
             && copies.next().is_none()
             && entry.source == ProgramDigest::of(package.source.as_bytes())
         {
             let directory = self.directory(false)?.ok_or_else(changed)?;
-            let previous = recheck_index(&directory, entry)?;
+            let previous = recheck_for(&directory, entry, &package)?;
             if previous.source == package.source {
-                package.keep_metadata(previous);
+                package.keep(previous);
             }
         }
         package::export(path, &package)
@@ -376,40 +433,6 @@ impl Library {
         let package = self.recheck(entry)?;
         package.check_archive(entry.kind)?;
         package::export(path, &package)
-    }
-
-    pub(crate) fn activate(
-        &self,
-        session: &ProjectSession,
-        target: Option<TrackId>,
-        entry: &Entry,
-    ) -> Result<Command, String> {
-        let track = target
-            .ok_or_else(|| "Select a track to add an effect.".to_owned())
-            .and_then(|track| {
-                destination(session, track, entry.stage()).map(|index| (track, index))
-            });
-        match track {
-            Ok((track, index)) => self.insert(entry, Some(track), index),
-            Err(_) if entry.kind == Kind::Instrument => self.insert(entry, None, 0),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn insert(
-        &self,
-        entry: &Entry,
-        track: Option<TrackId>,
-        index: usize,
-    ) -> Result<Command, String> {
-        let DraftFile { source, samples } = self.draft(entry)?;
-        Ok(Command::InsertCustomDevice {
-            track,
-            kind: entry.stage(),
-            index,
-            source,
-            samples: samples.unwrap_or_default(),
-        })
     }
 
     fn draft(&self, entry: &Entry) -> Result<DraftFile, String> {
@@ -428,14 +451,14 @@ impl Library {
         text: &str,
         payload: usize,
         package: &Package,
-    ) -> Result<(), String> {
+    ) -> Result<Entry, String> {
         let file_identity = directory.file_identity(OsStr::new(&file)).map_err(access)?;
         let entry = summary(directory, file, file_identity, text, payload, package)?;
         self.entries
             .retain(|current| current.directory == entry.directory && current.file != entry.file);
-        self.entries.push(entry);
+        self.entries.push(entry.clone());
         sort(&mut self.entries);
-        Ok(())
+        Ok(entry)
     }
 }
 
@@ -594,6 +617,19 @@ fn recheck_index(directory: &LibraryDirectory, entry: &Entry) -> Result<Package,
     Package::parse(&text)
 }
 
+/// Read `entry` for its metadata, with its samples only when `package` lacks one.
+fn recheck_for(
+    directory: &LibraryDirectory,
+    entry: &Entry,
+    package: &Package,
+) -> Result<Package, String> {
+    if package.absent().next().is_some() {
+        recheck(directory, entry)
+    } else {
+        recheck_index(directory, entry)
+    }
+}
+
 fn recheck(directory: &LibraryDirectory, entry: &Entry) -> Result<Package, String> {
     if entry.payload == 0 {
         return recheck_index(directory, entry);
@@ -704,28 +740,4 @@ fn rename_source(source: &str, name: &str) -> Result<String, String> {
     } else {
         ndms_custom::compiler::rename_device(source, name).map_err(|e| e.to_string())
     }
-}
-
-fn destination(
-    session: &ProjectSession,
-    track: TrackId,
-    stage: DeviceKind,
-) -> Result<usize, String> {
-    let index = session
-        .track_index(track)
-        .ok_or("The selected track no longer exists.")?;
-    let node = &session.document().manifest()["tracks"][index];
-    if !node["frozenState"].is_null() && node["frozenState"] != "" {
-        return Err("Select an unfrozen track.".into());
-    }
-    if stage != DeviceKind::Audio && node["type"] != 1 {
-        return Err("Select an instrument track.".into());
-    }
-    if stage == DeviceKind::Instrument {
-        if !crate::devices_editor::can_insert_custom_instrument(session, track, index) {
-            return Err("Select a track with an empty instrument slot.".into());
-        }
-        return Ok(0);
-    }
-    Ok(crate::devices_editor::stage_values(node, stage).len())
 }

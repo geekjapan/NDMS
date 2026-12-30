@@ -7,6 +7,7 @@ mod diagnostics;
 pub(crate) mod export;
 pub(crate) use bundle::{MISSING_SOURCE, SOURCE_LIMIT, open_regular, read_bounded};
 pub(crate) use diagnostics::fault_status;
+pub(crate) mod added;
 pub(crate) mod import;
 pub(crate) mod library;
 mod package;
@@ -303,9 +304,9 @@ pub(crate) struct Approvals {
     active: BTreeMap<GrantKey, Consent>,
     next_instance: u64,
     remembered: Remembered,
-    /// Instruments that the user added here with the bundled program. See [`starter`].
-    starters: BTreeSet<(u64, DeviceId)>,
-    expected_starters: Option<(Stamp, Vec<TrackId>)>,
+    /// Devices that the user added here with content that needs no other review.
+    added: BTreeMap<(u64, DeviceId), added::Known>,
+    expected: Option<(Stamp, Vec<(added::Place, added::Known)>)>,
     review_targets: Option<(Stamp, Vec<ReviewTarget>)>,
 }
 
@@ -365,8 +366,8 @@ pub(crate) fn kind(stage: DeviceKind, value: &Value) -> Option<Kind> {
 impl Approvals {
     pub(crate) fn clear(&mut self) {
         self.active.clear();
-        self.starters.clear();
-        self.expected_starters = None;
+        self.added.clear();
+        self.expected = None;
     }
 
     pub(crate) fn load(&mut self, storage: Option<&dyn eframe::Storage>) {
@@ -511,7 +512,7 @@ impl Approvals {
                 grant.covered = covered;
             }
         }
-        self.approve_starters(session);
+        self.approve_added(session);
         self.restore(session);
     }
 
@@ -519,28 +520,22 @@ impl Approvals {
     /// that the user makes on it in this app. Nota trusts a source whatever its samples
     /// are, and allows the text that Save as renames (CustomDeviceService.cs:408-450,
     /// CustomDeviceService.Library.cs:69-88). The approval covers that exact version and
-    /// ends with the open project.
+    /// ends with the open project. Returns the program that it now covers.
     pub(crate) fn cover_own_edit(
         &mut self,
         session: &ProjectSession,
         device: DeviceId,
         after: &ProjectDocument,
         edit: OwnEdit,
-    ) {
-        let Some(grant) = self.active.get_mut(&GrantKey::Track(device)) else {
-            return;
-        };
+    ) -> Option<ProgramDigest> {
+        let grant = self.active.get_mut(&GrantKey::Track(device))?;
         let before = &grant.review;
         if grant.source_stamp != session.stamp() || !before.matches(session) {
-            return;
+            return None;
         }
-        let Some((position, _)) = resolve(session, before.target) else {
-            return;
-        };
+        let (position, _) = resolve(session, before.target)?;
         let row = position.get(after.manifest());
-        let Ok(stored) = bundle::read(after, row) else {
-            return;
-        };
+        let stored = bundle::read(after, row).ok()?;
         let kind = grant.program.kind();
         let review = Review::from_bundle(session, after, before.target, row, stored, kind);
         let own = match edit {
@@ -553,10 +548,10 @@ impl Approvals {
                     && library::is_renamed(&before.source, &review.source)
             }
         };
-        if own && let Ok(key) = review.key() {
-            grant.covered.insert(key);
-            grant.reloads = Some(session.stamp());
-        }
+        let key = review.key().ok().filter(|_| own)?;
+        grant.covered.insert(key);
+        grant.reloads = Some(session.stamp());
+        Some(ProgramDigest::from_bytes(key.program))
     }
 
     pub(crate) fn apply(
@@ -644,9 +639,7 @@ impl Approvals {
             Action::ApplyReviewed(..) => unreachable!("handled before dispatch"),
             Action::Revoke { device, .. } => {
                 let active = self.active.remove(&device.key());
-                if let Target::Track(device) = device {
-                    self.starters.remove(&(stamp.generation, device.id));
-                }
+                self.forget_added(session, device);
                 if !matches!(device, Target::Track(_)) {
                     return Ok(if active.is_some() {
                         Notice::Revoked(device)
