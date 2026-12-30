@@ -99,6 +99,15 @@ impl MixerPeaks {
             .collect()
     }
 
+    /// Whether a track has been louder than this since the last `take`. Leaves the peaks in place.
+    pub fn is_above(&self, level: f32) -> bool {
+        self.request.request();
+        self.tracks
+            .iter()
+            .flatten()
+            .any(|peak| f32::from_bits(peak.load(Ordering::Relaxed)) > level)
+    }
+
     pub(crate) fn begin(&self, frames: usize, rate: f64) -> bool {
         self.request.begin(frames, rate)
     }

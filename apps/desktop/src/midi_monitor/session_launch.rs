@@ -226,6 +226,7 @@ impl<K: Copy + Eq> Holds<K> {
 impl super::Monitor {
     fn mapped_source_active(&self, source: crate::playback::MappedSource) -> bool {
         match source {
+            MappedSource::Screen => true,
             MappedSource::Midi => {
                 self.controller.input_connected() && !self.controller.listening_paused
             }
@@ -935,8 +936,8 @@ mod tests {
                          button: bool,
                          editing: bool,
                          recording: Option<LaunchTarget>| {
-            // Learn starts at the real time, so a press must not be older than it.
-            now = (now + 1_000_000).max(ndms_io::midi_host_time());
+            // Learn starts on the host clock, which runs on between two frames.
+            now = ndms_io::midi_host_time().max(now + 1_000_000);
             let mut buttons = [false; 12];
             buttons[0] = button;
             gamepad.sample(

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use ndms_mcp::RecorderAction;
 use ndms_scripts::RecorderCommand;
 use ndms_session::{SessionTakePlan, TrackId};
@@ -344,11 +345,14 @@ impl ScriptPanel {
         {
             let can_run = review.run_enabled(entries(session.document()));
             ui.label(display_source(review.bundle.reference()));
-            if ui.add(theme::quiet_button("Revoke approval")).clicked() {
+            if ui
+                .add(theme::quiet_button(loc("Revoke approval")))
+                .clicked()
+            {
                 intent = Some(Intent::Revoke);
             }
             ui.add_enabled_ui(!busy && can_run, |ui| {
-                ui.label("Arguments (JSON)");
+                ui.label(loc("Arguments (JSON)"));
                 ui.add(egui::TextEdit::singleline(&mut review.arguments).char_limit(16 * 1024));
                 if ui
                     .add(theme::primary_button("Run recorder script"))
@@ -378,7 +382,7 @@ impl ScriptPanel {
         if self.awaiting_recorder() || self.active_recorder_pending() {
             ui.spinner();
             if ui
-                .add(theme::quiet_button("Cancel recording request"))
+                .add(theme::quiet_button(loc("Cancel recording request")))
                 .clicked()
             {
                 intent = Some(Intent::Cancel);

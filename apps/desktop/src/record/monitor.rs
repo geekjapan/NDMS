@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::settings::loc;
 use ndms_effects::{TruePeakCoeffs, TruePeakMeter};
 use ndms_engine::{HardwareMonitorRoute, MixerLevel};
 use ndms_io::{Input, InputPort};
@@ -192,15 +193,15 @@ impl RecordingState {
                 enabled || available,
                 egui::Checkbox::new(&mut enabled, "Allow live input monitoring"),
             )
-            .on_disabled_hover_text("Connect an output and select an enabled audio input.")
+            .on_disabled_hover_text(loc("Connect an output and select an enabled audio input."))
             .changed()
         {
             actions.push(Action::Recording(RecordingAction::SetMonitoring(enabled)));
         }
-        ui.small("Use headphones to avoid feedback. Even when stopped, monitored tracks play enabled inputs and armed tracks show input levels.");
-        ui.small("Inputs play at full level. Turn your output down before you start.");
+        ui.small(loc("Use headphones to avoid feedback. Even when stopped, monitored tracks play enabled inputs and armed tracks show input levels."));
+        ui.small(loc("Inputs play at full level. Turn your output down before you start."));
         if self.monitor.pending() {
-            ui.label("Waiting for input permission. Uncheck to cancel.");
+            ui.label(loc("Waiting for input permission. Uncheck to cancel."));
         } else if let Some(tap) = &self.monitor.tap {
             let dropped = tap.input.status().monitor_dropped_frames;
             ui.label(secondary(format!(
@@ -212,9 +213,9 @@ impl RecordingState {
                 ui.label(format!("Monitor missed {dropped} frames."));
             }
         } else if enabled {
-            ui.label(secondary(
+            ui.label(secondary(loc(
                 "Turn on monitoring for an available audio input on a track.",
-            ));
+            )));
         }
         ui.separator();
     }

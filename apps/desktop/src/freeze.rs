@@ -296,6 +296,12 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    /// Block until the worker has rendered the tracks or failed.
+    #[cfg(test)]
+    pub(crate) fn wait_for_worker(&mut self) {
+        crate::record::stepped::wait_for_result(&mut self.result);
+    }
+
     fn start(
         ctx: &Context,
         stamp: Stamp,

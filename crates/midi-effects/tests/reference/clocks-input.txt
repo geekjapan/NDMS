@@ -1,0 +1,32 @@
+device quarter-triplet 3 11=7
+device release-echo 3 11=1 5=1
+device stretch 3 2=2 4=150
+device whole-bar 3 11=5 10=1
+device dynamic 3 11=2 6=0.8
+device strummed-guitar 1 0=7 1=12 2=-12 3=4 10=-4 11=-8 12=-12 13=-16 16=1 17=1 18=1 19=1 6=25
+device slow-strum 1 0=3 1=7 2=10 3=12 10=-8 11=-12 12=-16 13=-20 16=1 17=1 18=1 19=1 6=65
+device up-sixteenth 0 0=5 6=0 4=1 3=0.9
+clock 48000 120 256
+clock 44100 97.3 512
+clock 96000 61.7 480
+clock 44100 120 441
+clock 48000 174 64
+note 0 60 100 1.5
+note 0 64 64 1.5
+note 0.0004 67 120 1.5
+note 2 62 30 0.25
+note 2.25 65 90 0.25
+note 2.5 69 127 0.25
+note 2.75 72 1 0.2
+note 3 36 80 2
+note 3.1 96 110 1
+note 5.3 48 90 0.05
+note 6 61 77 0.5
+note 6.5 60 100 1
+note 6.5 63 100 1
+note 8 50 100 0.6667
+note 8.3333 57 40 0.25
+note 9 55 64 1.5
+note 10.25 52 104 0.5
+note 11 70 90 0.0625
+note 12 45 20 0.9

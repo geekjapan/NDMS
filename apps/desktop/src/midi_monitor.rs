@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::{Context, Key, Modifiers, Popup, Response, SetOpenCommand, Ui};
 use ndms_session::{Command, ControllerTarget, ProjectSession, TrackId};
 
@@ -146,6 +147,13 @@ impl Monitor {
             })
     }
 
+    pub(crate) fn take_reveal_mappings(&mut self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        return std::mem::take(&mut self.controller.reveal_mappings);
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        false
+    }
+
     pub(crate) fn end_automation_pass(&mut self) {
         // A delayed pre-stop CC must not become a second, manual edit after Stop.
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -240,7 +248,7 @@ impl Monitor {
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             let _ = (session, selected);
-            ui.label("MIDI Learn is unavailable on this platform.");
+            ui.label(loc("MIDI Learn is unavailable on this platform."));
         }
     }
 
@@ -258,22 +266,22 @@ impl Monitor {
         self.controller
             .show(ui, primary_inventory.as_ref(), session, selected);
         self.refresh_controller_profile(&primary_inventory.as_ref().inputs);
-        ui.collapsing("Controller profiles", |ui| {
+        ui.collapsing(loc("Controller profiles"), |ui| {
             let mut picked = None;
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Choose profile JSON files…").clicked() {
+                if ui.button(loc("Choose profile JSON files…")).clicked() {
                     picked = crate::chooser::FileDialog::new()
                         .set_title("Choose controller profile files")
                         .add_filter("Controller profiles", &["json"])
                         .pick_files();
                 }
                 if (self.profile_folder.is_some() || self.profile_files.count() > 0)
-                    && ui.button("Reload profiles").clicked()
+                    && ui.button(loc("Reload profiles")).clicked()
                 {
                     self.reload_local_profiles();
                 }
                 if self.profile_files.count() > 0 {
-                    if ui.button("Clear selected files").clicked() {
+                    if ui.button(loc("Clear selected files")).clicked() {
                         picked = Some(Vec::new());
                     }
                     ui.label(format!("{} selected", self.profile_files.count()));
@@ -381,7 +389,7 @@ impl Monitor {
             id: candidate.id,
             name: candidate.name,
         }];
-        ui.collapsing("MiniLab 3 transport port", |ui| {
+        ui.collapsing(loc("MiniLab 3 transport port"), |ui| {
             ui.push_id("minilab-companion", |ui| {
                 self.companion.show(ui, &available, session, selected);
                 self.companion.rematch_profile(&self.profiles);

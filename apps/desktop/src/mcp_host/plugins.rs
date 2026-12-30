@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::{self, Context};
 use ndms_mcp::{HostAction, HostRequest, HostRequestError, McpServer, PluginPermissions};
 use ndms_session::{ProjectSession, Stamp};
@@ -18,26 +19,26 @@ impl Grants {
     pub(super) fn controls(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(
             &mut self.share_catalog,
-            "Share the approved plug-in catalog",
+            loc("Share the approved plug-in catalog"),
         );
         ui.add_enabled_ui(self.share_catalog, |ui| {
             ui.checkbox(
                 &mut self.parameters,
-                "Read parameters in isolated workers for plug-ins approved for processing",
+                loc("Read parameters in isolated workers for plug-ins approved for processing"),
             );
             ui.checkbox(
                 &mut self.permissions.edit_project,
-                "Let MCP clients insert and replace catalog plug-ins and edit shared parameters and sidechains",
+                loc("Let MCP clients insert and replace catalog plug-ins and edit shared parameters and sidechains"),
             );
             ui.checkbox(
                 &mut self.permissions.saved_state,
-                "Share and restore saved plug-in state",
+                loc("Share and restore saved plug-in state"),
             );
             ui.checkbox(
                 &mut self.permissions.editors,
-                "Review native plug-in editor requests",
+                loc("Review native plug-in editor requests"),
             );
-            ui.small("Project edits also allow moving and copying approved plug-ins. Approve playback separately at the destination.");
+            ui.small(loc("Project edits also allow moving and copying approved plug-ins. Approve playback separately at the destination."));
         });
     }
 
@@ -100,7 +101,7 @@ impl Grants {
             return false;
         };
         let mut decision = None;
-        egui::Window::new("Review local MCP plug-in request")
+        egui::Window::new(loc("Review local MCP plug-in request"))
             .id(egui::Id::new("mcp-plugin-editor-review"))
             .collapsible(false)
             .resizable(false)
@@ -112,12 +113,12 @@ impl Grants {
                 });
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Approve"))
+                        .add_enabled(!busy, egui::Button::new(loc("Approve")))
                         .clicked()
                     {
                         decision = Some(true);
                     }
-                    if ui.button("Decline").clicked() {
+                    if ui.button(loc("Decline")).clicked() {
                         decision = Some(false);
                     }
                 });

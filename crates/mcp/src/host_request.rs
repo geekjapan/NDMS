@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -656,11 +656,24 @@ impl HostPublications {
 /// What the owner has done with a request so far, for the client that waits on it.
 #[derive(Default)]
 pub(crate) struct Progress {
+    /// The revision that the owner started the call from.
+    accepted: OnceLock<Option<Stamp>>,
     reviewing: AtomicBool,
     landing: AtomicBool,
 }
 
 impl Progress {
+    pub(crate) fn accept(&self, stamp: Option<Stamp>) {
+        let _ = self.accepted.set(stamp);
+    }
+
+    /// Whether the call still applies to the owner's project, once the owner has started it.
+    pub(crate) fn current(&self, owner: Option<Stamp>) -> bool {
+        self.accepted
+            .get()
+            .is_none_or(|accepted| self.applies(*accepted, owner))
+    }
+
     pub(crate) fn reviewing(&self) -> bool {
         self.reviewing.load(Ordering::Acquire)
     }

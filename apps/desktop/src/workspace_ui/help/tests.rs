@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::Desktop;
-use crate::settings::Language;
+use crate::settings::{Language, loc};
 use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId, TreeUpdate};
 use egui::{Event, FullOutput, Pos2, RawInput, Rect};
 use std::collections::BTreeMap;
@@ -292,6 +292,45 @@ fn f1958_installed_language_pack_uses_english_notes_when_unavailable() {
     assert!(text(&notes, "English").is_some());
     assert!(text(&notes, "Recording and editing").is_some());
     assert!(text(&notes, "録音と編集").is_none());
+}
+
+/// `Loc.T` runs in one language, so views that never see the settings follow the file too.
+#[test]
+fn f2138_a_language_file_reaches_every_view_and_leaves_the_rest_in_english() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("fr.json");
+    std::fs::write(
+        &path,
+        r#"{"formatVersion":2,"code":"fr","name":"Français","plural":"one_is_0_1",
+            "strings":{"mixer.pan_law":"Loi de panoramique","common.master":"Général",
+                "mixer.cue":" ","mixer.older_project":"Ancien {0}"}}"#,
+    )
+    .unwrap();
+
+    let mut view = DesktopView::new(Language::Japanese, vec2(1280.0, 800.0));
+    view.app.show_mixer = true;
+    view.app.settings.current.dock_sizes = serde_json::from_str(r#"{"mixer":500.0}"#).unwrap();
+    let document = ndms_project::ProjectDocument::new();
+    view.app.workspace = Some(crate::Workspace::new(document, &view.ctx, false));
+    let shown = |view: &mut DesktopView| {
+        view.frame(vec![]);
+        let output = view.frame(vec![]);
+        move |label: &str| text(&output, label).is_some()
+    };
+    let english = shown(&mut view);
+    // The master row takes its name from "common.master" too (ArrangementView.cs:3391).
+    assert!(english("Pan law") && english("マスター"));
+
+    view.app.settings.current.import_test_translation(&path);
+    let french = shown(&mut view);
+    assert!(french("Loi de panoramique") && french("Général"));
+    assert!(!french("Pan law"));
+    // An empty text and one with a wrong placeholder count as missing.
+    assert_eq!(loc("Cue"), "Cue");
+    assert_eq!(loc("Older project"), "Older project");
+
+    drop(view);
+    assert_eq!(loc("Pan law"), "Pan law");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::sync::mpsc;
 
 use eframe::egui::{self, Context, Ui};
@@ -21,7 +22,7 @@ impl Reviews {
     pub(super) fn controls(&mut self, ui: &mut Ui) {
         ui.checkbox(
             &mut self.allowed,
-            "Review requests to load factory drum kits",
+            loc("Review requests to load factory drum kits"),
         );
     }
 
@@ -85,13 +86,13 @@ impl Reviews {
             }
         };
         let response = egui::Modal::new("mcp-factory-kit-approval".into()).show(ctx, |ui| {
-            ui.heading("Load a factory kit for the local MCP client?");
+            ui.heading(loc("Load a factory kit for the local MCP client?"));
             ui.label(&kit.name);
             ui.label(&target);
             ui.horizontal(|ui| {
-                if ui.button("Load kit").clicked() {
+                if ui.button(loc("Load kit")).clicked() {
                     Some(true)
-                } else if ui.button("Decline").clicked() {
+                } else if ui.button(loc("Decline")).clicked() {
                     Some(false)
                 } else {
                     None

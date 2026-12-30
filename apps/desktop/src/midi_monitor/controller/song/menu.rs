@@ -272,12 +272,12 @@ fn assignment(ui: &mut Ui, menu: &Menu, target: Target) -> Option<Action> {
         }
     }
     if !bound {
-        ui.weak("Not bound");
-    } else if ui.button("Unbind").clicked() {
+        ui.weak(crate::settings::loc("Not bound"));
+    } else if ui.button(crate::settings::loc("Unbind")).clicked() {
         change = Some(Change::Unbind);
     }
     if !menu.controls.is_empty() {
-        ui.menu_button("Bind to", |ui| {
+        ui.menu_button(crate::settings::loc("Bind to"), |ui| {
             egui::ScrollArea::vertical()
                 .max_height(300.)
                 .show(ui, |ui| {
@@ -294,7 +294,9 @@ fn assignment(ui: &mut Ui, menu: &Menu, target: Target) -> Option<Action> {
                 });
         });
     }
-    if menu.changed.contains(&target) && ui.button("Back to default").clicked() {
+    if menu.changed.contains(&target)
+        && ui.button(crate::settings::loc("Back to default")).clicked()
+    {
         change = Some(Change::Reset);
     }
     change.map(|value| Action::Assignment(target, value))

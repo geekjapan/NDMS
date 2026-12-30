@@ -107,7 +107,7 @@ impl Arrangement {
             return;
         };
         let area = Rect::from_two_pos(drag.origin, canvas.clamp(point));
-        let row = |y| rows.index_at(y - top).min(outline.rows.len() - 1);
+        let row = |y| rows.index_at(y - top).min(outline.regular_count.max(1) - 1);
         let indices = &outline.rows[row(area.top())..=row(area.bottom())];
         match drag.mode {
             Mode::Marquee => {
