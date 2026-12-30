@@ -120,13 +120,6 @@ struct SceneBoundary {
     apply_clock: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecordingBoundary {
-    Immediate,
-    Next,
-    Reserved(u64),
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LaunchOrigin {
     Scene,
@@ -827,48 +820,31 @@ impl MidiPlayer {
         scene: usize,
         immediate: bool,
     ) -> Result<u64, MidiError> {
-        let boundary = if immediate {
-            RecordingBoundary::Immediate
-        } else {
-            RecordingBoundary::Next
-        };
-        self.queue_recording(timeline, track, scene, boundary)
+        self.queue_recording_slot(timeline, track, scene, immediate, true)
     }
 
-    /// Where a take that follows the launch quantum starts in a song that runs on.
-    pub fn recording_quantum(&self) -> u64 {
-        self.quantum_frame(self.quant)
-    }
-
-    fn quantum_frame(&self, quantum: f64) -> u64 {
-        let beat = self.launch_beat(self.beat(), quantum);
-        self.clock().frame(beat, 0.0).max(self.position)
-    }
-
-    /// Record into a slot. A MIDI clip that is already there plays while it is recorded over, and
-    /// everything else the track played stops (EngineSession.cpp 501-600).
-    pub fn queue_recording(
+    pub fn queue_recording_slot(
         &mut self,
         timeline: &MidiTimeline,
         track: usize,
         scene: usize,
-        boundary: RecordingBoundary,
+        immediate: bool,
+        use_clip_quant: bool,
     ) -> Result<u64, MidiError> {
         let track_data = self.launchable_track(timeline, track)?;
         if scene >= self.scene_count {
             return Err(MidiError::Scene(scene));
         }
         let slot = slot_index(track_data, scene).filter(|_| track_data.kind == TrackKind::Midi);
-        let own_quant = slot
+        let own_quant = use_clip_quant
+            .then_some(slot)
+            .flatten()
             .map(|index| track_data.slots[index].rules.quant)
             .filter(|quant| *quant >= 0.0);
-        let quantum = match boundary {
-            RecordingBoundary::Immediate => 0.0,
-            RecordingBoundary::Next => self.quant,
-            RecordingBoundary::Reserved(frame) => ([Some(self.quant), own_quant].into_iter())
-                .flatten()
-                .find(|&quantum| self.quantum_frame(quantum) == frame)
-                .ok_or(MidiError::RecordingBoundaryMissed)?,
+        let quantum = if immediate {
+            0.0
+        } else {
+            own_quant.unwrap_or(self.quant)
         };
         self.repeats[track] = None;
         let beat = self.launch_beat(self.beat(), quantum);

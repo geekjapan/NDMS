@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::mcp_host::appearance::http_tests::{self, result};
+use crate::record::RecordingAction;
 use crate::studio::StudioPlayback;
 use crate::{Action, Desktop};
 use ndms_project::ProjectDocument;
@@ -11,7 +12,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn fixture(ctx: &Context, root: &Path) -> Desktop {
-    let doc = ProjectDocument::new().with_manifest(json!({
+    fixture_with(ctx, root, json!([]))
+}
+
+/// `slots` are the clips that the armed track already has.
+fn fixture_with(ctx: &Context, root: &Path, slots: Value) -> Desktop {
+    let mut manifest = json!({
         "formatVersion":39,"sceneCount":3,"transport":{"bpm":120},
         "session":{"launchQuant":0,"recordLength":2,"scenes":[{"index":2,"tempo":90}]},
         "tracks":[
@@ -22,7 +28,11 @@ fn fixture(ctx: &Context, root: &Path) -> Desktop {
                 {"scene":2,"lengthBeats":4,"quant":32,"notes":[]}
             ]}
         ]
-    })).unwrap();
+    });
+    if slots != json!([]) {
+        manifest["tracks"][0]["sessionSlots"] = slots;
+    }
+    let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
     let mut app = http_tests::start(ctx, root, "core,session", doc);
     app.recording.use_test_recording_input(root);
     app.recording.set_test_count_in(0);
@@ -59,14 +69,14 @@ fn tick(app: &mut Desktop, ctx: &Context) {
 
 #[track_caller]
 fn until(app: &mut Desktop, ctx: &Context, check: impl Fn(&Desktop) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(6);
-    loop {
+    // Counted in ticks, which a busy machine delays as much as the audio callback.
+    for ticks in 1.. {
         tick(app, ctx);
         if check(app) {
             return;
         }
         assert!(
-            Instant::now() < deadline,
+            ticks < 3_000,
             "playback {:?}, recording {:?}, running {}, held {}, take {}, active {:?}",
             app.playback.error,
             app.recording.slot_indicator(),
@@ -452,6 +462,75 @@ fn f2228_session_controls_accepted_as_a_take_ends_are_answered_before_it_lands()
             66,
             "{tool}"
         );
+    }
+}
+
+/// Nota has no window in which it refuses a launch, SessionTools.cs lines 307 to 321. The launch
+/// comes after the take, so it also replaces the clip that the take would start.
+#[test]
+fn f2228_a_launch_while_an_ended_take_is_written_plays_and_replaces_its_landing() {
+    for (tool, args) in [
+        ("launch_slot", json!({"trackId":0,"scene":1})),
+        ("launch_scene", json!({"scene":1})),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let slots = json!([{"scene":1,"lengthBeats":4,"notes":[{"pitch":64,"length":1}]}]);
+        let mut app = fixture_with(&ctx, directory.path(), slots);
+        app.mcp.host.allow_recorder = true;
+        app.mcp.host.launch = true;
+        connect(&mut app, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let armed = session.track_id(0).unwrap();
+        let mut args = args;
+        if args.get("trackId").is_some() {
+            args["trackId"] = json!(armed);
+        }
+        result(&review(
+            &mut app,
+            &ctx,
+            "record_session_slot",
+            json!({"trackId":armed,"scene":0}),
+            true,
+        ));
+        until(&mut app, &ctx, |app| {
+            app.recording.slot_indicator() == Some((armed, 0, false))
+        });
+        send_note(&mut app, true);
+        result(&call(&mut app, &ctx, "get_session", json!({})));
+        send_note(&mut app, false);
+        app.dispatch(Action::Recording(RecordingAction::StopSlot(armed)), &ctx);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !app.recording_tick_until_take_ends(&ctx) {
+            assert!(Instant::now() < deadline, "the take never ended");
+            app.recording
+                .record_gamepad_notes(ndms_io::midi_host_time(), Vec::new(), false);
+            tick_player(&mut app, &ctx);
+        }
+        assert!(app.recording.only_writing_slot_takes());
+
+        let mut sent = false;
+        let reply = http_tests::call(&mut app, &ctx, tool, args, |app| {
+            sent |= app.playback.pending_mcp_session_request();
+            if sent {
+                app.recording_tick(&ctx);
+            }
+            tick_player(app, &ctx);
+        });
+        assert_eq!(reply["result"]["isError"], json!(false), "{tool}: {reply}");
+        until(&mut app, &ctx, |app| {
+            !app.recording.holds_transport() && active(app, armed, 1)
+        });
+        assert!(!active(&app, armed, 0), "{tool}");
+        let session = &app.workspace.as_ref().unwrap().session;
+        let slots = &session.document().manifest()["tracks"][0]["sessionSlots"];
+        let take = slots
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|slot| slot["scene"] == 0)
+            .unwrap_or_else(|| panic!("{tool} lost the take: {slots}"));
+        assert_eq!(take["notes"][0]["pitch"], 66, "{tool}");
     }
 }
 

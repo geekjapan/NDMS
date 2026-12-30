@@ -65,7 +65,7 @@ fn newly_recorded_slot_relaunches_now_and_follows_at_its_own_quantum() {
 }
 
 #[test]
-fn retake_boundary_stops_only_at_the_reserved_quantum() {
+fn retake_boundary_stops_at_the_next_quantum_that_the_callback_reaches() {
     let project = ProjectDocument::new()
         .with_manifest(json!({
             "formatVersion": 39,
@@ -82,8 +82,13 @@ fn retake_boundary_stops_only_at_the_reserved_quantum() {
         generation: 1,
         revision: 0,
     };
-    let boundary = 96_000;
-    for (name, callback_frame) in [("on time", 95_992), ("cancel", 95_992), ("late", 96_008)] {
+    // A request that arrives after a quantum waits for the next one and is never refused
+    // (Nota ea4778c2, SessionPlayer.cpp 41-73).
+    for (name, callback_frame, boundary) in [
+        ("on time", 95_992, 96_000),
+        ("cancel", 95_992, 96_000),
+        ("late", 96_008, 192_000),
+    ] {
         let (mut control, mut callback) =
             connect(Renderer::prepare(&project, 48_000).unwrap(), stamp);
         control.seek(callback_frame - 8);
@@ -96,29 +101,27 @@ fn retake_boundary_stops_only_at_the_reserved_quantum() {
         while control.poll_session_receipt().is_some() {}
         while control.poll_session_event().is_some() {}
 
-        let request = control
-            .queue_recording_boundary(stamp, 0, 1, Some(boundary))
-            .unwrap();
+        let request = control.queue_recording_boundary(stamp, 0, 1, true).unwrap();
         if name == "cancel" {
             control.cancel_slot_if_pending(stamp, 0, 1).unwrap();
         }
         assert!(control.recording_boundary_outcome(request).is_none());
         callback.process(&mut [[0.0; 2]; 16]);
         assert_eq!(control.poll_session_receipt().unwrap().id, request);
-        let outcome = if name == "late" {
-            SessionOutcome::Rejected(SceneError::RecordingBoundaryMissed)
-        } else {
-            SessionOutcome::SlotQueued {
-                track: 0,
-                scene: 1,
-                frame: boundary,
-            }
+        let outcome = SessionOutcome::SlotQueued {
+            track: 0,
+            scene: 1,
+            frame: boundary,
         };
         assert_eq!(
             control.recording_boundary_outcome(request),
             Some(outcome),
             "{name}"
         );
+        while control.snapshot().position < boundary {
+            callback.process(&mut [[0.0; 2]; 128]);
+        }
+        callback.process(&mut [[0.0; 2]; 128]);
         let audible_stop = std::iter::from_fn(|| control.poll_session_event()).find_map(|event| {
             match event.kind {
                 SessionEventKind::Transition(change) if !change.started && change.scene == 0 => {
@@ -129,12 +132,12 @@ fn retake_boundary_stops_only_at_the_reserved_quantum() {
         });
         assert_eq!(
             audible_stop,
-            (name == "on time").then_some(boundary),
+            (name != "cancel").then_some(boundary),
             "{name}"
         );
         assert_eq!(
             control.snapshot().session_slots_active,
-            name != "on time",
+            name == "cancel",
             "{name}"
         );
     }
@@ -154,7 +157,7 @@ fn f0152_armed_audio_tracks_can_retry_before_the_first_clip_is_recorded() {
     control.play();
     callback.process(&mut [[0.; 2]; 128]);
     let request = control
-        .queue_recording_boundaries(stamp, &[(0, 0), (1, 1)], Some(24_000))
+        .queue_recording_boundaries(stamp, &[(0, 0), (1, 1)], true)
         .unwrap();
     callback.process(&mut [[0.; 2]; 128]);
     assert_eq!(control.poll_session_receipt().unwrap().id, request);
@@ -177,7 +180,7 @@ fn f0152_recording_lanes_share_one_receipt_and_never_stop_a_partial_group() {
         generation: 1,
         revision: 0,
     };
-    for mode in ["quantized", "immediate", "invalid", "late", "cancel"] {
+    for mode in ["quantized", "immediate", "invalid", "cancel"] {
         let (mut control, mut callback) =
             connect(Renderer::prepare(&project, 48_000).unwrap(), stamp);
         control.seek(23_984);
@@ -191,13 +194,12 @@ fn f0152_recording_lanes_share_one_receipt_and_never_stop_a_partial_group() {
         if mode == "invalid" {
             slots[15].1 = 3;
         }
-        let frame = match mode {
-            "immediate" => None,
-            "late" => Some(24_000),
-            _ => Some(48_000),
-        };
+        // The callback plays from 24,008, just past the quantum at 24,000. Nota ea4778c2,
+        // SessionPlayer.cpp 41-73, launches such a request on the next one and never refuses it.
+        let quantized = mode != "immediate";
+        let frame = if quantized { 48_000 } else { 24_008 };
         let request = control
-            .queue_recording_boundaries(stamp, &slots, frame)
+            .queue_recording_boundaries(stamp, &slots, quantized)
             .unwrap();
         if mode == "cancel" {
             control.cancel_recording_boundaries(stamp, &slots).unwrap();
@@ -216,31 +218,69 @@ fn f0152_recording_lanes_share_one_receipt_and_never_stop_a_partial_group() {
             })
             .collect();
         stops.sort_unstable();
-        if matches!(mode, "invalid" | "late") {
+        if mode == "invalid" {
             assert!(
                 matches!(outcome, SessionOutcome::Rejected(_)),
                 "{mode}: {outcome:?}"
             );
         } else {
-            assert_eq!(
-                outcome,
-                SessionOutcome::SlotGroupQueued {
-                    frame: frame.unwrap_or(24_008)
-                }
-            );
+            assert_eq!(outcome, SessionOutcome::SlotGroupQueued { frame });
         }
         if matches!(mode, "immediate" | "quantized") {
-            assert_eq!(
-                stops,
-                (0..16)
-                    .map(|i| (i, frame.unwrap_or(24_008)))
-                    .collect::<Vec<_>>()
-            );
+            assert_eq!(stops, (0..16).map(|i| (i, frame)).collect::<Vec<_>>());
         } else {
             assert!(stops.is_empty(), "{mode}: {stops:?}");
         }
         assert!(control.snapshot().session_slots_active);
     }
+}
+
+#[test]
+fn f0885_lanes_that_join_together_each_get_their_own_launch_outcome() {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"sceneCount":2,"transport":{"bpm":120},"session":{"launchQuant":1},
+            "tracks":vec![json!({"type":1,"armed":true,"instrument":{"kind":0}}); 3]
+        }))
+        .unwrap();
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 0,
+    };
+    let (mut control, mut callback) = connect(Renderer::prepare(&project, 48_000).unwrap(), stamp);
+    control.play();
+    callback.process(&mut [[0.; 2]; 128]);
+    let requests: Vec<_> = (0..3)
+        .map(|track| {
+            control
+                .queue_recording_boundary(stamp, track, 1, track != 1)
+                .unwrap()
+        })
+        .collect();
+    assert!(
+        requests
+            .iter()
+            .all(|id| control.recording_boundary_outcome(*id).is_none())
+    );
+    assert!(control.recording_blocks_hosted_attach());
+    callback.process(&mut [[0.; 2]; 128]);
+    while control.poll_session_receipt().is_some() {}
+    assert!(!control.recording_blocks_hosted_attach());
+    let outcomes = requests
+        .iter()
+        .map(|id| control.recording_boundary_outcome(*id).unwrap());
+    assert_eq!(
+        outcomes.collect::<Vec<_>>(),
+        [24_000, 128, 24_000]
+            .into_iter()
+            .enumerate()
+            .map(|(track, frame)| SessionOutcome::SlotQueued {
+                track,
+                scene: 1,
+                frame
+            })
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -262,7 +302,9 @@ fn hosted_attach_resumes_after_a_recording_boundary_receipt() {
     control.play();
     audio.process(&mut block);
 
-    let request = control.queue_recording_boundary(stamp, 0, 0, None).unwrap();
+    let request = control
+        .queue_recording_boundary(stamp, 0, 0, false)
+        .unwrap();
     assert!(matches!(
         control.request_hosted_attach(stamp),
         Err(PublishError::Recording)
@@ -365,8 +407,9 @@ fn the_snapshot_counts_the_frames_that_song_loops_take_off_the_transport() {
     assert_eq!(control.snapshot().looped_frames, 5 * 960);
 }
 
+/// SessionPlayer.cpp:47 starts every waiting slot at the seam.
 #[test]
-fn a_reserved_take_starts_at_the_loop_seam_when_the_song_wraps_before_its_quantum() {
+fn a_waiting_take_starts_at_the_loop_seam_when_the_song_wraps_before_its_quantum() {
     let stamp = GraphStamp {
         generation: 1,
         revision: 0,
@@ -374,7 +417,12 @@ fn a_reserved_take_starts_at_the_loop_seam_when_the_song_wraps_before_its_quantu
     let playing = json!({"type":1,"armed":true,"instrument":{"kind":0},
         "sessionSlots":[{"scene":0,"lengthBeats":4,"notes":[]}]});
     // One pass is one beat at 120 BPM, or a fraction of a frame longer at 130 BPM.
-    for (bpm, seam) in [(120.0, 24_000), (130.0, 22_154)] {
+    for (bpm, lap, seam) in [
+        (120.0, 0, 24_000),
+        (120.0, 2, 72_000),
+        (130.0, 0, 22_154),
+        (130.0, 2, 66_462),
+    ] {
         let project = ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion": 39, "sceneCount": 2, "session": {"launchQuant":4},
@@ -387,31 +435,25 @@ fn a_reserved_take_starts_at_the_loop_seam_when_the_song_wraps_before_its_quantu
         for track in 0..2 {
             control.queue_slot_immediate(stamp, track, 0).unwrap();
         }
-        audio.process(&mut vec![[0.0; 2]; 1_000]);
+        audio.process(&mut vec![[0.0; 2]; 1_000 + lap * 24_000]);
         while control.poll_session_receipt().is_some() {}
         while control.poll_session_event().is_some() {}
-        let slots = [(0, 1), (1, 1)];
-        let missed = SessionOutcome::Rejected(SceneError::RecordingBoundaryMissed);
-        for (frame, outcome) in [
-            (seam - 2, missed),
-            (seam + 2, missed),
-            (seam, SessionOutcome::SlotGroupQueued { frame: seam }),
-        ] {
-            let id = control
-                .queue_recording_boundaries(stamp, &slots, Some(frame))
-                .unwrap();
-            audio.process(&mut [[0.0; 2]; 1]);
-            let receipt = control.poll_session_receipt().unwrap();
-            assert_eq!(
-                (receipt.id, receipt.outcome),
-                (id, outcome),
-                "{bpm} {frame}"
-            );
-        }
-        assert_eq!(control.snapshot().looped_frames, 0);
-        audio.process(&mut vec![[0.0; 2]; 24_000]);
-        assert!(control.snapshot().looped_frames > 0);
-        // The takes replace the playing slots at the seam.
+        let id = control
+            .queue_recording_boundaries(stamp, &[(0, 1), (1, 1)], true)
+            .unwrap();
+        audio.process(&mut [[0.0; 2]; 1]);
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(
+            (receipt.id, receipt.outcome),
+            (id, SessionOutcome::SlotGroupQueued { frame: seam }),
+            "{bpm} {lap}"
+        );
+        // The takes replace the playing slots on the frame that the receipt gave.
+        let clock = control.snapshot();
+        let wait = seam - clock.position - clock.looped_frames;
+        audio.process(&mut vec![[0.0; 2]; wait as usize]);
+        assert!(control.poll_session_event().is_none(), "{bpm} {lap}");
+        audio.process(&mut [[0.0; 2]; 1]);
         let mut stopped = Vec::new();
         while let Some(event) = control.poll_session_event() {
             if let SessionEventKind::Transition(change) = event.kind {
@@ -419,7 +461,7 @@ fn a_reserved_take_starts_at_the_loop_seam_when_the_song_wraps_before_its_quantu
                 stopped.push(change.track);
             }
         }
-        assert_eq!(stopped, [0, 1], "{bpm}");
+        assert_eq!(stopped, [0, 1], "{bpm} {lap}");
     }
 }
 
@@ -440,30 +482,25 @@ fn f2228_a_take_over_a_midi_clip_plays_it_from_the_boundary() {
         generation: 1,
         revision: 0,
     };
-    // Beat 0.5 on the clip's quantum, beat 4 on the song's, or at once.
-    for (frame, expected) in [
-        (Some(12_000), Some(12_000)),
-        (Some(96_000), Some(96_000)),
-        (Some(24_000), None),
-        (None, Some(4_800)),
+    // Beat 0.5 on the clip's quantum, beat 4 on the song's (when the clip uses default), or at once.
+    for (clip_quant, quantized, start) in [
+        (0.5, true, 12_000),
+        (-1.0, true, 96_000),
+        (0.5, false, 4_800),
     ] {
+        let mut manifest = project.manifest().clone();
+        manifest["tracks"][0]["sessionSlots"][0]["quant"] = json!(clip_quant);
+        let project = project.with_manifest(manifest).unwrap();
         let (mut control, mut callback) =
             connect(Renderer::prepare(&project, 48_000).unwrap(), stamp);
         control.play();
         callback.process(&mut [[0.0; 2]; 4_800]);
         let request = control
-            .queue_recording_boundary(stamp, 0, 1, frame)
+            .queue_recording_boundary(stamp, 0, 1, quantized)
             .unwrap();
         callback.process(&mut [[0.0; 2]; 200]);
         assert_eq!(control.poll_session_receipt().unwrap().id, request);
         let outcome = control.recording_boundary_outcome(request).unwrap();
-        let Some(start) = expected else {
-            assert_eq!(
-                outcome,
-                SessionOutcome::Rejected(SceneError::RecordingBoundaryMissed)
-            );
-            continue;
-        };
         assert_eq!(
             outcome,
             SessionOutcome::SlotQueued {
@@ -491,10 +528,13 @@ fn f2228_a_take_over_a_midi_clip_plays_it_from_the_boundary() {
                 .iter()
                 .any(|frame| frame[0].abs() > 1e-3)
         };
-        assert!(first < 2_000 || !loud(first - 2_000), "{frame:?}");
-        assert!(loud(first), "{frame:?}");
+        assert!(
+            first < 2_000 || !loud(first - 2_000),
+            "{clip_quant} {quantized}"
+        );
+        assert!(loud(first), "{clip_quant} {quantized}");
         if first + 26_000 < heard.len() {
-            assert!(loud(first + 24_000), "{frame:?}");
+            assert!(loud(first + 24_000), "{clip_quant} {quantized}");
         }
     }
 }

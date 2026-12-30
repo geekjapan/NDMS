@@ -105,7 +105,7 @@ pub(super) struct Gamepads {
 
 pub(super) fn host_time() -> u64 {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    return ndms_io::midi_host_time();
+    return crate::record::host_time();
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     0
 }

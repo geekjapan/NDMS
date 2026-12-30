@@ -2,6 +2,7 @@
 // The card, partials view and gestures follow Nota at ea4778c2d0b1048340542d955fdaec28642636e7.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{self, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use ndms_instruments::physical_partials;
 use ndms_instruments::units::{
@@ -131,7 +132,7 @@ fn exciter(ui: &mut Ui, fields: &mut Fields<'_>, scope: &[f32]) {
 
 fn output(ui: &mut Ui, fields: &mut Fields<'_>, scope: &[f32]) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(theme::strong("Output", 12.0));
+        ui.label(theme::strong(loc("Output"), 12.0));
         fields.chips(ui, "mono", "", &["Poly", "Mono"]);
         if let Some(voices) = scope.first().filter(|_| !fields.on("mono")) {
             ui.label(theme::digits(format!("{voices:.0}/8"), 11.0))

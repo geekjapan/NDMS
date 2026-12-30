@@ -44,6 +44,32 @@ fn f1330_f1433_selection_wheel_and_delete_are_undoable_and_scoped_to_the_plot() 
     }
 }
 
+/// `edit.delete` as it is bound, in Nota Eq8Views.cs 374 and DynamicEqCurve.cs 415.
+#[test]
+fn f2154_a_rebound_delete_key_removes_the_selected_bands() {
+    for (kind, hz, stride) in [(0, 100., 5), (13, 120., 10)] {
+        let ctx = editor::test_context();
+        let prefs = serde_json::from_value(serde_json::json!({"shortcuts":{
+            "edit.delete": egui::KeyboardShortcut::new(Modifiers::NONE, egui::Key::F9)
+        }}));
+        crate::settings::editor_keys::install(&ctx, &prefs.unwrap());
+        let song = session(kind);
+        let a = node(&frame(&ctx, &song, vec![]).0, hz);
+        drag(
+            &ctx,
+            &song,
+            a - egui::vec2(5., 30.),
+            a + egui::vec2(5., 10.),
+        );
+        // The second key, Delete, stays as it was.
+        let old = card::key(egui::Key::Backspace, Modifiers::NONE);
+        assert!(frame(&ctx, &song, old).1.is_empty());
+        let edits = frame(&ctx, &song, card::key(egui::Key::F9, Modifiers::NONE)).1;
+        assert_eq!(edits.len(), 1);
+        assert_eq!(changed(&edits, stride), 0.);
+    }
+}
+
 #[test]
 fn f1330_f1433_labels_focus_the_matching_field_and_replace_unicode_text() {
     for (kind, hz) in [(0, 300.), (13, 800.)] {
@@ -394,4 +420,44 @@ fn f1330_f1433_wide_inspector_reads_meter_levels_and_auto_gain_or_lookahead() {
         eprintln!("EQ {kind} meter {text}");
         assert!(editor::text_position(&out.shapes, &text).x > plot(&out).right());
     }
+}
+
+/// EqGraph.cs: Shift slows a node drag, and Shift+click joins bands that then move together.
+#[test]
+fn f2154_shift_click_selects_eq_bands_and_shift_drag_moves_them_finely() {
+    let ctx = editor::test_context();
+    let song = session(0);
+    let run = |events, modifiers| {
+        custom_frame(&ctx, &song, 620.0, events, modifiers, Scope::Partial(&[]))
+    };
+    let (initial, _) = run(vec![], Modifiers::NONE);
+    let (first, second) = (node(&initial, 100.0), node(&initial, 300.0));
+    let drag = |from: Pos2, by: egui::Vec2, modifiers| {
+        for events in [
+            vec![
+                Event::PointerMoved(from),
+                modified_button(from, true, modifiers),
+            ],
+            vec![Event::PointerMoved(from + by)],
+        ] {
+            assert!(run(events, modifiers).1.is_empty());
+        }
+        let edits = run(
+            vec![modified_button(from + by, false, modifiers)],
+            modifiers,
+        )
+        .1;
+        run(vec![], Modifiers::NONE);
+        edits
+    };
+    let up = egui::vec2(0.0, -20.0);
+    let whole = changed(&drag(second, up, Modifiers::NONE), 13);
+    let fine = changed(&drag(second, up, Modifiers::SHIFT), 13);
+    assert!((fine - whole * 0.15).abs() < 0.02, "{fine} {whole}");
+
+    assert!(drag(first, egui::Vec2::ZERO, Modifiers::NONE).is_empty());
+    assert!(drag(second, egui::Vec2::ZERO, Modifiers::SHIFT).is_empty());
+    let both = drag(second, up, Modifiers::NONE);
+    assert!((changed(&both, 13) - whole).abs() < 1e-6);
+    assert!((changed(&both, 8) - whole).abs() < 1e-6);
 }

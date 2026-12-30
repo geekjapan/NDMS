@@ -7,7 +7,8 @@ use ndms_io::{AsioDriver, IoError, OutputProblem, OutputStatus};
 
 mod saved;
 pub(super) use device_settings::Driver;
-pub(super) use saved::{Resets, StartGuard};
+pub(super) use saved::StartGuard;
+use shared_output::Resets;
 
 #[cfg(test)]
 pub(super) mod startup_tests;
@@ -204,39 +205,13 @@ impl Playback {
         snapshot: Snapshot,
         recording: bool,
     ) {
-        let start_at = if self.playing && !recording {
-            if snapshot.playing && snapshot.sample_rate != 0.0 {
-                self.beat = if snapshot.active_scene.is_some()
-                    || snapshot.pending_scene.is_some()
-                    || self
-                        .slots
-                        .values()
-                        .any(|slot| slot.active.is_some() || slot.pending.is_some())
-                    || !self.studio_requests.is_empty()
-                {
-                    snapshot.session_beat
-                } else {
-                    tempo.frame_to_beat(snapshot.position, snapshot.sample_rate)
-                };
-            }
-            Some(self.beat)
-        } else {
-            None
-        };
-        let pending_open = if self.connecting_output() {
-            self.pending.take()
-        } else {
-            None
-        };
-        self.release_output_to_reopen();
+        let start_at = self.interrupted_beat(tempo, snapshot, recording);
+        let replacing = self.release_failed_output(session);
         if failure.rate_changed {
             self.route.settings.sample_rate = None;
             self.preferred.sample_rate = None;
         }
-        if let Some(pending) = pending_open {
-            self.pending = Some(pending);
-            self.graph_target = Some(stamp(session));
-            self.preparing = true;
+        if replacing {
             return;
         }
         if recording {
@@ -355,28 +330,7 @@ impl Playback {
         )
     }
 
-    /// Reopen a saved driver or exclusive device for the project that replaced the last one.
-    pub(crate) fn schedule_output_resume(&mut self, ctx: &Context) {
-        self.output_resume = asio_id(&self.route.settings).is_some()
-            || self.route.mode.is_exclusive() && self.preferred.exclusive;
-        if self.output_resume {
-            ctx.request_repaint();
-        }
-    }
-
-    fn resume_saved_output(
-        &mut self,
-        ctx: &Context,
-        session: &ProjectSession,
-    ) -> Result<(), String> {
-        if self.route.mode.is_exclusive() {
-            self.resume_wasapi_exclusive(ctx, session, None)
-        } else {
-            self.resume_asio(ctx, session, None)
-        }
-    }
-
-    pub(super) fn poll_output_start(
+    pub(super) fn poll_asio_recovery(
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
@@ -388,13 +342,9 @@ impl Playback {
         {
             self.setup_failed(error);
         }
-        if std::mem::take(&mut self.output_resume)
-            && self.output.is_none()
-            && !self.connecting_output()
-            && let Err(error) = self.resume_saved_output(ctx, session)
-        {
-            self.setup_failed(error);
-        }
+    }
+
+    pub(super) fn poll_asio_start(&mut self, ctx: &Context) {
         if !self.asio_start.starting() {
             return;
         }
@@ -450,15 +400,7 @@ impl Playback {
         })
     }
 
-    /// Tell the main window once why the chosen driver or exclusive device is not in use, or
-    /// that the driver changed its settings. True marks a problem.
-    pub(crate) fn take_output_notice(&mut self) -> Option<(String, bool)> {
-        if self.preparing {
-            return None;
-        }
-        if let Some(notice) = self.exclusive_notice.take() {
-            return self.output.is_some().then_some((notice, true));
-        }
+    pub(super) fn take_asio_notice(&mut self) -> Option<(String, bool)> {
         if std::mem::take(&mut self.asio_was_reset) && self.asio_fallback.is_none() {
             let frames = self.output.as_ref()?.config().buffer_frames?;
             let notice =
@@ -533,7 +475,7 @@ impl Devices {
         capture_active: bool,
         requested_rate: Option<u32>,
     ) -> Option<Action> {
-        ui.label(strong("ASIO", 16.0));
+        ui.label(strong(crate::settings::loc("ASIO"), 16.0));
         let drivers = self
             .inventory
             .as_ref()
@@ -571,13 +513,15 @@ impl Devices {
             .find(|driver| self.driver_id.as_ref() == Some(&driver.id));
         match &self.inventory {
             None => {
-                ui.label(secondary("Refresh devices to list ASIO drivers."));
+                ui.label(secondary(crate::settings::loc(
+                    "Refresh devices to list ASIO drivers.",
+                )));
             }
             Some(Err(error)) => {
                 ui.label(RichText::new(error).color(DANGER));
             }
             Some(Ok(drivers)) if drivers.is_empty() => {
-                ui.label(secondary("No ASIO drivers found."));
+                ui.label(secondary(crate::settings::loc("No ASIO drivers found.")));
             }
             _ => {}
         }
@@ -628,9 +572,9 @@ impl Devices {
                     action = Some(Action::SetClickOutput(id, click));
                 }
             }
-            ui.label(secondary(
+            ui.label(secondary(crate::settings::loc(
                 "Pairs use adjacent channels. Drivers may buffer all available inputs.",
-            ));
+            )));
         }
         // A saved driver that is currently missing can be retried by its exact id.
         // Never let a blank id make negotiation select the first installed driver.
@@ -666,7 +610,7 @@ impl Devices {
             if ui
                 .add_enabled(
                     !active.panel_open() && !capture_active,
-                    quiet_button("ASIO control panel"),
+                    quiet_button(crate::settings::loc("ASIO control panel")),
                 )
                 .clicked()
             {
@@ -682,9 +626,9 @@ impl Devices {
                     .color(WARNING),
                 );
             }
-            ui.label(secondary(
+            ui.label(secondary(crate::settings::loc(
                 "Set the ASIO buffer size in the driver control panel.",
-            ));
+            )));
             let channels = info
                 .input_channels
                 .iter()
@@ -839,7 +783,7 @@ impl super::Devices {
         }
         ui.label(secondary(&active.driver_name));
         if active.input_channels.is_empty() {
-            ui.label(secondary("No inputs on this driver."));
+            ui.label(secondary(crate::settings::loc("No inputs on this driver.")));
             return None;
         }
         let mut first = self.asio.input_pair;

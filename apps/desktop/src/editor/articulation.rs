@@ -8,6 +8,7 @@ mod import;
 #[cfg(test)]
 mod tests;
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -114,11 +115,11 @@ impl Panel {
         let stamp = session.stamp();
         ui.separator();
         let group = ui.group(|ui| {
-            ui.label("Articulation map");
+            ui.label(loc("Articulation map"));
             egui::ComboBox::from_id_salt("track-articulation-map")
                 .selected_text(if map.is_null() { "None" } else { title(map) })
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(map.is_null(), "None").clicked() && !map.is_null() {
+                    if ui.selectable_label(map.is_null(), loc("None")).clicked() && !map.is_null() {
                         assign(actions, stamp, track, None);
                     }
                     for saved in self.library.values().filter(|map| map_id(map).is_some()) {
@@ -129,14 +130,14 @@ impl Panel {
                     }
                 });
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Import map…").clicked() {
+                if ui.button(loc("Import map…")).clicked() {
                     self.pick_file(stamp, Some(track));
                 }
-                if ui.button("Edit maps…").clicked() {
+                if ui.button(loc("Edit maps…")).clicked() {
                     self.open(session, Some(track));
                 }
             });
-            ui.label("Drop one map file here to preview it.");
+            ui.label(loc("Drop one map file here to preview it."));
             let mut offset = number(&row["midiOffsetMs"]);
             let response = ui
                 .add(
@@ -146,7 +147,9 @@ impl Panel {
                         .prefix("MIDI offset ")
                         .suffix(" ms"),
                 )
-                .on_hover_text("Move playback earlier or later without moving notes in the clip.");
+                .on_hover_text(loc(
+                    "Move playback earlier or later without moving notes in the clip.",
+                ));
             if response.changed() {
                 actions.push(Action::PanelCommands(
                     stamp,
@@ -182,7 +185,7 @@ impl Panel {
         actions: &mut Vec<Action>,
     ) {
         let mut open = self.visible;
-        let window = egui::Window::new("Articulation maps")
+        let window = egui::Window::new(loc("Articulation maps"))
             .open(&mut open)
             .default_width(680.0)
             .default_height(620.0)
@@ -218,16 +221,16 @@ impl Panel {
     ) {
         let stamp = session.stamp();
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.hide_library, "Hide map library");
-            if ui.button("New map").clicked() {
+            ui.checkbox(&mut self.hide_library, loc("Hide map library"));
+            if ui.button(loc("New map")).clicked() {
                 self.draft = Some(Draft::unsaved(new_map("New articulation map"), stamp));
             }
-            if ui.button("Import map…").clicked() {
+            if ui.button(loc("Import map…")).clicked() {
                 self.pick_file(stamp, None);
             }
         });
         if !self.hide_library {
-            ui.label("Map library");
+            ui.label(loc("Map library"));
             let catalog = self.catalog(session);
             let mut chosen = None;
             egui::ScrollArea::vertical()
@@ -266,11 +269,14 @@ impl Panel {
         let divergent = use_tracks(session, &draft.key)
             .any(|(_, row)| draft.baseline.as_ref() != row.get("articulationMap"));
         if divergent {
-            ui.colored_label(DANGER, "Tracks hold different copies of this map.");
-            ui.label("Assign matching copies before saving to all tracks.");
+            ui.colored_label(DANGER, loc("Tracks hold different copies of this map."));
+            ui.label(loc("Assign matching copies before saving to all tracks."));
         }
         if !fresh {
-            ui.colored_label(DANGER, "The project changed. Reload the map before saving.");
+            ui.colored_label(
+                DANGER,
+                loc("The project changed. Reload the map before saving."),
+            );
         }
         let dirty = draft.baseline.as_ref() != Some(&draft.map);
         let id = map_id(&draft.map).unwrap_or_default();
@@ -281,11 +287,11 @@ impl Panel {
             if ui
                 .add_enabled(
                     fresh && !divergent && error.is_none(),
-                    egui::Button::new("Save map"),
+                    egui::Button::new(loc("Save map")),
                 )
-                .on_hover_text(
+                .on_hover_text(loc(
                     "Save to the library and update all tracks that use this map in one undo step.",
-                )
+                ))
                 .clicked()
             {
                 let commands = use_tracks(session, &draft.key)
@@ -302,7 +308,7 @@ impl Panel {
                 }));
             }
             if ui
-                .add_enabled(!fresh || dirty, egui::Button::new("Reload map"))
+                .add_enabled(!fresh || dirty, egui::Button::new(loc("Reload map")))
                 .clicked()
             {
                 reload = true;
@@ -310,7 +316,7 @@ impl Panel {
             if ui
                 .add_enabled(
                     fresh && error.is_none() && !dirty && can_assign.is_some(),
-                    egui::Button::new("Assign to track"),
+                    egui::Button::new(loc("Assign to track")),
                 )
                 .clicked()
                 && let Some(track) = can_assign
@@ -318,7 +324,7 @@ impl Panel {
                 assign(actions, stamp, track, Some(draft.map.clone()));
             }
             if ui
-                .add_enabled(error.is_none(), egui::Button::new("Duplicate map"))
+                .add_enabled(error.is_none(), egui::Button::new(loc("Duplicate map")))
                 .clicked()
             {
                 let mut copy = draft.map.clone();
@@ -327,13 +333,13 @@ impl Panel {
                 *draft = Draft::unsaved(copy, stamp);
             }
             if ui
-                .add_enabled(in_library, egui::Button::new("Delete from library…"))
+                .add_enabled(in_library, egui::Button::new(loc("Delete from library…")))
                 .clicked()
             {
                 self.delete = map_id(&draft.map).map(str::to_owned);
             }
             if ui
-                .add_enabled(error.is_none(), egui::Button::new("Export .notamap…"))
+                .add_enabled(error.is_none(), egui::Button::new(loc("Export .notamap…")))
                 .clicked()
                 && let Some(path) = crate::chooser::FileDialog::new()
                     .set_file_name("articulation.notamap")
@@ -381,10 +387,15 @@ impl Panel {
     fn confirm_delete(&mut self, ctx: &Context) {
         let Some(id) = &self.delete else { return };
         let response = egui::Modal::new("remove-articulation-library-map".into()).show(ctx, |ui| {
-            ui.heading("Delete from map library?");
-            ui.label("Project tracks keep their embedded copies.");
-            ui.horizontal(|ui| (ui.button("Delete").clicked(), ui.button("Cancel").clicked()))
-                .inner
+            ui.heading(loc("Delete from map library?"));
+            ui.label(loc("Project tracks keep their embedded copies."));
+            ui.horizontal(|ui| {
+                (
+                    ui.button(loc("Delete")).clicked(),
+                    ui.button(loc("Cancel")).clicked(),
+                )
+            })
+            .inner
         });
         if response.inner.0 {
             self.library.remove(id);
@@ -429,7 +440,7 @@ impl Panel {
         };
         let live = pending.stamp == session.stamp();
         let response = egui::Modal::new("articulation-import-preview".into()).show(ctx, |ui| {
-            ui.heading("Import articulation map");
+            ui.heading(loc("Import articulation map"));
             ui.label(&pending.preview.name);
             ui.strong(title(&pending.preview.map));
             egui::ScrollArea::vertical()
@@ -450,7 +461,7 @@ impl Panel {
                     }
                 });
             if !live {
-                ui.colored_label(DANGER, "The project changed. Import the file again.");
+                ui.colored_label(DANGER, loc("The project changed. Import the file again."));
             }
             ui.horizontal(|ui| {
                 let label = if pending.track.is_some() {
@@ -460,7 +471,7 @@ impl Panel {
                 };
                 (
                     ui.add_enabled(live, egui::Button::new(label)).clicked(),
-                    ui.button("Cancel").clicked(),
+                    ui.button(loc("Cancel")).clicked(),
                 )
             })
             .inner

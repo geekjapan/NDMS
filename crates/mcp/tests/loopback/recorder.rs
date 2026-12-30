@@ -43,10 +43,10 @@ pub(super) fn wait_for_call<T: Send>(
     mut tick: impl FnMut(&mut McpServer, &mut ProjectSession),
 ) -> T {
     let client = Client(server.local_addr());
+    tick(server, session);
     thread::scope(|scope| {
         let worker = scope.spawn(move || call(client));
-        let deadline = Instant::now() + TIMEOUT;
-        while !worker.is_finished() && Instant::now() < deadline {
+        while !worker.is_finished() {
             tick(server, session);
             thread::sleep(Duration::from_millis(1));
         }

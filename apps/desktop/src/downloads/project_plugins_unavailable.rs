@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{Context, Downloads, Store, Ui};
+use crate::settings::loc;
 use crate::{Desktop, devices_editor::DeviceEditor};
 use ndms_session::{ProjectSession, Stamp};
 
@@ -33,6 +34,6 @@ impl Downloads {
         _: &ProjectSession,
         _: &DeviceEditor,
     ) {
-        ui.label("VST3 scanning is unavailable on this platform.");
+        ui.label(loc("VST3 scanning is unavailable on this platform."));
     }
 }

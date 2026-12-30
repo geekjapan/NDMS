@@ -122,7 +122,7 @@ impl Rig {
 
     /// Play one block and let the device deliver what it captured in the same time.
     fn step(&mut self) {
-        self.clock.step(&mut self.app);
+        self.clock.step();
         self.app.playback.poll_recording_test_receipts();
         if let Some((host, song)) = self.origin {
             self.blocks += 1;

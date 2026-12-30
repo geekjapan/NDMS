@@ -40,7 +40,7 @@ fn count_in(app: &mut Desktop, ctx: &Context) {
 fn connect(app: &mut Desktop) -> SteppedClock {
     let mut clock = SteppedClock::connect(app);
     app.playback.seek(4.0);
-    clock.step(app);
+    clock.step();
     clock
 }
 
@@ -253,7 +253,7 @@ fn f0148_taps_in_the_count_in_move_the_start_on_the_sample() {
             app.playback.wait_for_prepared_graph();
             tick(&mut app, &ctx);
             // Nothing played while the graph was prepared, so the next block has the new speed.
-            clock.step(&mut app);
+            clock.step();
             let after = remaining(&mut app) as f64;
             let expected = left * tempo / next - 512.0;
             assert!((after - expected).abs() <= 1.0, "{after} != {expected}");
@@ -268,7 +268,7 @@ fn f0148_taps_in_the_count_in_move_the_start_on_the_sample() {
             !capture(app).count_in_waiting()
         });
         for _ in 0..8 {
-            clock.step(&mut app);
+            clock.step();
             tick(&mut app, &ctx);
         }
         assert_eq!(app.playback.recording_test_snapshot().session_bpm, tempo);
@@ -304,7 +304,7 @@ fn f0148_a_count_in_stopped_after_a_tap_leaves_only_the_tempo() {
     tap(&mut app, &ctx, 60.0);
     app.playback.wait_for_prepared_graph();
     tick(&mut app, &ctx);
-    clock.step(&mut app);
+    clock.step();
     tick(&mut app, &ctx);
     assert_eq!(app.playback.recording_test_snapshot().session_bpm, 60.0);
     app.recording_action(RecordingAction::Stop, &ctx);
@@ -313,7 +313,7 @@ fn f0148_a_count_in_stopped_after_a_tap_leaves_only_the_tempo() {
         matches!(app.recording.phase, Phase::Idle)
     });
     for _ in 0..4 {
-        clock.step(&mut app);
+        clock.step();
         tick(&mut app, &ctx);
     }
     let stopped = app.playback.recording_test_snapshot();
@@ -341,12 +341,12 @@ fn f0148_a_tap_before_the_first_click_waits_for_it() {
         app.notice.as_ref().unwrap().message,
         "Tap tempo · 60 BPM · Applies when recording starts"
     );
-    clock.step(&mut app);
+    clock.step();
     tick(&mut app, &ctx);
     assert_eq!(bpm(&app), 60.0);
     app.playback.wait_for_prepared_graph();
     tick(&mut app, &ctx);
-    clock.step(&mut app);
+    clock.step();
     let remaining = app
         .playback
         .recording_preview_control()

@@ -321,7 +321,7 @@ pub(crate) enum Command {
     },
     QueueRecordingBoundary {
         slots: RecordingSlots,
-        frame: Option<u64>,
+        quantized: bool,
     },
     CancelRecordingBoundaries(RecordingSlots),
     CancelScene(Option<usize>),
@@ -504,6 +504,10 @@ impl SessionControl {
             .map_err(|_| SessionSubmitError::Full)?;
         self.outstanding.push_back((id, stamp));
         Ok(id)
+    }
+
+    pub fn half_full(&self) -> bool {
+        self.outstanding.len() >= REQUEST_CAPACITY / 2
     }
 
     pub fn take_launch_start(&mut self) -> Option<(GraphStamp, u64)> {
@@ -908,12 +912,16 @@ impl SessionAudio {
                     Err(error) => SessionOutcome::Rejected(error),
                 }
             }
-            Command::QueueRecordingBoundary { slots, frame } => {
+            Command::QueueRecordingBoundary { slots, quantized } => {
                 if !playing {
                     return SessionOutcome::Rejected(SceneError::IncompatibleClock);
                 }
                 let (track, scene) = slots.iter().next().expect("nonempty recording targets");
-                match renderer.queue_recording_slots(slots.iter(), frame, arrangement_running) {
+                let looped = self.looped_frames;
+                match renderer
+                    .queue_recording_slots(slots.iter(), !quantized, arrangement_running)
+                    .map(|frame| frame + looped)
+                {
                     Ok(frame) if slots.len > 1 => SessionOutcome::SlotGroupQueued { frame },
                     Ok(frame) => SessionOutcome::SlotQueued {
                         track,

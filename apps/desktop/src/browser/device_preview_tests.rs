@@ -490,7 +490,6 @@ fn browser_preview_auto_off_keeps_a_focused_selection_silent_and_prefetches_one_
 }
 
 // Mosaic synthesizes its multisample before the preview renders.
-const MOSAIC_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Finds the row and Play button called `name` in the list under `device`.
 fn preset_under(
@@ -543,14 +542,11 @@ fn catalog_audio(ctx: &Context, id: &str) -> Vec<[f32; 2]> {
     let plan = audition::Plan::new(preview, audition::Demo::Auto, None);
     let worker = audition::Worker::new().unwrap();
     let mut task = Audition::prepare(&worker, ctx, plan, 0);
-    let deadline = Instant::now() + MOSAIC_TIMEOUT;
-    loop {
-        if let Some(audio) = task.render_prepared().unwrap() {
-            return audio.frames;
-        }
-        assert!(Instant::now() < deadline, "{id} did not render");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    task.wait_until_prepared();
+    let audio = task.render_prepared().unwrap();
+    audio
+        .unwrap_or_else(|| panic!("{id} did not render"))
+        .frames
 }
 
 #[test]
@@ -783,7 +779,6 @@ fn f1817_space_after_pointer_selection_only_toggles_the_preview() {
 
 #[test]
 fn f1814_rhythm_activation_loads_the_preview_kit_in_one_undo_step() {
-    const KIT_TIMEOUT: Duration = Duration::from_secs(15);
     let mut reference = ProjectSession::new(ProjectDocument::new());
     reference
         .prepare_factory_kit(
@@ -839,8 +834,11 @@ fn f1814_rhythm_activation_loads_the_preview_kit_in_one_undo_step() {
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
         row_click(&ctx, &mut app, pos, alt);
         assert_stopped(&ctx, &mut app);
-        let deadline = Instant::now() + KIT_TIMEOUT;
-        while app.workspace.as_ref().unwrap().session.stamp() == stamp {
+        device_drop::Request::wait_until_ready(&ctx);
+        for _ in 0..4 {
+            if app.workspace.as_ref().unwrap().session.stamp() != stamp {
+                break;
+            }
             let output = desktop_draw(&ctx, &mut app, vec![]);
             if control(&output, "Replace", accesskit::Action::Click).is_some() {
                 assert!(!alt);
@@ -855,13 +853,13 @@ fn f1814_rhythm_activation_loads_the_preview_kit_in_one_undo_step() {
                 );
                 desktop_draw(&ctx, &mut app, vec![click(&output, "Replace")]);
             }
-            assert!(
-                Instant::now() < deadline,
-                "Rhythm did not load: {:?}",
-                app.notice.as_ref().map(|n| &n.message)
-            );
-            std::thread::sleep(Duration::from_millis(5));
         }
+        assert_ne!(
+            app.workspace.as_ref().unwrap().session.stamp(),
+            stamp,
+            "Rhythm did not load: {:?}",
+            app.notice.as_ref().map(|n| &n.message)
+        );
         let workspace = app.workspace.as_mut().unwrap();
         let index = usize::from(alt);
         let selected = workspace.selected_track().unwrap();
@@ -1358,11 +1356,9 @@ fn fx_without_selection_follows_the_track_created_by_a_browser_kit() {
         .first()
         .unwrap();
     BrowserKit::new(session.stamp(), kit, true).enqueue(&ctx, session, None);
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !app.browser.pump(&ctx, session, None, 0.0).unwrap() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    assert!(!app.browser.pump(&ctx, session, None, 0.0).unwrap());
+    app.browser.wait_for_kit();
+    assert!(app.browser.pump(&ctx, session, None, 0.0).unwrap());
     let added = app.browser.take_factory_kit_track().unwrap();
     assert_eq!(session.track_id(1), Some(added));
     ws.arrangement.selection = None;

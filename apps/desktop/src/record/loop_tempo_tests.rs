@@ -206,7 +206,7 @@ fn f0148_a_loop_take_counted_in_at_another_tempo_starts_and_wraps_there() {
         let mut clock = SteppedClock::connect(&mut app);
         app.recording.settings.count_in_bars = 1;
         app.playback.seek(beat);
-        clock.step(&mut app);
+        clock.step();
         app.recording_action(RecordingAction::Start, &ctx);
         let directory = capture(&app).directory().to_owned();
         for &tempo in tempos {

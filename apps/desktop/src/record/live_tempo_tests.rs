@@ -497,7 +497,8 @@ fn f0140_a_tempo_tapped_during_the_count_in_applies_at_once() {
         let mut app = open(document, &ctx, tmp.path());
         let mut store = std::collections::BTreeMap::new();
         store.insert("count_in_bars".to_owned(), "1".to_owned());
-        app.recording.restore_count_in(Some(&Stored(store)));
+        app.recording
+            .restore_count_in_from_storage(Some(&Stored(store)));
         let original = manifest(&app).clone();
         let stamp = session(&app).stamp();
         app.playback

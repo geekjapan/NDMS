@@ -456,7 +456,7 @@ mod tests {
             let plan = SessionTakePlan::new(session, track, 0, 48_000, 0).unwrap();
             let mut clock = SteppedClock::connect(&mut app);
             app.playback.play_recording_test_clock();
-            clock.step(&mut app);
+            clock.step();
             app.start_slot_plan(stamp, plan, None, None, Capture::synthetic_slot)
                 .unwrap();
             let old_journal = app.recording.active_take_journal().unwrap().to_owned();

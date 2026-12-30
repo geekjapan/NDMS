@@ -8,6 +8,7 @@ pub(crate) use commands::ArrangementCommand;
 mod rename;
 
 use super::*;
+use crate::settings::loc;
 use ndms_session::Section;
 
 pub(super) const HEIGHT: f32 = 22.;
@@ -42,6 +43,17 @@ enum Mode {
         index: usize,
         boundary: usize,
     },
+}
+
+/// Beats to scroll in a frame for a drag at `x`, from 0.3 to 2 by how deep it is in the 40 points
+/// at either side.
+pub(super) fn edge_scroll(ui: &Ui, x: f32, rect: Rect) -> f64 {
+    let depth = (x - (rect.right() - 40.)).max(0.) - (rect.left() + 40. - x).max(0.);
+    if depth == 0. {
+        return 0.;
+    }
+    ui.ctx().request_repaint();
+    f64::from(depth.signum()) * f64::from(depth.abs() / 40.).clamp(0.15, 1.) * 2.
 }
 
 fn display_name(section: &Section, index: usize) -> String {
@@ -191,10 +203,8 @@ impl Lane {
         }) else {
             return 0.;
         };
-        let depth = (x - (rect.right() - 40.)).max(0.) - (rect.left() + 40. - x).max(0.);
-        if start == stamp && depth != 0. {
-            ui.ctx().request_repaint();
-            f64::from(depth.signum()) * f64::from(depth.abs() / 40.).clamp(0.15, 1.) * 2.
+        if start == stamp {
+            edge_scroll(ui, x, rect)
         } else {
             0.
         }
@@ -212,8 +222,8 @@ impl Lane {
     pub(super) fn toggle(&mut self, ui: &mut Ui, header: Rect, result: &mut ArrangementInput) {
         let button = Rect::from_center_size(header.right_center() - vec2(42., 0.), vec2(72., 20.));
         if ui
-            .place(button, Button::new("Sections").selected(!self.hidden))
-            .on_hover_text("Toggle sections")
+            .place(button, Button::new(loc("Sections")).selected(!self.hidden))
+            .on_hover_text(loc("Toggle sections"))
             .clicked()
         {
             let show = self.hidden;
@@ -259,8 +269,9 @@ impl Arrangement {
             ui.id().with("arrangement-sections"),
             Sense::click_and_drag(),
         );
-        response
-            .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Arrangement sections"));
+        response.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, true, loc("Arrangement sections"))
+        });
         let primary = egui::PointerButton::Primary;
         let (pointer, pressed, released, alt, cancelled) = ui.input(|i| {
             (

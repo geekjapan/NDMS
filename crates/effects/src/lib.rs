@@ -325,6 +325,9 @@ pub trait Processor: Send + std::any::Any {
         false
     }
 
+    /// Block until a background worker has something to hand over for a pending update.
+    fn wait_for_update(&self) {}
+
     fn scope_cpu_index(&self) -> Option<usize> {
         None
     }
@@ -752,6 +755,14 @@ impl Effect {
         self.processor
             .as_deref()
             .is_some_and(Processor::has_pending_update)
+    }
+
+    /// Let a test wait for a background worker instead of a clock. May block.
+    #[doc(hidden)]
+    pub fn wait_for_update(&self) {
+        if let Some(processor) = &self.processor {
+            processor.wait_for_update();
+        }
     }
 
     pub fn cv_output(&self, index: u32) -> Option<f32> {
