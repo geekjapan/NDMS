@@ -51,7 +51,7 @@ mod midi_panel;
 mod mosaic;
 pub(crate) use mosaic::{
     FileImport as MosaicFileImport, open as open_sample, show_mapping as show_mosaic_mapping,
-    take_audition as take_mosaic_audition,
+    take_audition as take_mosaic_audition, take_pack_install as take_mosaic_pack_install,
 };
 mod operator;
 mod pendulum;
@@ -86,7 +86,7 @@ mod window;
 mod xl;
 use compare::Compare;
 pub(crate) use compare::CompareEdit;
-use parameters::{AutomationEditor, parameter_groups, parameters};
+use parameters::{AutomationEditor, parameter_groups, parameters, patch};
 use racks::{RackInspector, rack_kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +245,30 @@ pub(crate) struct DeviceEditor {
         )
     ))]
     plugins: plugins::PluginInspector,
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+impl DeviceEditor {
+    pub(crate) fn poll_lane_learn(
+        &mut self,
+        _ctx: &egui::Context,
+    ) -> Option<(crate::editor::LearnTarget, u32)> {
+        None
+    }
+
+    pub(crate) fn learn_lane(
+        &mut self,
+        _session: &ProjectSession,
+        _target: crate::editor::LearnTarget,
+    ) -> Result<(), &'static str> {
+        Err("This system has no plug-in editors.")
+    }
 }
 
 impl DeviceEditor {
@@ -2114,6 +2138,14 @@ impl DeviceEditor {
                         meters.read(chain.session, chain.track, &mut scope, &mut audio)
                     });
                     let observed = live.map_or(&[][..], |(scope, _, _)| scope);
+                    let voices = self
+                        .device_meters
+                        .as_ref()
+                        .and_then(|meters| meters.active_voices(chain.session, chain.track))
+                        .and_then(|active| patch::voices(instrument_kind?, &params, active));
+                    if let Some(voices) = voices {
+                        ui.label(theme::secondary(format!("Voices {voices}")));
+                    }
                     // The wheel turns the instrument itself: some do not hear a MIDI one.
                     let track_wheel = Some(
                         self.device_meters
@@ -2280,10 +2312,7 @@ impl DeviceEditor {
                                 chain.track.into(),
                                 twin::Live {
                                     scope: observed,
-                                    keys: reader.and_then(|(track, r)| {
-                                        let input = r.twin_input(track)?;
-                                        Some(twin::Keys { input, gates: &[] })
-                                    }),
+                                    input: reader.and_then(|(track, r)| r.twin_input(track)),
                                     actions: reader
                                         .and_then(|(track, r)| r.instrument_actions(track)),
                                     lfos: twin::lfos(|part, lfo| {

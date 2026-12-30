@@ -913,6 +913,13 @@ impl crate::devices_editor::DeviceEditor {
 }
 
 #[cfg(test)]
+impl BinaryInspector {
+    pub(super) fn withdraw_test_approval(&mut self, plugin: PluginId) {
+        self.approved.remove(&plugin);
+    }
+}
+
+#[cfg(test)]
 impl super::PluginInspector {
     pub(in crate::devices_editor) fn seed_reviewed_test_plugin(
         &mut self,

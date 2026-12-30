@@ -531,3 +531,44 @@ fn selected_instrument_also_supports_owner_run_plain_scripts_but_not_read_tools(
     session.undo(result.stamp).unwrap();
     assert!(session.track_id(0).is_none());
 }
+
+#[test]
+fn f1273_scripts_cannot_pass_an_outside_preset_path_to_preset_loaders() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside_wav = dir.path().join("secret.wav");
+    std::fs::write(&outside_wav, b"RIFF").unwrap();
+    let preset_path = dir.path().join("outside.notapreset");
+    std::fs::write(
+        &preset_path,
+        serde_json::json!({
+            "FormatVersion": 1,
+            "DisplayName": "Outside",
+            "Type": "builtin-instrument",
+            "BuiltinKind": 17,
+            "MosaicProgram": format!(
+                "mosaic 1\nfile {}\ngroup\nzone f=0 root=60 klo=0 khi=127\n",
+                outside_wav.display()
+            ),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let path_json = serde_json::to_string(&preset_path.to_string_lossy()).unwrap();
+
+    let host = host();
+    let session = ProjectSession::new(ProjectDocument::new());
+    let cancel = Cancellation::default();
+    let before = session.document().manifest().clone();
+
+    for source in [
+        format!("nota.apply_user_preset({{path:{path_json},targetTrackId:0}});"),
+        format!("nota.load_mosaic_preset({{name:{path_json}}});"),
+        format!("nota.load_mosaic_preset({{name:'Outside',folder:{path_json}}});"),
+    ] {
+        assert!(
+            stage(&host, &session, &source, &cancel).is_err(),
+            "script should not load outside preset: {source}"
+        );
+    }
+    assert_eq!(session.document().manifest(), &before);
+}

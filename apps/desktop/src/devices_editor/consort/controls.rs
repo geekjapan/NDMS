@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::devices_editor::{
+    fields::dimmed,
     parameters::{focus::Scope, instrument_control, record_touch, units::Quantity},
     volt::wheel,
 };
@@ -229,6 +230,16 @@ impl Controls<'_, '_> {
             self.options(ui, mode);
             patch.indicator(ui, &[I(10)]);
             patch.indicator(ui, &[I(11)]);
+            // The two ladders, the second one `spacing` octaves off: ConsortViews.cs:188-243.
+            let second = (cutoff.value() + (spacing.value() - 0.5) * 0.6).clamp(-0.5, 1.5);
+            let [first, second] =
+                [cutoff.value(), second].map(|raw| units::Scale::Cutoff.format(raw));
+            let [low, high] = if mode.value() < 0.25 {
+                ["HP", "LP"]
+            } else {
+                ["L", "R"]
+            };
+            ui.label(theme::secondary(format!("{low} {first} · {high} {second}")));
         });
         crate::devices_editor::filter_graph::show(
             ui,
@@ -389,7 +400,7 @@ impl Controls<'_, '_> {
             self.toggle(ui, poly, "True poly · 16");
             self.toggle(ui, unison, "Unison detune");
         });
-        ui.add_enabled_ui(poly.value() <= 0.5, |ui| {
+        dimmed(ui, poly.value() > 0.5, |ui| {
             ui.horizontal_wrapped(|ui| {
                 self.options(ui, mode);
                 self.toggle(ui, multi, "Multi trig");

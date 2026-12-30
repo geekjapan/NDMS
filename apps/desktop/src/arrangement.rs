@@ -31,6 +31,7 @@ use crate::workspace_ui::dock::TrackHeadersSide;
 use serde_json::Value;
 
 pub(crate) mod add_track;
+mod audio_take;
 mod audio_waveform;
 use audio_waveform::AudioWaveform;
 mod automation;
@@ -51,7 +52,9 @@ mod loop_brace;
 mod loop_outline;
 mod meter_track;
 mod modular;
+mod pitch_scale;
 pub(crate) use modular::ModularHeaders;
+use pitch_scale::PitchScale;
 mod overview;
 mod sections;
 mod selection;
@@ -72,7 +75,7 @@ use add_track::{AddTrack, TrackMenu};
 const HEADER: f32 = 252.0;
 const OVERVIEW: f32 = 31.0;
 const RULER: f32 = 28.0;
-const ROW: f32 = 72.0;
+const ROW: f32 = 54.0;
 const MIN_ZOOM: f64 = 4.0;
 const MAX_ZOOM: f64 = 524_288.0;
 
@@ -86,6 +89,7 @@ pub(crate) struct ArrangementTransport<'a> {
     pub(crate) beat: f64,
     pub(crate) playing: bool,
     pub(crate) recording: &'a [MidiTake],
+    pub(crate) audio_recording: &'a [crate::record::live_audio::AudioTake],
     pub(crate) session_recording: &'a [crate::record::SessionClipPreview],
     pub(crate) pending_audio_track: Option<ArrangementAudioImports<'a>>,
     pub(crate) mixer: crate::mixer::compact::Readout<'a>,
@@ -97,6 +101,7 @@ impl From<(f64, bool)> for ArrangementTransport<'_> {
             beat,
             playing,
             recording: &[],
+            audio_recording: &[],
             session_recording: &[],
             pending_audio_track: None,
             mixer: Default::default(),
@@ -136,14 +141,20 @@ struct ClipScene<'a> {
 
 struct ClipBody<'a> {
     item: ClipTarget<'a>,
+    /// The track whose lane shows the clip. It gives the colour.
+    on: &'a Track,
     rect: Rect,
     start_beat: f64,
     selected: bool,
     response: Option<&'a egui::Response>,
+    pitches: Option<PitchScale>,
     adsr_edit: Option<(
         audio_view::AdsrInteraction,
         Option<audio_tools::RetainedTime>,
     )>,
+    /// The edge that a drag resizes, or would resize from here.
+    edge: Option<TrimEdge>,
+    reshape: Option<resize_drag::Reshape<'a>>,
 }
 
 pub struct Arrangement {
@@ -174,6 +185,9 @@ pub struct Arrangement {
     clip_focus: Option<egui::Id>,
     reveal_moved_clip: Option<(Stamp, ClipId)>,
     drag: Option<ClipDrag>,
+    /// The clips that show with the length a drag gives them.
+    reshaped: Vec<ClipId>,
+    drag_tip: Option<resize_drag::DragTip>,
     sample_hover: Option<(TrackId, Option<f64>)>,
     adsr_drag: Option<audio_view::AdsrDrag>,
     waveform_details: std::collections::HashMap<(ClipId, bool), (u64, audio_tools::Detail)>,
@@ -248,6 +262,8 @@ impl Default for Arrangement {
             clip_focus: None,
             reveal_moved_clip: None,
             drag: None,
+            reshaped: Vec::new(),
+            drag_tip: None,
             sample_hover: None,
             adsr_drag: None,
             waveform_details: Default::default(),
@@ -1195,6 +1211,7 @@ impl Arrangement {
             beat: position,
             playing,
             recording,
+            audio_recording,
             session_recording,
             pending_audio_track,
             mixer,
@@ -1339,6 +1356,7 @@ impl Arrangement {
         let mut outline = Outline::new(session, song);
         outline.apply_folds(song, &self.folded_groups);
         self.takes.sync(session, ui);
+        self.sizing.follow(song);
         let open = self.selection.map(|selection| selection.track);
         self.sizing.slim_groups(ui, song, open);
         // The Returns and Master stay below the tracks and scroll together when they do not fit
@@ -1358,6 +1376,7 @@ impl Arrangement {
         );
         let (footer_header, footer_canvas) = columns.split(footer.view);
         self.lanes.begin(session);
+        self.apply_touch(session, song);
         self.lanes.set_paste_ruler(ui.id().with("time-ruler"));
         let tempo_response = (self.master_lane_visible(session) && self.tempo_lane.showing_tempo(session)).then(|| {
             let clip = ui.clip_rect();
@@ -1556,7 +1575,11 @@ impl Arrangement {
             scale,
         );
         ui.painter().rect_filled(body_header, 0.0, themed(PANEL));
-        let mut drag_preview = Vec::new();
+        let mut landings = Vec::new();
+        self.drag_tip = None;
+        if self.drag.is_none() {
+            self.reshaped.clear();
+        }
         let selection = self.selected_scope(session, song);
         let selected_partners: std::collections::HashSet<_> = selection
             .iter()
@@ -1693,6 +1716,7 @@ impl Arrangement {
                         role("LaneB"),
                     ));
                 }
+                let audio_take = audio_recording.iter().find(|take| take.track == track.id);
                 // A slim group has no room for an envelope (ArrangementView.LaneControl.cs:76).
                 if self.automation.shows(self.automation_mode, Some(track.id))
                     && !self.sizing.slim(track.id)
@@ -1705,6 +1729,7 @@ impl Arrangement {
                         lane,
                         scale,
                         canonical_scale,
+                        audio_take,
                         &mut result,
                     );
                     continue;
@@ -1800,6 +1825,10 @@ impl Arrangement {
                         self.snap_beat(song, scale.beat(pointer.x.max(origin))),
                     ));
                 }
+                let take = recording
+                    .iter()
+                    .find(|take| take.track == track.id && take.scene.is_none());
+                let pitches = PitchScale::of_track(&track.clips, take);
                 for (clip_index, clip) in track.clips.iter().enumerate() {
                     self.clip(
                         ui,
@@ -1813,22 +1842,20 @@ impl Arrangement {
                         clip_index,
                         track,
                         clip,
+                        pitches,
                         song,
                         &outline,
                         rows,
                         assets,
                         session,
                         &mut result,
-                        &mut drag_preview,
+                        &mut landings,
                         &selected_partners,
                         over_new_rows,
                         track_menu.language,
                     );
                 }
-                if let Some(take) = recording
-                    .iter()
-                    .find(|take| take.track == track.id && take.scene.is_none())
-                {
+                if let Some(take) = take {
                     let left = scale.x(take.start);
                     let rect = clip_rect(
                         left,
@@ -1856,7 +1883,18 @@ impl Arrangement {
                     }
                     let color = track_color(track.color);
                     painter.rect_filled(rect, 2.0, color.gamma_multiply(0.24));
-                    take.paint_miniature(&painter, rect, color, |beat| scale.x(beat));
+                    let area = waveform_rect(rect);
+                    if let Some(pitches) = pitches.filter(|_| area.is_positive()) {
+                        take.paint_notes(
+                            &painter.with_clip_rect(area.intersect(lane)),
+                            color,
+                            |beat| scale.x(beat),
+                            |pitch| pitches.place(area, pitch),
+                        );
+                    }
+                }
+                if let Some(take) = audio_take {
+                    audio_take::paint(&painter, lane, canonical_scale, &song.tempo, take);
                 }
                 if let Some(pending) = placeholder.as_ref().filter(|p| p.track == Some(track.id)) {
                     paint_pending_audio_clip(
@@ -1948,7 +1986,7 @@ impl Arrangement {
                         last,
                     },
                     drag,
-                    &mut drag_preview,
+                    &mut landings,
                     &mut result.commands,
                 );
             }
@@ -2164,50 +2202,24 @@ impl Arrangement {
                 last: last_row,
             },
         );
-        for preview in drag_preview {
-            let border = themed(AMBER);
-            painter.rect_filled(preview.rect, 4.0, border.linear_multiply(0.22));
-            if let Some((previous, audio)) = preview.audio {
-                let area = waveform_rect(preview.rect);
-                for (left, right) in [
-                    (previous.left(), area.left().min(area.center().x)),
-                    (area.right().max(area.center().x), previous.right()),
-                ] {
-                    let hidden = Rect::from_min_max(
-                        pos2(left, previous.top()),
-                        pos2(right, previous.bottom()),
-                    )
-                    .intersect(previous);
-                    if hidden.is_positive() {
-                        painter.rect_filled(hidden, 0.0, role("BgApp").linear_multiply(0.75));
-                    }
-                }
-                if area.is_positive() {
-                    painter.rect_filled(area, 0.0, mix(role("BgApp"), border, 0.22));
-                    audio.paint(
-                        &painter,
-                        area,
-                        border,
-                        ClipScene {
-                            session,
-                            song,
-                            assets,
-                            scale,
-                        },
-                        self.waveform_detail(ui, audio.id, true),
-                        None,
-                    );
-                }
-            }
-            painter.rect_stroke(
-                preview.rect,
-                4.0,
-                Stroke::new(1.0, border),
-                StrokeKind::Inside,
-            );
+        for landing in landings {
+            let scale = match landing.item.clip.content {
+                ClipContent::Audio { .. } => canonical_scale,
+                ClipContent::Midi(_) => scale,
+            };
+            let scene = ClipScene {
+                session,
+                song,
+                assets,
+                scale,
+            };
+            self.paint_landing(ui, &painter, landing, scene);
         }
         if clip.x_range().contains(playhead_x) {
             painter.vline(playhead_x, clip.y_range(), Stroke::new(1.0, themed(AMBER)));
+        }
+        if let Some(tip) = self.drag_tip.take() {
+            tip.paint(&painter);
         }
         tempo_mapping.paint(
             ui,
@@ -2558,7 +2570,103 @@ impl Arrangement {
             result.selection_detail = Some(detail);
         }
         let menu_targets = response.id.with("track-menu-targets");
-        if response.secondary_clicked() {
+        self.headers.register_focus(&response);
+        let group_link = group.then(|| route["editLink"] == true);
+        let stamp = session.stamp();
+        let fill = if selected {
+            role("SelHeaderBg") // ArrangementView.cs:2786
+        } else if response.hovered() {
+            themed(SELECTED)
+        } else if frozen || live_freeze.is_some() {
+            role("FrozenHeaderBg")
+        } else {
+            themed(PANEL)
+        };
+        let painter = ui.painter().with_clip_rect(row);
+        tray.paint(&painter, row, fill, track_color(track.color));
+        let painter = painter.with_clip_rect(rect);
+        if response.has_focus() {
+            painter.rect_stroke(
+                target.shrink(2.0),
+                3.0,
+                Stroke::new(1.0, themed(AMBER)),
+                StrokeKind::Inside,
+            );
+        }
+        let key = Some(track.id);
+        let content_right = rect.right() - header_mix::METER_ROOM;
+        // The name's line, then the levels 24 below it, centred until the row is large.
+        let upper = if large {
+            17.
+        } else {
+            (rect.height() - 42.) / 2. + 9.
+        };
+        let title_center = if frozen {
+            12.
+        } else {
+            (content_bottom - rect.top()) / 2.
+        };
+        if show_key {
+            let button = if group {
+                let center = if compact { title_center } else { upper };
+                Rect::from_min_size(
+                    pos2(target.right() + gap, rect.top() + center - side / 2.0),
+                    vec2(side, side),
+                )
+            } else if compact {
+                Rect::from_min_size(rect.min + vec2(6., title_center - 10.), vec2(20., 20.))
+            } else {
+                Rect::from_min_size(rect.min + vec2(7., upper + 13.), vec2(23., 20.))
+            };
+            self.lane_switch(ui, key, button, session, &track.title);
+        }
+        let title_y = if !compact {
+            upper
+        } else if frozen {
+            6.
+        } else {
+            (content_bottom - rect.top()) / 2.
+        };
+        let short_title =
+            processing_audio || compact && (frozen || show_key) || group || target.width() < 66.0;
+        let mut fold_response = None;
+        if group {
+            let area = Rect::from_center_size(
+                pos2(rect.left() + 17., rect.top() + title_y),
+                vec2(18., 18.),
+            );
+            let mut button = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("arrangement-fold", track.id))
+                    .max_rect(area)
+                    .layout(egui::Layout::centered_and_justified(
+                        egui::Direction::LeftToRight,
+                    )),
+            );
+            button.spacing_mut().interact_size.y = area.height();
+            let fold = crate::mixer::fold_button_response(
+                &mut button,
+                track,
+                self.folded_groups.contains(&track.id),
+                " in Arrangement",
+            );
+            if fold.clicked() {
+                self.toggle_group(track.id);
+                ui.ctx().request_repaint();
+            }
+            fold_response = Some(fold);
+        } else if !short_title {
+            painter.text(
+                rect.left_top() + vec2(12.0, title_y),
+                Align2::LEFT_CENTER,
+                format!("{:02}", track.number),
+                numeric(11.0),
+                themed(SUBTLE),
+            );
+        }
+        let menu_response =
+            fold_response.map_or_else(|| response.clone(), |fold| response.union(fold));
+        if menu_response.secondary_clicked() {
             if !selected
                 || self
                     .selection
@@ -2575,10 +2683,7 @@ impl Arrangement {
             ui.data_mut(|data| data.insert_temp(menu_targets, targets));
             response.request_focus();
         }
-        self.headers.register_focus(&response);
-        let group_link = group.then(|| route["editLink"] == true);
-        let stamp = session.stamp();
-        TrackMenu::context(&response, |ui| {
+        TrackMenu::context(&menu_response, |ui| {
             let targets = ui.data(|data| data.get_temp::<Vec<TrackId>>(menu_targets));
             let Some(targets) =
                 targets.filter(|ids| ids.iter().all(|&id| session.track_index(id).is_some()))
@@ -2714,94 +2819,6 @@ impl Arrangement {
             self.track_edit_menu(ui, language, regular, &targets, result);
             single.then_some(track.id)
         });
-        let fill = if selected {
-            role("SelHeaderBg") // ArrangementView.cs:2786
-        } else if response.hovered() {
-            themed(SELECTED)
-        } else if frozen || live_freeze.is_some() {
-            role("FrozenHeaderBg")
-        } else {
-            themed(PANEL)
-        };
-        let painter = ui.painter().with_clip_rect(row);
-        tray.paint(&painter, row, fill, track_color(track.color));
-        let painter = painter.with_clip_rect(rect);
-        if response.has_focus() {
-            painter.rect_stroke(
-                target.shrink(2.0),
-                3.0,
-                Stroke::new(1.0, themed(AMBER)),
-                StrokeKind::Inside,
-            );
-        }
-        let key = Some(track.id);
-        let content_right = rect.right() - header_mix::METER_ROOM;
-        // The name's line, then the levels 24 below it, centred until the row is large.
-        let upper = if large {
-            17.
-        } else {
-            (rect.height() - 42.) / 2. + 9.
-        };
-        let title_center = if frozen {
-            12.
-        } else {
-            (content_bottom - rect.top()) / 2.
-        };
-        if show_key {
-            let button = if group {
-                let center = if compact { title_center } else { upper };
-                Rect::from_min_size(
-                    pos2(target.right() + gap, rect.top() + center - side / 2.0),
-                    vec2(side, side),
-                )
-            } else if compact {
-                Rect::from_min_size(rect.min + vec2(6., title_center - 10.), vec2(20., 20.))
-            } else {
-                Rect::from_min_size(rect.min + vec2(7., upper + 13.), vec2(23., 20.))
-            };
-            self.lane_switch(ui, key, button, session, &track.title);
-        }
-        let title_y = if !compact {
-            upper
-        } else if frozen {
-            6.
-        } else {
-            (content_bottom - rect.top()) / 2.
-        };
-        let short_title =
-            processing_audio || compact && (frozen || show_key) || group || target.width() < 66.0;
-        if group {
-            let area = Rect::from_center_size(
-                pos2(rect.left() + 17., rect.top() + title_y),
-                vec2(18., 18.),
-            );
-            let mut button = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt(("arrangement-fold", track.id))
-                    .max_rect(area)
-                    .layout(egui::Layout::centered_and_justified(
-                        egui::Direction::LeftToRight,
-                    )),
-            );
-            button.spacing_mut().interact_size.y = area.height();
-            if crate::mixer::fold_button(
-                &mut button,
-                track,
-                self.folded_groups.contains(&track.id),
-                " in Arrangement",
-            ) {
-                self.toggle_group(track.id);
-                ui.ctx().request_repaint();
-            }
-        } else if !short_title {
-            painter.text(
-                rect.left_top() + vec2(12.0, title_y),
-                Align2::LEFT_CENTER,
-                format!("{:02}", track.number),
-                numeric(11.0),
-                themed(SUBTLE),
-            );
-        }
         let title_x = if group || compact && show_key {
             29.0
         } else if short_title {
@@ -2901,13 +2918,36 @@ impl Arrangement {
                     .x
             };
             // A folded group says how many tracks it hides, and its name gives way to that
-            // (ArrangementView.cs:2382).
+            // (ArrangementView.cs:2382). Otherwise the kind follows the name as in NameTagPanel
+            // (ArrangementView.cs:2442, 2449, 2513-2517, 3203-3228).
             let hidden = (group && self.folded_groups.contains(&track.id))
                 .then(|| format!("· {}", outline.tracks_inside(song, track)));
-            let room = hidden
-                .as_deref()
-                .map_or(0.0, |count| width(count, display(10.0)) + 6.0);
-            let room = (name.width() - room).max(0.0);
+            let linked_kind;
+            let show_kind = recordable && (!compact || row.width() >= 200.0);
+            let tag = match status.filter(|_| status_line.is_none() && !(compact && frozen)) {
+                _ if hidden.is_some() => hidden.as_deref().unwrap_or_default(),
+                Some(status) => status,
+                None if players.is_some() || !show_kind => "",
+                None if linked => {
+                    linked_kind = format!("{} · {}", loc(track.kind), loc("Linked"));
+                    &linked_kind
+                }
+                None => loc(track.kind),
+            };
+            const NAME: f32 = 14.0;
+            let reserve = if hidden.is_some() {
+                width(tag, display(10.0)) + 6.0
+            } else if !processing_audio && !tag.is_empty() {
+                let need = width(tag, display(10.0)) + 6.0;
+                if name.width() - need >= NAME {
+                    need
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let room = (name.width() - reserve).max(0.0);
             title(
                 painter.with_clip_rect(target.shrink2(vec2(3.0, 0.0))),
                 name.left_center(),
@@ -2922,18 +2962,6 @@ impl Arrangement {
                     INK
                 }),
             );
-            // Otherwise the kind follows the name where both fit whole.
-            let linked_kind;
-            let tag = match status.filter(|_| status_line.is_none() && !(compact && frozen)) {
-                _ if hidden.is_some() => hidden.as_deref().unwrap_or_default(),
-                Some(status) => status,
-                None if players.is_some() => "",
-                None if linked => {
-                    linked_kind = format!("{} · {}", loc(track.kind), loc("Linked"));
-                    &linked_kind
-                }
-                None => loc(track.kind),
-            };
             let ink = themed(if status_line.is_none() && status.is_some() {
                 SOLO
             } else {
@@ -2943,7 +2971,7 @@ impl Arrangement {
             if hidden.is_some()
                 || !processing_audio
                     && !tag.is_empty()
-                    && used + width(tag, display(10.0)) <= name.width()
+                    && used + width(tag, display(10.0)) <= name.width() + 0.5
             {
                 title(
                     painter.with_clip_rect(target),
@@ -3205,15 +3233,16 @@ impl Arrangement {
         lane: Rect,
         scale: Scale<'_>,
         index: usize,
-        track: &Track,
-        clip: &Clip,
+        track: &'a Track,
+        clip: &'a Clip,
+        pitches: Option<PitchScale>,
         song: &'a Song,
         outline: &Outline,
         rows: &Rows,
         assets: &'a Assets,
         session: &ProjectSession,
         input: &mut ArrangementInput,
-        drag_preview: &mut Vec<DragPreview<'a>>,
+        landings: &mut Vec<Landing<'a>>,
         selected_partners: &std::collections::HashSet<ClipId>,
         over_new_rows: bool,
         language: crate::settings::Language,
@@ -3430,9 +3459,14 @@ impl Arrangement {
                 None
             }
         };
-        let response = if let Some(cursor) = adsr_edit.as_ref().and_then(|edit| edit.cursor()) {
+        let adsr_cursor = adsr_edit.as_ref().and_then(|edit| edit.cursor());
+        let over_edge = response
+            .hover_pos()
+            .filter(|_| adsr_cursor.is_none())
+            .and_then(edge_at);
+        let response = if let Some(cursor) = adsr_cursor {
             response.on_hover_cursor(cursor)
-        } else if response.hover_pos().is_some_and(|p| edge_at(p).is_some()) {
+        } else if over_edge.is_some() {
             response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
         } else if shaping || ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
             response
@@ -3659,6 +3693,7 @@ impl Arrangement {
                 placement,
                 anchor_beat: scale.beat(cursor.x),
                 sample_only: false,
+                leaving: false,
                 device_track,
             });
             if matches!(placement, Placement::Move)
@@ -3708,17 +3743,55 @@ impl Arrangement {
                         ..
                     } = &command
                     {
-                        painter.text(
-                            pointer + vec2(0., -12.),
-                            Align2::CENTER_BOTTOM,
-                            format!("Offset {:.3}", region.offset),
-                            egui::FontId::monospace(12.),
-                            themed(AMBER),
-                        );
+                        let value = resize_drag::decimals(region.offset, 3);
+                        self.drag_tip = Some(resize_drag::DragTip {
+                            pointer,
+                            text: language
+                                .text("Offset {value} beats")
+                                .replace("{value}", &value),
+                        });
                     }
+                    previews.push(Landing {
+                        rect,
+                        item: ClipTarget {
+                            id,
+                            index,
+                            track,
+                            clip,
+                            partner,
+                        },
+                        on: track,
+                        start_beat: clip.start,
+                        opacity: 1.0,
+                        selected: true,
+                        edge: None,
+                        reshape: Some(resize_drag::Reshape::new(
+                            clip,
+                            authored,
+                            drag.placement,
+                            [clip.start, clip.end],
+                            std::slice::from_ref(&command),
+                            None,
+                        )),
+                    });
                     edits.push(command);
                 }
             } else if let Some(edge) = drag.placement.edge() {
+                let bar = self.edit_grid(song).bar;
+                // A stretch names the clip's start (ArrangementView.LaneControl.cs 1633-1640).
+                let named = if matches!(
+                    drag.placement,
+                    Placement::Trim(TrimEdge::End) | Placement::Loop
+                ) {
+                    TrimEdge::End
+                } else {
+                    TrimEdge::Start
+                };
+                let tip = |[start, end]: [f64; 2]| {
+                    let beat = if named == TrimEdge::End { end } else { start };
+                    Some(resize_drag::DragTip::beat(pointer, beat, bar))
+                };
+                self.drag_tip = tip([clip.start, clip.end]);
                 for item in &scope {
                     let authored = clip_document(session, item.track, item.index);
                     let member_beat = if edge == TrimEdge::End {
@@ -3747,22 +3820,38 @@ impl Arrangement {
                         previews.clear();
                         break;
                     };
+                    let span = [trim.start, trim.end];
+                    if item.id == id {
+                        self.drag_tip = tip(span);
+                    }
+                    let reshape = resize_drag::Reshape::new(
+                        item.clip,
+                        authored,
+                        drag.placement,
+                        span,
+                        &trim.commands,
+                        trim.audio,
+                    );
                     edits.extend(trim.commands);
                     if outline.hidden(item.track) {
                         continue;
                     }
                     let row = outline.position(item.track);
-                    previews.push(DragPreview {
-                        rect: preview(row, trim.start, trim.end),
-                        audio: trim.audio.map(|audio| {
-                            (
-                                waveform_rect(preview(row, item.clip.start, item.clip.end)),
-                                audio,
-                            )
-                        }),
+                    previews.push(Landing {
+                        rect: preview(row, span[0], span[1]),
+                        item: *item,
+                        on: item.track,
+                        start_beat: span[0],
+                        opacity: 1.0,
+                        selected: item.id == id || !item.partner,
+                        edge: (item.id == id).then_some(edge),
+                        reshape: Some(reshape),
                     });
                 }
             } else if let Placement::Copy { linked } = drag.placement {
+                // The read-out keeps naming the clip that is copied.
+                let bar = self.edit_grid(song).bar;
+                self.drag_tip = Some(resize_drag::DragTip::beat(pointer, clip.start, bar));
                 if lane.x_range().contains(pointer.x)
                     && ui.clip_rect().contains(pointer)
                     && (0.0..rows.bottom()).contains(&(pointer.y - rows_top))
@@ -3770,11 +3859,17 @@ impl Arrangement {
                         copy_drag::targets(song, outline, &scope, target - clip.start, row_offset)
                 {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
-                    for item in &copies {
+                    for (source, item) in scope.iter().zip(&copies) {
                         if let Some(row) = item.row {
-                            previews.push(DragPreview {
+                            previews.push(Landing {
                                 rect: preview(row, item.start, item.end),
-                                audio: None,
+                                item: *source,
+                                on: &song.tracks[outline.rows[row]],
+                                start_beat: item.start,
+                                opacity: 0.5,
+                                selected: true,
+                                edge: None,
+                                reshape: None,
                             });
                         }
                     }
@@ -3799,8 +3894,11 @@ impl Arrangement {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                 }
             }
-            if response.dragged() {
-                drag_preview.extend(previews);
+            self.reshaped.clear();
+            if response.dragged() || !edits.is_empty() {
+                let reshaped = previews.iter().filter(|clip| clip.reshape.is_some());
+                self.reshaped.extend(reshaped.map(|clip| clip.item.id));
+                landings.extend(previews);
             }
             if response.drag_stopped() {
                 self.drag = None;
@@ -3812,12 +3910,15 @@ impl Arrangement {
                 commands.extend(edits);
             }
         }
-        if over_new_rows
-            && self.drag.is_some_and(ClipDrag::moving)
-            && (self.selected_clip == Some(id)
-                || self.additional.iter().any(|&(selected, _)| selected == id))
-            || !in_view
-        {
+        if self.reshaped.contains(&id) || !in_view {
+            return;
+        }
+        let dragged = self.selected_clip == Some(id)
+            || self.additional.iter().any(|&(selected, _)| selected == id);
+        if self.drag.is_some_and(|drag| {
+            // A new track takes only the clips that are selected themselves.
+            drag.moving() && (over_new_rows && dragged || drag.leaving && (dragged || partner))
+        }) {
             return;
         }
         self.paint_clip(
@@ -3838,11 +3939,56 @@ impl Arrangement {
                     clip,
                     partner,
                 },
+                on: track,
                 rect,
                 start_beat: clip.start,
                 selected,
                 response: Some(&response),
+                pitches,
                 adsr_edit: adsr_edit.map(|edit| (edit, retained)),
+                edge: over_edge,
+                reshape: None,
+            },
+        );
+    }
+
+    /// ArrangementView.LaneControl.cs 1600-1613 at ea4778c2.
+    fn paint_landing(
+        &mut self,
+        ui: &Ui,
+        painter: &Painter,
+        landing: Landing<'_>,
+        scene: ClipScene<'_>,
+    ) {
+        let Landing {
+            rect,
+            item,
+            on,
+            start_beat,
+            opacity,
+            selected,
+            edge,
+            reshape,
+        } = landing;
+        let lane = Rect::from_x_y_ranges(painter.clip_rect().x_range(), rect.y_range());
+        let mut ghost = painter.clone();
+        ghost.multiply_opacity(opacity);
+        self.paint_clip(
+            ui,
+            &ghost,
+            lane,
+            scene,
+            ClipBody {
+                item,
+                on,
+                rect,
+                start_beat,
+                selected,
+                response: None,
+                pitches: PitchScale::of_track(on.clips.iter().chain([item.clip]), None),
+                adsr_edit: None,
+                edge,
+                reshape,
             },
         );
     }
@@ -3864,51 +4010,54 @@ impl Arrangement {
         painter: &Painter,
         lane: Rect,
         scene: ClipScene<'_>,
-        body: ClipBody<'_>,
+        clip_body: ClipBody<'_>,
     ) {
         let ClipScene {
             session,
             song,
-            assets,
             scale,
+            ..
         } = scene;
         let ClipBody {
             item,
+            on,
             rect,
             start_beat,
             selected,
             response,
-            adsr_edit,
-        } = body;
+            ..
+        } = clip_body;
         let ClipTarget {
-            id,
             index,
             track,
             clip,
             partner,
+            ..
         } = item;
-        let length = clip.end - clip.start;
+        let reshape = clip_body.reshape.as_ref();
+        let length = reshape.map_or(clip.end - clip.start, |reshape| reshape.length);
         let shown = rect.intersect(lane);
         if !shown.is_positive() {
             return;
         }
         let authored = clip_document(session, track, index);
         let canvas = role("BgApp");
-        let mut tone = track_color(track.color);
-        if !clip.active || track.mute {
+        let mut tone = track_color(on.color);
+        if !clip.active || on.mute {
             tone = mix(tone, canvas, 0.55);
         }
-        let painter = painter.with_clip_rect(shown);
-        let outline = if response.is_some_and(egui::Response::has_focus) {
-            themed(AMBER)
-        } else if selected {
-            themed(INK)
-        } else if partner {
-            themed(SOLO)
-        } else {
-            tone.gamma_multiply(0.50) // ArrangementView.cs:3799
-        };
+        let frame = painter.with_clip_rect(shown);
         let solid = solid_clips();
+        let outline = if response.is_some_and(egui::Response::has_focus) {
+            Some(themed(AMBER))
+        } else if selected {
+            Some(themed(INK))
+        } else if partner {
+            Some(themed(SOLO))
+        } else {
+            (!solid).then(|| tone.gamma_multiply(0.68))
+        };
+        // ArrangementView.LaneControl.cs 2244-2275 and ArrangementView.cs 3807-3808 at ea4778c2.
         let (body, title_fill, detail) = if solid {
             // ArrangementView.cs:3807-3812, ArrangementView.LaneControl.cs:2263
             let shade = role("ShadeDown");
@@ -3933,69 +4082,142 @@ impl Arrangement {
                 tone,
             )
         };
-        let stroke = Stroke::new(if selected { 1.5 } else { 1.0 }, outline);
-        let loop_region = midi_loop(authored);
+        let stroke = outline.map_or(Stroke::NONE, |outline| {
+            Stroke::new(if selected { 1.5 } else { 1.0 }, outline)
+        });
+        let loop_region = reshape.map_or_else(|| midi_loop(authored), |reshape| reshape.region);
         let joints = loop_region.and_then(|region| {
             loop_outline::LoopOutline::visible(rect, lane, scale, start_beat, length, region)
         });
-        let band = Rect::from_min_max(
-            rect.min + vec2(1.0, 1.0),
-            pos2(rect.right() - 1.0, rect.top() + 17.0),
-        );
-        let painter = if let Some(joints) = &joints {
-            joints.paint(&painter, body, title_fill, stroke)
+        let corner = ui.visuals().widgets.inactive.corner_radius.nw;
+        let inner_painter = if let Some(joints) = &joints {
+            let seam = outline.map_or(Stroke::new(1.0, detail), |_| stroke);
+            joints.paint(&frame, body, stroke, seam);
+            joints.inside(&frame)
         } else {
-            let corner = ui.visuals().widgets.inactive.corner_radius.nw;
-            painter.rect_filled(rect, corner, body);
-            painter.rect_stroke(rect, corner, stroke, StrokeKind::Inside);
-            painter.rect_filled(
-                band,
-                egui::CornerRadius {
-                    nw: corner.saturating_sub(1),
-                    ne: corner.saturating_sub(1),
+            frame.rect_filled(rect, corner, body);
+            frame.rect_stroke(rect, corner, stroke, StrokeKind::Inside);
+            frame.clone()
+        };
+        let label = named(rect) && self.labels.visible(self.clip_names, track, index, authored);
+        let title_band = || {
+            let (tall, inset, size) = if solid {
+                (12.0, 0.0, 9.5)
+            } else {
+                (15.0, 1.0, 10.0)
+            };
+            let height = if named(rect) { tall } else { 3.0 };
+            let band = Rect::from_min_max(
+                rect.min + vec2(inset, inset),
+                pos2(rect.right() - inset, rect.top() + height),
+            );
+            if let Some(joints) = &joints {
+                joints.title(&frame, height, title_fill);
+            } else {
+                let corner = corner.saturating_sub(inset as u8);
+                let top = egui::CornerRadius {
+                    nw: corner,
+                    ne: corner,
                     sw: 0,
                     se: 0,
-                },
-                title_fill,
-            );
-            painter
+                };
+                frame.rect_filled(band, top, title_fill);
+            }
+            if label {
+                let (painter, y) = if joints.is_some() && !solid {
+                    (&inner_painter, rect.top() + 11.)
+                } else {
+                    (&frame, band.center().y)
+                };
+                title(
+                    painter.clone(),
+                    pos2(band.left() + 5.0, y),
+                    &clip.title,
+                    band.width() - 10.0,
+                    size,
+                    contrast_ink(title_fill),
+                );
+            }
         };
-        let compact_loop = joints.is_some() && rect.height() <= 30.;
-        if !compact_loop && self.labels.visible(self.clip_names, track, index, authored) {
-            let y = if joints.is_some() {
-                rect.top() + 11.
-            } else {
-                band.center().y
+        if !solid {
+            title_band();
+        }
+        if let Some(edge) = clip_body.edge {
+            let left = match edge {
+                TrimEdge::Start => rect.left(),
+                TrimEdge::End => rect.right() - 2.5,
             };
-            title(
-                painter.clone(),
-                pos2(band.left() + 5.0, y),
-                &clip.title,
-                band.width() - 10.0,
-                10.0,
-                ink_on(title_fill),
+            frame.rect_filled(
+                Rect::from_x_y_ranges(left..=left + 2.5, rect.y_range()),
+                0.0,
+                role("MarkerHot"),
             );
         }
-        let waveform_area = if compact_loop {
-            rect.shrink2(vec2(2., 6.))
-        } else {
-            waveform_rect(rect)
-        };
+        let shape = self.paint_content(ui, &inner_painter, lane, scene, clip_body, detail);
+        if solid {
+            title_band();
+        }
+        if let Some((adsr, edit)) = shape {
+            adsr.paint(
+                &inner_painter,
+                &edit,
+                response.is_some_and(|clip| selected || clip.hovered()),
+                detail,
+                song.tempo.clock_bpm(self.playhead),
+            );
+        }
+    }
+
+    /// Draw the notes or the waveform of a clip. An audio clip returns its fades.
+    fn paint_content(
+        &mut self,
+        ui: &Ui,
+        painter: &Painter,
+        lane: Rect,
+        scene: ClipScene<'_>,
+        body: ClipBody<'_>,
+        detail: Color32,
+    ) -> Option<(audio_view::AdsrFrame, audio_view::AdsrInteraction)> {
+        let ClipScene {
+            session,
+            song,
+            assets,
+            scale,
+        } = scene;
+        let ClipBody {
+            item,
+            on: _,
+            rect,
+            start_beat,
+            selected,
+            response,
+            pitches,
+            adsr_edit,
+            edge: _,
+            mut reshape,
+        } = body;
+        let ClipTarget {
+            id,
+            index,
+            track,
+            clip,
+            ..
+        } = item;
+        let original = clip.end - clip.start;
+        let length = reshape.as_ref().map_or(original, |reshape| reshape.length);
+        let authored = clip_document(session, track, index);
+        let waveform_area = waveform_rect(rect);
         let inner = waveform_area.intersect(lane);
         if !inner.is_positive() {
-            return;
+            return None;
         }
         match &clip.content {
             ClipContent::Midi(notes) => {
-                let low = notes
-                    .iter()
-                    .map(|note| note.pitch)
-                    .fold(f32::INFINITY, f32::min);
-                let high = notes
-                    .iter()
-                    .map(|note| note.pitch)
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let pitch_span = (high - low).max(6.0);
+                let pitches = pitches?;
+                let loop_region = reshape
+                    .as_ref()
+                    .map_or_else(|| midi_loop(authored), |reshape| reshape.region);
+                let place = |beat| reshape.as_ref().map_or(beat, |clip| clip.place(beat));
                 for part in occurrences(
                     loop_region,
                     length,
@@ -4003,8 +4225,8 @@ impl Arrangement {
                     scale.beat(inner.right()) - start_beat,
                 ) {
                     for note in notes {
-                        let start = note.start.max(part.begin);
-                        let end = note.end.min(part.end);
+                        let start = place(note.start).max(part.begin);
+                        let end = place(note.end).min(part.end);
                         if end <= start {
                             continue;
                         }
@@ -4012,15 +4234,16 @@ impl Arrangement {
                         let left = scale.x(origin + start).max(waveform_area.left());
                         let right = scale.x(origin + end).min(waveform_area.right());
                         if left < right {
-                            let y = inner.bottom()
-                                - (note.pitch - low + 1.0) / (pitch_span + 2.0) * inner.height();
+                            let (top, height) = pitches.place(waveform_area, note.pitch);
+                            let y = top + height / 2.0;
                             painter.line_segment(
-                                [pos2(left, y), pos2(right, y)],
-                                Stroke::new(2.0, detail),
+                                [pos2(left, y), pos2(right.max(left + 2.0), y)],
+                                Stroke::new(height, detail),
                             );
                         }
                     }
                 }
+                None
             }
             ClipContent::Audio { reference, .. } => {
                 let Some(waveform) = assets.waveforms.get(reference) else {
@@ -4033,7 +4256,7 @@ impl Arrangement {
                             themed(MUTED),
                         );
                     }
-                    return;
+                    return None;
                 };
                 let Ok(waveform) = waveform else {
                     painter.text(
@@ -4043,22 +4266,25 @@ impl Arrangement {
                         readable(9.0),
                         themed(DANGER),
                     );
-                    return;
+                    return None;
                 };
                 if length <= 0. {
-                    return;
+                    return None;
                 }
-                let mut audio = AudioWaveform::read(item, waveform, authored, start_beat, length);
+                let read = || AudioWaveform::read(item, waveform, authored, start_beat, original);
+                let mut audio = match &mut reshape {
+                    Some(reshape) => reshape.waveform(read),
+                    None => read(),
+                };
                 let (mut edit, retained) = adsr_edit.unwrap_or_else(|| {
                     (
                         audio_view::AdsrInteraction::idle(audio_view::read_adsr(authored)),
-                        audio_tools::RetainedTime::read(authored),
+                        audio_tools::RetainedTime::read(authored).filter(|_| reshape.is_none()),
                     )
                 });
                 let shape_length = retained
                     .as_ref()
                     .map_or(length, |time| time.local(&song.tempo, clip.end));
-                let adsr_frame = clip_adsr_frame(rect, shape_length);
                 if selected
                     && !edit.owns_pointer
                     && let Some(preview) = audio_view::editor_preview(ui.ctx(), id, session.stamp())
@@ -4077,13 +4303,7 @@ impl Arrangement {
                     self.waveform_detail(ui, id, response.is_none()),
                     retained.as_ref(),
                 );
-                adsr_frame.paint(
-                    &painter,
-                    &edit,
-                    selected || response.is_some_and(egui::Response::hovered),
-                    detail,
-                    song.tempo.clock_bpm(self.playhead),
-                );
+                Some((clip_adsr_frame(rect, shape_length), edit))
             }
         }
     }
@@ -4102,6 +4322,8 @@ struct ClipDrag {
     placement: Placement,
     anchor_beat: f64,
     sample_only: bool,
+    /// The dragged clips show where they will land, so their old places are empty.
+    leaving: bool,
     device_track: Option<TrackId>,
 }
 
@@ -4125,9 +4347,17 @@ fn clip_sample_target(session: &ProjectSession, track: TrackId) -> Option<Prepar
     Some(PreparedSampleTarget::Instrument { track, kind })
 }
 
-struct DragPreview<'a> {
+/// A moved, copied or resized clip, as it will look where it lands
+/// (ArrangementView.LaneControl.cs 568 and 1600-1613 at ea4778c2).
+struct Landing<'a> {
     rect: Rect,
-    audio: Option<(Rect, AudioWaveform<'a>)>,
+    item: ClipTarget<'a>,
+    on: &'a Track,
+    start_beat: f64,
+    opacity: f32,
+    selected: bool,
+    edge: Option<TrimEdge>,
+    reshape: Option<resize_drag::Reshape<'a>>,
 }
 
 fn clip_tracks(tracks: &[&Track]) -> Vec<TrackId> {
@@ -4273,14 +4503,14 @@ fn overlaps_hidden_clip(outline: &Outline, scope: &[ClipTarget<'_>], delta: f64)
     })
 }
 
-fn move_targets(
+fn move_targets<'a>(
     song: &Song,
     outline: &Outline,
-    targets: &[ClipTarget<'_>],
+    targets: &[ClipTarget<'a>],
     delta: f64,
     rows: isize,
     session: &ProjectSession,
-    mut preview: impl FnMut(usize, f64, f64),
+    mut preview: impl FnMut(ClipTarget<'a>, usize, f64, f64),
 ) -> Vec<Command> {
     let delta = targets
         .iter()
@@ -4312,6 +4542,7 @@ fn move_targets(
                 row
             };
             preview(
+                *item,
                 row,
                 start_beat,
                 start_beat + (item.clip.end - item.clip.start),
@@ -4395,19 +4626,21 @@ fn paint_session_recording(
         }
     } else {
         let rect = paint_piece(start, end);
-        let area = waveform_rect(rect).intersect(lane);
+        let area = waveform_rect(rect);
         if area.is_positive()
+            && let Some(pitches) = PitchScale::of_track(std::slice::from_ref(&clip), None)
             && let Ok(midi) = ndms_recording::unroll_midi(slot, span, length, looping)
         {
-            let painter = painter.with_clip_rect(area);
+            let painter = painter.with_clip_rect(area.intersect(lane));
             for note in crate::song::array(&midi["notes"]) {
                 let at = start + note["start"].as_f64().unwrap_or_default();
                 let length = note["length"].as_f64().unwrap_or_default();
                 let pitch = note["pitch"].as_f64().unwrap_or(60.0) as f32;
-                let y = area.bottom() - pitch.clamp(0.0, 127.0) / 127.0 * area.height();
+                let (top, height) = pitches.place(area, pitch);
+                let (left, y) = (scale.x(at), top + height / 2.0);
                 painter.line_segment(
-                    [pos2(scale.x(at), y), pos2(scale.x(at + length), y)],
-                    Stroke::new(1.5, themed(INK)),
+                    [pos2(left, y), pos2(scale.x(at + length).max(left + 2.0), y)],
+                    Stroke::new(height, themed(INK)),
                 );
             }
         }
@@ -4501,39 +4734,52 @@ fn paint_pending_audio_clip(
             },
         );
     }
-    painter.text(
-        pos2(visible.left() + 6.0, visible.top() + 5.0),
-        Align2::LEFT_TOP,
-        &pending.name,
-        egui::FontId::proportional(11.0),
-        themed(MUTED),
-    );
+    if named(clip) {
+        painter.text(
+            pos2(visible.left() + 6.0, visible.top() + 2.0),
+            Align2::LEFT_TOP,
+            &pending.name,
+            egui::FontId::proportional(11.0),
+            themed(MUTED),
+        );
+    }
 }
 
 fn clip_rect(left: f32, right: f32, top: f32, height: f32) -> Rect {
-    Rect::from_min_max(pos2(left, top + 8.0), pos2(right, top + height - 8.0))
+    Rect::from_min_max(pos2(left, top + 2.0), pos2(right, top + height - 2.0))
 }
 
+/// ArrangementView.LaneControl.cs 121-129 at ea4778c2. Below 54 px a row lifts the handles
+/// a little more, so the middle of a clip's edge stays free to trim.
 fn clip_adsr_frame(rect: Rect, length: f64) -> audio_view::AdsrFrame {
-    let waveform_area = waveform_rect(rect);
-    let adsr_inset = ((rect.width() - audio_view::AdsrFrame::MIN_WIDTH) / 2.0).clamp(0.0, 6.0);
-    // Keep the fade handles away from the middle trim grip even on short rows.
-    let adsr_top = if waveform_area.height() > 8.0 {
-        (waveform_area.top() + 4.0).min(rect.center().y - 8.0)
+    let inset = ((rect.width() - audio_view::AdsrFrame::MIN_WIDTH) / 2.0).clamp(0.0, 6.0);
+    let below_title = if named(rect) && !solid_clips() {
+        18.5
     } else {
-        waveform_area.top() + 4.0
+        6.0
     };
+    let below_title = (rect.height() / 2.0 - 6.5).clamp(0.0, below_title);
     audio_view::AdsrFrame {
         rect: Rect::from_min_max(
-            pos2(rect.left() + adsr_inset, adsr_top),
-            pos2(rect.right() - adsr_inset, waveform_area.bottom() - 4.0),
+            rect.min + vec2(inset, below_title),
+            rect.max - vec2(inset, 3.0),
         ),
         length,
     }
 }
 
+/// The notes and the waveform. A Solid clip draws its title over them (StereoWaveforms.cs 134-139).
 fn waveform_rect(clip: Rect) -> Rect {
-    Rect::from_min_max(clip.min + vec2(2.0, 20.0), clip.max - vec2(2.0, 3.0))
+    if solid_clips() {
+        return Rect::from_min_max(clip.min + vec2(0.0, 2.0), clip.max);
+    }
+    let top = if named(clip) { 17.0 } else { 2.0 };
+    Rect::from_min_max(clip.min + vec2(1.0, top), clip.max - vec2(1.0, 3.0))
+}
+
+/// A clip in a row of up to 34 px keeps a thin band without its name.
+fn named(clip: Rect) -> bool {
+    clip.height() > 30.0
 }
 
 fn clip_location(track: &Track, index: usize) -> Option<(ClipKind, usize)> {
@@ -5334,11 +5580,11 @@ mod tests {
         let before = session.document().manifest().clone();
         assert!(copy_drag::targets(&song, &outline, &scope, 4., 0).is_none());
         assert!(copy_drag::targets(&song, &outline, &scope, 2., 1).is_none());
-        assert!(move_targets(&song, &outline, &scope, 4., 0, &session, |_, _, _| {}).is_empty());
+        assert!(move_targets(&song, &outline, &scope, 4., 0, &session, |_, _, _, _| {}).is_empty());
         let copies = copy_drag::targets(&song, &outline, &scope, 2., 0).unwrap();
         assert_eq!((copies[1].row, copies[1].track), (None, song.tracks[2].id));
         let mut preview = Vec::new();
-        let moves = move_targets(&song, &outline, &scope, 2., 0, &session, |row, _, _| {
+        let moves = move_targets(&song, &outline, &scope, 2., 0, &session, |_, row, _, _| {
             preview.push(row)
         });
         assert_eq!(preview, [2]);
@@ -5397,7 +5643,7 @@ mod tests {
             1.,
             2,
             &session,
-            |row, start, end| preview.push((row, start, end)),
+            |_, row, start, end| preview.push((row, start, end)),
         );
         assert_eq!(preview, [(4, 3., 5.), (3, 3., 5.)]);
         session.apply(session.stamp(), &moves).unwrap();
@@ -5414,7 +5660,7 @@ mod tests {
         selection.additional.push((scope[1].id, false));
         let both = selection.selected_scope(&session, &song);
         // The last explicitly selected clip would land outside the arrangement.
-        let moves = move_targets(&song, &outline, &both, 1., 2, &session, |_, _, _| {});
+        let moves = move_targets(&song, &outline, &both, 1., 2, &session, |_, _, _, _| {});
         session.apply(session.stamp(), &moves).unwrap();
         for t in [2, 3] {
             assert_eq!(array_of_clips(&session, t)[0]["startBeat"], 3.0);
@@ -5424,7 +5670,7 @@ mod tests {
             before["tracks"][4]["midiClips"].as_array().unwrap()
         );
         session.undo(session.stamp()).unwrap();
-        let moves = move_targets(&song, &outline, &both, -4., 1, &session, |_, _, _| {});
+        let moves = move_targets(&song, &outline, &both, -4., 1, &session, |_, _, _, _| {});
         session.apply(session.stamp(), &moves).unwrap();
         assert!(array_of_clips(&session, 2).is_empty());
         for t in [3, 4] {
@@ -5449,9 +5695,11 @@ mod tests {
         );
         assert_eq!(linked_targets(&session, &song, track, 0, true).len(), 1);
         let outline = Outline::new(&session, &song);
-        assert!(move_targets(&song, &outline, &scope, 0.0, -1, &session, |_, _, _| {}).is_empty());
+        assert!(
+            move_targets(&song, &outline, &scope, 0.0, -1, &session, |_, _, _, _| {}).is_empty()
+        );
         let before = session.document().manifest().clone();
-        let commands = move_targets(&song, &outline, &scope, 3.0, 0, &session, |_, _, _| {});
+        let commands = move_targets(&song, &outline, &scope, 3.0, 0, &session, |_, _, _, _| {});
         session.apply(session.stamp(), &commands).unwrap();
         for row in [2, 3] {
             assert_eq!(array_of_clips(&session, row)[0]["startBeat"], 5.0);

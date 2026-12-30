@@ -10,7 +10,7 @@ use ndms_session::{ClipAdsr, ClipId, Stamp};
 use serde_json::Value;
 
 use super::adsr_panel::{curve_text, level_text, time_text};
-use crate::song::Waveform;
+use crate::song::{Channels, Waveform};
 use crate::theme::{AMBER, WaveformStyle, color, role};
 
 pub(crate) fn waveform(
@@ -22,6 +22,18 @@ pub(crate) fn waveform(
     source_at: impl Fn(f32) -> f64,
     level_at: impl Fn(f32) -> f32,
 ) {
+    let wave = (wave, Channels::Both);
+    channel_waveform(painter, area, wave, (style, ink), source_at, level_at);
+}
+
+fn channel_waveform(
+    painter: &Painter,
+    area: Rect,
+    (wave, channels): (&Waveform, Channels),
+    (style, ink): (WaveformStyle, Color32),
+    source_at: impl Fn(f32) -> f64,
+    level_at: impl Fn(f32) -> f32,
+) {
     waveform_columns(painter, area, style, ink, |left, right| {
         let x = (left + right) * 0.5;
         let a = source_at(left);
@@ -29,11 +41,11 @@ pub(crate) fn waveform(
         let (start, end) = (a.min(b), a.max(b));
         let gain = level_at(x).max(0.0);
         if style == WaveformStyle::Smooth {
-            wave.smooth_statistics(start, end)
+            wave.smooth_channel_statistics(channels, start, end)
         } else {
             let first = start.floor() as usize;
             let end = (end.ceil() as usize).max(first.saturating_add(1));
-            wave.statistics(first, end)
+            wave.channel_statistics(channels, first, end)
         }
         .map(|value| value * gain)
     });
@@ -133,27 +145,77 @@ pub(crate) fn waveform_columns(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WaveLook {
+    pub style: WaveformStyle,
+    pub ink: Color32,
+    /// A pale wave shows the sample before its envelopes.
+    pub shaped: bool,
+    /// The left channel is drawn above the right one.
+    pub split: bool,
+}
+
+const CHANNEL_GAP: f32 = 2.0;
+
+/// The areas that show a wave. Split channels need more than 8 px (ClipStereoWave.cs).
+pub(crate) fn channel_areas(
+    area: Rect,
+    split: bool,
+) -> impl Iterator<Item = (Rect, Channels)> + Clone {
+    let half = (area.height() - CHANNEL_GAP) * 0.5;
+    let rows = if split && area.height() > 8.0 {
+        let left = Rect::from_min_size(area.min, vec2(area.width(), half));
+        let right = Rect::from_min_max(pos2(area.left(), area.bottom() - half), area.max);
+        [Some((left, Channels::Left)), Some((right, Channels::Right))]
+    } else {
+        [Some((area, Channels::Both)), None]
+    };
+    rows.into_iter().flatten()
+}
+
+/// The line above the right channel.
+pub(crate) fn channel_divider(painter: &Painter, area: Rect, channels: Channels, ink: Color32) {
+    if channels == Channels::Right {
+        let y = area.top() - CHANNEL_GAP * 0.5;
+        let ink = ink.gamma_multiply(56.0 / 255.0);
+        painter.hline(area.x_range(), y, Stroke::new(1.0, ink));
+    }
+}
+
 pub(crate) fn waveform_with_envelope(
     painter: &Painter,
     area: Rect,
     wave: &Waveform,
-    (style, ink): (WaveformStyle, Color32),
-    shaped: bool,
+    look: WaveLook,
     source_at: impl Fn(f32) -> f64,
     level_at: impl Fn(f32) -> f32,
 ) {
-    if shaped {
-        waveform(
+    let WaveLook { style, ink, .. } = look;
+    let rows = channel_areas(area, look.split);
+    if look.shaped {
+        let ink = ink.linear_multiply(0.22);
+        for (area, channels) in rows.clone() {
+            channel_waveform(
+                painter,
+                area,
+                (wave, channels),
+                (style, ink),
+                &source_at,
+                |_| 1.0,
+            );
+        }
+    }
+    for (area, channels) in rows {
+        channel_divider(painter, area, channels, ink);
+        channel_waveform(
             painter,
             area,
-            wave,
-            style,
-            ink.linear_multiply(0.22),
+            (wave, channels),
+            (style, ink),
             &source_at,
-            |_| 1.0,
+            &level_at,
         );
     }
-    waveform(painter, area, wave, style, ink, source_at, level_at);
 }
 
 fn append_strip(mesh: &mut Mesh, x: f32, [top, bottom]: [f32; 2], ink: Color32, pitch: f32) {

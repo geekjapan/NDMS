@@ -210,11 +210,27 @@ fn amount(text: &str, unit: &str) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 
-fn level(lane: Lane, value: f64) -> String {
+/// A typed level in the unit that [`level`] shows.
+pub(super) fn read_level(lane: Lane, text: &str) -> Option<f64> {
+    let text = text.trim().replace('−', "-").replace(',', ".");
+    match lane {
+        Lane::Volume if matches!(text.as_str(), "-∞" | "-∞ dB" | "-inf") => Some(0.),
+        Lane::Volume => Some(10_f64.powf(amount(&text, "dB")? / 20.)),
+        Lane::Pan => crate::mixer::parse_pan(&text, 100.),
+        Lane::Velocity => Some(amount(&text, "%")? / 100.),
+    }
+}
+
+pub(super) fn level(lane: Lane, value: f64) -> String {
     match lane {
         Lane::Volume if value == 0. => "−∞ dB".into(),
         Lane::Volume => format!("{:.1} dB", 20. * value.log10()).replace('-', "−"),
-        Lane::Pan => format!("{:.1}%", value * 100.),
+        // As the mixer writes it (NotaNum.Pan).
+        Lane::Pan => match (value * 100.).round_ties_even() {
+            0. => "C".into(),
+            pan if pan < 0. => format!("{}L", -pan),
+            pan => format!("{pan}R"),
+        },
         Lane::Velocity => format!("{:.0}%", value * 100.),
     }
 }
@@ -235,20 +251,13 @@ impl Reading {
                 let at = ruler.read(part, sign.is_some())?;
                 Edit::Move(sign.map_or(at - first, |sign| sign * at), false)
             }
-            Reading::Value if lane == Lane::Volume => {
-                let db = if sign.is_none() && matches!(part, "-∞" | "-∞ dB" | "-inf") {
-                    f64::NEG_INFINITY
-                } else {
-                    amount(part, "dB")?
-                };
-                sign.map_or(Edit::Set(10_f64.powf(db / 20.)), |sign| {
-                    Edit::Gain(db * sign)
-                })
-            }
-            Reading::Value => {
-                let value = amount(part, "%")? / 100.;
-                sign.map_or(Edit::Set(value), |sign| Edit::Level(value * sign))
-            }
+            Reading::Value => match (sign, lane) {
+                (None, _) => Edit::Set(read_level(lane, part)?),
+                (Some(sign), Lane::Volume) => Edit::Gain(amount(part, "dB")? * sign),
+                (Some(sign), Lane::Pan | Lane::Velocity) => {
+                    Edit::Level(amount(part, "%")? / 100. * sign)
+                }
+            },
             _ => Edit::Bend(amount(&text, "%")? / 100., false),
         })
     }

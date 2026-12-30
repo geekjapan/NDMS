@@ -1013,3 +1013,78 @@ fn rack_twin_edits_change_one_chain_and_refuse_a_clip() {
     }
     assert_eq!(*session.document().manifest(), before);
 }
+
+/// Nota opens the same card on a rack chain (InstrumentEdit.cs:25-83 at ea4778c2).
+#[test]
+fn a_twin_on_a_rack_chain_takes_the_edits_of_a_track() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    use ndms_session::RackEdit;
+
+    let twin = || Chain {
+        instrument: Child {
+            kind: 18,
+            payload: Payload::Bytes(FACTORY.to_vec()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains = vec![Chain::default(), twin()];
+    let (document, reference) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let document = document
+        .with_manifest(json!({"formatVersion":39,
+            "tracks":[{"type":1,"instrument":{"kind":3,"state":reference},"midiClips":[]}]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let rack = session
+        .device_id(track, ndms_session::DeviceKind::Instrument, 0)
+        .unwrap();
+    let chain = |edit| Command::EditRack {
+        rack,
+        edit: RackEdit::EditTwin { chain: 1, edit },
+    };
+    let bytes = |session: &ProjectSession| {
+        let state = session.rack_state(rack).unwrap();
+        state.chains[1].instrument.payload.bytes().unwrap().to_vec()
+    };
+    let (mut alone, single) = new(FACTORY);
+    let edits = [
+        TwinEdit::ReplacePattern {
+            pattern: 2,
+            steps: vec![note(&[60, 64], 90, 80), note(&[67], 100, 50)],
+            play: true,
+        },
+        TwinEdit::Sequence {
+            pattern: 2,
+            change: TwinSequenceEdit::Length(8),
+        },
+        TwinEdit::CopySide {
+            part: TwinPart::Lower,
+            operation: TwinCopy::Swap,
+        },
+        TwinEdit::SetRoute {
+            part: TwinPart::Lower,
+            slot: None,
+            source: 1,
+            destination: 1,
+            depth_a: 0.75,
+            depth_b: 0.25,
+        },
+    ];
+    for edit in edits {
+        apply(&mut alone, single, edit.clone());
+        session.apply(session.stamp(), &[chain(edit)]).unwrap();
+        assert_eq!(bytes(&session), state(&alone));
+    }
+    let routes = |session: &ProjectSession| {
+        let state = bytes(session);
+        let routes = session.twin_routes(TwinSource::Chain(&state), TwinPart::Lower);
+        routes.unwrap().len()
+    };
+    let edited = routes(&session);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(routes(&session) + 1, edited);
+}

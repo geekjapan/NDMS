@@ -12,6 +12,7 @@ const INIT: &[u8] = include_bytes!("twin/twin.bin");
 const MORPH: &[u8] = include_bytes!("twin/morph.bin");
 const INIT_PCM: &[u8] = include_bytes!("twin/twin.f32le");
 const MORPH_PCM: &[u8] = include_bytes!("twin/morph.f32le");
+const STEAL: &[u8] = include_bytes!("twin/steal.f32le");
 
 fn new(state: Option<&[u8]>, rate: u32) -> Result<Instrument, InstrumentError> {
     let temp = tempfile::tempdir().unwrap();
@@ -501,6 +502,18 @@ fn new_layer_voice_fades_a_steal_in_its_new_part_without_allocating() {
         });
         assert!(tail.iter().any(|frame| frame[0].abs() > 1e-3));
         assert!(tail.iter().all(|frame| frame[1].abs() < 1e-6));
+        if first == 4096 {
+            // The right channel of the first 100 frames matches the pinned Twin (TwinVoices.cpp:377-388).
+            assert_eq!(STEAL.len(), 400);
+            for (frame, reference) in next.iter().zip(STEAL.as_chunks().0) {
+                let reference = f32::from_le_bytes(*reference);
+                assert!(
+                    (frame[1] - reference).abs() < 1e-6,
+                    "{} for {reference}",
+                    frame[1]
+                );
+            }
+        }
         assert!(next[..pan].iter().all(|frame| frame[1].abs() < 1e-6));
         assert!(next[pan..100].iter().any(|frame| frame[1].abs() > 1e-3));
         assert!(next[256..].iter().any(|frame| frame[1].abs() > 1e-3));
@@ -831,6 +844,36 @@ fn mode_change_is_local_and_voice_shares_recover_after_a_cap_increase() {
     });
 }
 
+/// A stolen voice fades for 4 ms before its new note starts. A new cap, share or voice mode
+/// meanwhile releases what sounds and lets that note start, and its key still ends it
+/// (Twin.cpp:357-366, TwinVoices.cpp:234-241,408-421 at ea4778c2).
+#[test]
+fn a_note_waiting_for_a_stolen_voice_outlives_a_new_voice_cap() {
+    let state = layout_state(&[
+        ("mode", 1.),
+        ("share", 0.),
+        ("lo.a.aenvr", 0.),
+        ("up.a.aenvr", 0.),
+    ]);
+    let mut block = [[0.; 2]; 1024];
+    for (edit, value, sounding) in [
+        ("voices", 0., Some(1)),
+        ("share", 1., Some(1)),
+        ("lo.voicemode", 1., Some(1)),
+    ] {
+        let mut synth = new(Some(&state), 48000).unwrap();
+        allocator::assert_no_heap(|| {
+            // Lower has two voices below the split key, so the third note steals one.
+            synth.process(&mut block[..64], &[on(0, 40), on(0, 43), on(32, 47)]);
+            automate(&mut synth, edit, value);
+            synth.process(&mut block, &[]);
+            assert_eq!(synth.active_voices(), sounding, "{edit}");
+            synth.process(&mut block, &[off(0, 47)]);
+            assert_eq!(synth.active_voices(), Some(0), "{edit}");
+        });
+    }
+}
+
 /// The original forgets the key of a note that waits for a stolen voice while the voice mode
 /// changes, and never ends the note.
 #[test]
@@ -846,7 +889,6 @@ fn a_note_that_waits_for_a_stolen_voice_ends_with_its_key_after_a_mode_change() 
     synth.process(&mut block, &[off(0, 69)]);
     assert_eq!(synth.active_voices(), Some(0));
 }
-
 // Last stereo frame of each 512-frame interval from Nota ea4778c2 at 48 kHz.
 #[test]
 fn live_matrix_inserts_and_unison_match_native_intervals() {

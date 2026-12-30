@@ -32,6 +32,7 @@ fn at(canvas: Rect, beat: f32, value: f32) -> Pos2 {
 #[test]
 fn f0988_automation_overlay_uses_first_active_parameter_and_bends_moves_and_deletes() {
     let mut ui = panel();
+    ui.rows_of_72();
     let canvas = rect(&ui.frame(vec![], Modifiers::NONE), "Keys automation · Pan");
     let clips = ui.session().document().manifest()["tracks"][0]["midiClips"].clone();
     ui.drag(at(canvas, 6., 0.), at(canvas, 6., 0.25), Modifiers::ALT);

@@ -231,6 +231,59 @@ fn local_pitch_wheel_changes_only_the_selected_chain_or_nested_pad() {
     }
 }
 
+/// A Twin's step record takes what reaches the instrument (TwinVoices.cpp:259-267 at ea4778c2),
+/// so a pad of a nested drum rack records its tuned note (DrumRack.h:55-57, DrumRack.cpp:43-56).
+#[test]
+fn a_twin_on_a_chain_or_nested_pad_tells_the_notes_it_gets() {
+    let twin = || Child {
+        kind: 18,
+        ..Child::default()
+    };
+    let mut drum = RackState::empty(RackKind::Drum);
+    for (trigger, tune) in [(61, 5), (62, 0)] {
+        drum.chains.push(Chain {
+            instrument: twin(),
+            trigger,
+            tune,
+            ..Chain::default()
+        });
+    }
+    let mut state = RackState::empty(RackKind::Instrument);
+    state.chains.push(Chain {
+        instrument: twin(),
+        key: [0, 60],
+        ..Chain::default()
+    });
+    state.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let mut rack = prepare(&state, 128);
+    let root = rack.observe();
+    let mut nested = None;
+    rack.observe_nested_drums(|_, readback| nested = Some(readback));
+    let nested = nested.unwrap();
+    assert!(root.twin_input(1).is_none());
+    let inputs = [
+        root.twin_input(0),
+        nested.twin_input(0),
+        nested.twin_input(1),
+    ];
+    let inputs = inputs.map(Option::unwrap);
+    let mut cursors = inputs.map(|input| input.cursor());
+    let played = [note(0, 60, 100), note(8, 61, 90), note(16, 61, 0)];
+    let mut frames = [[0.0; 2]; 128];
+    no_allocations(|| rack.process(&mut frames, &played, context(0)));
+    let mut heard = [0, 1, 2].map(|i| inputs[i].read(&mut cursors[i]).unwrap());
+    // A chain without MIDI effects passes every release on.
+    heard[0].retain(|(pitch, velocity)| *velocity > 0 || *pitch == 60);
+    assert_eq!(heard, [vec![(60, 100)], vec![(66, 90), (66, 0)], vec![]]);
+}
+
 #[test]
 fn restores_native_key_split_macro_pan_and_levels() {
     let state = RackState::decode(RackKind::Instrument, CURRENT).unwrap();

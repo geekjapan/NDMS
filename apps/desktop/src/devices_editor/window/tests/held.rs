@@ -485,7 +485,8 @@ fn rack_instruments_and_midi_devices_are_heard_while_held() {
     let window = [&lead[..], &["Synth: Device parameters"]].concat();
     let gui = [&lead[..], &["Synth: Dedicated device editor"]].concat();
     for path in [&inline, &window] {
-        check(Place::Keys, path, "cutoff", rack(Instrument(0)), 5);
+        // The name in Synth.cpp:66 at ea4778c2.
+        check(Place::Keys, path, "Cutoff", rack(Instrument(0)), 5);
     }
     check(Place::Keys, &gui, "Cutoff", rack(Instrument(0)), 5);
     let inline = [&lead[..], &["Velocity"]].concat();
@@ -627,7 +628,12 @@ fn sweep_panels(stage: DeviceKind, kinds: &[i32], track: bool, pages: Option<&[&
                 for from in handle.points {
                     for by in [egui::vec2(18., -14.), egui::vec2(-18., 14.)] {
                         let label = &handle.label;
-                        let (early, held, saved) = panel.drag(from, from + by);
+                        let (early, held, mut saved) = panel.drag(from, from + by);
+                        // Let go, the Twin's pad drops Z for a quarter of a second and then
+                        // saves (TwinViews.cs:28,91-103 at ea4778c2).
+                        if label.starts_with("Expression pad") {
+                            saved.extend((0..3).flat_map(|_| panel.commands(vec![])));
+                        }
                         if !saved_values(&early).is_empty() {
                             missing.push(format!("{name} {label:?} saved while held"));
                         }

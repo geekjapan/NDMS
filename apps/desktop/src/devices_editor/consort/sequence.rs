@@ -3,7 +3,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use super::*;
-use crate::devices_editor::parameters::{instrument_control, record_touch};
+use crate::devices_editor::{
+    fields::dimmed,
+    parameters::{instrument_control, record_touch},
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Step {
@@ -40,6 +43,7 @@ pub(super) fn show(
     ui: &mut Ui,
     controls: &mut Controls<'_, '_>,
     params: &[Parameter],
+    patch: &Patch,
     state: &mut State,
     scope: &[f32],
 ) {
@@ -67,9 +71,9 @@ pub(super) fn show(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             controls.choices(ui, mode, &["Off", "Seq", "Arp"]);
-            if arp {
+            dimmed(ui, !arp, |ui| {
                 controls.choices(ui, octaves, &["1 oct", "2 oct", "3 oct"]);
-            }
+            });
             controls.choices(ui, ratchet, &["×2", "×3", "×4"]);
             controls.number(ui, length, "Steps", 1., 16., 0);
         });
@@ -80,6 +84,9 @@ pub(super) fn show(
             controls.number(ui, swing, "Swing %", 50., 75., 1);
             controls.choices(ui, order, &["Fwd", "Back", "Rnd"]);
             controls.toggle(ui, latch, "Latch");
+            ui.label(theme::secondary("Gate / clock"));
+            patch.indicator(ui, &[O(11), O(10)]);
+            patch.indicator(ui, &[O(12)]);
             if let Some(note) = scope.get(24).filter(|n| (0.0..=127.0).contains(*n)) {
                 ui.label(theme::secondary(format!(
                     "Playing {}",
