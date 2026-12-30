@@ -457,6 +457,14 @@ impl RecordingState {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_prevent_auto_apply(&mut self) {
+        let Phase::Capturing(capture) = &mut self.phase else {
+            panic!("no open capture");
+        };
+        capture.test_prevent_auto_apply();
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_test_count_in(&mut self, bars: u8) {
         self.settings.count_in_bars = bars;
     }

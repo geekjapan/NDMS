@@ -2189,6 +2189,11 @@ impl Capture {
         self.request_stop();
     }
 
+    #[cfg(test)]
+    pub(super) fn test_prevent_auto_apply(&mut self) {
+        self.report.parameter_recovery_note = Some("Parameter recovery issue in test.".into());
+    }
+
     pub(super) fn report(&self) -> &CaptureReport {
         &self.report
     }

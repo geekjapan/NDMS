@@ -449,8 +449,9 @@ fn f2195_stop_reports_a_take_that_could_not_be_added() {
     let take = journal(&app).unwrap().to_owned();
     let before = app.workspace.as_ref().unwrap().session.stamp();
     push(&mut app, &ctx, &mut input, 0, [0.125; 2]);
-    // The device skipped 1,024 frames, so the owner has to review this take.
-    push(&mut app, &ctx, &mut input, 2048, [0.25; 2]);
+    // Nota ea4778c2 fills lost input with silence and lands the take
+    // (recording/EngineRecording.cpp 351-358), so force a recovery issue that requires review.
+    app.recording.test_prevent_auto_apply();
     let reply = reviewed(&mut app, &ctx, "stop", "Approve stop");
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     assert_eq!(text(&reply), HostRequestError::TakeNotAdded.message());
@@ -881,7 +882,9 @@ fn f2195_an_arm_button_pressed_during_the_take_does_not_answer_for_it() {
         let mut input = roll_input(&mut app, &ctx);
         push(&mut app, &ctx, &mut input, 0, [0.125; 2]);
         if skipped {
-            push(&mut app, &ctx, &mut input, 2048, [0.25; 2]);
+            // Nota ea4778c2 lands a gap with silence (recording/EngineRecording.cpp 351-358);
+            // force a recovery issue that requires owner review so Stop returns TakeNotAdded.
+            app.recording.test_prevent_auto_apply();
         }
         let track = app.workspace.as_ref().unwrap().session.track_id(1).unwrap();
         let stamp_before = app.workspace.as_ref().unwrap().session.stamp();

@@ -398,6 +398,7 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
+    let mut tapped_beat = 0.0;
     for (time, bpm) in [(10.0, 120.0), (10.6, 100.0)] {
         open(&mut app, &ctx);
         let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("bpm tap".into())]);
@@ -409,7 +410,17 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
         }
         app.recording_tick(&ctx);
         assert!(app.recording.capturing());
-        let tempo = app.workspace.as_ref().unwrap().song.base_bpm;
+        // Nota ea4778c2 writes manual tempo changes during a running Arrangement take to the
+        // master Tempo lane (EngineRecordingMidi.cpp 402-407, EngineAutomationWrite.cpp 174-240).
+        tapped_beat = app.playback.beat;
+        let tempo = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .playback_tempo()
+            .unwrap()
+            .clock_bpm(tapped_beat);
         assert!((tempo - bpm).abs() < 1e-9, "{tempo} BPM");
     }
     app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
@@ -418,7 +429,15 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
-    assert!((app.workspace.as_ref().unwrap().song.base_bpm - 100.0).abs() < 1e-9);
+    let after = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .playback_tempo()
+        .unwrap()
+        .clock_bpm(tapped_beat);
+    assert!((after - 100.0).abs() < 1e-9, "{after} BPM");
 }
 
 fn activate_device(app: &mut Desktop, ctx: &Context, modifiers: Modifiers) {
