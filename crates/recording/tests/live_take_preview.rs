@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
+    sync::{Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
 
+use ndms_media::Audio;
+
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_recording::{
-    AudioRoute, MidiMode, MidiRoute, Recorder, RecordingConfig, Source, TakePreview, WaveChannel,
-    open_arrangement_with_midi_previews, open_with_take_preview,
+    AudioRoute, MidiMode, MidiRoute, Recorder, RecordingConfig, RecordingSpan, Source, TakePreview,
+    WaveChannel, open_arrangement_with_midi_previews, open_held_take, open_with_take_preview,
 };
 
 fn config() -> RecordingConfig {
@@ -240,4 +243,89 @@ fn arrangement_audio_previews_keep_the_channels_of_each_track_apart() {
     assert_eq!(mono.levels(WaveChannel::Mix, 0..64, 0..192), None);
     assert!(stereo.peaks().is_empty() && stereo.notes().is_empty());
     assert_eq!(recorder.finish(192).unwrap().takes()[0].audio.len(), 2);
+}
+
+#[test]
+fn a_held_take_keeps_more_input_than_the_queue_until_its_start_is_known() {
+    const START: u64 = 1_000;
+    const END: u64 = 1_600;
+    let level = |frame: u64| frame as f32 / 4_096.0;
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.punch_in = None;
+    config.audio.push(AudioRoute {
+        track: 3,
+        channels: 1,
+        source: Source::Internal,
+    });
+    let queue = config.audio_queue_frames;
+    let start = Arc::new(OnceLock::new());
+    let placed = start.clone();
+    let (mut stream, recorder) = open_held_take(temp.path(), config, None, move || {
+        placed.get().copied().map(Ok)
+    })
+    .unwrap();
+    let capture = &mut stream.audio[0];
+    for frame in (0..END).step_by(64) {
+        // The writer empties the queue while the start is still unknown.
+        while capture.available_frames() < 64 {
+            assert!(!recorder.writer_failed());
+            thread::yield_now();
+        }
+        let input: Vec<_> = (frame..frame + 64).map(|at| [level(at); 2]).collect();
+        assert_eq!(capture.push(4, frame, &input), 64);
+    }
+    assert!(END as usize > queue * 4);
+    let preview = recorder.take_preview().unwrap();
+    assert!(preview.peaks().is_empty());
+
+    let known = start.set(RecordingSpan {
+        start: START,
+        punch_in: None,
+        punch_out: None,
+        loop_frames: None,
+        project_loop: None,
+    });
+    assert!(known.is_ok());
+    let preview = await_preview(&recorder, |value| !value.peaks().is_empty());
+    // The first bar of the preview covers the first frames after the start.
+    assert!((level(START)..level(START + 32)).contains(&preview.peaks()[0]));
+    let recording = recorder.finish(END).unwrap();
+    let take = &recording.takes()[0];
+    assert_eq!((take.start_frame, take.frame_count), (START, END - START));
+    assert_eq!(take.audio[0].missing_frames, 0);
+    let saved = Audio::read(&take.audio[0].path).unwrap().frames;
+    assert_eq!(saved.len() as u64, END - START);
+    for (at, frame) in (START..).zip(saved) {
+        assert_eq!(frame, [level(at); 2]);
+    }
+}
+
+#[test]
+fn a_held_take_placed_after_its_last_input_saves_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.punch_in = None;
+    config.audio.push(AudioRoute {
+        track: 3,
+        channels: 1,
+        source: Source::Internal,
+    });
+    let start = Arc::new(OnceLock::new());
+    let placed = start.clone();
+    let (mut stream, recorder) = open_held_take(temp.path(), config, None, move || {
+        placed.get().copied().map(Ok)
+    })
+    .unwrap();
+    assert_eq!(stream.audio[0].push(4, 0, &[[0.5; 2]; 64]), 64);
+    // Stopping a take that never launched leaves it at its planned start.
+    let known = start.set(RecordingSpan {
+        start: 1_000,
+        punch_in: None,
+        punch_out: None,
+        loop_frames: None,
+        project_loop: None,
+    });
+    assert!(known.is_ok());
+    assert!(recorder.finish(64).unwrap().takes().is_empty());
 }

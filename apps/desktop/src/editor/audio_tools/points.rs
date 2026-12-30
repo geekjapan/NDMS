@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::editor::field::{self, Beats, Input};
+use crate::settings::loc;
 use crate::workspace_ui::time_ruler::time_text;
 
 #[derive(Clone, Copy)]
@@ -270,7 +271,7 @@ pub(super) fn section(
     let cut = range.map(|r| edits::cut(items, r, bounds));
     let items = cut.as_deref().unwrap_or(items);
     let Some((first, last, low, high)) = edits::span(items) else {
-        ui.label(secondary("Select a point or time range."));
+        ui.label(secondary(loc("Select a point or time range.")));
         return None;
     };
     let ruler = Ruler {

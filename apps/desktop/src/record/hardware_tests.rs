@@ -53,12 +53,7 @@ fn f0872_device_changes_skip_only_missing_lanes_and_keep_one_undo() {
         writer.push(42, 1_000_000, &signal);
         app.recording_tick(&ctx);
         app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while app.recording.capturing() {
-            app.recording_tick(&ctx);
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        app.finish_take(&ctx);
         let Phase::Review(review) = &app.recording.phase else {
             panic!("{:?}", app.recording.message)
         };

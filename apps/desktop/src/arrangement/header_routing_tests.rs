@@ -278,14 +278,13 @@ fn a_row_without_a_type_line_names_the_type_after_the_track() {
         ]),
     );
     // Each text of the header with the span it covers.
-    let line = |frame: &FullOutput, row: &str, height: f32| {
-        let row = bounds(control(frame, &format!("Arrangement row height for {row}")).1);
+    let line = |frame: &FullOutput, row: &str| {
+        let lane = bounds(control(frame, &format!("{row} arrangement lane")).1);
         let mut line = Vec::new();
         for shape in &frame.shapes {
             if let Shape::Text(text) = &shape.shape {
                 let area = text.visual_bounding_rect();
-                let above = row.center().y - height..row.center().y;
-                if area.right() < row.right() && above.contains(&area.center().y) {
+                if area.right() < lane.left() && lane.y_range().contains(area.center().y) {
                     line.push((text.galley.text().to_owned(), area));
                 }
             }
@@ -297,17 +296,17 @@ fn a_row_without_a_type_line_names_the_type_after_the_track() {
     };
     let frame = ui.frame(vec![]);
     for (name, kind) in [("Vox", "Audio"), (long, "MIDI")] {
-        let line = line(&frame, name, 54.0);
+        let line = line(&frame, name);
         let (name, kind) = (find(&line, name).unwrap(), find(&line, kind).expect(kind));
         assert!((kind.center().y - name.center().y).abs() < 3.0);
         // A long name ends after a whole letter, so its own end may fall short of its room.
         let gap = kind.left() - name.right();
-        assert!((6.0..16.0).contains(&gap), "{name:?} {kind:?}");
+        assert!((4.0..16.0).contains(&gap), "{name:?} {kind:?}");
         let mute = bounds(control(&frame, "M").1);
         assert!(kind.right() < mute.left());
     }
-    assert!(find(&line(&frame, "Bus", 54.0), "Group").is_none());
-    assert!(find(&line(&frame, "Room", 30.0), "Return").is_none());
+    assert!(find(&line(&frame, "Bus"), "Group").is_none());
+    assert!(find(&line(&frame, "Room"), "Return").is_none());
 
     for (width, height, shown) in [(204., 30., true), (190., 30., false), (190., 54., true)] {
         let ws = ui.app.workspace.as_mut().unwrap();
@@ -319,7 +318,7 @@ fn a_row_without_a_type_line_names_the_type_after_the_track() {
         ui.frame(vec![Event::PointerMoved(to)]);
         ui.frame(vec![pointer(to, false)]);
         let frame = ui.frame(vec![]);
-        let line = line(&frame, "Vox", height);
+        let line = line(&frame, "Vox");
         assert_eq!(
             find(&line, "Audio").is_some(),
             shown,

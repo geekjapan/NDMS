@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 use ndms_session::AutomationTarget;
 use std::collections::BTreeSet;
 
@@ -76,10 +77,10 @@ impl Arrangement {
         let locked = session.automation_locked();
         let rect = Rect::from_center_size(header.right_center() - vec2(115., 0.), vec2(62., 20.));
         if ui
-            .place(rect, Button::new("Lock").selected(locked))
-            .on_hover_text(
+            .place(rect, Button::new(loc("Lock")).selected(locked))
+            .on_hover_text(loc(
                 "Lock envelopes to keep automation in place when moving or copying clips",
-            )
+            ))
             .clicked()
         {
             commands.push(Command::SetAutomationLock { enabled: !locked });

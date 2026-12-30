@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 // Control groupings and selector positions from TwinInstrumentCard at ea4778c2.
 use super::{Controls, Tab, TwinPart, TwinSide};
+use crate::settings::loc;
 use crate::theme;
 use eframe::egui::{Sense, Shape, Stroke, Ui, pos2, vec2};
 use ndms_instruments::{LfoPlayback, twin_authoring::TwinProgram};
@@ -170,7 +171,7 @@ pub(super) fn show(
                         controls.number(ui, &id("mmmode"), "Mode");
                         ui.weak("LP · BP · HP · Notch");
                     } else {
-                        ui.label("Slope");
+                        ui.label(loc("Slope"));
                         controls.choice(ui, &id("ldslope"), &["12 dB", "24 dB"]);
                     }
                 });

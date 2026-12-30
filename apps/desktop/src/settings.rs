@@ -23,7 +23,8 @@ mod shortcuts;
 pub(crate) mod storage;
 mod translations;
 pub(crate) mod updates;
-pub(crate) use translations::Translation;
+pub(crate) use clip_keys::pressed;
+pub(crate) use translations::{Translation, loc};
 #[cfg(test)]
 mod user_theme_tests;
 use shortcuts::Slot;
@@ -776,7 +777,12 @@ pub enum Language {
 }
 
 impl Language {
+    /// The wording of a running language file, else of this built-in language.
     pub fn text(self, english: &str) -> &str {
+        translations::running_text(english).unwrap_or_else(|| self.builtin_text(english))
+    }
+
+    fn builtin_text(self, english: &str) -> &str {
         if self == Self::English {
             return english;
         }
@@ -803,8 +809,86 @@ impl Language {
             "Remove stop button" => "停止ボタンを外す",
             "Duplicate below" => "下に複製",
             "Delete clip" => "クリップを削除",
+            "Choose a folder for the stems" => "ステムの保存先フォルダーを選択",
+            "The open plug-in editor may have unsaved settings." => {
+                "開いているプラグインエディターに未保存の設定がある場合があります。"
+            }
+            "Choose again to use the inherited color" => "もう一度選ぶと継承した色に戻ります",
+            "Captured" => "キャプチャ",
+            "Track diagram" => "トラックの配線図",
+            "Dock Modular" => "Modular を戻す",
+            "Open Modular window" => "Modular を別ウィンドウで開く",
+            "Audio in" => "オーディオ入力",
+            "Find device or track" => "デバイス・トラックを検索",
+            "Selected paths" => "選択した経路",
+            "No matching nodes" => "一致するノードなし",
+            "Track summaries" => "トラックの要約",
+            "Inspect MIDI sources" => "MIDI 送信元を確認",
+            "Inspect CV routes" => "CV 配線を確認",
+            "Drag a compatible CV output here" => "対応する CV 出力をここにドラッグ",
+            "Remove CV" => "CV を削除",
+            "Go to source" => "送信元へ移動",
+            "CV source parameter" => "CV 送信元パラメーター",
+            "CV target parameter" => "CV 接続先パラメーター",
+            "Filter parameters" => "パラメーターを絞り込む",
+            "No matching parameters" => "対象のパラメーターがありません",
+            "Missing source. Review MIDI sources in the mixer." => {
+                "送信元がありません。ミキサーで MIDI 送信元を確認してください。"
+            }
+            "Drag another track’s MIDI output here." => {
+                "別のトラックの MIDI 出力をここへドラッグします。"
+            }
+            "Missing MIDI source" => "不明な MIDI 送信元",
+            "Open Scope window" => "スコープを別ウィンドウで開く",
+            "Bypass" => "バイパス",
+            "Order" => "順序",
+            "Move earlier" => "前に移動",
+            "Move later" => "後に移動",
+            "Activate plug-ins in the device chain." => {
+                "プラグインの有効化はデバイスチェーンで行います。"
+            }
+            "Actions" => "操作",
+            "Preparing workspace…" => "作業画面を準備中…",
+            "Device editor is open in a separate window." => {
+                "デバイスエディターを別ウィンドウで表示中です。"
+            }
+            "Finish the active operation to edit devices." => {
+                "デバイスを編集するには、進行中の操作を完了してください。"
+            }
+            "Dock device editor" => "デバイスエディターをドックに戻す",
             "MIDI clip" => "MIDI クリップ",
             "Audio clip" => "オーディオクリップ",
+            "Clip name" => "クリップの名前",
+            "Loop settings…" => "ループの設定…",
+            "Reset loop offset" => "ループの開始位置をリセット",
+            "Loop from time range" => "時間範囲からループを作成",
+            "Make this repeat unique" => "この繰り返しだけを独立させる",
+            "Select linked clips" => "リンクしたクリップをすべて選択",
+            "Make linked clips unique" => "リンクしたクリップをすべて独立させる",
+            "Make unique" => "リンクを解除して独立させる",
+            "Source start (beats)" => "ソースの開始(拍)",
+            "Source end (beats)" => "ソースの終了(拍)",
+            "Offset (beats)" => "開始位置(拍)",
+            "Repeat count" => "繰り返し回数",
+            "Queued" => "起動待ち",
+            "Active" => "再生中",
+            "Linked" => "リンク",
+            "Type value…" => "数値を入力…",
+            "Velocity amount" => "ベロシティの効き",
+            "Queued · Alt-click to cancel" => "起動待ち · Alt+クリックで取り消し",
+            "{0} bars" => "{0} 小節",
+            "{0} bar" => "{0} 小節",
+            "{0}.{1} bars" => "{0}.{1} 小節",
+            "{0} beats" => "{0} 拍",
+            "1 beat" => "1 拍",
+            "Loop clip" => "クリップをループ",
+            "Keep length" => "長さを保つ",
+            "Enter a start before the end and a whole number of repeats." => {
+                "開始は終了より前に、繰り返し回数は整数で入力してください。"
+            }
+            "The loop does not fit before the next clip." => {
+                "次のクリップまでにループが収まりません。"
+            }
             "{count} clips" => "{count} 個のクリップ",
             "Offset {value} beats" => "オフセット {value} 拍",
             "Activate" => "有効にする",
@@ -1443,6 +1527,13 @@ impl Language {
                 "テーマの投稿データを作成できませんでした。"
             }
             "Disconnect" => "切断",
+            "The device order fixes this connection." => "この接続はデバイスの並び順で決まります。",
+            "Destination" => "送り先",
+            "Send level %" => "センドの音量 %",
+            "Automated" => "オートメーション中",
+            "The track already sends to this return." => "このリターンにはすでに送っています。",
+            "Sidechain source" => "サイドチェーンの送信元",
+            "CV source" => "CV の送信元",
             "Copy code" => "コードをコピー",
             "Open GitHub" => "GitHub を開く",
             "Restore saved connection" => "保存した接続を復元",
@@ -1551,6 +1642,9 @@ impl Language {
 
             "General" => "一般",
             "Phrase lines" => "フレーズ区切り線",
+            "Count-in" => "カウントイン",
+            "1 bar" => "1 小節",
+            "2 bars" => "2 小節",
             "4 bars" => "4 小節",
             "8 bars" => "8 小節",
             "16 bars" => "16 小節",
@@ -2126,6 +2220,9 @@ impl Language {
                 "Nota プロジェクトを選ぶと、アレンジとミックスを表示できます。"
             }
             "Recent projects" => "最近のプロジェクト",
+            "Show on startup" => "起動時に表示",
+            "Show the start screen on startup" => "起動時に開始画面を表示",
+            "Opening…" => "開いています…",
             "No recent projects" => "最近のプロジェクトはありません",
             "Project format" => "プロジェクト形式",
             "Arrangement clips" => "アレンジのクリップ",
@@ -2499,6 +2596,28 @@ impl Language {
             "Follow off" => "フォロー無効",
             "Record · open" => "録音 · 長さ未指定",
             "Return to Arrangement" => "アレンジに戻る",
+            "Legato" => "レガート",
+            "Select next scene on launch" => "起動時に次のシーンを選ぶ",
+            "Show I/O" => "I/O を表示",
+            "Show sends" => "センドを表示",
+            "Show mixer section" => "ミキサー欄を表示",
+            "There is no room for this section. Make the view larger." => {
+                "この欄を表示する余地がありません。表示を広げてください。"
+            }
+            "Sends" => "センド",
+            "Input" => "入力",
+            "Output" => "出力",
+            "Disconnected" => "未接続",
+            "Mute" => "ミュート",
+            "Solo" => "ソロ",
+            "Start at the position of the clip that was playing on this track." => {
+                "このトラックで再生中だったクリップの位置から始めます。"
+            }
+            "Velocity" => "ベロシティ",
+            "How far the launch velocity sets the clip's level, in percent." => {
+                "起動時のベロシティを音量に反映する割合です。"
+            }
+            "Return this track to the Arrangement" => "このトラックをアレンジに戻す",
             "Stop All" => "すべて停止",
             "Queue stops for all Session tracks." => "セッションの全トラックの停止を予約します。",
             "New scene" => "シーンを追加",
@@ -2671,6 +2790,7 @@ pub struct Preferences {
     pub open_detail_on_select: bool,
     pub(crate) detail_tab_text: bool,
     pub(crate) show_menu_bar: bool,
+    pub(crate) show_welcome_on_startup: bool,
     pub(crate) show_graphics_fps: bool,
     // The graphics preferences are loaded separately before eframe initializes.
     #[serde(skip)]
@@ -2696,6 +2816,7 @@ pub struct Preferences {
     pub(crate) synthetic_gamepads: bool,
     pub(crate) gamepad_enabled: bool,
     pub(crate) gamepad_octave: i8,
+    pub(crate) count_in_bars: u8,
     pub(crate) session_grid: SessionGridOrientation,
     pub(crate) session_inspector: bool,
     pub(crate) dock_placement: crate::workspace_ui::dock::Placement,
@@ -2748,6 +2869,7 @@ impl Default for Preferences {
             open_detail_on_select: false,
             detail_tab_text: false,
             show_menu_bar: false,
+            show_welcome_on_startup: true,
             show_graphics_fps: false,
             graphics_options: Default::default(),
             arrangement_show_sections: true,
@@ -2765,6 +2887,7 @@ impl Default for Preferences {
             synthetic_gamepads: false,
             gamepad_enabled: false,
             gamepad_octave: 0,
+            count_in_bars: 0,
             session_grid: SessionGridOrientation::default(),
             session_inspector: false,
             dock_placement: Default::default(),
@@ -2914,6 +3037,7 @@ impl Preferences {
         prefs.render_workers = prefs.render_workers.map(|count| count.min(64));
         prefs.normalize_midi_input_priority();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
+        prefs.count_in_bars = prefs.count_in_bars.min(4);
         prefs.controller_lanes.normalize();
         prefs.appearance.normalize();
         // Profiles from before Fullscreen was registered may have used F11 elsewhere.
@@ -3602,6 +3726,11 @@ impl Page {
                     ui,
                     &mut draft.fade_audio_on_split,
                     tr("Fade audio clips when splitting"),
+                );
+                settings_switch(
+                    ui,
+                    &mut draft.show_welcome_on_startup,
+                    tr("Show the start screen on startup"),
                 );
                 settings_switch(
                     ui,

@@ -164,7 +164,8 @@ fn new_track_drop_scrolls_past_the_source_and_leaves_implicit_partners_alone() {
         8. + HEADER + 2. * 28.,
         8. + OVERVIEW + sections::HEIGHT + RULER + ROW + 20.,
     );
-    let end = pos2(start.x, 500. - 8. - sizing::FOOTER_ROW - 6.);
+    // The Return row stays above Master at the bottom (ArrangementView.cs:223), both at FOOTER_ROW.
+    let end = pos2(start.x, 500. - 8. - 2. * sizing::FOOTER_ROW - 6.);
     press(&mut app, &ctx, 0., start);
     for i in 1..=90 {
         frame(

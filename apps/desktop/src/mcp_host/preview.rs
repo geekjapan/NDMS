@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{io, sync::Arc};
 
 use eframe::egui::{self, Context, Ui};
@@ -31,16 +32,16 @@ impl Reviews {
         if server.has_toolset("library") || server.has_toolset("instruments") {
             ui.checkbox(
                 &mut self.allow_audition,
-                "Review sample and Rhythm auditions on the active output",
+                loc("Review sample and Rhythm auditions on the active output"),
             );
         }
         #[cfg(target_os = "macos")]
         ui.horizontal_wrapped(|ui| {
             if self.fonts.is_some() {
-                if ui.button("Revoke installed font families").clicked() {
+                if ui.button(loc("Revoke installed font families")).clicked() {
                     self.fonts = None;
                 }
-            } else if ui.button("Share installed font families").clicked() {
+            } else if ui.button(loc("Share installed font families")).clicked() {
                 match system_fonts::read() {
                     Ok(fonts) => {
                         self.fonts = Some(fonts.into());
@@ -163,13 +164,13 @@ impl Reviews {
             return false;
         };
         let response = egui::Modal::new("mcp-file-preview".into()).show(ctx, |ui| {
-            ui.heading("Audition a sample for the local MCP client?");
+            ui.heading(loc("Audition a sample for the local MCP client?"));
             ui.label(format!("{name} · {}", sample.name));
-            ui.label("The sample will play through the active audio output.");
+            ui.label(loc("The sample will play through the active audio output."));
             ui.horizontal(|ui| {
-                if ui.button("Audition").clicked() {
+                if ui.button(loc("Audition")).clicked() {
                     Some(true)
-                } else if ui.button("Decline").clicked() {
+                } else if ui.button(loc("Decline")).clicked() {
                     Some(false)
                 } else {
                     None

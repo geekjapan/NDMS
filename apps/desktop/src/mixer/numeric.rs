@@ -28,7 +28,7 @@ impl Scale {
         }
     }
 
-    fn parse(self, text: &str, max: f64) -> Option<f64> {
+    pub(super) fn parse(self, text: &str, max: f64) -> Option<f64> {
         match self {
             Self::Gain => parse_gain(text, max, -60.0),
             Self::Pan => parse_pan(text, 100.0),
@@ -100,7 +100,7 @@ pub(crate) fn parse_parameter_quantity(text: &str, unit: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-pub(super) fn parse_gain(text: &str, max: f64, floor: f64) -> Option<f64> {
+pub(crate) fn parse_gain(text: &str, max: f64, floor: f64) -> Option<f64> {
     let text = clean(text);
     let text = ["gain ", "volume ", "out "]
         .into_iter()
@@ -123,20 +123,82 @@ pub(super) fn parse_gain(text: &str, max: f64, floor: f64) -> Option<f64> {
 }
 
 pub(crate) fn parse_pan(text: &str, bare_scale: f64) -> Option<f64> {
+    parse_pan_on(text, bare_scale, 100.0)
+}
+
+/// `side_scale` is what a full side reads: 100 in the mixer, 50 on the small pan knob.
+pub(super) fn parse_pan_on(text: &str, bare_scale: f64, side_scale: f64) -> Option<f64> {
     let text = clean(text);
     let text = text.strip_prefix("pan ").unwrap_or(&text).trim();
     let value = if text == "c" {
         0.0
     } else if let Some(amount) = text.strip_prefix('l').or_else(|| text.strip_suffix('l')) {
-        -quantity(amount)?.abs() / 100.0
+        -quantity(amount)?.abs() / side_scale
     } else if let Some(amount) = text.strip_prefix('r').or_else(|| text.strip_suffix('r')) {
-        quantity(amount)? / 100.0
+        quantity(amount)? / side_scale
     } else if let Some(amount) = text.strip_suffix('%') {
         quantity(amount)? / 100.0
     } else {
         quantity(text)? / bare_scale
     };
     Some(value.clamp(-1.0, 1.0))
+}
+
+/// The arrow keys and assistive actions a focused rail received: steps of 0.01, or one set value.
+pub(super) fn keyboard_steps(ui: &Ui, response: &egui::Response) -> (f64, Option<f64>) {
+    use egui::accesskit::{Action, ActionData};
+    let focused = response.has_focus();
+    if focused {
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    ui.input(|input| {
+        let mut up = input.num_accesskit_action_requests(response.id, Action::Increment);
+        let mut down = input.num_accesskit_action_requests(response.id, Action::Decrement);
+        if focused {
+            up += input.num_presses(egui::Key::ArrowRight) + input.num_presses(egui::Key::ArrowUp);
+            down +=
+                input.num_presses(egui::Key::ArrowLeft) + input.num_presses(egui::Key::ArrowDown);
+        }
+        let typed = input
+            .accesskit_action_requests(response.id, Action::SetValue)
+            .filter_map(|request| match request.data {
+                Some(ActionData::NumericValue(value)) if value.is_finite() => Some(value),
+                _ => None,
+            })
+            .last();
+        (up as f64 - down as f64, typed)
+    })
+}
+
+/// Tell assistive tools the range and steps [`keyboard_steps`] answers to.
+pub(super) fn describe_steps(
+    ui: &Ui,
+    response: &egui::Response,
+    value: f64,
+    [low, high]: [f64; 2],
+) {
+    use egui::accesskit::Action;
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_min_numeric_value(low);
+        node.set_max_numeric_value(high);
+        node.set_numeric_value_step(0.01);
+        node.add_action(Action::SetValue);
+        if value < high {
+            node.add_action(Action::Increment);
+        }
+        if value > low {
+            node.add_action(Action::Decrement);
+        }
+    });
 }
 
 const FIELDS: &str = "mixer-numeric-fields";
@@ -183,7 +245,7 @@ pub(super) fn begin(ui: &Ui, stamp: Stamp) {
     }
 }
 
-pub(super) fn select_all(ui: &Ui, id: Id, initial: &str) -> bool {
+pub(crate) fn select_all(ui: &Ui, id: Id, initial: &str) -> bool {
     let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) else {
         return false;
     };

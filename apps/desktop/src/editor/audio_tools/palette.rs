@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 
 const TOOLS: [(Tool, Key, &str); 5] = [
     (Tool::Select, Key::Num1, "Select"),
@@ -117,7 +118,7 @@ impl AudioTools {
             }
         };
         if ui.max_rect().width() < 345.0 {
-            ui.menu_button("Audio tools", choices);
+            ui.menu_button(loc("Audio tools"), choices);
         } else {
             choices(ui);
         }

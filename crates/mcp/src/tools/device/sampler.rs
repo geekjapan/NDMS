@@ -167,7 +167,7 @@ pub(super) fn sample<'a>(
         target.address.track,
         SampleInstrumentKind::Sampler,
     )?;
-    (sample.asset.audio().frames.len() <= PreparedAudio::MAX_VERIFIED_FRAMES).then_some(sample)
+    Some(sample)
 }
 
 fn duration(asset: &PreparedAudio) -> f64 {

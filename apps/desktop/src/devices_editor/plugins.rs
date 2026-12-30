@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1239,7 +1240,7 @@ impl PluginInspector {
         if ui
             .add_enabled(
                 self.editor.is_none() && self.pending_open.is_none(),
-                egui::Button::new("Try again"),
+                egui::Button::new(loc("Try again")),
             )
             .clicked()
         {
@@ -1284,7 +1285,7 @@ impl PluginInspector {
                     let now = Instant::now();
                     if now >= preparation.deadline {
                         ui.colored_label(theme::WARNING, "Plug-in isn't responding.");
-                        if ui.button("Keep waiting").clicked() {
+                        if ui.button(loc("Keep waiting")).clicked() {
                             preparation.deadline = now + LOAD_WAIT;
                             ui.ctx().request_repaint();
                         }
@@ -1305,7 +1306,7 @@ impl PluginInspector {
                 Phase::Opening => {
                     ui.spinner();
                     ui.label(theme::secondary("Opening isolated editor…"));
-                    if ui.button("Cancel").clicked()
+                    if ui.button(loc("Cancel")).clicked()
                         && editor.request.try_send(HostCommand::Close).is_ok()
                     {
                         editor.phase = Phase::Closing;
@@ -1320,7 +1321,7 @@ impl PluginInspector {
                     }));
                 }
                 Phase::ParametersOpen => {
-                    if ui.button("Close editor").clicked() {
+                    if ui.button(loc("Close editor")).clicked() {
                         editor.phase = Phase::ParametersClosed;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
@@ -1374,7 +1375,8 @@ impl PluginInspector {
                         editor.phase = pending;
                         return;
                     }
-                    if editor.phase == Phase::ParametersClosed && ui.button("Open editor").clicked()
+                    if editor.phase == Phase::ParametersClosed
+                        && ui.button(loc("Open editor")).clicked()
                     {
                         editor.phase = Phase::ParametersOpen;
                         ui.ctx().request_repaint();
@@ -1415,7 +1417,7 @@ impl PluginInspector {
 }
 
 fn open_editor_button(ui: &mut Ui, enabled: bool) -> bool {
-    ui.add_enabled(enabled, egui::Button::new("Open editor"))
+    ui.add_enabled(enabled, egui::Button::new(loc("Open editor")))
         .on_hover_text(if cfg!(target_os = "linux") {
             "Allow this plug-in to access your X11 display for this editor session."
         } else {

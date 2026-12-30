@@ -743,7 +743,8 @@ fn linked_clips_change_with_a_dragged_edge_and_only_the_held_one_is_marked() {
     }
     ui.frame(vec![Event::PointerMoved(press), pointer(press, false)]);
     let back = ui.frame(vec![]);
-    for row in rows {
+    // Releasing lets the unselected group shrink to its slim bar, so read each lane's new row.
+    for row in ["Keys", "Bass"].map(|name| lane(&back, name)) {
         assert_eq!(notes(&back, row, [1., 5.]).len(), 1);
     }
 }

@@ -10,6 +10,8 @@ mod persistence;
 
 const MIN_ROW: f32 = 30.0;
 const MAX_ROW: f32 = 256.0;
+/// A group that is not the selected track (ArrangementView.cs:99).
+const GROUP_ROW: f32 = 26.0;
 const ROW_PRESETS: [f32; 3] = [MIN_ROW, ROW, 128.0];
 // Returns and Master stay low so the tracks get the room.
 pub(super) const FOOTER_ROW: f32 = MIN_ROW;
@@ -60,16 +62,20 @@ pub(super) struct Rows {
 impl Rows {
     pub(super) fn new(
         sizing: &Sizing,
-        outline: &Outline,
+        tracks: &[usize],
         song: &Song,
         extra_height: impl Fn(&Track) -> f32,
     ) -> Self {
-        let mut edges = Vec::with_capacity(outline.rows.len() + 1);
-        let mut clip_heights = Vec::with_capacity(outline.rows.len());
+        let mut edges = Vec::with_capacity(tracks.len() + 1);
+        let mut clip_heights = Vec::with_capacity(tracks.len());
         edges.push(0.0);
-        for &index in &outline.rows {
+        for &index in tracks {
             let track = &song.tracks[index];
-            let height = sizing.height(track.id);
+            let height = if sizing.slim(track.id) {
+                GROUP_ROW
+            } else {
+                sizing.height(track.id)
+            };
             clip_heights.push(height);
             edges.push(edges.last().unwrap() + height + extra_height(track));
         }
@@ -132,9 +138,12 @@ pub(super) struct Sizing {
     master: f32,
     heights: BTreeMap<TrackId, f32>,
     returns: BTreeSet<TrackId>,
+    slim: BTreeSet<TrackId>,
     gesture: Option<Resize>,
     pub(super) changed: bool,
     managed: bool,
+    /// The wheel turned over the rows, and egui still spreads that turn over the next frames.
+    wheeled: bool,
 }
 
 impl Default for Sizing {
@@ -144,9 +153,11 @@ impl Default for Sizing {
             master: FOOTER_ROW,
             heights: BTreeMap::new(),
             returns: BTreeSet::new(),
+            slim: BTreeSet::new(),
             gesture: None,
             changed: false,
             managed: false,
+            wheeled: false,
         }
     }
 }
@@ -167,6 +178,8 @@ enum Resize {
         y: f32,
         targets: Vec<TrackId>,
         moving_edges: f32,
+        /// The rows sit in the pinned footer, which stays in place while they grow.
+        pinned: bool,
     },
 }
 
@@ -185,7 +198,15 @@ impl Sizing {
         self.master.min(cap)
     }
 
-    fn set_master_height(&mut self, height: f32) -> bool {
+    /// The Returns take what they need, up to half of the space together with Master
+    /// (CapFooterHeight), and always keep one low row in view.
+    pub(super) fn returns_height(&self, body: f32, master: f32, wanted: f32) -> f32 {
+        let most = (body * 0.5).floor() - master;
+        let room = (body - master - MIN_ROW).max(0.);
+        wanted.min(most.max(MIN_ROW)).min(room)
+    }
+
+    pub(super) fn set_master_height(&mut self, height: f32) -> bool {
         let height = height.clamp(MIN_ROW, MAX_ROW);
         if self.master == height {
             return false;
@@ -207,6 +228,27 @@ impl Sizing {
         } else {
             ROW
         }
+    }
+
+    /// A group is a slim titled bar until it is the selected track (ArrangementView.cs:126).
+    /// Pressing on a clip selects its track, so the rows keep still until the drag is over.
+    pub(super) fn slim_groups(&mut self, ui: &Ui, song: &Song, open: Option<TrackId>) {
+        let (down, released) =
+            ui.input(|input| (input.pointer.any_down(), input.pointer.any_released()));
+        if released {
+            ui.ctx().request_repaint();
+        }
+        if down || released {
+            return;
+        }
+        let groups = song.tracks.iter().filter(|track| track.kind == "Group");
+        self.slim.clear();
+        self.slim
+            .extend(groups.map(|track| track.id).filter(|&id| Some(id) != open));
+    }
+
+    pub(super) fn slim(&self, track: TrackId) -> bool {
+        self.slim.contains(&track)
     }
 
     fn height(&self, track: TrackId) -> f32 {
@@ -334,8 +376,8 @@ impl Sizing {
         }
     }
 
-    pub(super) fn scroll_resize(&self, ui: &Ui) {
-        if matches!(self.gesture, Some(Resize::Rows { .. }))
+    pub(super) fn scroll_resize(&self, ui: &Ui, pane: bool) {
+        if matches!(self.gesture, Some(Resize::Rows { pinned, .. }) if pinned == pane)
             && ui.input(|input| {
                 input.pointer.primary_down()
                     && input.pointer.delta().y > 0.0
@@ -381,8 +423,10 @@ impl Sizing {
                     y,
                     targets,
                     moving_edges,
+                    pinned,
                 } => {
-                    let height = start + (pos.y - row_top - y) / moving_edges;
+                    let origin = if *pinned { 0. } else { row_top };
+                    let height = start + (pos.y - origin - y) / moving_edges;
                     self.set_heights(targets, snap_height(height))
                 }
             };
@@ -396,7 +440,97 @@ impl Sizing {
     }
 }
 
+/// The modifiers that turn the wheel into row heights.
+fn sizes_rows(modifiers: egui::Modifiers) -> bool {
+    modifiers.command && modifiers.alt && !modifiers.shift
+}
+
+impl Sizing {
+    /// Whether the wheel belongs to the rows, so that the timeline must not zoom with it.
+    pub(super) fn takes_wheel(&mut self, input: &egui::InputState) -> bool {
+        self.wheeled |= row_notches(input) != 0.0;
+        self.wheeled &= input.zoom_delta() != 1.0;
+        self.wheeled || sizes_rows(input.modifiers)
+    }
+}
+
+/// Vertical wheel notches turned with those modifiers in this frame.
+fn row_notches(input: &egui::InputState) -> f32 {
+    input
+        .events
+        .iter()
+        .map(|event| match event {
+            egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+            } if sizes_rows(*modifiers) && delta.y.abs() > delta.x.abs() => match unit {
+                egui::MouseWheelUnit::Line => delta.y,
+                egui::MouseWheelUnit::Point => delta.y / 50.0,
+                egui::MouseWheelUnit::Page => delta.y * input.viewport_rect().height() / 50.0,
+            },
+            _ => 0.0,
+        })
+        .sum()
+}
+
 impl Arrangement {
+    /// The wheel sizes the row under its header, and every track elsewhere, around the pointer.
+    /// OnTrackZoomWheel and ZoomTrackHeights in Nota ArrangementView.Sizing.cs 231-267.
+    pub(super) fn wheel_rows(
+        &mut self,
+        ui: &Ui,
+        session: &ProjectSession,
+        song: &Song,
+        (outline, rows): (&Outline, &Rows),
+        header: Rect,
+        scroll: &mut egui::scroll_area::ScrollAreaOutput<f32>,
+    ) {
+        // Returns stand in their own pane below, as in Nota, where `_tracks` leaves them out.
+        let shown = &outline.rows[..outline.regular_count];
+        let (notches, pointer) = ui.input(|input| (row_notches(input), input.pointer.hover_pos()));
+        let Some(pointer) = pointer.filter(|_| {
+            notches.is_finite()
+                && notches != 0.0
+                && !shown.is_empty()
+                && self.sizing.gesture.is_none()
+        }) else {
+            return;
+        };
+        let view = scroll.inner_rect;
+        let top = scroll.inner;
+        let row = rows.index_at(pointer.y - top);
+        let over_header = header.x_range().contains(pointer.x)
+            && view.y_range().contains(pointer.y)
+            && row < shown.len()
+            && pointer.y < top + rows.top(row) + rows.clip_height(row);
+        let targets = if over_header {
+            vec![song.tracks[shown[row]].id]
+        } else {
+            regular_tracks(song)
+        };
+        let factor = 1.25_f32.powf(notches);
+        let mut changed = false;
+        for track in targets {
+            let height = (self.sizing.height(track) * factor).clamp(MIN_ROW, MAX_ROW);
+            changed |= self.sizing.set_heights(&[track], height);
+        }
+        if !changed {
+            return;
+        }
+        // Above or below the rows the nearest visible edge stays in place.
+        let local = (view.y_range().clamp(pointer.y) - top).clamp(0.0, rows.bottom() - 0.01);
+        let anchor = rows.index_at(local).min(shown.len() - 1);
+        let fraction = (local - rows.top(anchor)) / rows.height(anchor).max(1.0);
+        let sized = Rows::new(&self.sizing, shown, song, |track| {
+            self.takes.height(session, track)
+        });
+        let moved = sized.top(anchor) + fraction * sized.height(anchor);
+        scroll.state.offset.y = (moved - (top + local - view.top())).max(0.0);
+        scroll.state.store(ui.ctx(), scroll.id);
+        ui.ctx().request_repaint();
+    }
+
     pub(crate) fn track_height_presets(
         &mut self,
         ui: &mut Ui,
@@ -499,8 +633,11 @@ impl Arrangement {
         track: &Track,
         song: &Song,
         outline: &Outline,
-        row_top: f32,
+        (row_top, pinned): (f32, bool),
     ) {
+        if self.sizing.slim(track.id) {
+            return;
+        }
         let mut grip = header;
         grip.min.y = header.bottom() - SEAM;
         match self.track_headers {
@@ -542,13 +679,18 @@ impl Arrangement {
             self.header_selection(song, outline)
         };
         let all = start_drag && track.kind != "Return" && ui.input(|input| input.modifiers.alt);
+        // The rows down to this one that change with it. Slim groups keep their height.
+        let moving = |tracks: &mut dyn Iterator<Item = TrackId>| {
+            tracks.filter(|&id| !self.sizing.slim(id)).count()
+        };
         let moving_edges = if all {
-            outline.position(track) + 1
+            let rows = &outline.rows[..=outline.position(track)];
+            moving(&mut rows.iter().map(|&index| song.tracks[index].id))
         } else {
             selected
                 .iter()
                 .position(|&id| id == track.id)
-                .map_or(1, |index| index + 1)
+                .map_or(1, |index| moving(&mut selected[..=index].iter().copied()))
         };
         let targets = if all {
             regular_tracks(song)
@@ -567,9 +709,10 @@ impl Arrangement {
         } else if let Some(pos) = ui.input(|input| input.pointer.press_origin()) {
             self.sizing.gesture = Some(Resize::Rows {
                 start,
-                y: pos.y - row_top,
+                y: pos.y - if pinned { 0. } else { row_top },
                 targets,
                 moving_edges: moving_edges as f32,
+                pinned,
             });
         }
     }

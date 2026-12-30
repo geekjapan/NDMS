@@ -142,7 +142,8 @@ fn f1933_live_freeze_headers_follow_both_members_through_menu_and_undo() {
     }
 
     let grip = row(&frame, "Arrangement header width").center();
-    let narrower = grip - vec2(60.0, 0.0);
+    // From the 252 it starts at (ArrangementView.Sizing.cs:41) down to the narrowest.
+    let narrower = grip - vec2(108.0, 0.0);
     press(&mut ui, grip);
     ui.frame(vec![Event::PointerMoved(narrower)]);
     ui.frame(vec![pointer(narrower, false)]);

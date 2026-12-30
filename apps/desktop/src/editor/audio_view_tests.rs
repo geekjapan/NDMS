@@ -3170,6 +3170,45 @@ fn shapes_command_targets_a_shift_drag_even_when_it_contains_no_points() {
     assert_eq!(session.document().manifest(), &inserted);
 }
 
+/// `envelope.pasteBetween` has no key of its own (CommandCatalog.cs 151). The key that pastes
+/// bounced audio passes an envelope (EnvelopeKeys.cs 20-25, MainWindow.Input.cs 247).
+#[test]
+fn f2043_an_envelope_leaves_the_key_for_bounced_audio_alone() {
+    let session = session(json!({
+        "sample": SAMPLE, "startBeat": 0, "lengthFrames": 96_000,
+        "volumeEnvelope": [{"beat":0.0, "value":0.2}, {"beat":1.0, "value":0.35}]
+    }));
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 0.0, vec![]);
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Envelope");
+    let line = envelope_path(&output);
+    let at = line[0].lerp(*line.last().unwrap(), 0.6) - vec2(0.0, 20.0);
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![envelope_click(at, Modifiers::NONE, true)],
+    );
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![envelope_click(at, Modifiers::NONE, false)],
+    );
+    for key in [Key::A, Key::C] {
+        view.draw(
+            &session,
+            0,
+            0.0,
+            vec![envelope_key(key, Modifiers::COMMAND)],
+        );
+    }
+    let bounce = Modifiers::COMMAND | Modifiers::SHIFT;
+    view.draw(&session, 0, 0.0, vec![envelope_key(Key::V, bounce)]);
+    let left = |input: &egui::InputState| input.key_pressed(Key::V);
+    assert!(view.ctx.input(left), "taken by the envelope");
+}
+
 #[test]
 fn f2043_envelope_remapped_fine_motion_is_one_quarter_step_and_undoable() {
     let initial = json!([
@@ -3201,12 +3240,21 @@ fn f2043_envelope_remapped_fine_motion_is_one_quarter_step_and_undoable() {
 
     let chord = egui::KeyboardShortcut::new(Modifiers::NONE, Key::F7);
     let prefs = serde_json::from_value(json!({
-        "shortcuts": {"envelope.moveUpFine": chord}
+        "shortcuts": {
+            "envelope.moveUpFine": chord,
+            // Nota EnvelopeKeys.cs 20: an envelope takes the edit keys as they are bound.
+            "edit.selectAll": egui::KeyboardShortcut::new(Modifiers::NONE, Key::F3)
+        }
     }))
     .unwrap();
     crate::settings::editor_keys::install(&view.ctx, &prefs);
     let mut keys = |key, mods| view.draw(&session, 0, 0.0, vec![envelope_key(key, mods)]).1;
     assert!(keys(Key::A, Modifiers::COMMAND).is_empty());
+    assert!(
+        keys(Key::F7, Modifiers::NONE).is_empty(),
+        "selected by a fixed key"
+    );
+    assert!(keys(Key::F3, Modifiers::NONE).is_empty());
     assert!(keys(Key::ArrowUp, Modifiers::SHIFT).is_empty());
     let fine = keys(Key::F7, Modifiers::NONE);
     assert_eq!(fine.len(), 1);
