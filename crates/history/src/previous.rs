@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::versions::{self, INDEX, MANIFEST};
 use crate::working_copy::Generation;
-use crate::{HistoryError, HistoryIndex, fs as io, read_history};
+use crate::{HistoryError, HistoryIndex, fs as io, interrupted, read_history};
 
 pub(super) const PREFIX: &str = ".ndms-previous-";
 pub(super) const BUNDLE: &str = "project.nota";
@@ -77,13 +77,17 @@ struct Record {
     created_at: String,
     /// Tells a later save that nobody changed the copy since.
     contents: Option<String>,
+    /// The manifest of the project that a save was about to replace. A save that stopped before
+    /// it did so leaves its own new project beside this record.
+    #[serde(default)]
+    manifest: Option<String>,
 }
 
 /// SHA-256 and size of every file, by its path in the project.
-struct Contents(BTreeMap<PathBuf, (u64, [u8; 32])>);
+pub(super) struct Contents(BTreeMap<PathBuf, (u64, [u8; 32])>);
 
 impl Contents {
-    fn read(root: &Path) -> Result<Self, HistoryError> {
+    pub(super) fn read(root: &Path) -> Result<Self, HistoryError> {
         let mut files = Vec::new();
         list_files(root, Path::new(""), &mut files, 0)?;
         let hashed = Mutex::new(Ok(BTreeMap::new()));
@@ -111,7 +115,7 @@ impl Contents {
         hashed.into_inner().expect("file hashes").map(Self)
     }
 
-    fn digest(&self) -> String {
+    pub(super) fn digest(&self) -> String {
         let mut digest = Sha256::new();
         for (path, (length, hash)) in &self.0 {
             let name = path.as_os_str().as_encoded_bytes();
@@ -225,22 +229,45 @@ fn retained_folder(bundle: &Path, project: &Path) -> Result<PathBuf, HistoryErro
     Ok(folder.to_owned())
 }
 
-pub(super) fn write_record(
+/// Say which project will stand in this folder once a save replaced it.
+pub(super) fn write_replaced_record(
     folder: &Path,
-    kind: RetainedKind,
     project: &Path,
     uid: Option<&str>,
-    contents: Option<String>,
 ) -> Result<(), HistoryError> {
-    let record = Record {
-        format: 1,
-        kind,
-        project: project.to_owned(),
-        uid: uid.map(str::to_owned),
-        created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-        contents,
-    };
-    let bytes = serde_json::to_vec_pretty(&record)
+    let mut record = Record::new(RetainedKind::Replaced, project, uid);
+    record.manifest = Some(manifest_hash(project)?);
+    write_record(folder, &record)
+}
+
+fn manifest_hash(bundle: &Path) -> Result<String, HistoryError> {
+    let (_, hash) = hash_file(bundle, Path::new(MANIFEST))?;
+    Ok(hash.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+impl Record {
+    fn new(kind: RetainedKind, project: &Path, uid: Option<&str>) -> Self {
+        Self {
+            format: 1,
+            kind,
+            project: project.to_owned(),
+            uid: uid.map(str::to_owned),
+            created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            contents: None,
+            manifest: None,
+        }
+    }
+
+    /// The copy at `bundle` is the project that this record was written for.
+    fn describes(&self, bundle: &Path) -> bool {
+        self.manifest
+            .as_ref()
+            .is_none_or(|expected| manifest_hash(bundle).is_ok_and(|hash| hash == *expected))
+    }
+}
+
+fn write_record(folder: &Path, record: &Record) -> Result<(), HistoryError> {
+    let bytes = serde_json::to_vec_pretty(record)
         .map_err(|error| HistoryError::InvalidIndex(error.to_string()))?;
     io::atomic_write(&folder.join(RECORD), &bytes)
 }
@@ -288,16 +315,14 @@ pub(super) fn settle(
     if missing.is_empty() {
         #[cfg(test)]
         crate::working_copy::tests::pause("settled", project);
+        #[cfg(windows)]
+        drop(_bundle);
         remove(&folder)?;
         return Ok(None);
     }
-    write_record(
-        &folder,
-        RetainedKind::Saved,
-        project,
-        uid,
-        Some(previous.digest()),
-    )?;
+    let mut record = Record::new(RetainedKind::Saved, project, uid);
+    record.contents = Some(previous.digest());
+    write_record(&folder, &record)?;
     #[cfg(test)]
     crate::working_copy::tests::pause("recorded", project);
     release_older(project, uid, &folder, &current)?;
@@ -361,6 +386,22 @@ fn folders(project: &Path) -> Result<Vec<PathBuf>, HistoryError> {
     Ok(folders)
 }
 
+/// The projects in the folder of a save: the earlier one, and the new one of a save that stopped.
+fn trees(folder: &Path) -> impl Iterator<Item = PathBuf> {
+    [BUNDLE, interrupted::NEXT]
+        .map(|name| folder.join(name))
+        .into_iter()
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
+}
+
+/// Every project in the folders that saves made beside `project`, whoever they belong to.
+pub(super) fn kept_trees(project: &Path) -> Result<Vec<PathBuf>, HistoryError> {
+    Ok(folders(project)?
+        .iter()
+        .flat_map(|folder| trees(folder))
+        .collect())
+}
+
 /// The copies beside `project` that came from it or that it replaced, newest first. Copies
 /// without a record belong to a project with the same identity.
 pub fn retained_copies(project: &Path) -> Result<Vec<RetainedCopy>, HistoryError> {
@@ -369,23 +410,25 @@ pub fn retained_copies(project: &Path) -> Result<Vec<RetainedCopy>, HistoryError
     let uid = || uid.get_or_init(|| saved_uid(&project)).as_ref();
     let mut copies = Vec::new();
     for folder in folders(&project)? {
-        let path = folder.join(BUNDLE);
-        if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
-            continue;
+        let record = read_record(&folder);
+        for path in trees(&folder) {
+            let (kind, created_at) = match &record {
+                Ok(Some(record)) if record.project != project => continue,
+                Ok(Some(record)) if path.ends_with(BUNDLE) && record.describes(&path) => {
+                    (record.kind, Some(record.created_at.clone()))
+                }
+                Ok(Some(_)) => (RetainedKind::Unrecorded, None),
+                _ if uid().is_some() && saved_uid(&path).as_ref() == uid() => {
+                    (RetainedKind::Unrecorded, None)
+                }
+                _ => continue,
+            };
+            copies.push(RetainedCopy {
+                path,
+                kind,
+                created_at,
+            });
         }
-        let (kind, created_at) = match read_record(&folder) {
-            Ok(Some(record)) if record.project == project => (record.kind, Some(record.created_at)),
-            Ok(Some(_)) => continue,
-            _ if uid().is_some() && saved_uid(&path).as_ref() == uid() => {
-                (RetainedKind::Unrecorded, None)
-            }
-            _ => continue,
-        };
-        copies.push(RetainedCopy {
-            path,
-            kind,
-            created_at,
-        });
     }
     copies.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     Ok(copies)
@@ -403,4 +446,4 @@ fn saved_uid(bundle: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

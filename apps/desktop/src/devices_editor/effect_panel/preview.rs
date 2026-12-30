@@ -4,7 +4,7 @@ use eframe::egui::{Context, Id, Key, Response};
 use ndms_engine::{EffectId, EffectTarget, EffectTouch, NodeId, RackAddress, RackControl};
 use ndms_racks::HostedEffectAddress;
 use ndms_session::{
-    AutomationTarget, Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId,
+    AutomationTarget, Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId,
 };
 
 use super::Panel;
@@ -12,12 +12,47 @@ use crate::devices_editor::racks::builtin_rack;
 
 type Pending = Option<(Stamp, Vec<EffectTouch>)>;
 const KEY: &str = "effect-card-previews";
+const COMMANDS: &str = "device-card-previews";
 
 pub(crate) fn take_effect_previews(ctx: &Context, session: &ProjectSession) -> Vec<EffectTouch> {
-    ctx.data_mut(|data| data.remove_temp::<Pending>(Id::new(KEY)).flatten())
+    let (values, commands) = ctx.data_mut(|data| {
+        (
+            data.remove_temp::<Pending>(Id::new(KEY)).flatten(),
+            data.remove_temp::<Vec<(Stamp, Command)>>(Id::new(COMMANDS)),
+        )
+    });
+    let mut values = values
         .filter(|(stamp, _)| *stamp == session.stamp())
         .map(|(_, values)| values)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    values.extend(
+        commands
+            .into_iter()
+            .flatten()
+            .filter(|(stamp, _)| *stamp == session.stamp())
+            .filter_map(|(_, command)| {
+                let (target, value) = match command {
+                    // Some controls sound while held but have no automation lane.
+                    Command::SetDeviceParameter {
+                        device,
+                        index: param,
+                        value,
+                    } => (AutomationTarget::Device { device, param }, value),
+                    command => session.recordable_parameter(&command)?,
+                };
+                let (target, index) = lane_target(session, target)?;
+                Some((target, index, value as f32))
+            }),
+    );
+    values
+}
+
+/// Let playback hear the edit that a held control on a device card will save.
+pub(crate) fn audition(ctx: &Context, stamp: Stamp, command: Command) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Vec<(Stamp, Command)>>(Id::new(COMMANDS))
+            .push((stamp, command));
+    });
 }
 
 pub(super) fn valid_number_drag(response: &Response, stamp: Stamp) -> bool {
@@ -55,18 +90,24 @@ pub(super) fn valid_number_drag(response: &Response, stamp: Stamp) -> bool {
 #[derive(Clone, Copy)]
 pub(in crate::devices_editor) struct Audition {
     stamp: Stamp,
-    /// The track device whose automation lane a held control may record.
-    device: Option<DeviceId>,
+    /// The device whose automation lanes a held control may record.
+    lanes: Option<Lanes>,
     /// The track or the Master around a rack child, whose other tracks can key it.
     rack_track: Option<TrackId>,
     pub(in crate::devices_editor) target: Option<EffectTarget>,
+}
+
+#[derive(Clone, Copy)]
+enum Lanes {
+    Parameters(DeviceId),
+    Macros(DeviceId),
 }
 
 impl Audition {
     pub(in crate::devices_editor) fn insert(session: &ProjectSession, device: DeviceId) -> Self {
         Self {
             stamp: session.stamp(),
-            device: Some(device),
+            lanes: Some(Lanes::Parameters(device)),
             rack_track: None,
             target: insert_id(session, device).map(EffectTarget::Insert),
         }
@@ -141,6 +182,14 @@ impl Audition {
         }
     }
 
+    /// A macro of a rack on a track or the Master, which has an automation lane.
+    pub(in crate::devices_editor) fn with_macro_lanes(self, rack: DeviceId) -> Self {
+        Self {
+            lanes: Some(Lanes::Macros(rack)),
+            ..self
+        }
+    }
+
     pub(in crate::devices_editor) fn rhythm_voice(
         session: &ProjectSession,
         track: TrackId,
@@ -167,7 +216,7 @@ impl Audition {
     pub(in crate::devices_editor) fn silent(session: &ProjectSession) -> Self {
         Self {
             stamp: session.stamp(),
-            device: None,
+            lanes: None,
             rack_track: None,
             target: None,
         }
@@ -201,19 +250,25 @@ impl Audition {
         released: bool,
     ) {
         self.moved(ctx, index, value);
-        if let Some(device) = self.device
+        if let Some(lanes) = self.lanes
             && crate::record::parameters::graph_recording(ctx, self.stamp)
         {
-            crate::record::parameters::touch(
-                ctx,
-                self.stamp,
-                Command::SetDeviceParameter {
+            let command = match lanes {
+                Lanes::Parameters(device) => Command::SetDeviceParameter {
                     device,
                     index,
                     value,
                 },
-                released,
-            );
+                Lanes::Macros(rack) => Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetMacro {
+                        index,
+                        value: Some(value),
+                        name: None,
+                    },
+                },
+            };
+            crate::record::parameters::touch(ctx, self.stamp, command, released);
         } else if !released {
             self.preview(ctx, index, value);
         }

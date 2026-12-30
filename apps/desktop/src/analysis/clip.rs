@@ -4,7 +4,9 @@
 
 use eframe::egui::Context;
 use ndms_analysis::{AnalysisError, Model, runtime_pin};
-use ndms_session::{AudioAnalysisReceipt, ClipKind, ProjectSession, SessionError, Stamp, TrackId};
+use ndms_session::{
+    AudioAnalysisReceipt, ClipId, ClipKind, ProjectSession, SessionError, Stamp, TrackId,
+};
 
 use crate::Desktop;
 
@@ -23,6 +25,14 @@ pub(crate) enum ClipAnalysis {
     LocalMidi(MidiMode),
     DrumMidi(DrumMidiMode),
     Stems,
+}
+
+/// An analysis that needs a model which is not installed yet.
+pub(super) struct Waiting {
+    generation: u64,
+    clip: ClipId,
+    kind: ClipAnalysis,
+    model: Model,
 }
 
 impl ClipAnalysis {
@@ -76,7 +86,9 @@ impl Desktop {
         let folder = match kind {
             ClipAnalysis::BasicPitch(_) => {
                 let Some(folder) = self.analysis.local_model_folder(Model::BasicPitch) else {
-                    self.analysis.show_transcription_setup();
+                    if self.analysis.show_model_setup(Model::BasicPitch) {
+                        self.wait_for_model(track, index, kind, Model::BasicPitch);
+                    }
                     self.analysis_visible = true;
                     ctx.request_repaint();
                     return;
@@ -88,6 +100,13 @@ impl Desktop {
         }
         .map(std::path::Path::to_owned);
         if matches!(kind, ClipAnalysis::Stems) && folder.is_none() {
+            if self.analysis.show_model_setup(Model::HtDemucs) {
+                self.wait_for_model(track, index, kind, Model::HtDemucs);
+                self.analysis_visible = true;
+                ctx.request_repaint();
+                return;
+            }
+            self.analysis.models.close();
             if self.analysis.operation != Operation::Separation {
                 self.analysis.operation = Operation::Separation;
                 self.analysis.output = None;
@@ -139,6 +158,52 @@ impl Desktop {
         ctx.request_repaint();
     }
 
+    fn wait_for_model(&mut self, track: TrackId, index: usize, kind: ClipAnalysis, model: Model) {
+        let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+        self.analysis.waiting = session.and_then(|session| {
+            Some(Waiting {
+                generation: session.stamp().generation,
+                clip: session.clip_id(track, ClipKind::Audio, index)?,
+                kind,
+                model,
+            })
+        });
+    }
+
+    /// Goes on with an analysis once the user has downloaded its model
+    /// (MainWindow.Stems.cs:23, 87-97). Any other answer ends it.
+    fn resume_clip_analysis(&mut self, ctx: &Context) {
+        if self.analysis.worker.is_some() || self.analysis.dialog.is_some() {
+            return;
+        }
+        let Some(waiting) = self.analysis.waiting.take() else {
+            return;
+        };
+        if self.analysis.local_model_folder(waiting.model).is_none() {
+            if self.analysis_visible && self.analysis.models.asks_for(waiting.model) {
+                self.analysis.waiting = Some(waiting);
+            }
+            return;
+        }
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let stamp = workspace.session.stamp();
+        let place = workspace.song.tracks.iter().find_map(|track| {
+            let clips = (0..)
+                .map_while(|index| workspace.session.clip_id(track.id, ClipKind::Audio, index));
+            let index = clips.into_iter().position(|clip| clip == waiting.clip)?;
+            Some((track.id, index))
+        });
+        if stamp.generation == waiting.generation
+            && let Some((track, index)) = place
+        {
+            self.analysis.models.close();
+            self.analysis_visible = false;
+            self.begin_clip_analysis(ctx, stamp, track, index, waiting.kind);
+        }
+    }
+
     pub(crate) fn tick_clip_analysis(&mut self, ctx: &Context) {
         if self.modal.is_some()
             || self.pending_project_save.is_some()
@@ -152,6 +217,7 @@ impl Desktop {
         };
         let Some((kind, result)) = self.analysis.finish_clip_analysis(&mut workspace.session)
         else {
+            self.resume_clip_analysis(ctx);
             return;
         };
         match result {

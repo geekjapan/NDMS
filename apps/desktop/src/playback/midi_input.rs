@@ -679,6 +679,54 @@ mod tests {
         assert!(labels.contains("Keyboard 17 · Connected"));
     }
 
+    /// Nota opens every input that was not switched off (io/AudioSessionManager.cpp:152-161), so a
+    /// keyboard plays an armed track before anyone opens the settings.
+    #[test]
+    fn f0691_a_keyboard_plays_without_a_visit_to_the_settings() {
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, Vec::new());
+        let document = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39, "tracks":[
+                {"type":1,"armed":true,"instrument":{"kind":0}}
+            ]}))
+            .unwrap();
+        app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+        app.show_welcome = false;
+        app.settings.current.synthetic_midi = true;
+        app.settings.set_midi_inventory(Ok(ndms_io::MidiInventory {
+            backend: Some("synthetic"),
+            inputs: vec![ndms_io::MidiPortInfo {
+                id: -35,
+                name: "Keyboard".into(),
+            }],
+            outputs: Vec::new(),
+            error: None,
+        }));
+        let mut clock = app
+            .playback
+            .connect_stepped_test_clock(&app.workspace.as_ref().unwrap().session);
+        clock.step();
+        app.playback.snapshot = app.playback.output.as_ref().map(|output| output.snapshot());
+
+        let keyboard = Subscription::synthetic_for_test();
+        let mut opened = Vec::new();
+        app.poll_performance_midi(&ctx, |id| {
+            opened.push(id);
+            Ok(keyboard.musical_peer_for_test())
+        });
+        keyboard.queue_packet_for_test(Packet::new(1, &[0x2090_3c64]).unwrap());
+        app.poll_performance_midi(&ctx, |_| panic!("the keyboard is open"));
+        clock.step();
+        assert_eq!(opened, [-35]);
+        let graph = stamp(&app.workspace.as_ref().unwrap().session);
+        let control = app.playback.output.as_mut().unwrap().control();
+        assert_eq!(control.pressed_pitches(graph, 0), 1 << 60);
+
+        app.settings.current.set_performance_midi_input(-35, false);
+        app.poll_performance_midi(&ctx, |_| panic!("the keyboard is switched off"));
+        assert!(app.playback.midi_input.ports.is_empty());
+    }
+
     #[test]
     fn f2269_empty_ports_and_all_inputs_gate_live_packets_after_reload() {
         use ndms_session::Command;

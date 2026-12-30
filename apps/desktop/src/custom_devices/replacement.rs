@@ -25,6 +25,15 @@ impl ReplacementReview {
         matches!(self.mode, ApplyMode::Live(_))
     }
 
+    /// A device without an approval is not running, so that it can start during playback.
+    pub(crate) fn starts_device(&self) -> bool {
+        matches!(self.mode, ApplyMode::Stopped(None))
+    }
+
+    pub(crate) fn target(&self) -> Target {
+        self.successor.target
+    }
+
     pub(crate) fn clears_sample(&self, slot: usize) -> bool {
         self.successor.samples[slot] == [0; 32]
             && self
@@ -131,11 +140,8 @@ impl Approvals {
                     && !matches!(grant.telemetry.fault().0, 3 | 4)
                     && grant.source_stamp == session.stamp()
                     && grant.review.matches(session)
-                    && matches!(grant.program.kind(), Kind::Audio | Kind::Instrument)
             })
-            .ok_or_else(|| {
-                "Live replacement needs a currently approved audio effect or instrument.".into()
-            })
+            .ok_or_else(|| "Live replacement needs a currently approved device.".into())
     }
 
     pub(crate) fn review_replacement(
@@ -148,9 +154,9 @@ impl Approvals {
     ) -> Result<ReplacementReview, String> {
         let target = device.into();
         let (row, current) = resolve(session, target).ok_or("This custom device was replaced.")?;
-        let expected = kind(device.stage, current)
-            .filter(|kind| matches!(kind, Kind::Audio | Kind::Instrument))
-            .ok_or("Apply requires a Custom audio effect or instrument.")?;
+        let expected = kind(device.stage, current).ok_or("Apply requires a Custom device.")?;
+        // A MIDI effect without an approval only lets notes pass. It can start as after a review.
+        let live = live && (expected != Kind::Midi || self.active.contains_key(&target.key()));
         let (outgoing, mode) = if live {
             let grant = self.replacement_outgoing(session, target)?;
             (
@@ -211,12 +217,13 @@ impl Approvals {
         }
         let instance = self.next_instance_for(target)?;
         let key = reviewed.successor.key()?;
-        let mut consent = self.build_consent(
+        let mut consent = Consent::build(
             reviewed.preview.document(),
             reviewed.stamp(),
             instance,
             reviewed.successor,
             key,
+            &[],
         )?;
         // Preparation also checks rate-dependent memory and the full voice count
         // against the renderer's block budget. It does not run the user's code.
@@ -267,12 +274,13 @@ impl Approvals {
     ) -> Result<(ApprovedReplacement, Plan), String> {
         let outgoing = self.check_replacement(session, &reviewed)?;
         let latency = outgoing.program.latency_frames();
-        let consent = self.build_consent(
+        let consent = Consent::build(
             reviewed.preview.document(),
             reviewed.stamp(),
             outgoing.instance,
             reviewed.successor.clone(),
             reviewed.successor.key()?,
+            &[],
         )?;
         if consent.program.latency_frames() != latency {
             return Err(

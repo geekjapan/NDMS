@@ -169,7 +169,10 @@ impl Updates {
                 self.transfer = match job.worker.join() {
                     _ if cancelled => Transfer::Idle,
                     Ok(Ok(ready)) => Transfer::Ready(ready),
-                    _ => Transfer::Failed,
+                    _ => {
+                        crate::daily_log::error("Update download failed");
+                        Transfer::Failed
+                    }
                 };
             }
         }
@@ -186,7 +189,9 @@ impl Updates {
                 }
             };
             self.last_check_failed = result == Check::Failed;
-            if !self.last_check_failed {
+            if self.last_check_failed {
+                crate::daily_log::error("Update check failed");
+            } else {
                 self.next = Some(Instant::now() + INTERVAL);
                 if self.outcome.as_ref() != Some(&result) {
                     self.dismissed = false;

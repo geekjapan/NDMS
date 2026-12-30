@@ -128,7 +128,7 @@ pub use ndms_racks::MacroMapping as RackMacroMapping;
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
 pub use rack_edit::hosted::{RackEffectPosition, RackHostedAddress, RackHostedPosition};
-pub use rack_edit::parse_rack_midi_note;
+pub use rack_edit::{NOT_A_RACK, parse_rack_midi_note};
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
 };
@@ -308,6 +308,7 @@ pub struct ProjectSession {
     preview_group: Option<UndoGroup>,
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<ManualTarget>,
+    direct_parameters: Vec<rack_edit::direct::DirectParameter>,
     last_controller_edit: Option<Stamp>,
     kept_device_automation_at: Option<Stamp>,
     device_transfer_at: Option<(Stamp, DeviceTransferResult)>,
@@ -482,6 +483,34 @@ impl PreparedSampleAssignment {
         self.prepare_with_sampler_program(asset, None)
     }
 
+    /// Fills several drum pads in one edit. Each asset lands on the pad its number of notes
+    /// above the target.
+    pub fn prepare_pads(
+        self,
+        assets: Vec<(u8, PreparedAudio)>,
+    ) -> Result<(EditPreview, TrackId), SessionError> {
+        let mut track = None;
+        let mut preview = self.snapshot.build_preview(
+            self.expected,
+            |candidate| {
+                for (above, asset) in &assets {
+                    let target = self.target.pad_above(*above)?;
+                    let name = &self.published_name;
+                    let on =
+                        prepared_sample::assign(candidate, target, asset.clone(), self.root, name)?;
+                    track = Some(on);
+                }
+                Ok(())
+            },
+            false,
+        )?;
+        let track = track.ok_or(SessionError::InvalidEdit("no sample to load"))?;
+        preview
+            .prepared_samples
+            .extend(assets.into_iter().map(|(_, asset)| asset));
+        Ok((preview, track))
+    }
+
     fn prepare_with_sampler_program(
         self,
         asset: PreparedAudio,
@@ -627,6 +656,7 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
+            direct_parameters: Vec::new(),
             last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
@@ -652,6 +682,7 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: self.piano_folds.clone(),
             manual_automation,
+            direct_parameters: self.direct_parameters.clone(),
             last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
@@ -1562,6 +1593,7 @@ impl ProjectSession {
             self.redo.clear();
         }
         self.redo.push(entry);
+        self.drop_reloaded_parameters();
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
@@ -1579,6 +1611,7 @@ impl ProjectSession {
             return Err(error);
         }
         self.undo.push_back(entry);
+        self.drop_reloaded_parameters();
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
