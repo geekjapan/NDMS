@@ -2,6 +2,7 @@
 // Shifter controls follow Nota ShifterDeviceBody and ShifterWave at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, ComboBox, FontId, Shape, Stroke, Ui};
 use ndms_effects::{ShifterReadback, shifter_lfo_preview};
 
@@ -49,11 +50,13 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     let readback = ShifterReadback::from_scope(panel.scope);
     let compact = panel.value(VIEW) >= 0.5;
     ui.horizontal_wrapped(|ui| {
-        if ui.selectable_label(compact, "Compact").clicked() {
+        if ui.selectable_label(compact, loc("Compact")).clicked() {
             panel.set(VIEW, if compact { 0.0 } else { 1.0 });
         }
         for (i, label) in ["Pitch", "Freq", "Ring"].into_iter().enumerate() {
-            if ui.selectable_label(i == usize::from(mode), label).clicked() {
+            let button = ui.selectable_label(i == usize::from(mode), label);
+            panel.automation(ui, MODE, &button);
+            if button.clicked() {
                 panel.set(MODE, i as f64 / 2.0);
             }
         }
@@ -189,7 +192,9 @@ fn tuning(
 fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>, midi: bool) {
     ui.horizontal_wrapped(|ui| {
         for (title, enabled) in [("Internal", false), ("MIDI control", true)] {
-            if ui.selectable_label(enabled == midi, title).clicked() {
+            let button = ui.selectable_label(enabled == midi, title);
+            panel.automation(ui, MIDI, &button);
+            if button.clicked() {
                 panel.set(MIDI, f64::from(u8::from(enabled)));
             }
         }
@@ -205,7 +210,7 @@ fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>, midi: bool) {
 
 fn wave_controls(ui: &mut Ui, panel: &mut Panel<'_>, shape: usize) {
     ui.horizontal_wrapped(|ui| {
-        ComboBox::from_id_salt("shifter-waveform")
+        let waves = ComboBox::from_id_salt("shifter-waveform")
             .selected_text(SHAPES[shape])
             .width(ui.available_width().min(88.0))
             .show_ui(ui, |ui| {
@@ -215,13 +220,18 @@ fn wave_controls(ui: &mut Ui, panel: &mut Panel<'_>, shape: usize) {
                     }
                 }
             });
+        panel.automation(ui, WAVE, &waves.response);
         let mut sync = panel.value(SYNC) >= 0.5;
-        if ui.checkbox(&mut sync, "Sync").changed() {
+        let button = ui.checkbox(&mut sync, loc("Sync"));
+        panel.automation(ui, SYNC, &button);
+        if button.changed() {
             panel.set(SYNC, f64::from(u8::from(sync)));
         }
         if shape < 8 {
             let mut spin = panel.value(SPIN_MODE) >= 0.5;
-            if ui.checkbox(&mut spin, "Spin").changed() {
+            let button = ui.checkbox(&mut spin, loc("Spin"));
+            panel.automation(ui, SPIN_MODE, &button);
+            if button.changed() {
                 panel.set(SPIN_MODE, f64::from(u8::from(spin)));
             }
         }

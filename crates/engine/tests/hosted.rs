@@ -633,12 +633,12 @@ fn hosted_instrument_routes_notes_and_authored_automation_in_both_graphs() {
     let control = Arc::new(Mutex::new(control));
     let insert = PreparedHostedInsert::new_instrument(0, endpoint, control).unwrap();
     let mut renderer = Renderer::prepare_with_hosted_inserts(&project, RATE, vec![insert]).unwrap();
+    renderer.wait_for_hosted_replies(TIMEOUT);
     let mut rejected = [[0.0; 2]; 1];
     assert!(renderer.process_offline(&mut rejected).is_err());
     let mut output = [[0.0; 2]; 192];
     for block in output.chunks_mut(64) {
         assert_eq!(watch_memory(|| renderer.process(block)), 0);
-        thread::sleep(Duration::from_millis(24));
     }
     close_pcm(&output, &old.unwrap());
     let telemetry = renderer.hosted_telemetry();
@@ -828,13 +828,13 @@ fn hosted_rack_instruments_render_midi_at_direct_chain_and_nested_pad() {
         let mut renderer =
             Renderer::prepare_with_hosted_inserts(&document, RATE, vec![insert]).unwrap();
         assert_eq!(renderer.main_latency(), BLOCK_FRAMES);
+        renderer.wait_for_hosted_replies(TIMEOUT);
         assert!(renderer.process_offline(&mut [[0.0; 2]; 1]).is_err());
         let mut live = [[0.0; 2]; 192];
         // A UI command holding the control handle cannot block audio.
         let _control = control.lock().unwrap();
         for block in live.chunks_mut(BLOCK_FRAMES) {
             assert_eq!(watch_memory(|| renderer.process(block)), 0);
-            thread::sleep(Duration::from_millis(24));
         }
         close_pcm(&live, &expected.unwrap());
         let telemetry = renderer.hosted_telemetry();
@@ -844,7 +844,6 @@ fn hosted_rack_instruments_render_midi_at_direct_chain_and_nested_pad() {
         renderer.seek(0);
         for block in live.chunks_mut(BLOCK_FRAMES) {
             assert_eq!(watch_memory(|| renderer.process(block)), 0);
-            thread::sleep(Duration::from_millis(24));
         }
         close_pcm(&live, &expected.unwrap());
     }
@@ -951,6 +950,7 @@ fn live_rack_effect_restores_state_and_applies_only_its_nested_automation() {
         }
         let (mut renderer, control) = prepare(manifest, address).unwrap();
         assert_eq!(renderer.main_latency(), 128);
+        renderer.wait_for_hosted_replies(TIMEOUT);
         let mut main = [[0.0; 2]; 320];
         let mut tap = [[0.0; 2]; 320];
         for (main, tap) in main.chunks_mut(64).zip(tap.chunks_mut(64)) {
@@ -958,7 +958,6 @@ fn live_rack_effect_restores_state_and_applies_only_its_nested_automation() {
                 watch_memory(|| renderer.process_track_tap(main, 0, tap).unwrap()),
                 0
             );
-            thread::sleep(Duration::from_millis(24));
         }
         assert_eq!(tap[..141], [[0.0; 2]; 141]);
         assert_eq!(tap[197..], [[0.0; 2]; 123]);
@@ -1047,11 +1046,11 @@ fn hosted_tiles_keep_the_input_clock_across_callback_sizes_and_loop_wraps() {
         let insert = PreparedHostedInsert::new(HostedNode::Master, 0, endpoint, control).unwrap();
         let mut live = Renderer::prepare_with_hosted_inserts(&project, RATE, vec![insert]).unwrap();
         live.seek(START);
+        live.wait_for_hosted_replies(TIMEOUT);
         assert_eq!(live.main_latency(), 64);
         let mut output = vec![[0.; 2]; LENGTH + 64];
         for block in output.chunks_mut(frames) {
             assert_eq!(watch_memory(|| live.process(block)), 0);
-            thread::sleep(Duration::from_millis(30));
         }
         assert_eq!(live.hosted_telemetry().underruns, 0);
         check(&output[64..]);

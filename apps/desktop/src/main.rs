@@ -27,6 +27,7 @@ mod midi_drop;
 mod midi_inputs;
 mod midi_monitor;
 mod mixer;
+mod multisample;
 mod operation_progress;
 mod palette;
 mod playback;
@@ -195,6 +196,14 @@ impl Workspace {
         }
     }
 
+    /// Let Save write back to a copy that was just made. Without this it asks for a place.
+    fn save_in_place(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.working_copy = ndms_history::WorkingCopy::from_saved(self.session.document()).ok();
+        }
+    }
+
     fn refresh(&mut self) {
         self.song = Song::read(&self.session, &self.assets);
         self.arrangement.sync_selection(&self.session, &self.song);
@@ -259,6 +268,9 @@ enum Transition {
         id: String,
         destination: PathBuf,
     },
+    /// Take the open project back to one of its versions.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    SwitchVersion(String),
     Restore(PathBuf),
     Quit,
     RestartSettings(settings::Restart),
@@ -330,6 +342,12 @@ enum SaveDestination {
         path: PathBuf,
         version: bool,
     },
+    /// Another project, once its owner agreed.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Replace {
+        project: Box<ndms_history::Replacement>,
+        version: bool,
+    },
 }
 
 struct PendingProjectSave {
@@ -369,6 +387,13 @@ enum Modal {
         initial_focus: bool,
     },
     Versions(Box<workspace_ui::history::HistoryBrowser>),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ReplaceProject {
+        project: Box<ndms_history::Replacement>,
+        version: bool,
+        transition: Option<Transition>,
+        note: Option<String>,
+    },
 }
 
 enum Action {
@@ -658,6 +683,7 @@ struct Desktop {
     after_export: Option<Transition>,
     mcp: McpSettings,
     mosaic_import: mcp_host::mosaic_import::Imports,
+    multisample: multisample::Creator,
     remote: connections::RemotePanel,
     remote_visible: bool,
     remote_clock: Option<(ndms_session::Stamp, u32, ndms_transport::Transport)>,
@@ -805,6 +831,7 @@ impl Desktop {
         );
         app.playback.load_audio_settings(storage, &mut app.devices);
         app.recording.load_input_device(storage);
+        app.recording.restore_count_in(&app.settings.current);
         app
     }
 
@@ -820,10 +847,8 @@ impl Desktop {
             self.finish_open_project(project, ctx);
         } else {
             self.replace(project_template::new(), ctx);
-            self.show_welcome = true;
+            self.show_welcome = self.settings.current.show_welcome_on_startup;
         }
-        #[cfg(all(target_os = "linux", not(test)))]
-        self.playback.probe_startup_output(ctx);
         if let Some(root) = state_root {
             #[cfg(any(all(windows, target_pointer_width = "64"), test))]
             if let Some([old, new]) = self.playback.restore_asio(&root, &mut self.devices) {
@@ -895,6 +920,7 @@ impl Desktop {
             after_export: None,
             mcp: McpSettings::default(),
             mosaic_import: Default::default(),
+            multisample: Default::default(),
             remote: connections::RemotePanel::new(state_root),
             remote_visible: false,
             remote_clock: None,
@@ -1017,6 +1043,7 @@ impl Desktop {
             self.modal = None;
         }
         self.show_welcome = false;
+        self.recent.cancel_opening();
         if !document.root().as_os_str().is_empty() {
             self.remember(document.root().to_path_buf());
         }
@@ -1056,7 +1083,6 @@ impl Desktop {
         let workspace = Workspace::new(document, ctx, self.settings.current.stream_wav);
         self.studio.load_routing_layout(&workspace.session);
         self.workspace = Some(workspace);
-        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         self.playback.schedule_output_resume(ctx);
         self.inspector = Inspector::Selection;
         self.dirty_since = None;
@@ -1232,8 +1258,18 @@ impl Desktop {
 
     fn finish_open_project(&mut self, project: startup::Project, ctx: &Context) {
         match project.contents {
-            Ok((document, history)) => {
+            Ok(startup::Opened {
+                document,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                working_copy,
+                history,
+            }) => {
                 self.replace(document, ctx);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                {
+                    let workspace = self.workspace.as_mut().expect("replaced workspace");
+                    workspace.working_copy = working_copy;
+                }
                 self.restore_custom_approvals();
                 match history {
                     Ok(()) => self.status(format!("Opened {}", files::title(&project.path))),
@@ -1278,6 +1314,8 @@ impl Desktop {
                     Err(error) => self.error("Could not open this version", error),
                 }
             }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Transition::SwitchVersion(id) => self.switch_version(ctx, &id),
             Transition::Restore(destination) => {
                 let Some(offer) = &self.recovery_offer else {
                     return;
@@ -1286,6 +1324,7 @@ impl Desktop {
                     Ok(document) => {
                         self.replace(document, ctx);
                         let workspace = self.workspace.as_mut().expect("replaced workspace");
+                        workspace.save_in_place();
                         workspace.session.mark_recovered();
                         let now = Instant::now();
                         self.dirty_since = Some(now);
@@ -1315,6 +1354,17 @@ impl Desktop {
         }
     }
 
+    /// Whether Save writes back to the open project instead of asking for a place.
+    fn saves_in_place(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.working_copy.is_some());
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        false
+    }
+
     fn save_current(&mut self, ctx: &Context) -> bool {
         self.save_project(ctx, None, None)
     }
@@ -1326,11 +1376,7 @@ impl Desktop {
         note: Option<String>,
     ) -> bool {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if self
-            .workspace
-            .as_ref()
-            .is_some_and(|workspace| workspace.working_copy.is_some())
-        {
+        if self.saves_in_place() {
             return self.begin_project_save(ctx, SaveDestination::WorkingCopy, transition, note);
         }
         self.save_as(ctx, false, transition, note)
@@ -1532,6 +1578,14 @@ impl Desktop {
                             save.transition.as_ref(),
                             save.note.as_deref(),
                         ),
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        SaveDestination::Replace { project, version } => self.write_replacement(
+                            ctx,
+                            &project,
+                            version,
+                            save.transition.as_ref(),
+                            save.note.as_deref(),
+                        ),
                     }
                 }
             }
@@ -1563,6 +1617,7 @@ impl Desktop {
         {
             let workspace = self.workspace.as_mut().expect("successful save");
             workspace.working_copy = None;
+            self.browser.history.invalidate();
             match ndms_history::WorkingCopy::from_saved(workspace.session.document()) {
                 Ok(copy) => workspace.working_copy = Some(copy),
                 Err(error) => self.error("Saved. Use Save as for the next edit", error),
@@ -1647,6 +1702,39 @@ impl Desktop {
             }
             return false;
         };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(workspace) = &self.workspace
+            && let Ok(target) = path.canonicalize()
+        {
+            if workspace.path() == Some(target.as_path()) {
+                if workspace.working_copy.is_some() {
+                    return self.begin_project_save(
+                        ctx,
+                        SaveDestination::WorkingCopy,
+                        transition,
+                        note,
+                    );
+                }
+            } else if target.join("project.json").is_file() {
+                match ndms_history::Replacement::review(&target) {
+                    Ok(project) => {
+                        self.modal = Some(Modal::ReplaceProject {
+                            project: Box::new(project),
+                            version,
+                            transition,
+                            note,
+                        });
+                    }
+                    Err(error) => {
+                        self.error("Could not replace the project", error);
+                        if let Some(transition) = transition {
+                            self.finish_save_transition(transition, false, ctx);
+                        }
+                    }
+                }
+                return false;
+            }
+        }
         self.begin_project_save(
             ctx,
             SaveDestination::Copy { path, version },
@@ -1701,9 +1789,56 @@ impl Desktop {
         self.finish_saved_copy(ctx, document, None, next)
     }
 
+    /// Save a copy in the place of another project, which stays complete beside it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn write_replacement(
+        &mut self,
+        ctx: &Context,
+        project: &ndms_history::Replacement,
+        version: bool,
+        next: Option<&Transition>,
+        note: Option<&str>,
+    ) -> bool {
+        let record = self.settings.current.record_version_history;
+        if version && !record {
+            self.status(
+                self.settings
+                    .current
+                    .ui_language()
+                    .text("Version recording is off."),
+            );
+            return false;
+        }
+        self.keep_script_drafts(ctx);
+        let Some(workspace) = &self.workspace else {
+            return false;
+        };
+        let (document, replaced) = match project.save(workspace.session.document(), record, note) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.error("Could not save project", error);
+                return false;
+            }
+        };
+        let saved = self.finish_saved_copy(ctx, document, None, next);
+        if let Some(notice) = &mut self.notice {
+            let kept = self
+                .settings
+                .current
+                .ui_language()
+                .text("The replaced project is in");
+            notice
+                .message
+                .push_str(&format!(" · {kept} {}", replaced.display()));
+        }
+        saved
+    }
+
     fn open_checked_out_version(&mut self, ctx: &Context, document: ProjectDocument) {
         let title = files::title(document.root());
         self.replace(document, ctx);
+        let workspace = self.workspace.as_mut().expect("replaced workspace");
+        workspace.save_in_place();
         self.restore_custom_approvals();
         self.status(format!("Opened version as {title}"));
     }
@@ -1762,6 +1897,14 @@ impl Desktop {
                 let layout = self.studio.save_routing_layout(&workspace.session);
                 let arrangement_layout = workspace.arrangement.save_layout(&path, &workspace.song);
                 let complete = layout.is_ok() && arrangement_layout.is_ok();
+                // The old tree goes only after every sidecar of the new one is written.
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let previous = match (previous, &workspace.working_copy) {
+                    (Some(backup), Some(copy)) if complete => copy
+                        .settle_previous(backup)
+                        .unwrap_or_else(|_| Some(backup.to_owned())),
+                    _ => previous.map(Path::to_owned),
+                };
                 let closing = complete && next.is_some_and(Transition::quits);
                 if !closing {
                     self.browser.reset_for_saved_copy();
@@ -1865,7 +2008,7 @@ impl Desktop {
         }
     }
 
-    fn browser_device_drop(
+    pub(crate) fn browser_device_drop(
         &mut self,
         ctx: &Context,
         request: browser::device_drop::Request,
@@ -1920,7 +2063,9 @@ impl Desktop {
                 workspace.arrangement.select(track);
                 Some((track, scene))
             }
-            Target::Rack { track, .. } if track != TrackId::MASTER => {
+            Target::RhythmVoice { track, .. } | Target::Rack { track, .. }
+                if track != TrackId::MASTER =>
+            {
                 workspace.arrangement.select(track);
                 Some((track, 0))
             }
@@ -1930,7 +2075,7 @@ impl Desktop {
                     (track, 0)
                 })
             }
-            Target::Master | Target::Rack { .. } => {
+            Target::Master | Target::Rack { .. } | Target::RhythmVoice { .. } => {
                 workspace.arrangement.select_master();
                 None
             }
@@ -3318,6 +3463,7 @@ impl Desktop {
         }
         match action {
             Action::Transition(transition) => self.request_transition(transition, ctx),
+            Action::DismissWelcome if self.recent.opening().is_some() => {}
             Action::DismissWelcome => {
                 self.show_welcome = false;
                 ctx.request_repaint();
@@ -3840,8 +3986,17 @@ impl Desktop {
                     studio::StudioPlayback::StopSlot(track) => self.stop_slot_capture(Some(track)),
                     _ => (),
                 }
+                let ready = self.export.is_none()
+                    && self.freeze.is_none()
+                    && (self.play_ready()
+                        || self
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|workspace| workspace.assets.validation.is_none()));
                 if let Some(workspace) = &self.workspace
-                    && let Err(error) = self.playback.studio_action(&workspace.session, action)
+                    && let Err(error) =
+                        self.playback
+                            .launch_session(ctx, &workspace.session, action, ready)
                 {
                     self.error("Session playback request failed", error);
                 }
@@ -4404,6 +4559,7 @@ impl Desktop {
                     }),
                     _ => true,
                 });
+                self.follow_controller(&commands, ctx);
                 let commands = self.controller_parameter_commands(commands);
                 if !commands.is_empty() {
                     self.edit_device_commands(ctx, None, &commands, true);
@@ -5441,7 +5597,6 @@ impl Desktop {
         if was_playing && !self.playback.playing {
             self.finish_transport_automation(ctx);
         }
-        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         if let Some((message, error)) = self.playback.take_output_notice() {
             self.notice = Some(match self.notice.take() {
                 // At startup this follows a notice about plug-ins or recovery. Keep both.
@@ -5562,6 +5717,12 @@ impl Desktop {
                         .midi_event(ctx, selected, note, channel, number, value)
                 },
             );
+            if self.midi_monitor.take_reveal_mappings() {
+                self.browser.reveal_manual_tab("ui:browser.tab.midi-map");
+                self.browser_visible = true;
+                self.clip_maximized = false;
+                ctx.request_repaint();
+            }
             let profile_action = self.midi_monitor.take_profile_action();
             for launch in launches {
                 self.controller_launch(ctx, launch);
@@ -6153,13 +6314,23 @@ impl Desktop {
                     && !browser_focused
                     && input.focused
                 {
-                    if track_headers_focused {
-                        if input.consume_key(egui::Modifiers::COMMAND, egui::Key::A) {
+                    let track_keys = [
+                        EditSelectAll,
+                        EditCopy,
+                        EditCut,
+                        EditPaste,
+                        EditDuplicate,
+                        EditDelete,
+                    ];
+                    if track_headers_focused
+                        && let Some(key) = shortcuts.cell_key(input, &track_keys)
+                    {
+                        if key == EditSelectAll {
                             workspace
                                 .arrangement
                                 .select_all_headers(&workspace.session, &workspace.song);
                         }
-                        if let Some(edit) = arrangement::TrackEdit::shortcut(input) {
+                        if let Some(edit) = arrangement::TrackEdit::of(key) {
                             let tracks = workspace.arrangement.track_edit_targets(
                                 &workspace.session,
                                 &workspace.song,
@@ -6938,7 +7109,17 @@ mod tests {
                 assert_eq!(endpoint.port(), port);
             }
 
-            // Wait for the server to accept the request while withholding its body.
+            eframe::App::save(&mut app, &mut storage);
+            let restored = reopen();
+            assert!(restored.mcp.server.is_none());
+            assert!(!restored.mcp.allow_transport);
+            assert_eq!(
+                (restored.mcp.port, restored.mcp.toolsets.as_str()),
+                (port, toolsets)
+            );
+
+            // Wait for the server to accept the request while withholding its body. The server
+            // answers a body that is three seconds late, so stop it at once.
             let timeout = Duration::from_secs(3);
             let mut connection = TcpStream::connect_timeout(&endpoint, timeout)?;
             connection.set_read_timeout(Some(timeout))?;
@@ -6949,15 +7130,6 @@ mod tests {
             let mut continued = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
             connection.read_exact(&mut continued)?;
             assert_eq!(&continued, b"HTTP/1.1 100 Continue\r\n\r\n");
-
-            eframe::App::save(&mut app, &mut storage);
-            let restored = reopen();
-            assert!(restored.mcp.server.is_none());
-            assert!(!restored.mcp.allow_transport);
-            assert_eq!(
-                (restored.mcp.port, restored.mcp.toolsets.as_str()),
-                (port, toolsets)
-            );
 
             app.dispatch(Action::StopMcp, &ctx);
             assert!(app.mcp.server.is_none());
@@ -7390,6 +7562,7 @@ mod tests {
         let ctx = Context::default();
         ctx.enable_accesskit();
         let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+        app.show_mixer = true;
         let mut frame = |events| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -7444,6 +7617,7 @@ mod tests {
         let ctx = Context::default();
         ctx.enable_accesskit();
         let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+        app.show_mixer = true;
         let frame = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

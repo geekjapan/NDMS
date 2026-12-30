@@ -231,6 +231,97 @@ fn drag_group_subtree(side: TrackHeadersSide) {
     assert_eq!(manifest(&ui), &before);
 }
 
+/// A drop takes the row's own index (ArrangementView.Groups.cs:237-271), so a header carried
+/// down lands below that row and one carried up above it, wherever in the row it is released.
+#[test]
+fn f0440_a_header_lands_past_the_row_it_is_dropped_on() {
+    let mut ui = project(json!([
+        {"type":1, "name":"First"},
+        {"type":1, "name":"Second"},
+        {"type":1, "name":"Third"}
+    ]));
+    let before = manifest(&ui).clone();
+    for (source, target, order) in [
+        ("First", "Second", ["Second", "First", "Third"]),
+        ("Third", "Second", ["First", "Third", "Second"]),
+    ] {
+        for edge in [6., -6.] {
+            let shown = ui.frame(vec![]);
+            let from = title(row(&shown, source));
+            let over = row(&shown, target);
+            let y = if edge > 0. { over.top() } else { over.bottom() } + edge;
+            press(&mut ui, from);
+            let preview = ui.frame(vec![Event::PointerMoved(pos2(from.x, y))]);
+            let over = row(&preview, target);
+            let line = if source == "First" {
+                over.bottom()
+            } else {
+                over.top()
+            };
+            assert!(
+                (guide(&preview).unwrap() - line).abs() < 1.,
+                "{source} {edge}"
+            );
+            ui.frame(vec![pointer(pos2(from.x, y), false)]);
+            ui_order(&ui.frame(vec![]), &order);
+            ui.app.dispatch(Action::Undo, &ui.ctx);
+            assert_eq!(manifest(&ui), &before);
+        }
+    }
+}
+
+/// Taking the primary header out of a selection hands it to the topmost one left
+/// (ArrangementView.Groups.cs:122-138).
+#[test]
+fn f0372_a_deselected_header_leaves_the_topmost_one_primary() {
+    let mut ui = project(json!([
+        {"type":1, "name":"First"},
+        {"type":1, "name":"Second"},
+        {"type":1, "name":"Third"}
+    ]));
+    let shown = ui.frame(vec![]);
+    click(&mut ui, title(row(&shown, "First")), Modifiers::NONE);
+    for name in ["Third", "Second", "Second"] {
+        let shown = ui.frame(vec![]);
+        click(&mut ui, title(row(&shown, name)), command());
+    }
+    let workspace = ui.workspace();
+    let primary = workspace.arrangement.selection.unwrap().track;
+    assert_eq!(primary, workspace.session.track_id(0).unwrap());
+    assert!(
+        [0, 2]
+            .map(|index| workspace.session.track_id(index).unwrap())
+            .iter()
+            .all(|&track| workspace.arrangement.headers.selected(track))
+    );
+}
+
+/// A link needs two tracks to tie together (GroupLink.cs IsLinked).
+#[test]
+fn f0357_only_tracks_that_share_a_link_carry_its_mark() {
+    let mut ui = project(json!([
+        {"type":3, "name":"Alone", "editLink":true},
+        {"type":1, "name":"Single", "groupId":0},
+        {"type":3, "name":"Pair", "editLink":true},
+        {"type":1, "name":"Left", "groupId":2},
+        {"type":1, "name":"Right", "groupId":2}
+    ]));
+    let shown = ui.frame(vec![]);
+    let marked = |name: &str| {
+        shown
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| {
+                node.label().or(node.value()) == Some(format!("Linked track {name}").as_str())
+            })
+    };
+    assert_eq!(["Single", "Left", "Right"].map(marked), [false, true, true]);
+}
+
 #[test]
 fn header_drag_outside_rows_and_cancellation_keep_atomic_order() {
     let mut ui = project(json!([
@@ -567,6 +658,72 @@ fn header_copy_cut_paste_keep_focus_and_leave_clip_delete_on_its_own_path() {
     track_key(&mut ui, egui::Key::Delete, Modifiers::NONE);
     assert_eq!(names(&ui), ["Folder", "Lead", "Anchor"]);
     assert_eq!(manifest(&ui)["tracks"][1]["midiClips"], json!([]));
+}
+
+/// Track headers take the edit keys as they are bound (Nota MainWindow.Input.cs 436–444).
+#[test]
+fn f2154_focused_track_headers_take_rebound_edit_keys() {
+    let mut ui = project(json!([
+        {"type":1,"name":"Lead"}, {"type":0,"name":"Anchor"}
+    ]));
+    let keys = [
+        ("edit.copy", egui::Key::F5),
+        ("edit.cut", egui::Key::F6),
+        ("edit.paste", egui::Key::F7),
+        ("edit.duplicate", egui::Key::F8),
+        ("edit.delete", egui::Key::F9),
+        ("edit.selectAll", egui::Key::F3),
+    ];
+    let shortcuts: serde_json::Map<_, _> = keys
+        .iter()
+        .map(|&(id, key)| {
+            let binding = egui::KeyboardShortcut::new(Modifiers::NONE, key);
+            (id.to_owned(), json!(binding))
+        })
+        .collect();
+    ui.app.settings.current = serde_json::from_value(json!({"shortcuts":shortcuts})).unwrap();
+    let output = ui.frame(vec![]);
+    // The menu shows the keys as they are bound (MenuKit.cs 42-65).
+    let menu = right_click(&mut ui, title(row(&output, "Lead")));
+    let nodes = menu.platform_output.accesskit_update.unwrap().nodes;
+    for (label, key) in [
+        ("Copy tracks", "F5"),
+        ("Cut tracks", "F6"),
+        ("Paste tracks", "F7"),
+        ("Duplicate tracks", "F8"),
+        // The second key, Delete, is the one shown and stays as it was.
+        ("Delete tracks", "Delete"),
+    ] {
+        let item = nodes.iter().find(|(_, node)| node.label() == Some(label));
+        assert_eq!(item.unwrap().1.keyboard_shortcut(), Some(key), "{label}");
+    }
+    track_key(&mut ui, egui::Key::Escape, Modifiers::NONE);
+    click(&mut ui, title(row(&output, "Lead")), Modifiers::NONE);
+
+    for (default, modifiers) in [
+        (egui::Key::D, command()),
+        (egui::Key::X, command()),
+        // The second key, Delete, stays as it was.
+        (egui::Key::Backspace, Modifiers::NONE),
+    ] {
+        track_key(&mut ui, default, modifiers);
+        assert_eq!(names(&ui), ["Lead", "Anchor"], "{default:?}");
+    }
+    track_key(&mut ui, egui::Key::F8, Modifiers::NONE);
+    assert_eq!(names(&ui), ["Lead", "Lead", "Anchor"]);
+    track_key(&mut ui, egui::Key::F9, Modifiers::NONE);
+    assert_eq!(names(&ui), ["Lead", "Anchor"]);
+
+    let output = ui.frame(vec![]);
+    click(&mut ui, title(row(&output, "Lead")), Modifiers::NONE);
+    track_key(&mut ui, egui::Key::F6, Modifiers::NONE);
+    assert_eq!(names(&ui), ["Anchor"]);
+    track_key(&mut ui, egui::Key::F7, Modifiers::NONE);
+    assert_eq!(names(&ui), ["Anchor", "Lead"]);
+    track_key(&mut ui, egui::Key::F3, Modifiers::NONE);
+    track_key(&mut ui, egui::Key::F5, Modifiers::NONE);
+    track_key(&mut ui, egui::Key::F9, Modifiers::NONE);
+    assert_eq!(names(&ui), [""; 0]);
 }
 
 fn right_click(ui: &mut Harness, pos: Pos2) -> FullOutput {

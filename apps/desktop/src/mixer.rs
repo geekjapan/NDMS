@@ -3,6 +3,7 @@
 // Compact strip dimensions and pan law footer adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
@@ -19,6 +20,7 @@ use crate::song::{Song, Track, array};
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
 
+pub(crate) mod compact;
 mod cue;
 mod devices;
 mod folds;
@@ -29,7 +31,7 @@ mod midi_input;
 mod midi_routes;
 mod numeric;
 mod sections;
-pub(crate) use numeric::parse_parameter_quantity;
+pub(crate) use numeric::{parse_gain, parse_parameter_quantity, select_all};
 mod stereo_map;
 mod track_faders;
 
@@ -231,6 +233,7 @@ pub(crate) struct Readback<'a> {
     pub beat: f64,
     pub master: Option<[f32; 2]>,
     pub cue: crate::playback::CueMonitor,
+    pub main: crate::playback::MainOutput,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -283,6 +286,10 @@ pub(crate) fn show_with_stereo(
     let cue_monitor = readback
         .as_ref()
         .map(|readback| readback.cue)
+        .unwrap_or_default();
+    let main_output = readback
+        .as_ref()
+        .map(|readback| readback.main)
         .unwrap_or_default();
     let folded = readback.map_or(&empty, |readback| readback.folded_groups);
     let mut outline = crate::arrangement::Outline::new(session, song);
@@ -342,6 +349,9 @@ pub(crate) fn show_with_stereo(
     let room = ui.available_height() - footer;
     let track_height = (room - margin).max(previous.core.max(STRIP_MIN));
     let shown = sections.fit(layout, strip_height - bands_height);
+    // The master fader is as tall as a track's whole strip, so its extra row needs its own room.
+    let main_output =
+        (shown.io && track_height >= previous.core + sections::OUTPUT_ROW).then_some(main_output);
     let curves = track_faders::curves(ui, session);
     let track_values = |track: &Track, index: usize| {
         curves.get(index).map_or_else(
@@ -359,7 +369,7 @@ pub(crate) fn show_with_stereo(
             |ui| {
                 ui.set_max_width(track_width);
                 if song.tracks.is_empty() {
-                    ui.label(secondary("Add a track to open its mixer controls."));
+                    ui.label(secondary(loc("Add a track to open its mixer controls.")));
                 }
                 let offset_id = Id::new("mixer-track-scroll-offset");
                 let previous = ui.data(|data| data.get_temp::<(u64, Id, f32)>(offset_id));
@@ -463,6 +473,7 @@ pub(crate) fn show_with_stereo(
             output_layout,
             session,
             master_position,
+            main_output,
             meters.1,
             playing,
             input,
@@ -576,7 +587,7 @@ pub(crate) fn show_with_stereo(
         let mut compact = layout == StripLayout::Compact;
         let toggle = ui
             .toggle_value(&mut compact, "Compact")
-            .on_hover_text("Show 72 px mixer strips");
+            .on_hover_text(loc("Show 72 px mixer strips"));
         toggle.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, compact, "Compact")
         });
@@ -597,7 +608,7 @@ pub(crate) fn show_with_stereo(
         pan_law(ui, &manifest["mixer"], &mut input);
         ui.separator();
         sections.toggles(ui, shown);
-        let routes = ui.toggle_value(&mut show_routes, "MIDI routes");
+        let routes = ui.toggle_value(&mut show_routes, loc("MIDI routes"));
         if project_focus(ui, routes).changed() {
             ui.data_mut(|data| data.insert_persisted(routes_id, show_routes));
             ui.ctx().request_repaint();
@@ -769,13 +780,13 @@ fn strip(
                 ui.spacing_mut().interact_size.y = 12.;
                 ui.horizontal(|ui| {
                     ui.label(if compact {
-                        secondary("Pan")
+                        secondary(loc("Pan"))
                     } else {
-                        secondary("Pan · L / R")
+                        secondary(loc("Pan · L / R"))
                     });
                     if stereo_pan && track.kind == "Group" {
-                        ui.label(secondary("BAL"))
-                            .on_hover_text("Groups keep balance with unity gain at center.");
+                        ui.label(secondary(loc("BAL")))
+                            .on_hover_text(loc("Groups keep balance with unity gain at center."));
                     }
                 });
             });
@@ -794,7 +805,7 @@ fn strip(
                 let size = if compact { [19.0, 18.0] } else { [25.0, 21.0] };
                 let mute = ui
                     .add_sized(size, state_button("M", track.mute, WARNING))
-                    .on_hover_text("Mute");
+                    .on_hover_text(loc("Mute"));
                 mute.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::Checkbox,
@@ -803,6 +814,7 @@ fn strip(
                         format!("Mute {}", track.title),
                     )
                 });
+                crate::midi_monitor::marks::mute(ui, &mute, track.id, false);
                 if project_focus(ui, mute).clicked() {
                     input.commands.push(Command::SetMute {
                         track: track.id,
@@ -811,7 +823,7 @@ fn strip(
                 }
                 let solo = ui
                     .add_sized(size, state_button("S", track.solo, SOLO))
-                    .on_hover_text("Solo");
+                    .on_hover_text(loc("Solo"));
                 solo.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::Checkbox,
@@ -820,6 +832,7 @@ fn strip(
                         format!("Solo {}", track.title),
                     )
                 });
+                crate::midi_monitor::marks::mute(ui, &solo, track.id, true);
                 if project_focus(ui, solo).clicked() {
                     input.commands.push(Command::SetSolo {
                         track: track.id,
@@ -918,7 +931,7 @@ fn gain_db(ui: &mut Ui, gain: f64) {
 
 fn pan_law(ui: &mut Ui, mixer: &Value, input: &mut MixerInput) {
     let stereo = mixer["panLaw"].as_str() == Some("stereo");
-    ui.label(secondary("Pan law"));
+    ui.label(secondary(loc("Pan law")));
     for (choice, label, hint) in [
         (true, "Stereo", "Pan moves the whole stereo image."),
         (false, "Balance", "Pan attenuates the opposite channel."),
@@ -934,8 +947,9 @@ fn pan_law(ui: &mut Ui, mixer: &Value, input: &mut MixerInput) {
         }
     }
     if !stereo && mixer["panLawLegacy"].as_bool() == Some(true) {
-        ui.label(secondary("Older project"))
-            .on_hover_text("This project was saved before stereo pan was available.");
+        ui.label(secondary(loc("Older project"))).on_hover_text(loc(
+            "This project was saved before stereo pan was available.",
+        ));
     }
 }
 
@@ -996,7 +1010,7 @@ fn sends(
         })
         .inner
         .on_hover_text(format!("{} return send levels", track.title))
-        .on_disabled_hover_text("Add another Return track to route sends.");
+        .on_disabled_hover_text(loc("Add another Return track to route sends."));
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -1040,7 +1054,10 @@ fn sends(
                             ))]
                             crate::midi_monitor::marks::send(ui, &field, track.id, bus);
                             let mut tap = routing["sendPre"][bus].as_bool().unwrap_or(false);
-                            if ui.checkbox(&mut tap, "Pre-fader").changed() {
+                            if ui
+                                .checkbox(&mut tap, crate::settings::loc("Pre-fader"))
+                                .changed()
+                            {
                                 input.commands.push(Command::SetSendPre {
                                     track: track.id,
                                     bus: bus as u8,
@@ -1054,11 +1071,11 @@ fn sends(
                     let open_actions = field.secondary_clicked();
                     if open_actions || active == Some(field.id) {
                         let actions = ui.horizontal(|ui| {
-                            if ui.button("Type value…").clicked() {
+                            if ui.button(loc("Type value…")).clicked() {
                                 field.request_focus();
                                 return true;
                             }
-                            if ui.button("Reset to default").clicked() {
+                            if ui.button(loc("Reset to default")).clicked() {
                                 changed = (gain(bus) != 0.0).then_some(0.0);
                                 return true;
                             }
@@ -1423,11 +1440,13 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
     (response.changed() && value != pan && value.is_finite()).then_some(value)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn master(
     ui: &mut Ui,
     layout: StripLayout,
     session: &ProjectSession,
     [pan, volume]: [f64; 2],
+    output: Option<crate::playback::MainOutput>,
     reading: Option<MixerLevel>,
     playing: bool,
     input: &mut MixerInput,
@@ -1436,18 +1455,24 @@ fn master(
     use ndms_session::{AutomationLaneKey, AutomationTarget};
 
     let stamp = session.stamp();
+    let mut optional = 0.;
     let strip = ui.vertical(|ui| {
         let (width, meter_left, rail_width, rail_stride) = match layout {
             StripLayout::Full => (98.0, 20.0, 15.0, 20.0),
             StripLayout::Compact => (72.0, 8.0, 13.0, 17.0),
         };
         ui.set_width(width);
-        ui.label(strong("Master", 13.0));
+        ui.label(strong(loc("Master"), 13.0));
+        let top = ui.cursor().top();
+        if let Some(output) = output {
+            sections::output_row(ui, output);
+        }
+        optional = ui.cursor().top() - top;
         if let Some(pan) = master_pan(ui, layout, session, pan) {
             input.commands.push(Command::SetMasterPan { pan });
         }
         ui.horizontal(|ui| {
-            ui.label(secondary("Gain"));
+            ui.label(secondary(loc("Gain")));
             let (changed, response, touch) = mixer_number(
                 ui,
                 volume,
@@ -1532,7 +1557,9 @@ fn master(
                 .color(color(if playing { GREEN } else { MUTED })),
         );
     });
-    input.strips.core = input.strips.core.max(strip.response.rect.height().ceil());
+    let height = strip.response.rect.height();
+    input.strips.core = input.strips.core.max((height - optional).ceil());
+    input.strips.full = input.strips.full.max(height.ceil());
     device_drop::drop_on(
         ui,
         strip.response.rect,
@@ -1853,6 +1880,7 @@ mod tests {
                         | crate::Action::OpenMixerDevices(..)
                         | crate::Action::ReenableAutomation
                         | crate::Action::ControlAutomation(..)
+                        | crate::Action::Seek(_)
                         | crate::Action::Undo
                         | crate::Action::Redo
                 ));

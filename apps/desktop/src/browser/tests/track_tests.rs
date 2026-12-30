@@ -344,12 +344,9 @@ fn f0418_track_inspector_edits_the_shared_cue_state_and_reopens() {
     ui.app.browser_visible = true;
     ui.app.view = crate::View::Modular;
 
+    // Cue is a live switch, not a step (TrackLifecycle.cpp:61-66).
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
     ui.app.dispatch(crate::Action::Undo, &ui.ctx);
-    assert_eq!(
-        control(&ui.frame(), cue).unwrap().toggled(),
-        Some(egui::accesskit::Toggled::False)
-    );
-    ui.app.dispatch(crate::Action::Redo, &ui.ctx);
     assert_eq!(
         control(&ui.frame(), cue).unwrap().toggled(),
         Some(egui::accesskit::Toggled::True)
@@ -620,7 +617,7 @@ fn f1741_inspector_live_freeze_edit_discard_done_and_confirm_flatten() {
 }
 
 #[test]
-fn f1741_inspector_arm_replaces_the_previous_set_in_one_edit() {
+fn f1741_inspector_arm_replaces_the_previous_set_without_an_undo_step() {
     let mut ui = Inspector::open(document(json!([
         {"type":0,"name":"Old","armed":true},
         {"type":3,"name":"Pair","editLink":true},
@@ -628,15 +625,14 @@ fn f1741_inspector_arm_replaces_the_previous_set_in_one_edit() {
         {"type":1,"name":"Second","groupId":1}
     ])));
     ui.click("First");
-    let before = ui.manifest().clone();
     ui.click("Arm");
     let after = ui.manifest().clone();
     assert_ne!(after["tracks"][0]["armed"], true);
     assert_eq!(after["tracks"][2]["armed"], true);
     assert_eq!(after["tracks"][3]["armed"], true);
+    // Arming writes the live track (EngineRecordingInputs.cpp:36-45).
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
     ui.app.dispatch(crate::Action::Undo, &ui.ctx);
-    assert_eq!(ui.manifest(), &before);
-    ui.app.dispatch(crate::Action::Redo, &ui.ctx);
     assert_eq!(ui.manifest(), &after);
     ui.click("Arm");
     assert_ne!(ui.manifest()["tracks"][2]["armed"], true);

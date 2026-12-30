@@ -176,15 +176,15 @@ fn f2014_mixer_send_and_cue_keep_independent_units() {
         dock.session().document().manifest()["tracks"][0]["sends"][0],
         1.25
     );
+    // Neither adds a step (EngineTypes.h:133, MixerView.Cue.cs:102).
+    assert!(!dock.session().can_undo());
     dock.app.dispatch(crate::Action::Undo, &dock.ctx);
     assert_eq!(
         control(&dock.frame(vec![]), "Cue gain value")
             .1
             .numeric_value(),
-        Some(1.0)
+        Some(0.25)
     );
-    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
-    assert!(!dock.session().can_undo());
 }
 
 #[test]

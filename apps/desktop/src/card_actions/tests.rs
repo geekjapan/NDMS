@@ -212,7 +212,15 @@ fn chamber_import_preserves_quad_paths_in_playback_save_undo_and_reopen() {
     }
     drop(wav);
 
-    assert!(ndms_import::decode(&source).is_err());
+    // Only Chamber plays more than the first two channels (SampleBuffer.h:65).
+    let (plain, _) = ndms_import::decode(&source).unwrap();
+    assert!(
+        plain
+            .frames
+            .iter()
+            .zip(&kernel)
+            .all(|(pair, frame)| pair == &frame[..2])
+    );
     let mut app = desk(&ctx, 20);
     let request = target(&app, EffectRequest::LoadIr(Some(source.clone())));
     app.card_request(&ctx, request).unwrap();

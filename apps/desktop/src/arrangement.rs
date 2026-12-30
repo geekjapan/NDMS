@@ -2,12 +2,13 @@
 // Consolidation selection and playhead navigation follow Nota ArrangementView.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{
     self, Align2, Button, Color32, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
     WidgetInfo, WidgetType, pos2, vec2,
 };
 use ndms_session::{
-    AudioRegion, AudioSource, ClipId, ClipKind, ClipSnapshot, Command, DeviceKind,
+    AudioRegion, AudioSource, ClipId, ClipKind, ClipLoop, ClipSnapshot, Command, DeviceKind,
     PreparedSampleTarget, ProjectSession, SampleInstrumentKind, Stamp, TrackId,
 };
 use ndms_transport::{MeterMap, TempoMap};
@@ -37,10 +38,13 @@ pub(crate) use automation::automation_notice;
 mod clip_edits;
 pub(crate) use clip_edits::ClipEdit;
 mod clip_fades;
+mod clip_loop;
 mod copy_drag;
 mod move_drag;
 mod resize_drag;
 use copy_drag::{ClipPress, PendingCopy, Placement};
+mod group_tray;
+mod header_mix;
 mod labels;
 pub(crate) use labels::ClipNames;
 mod loop_brace;
@@ -48,6 +52,7 @@ mod loop_outline;
 mod meter_track;
 mod modular;
 pub(crate) use modular::ModularHeaders;
+mod overview;
 mod sections;
 mod selection;
 pub(crate) use sections::ArrangementCommand;
@@ -64,7 +69,7 @@ pub(crate) use track_order::TrackEdit;
 
 use add_track::{AddTrack, TrackMenu};
 
-const HEADER: f32 = 204.0;
+const HEADER: f32 = 252.0;
 const OVERVIEW: f32 = 31.0;
 const RULER: f32 = 28.0;
 const ROW: f32 = 72.0;
@@ -83,6 +88,7 @@ pub(crate) struct ArrangementTransport<'a> {
     pub(crate) recording: &'a [MidiTake],
     pub(crate) session_recording: &'a [crate::record::SessionClipPreview],
     pub(crate) pending_audio_track: Option<ArrangementAudioImports<'a>>,
+    pub(crate) mixer: crate::mixer::compact::Readout<'a>,
 }
 
 impl From<(f64, bool)> for ArrangementTransport<'_> {
@@ -93,6 +99,7 @@ impl From<(f64, bool)> for ArrangementTransport<'_> {
             recording: &[],
             session_recording: &[],
             pending_audio_track: None,
+            mixer: Default::default(),
         }
     }
 }
@@ -114,7 +121,7 @@ impl ClipTarget<'_> {
             track: self.track.id,
             index: self.track.clips.iter().filter(is_midi).count() + self.index,
             start_beat,
-            length_beats: Some(length_beats),
+            length_beats,
         }
     }
 }
@@ -202,6 +209,8 @@ pub struct Arrangement {
     paste_cursor: f64,
     playhead: f64,
     pending_unique: Option<(TrackId, f64, f64, Stamp)>,
+    clip_popup: Option<clip_loop::ClipPopup>,
+    header_name: Option<header_mix::HeaderName>,
     tempo_lane: tempo_lane::TempoLane,
     tempo_mapping: tempo_mapping::MappingState,
 }
@@ -270,6 +279,8 @@ impl Default for Arrangement {
             paste_cursor: 0.0,
             playhead: 0.0,
             pending_unique: None,
+            clip_popup: None,
+            header_name: None,
             tempo_lane: tempo_lane::TempoLane::default(),
             tempo_mapping: tempo_mapping::MappingState::default(),
         }
@@ -1131,6 +1142,21 @@ impl Arrangement {
         self.first_beat = at_playhead.beat(-offset).max(0.0);
     }
 
+    /// Beats to scroll this frame while a clip is held near either side of the timeline
+    /// (ArrangementView.LaneControl.cs:651).
+    fn drag_scroll(&self, ui: &Ui, timeline: Rect) -> f64 {
+        if self.drag.is_none_or(|drag| drag.sample_only) {
+            return 0.;
+        }
+        let pointer = ui.input(|input| {
+            input
+                .pointer
+                .interact_pos()
+                .filter(|_| input.pointer.primary_down())
+        });
+        pointer.map_or(0., |at| sections::edge_scroll(ui, at.x, timeline))
+    }
+
     pub fn zoom_at(&mut self, factor: f64, screen_x: f64) {
         self.zoomed = true;
         self.initial_view = false;
@@ -1171,6 +1197,7 @@ impl Arrangement {
             recording,
             session_recording,
             pending_audio_track,
+            mixer,
         } = transport.into();
         let ArrangementAudioImports {
             placeholder,
@@ -1228,7 +1255,10 @@ impl Arrangement {
                 self.fit(1.0_f64.max(song.end_beat), timeline_width);
             }
         }
-        if !tempo_mapping.active() && self.clip_press.is_none() && ui.rect_contains_pointer(bounds)
+        if !tempo_mapping.active()
+            && self.clip_press.is_none()
+            && ui.rect_contains_pointer(bounds)
+            && !ui.input(|input| self.sizing.takes_wheel(input))
         {
             let (pointer, scroll, zoom, shifted) = ui.input(|input| {
                 (
@@ -1282,7 +1312,8 @@ impl Arrangement {
                         .is_some_and(|point| timeline.contains(point))
             });
         self.track_playhead(song, timeline.width(), position, gesturing);
-        let scroll_delta = self.sections.scroll_delta(ui, timeline, session.stamp());
+        let scroll_delta = self.sections.scroll_delta(ui, timeline, session.stamp())
+            + self.drag_scroll(ui, timeline);
         if scroll_delta != 0. {
             self.first_beat += scroll_delta;
             self.suspend_follow();
@@ -1310,13 +1341,36 @@ impl Arrangement {
             pos2(bounds.left(), bounds.bottom() - master_height),
             bounds.right_bottom(),
         );
+        let mut outline = Outline::new(session, song);
+        outline.apply_folds(song, &self.folded_groups);
+        self.takes.sync(session, ui);
+        let open = self.selection.map(|selection| selection.track);
+        self.sizing.slim_groups(ui, song, open);
+        // The Returns stay above Master at the bottom and scroll on their own when they do not
+        // fit (ArrangementView.cs:223).
+        let return_rows = Rows::new(
+            &self.sizing,
+            &outline.rows[outline.regular_count..],
+            song,
+            |_| 0.,
+        );
+        let returns = Rect::from_min_max(
+            pos2(
+                bounds.left(),
+                footer.top()
+                    - self
+                        .sizing
+                        .returns_height(body_height, master_height, return_rows.bottom()),
+            ),
+            footer.right_top(),
+        );
         let (footer_header, footer_canvas) = columns.split(footer);
         self.lanes.begin(session);
         self.lanes.set_paste_ruler(ui.id().with("time-ruler"));
         let tempo_response = (self.master_lane_visible(session) && self.tempo_lane.showing_tempo(session)).then(|| {
             let response = ui.interact(footer_canvas, ui.id().with("master-tempo-lane"), Sense::click_and_drag())
-                .on_hover_text("Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead.");
-            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Master tempo automation lane"));
+                .on_hover_text(loc("Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead."));
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, loc("Master tempo automation lane")));
             response
         });
         let initial = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);
@@ -1512,17 +1566,19 @@ impl Arrangement {
             .skip(1)
             .map(|candidate| candidate.id)
             .collect();
-        let mut outline = Outline::new(session, song);
-        outline.apply_folds(song, &self.folded_groups);
-        self.takes.sync(session, ui);
-        let rows = Rows::new(&self.sizing, &outline, song, |track| {
-            self.takes.height(session, track)
-        });
+        let rows = Rows::new(
+            &self.sizing,
+            &outline.rows[..outline.regular_count],
+            song,
+            |track| self.takes.height(session, track),
+        );
         let device_drop_beat = ui
             .input(|input| input.pointer.interact_pos())
             .map_or(self.first_beat, |point| {
                 self.snap_beat(song, scale.beat(timeline.x_range().clamp(point.x)))
             });
+        let header_mix =
+            header_mix::HeaderMix::read(ui, session, song, position, Some(mixer.tracks), playing);
         let pending_audio_track = placeholder
             .as_ref()
             .filter(|pending| pending.track.is_none());
@@ -1540,351 +1596,387 @@ impl Arrangement {
         } else {
             0.
         };
-        let scroll = rows.show(
-            egui::ScrollArea::vertical()
-                .id_salt("arrangement-tracks")
-                .max_height((body.height() - master_height).max(0.0))
-                .auto_shrink([false, false]),
-            ui,
-            pending_height + ghost_height,
-            |ui, range, top| {
-                let mut canvas = body_canvas.intersect(ui.clip_rect());
-                canvas.max.y = canvas.bottom().min(footer.top());
-                let last = top + rows.bottom() + pending_height;
-                let over_new_rows = ui
+        let mut paint_rows = |ui: &mut Ui,
+                              pinned: bool,
+                              range: std::ops::Range<usize>,
+                              top: f32| {
+            let (first, rows, pane) = if pinned {
+                (outline.regular_count, &return_rows, returns)
+            } else {
+                (0, &rows, body)
+            };
+            let mut canvas = body_canvas.intersect(ui.clip_rect());
+            canvas.max.y = canvas
+                .bottom()
+                .min(if pinned { pane.bottom() } else { returns.top() });
+            let last = top + rows.bottom() + pending_height;
+            let over_new_rows = !pinned
+                && ui
                     .input(|i| i.pointer.interact_pos())
                     .is_some_and(|p| canvas.contains(p) && p.y >= last);
-                self.sizing.scroll_resize(ui);
-                if let Some(track) = self.reveal_track.take().and_then(|id| song.track(id)) {
-                    let index = outline.position(track);
-                    let row = Rect::from_min_size(
-                        pos2(ui.max_rect().left(), top + rows.top(index)),
-                        vec2(1.0, rows.height(index)),
-                    );
-                    ui.scroll_to_rect(row, None);
+            self.sizing.scroll_resize(ui, pinned);
+            if let Some(track) = self
+                .reveal_track
+                .and_then(|id| song.track(id))
+                .filter(|track| (track.kind == "Return") == pinned)
+            {
+                self.reveal_track = None;
+                let index = outline.position(track) - first;
+                let row = Rect::from_min_size(
+                    pos2(ui.max_rect().left(), top + rows.top(index)),
+                    vec2(1.0, rows.height(index)),
+                );
+                ui.scroll_to_rect(row, None);
+            }
+            for index in range.clone() {
+                let manifest_row = outline.rows[first + index];
+                let track = &song.tracks[manifest_row];
+                let (row, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), rows.height(index)),
+                    Sense::hover(),
+                );
+                let mut clips_row = row;
+                clips_row.max.y = row.top() + rows.clip_height(index);
+                let (header, lane) = columns.split(clips_row);
+                let take_row = Rect::from_min_max(pos2(row.left(), clips_row.bottom()), row.max);
+                self.take_lanes(
+                    ui,
+                    session,
+                    song,
+                    track,
+                    assets,
+                    columns,
+                    take_row,
+                    canonical_scale,
+                    &mut result.commands,
+                );
+                self.track_header(
+                    ui,
+                    header,
+                    track,
+                    session,
+                    song,
+                    &outline,
+                    &links,
+                    &header_mix,
+                    track_menu,
+                    show_cue,
+                    processing_tracks.contains(&track.id),
+                    &mut result,
+                );
+                if device_drop::timeline_drop(
+                    ui,
+                    row,
+                    session,
+                    track.id,
+                    0,
+                    device_drop_beat,
+                    false,
+                ) {
+                    device_drop::highlight(ui, header, None);
                 }
-                for index in range.clone() {
-                    let manifest_row = outline.rows[index];
-                    let track = &song.tracks[manifest_row];
-                    let (row, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), rows.height(index)),
-                        Sense::hover(),
+                if track.kind == "MIDI"
+                    && let Some(drop) = KitDrop::take(ui, row, session.stamp(), Some(track.id))
+                {
+                    result.kit_drop = Some(drop);
+                }
+                let painter = ui.painter().with_clip_rect(lane);
+                painter.hline(
+                    lane.x_range(),
+                    lane.bottom() - 0.5,
+                    Stroke::new(1.0, themed(LINE)),
+                );
+                if index % 2 == 1 {
+                    painter.rect_filled(
+                        lane.shrink2(vec2(0.0, 1.0)),
+                        0.0,
+                        Color32::from_white_alpha(3),
                     );
-                    let mut clips_row = row;
-                    clips_row.max.y = row.top() + rows.clip_height(index);
-                    let (header, lane) = columns.split(clips_row);
-                    let take_row =
-                        Rect::from_min_max(pos2(row.left(), clips_row.bottom()), row.max);
-                    self.take_lanes(
+                }
+                // A slim group has no room for an envelope (ArrangementView.LaneControl.cs:76).
+                if self.automation.shows(self.automation_mode, Some(track.id))
+                    && !self.sizing.slim(track.id)
+                {
+                    self.show_automation_track(
                         ui,
                         session,
-                        song,
                         track,
-                        assets,
-                        columns,
-                        take_row,
+                        song,
+                        lane,
+                        scale,
                         canonical_scale,
-                        &mut result.commands,
-                    );
-                    self.track_header(
-                        ui,
-                        header,
-                        track,
-                        session,
-                        song,
-                        &outline,
-                        &links,
-                        track_menu,
-                        show_cue,
-                        processing_tracks.contains(&track.id),
                         &mut result,
                     );
-                    if device_drop::timeline_drop(
+                    continue;
+                }
+                let empty = ui.interact(
+                    lane,
+                    ui.id().with(("lane", track.id)),
+                    Sense::click_and_drag(),
+                );
+                let modifiers = ui.input(|input| input.modifiers);
+                if !pinned && empty.drag_started_by(egui::PointerButton::Primary) {
+                    self.begin_selection(&empty, session.stamp(), modifiers);
+                }
+                if let Some(range) = self.time_range.as_ref().filter(|range| {
+                    range.covers(
+                        crate::song::array(&session.document().manifest()["tracks"]),
+                        manifest_row,
+                    )
+                }) {
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            pos2(scale.x(range.beats[0]), lane.top()),
+                            pos2(scale.x(range.beats[1]), lane.bottom()),
+                        ),
+                        0.0,
+                        themed(SOLO).linear_multiply(0.22),
+                    );
+                }
+                empty.widget_info(|| {
+                    WidgetInfo::labeled(
+                        WidgetType::Button,
+                        true,
+                        format!("{} arrangement lane", track.title),
+                    )
+                });
+                if empty.clicked() || empty.secondary_clicked() {
+                    if let Some(pointer) = empty.interact_pointer_pos() {
+                        self.paste_cursor = scale.beat(pointer.x).max(0.0);
+                    }
+                    let in_range = self.range_contains(session, manifest_row, self.paste_cursor);
+                    if !empty.secondary_clicked() || !in_range {
+                        self.select(track.id);
+                        if empty.clicked() {
+                            if !self.was_playing && empty.interact_pointer_pos().is_some() {
+                                result.seek = Some(self.snap_beat(song, self.paste_cursor));
+                            }
+                            result.selection_detail = Some(SelectionDetail::Follow);
+                        }
+                    }
+                }
+                self.clip_keys(ui, &empty, session, song, &mut result.commands);
+                empty.context_menu(|ui| {
+                    self.consolidation_menu(ui, &mut result.consolidate);
+                    self.bounce_menu(
                         ui,
-                        row,
                         session,
                         track.id,
-                        0,
-                        device_drop_beat,
-                        false,
-                    ) {
-                        device_drop::highlight(ui, header, None);
-                    }
-                    if track.kind == "MIDI"
-                        && let Some(drop) = KitDrop::take(ui, row, session.stamp(), Some(track.id))
-                    {
-                        result.kit_drop = Some(drop);
-                    }
-                    let painter = ui.painter().with_clip_rect(lane);
-                    painter.hline(
-                        lane.x_range(),
-                        lane.bottom() - 0.5,
-                        Stroke::new(1.0, themed(LINE)),
+                        track_menu.language,
+                        &mut result.paste_bounced,
                     );
-                    if index % 2 == 1 {
-                        painter.rect_filled(
-                            lane.shrink2(vec2(0.0, 1.0)),
-                            0.0,
-                            Color32::from_white_alpha(3),
-                        );
-                    }
-                    if self.automation.shows(self.automation_mode, Some(track.id)) {
-                        self.show_automation_track(
-                            ui,
-                            session,
-                            track,
-                            song,
-                            lane,
-                            scale,
-                            canonical_scale,
-                            &mut result,
-                        );
-                        continue;
-                    }
-                    let empty = ui.interact(
-                        lane,
-                        ui.id().with(("lane", track.id)),
-                        Sense::click_and_drag(),
-                    );
-                    let modifiers = ui.input(|input| input.modifiers);
-                    if empty.drag_started_by(egui::PointerButton::Primary) {
-                        self.begin_selection(&empty, session.stamp(), modifiers);
-                    }
-                    if let Some(range) = self.time_range.as_ref().filter(|range| {
-                        range.covers(
-                            crate::song::array(&session.document().manifest()["tracks"]),
-                            manifest_row,
-                        )
-                    }) {
-                        painter.rect_filled(
-                            Rect::from_min_max(
-                                pos2(scale.x(range.beats[0]), lane.top()),
-                                pos2(scale.x(range.beats[1]), lane.bottom()),
-                            ),
-                            0.0,
-                            themed(SOLO).linear_multiply(0.22),
-                        );
-                    }
-                    empty.widget_info(|| {
-                        WidgetInfo::labeled(
-                            WidgetType::Button,
-                            true,
-                            format!("{} arrangement lane", track.title),
-                        )
+                    self.clip_menu_edits(ui, session, song, track.id, false, &mut result.commands);
+                });
+                if let Some(pointer) = empty
+                    .interact_pointer_pos()
+                    .filter(|_| empty.double_clicked())
+                    && track.kind == "MIDI"
+                {
+                    let start = self.snap_beat(song, scale.beat(pointer.x));
+                    let meter = song.bars.at_beat(start).marker;
+                    result.commands.push(Command::CreateMidiClip {
+                        track: track.id,
+                        start_beat: start,
+                        length_beats: meter.beats_per_bar(),
                     });
-                    if empty.clicked() || empty.secondary_clicked() {
-                        if let Some(pointer) = empty.interact_pointer_pos() {
-                            self.paste_cursor = scale.beat(pointer.x).max(0.0);
-                        }
-                        let in_range =
-                            self.range_contains(session, manifest_row, self.paste_cursor);
-                        if !empty.secondary_clicked() || !in_range {
-                            self.select(track.id);
-                            if empty.clicked() {
-                                if !self.was_playing && empty.interact_pointer_pos().is_some() {
-                                    result.seek = Some(self.snap_beat(song, self.paste_cursor));
-                                }
-                                result.selection_detail = Some(SelectionDetail::Follow);
-                            }
-                        }
-                    }
-                    self.clip_keys(ui, &empty, session, song, &mut result.commands);
-                    empty.context_menu(|ui| {
-                        self.consolidation_menu(ui, &mut result.consolidate);
-                        self.bounce_menu(
-                            ui,
-                            session,
-                            track.id,
-                            track_menu.language,
-                            &mut result.paste_bounced,
-                        );
-                        self.clip_menu_edits(
-                            ui,
-                            session,
-                            song,
-                            track.id,
-                            false,
-                            &mut result.commands,
-                        );
-                    });
-                    if let Some(pointer) = empty
-                        .interact_pointer_pos()
-                        .filter(|_| empty.double_clicked())
-                        && track.kind == "MIDI"
-                    {
-                        let start = self.snap_beat(song, scale.beat(pointer.x));
-                        let meter = song.bars.at_beat(start).marker;
-                        result.commands.push(Command::CreateMidiClip {
-                            track: track.id,
-                            start_beat: start,
-                            length_beats: meter.beats_per_bar(),
-                        });
-                    }
-                    if (track.kind == "Audio"
-                        || !egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx()))
-                        && let Some((drop, pointer)) =
-                            take_arrangement_audio_drop(ui, lane, clips_row)
-                    {
-                        result.audio_drop = Some((
-                            drop,
-                            (track.kind == "Audio").then_some(track.id),
-                            self.snap_beat(song, canonical_scale.beat(pointer.x)),
-                        ));
-                    }
-                    if let Some((drop, pointer)) = crate::midi_drop::take(ui, row) {
-                        result.midi_drop = Some((
-                            drop,
-                            Some(track.id),
-                            self.snap_beat(song, scale.beat(pointer.x.max(origin))),
-                        ));
-                    }
-                    for (clip_index, clip) in track.clips.iter().enumerate() {
-                        self.clip(
-                            ui,
-                            &painter,
-                            lane,
-                            if matches!(clip.content, ClipContent::Audio { .. }) {
-                                canonical_scale
-                            } else {
-                                scale
-                            },
-                            clip_index,
-                            track,
-                            clip,
-                            song,
-                            &outline,
-                            &rows,
-                            assets,
-                            session,
-                            &mut result,
-                            &mut drag_preview,
-                            &selected_partners,
-                            over_new_rows,
-                            track_menu.language,
-                        );
-                    }
-                    if let Some(take) = recording
-                        .iter()
-                        .find(|take| take.track == track.id && take.scene.is_none())
-                    {
-                        let left = scale.x(take.start);
-                        let rect = clip_rect(
-                            left,
-                            scale.x(take.end).max(left + 2.0),
-                            lane.top(),
-                            lane.height(),
-                        );
-                        let recording = ui
-                            .interact(
-                                rect.intersect(lane),
-                                ui.id().with(("recording-midi", track.id)),
-                                Sense::click(),
-                            )
-                            .on_hover_text("Show recording in piano roll");
-                        recording.widget_info(|| {
-                            WidgetInfo::labeled(
-                                WidgetType::Button,
-                                true,
-                                format!("Show {} recording in piano roll", track.title),
-                            )
-                        });
-                        if recording.clicked() {
-                            self.select(track.id);
-                            result.selection_detail = Some(SelectionDetail::Open);
-                        }
-                        let color = track_color(track.color);
-                        painter.rect_filled(rect, 2.0, color.gamma_multiply(0.24));
-                        take.paint_miniature(&painter, rect, color, |beat| scale.x(beat));
-                    }
-                    if let Some(pending) =
-                        placeholder.as_ref().filter(|p| p.track == Some(track.id))
-                    {
-                        paint_pending_audio_clip(
-                            ui,
-                            lane,
-                            canonical_scale,
-                            &song.tempo,
-                            pending,
-                            track.color,
-                        );
-                    }
-                    if let Some(index) = session.track_index(track.id) {
-                        let slots = crate::song::array(
-                            &session.document().manifest()["tracks"][index]["sessionSlots"],
-                        );
-                        for clip in session_recording
-                            .iter()
-                            .filter(|clip| clip.track == track.id)
-                        {
-                            if let Some(slot) = slots.iter().find(|slot| {
-                                slot["scene"].as_u64().unwrap_or_default() == clip.scene as u64
-                            }) {
-                                paint_session_recording(
-                                    &painter,
-                                    lane,
-                                    scale,
-                                    track.color,
-                                    assets,
-                                    slot,
-                                    clip.span,
-                                );
-                            }
-                        }
-                    }
                 }
-                // Register seams after both adjacent lanes so a press on either side resizes.
-                for index in range.start.saturating_sub(1)..range.end {
-                    let track = &song.tracks[outline.rows[index]];
-                    let y = top + rows.top(index);
-                    let (header, mut lane) = columns.split(Rect::from_x_y_ranges(
-                        ui.max_rect().x_range(),
-                        y..=y + rows.clip_height(index),
+                if (track.kind == "Audio"
+                    || !egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx()))
+                    && let Some((drop, pointer)) = take_arrangement_audio_drop(ui, lane, clips_row)
+                {
+                    result.audio_drop = Some((
+                        drop,
+                        (track.kind == "Audio").then_some(track.id),
+                        self.snap_beat(song, canonical_scale.beat(pointer.x)),
                     ));
-                    lane.max.y = top + rows.top(index + 1);
-                    self.row_resize_handles(ui, (header, lane), track, song, &outline, top);
                 }
-                if let Some(drag) = self.drag.filter(|drag| drag.moving()) {
-                    self.move_drag(
+                if let Some((drop, pointer)) = crate::midi_drop::take(ui, row) {
+                    result.midi_drop = Some((
+                        drop,
+                        Some(track.id),
+                        self.snap_beat(song, scale.beat(pointer.x.max(origin))),
+                    ));
+                }
+                for (clip_index, clip) in track.clips.iter().enumerate() {
+                    self.clip(
                         ui,
-                        ClipScene {
-                            session,
-                            song,
-                            assets,
-                            scale,
+                        &painter,
+                        lane,
+                        if matches!(clip.content, ClipContent::Audio { .. }) {
+                            canonical_scale
+                        } else {
+                            scale
                         },
-                        move_drag::Lanes {
-                            outline: &outline,
-                            rows: &rows,
-                            top,
-                            canvas,
-                            last,
-                        },
-                        drag,
+                        clip_index,
+                        track,
+                        clip,
+                        song,
+                        &outline,
+                        rows,
+                        assets,
+                        session,
+                        &mut result,
                         &mut drag_preview,
-                        &mut result.commands,
-                    );
-                }
-                for (index, pending) in pending_audio_track.into_iter().chain(&queued).enumerate() {
-                    let top = top + rows.bottom() + index as f32 * ROW;
-                    let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + ROW);
-                    if reveal_pending && index == 0 {
-                        ui.scroll_to_rect(row, None);
-                    }
-                    if !ui.is_rect_visible(row) {
-                        continue;
-                    }
-                    paint_pending_audio_track(
-                        ui,
-                        row,
-                        columns,
-                        canonical_scale,
-                        &song.tempo,
-                        pending,
+                        &selected_partners,
+                        over_new_rows,
                         track_menu.language,
                     );
                 }
-            },
+                if let Some(take) = recording
+                    .iter()
+                    .find(|take| take.track == track.id && take.scene.is_none())
+                {
+                    let left = scale.x(take.start);
+                    let rect = clip_rect(
+                        left,
+                        scale.x(take.end).max(left + 2.0),
+                        lane.top(),
+                        lane.height(),
+                    );
+                    let recording = ui
+                        .interact(
+                            rect.intersect(lane),
+                            ui.id().with(("recording-midi", track.id)),
+                            Sense::click(),
+                        )
+                        .on_hover_text(loc("Show recording in piano roll"));
+                    recording.widget_info(|| {
+                        WidgetInfo::labeled(
+                            WidgetType::Button,
+                            true,
+                            format!("Show {} recording in piano roll", track.title),
+                        )
+                    });
+                    if recording.clicked() {
+                        self.select(track.id);
+                        result.selection_detail = Some(SelectionDetail::Open);
+                    }
+                    let color = track_color(track.color);
+                    painter.rect_filled(rect, 2.0, color.gamma_multiply(0.24));
+                    take.paint_miniature(&painter, rect, color, |beat| scale.x(beat));
+                }
+                if let Some(pending) = placeholder.as_ref().filter(|p| p.track == Some(track.id)) {
+                    paint_pending_audio_clip(
+                        ui,
+                        lane,
+                        canonical_scale,
+                        &song.tempo,
+                        pending,
+                        track.color,
+                    );
+                }
+                if let Some(index) = session.track_index(track.id) {
+                    let slots = crate::song::array(
+                        &session.document().manifest()["tracks"][index]["sessionSlots"],
+                    );
+                    for clip in session_recording
+                        .iter()
+                        .filter(|clip| clip.track == track.id)
+                    {
+                        if let Some(slot) = slots.iter().find(|slot| {
+                            slot["scene"].as_u64().unwrap_or_default() == clip.scene as u64
+                        }) {
+                            paint_session_recording(
+                                &painter,
+                                lane,
+                                scale,
+                                track.color,
+                                assets,
+                                slot,
+                                clip.span,
+                            );
+                        }
+                    }
+                }
+            }
+            // Register seams after both adjacent lanes so a press on either side resizes.
+            for index in range.start.saturating_sub(1)..range.end {
+                let track = &song.tracks[outline.rows[first + index]];
+                let y = top + rows.top(index);
+                let (header, mut lane) = columns.split(Rect::from_x_y_ranges(
+                    ui.max_rect().x_range(),
+                    y..=y + rows.clip_height(index),
+                ));
+                lane.max.y = top + rows.top(index + 1);
+                self.row_resize_handles(ui, (header, lane), track, song, &outline, (top, pinned));
+            }
+            if pinned {
+                return;
+            }
+            if let Some(drag) = self.drag.filter(|drag| drag.moving()) {
+                self.move_drag(
+                    ui,
+                    ClipScene {
+                        session,
+                        song,
+                        assets,
+                        scale,
+                    },
+                    move_drag::Lanes {
+                        outline: &outline,
+                        rows,
+                        top,
+                        canvas,
+                        last,
+                    },
+                    drag,
+                    &mut drag_preview,
+                    &mut result.commands,
+                );
+            }
+            for (index, pending) in pending_audio_track.into_iter().chain(&queued).enumerate() {
+                let top = top + rows.bottom() + index as f32 * ROW;
+                let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + ROW);
+                if reveal_pending && index == 0 {
+                    ui.scroll_to_rect(row, None);
+                }
+                if !ui.is_rect_visible(row) {
+                    continue;
+                }
+                paint_pending_audio_track(
+                    ui,
+                    row,
+                    columns,
+                    canonical_scale,
+                    &song.tempo,
+                    pending,
+                    track_menu.language,
+                );
+            }
+        };
+        let mut scroll = rows.show(
+            egui::ScrollArea::vertical()
+                .id_salt("arrangement-tracks")
+                .max_height((returns.top() - body.top()).max(0.0))
+                .auto_shrink([false, false]),
+            ui,
+            pending_height + ghost_height,
+            |ui, range, top| paint_rows(ui, false, range, top),
         );
+        if returns.is_positive() {
+            let mut pane = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("arrangement-returns")
+                    .max_rect(returns),
+            );
+            pane.set_clip_rect(ui.clip_rect().intersect(returns));
+            pane.painter()
+                .rect_filled(columns.split(returns).0, 0.0, themed(PANEL));
+            return_rows.show(
+                egui::ScrollArea::vertical()
+                    .id_salt("arrangement-return-rows")
+                    .max_height(returns.height())
+                    .auto_shrink([false, false]),
+                &mut pane,
+                0.,
+                |ui, range, top| paint_rows(ui, true, range, top),
+            );
+            ui.painter().hline(
+                returns.x_range(),
+                returns.top(),
+                Stroke::new(1.0, themed(LINE)),
+            );
+        }
         let sample_target = egui::DragAndDrop::payload::<ClipSample>(ui.ctx())
             .map(|source| source.stamp)
             .or_else(|| egui::DragAndDrop::payload::<kit_samples::Drag>(ui.ctx()).map(|source| source.stamp))
@@ -1895,7 +1987,7 @@ impl Arrangement {
                     return None;
                 }
                 let row = rows.index_at(pointer.y - scroll.inner);
-                let track = &song.tracks[*outline.rows.get(row)?];
+                let track = &song.tracks[*outline.rows[..outline.regular_count].get(row)?];
                 let target = clip_sample_target(session, track.id);
                 if target.is_none()
                     && session.document().manifest()["tracks"][session.track_index(track.id)?]["instrument"]["kind"]
@@ -2103,6 +2195,7 @@ impl Arrangement {
             tempo_response.as_ref(),
             &tempo_mapping,
             playing,
+            mixer,
             track_menu.language,
             &mut result,
         );
@@ -2117,6 +2210,7 @@ impl Arrangement {
         );
         tempo_mapping.finish_frame();
         self.tempo_mapping = tempo_mapping;
+        self.show_clip_popup(ui, session, song, track_menu.language, &mut result.commands);
         self.lanes.end();
         let frame = ui.ctx().cumulative_frame_nr();
         self.waveform_details.retain(|_, (seen, _)| *seen == frame);
@@ -2132,6 +2226,10 @@ impl Arrangement {
         );
         self.sizing.column_handle(ui, body, columns);
         self.sizing.advance(ui, scroll.inner);
+        if ui.rect_contains_pointer(bounds) {
+            let header = columns.split(body).0;
+            self.wheel_rows(ui, session, song, (&outline, &rows), header, &mut scroll);
+        }
         // The desktop dispatches the edit first. A failed batch keeps its error notice.
         let mut scenes = result.commands.iter().filter_map(|edit| match edit {
             Command::ArrangementClipToSession { scene, .. } => Some(*scene + 1),
@@ -2254,37 +2352,6 @@ impl Arrangement {
             .unwrap_or(snapped)
     }
 
-    fn navigate_overview(&mut self, ui: &Ui, rect: Rect, song: &Song, width: f32) {
-        if !rect.is_positive() {
-            return;
-        }
-        let response = ui.interact(
-            rect,
-            ui.id().with("overview-scroll"),
-            Sense::click_and_drag(),
-        );
-        response.widget_info(|| {
-            WidgetInfo::labeled(WidgetType::Button, true, "Scroll arrangement overview")
-        });
-        let response = response.on_hover_text("Drag to scroll the arrangement");
-        if let Some(pointer) = response
-            .interact_pointer_pos()
-            .filter(|_| response.clicked() || response.dragged())
-        {
-            let length = self
-                .content_end(song)
-                .max(self.follow_end)
-                .max(self.scale(0.0, song).beat(width));
-            let fraction = f64::from((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            let at_pointer = Scale::new(0.0, fraction * length, self.pixels_per_beat, &song.tempo);
-            let next = at_pointer.beat(-width * 0.5).max(0.0);
-            if (next - self.first_beat).abs() > 1e-9 {
-                self.suspend_follow();
-                self.first_beat = next;
-            }
-        }
-    }
-
     fn overview(
         &self,
         ui: &Ui,
@@ -2359,19 +2426,25 @@ impl Arrangement {
         song: &Song,
         outline: &Outline,
         links: &GroupLinks,
+        levels: &header_mix::HeaderMix<'_>,
         track_menu: TrackMenu<'_>,
         show_cue: bool,
         processing_audio: bool,
         result: &mut ArrangementInput,
     ) {
         let processing = track_menu.language.text("Processing…");
+        let tray = group_tray::Tray::new(outline, song, track, rect.height());
+        let row = rect;
+        let rect = tray.content(row);
         let selected = self
             .selection
             .is_some_and(|selection| selection.track == track.id)
             || self.headers.selected(track.id);
         let recordable = matches!(track.kind, "Audio" | "MIDI");
         let group = track.kind == "Group";
-        let compact = rect.height() < 68.0;
+        // One line, two, or as many as the row holds (ArrangementView.Sizing.cs:76).
+        let compact = rect.height() < 50.0;
+        let large = rect.height() >= 100.0;
         let tracks = crate::song::array(&session.document().manifest()["tracks"]);
         let route = &tracks[track.number - 1];
         let show_key = self.automation_mode
@@ -2384,14 +2457,16 @@ impl Arrangement {
         // They take its key size and spacing too (3258, 2641), which leaves the name more room.
         let (side, gap) = if group { (18.0, 4.0) } else { (22.0, 5.0) };
         let pitch = side + gap;
-        let lane_key = if group && compact && show_key {
-            pitch
-        } else {
-            0.0
-        };
+        let lane_key = if group && show_key { pitch } else { 0.0 };
         let keys = 2 + usize::from(recordable || group) + usize::from(show_cue);
-        let controls = 8.0 + lane_key + pitch * keys as f32;
-        let content_bottom = rect.bottom() - sizing::SEAM;
+        let controls = header_mix::METER_ROOM + lane_key + pitch * keys as f32;
+        // A slim group has no edge to drag, so its whole height is the title.
+        let seam = if self.sizing.slim(track.id) {
+            0.0
+        } else {
+            sizing::SEAM
+        };
+        let content_bottom = rect.bottom() - tray.band().max(seam);
         let target = Rect::from_min_max(
             rect.min,
             pos2((rect.right() - controls).max(rect.left()), rect.bottom()),
@@ -2465,10 +2540,13 @@ impl Arrangement {
         } else {
             response
         };
+        let mut twice = false;
         if response.clicked() {
             response.request_focus();
             self.header_clicked(ui, song, outline, track);
-            result.selection_detail = Some(SelectionDetail::from_click(&response));
+            let detail = SelectionDetail::from_click(&response);
+            twice = matches!(detail, SelectionDetail::Open);
+            result.selection_detail = Some(detail);
         }
         let menu_targets = response.id.with("track-menu-targets");
         if response.secondary_clicked() {
@@ -2620,7 +2698,6 @@ impl Arrangement {
             self.track_edit_menu(ui, language, regular, &targets, result);
             single.then_some(track.id)
         });
-        let commands = &mut result.commands;
         let fill = if selected {
             role_color("TrackHeaderSelected", themed(SELECTED))
         } else if response.hovered() {
@@ -2630,8 +2707,9 @@ impl Arrangement {
         } else {
             themed(PANEL)
         };
-        let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 0.0, fill);
+        let painter = ui.painter().with_clip_rect(row);
+        tray.paint(&painter, row, fill, track_color(track.color));
+        let painter = painter.with_clip_rect(rect);
         if response.has_focus() {
             painter.rect_stroke(
                 target.shrink(2.0),
@@ -2640,32 +2718,33 @@ impl Arrangement {
                 StrokeKind::Inside,
             );
         }
-        painter.rect_filled(
-            Rect::from_min_size(rect.min + vec2(0.0, 5.0), vec2(3.0, rect.height() - 10.0)),
-            1.0,
-            track_color(track.color),
-        );
-        painter.hline(
-            rect.x_range(),
-            rect.bottom() - 0.5,
-            Stroke::new(1.0, themed(LINE)),
-        );
         let key = Some(track.id);
+        let content_right = rect.right() - header_mix::METER_ROOM;
+        // The name's line, then the levels 24 below it, centred until the row is large.
+        let upper = if large {
+            17.
+        } else {
+            (rect.height() - 42.) / 2. + 9.
+        };
         let picker = Rect::from_min_max(
             rect.min
                 + if compact {
                     vec2(6., 24.)
                 } else {
-                    vec2(33., 35.)
+                    vec2(if show_key && !group { 33. } else { 12. }, upper + 9.)
                 },
             // A group's keys stay on its title row, so the picker has the row below to itself.
             pos2(
                 if group {
-                    rect.right() - 8.
+                    content_right
                 } else {
                     target.right() - 3.
                 },
-                content_bottom,
+                if large {
+                    rect.top() + upper + 38.
+                } else {
+                    content_bottom
+                },
             ),
         );
         let title_center = if picker.height() >= 20. || frozen {
@@ -2674,15 +2753,16 @@ impl Arrangement {
             (content_bottom - rect.top()) / 2.
         };
         if show_key {
-            let button = if group && compact {
+            let button = if group {
+                let center = if compact { title_center } else { upper };
                 Rect::from_min_size(
-                    pos2(target.right() + gap, rect.top() + title_center - side / 2.0),
+                    pos2(target.right() + gap, rect.top() + center - side / 2.0),
                     vec2(side, side),
                 )
             } else if compact {
                 Rect::from_min_size(rect.min + vec2(6., title_center - 10.), vec2(20., 20.))
             } else {
-                Rect::from_min_size(rect.min + vec2(7., 36.), vec2(23., 20.))
+                Rect::from_min_size(rect.min + vec2(7., upper + 13.), vec2(23., 20.))
             };
             self.lane_switch(ui, key, button, session, &track.title);
         }
@@ -2691,7 +2771,7 @@ impl Arrangement {
             && picker.height() >= 20.
             && self.automation.shows(self.automation_mode, key);
         let title_y = if !compact {
-            23.
+            upper
         } else if frozen {
             6.
         } else if show_picker {
@@ -2740,13 +2820,18 @@ impl Arrangement {
         } else {
             38.0
         };
-        // The second line of a taller header starts after the automation key.
-        let detail_x = if show_key && !compact {
-            f32::max(title_x, 34.0)
-        } else {
-            title_x
-        };
         let mut title_right = target.right();
+        // A low Return has its volume on the name's line (ArrangementView.cs:3489).
+        let inline = (track.kind == "Return" && compact)
+            .then(|| (target.width() - title_x - 56.).clamp(0., 96.))
+            .filter(|&width| width >= 28.)
+            .map(|width| {
+                title_right -= width + 6.;
+                Rect::from_center_size(
+                    pos2(target.right() - width / 2., rect.top() + title_y),
+                    vec2(width, crate::mixer::compact::BAR_HEIGHT),
+                )
+            });
         if self
             .takes
             .disclosure(ui, session, track, target, rect.top() + title_y)
@@ -2772,7 +2857,7 @@ impl Arrangement {
                 if active { ice } else { themed(MUTED) },
             );
         }
-        let linked = link_root(tracks, track.number - 1).is_some();
+        let linked = links.linked(track.id);
         if linked && title_right - name_x > 20. {
             let rect =
                 Rect::from_center_size(pos2(name_x + 8., rect.top() + title_y), vec2(16., 18.));
@@ -2787,10 +2872,9 @@ impl Arrangement {
             crate::mixer::group_link::linked_mark(&mut badge, &track.title);
             name_x += 18.;
         }
-        // Nota ArrangementView.cs 2407-2409: who plays the track takes the place of its type. A row
-        // without a type line shows it after the name, which gives way first as in NameTagPanel.
-        let type_line = !compact && !show_picker;
-        if let Some(names) = players.as_deref().filter(|_| !type_line) {
+        // Nota ArrangementView.cs 2407-2409: who plays the track takes the place of its type, which
+        // follows the name here. The name gives way first as in NameTagPanel.
+        if let Some(names) = players.as_deref() {
             const NAME: f32 = 14.0;
             let pill = player_pill(
                 &painter.with_clip_rect(target),
@@ -2801,31 +2885,103 @@ impl Arrangement {
             );
             title_right -= pill + 3.0;
         }
-        let indent =
-            (outline.depth(track).min(5) as f32 * 9.0).min((title_right - name_x - 25.0).max(0.0));
-        title(
-            painter.with_clip_rect(target.shrink2(vec2(3.0, 0.0))),
-            pos2(name_x + indent, rect.top() + title_y),
-            if processing_audio {
+        let name = Rect::from_x_y_ranges(
+            name_x..=(title_right - 5.0).max(name_x),
+            rect.top() + title_y - 9.0..=rect.top() + title_y + 9.0,
+        );
+        let size = if compact { 11.0 } else { 13.0 };
+        // One line under the levels says that a track is frozen, where the row has it.
+        let status = live_status.or(frozen.then(|| track_menu.language.text("Frozen")));
+        let levels_y = if !show_picker {
+            Some(rect.top() + title_y + 24.0)
+        } else {
+            large.then_some(rect.top() + title_y + 50.0)
+        };
+        let mut below = levels_y.map_or(picker.bottom(), |y| y + 8.0);
+        let status_line =
+            (status.is_some() && !compact && below + 15.0 <= rect.bottom()).then_some(below + 8.0);
+        if self.naming(session, track) {
+            let field = name.expand2(vec2(2.0, 0.0)).intersect(target);
+            self.show_header_name(ui, field, size, session, track, &mut result.commands);
+        } else {
+            let shown = if processing_audio {
                 processing
             } else {
                 &track.title
-            },
-            title_right - name_x - 5.0 - indent,
-            if compact { 11.0 } else { 13.0 },
-            themed(if processing_audio {
-                MUTED
-            } else if compact_override {
-                AMBER
+            };
+            let width = |text: &str, font| {
+                painter
+                    .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+                    .size()
+                    .x
+            };
+            // A folded group says how many tracks it hides, and its name gives way to that
+            // (ArrangementView.cs:2382).
+            let hidden = (group && self.folded_groups.contains(&track.id))
+                .then(|| format!("· {}", outline.tracks_inside(song, track)));
+            let room = hidden
+                .as_deref()
+                .map_or(0.0, |count| width(count, display(10.0)) + 6.0);
+            let room = (name.width() - room).max(0.0);
+            title(
+                painter.with_clip_rect(target.shrink2(vec2(3.0, 0.0))),
+                name.left_center(),
+                shown,
+                room,
+                size,
+                themed(if processing_audio {
+                    MUTED
+                } else if compact_override {
+                    AMBER
+                } else {
+                    INK
+                }),
+            );
+            // Otherwise the kind follows the name where both fit whole.
+            let linked_kind;
+            let tag = match status.filter(|_| status_line.is_none() && !(compact && frozen)) {
+                _ if hidden.is_some() => hidden.as_deref().unwrap_or_default(),
+                Some(status) => status,
+                None if players.is_some() => "",
+                None if linked => {
+                    linked_kind = format!("{} · {}", loc(track.kind), loc("Linked"));
+                    &linked_kind
+                }
+                None => loc(track.kind),
+            };
+            let ink = themed(if status_line.is_none() && status.is_some() {
+                SOLO
             } else {
-                INK
-            }),
-        );
-        let track_kind = if linked {
-            format!("{} · Linked", track.kind)
-        } else {
-            track.kind.into()
-        };
+                MUTED
+            });
+            let used = width(shown, display(size)).min(room) + 6.0;
+            if hidden.is_some()
+                || !processing_audio
+                    && !tag.is_empty()
+                    && used + width(tag, display(10.0)) <= name.width()
+            {
+                title(
+                    painter.with_clip_rect(target),
+                    pos2(name.left() + used, name.center().y + 0.5),
+                    tag,
+                    name.width() - used,
+                    10.0,
+                    ink,
+                );
+            }
+            if twice
+                && !processing_audio
+                && ui
+                    .input(|input| input.pointer.interact_pos())
+                    // The first click opens a slim group, which moves its name down.
+                    .is_some_and(|at| name.with_min_y(rect.top()).contains(at))
+            {
+                self.name_in_header(session, track);
+                result.selection_detail = Some(SelectionDetail::Follow);
+                ui.ctx().request_repaint();
+            }
+        }
+        let commands = &mut result.commands;
         if show_picker {
             let mut picker_ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -2842,55 +2998,102 @@ impl Arrangement {
                 picker.width(),
                 crate::editor::LaneKind::Parameter,
             );
-        } else if let Some(names) = players.as_deref().filter(|_| type_line) {
-            player_pill(
-                &painter.with_clip_rect(target),
-                Align2::LEFT_CENTER,
-                rect.left_top() + vec2(detail_x, 43.0),
-                target.width() - detail_x - 3.0,
-                names,
+        }
+        let mut mix_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("header-levels", track.id))
+                .max_rect(rect),
+        );
+        mix_ui.set_clip_rect(ui.clip_rect().intersect(rect));
+        let mut source = None;
+        if let Some(rect) = inline {
+            crate::mixer::compact::show(
+                &mut mix_ui,
+                rect,
+                session,
+                crate::mixer::compact::Level::Volume(track.id),
+                &format!("Arrangement volume {}", track.title),
+                levels.values[track.number - 1][0],
+                commands,
             );
-        } else if type_line {
-            title(
-                painter.with_clip_rect(target),
-                rect.left_top() + vec2(detail_x, 43.0),
-                &track_kind,
-                target.width() - detail_x - 1.0,
-                11.0,
-                themed(MUTED),
+        } else if let Some(y) = levels_y.filter(|_| !compact) {
+            let left = if show_key && !group && !show_picker {
+                34.0
+            } else {
+                12.0
+            };
+            let line = Rect::from_min_max(
+                pos2(rect.left() + left, y - 8.0),
+                pos2(content_right, y + 8.0),
+            );
+            source = levels.levels(
+                &mut mix_ui,
+                line,
+                session,
+                track,
+                matches!(track.kind, "MIDI" | "Audio") && !large,
+                commands,
             );
         }
-        if let Some(status) = live_status.filter(|_| !compact && !show_picker) {
+        if let Some((status, y)) = status.zip(status_line) {
+            let label =
+                Rect::from_x_y_ranges(rect.left() + 12.0..=content_right, y - 7.0..=y + 7.0);
             title(
-                painter.with_clip_rect(target),
-                rect.left_top() + vec2(detail_x, 58.0),
+                painter.with_clip_rect(rect),
+                label.left_center(),
                 status,
-                target.width() - detail_x - 5.0,
+                label.width(),
                 11.0,
                 ice,
             );
-        }
-        if frozen {
-            let (x, y, height, size) = if compact {
-                (title_x, 12.0, 12.0, 10.0)
-            } else {
-                (detail_x, 50.0, 16.0, 11.0)
-            };
+            let hint = ui.interact(
+                label,
+                ui.id().with(("header-status", track.id)),
+                Sense::hover(),
+            );
+            hint.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, status));
+            hint.on_hover_text(status);
+            below = y + 7.0;
+        } else if frozen && compact {
             let label = Rect::from_min_size(
-                rect.left_top() + vec2(x, y),
-                vec2((target.width() - x).max(0.0), height),
+                rect.left_top() + vec2(title_x, 12.0),
+                vec2((target.width() - title_x).max(0.0), 12.0),
             );
             ui.place(
                 label,
                 egui::Label::new(
                     egui::RichText::new(track_menu.language.text("Frozen"))
-                        .size(size)
-                        .color(themed(SOLO)),
+                        .size(10.0)
+                        .color(ice),
                 )
                 .truncate()
                 .sense(Sense::hover()),
             );
         }
+        if large && matches!(track.kind, "MIDI" | "Audio") {
+            source = Some(Rect::from_min_size(
+                pos2(rect.left() + 12.0, below + 6.0),
+                vec2((content_right - rect.left() - 12.0).min(120.0), 20.0),
+            ));
+            below += 26.0;
+        }
+        if large {
+            levels.sends(
+                &mut mix_ui,
+                (
+                    Rect::from_min_max(
+                        pos2(rect.left() + 12.0, below + 6.0),
+                        pos2(content_right, content_bottom),
+                    ),
+                    rect.height(),
+                ),
+                session,
+                track,
+                route,
+                commands,
+            );
+        }
+        levels.meter(&mut mix_ui, rect, session, track);
         if track.kind != "Return" {
             let title = Rect::from_min_max(
                 target.min,
@@ -2903,10 +3106,8 @@ impl Arrangement {
                 target.right() + gap + lane_key,
                 (if group && compact {
                     rect.top() + title_center
-                } else if (recordable || group) && !compact {
-                    rect.top() + 23.0
                 } else if !compact {
-                    rect.center().y
+                    rect.top() + upper
                 } else {
                     (content_bottom + rect.top()) / 2.0
                 }) - side / 2.0,
@@ -2924,7 +3125,7 @@ impl Arrangement {
                 mute,
                 state_button("M", track.mute, WARNING).corner_radius(cell),
             )
-            .on_hover_text("Mute")
+            .on_hover_text(loc("Mute"))
             .clicked()
         {
             commands.push(Command::SetMute {
@@ -2937,7 +3138,7 @@ impl Arrangement {
                 solo,
                 state_button("S", track.solo, SOLO).corner_radius(cell),
             )
-            .on_hover_text("Solo")
+            .on_hover_text(loc("Solo"))
             .clicked()
         {
             commands.push(Command::SetSolo {
@@ -2962,19 +3163,27 @@ impl Arrangement {
                 commands,
             );
         }
-        if !compact && track.kind == "MIDI" {
-            let picker = Rect::from_min_max(
-                pos2(mute.left(), rect.top() + 38.0),
-                pos2(rect.right() - 8.0, content_bottom),
-            );
+        if let Some(picker) = source {
             let mut ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .id_salt(("header-midi-source", stamp.generation, track.id))
+                    .id_salt(("header-source", stamp.generation, track.id))
                     .max_rect(picker)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             *ui.spacing_mut() = spacing.clone();
-            midi_source_picker(&mut ui, track, route, session, song, commands);
+            if track.kind == "MIDI" {
+                midi_source_picker(&mut ui, track, route, session, song, commands);
+            } else {
+                crate::browser::record_input_picker(
+                    &mut ui,
+                    session,
+                    (track.id, track.number - 1),
+                    crate::song::array(&session.document().manifest()["tracks"]),
+                    &format!("Record input for {}", track.title),
+                    track_menu.language,
+                    commands,
+                );
+            }
         }
         let last = after_solo.translate(vec2(if show_cue { pitch } else { 0.0 }, 0.0));
         if let Some(linked) = group_link {
@@ -3055,9 +3264,15 @@ impl Arrangement {
             .max(left + if clip.end > clip.start { 6.0 } else { 52.0 });
         let rect = clip_rect(left, right, lane.top(), lane.height());
         let shown = rect.intersect(lane);
-        if !shown.is_positive() {
+        let in_view = shown.is_positive();
+        // Scrolling at the edge can carry the held clip out of view, and its drag goes on.
+        let shown = if in_view {
+            shown
+        } else if self.drag.is_some_and(|drag| drag.id == id) {
+            Rect::from_min_size(lane.min, egui::Vec2::ZERO)
+        } else {
             return;
-        }
+        };
         let selected = self.selection
             == Some(Selection {
                 track: track.id,
@@ -3270,23 +3485,21 @@ impl Arrangement {
                 menu::header(ui, name, Some(chip), language.text(kind));
             }
             drop(picked);
+            let clicked = ClipTarget {
+                id,
+                track,
+                index,
+                clip,
+                partner: false,
+            };
+            self.rename_item(ui, session.stamp(), &clicked, language);
             let at = self.snap_beat(song, self.paste_cursor);
-            let split = self.split_linked(
-                session,
-                song,
-                &[ClipTarget {
-                    id,
-                    track,
-                    index,
-                    clip,
-                    partner: false,
-                }],
-                at,
-            );
+            let split = self.split_linked(session, song, &[clicked], at);
             let key = shown_key(ui.ctx(), Shortcut::EditSplit);
             if menu::item(ui, Glyph::Split, "Split here", !split.is_empty(), &key) {
                 commands.extend(split);
             }
+            self.loop_items(ui, (session, song), &clicked, language, commands);
             if let ClipContent::Audio { reverse, .. } = clip.content {
                 let mut targets = self.selected_scope(session, song);
                 if self.time_range.is_some() || !targets.iter().any(|target| target.id == id) {
@@ -3360,7 +3573,7 @@ impl Arrangement {
                 };
                 menu::submenu(ui, Glyph::Arrow, "Convert", |ui| {
                     if self.can_transcribe {
-                        ui.strong("Melody and harmony · Basic Pitch");
+                        ui.strong(loc("Melody and harmony · Basic Pitch"));
                         action(
                             ui,
                             "Melody to new MIDI track",
@@ -3385,16 +3598,16 @@ impl Arrangement {
                     );
                     if !self.can_transcribe {
                         ui.separator();
-                        ui.label("Melody and harmony require Basic Pitch.");
-                        if ui.button("Set up Basic Pitch…").clicked() {
+                        ui.label(loc("Melody and harmony require Basic Pitch."));
+                        if ui.button(loc("Set up Basic Pitch…")).clicked() {
                             input.setup_transcription = true;
                             ui.close();
                         }
                     }
                 });
                 menu::submenu(ui, Glyph::Arrow, "Estimate MIDI (local DSP)", |ui| {
-                    ui.label("Playback timing · Up to 30 seconds");
-                    ui.label("Lower accuracy · No model required");
+                    ui.label(loc("Playback timing · Up to 30 seconds"));
+                    ui.label(loc("Lower accuracy · No model required"));
                     action(
                         ui,
                         "Estimate melody (YIN)",
@@ -3440,17 +3653,6 @@ impl Arrangement {
                                 linked: true,
                             }),
                     );
-                }
-                if midi_loop(authored).is_some()
-                    && menu::item(ui, Glyph::ChainLink, "Make this repeat unique", true, "")
-                {
-                    let at_beat = self.paste_cursor.clamp(clip.start, clip.end.next_down());
-                    self.pending_unique =
-                        Some((track.id, at_beat, clip.end - clip.start, session.stamp()));
-                    commands.push(Command::MakeMidiLoopOccurrenceUnique { clip: id, at_beat });
-                }
-                if menu::item(ui, Glyph::ChainLink, "Make unique", true, "") {
-                    commands.push(Command::MakeClipUnique { clip: id });
                 }
             }
             self.clip_menu_edits(ui, session, song, track.id, true, commands);
@@ -3634,6 +3836,7 @@ impl Arrangement {
             && self.drag.is_some_and(ClipDrag::moving)
             && (self.selected_clip == Some(id)
                 || self.additional.iter().any(|&(selected, _)| selected == id))
+            || !in_view
         {
             return;
         }
@@ -3976,10 +4179,7 @@ pub(crate) fn clipboard_shortcut(input: &mut egui::InputState) -> Option<ClipCli
 }
 
 pub(crate) fn delete_pressed(ui: &Ui) -> bool {
-    ui.input_mut(|i| {
-        i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-            || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
-    })
+    crate::settings::pressed(ui.ctx(), &[Shortcut::EditDelete]).is_some()
 }
 
 impl TimeRange {
@@ -4170,10 +4370,7 @@ fn paint_session_recording(
         rect
     };
     if let ClipContent::Audio {
-        reference,
-        source_start,
-        gain,
-        reverse,
+        reference, gain, ..
     } = &clip.content
     {
         let Ok(starts) = ndms_recording::repetitions(span, length, looping) else {
@@ -4183,26 +4380,10 @@ fn paint_session_recording(
             .waveforms
             .get(reference)
             .and_then(|result| result.as_ref().ok());
-        let audio = &slot["audio"];
-        let offset = audio["sourceOffsetFrames"]
-            .as_f64()
-            .unwrap_or(*source_start as f64)
-            .max(0.);
-        let available = wave.map_or(0., |wave| wave.frames as f64);
-        let limit = audio["lengthFrames"]
-            .as_u64()
-            .filter(|&n| n > 0)
-            .map_or(available, |n| (offset + n as f64).min(available));
-        let warp = (audio["warpEnabled"].as_i64().unwrap_or(0) != 0)
-            .then(|| warp::read_mapping(audio, offset..limit, length, true))
-            .flatten()
-            .map(|mapping| {
-                let window = warp::play_window(audio, mapping.beats);
-                (mapping, window)
-            });
+        let source = wave.and_then(|wave| warp::SlotSource::read(slot, length, wave.frames));
         for at in starts {
             let rect = paint_piece(at.max(start), (at + length).min(end));
-            let Some(wave) = wave.filter(|_| limit > offset) else {
+            let (Some(wave), Some(source)) = (wave, &source) else {
                 continue;
             };
             let area = waveform_rect(rect);
@@ -4215,15 +4396,7 @@ fn paint_session_recording(
                 wave,
                 waveform_style(),
                 themed(INK),
-                |x| {
-                    let phase = ((scale.beat(x) - at) / length).clamp(0., 1.);
-                    let phase = if *reverse { 1. - phase } else { phase };
-                    if let Some((mapping, [lo, hi])) = &warp {
-                        warp::source_at(&mapping.markers, lo + phase * (hi - lo))
-                    } else {
-                        offset + phase * (limit - offset)
-                    }
-                },
+                |x| source.at((scale.beat(x) - at) / length),
                 |_| *gain as f32 * span.gain,
             );
         }

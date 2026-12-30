@@ -19,7 +19,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    HostedInserts, MIX_FRAMES, RenderError, Renderer, TrackSource, WarpCacheProvider, WarpClipId,
+    HostedInserts, LiveSources, MIX_FRAMES, RenderError, Renderer, TrackSource, WarpCacheProvider,
+    WarpClipId, WarpStore,
     custom::{CustomDevice, CustomPrograms},
     freeze_blob::Frozen,
     instrument::{ClipVolume, MAX_MIDI_SOURCES, MidiRender, PlayedInstrument, SessionClip},
@@ -27,6 +28,7 @@ use crate::{
     modulation::{Modulation, without_cv_links},
     rack::{TrackInstrument, TrackMidi},
     streaming::{AudioLoader, AudioStorage, StreamConfig},
+    warp_store::{WarpBuild, WarpClip, Warps},
 };
 
 pub(crate) enum FrozenAudio {
@@ -122,7 +124,7 @@ pub(crate) fn frozen_tracks(
 
 pub(super) enum RenderMode<'a> {
     Song(Option<&'a mut dyn WarpCacheProvider>),
-    Loading(Option<&'a ndms_instruments::MosaicLoader>),
+    Live(LiveSources<'a>),
     BoundedAudition,
 }
 
@@ -135,10 +137,15 @@ pub(super) fn renderer(
     streaming: StreamConfig<'_>,
     mode: RenderMode<'_>,
 ) -> Result<Renderer, RenderError> {
-    let (mut warp, bounded_audition, mosaic) = match mode {
-        RenderMode::Song(warp) => (warp, false, None),
-        RenderMode::Loading(mosaic) => (None, false, mosaic),
-        RenderMode::BoundedAudition => (None, true, None),
+    // An export must not leave a clip out, so only a live graph goes on without one.
+    let store = |live, store: Option<&WarpStore>| {
+        Warps::Store(WarpBuild::new(store.cloned().unwrap_or_default(), live))
+    };
+    let (mut warps, bounded_audition, mosaic) = match mode {
+        RenderMode::Song(Some(provider)) => (Warps::Host(provider), false, None),
+        RenderMode::Song(None) => (store(false, None), false, None),
+        RenderMode::Live(sources) => (store(true, sources.warps), false, sources.mosaic),
+        RenderMode::BoundedAudition => (store(false, None), true, None),
     };
     let sample_rate = sample_rate.into();
     if !(0.5..=f64::from(u32::MAX)).contains(&sample_rate) {
@@ -179,6 +186,11 @@ pub(super) fn renderer(
     let hosted_clock = hosted.clock.take();
     #[cfg(unix)]
     let audio_units = std::mem::take(&mut hosted.audio_units);
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    let prints_tracks = hosted.synchronous;
     #[cfg(any(
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -365,7 +377,7 @@ pub(super) fn renderer(
                         clip: clip_index,
                     },
                 ),
-                (&mut audio_by_path, &mut warp),
+                (&mut audio_by_path, &mut warps),
             )?;
             duration = duration.max(prepared.end_frame());
             if active {
@@ -392,14 +404,20 @@ pub(super) fn renderer(
     }
     let mut enable_part = |source: i64, part: i64| -> Result<(), RenderError> {
         if let (Ok(source), Ok(part)) = (usize::try_from(source), usize::try_from(part)) {
-            match prepared.get_mut(source) {
-                Some(TrackSource::Instrument(instrument)) => instrument.enable_part_tap(part)?,
-                Some(TrackSource::Frozen { .. }) => {}
-                _ => {
-                    return Err(unsupported(
-                        "Sidechain",
-                        "a part without a source instrument",
-                    ));
+            // A key may outlive its part, or its instrument may be bypassed. Without a
+            // tap it reads silence (Nota RenderSessionAndMonitor.cpp:452-470).
+            if let Some(TrackSource::Instrument(instrument)) = prepared.get_mut(source) {
+                match instrument.enable_part_tap(part) {
+                    Err(
+                        RenderError::Unsupported { .. }
+                        | RenderError::Instrument {
+                            source:
+                                ndms_instruments::InstrumentError::Invalid(_)
+                                | ndms_instruments::InstrumentError::Unsupported(_),
+                            ..
+                        },
+                    ) => {}
+                    tapped => tapped?,
                 }
             }
         }
@@ -417,16 +435,10 @@ pub(super) fn renderer(
             .chain(listening.then_some(instrument))
         {
             if device["bypassed"].as_bool() != Some(true) {
-                let tap = enable_part(
+                enable_part(
                     setting(device, "sidechainSource", -1)?,
                     setting(device, "sidechainPart", -1)?,
-                );
-                // A saved plug-in key may outlive its pad. An absent tap feeds silence.
-                if device["builtinKind"] != -1
-                    || matches!(tap, Err(RenderError::OutputAllocation(_)))
-                {
-                    tap?;
-                }
+                )?;
             }
         }
         for route in list(track, "nestedSidechains")? {
@@ -531,7 +543,7 @@ pub(super) fn renderer(
                             scene: slot.scene,
                         },
                     ),
-                    (&mut audio_by_path, &mut warp),
+                    (&mut audio_by_path, &mut warps),
                 )?;
                 by_track[slot.track].push(SessionClip {
                     scene: slot.scene,
@@ -602,8 +614,9 @@ pub(super) fn renderer(
     } else {
         None
     };
+    let mixer_input = mixer_input.as_ref().unwrap_or(mixer_doc);
     let mixer = Mixer::prepare_inserts_with_source_latency(
-        mixer_input.as_ref().unwrap_or(mixer_doc),
+        mixer_input,
         &tempo,
         sample_rate,
         MIX_FRAMES,
@@ -616,6 +629,33 @@ pub(super) fn renderer(
         },
         |id| effects.latency(id),
     )?;
+    // Printed audio keeps the latency that plug-ins report, not the block that their workers hold.
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    let tap_pipeline = if prints_tracks {
+        let reported = Mixer::prepare_inserts_with_source_latency(
+            mixer_input,
+            &tempo,
+            sample_rate,
+            MIX_FRAMES,
+            |index| match &prepared[index] {
+                TrackSource::Instrument(source) => {
+                    SourceLatency::Live(source.instrument.reported_latency()).into()
+                }
+                TrackSource::Frozen { latency, .. } => *latency,
+                _ => SourceLatency::Live(0).into(),
+            },
+            |id| effects.reported_latency(id),
+        )?;
+        let latency = |mixer: &Mixer, track| mixer.track_latency(track).unwrap_or(0);
+        (0..prepared.len())
+            .map(|track| latency(&mixer, track) - latency(&reported, track))
+            .collect()
+    } else {
+        Vec::new()
+    };
     // A legacy capture can be shorter than its retained chain delay. Subtract
     // the baked delay from the route, never from the available PCM.
     let timeline_overflow =
@@ -670,6 +710,11 @@ pub(super) fn renderer(
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         hosted_clock,
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        tap_pipeline,
         #[cfg(unix)]
         audio_units,
         bypass_fade_track: None,
@@ -700,6 +745,7 @@ pub(super) fn renderer(
         session_clock_conflict,
         streams,
         streaming_observer,
+        silent_clips: warps.into_silent(),
         stereo: None,
         track_peaks: None,
         mixer_meter: None,
@@ -934,10 +980,7 @@ fn prepare_clip(
     tempo: &ClipTempo,
     location: &str,
     (active, id): (bool, WarpClipId),
-    (loader, warp): (
-        &mut AudioLoader<'_>,
-        &mut Option<&mut dyn WarpCacheProvider>,
-    ),
+    (loader, warps): (&mut AudioLoader<'_>, &mut Warps<'_>),
 ) -> Result<Clip, RenderError> {
     let reference = clip["sample"]
         .as_str()
@@ -958,32 +1001,27 @@ fn prepare_clip(
             })?
     };
     let warped = active && setting(clip, "warpEnabled", 0_i32)? != 0;
-    match loader.load(path.clone(), reference, prepared, streamed, !warped)? {
-        AudioStorage::Memory(audio, channels) => match warp.as_mut() {
-            Some(provider) => Clip::prepare_with_warp(
-                clip,
-                audio,
-                channels,
-                sample_rate,
-                tempo,
-                active,
-                &mut |request| provider.cache(id, &path, request),
-            ),
-            None => Clip::prepare_with_source(clip, audio, channels, sample_rate, tempo, active),
-        },
+    let (audio, source) = loader.load(path.clone(), reference, prepared, streamed, !warped)?;
+    let asking = WarpClip {
+        id,
+        location,
+        path: &path,
+        source: &source,
+        has_streams: loader.has_streams(),
+    };
+    let mut cache = |request| warps.cache(&asking, request);
+    let clip = match audio {
+        AudioStorage::Memory(audio, channels) => Clip::prepare_with_warp(
+            clip,
+            audio,
+            channels,
+            sample_rate,
+            tempo,
+            active,
+            &mut cache,
+        ),
         AudioStorage::Disk(source, pages) => {
             let channels = source.channels;
-            let use_provider = warp.is_some();
-            let mut cache = |request| {
-                warp.as_deref_mut()
-                    .expect("checked warp provider")
-                    .cache(id, &path, request)
-            };
-            let deferred = if use_provider {
-                Some(&mut cache as &mut dyn FnMut(_) -> _)
-            } else {
-                None
-            };
             Clip::prepare_streamed(
                 clip,
                 (source, pages),
@@ -991,11 +1029,15 @@ fn prepare_clip(
                 sample_rate,
                 tempo,
                 active,
-                deferred,
+                Some(&mut cache),
             )
         }
     }
-    .map_err(|error| clip_error(location, error))
+    .map_err(|error| clip_error(location, error))?;
+    if let Some((audio, pages)) = clip.warp_stream() {
+        loader.stream_warp(audio, pages);
+    }
+    Ok(clip)
 }
 
 fn clip_error(location: &str, error: ClipError) -> RenderError {
@@ -1003,6 +1045,10 @@ fn clip_error(location: &str, error: ClipError) -> RenderError {
         ClipError::Invalid(message) => {
             RenderError::InvalidSetting(format!("{location}: {message}"))
         }
+        ClipError::Storage(reason) => RenderError::WarpStorage {
+            location: location.into(),
+            reason,
+        },
         ClipError::Unsupported(feature) => unsupported(location, feature),
     }
 }

@@ -2,6 +2,7 @@
 // Valve and shared harmonic views follow Nota ValveViews/VintageViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::sync::Arc;
 
 use eframe::egui::{self, Align2, FontId, Painter, Rect, Shape, Stroke, Ui};
@@ -93,7 +94,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                     noise_gate(ui, panel, &controls);
                 }
                 _ => {
-                    ui.strong("Tone");
+                    ui.strong(loc("Tone"));
                     if let Some(&alias) = panel.scope.get(15).filter(|db| db.is_finite()) {
                         ui.label(if alias <= -119. {
                             "Aliasing < −120 dBc".to_owned()
@@ -266,6 +267,8 @@ struct ResponseView {
     horizontal: usize,
     vertical: usize,
     vertical_span: f64,
+    /// The parameter whose lane the graph's menu opens.
+    lane: usize,
     offset: usize,
 }
 
@@ -283,6 +286,7 @@ const AMP: ResponseView = ResponseView {
     horizontal: MID_FREQ,
     vertical: MIDDLE,
     vertical_span: 10.0,
+    lane: MIDDLE,
     offset: RESPONSE_START,
 };
 
@@ -300,6 +304,7 @@ const CAB: ResponseView = ResponseView {
     horizontal: AXIS,
     vertical: DISTANCE,
     vertical_span: -1.0,
+    lane: AXIS,
     offset: RESPONSE_START + 2 * RESPONSE_POINTS,
 };
 
@@ -316,6 +321,7 @@ fn response(ui: &mut Ui, panel: &mut Panel<'_>, view: &ResponseView) {
         vertical,
         ..
     } = *view;
+    panel.automation(ui, view.lane, &plot.response);
     let (mut x_value, mut y_value) = (panel.value(horizontal), panel.value(vertical));
     if let Some(gesture) = plot.gesture {
         let (dx, dy) = drag_delta(plot.rect, gesture);
@@ -440,6 +446,7 @@ fn harmonics_tab(ui: &mut Ui, panel: &mut Panel<'_>) {
     let Some(plot) = panel.plot(ui, HEIGHT, "Drag ↕ gain · double-click to reset") else {
         return;
     };
+    panel.automation(ui, GAIN, &plot.response);
     let mut gain = panel.value(GAIN);
     if let Some(gesture) = plot.gesture {
         gain = panel.edit(

@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 use ndms_session::AutomationTarget;
 use std::collections::BTreeSet;
 
@@ -76,10 +77,10 @@ impl Arrangement {
         let locked = session.automation_locked();
         let rect = Rect::from_center_size(header.right_center() - vec2(115., 0.), vec2(62., 20.));
         if ui
-            .place(rect, Button::new("Lock").selected(locked))
-            .on_hover_text(
+            .place(rect, Button::new(loc("Lock")).selected(locked))
+            .on_hover_text(loc(
                 "Lock envelopes to keep automation in place when moving or copying clips",
-            )
+            ))
             .clicked()
         {
             commands.push(Command::SetAutomationLock { enabled: !locked });
@@ -343,7 +344,7 @@ impl Arrangement {
             }
         }
         let grid = self.edit_grid(song);
-        self.lanes.show(
+        let pressed = self.lanes.show(
             ui,
             session,
             Some(track),
@@ -353,6 +354,9 @@ impl Arrangement {
             self.playhead,
             &mut output.commands,
         );
+        if !self.was_playing && pressed.is_some() {
+            output.seek = pressed;
+        }
     }
 }
 
@@ -363,4 +367,25 @@ fn lane_indices(song: &Song) -> impl Iterator<Item = (i64, Option<TrackId>)> + '
             .enumerate()
             .map(|(index, track)| (index as i64, Some(track.id))),
     )
+}
+
+impl crate::Desktop {
+    /// Show the lane of each control that hardware moves. Nota begins an automation
+    /// write there (ControlApplier.cs:62-69,117,231-254), except for the master fader.
+    pub(crate) fn follow_controller(&mut self, commands: &[Command], ctx: &egui::Context) {
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let (session, song) = (&workspace.session, &workspace.song);
+        let view = &mut workspace.arrangement;
+        for command in commands {
+            let followed = match session.recordable_parameter(command) {
+                Some((AutomationTarget::MasterVolume, _)) | None => false,
+                Some((target, _)) => view.follow_automation_control(session, song, target),
+            };
+            if followed {
+                ctx.request_repaint();
+            }
+        }
+    }
 }
