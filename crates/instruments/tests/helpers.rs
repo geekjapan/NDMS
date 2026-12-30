@@ -99,7 +99,9 @@ fn compare(kind: i32, controls: &[(&str, f32)], helpers: &dyn Helpers) {
 }
 
 /// WavetableSynth.cpp:624, ConsortDsp.cpp:273 and Twin.cpp:477.
-const CASES: [(i32, &[(&str, f32)], usize); 6] = [
+type Case = (i32, &'static [(&'static str, f32)], usize);
+
+const CASES: [Case; 6] = [
     (5, &[], 4),
     (15, &[("truepoly", 1.0)], 8),
     (

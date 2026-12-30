@@ -120,7 +120,7 @@ fn keyed() -> Child {
 
 fn synth(index: usize, effects: Vec<Child>) -> Chain {
     Chain {
-        instrument: effect(if index % 2 == 0 { 6 } else { 0 }),
+        instrument: effect(if index.is_multiple_of(2) { 6 } else { 0 }),
         pan: (index % 5) as f32 * 0.25 - 0.5,
         effects,
         ..Chain::default()
@@ -140,7 +140,7 @@ fn drums(pads: usize) -> RackState {
         trigger: 36 + index as i32,
         ..synth(
             index,
-            if index % 2 == 0 {
+            if index.is_multiple_of(2) {
                 vec![]
             } else {
                 vec![effect(1), keyed()]
@@ -331,7 +331,7 @@ fn a_nested_drum_rack_keeps_its_keys_and_splits_when_its_carrier_does_not() {
 #[test]
 fn more_chains_events_and_keys_than_one_round_holds_give_the_same_sound() {
     let chain = |index: usize| {
-        let effects = if index % 7 == 0 {
+        let effects = if index.is_multiple_of(7) {
             vec![effect(1); 9]
         } else {
             vec![]
