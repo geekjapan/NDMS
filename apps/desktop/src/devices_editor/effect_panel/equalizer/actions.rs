@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::*;
+use crate::settings::loc;
 
 pub(super) enum Action {
     Set(usize, f64),
@@ -143,16 +144,19 @@ pub(super) fn menu(
     {
         return Some(Action::Set(base, f64::from(!band.on)));
     }
-    if ui.selectable_label(solo == b + 1, "Solo band").clicked() {
+    if ui
+        .selectable_label(solo == b + 1, loc("Solo band"))
+        .clicked()
+    {
         return Some(Action::Set(
             layout.solo,
             if solo == b + 1 { 0. } else { (b + 1) as f64 },
         ));
     }
-    if ui.button("Reset band").clicked() {
+    if ui.button(loc("Reset band")).clicked() {
         return Some(Action::Reset);
     }
-    if band.on && ui.button("Delete band").clicked() {
+    if band.on && ui.button(loc("Delete band")).clicked() {
         return Some(Action::Set(base, 0.));
     }
     ui.separator();

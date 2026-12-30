@@ -27,6 +27,22 @@ pub(in crate::playback) mod host {
         pub(in crate::playback) shared_opened: Vec<OutputSettings>,
         /// How many of the next shared attempts fail.
         pub(in crate::playback) shared_failures: usize,
+        /// Shared devices that are not connected.
+        pub(in crate::playback) unplugged: Vec<String>,
+        pub(in crate::playback) shared: Shared,
+        /// What the open shared output reports on the next frame.
+        pub(in crate::playback) shared_problem: Option<OutputProblem>,
+    }
+
+    /// Where shared outputs come from. Most tests have none, so a silent clock plays.
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub(in crate::playback) enum Shared {
+        #[default]
+        Missing,
+        /// Every device opens, and the shared output also opens at launch.
+        Scripted,
+        /// The virtual ALSA devices of an isolated child process.
+        Native,
     }
 
     thread_local! {
@@ -35,6 +51,11 @@ pub(in crate::playback) mod host {
 
     pub(in crate::playback) fn script<T>(edit: impl FnOnce(&mut Script) -> T) -> T {
         SCRIPT.with_borrow_mut(edit)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::playback) fn use_virtual_devices() {
+        script(|script| script.shared = Shared::Native);
     }
 
     pub(in crate::playback) fn driver_state(
@@ -48,6 +69,19 @@ pub(in crate::playback) mod host {
             ..status
         };
         Some((status, false))
+    }
+
+    pub(in crate::playback) fn opens_at_launch() -> bool {
+        script(|script| script.shared != Shared::Missing)
+    }
+
+    pub(in crate::playback) fn status(output: &Output) -> OutputStatus {
+        let mut status = output.status();
+        if let Some(problem) = script(|script| script.shared_problem.take()) {
+            status.needs_reconnect = true;
+            status.problem = Some(problem);
+        }
+        status
     }
 
     pub(in crate::playback) fn has_run(output: &Output) -> bool {
@@ -99,8 +133,18 @@ pub(in crate::playback) mod host {
     pub(in crate::playback) fn shared(
         settings: &OutputSettings,
     ) -> Result<OutputNegotiation, IoError> {
+        match script(|script| script.shared) {
+            Shared::Missing => return Err(IoError::NoDefaultOutput),
+            Shared::Native => return Output::negotiate_saved(settings),
+            Shared::Scripted => {}
+        }
         script(|script| {
             script.shared_opened.push(settings.clone());
+            if let Some(id) = &settings.device_id
+                && script.unplugged.contains(id)
+            {
+                return Err(IoError::AudioDeviceUnavailable(id.clone()));
+            }
             match script.shared_failures.checked_sub(1) {
                 Some(left) => {
                     script.shared_failures = left;
@@ -180,6 +224,7 @@ impl Launches {
         script(|script| {
             *script = host::Script {
                 installed: vec![synthetic()],
+                shared: host::Shared::Scripted,
                 ..Default::default()
             }
         });
@@ -218,11 +263,8 @@ impl Launches {
             preferences,
             Some(&self.storage),
         );
-        // Linux otherwise looks for a sound card when a silent output starts playing.
-        #[cfg(target_os = "linux")]
-        {
-            app.playback.test_silent_route = true;
-        }
+        // Scripted outputs run on the silent clock. Play would look for a real one again.
+        app.playback.test_silent_route = true;
         app.finish_startup(
             startup::Prepared::read(vec![], None, None),
             Some(self.root.path().into()),
@@ -335,9 +377,18 @@ fn f0035_launch_reopens_the_saved_driver_with_its_pairs() {
 
 #[test]
 fn f0035_profile_without_a_driver_opens_nothing_at_launch() {
+    // Only the shared default opens, as in Nota (MainWindowViewModel.cs:142), and no driver does.
+    let default_output = |app: &Desktop| {
+        assert!(app.playback.output.is_some());
+        assert_eq!(route(app), None);
+        assert!(app.playback.asio_fallback.is_none());
+        assert_eq!(notice(app), "");
+        let shared = script(|script| std::mem::take(&mut script.shared_opened));
+        assert_eq!(shared, [OutputSettings::default()]);
+    };
     let mut launches = Launches::new();
     let app = launches.start();
-    assert!(app.playback.output.is_none());
+    default_output(&app);
     launches.close(app);
 
     // An older profile has pairs for a driver but never recorded a choice of device.
@@ -345,9 +396,11 @@ fn f0035_profile_without_a_driver_opens_nothing_at_launch() {
     app.playback
         .output_pairs
         .insert(DEVICE.into(), OutputPairs::default());
+    script(|script| script.shared_opened.clear());
     launches.close(app);
     let app = launches.start();
-    assert!(app.playback.output.is_none());
+    default_output(&app);
+    drop(app);
 
     // A saved request without an ID would open whichever driver is listed first.
     let empty = r#"(asio:Some((id:"",name:"",input_pair:0,output_pair:0)))"#;
@@ -356,7 +409,7 @@ fn f0035_profile_without_a_driver_opens_nothing_at_launch() {
         .0
         .insert("audio_output_device".into(), empty.into());
     let app = launches.start();
-    assert!(app.playback.output.is_none());
+    default_output(&app);
     assert!(!launches.record().exists());
     script(|script| assert_eq!((script.opened.len(), script.defaults_opened), (0, 0)));
 }

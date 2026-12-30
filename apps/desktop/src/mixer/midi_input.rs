@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::*;
+use crate::settings::loc;
 
 pub(super) fn source_indices(routing: &Value) -> &[Value] {
     let legacy_source = &routing["midiFrom"];
@@ -39,12 +40,12 @@ pub(crate) fn show(
         (false, _) => format!("{} MIDI sources", sources.len()),
     };
     let choices = |ui: &mut Ui| {
-        if ui.button("Ports and channels…").clicked() {
+        if ui.button(loc("Ports and channels…")).clicked() {
             crate::midi_monitor::ports::open(ui.ctx(), session, track.id, routing);
             ui.close();
         }
         ui.separator();
-        if missing && ui.button("Clear MIDI track sources").clicked() {
+        if missing && ui.button(loc("Clear MIDI track sources")).clicked() {
             commands.push(Command::SetTrackMidiSources {
                 track: track.id,
                 sources: Vec::new(),

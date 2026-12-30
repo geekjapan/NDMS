@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::{Card, Chain, focus};
-use crate::control_automation::Control;
+use crate::{control_automation::Control, settings::loc};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Response, Ui};
 use ndms_session::{ClipId, DeviceId, Stamp};
 
@@ -169,7 +169,7 @@ pub(in crate::devices_editor) fn show_with_menu(
             draw(ui, handle);
         }
         ui.label(field.label);
-        if ui.button("Type value…").clicked() {
+        if ui.button(loc("Type value…")).clicked() {
             open = Some(handle);
             ui.close();
         }

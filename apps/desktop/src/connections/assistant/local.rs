@@ -2,6 +2,7 @@
 // Connection flow, waiting and fallback adapted from Nota ModelConnection and ModelResponder,
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -325,7 +326,7 @@ impl LocalPanel {
             self.resume(target);
             ui.ctx().request_repaint();
         }
-        egui::CollapsingHeader::new("Assistant model")
+        egui::CollapsingHeader::new(loc("Assistant model"))
             .default_open(false)
             .show(ui, |ui| {
                 if !self.enabled {
@@ -334,9 +335,9 @@ impl LocalPanel {
                     self.connection(ui, recording);
                     if self.enabled {
                         if recording {
-                            ui.label(theme::secondary(
+                            ui.label(theme::secondary(crate::settings::loc(
                                 "Recording is active. Use manual search in Ask.",
-                            ));
+                            )));
                         } else {
                             self.request_ui(ui, mode, context, access);
                         }
@@ -345,7 +346,9 @@ impl LocalPanel {
                 if mode == Mode::Ask
                     && !self.question.trim().is_empty()
                     && ui
-                        .add(theme::quiet_button("Search manual with this request"))
+                        .add(theme::quiet_button(crate::settings::loc(
+                            "Search manual with this request",
+                        )))
                         .clicked()
                 {
                     self.manual_query = Some(self.question.clone());
@@ -358,7 +361,7 @@ impl LocalPanel {
                         .id_salt("local-answer")
                         .max_height(160.0)
                         .show(ui, |ui| {
-                            super::markdown::reply(ui, answer);
+                            let _ = super::markdown::reply(ui, answer);
                         });
                 }
             });
@@ -409,9 +412,9 @@ impl LocalPanel {
             })
             .inner;
         if partial.is_empty() && waited >= 10 {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "The server may still be loading the model. This can take a few minutes.",
-            ));
+            )));
         }
         if stop {
             self.stop();
@@ -451,7 +454,7 @@ impl LocalPanel {
                 for result in run.unsent_results() {
                     ui.monospace(result);
                 }
-                ui.collapsing("All messages and tools to send", |ui| {
+                ui.collapsing(loc("All messages and tools to send"), |ui| {
                     for message in run.chat.messages() {
                         ui.monospace(serde_json::to_string_pretty(message).unwrap());
                     }
@@ -464,7 +467,7 @@ impl LocalPanel {
         {
             self.resume(target);
             ui.ctx().request_repaint();
-        } else if ui.add(theme::quiet_button("Stop here")).clicked() {
+        } else if ui.add(theme::quiet_button(loc("Stop here"))).clicked() {
             self.continuation = None;
             self.status = Some("Stopped. The result stays in this chat.");
         }
@@ -484,15 +487,15 @@ impl LocalPanel {
             return self.review_result(ui, context.map(|c| c.target));
         }
         if access.chat_full && (mode == Mode::Ask || self.offer_tools) {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(crate::settings::loc(
                 "Start a new chat to send another request.",
-            ));
+            )));
             return;
         }
         theme::text_edit(
             ui,
             egui::TextEdit::multiline(&mut self.question)
-                .hint_text("Your request")
+                .hint_text(crate::settings::loc("Your request"))
                 .desired_rows(2)
                 .char_limit(1_024),
         );
@@ -501,8 +504,8 @@ impl LocalPanel {
         let info = self.info();
         let offer = self.offer(ui, mode, target, &access, &request, info.tools);
         if access.previous.is_some() && (mode == Mode::Ask || offer.is_some()) {
-            ui.checkbox(&mut self.include_earlier, "Include earlier messages")
-                .on_hover_text("Let the model read this chat, as far as it fits. The preview shows what goes along.");
+            ui.checkbox(&mut self.include_earlier, loc("Include earlier messages"))
+                .on_hover_text(loc("Let the model read this chat, as far as it fits. The preview shows what goes along."));
         }
         let Some(model) = self.model.clone() else {
             return;
@@ -534,16 +537,16 @@ impl LocalPanel {
                 )));
                 if matches!(outgoing, Outgoing::Chat(draft) if draft.compaction.is_some()) {
                     ui.label(theme::secondary(
-                        "Send makes two requests there: a summary of the oldest messages, then this one.",
+                        loc("Send makes two requests there: a summary of the oldest messages, then this one."),
                     ));
                 }
                 preview(ui, outgoing, offer.as_ref());
                 true
             }
             None if !request.is_empty() && (mode == Mode::Ask || target.is_some()) => {
-                ui.label(theme::secondary(
+                ui.label(theme::secondary(loc(
                     "Shorten your request to send this message.",
-                ));
+                )));
                 false
             }
             None => false,
@@ -557,9 +560,9 @@ impl LocalPanel {
         }
         let busy = model.is_busy();
         if busy {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "Waiting for the cancelled model request to end.",
-            ));
+            )));
         }
         if ui
             .add_enabled(!busy && ready, theme::primary_button("Send request"))
@@ -594,12 +597,12 @@ impl LocalPanel {
         })?;
         if support == ToolSupport::No {
             self.offer_tools = false;
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "This model cannot use tools. Choose another model to work with the project.",
-            ));
+            )));
         } else {
-            ui.checkbox(&mut self.offer_tools, "Offer tools")
-                .on_hover_text("Show built-in tools and choose which published tools to include. Review each call before it runs.");
+            ui.checkbox(&mut self.offer_tools, loc("Offer tools"))
+                .on_hover_text(loc("Show built-in tools and choose which published tools to include. Review each call before it runs."));
         }
         if !self.offer_tools {
             self.sharing = Sharing::default();
@@ -946,24 +949,24 @@ fn preview(ui: &mut Ui, outgoing: &Outgoing, offer: Option<&Offer>) {
                 if let Some(request) = messages.last() {
                     ui.monospace(text(request));
                 }
-                ui.label(theme::secondary("Instructions and manual sections"));
+                ui.label(theme::secondary(loc("Instructions and manual sections")));
                 if let Some(instructions) = messages.first() {
                     ui.monospace(text(instructions));
                 }
                 if let Some(Compact { plan, .. }) = &draft.compaction {
                     ui.label(theme::secondary(
-                        "This chat is too long to send whole. The model first summarizes these messages",
+                        loc("This chat is too long to send whole. The model first summarizes these messages"),
                     ));
                     if let Some((wish, earlier)) = plan.messages().split_last() {
                         list(ui, earlier);
                         ui.monospace(text(wish));
                     }
                     ui.label(theme::secondary(
-                        "The request then goes out with that summary and the messages below. Without a summary, the newest messages that fit go along.",
+                        loc("The request then goes out with that summary and the messages below. Without a summary, the newest messages that fit go along."),
                     ));
                     list(ui, plan.kept());
                 } else if messages.len() > 2 {
-                    ui.label(theme::secondary("Earlier messages in this chat"));
+                    ui.label(theme::secondary(loc("Earlier messages in this chat")));
                     list(ui, &messages[1..messages.len() - 1]);
                 }
                 if let Some(offer) = offer {
@@ -971,7 +974,7 @@ fn preview(ui: &mut Ui, outgoing: &Outgoing, offer: Option<&Offer>) {
                 }
                 if let Some(instructions) = &draft.without_tools {
                     ui.label(theme::secondary(
-                        "If the server refuses the tools, the request goes out without them and with these instructions",
+                        loc("If the server refuses the tools, the request goes out without them and with these instructions"),
                     ));
                     ui.monospace(instructions);
                 }

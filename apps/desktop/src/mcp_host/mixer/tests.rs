@@ -396,7 +396,8 @@ fn desktop_mixer_mcp_publishes_current_engine_levels_with_the_mixer_hidden() {
     app.playback.show_mixer_meters(false);
     toggle(&mut app, &ctx, "Share live track and master levels");
     app.sync_mcp_grants().unwrap();
-    assert_tools(&mut app, false, false);
+    // Shared levels read as silence until the engine has some (MixerTools.cs:37-51).
+    assert_tools(&mut app, true, false);
     wait(&mut app);
     assert_tools(&mut app, true, false);
     assert!(!http_tests::publishes(&mut app, "get_engine_info"));
@@ -437,11 +438,11 @@ fn desktop_mixer_mcp_publishes_current_engine_levels_with_the_mixer_hidden() {
         )
         .unwrap();
     app.sync_mcp_grants().unwrap();
-    assert_tools(&mut app, false, false);
+    assert_tools(&mut app, true, false);
 
     app.playback.replace_project();
     app.sync_mcp_grants().unwrap();
-    assert_tools(&mut app, false, false);
+    assert_tools(&mut app, true, false);
 }
 
 #[test]

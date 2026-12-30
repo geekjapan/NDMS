@@ -101,8 +101,9 @@ fn output_with_buffer(e: *mut NotaEngine, latency: usize, frames: u32) -> Vec<[f
         let (_, mut sources) = engine.graph_sources(&document, &overrides, &track_ids);
         graph = Some(sources.prepare(&config).unwrap().0);
     });
-    let graph = graph.unwrap();
+    let mut graph = graph.unwrap();
     assert_eq!(graph.main_latency(), latency);
+    graph.wait_for_hosted_replies(Duration::from_secs(5));
     let (mut control, mut endpoint) = ndms_realtime::connect(
         graph,
         GraphStamp {
@@ -114,9 +115,6 @@ fn output_with_buffer(e: *mut NotaEngine, latency: usize, frames: u32) -> Vec<[f
     let mut out = vec![[0.0; 2]; 512 + latency];
     for block in out.chunks_mut(frames as usize) {
         endpoint.process(block);
-        endpoint
-            .wait_for_pending_hosted_insert_wet(Instant::now() + Duration::from_secs(2))
-            .unwrap();
     }
     assert!(out[..latency].iter().all(|frame| *frame == [0.0; 2]));
     let snapshot = control.snapshot();

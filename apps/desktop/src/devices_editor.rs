@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 
 use eframe::egui::{self, Button, ComboBox, RichText, ScrollArea, Ui};
@@ -46,7 +47,10 @@ mod consort;
 mod keys;
 mod midi_panel;
 mod mosaic;
-pub(crate) use mosaic::{FileImport as MosaicFileImport, take_audition as take_mosaic_audition};
+pub(crate) use mosaic::{
+    FileImport as MosaicFileImport, open as open_sample, show_mapping as show_mosaic_mapping,
+    take_audition as take_mosaic_audition,
+};
 mod operator;
 mod pendulum;
 mod pentad;
@@ -60,6 +64,7 @@ mod physical;
 ))]
 mod plugins;
 mod racks;
+mod range_bar;
 pub(crate) use racks::take_drum_audition;
 #[cfg(test)]
 #[path = "devices_editor/replacement_tests.rs"]
@@ -1641,7 +1646,7 @@ impl DeviceEditor {
                                 }
                             }
                         }
-                        if ui.button("Remove").clicked() {
+                        if ui.button(loc("Remove")).clicked() {
                             self.remove_cards(chain, &[card], commands);
                         }
                     });
@@ -1759,7 +1764,7 @@ impl DeviceEditor {
         } = card;
         let Chain { session, track, .. } = chain;
         if size == ModularCardSize::Xs && !is_plugin(card) {
-            ui.collapsing("Parameters", |ui| {
+            ui.collapsing(loc("Parameters"), |ui| {
                 let instrument = self
                     .instrument_values
                     .as_ref()
@@ -1905,18 +1910,18 @@ impl DeviceEditor {
             ui.label(RichText::new(reason).color(WARNING).size(12.0));
             return;
         }
-        if !in_window
-            && card.stage == DeviceKind::Instrument
-            && kind(card) == Some(mosaic::KIND)
-            && mosaic::init_button(ui, chain.language)
-        {
-            commands.push(
-                mosaic::Target::Track {
-                    track: chain.track,
-                    device: card.id,
+        if !in_window && card.stage == DeviceKind::Instrument && kind(card) == Some(mosaic::KIND) {
+            let target = mosaic::Target::Track {
+                track: chain.track,
+                device: card.id,
+            };
+            ui.horizontal(|ui| {
+                if mosaic::init_button(ui, chain.language) {
+                    commands.push(target.command(ndms_session::MosaicEdit::ResetCard));
                 }
-                .command(ndms_session::MosaicEdit::ResetCard),
-            );
+                self.mosaic
+                    .sounds(ui, chain.session, target, (chain.language, true), commands);
+            });
         }
         let effect_size = if in_window && effect_panel::compact_view(card).is_some() {
             Some(false)
@@ -1935,7 +1940,7 @@ impl DeviceEditor {
                 !matches!(kind, 10 | 19 | 22 | 26 | 27 | 29) && DeviceKind::builtin_sidechain(kind)
             })
         {
-            let label = ui.label(theme::secondary("Sidechain source"));
+            let label = ui.label(theme::secondary(loc("Sidechain source")));
             let change = sidechain::effect(
                 ui,
                 chain.session,
@@ -1971,21 +1976,14 @@ impl DeviceEditor {
         }
         if card.stage == DeviceKind::Instrument && kind(card) == Some(11) {
             let label = ui.label(theme::secondary("React source"));
-            if let Some(change) = sidechain::picker(
+            commands.extend(sidechain::instrument(
                 ui,
                 chain.session,
                 chain.track,
-                sidechain::Route::track(card.value),
+                card.id,
+                card.value,
                 (label.id, "No source"),
-                true,
-                false,
-            ) {
-                commands.push(Command::SetInstrumentSidechain {
-                    device: card.id,
-                    source: change.source,
-                    part: change.part,
-                });
-            }
+            ));
         }
 
         let instrument = self
@@ -2304,7 +2302,7 @@ impl DeviceEditor {
                             .automation
                             .show(ui, card, chain, &params, eligible, commands),
                         Err(error) => {
-                            ui.collapsing("Automation", |ui| {
+                            ui.collapsing(crate::settings::loc("Automation"), |ui| {
                                 ui.label(RichText::new(error).color(WARNING).size(12.0));
                             });
                         }
@@ -3780,5 +3778,53 @@ mod tests {
             [Command::SetDeviceBypass { device: edited, bypassed: false }] if *edited == device
         ));
         assert!(editor.poll_plugin(&ctx, Some(&session)).is_none());
+    }
+
+    /// The chain is a vertical list here, so the wheel moves it up and down.
+    #[test]
+    fn f2154_the_wheel_scrolls_the_device_chain() {
+        let ctx = test_context();
+        let mut editor = DeviceEditor::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let create = Command::CreateTrack {
+            kind: TrackKind::Audio,
+            name: "Long chain".into(),
+        };
+        session.apply(session.stamp(), &[create]).unwrap();
+        let track = session.track_id(0).unwrap();
+        for index in 0..12 {
+            let insert = Command::InsertDevice {
+                track,
+                kind: DeviceKind::Audio,
+                builtin_kind: 4,
+                index,
+            };
+            session.apply(session.stamp(), &[insert]).unwrap();
+        }
+        let titles = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Utility" => Some(text.pos.y),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let before = titles(&shapes);
+        let over = text_position(&shapes, "Utility");
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -40.0),
+            modifiers: Modifiers::NONE,
+        };
+        let events = vec![Event::PointerMoved(over), wheel];
+        let (_, edits) = frame_with_events(&ctx, &mut editor, &session, track, events);
+        assert!(edits.is_empty());
+        for _ in 0..12 {
+            frame(&ctx, &mut editor, &session, track, None);
+        }
+        let after = titles(&frame(&ctx, &mut editor, &session, track, None).0);
+        assert!(after[0] < before[0] - 20.0, "{before:?} {after:?}");
     }
 }

@@ -4,6 +4,7 @@
 mod generate;
 pub(super) mod note_actions;
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{PointerButton, Response};
@@ -280,7 +281,7 @@ impl Tools {
                 self.secondary = tool;
             }
         }
-        ui.menu_button("Tool options", |ui| {
+        ui.menu_button(loc("Tool options"), |ui| {
             let tool = if using_secondary {
                 self.secondary
             } else {
@@ -288,13 +289,13 @@ impl Tools {
             };
             match tool {
                 Tool::Select => {
-                    ui.selectable_value(&mut self.lasso, false, "Marquee");
-                    ui.selectable_value(&mut self.lasso, true, "Lasso");
+                    ui.selectable_value(&mut self.lasso, false, loc("Marquee"));
+                    ui.selectable_value(&mut self.lasso, true, loc("Lasso"));
                 }
                 Tool::Draw => {
                     step_menu(ui, "Draw length", &mut self.draw_step, true);
                     velocity(ui, &mut self.draw_velocity);
-                    ui.label("Chord");
+                    ui.label(loc("Chord"));
                     ui.horizontal_wrapped(|ui| {
                         for (index, (name, _)) in CHORDS.iter().enumerate() {
                             ui.selectable_value(&mut self.chord, index, *name);
@@ -321,16 +322,16 @@ impl Tools {
                     self.line_step = step.unwrap_or(self.line_step);
                 }
                 Tool::Split => {
-                    ui.selectable_value(&mut self.split_pointer, false, "Cut at grid");
-                    ui.selectable_value(&mut self.split_pointer, true, "Cut at pointer");
-                    ui.checkbox(&mut self.split_all, "Every note under the cut");
+                    ui.selectable_value(&mut self.split_pointer, false, loc("Cut at grid"));
+                    ui.selectable_value(&mut self.split_pointer, true, loc("Cut at pointer"));
+                    ui.checkbox(&mut self.split_all, loc("Every note under the cut"));
                 }
                 Tool::Erase | Tool::Mute => {
-                    ui.label("Click or drag across notes.");
+                    ui.label(loc("Click or drag across notes."));
                 }
             }
             if matches!(tool, Tool::Draw | Tool::Paint | Tool::Line) {
-                ui.checkbox(&mut self.keep_scale, "Keep drawn notes in the scale");
+                ui.checkbox(&mut self.keep_scale, loc("Keep drawn notes in the scale"));
             }
         });
     }
@@ -901,7 +902,7 @@ fn step_menu(ui: &mut Ui, label: &str, step: &mut Option<f64>, grid: bool) {
     ui.label(label);
     ui.horizontal_wrapped(|ui| {
         if grid {
-            ui.selectable_value(step, None, "Grid");
+            ui.selectable_value(step, None, loc("Grid"));
         }
         for (beats, name) in STEPS {
             ui.selectable_value(step, Some(beats), name);
@@ -910,7 +911,7 @@ fn step_menu(ui: &mut Ui, label: &str, step: &mut Option<f64>, grid: bool) {
 }
 
 fn velocity(ui: &mut Ui, velocity: &mut u8) {
-    let label = ui.label("Velocity");
+    let label = ui.label(loc("Velocity"));
     ui.add(DragValue::new(velocity).range(1..=127))
         .labelled_by(label.id);
 }

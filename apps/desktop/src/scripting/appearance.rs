@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
@@ -56,11 +57,11 @@ pub(super) struct Access {
 
 impl Access {
     pub(super) fn controls(&mut self, ui: &mut Ui) {
-        ui.collapsing("Appearance permissions", |ui| {
-            ui.label(
+        ui.collapsing(loc("Appearance permissions"), |ui| {
+            ui.label(loc(
                 "Review one request per Run. Scripts receive null. Confirmed results appear here.",
-            );
-            ui.label("Closing the panel ends access and temporary try-ons.");
+            ));
+            ui.label(loc("Closing the panel ends access and temporary try-ons."));
             let changes = ui
                 .checkbox(&mut self.changes, "Allow look and theme changes")
                 .changed();

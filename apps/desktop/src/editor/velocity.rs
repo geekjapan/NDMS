@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -140,7 +141,7 @@ impl Editor {
             && self.selected_notes.contains(&id)
         {
             response.context_menu(|ui| {
-                if ui.button("Reset velocity").clicked() {
+                if ui.button(loc("Reset velocity")).clicked() {
                     reset(self, id, out);
                     ui.close();
                 }

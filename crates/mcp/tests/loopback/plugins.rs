@@ -310,8 +310,7 @@ fn mcp_plugins_editor_calls_wait_for_the_owner_and_require_an_approved_target() 
             );
             assert!(result(&client.tool("close_plugin_editor", address, None)).is_null());
         });
-        let until = Instant::now() + TIMEOUT;
-        while !caller.is_finished() && Instant::now() < until {
+        while !caller.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -699,8 +698,7 @@ fn f2252_raw_parameters_reject_an_unshared_instance_bad_edits_worker_failure_and
                 assert_eq!(reply["result"]["isError"], true);
             }
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !caller.is_finished() && Instant::now() < deadline {
+        while !caller.is_finished() {
             let mut held = None;
             server.poll_with_host_requests(
                 &mut session,

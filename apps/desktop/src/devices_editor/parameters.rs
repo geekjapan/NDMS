@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::borrow::Cow;
 
 use eframe::egui::{self, ComboBox, DragValue, ScrollArea, Ui};
@@ -923,7 +924,7 @@ impl AutomationEditor {
             return;
         };
         let lanes = &chain.node["automation"];
-        ui.collapsing("Automation", |ui| {
+        ui.collapsing(crate::settings::loc("Automation"), |ui| {
             let selected = self
                 .selection
                 .filter(|(device, _)| *device == card.id)
@@ -1018,7 +1019,7 @@ impl AutomationEditor {
             }
 
             ui.horizontal_wrapped(|ui| {
-                let label = ui.label("Beat");
+                let label = ui.label(loc("Beat"));
                 ui.add(
                     DragValue::new(&mut self.beat)
                         .range(0.0..=f64::MAX)
@@ -1027,7 +1028,7 @@ impl AutomationEditor {
                 .labelled_by(label.id);
             });
             ui.horizontal_wrapped(|ui| {
-                let label = ui.label("Value");
+                let label = ui.label(loc("Value"));
                 ui.add(
                     DragValue::new(&mut self.value)
                         .range(parameter.low..=parameter.high)
@@ -1037,7 +1038,7 @@ impl AutomationEditor {
                 .labelled_by(label.id);
             });
             ui.horizontal_wrapped(|ui| {
-                let label = ui.label("Curve");
+                let label = ui.label(loc("Curve"));
                 ui.add(
                     DragValue::new(&mut self.curve)
                         .range(-1.0..=1.0)

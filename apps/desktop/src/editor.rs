@@ -646,7 +646,9 @@ impl Editor {
         let mut displayed_track = None;
         let content = |ui: &mut Ui| {
             ui.horizontal(|ui| {
-                dock = ui.button("Dock clip editor").clicked();
+                dock = ui
+                    .button(crate::settings::loc("Dock clip editor"))
+                    .clicked();
                 let visible = *devices.shown;
                 let toggle = ui.add_enabled(
                     devices.can_toggle && !dock,
@@ -702,7 +704,7 @@ impl Editor {
                     self.cancel_gestures();
                     self.grid_scale = None;
                     self.audio_tools.context = None;
-                    clip_ui.label(secondary("Select a Session clip."));
+                    clip_ui.label(secondary(crate::settings::loc("Select a Session clip.")));
                     (Vec::new(), None)
                 }
             };
@@ -730,7 +732,7 @@ impl Editor {
             self.publish_shape_preview(ui.ctx());
         };
         if class == egui::ViewportClass::Embedded {
-            egui::Window::new("Clip editor")
+            egui::Window::new(crate::settings::loc("Clip editor"))
                 .id(egui::Id::new("detached-clip-editor"))
                 .open(&mut open)
                 .default_size(vec2(900.0, 620.0))
@@ -860,7 +862,9 @@ impl Editor {
             self.pattern.cancel();
             self.cancel_gestures();
             self.note_copy = None;
-            ui.label(secondary("Select a clip in the arrangement."));
+            ui.label(secondary(crate::settings::loc(
+                "Select a clip in the arrangement.",
+            )));
             return (self.settle_note_placement(session.stamp()), None);
         };
         let midi = matches!(target.clip.content, ClipContent::Midi(_));
@@ -1036,12 +1040,24 @@ impl Editor {
                 }
                 if midi {
                     if self.floating || !self.dock_tabs {
-                        ui.selectable_value(&mut page, Page::Pattern, "Pattern");
+                        ui.selectable_value(
+                            &mut page,
+                            Page::Pattern,
+                            crate::settings::loc("Pattern"),
+                        );
                     }
-                    ui.selectable_value(&mut page, Page::Expression, "MPE & CC");
+                    ui.selectable_value(
+                        &mut page,
+                        Page::Expression,
+                        crate::settings::loc("MPE & CC"),
+                    );
                 }
                 if !session_slot {
-                    ui.selectable_value(&mut page, Page::Automation, "Automation");
+                    ui.selectable_value(
+                        &mut page,
+                        Page::Automation,
+                        crate::settings::loc("Automation"),
+                    );
                 } else if page == Page::Automation {
                     page = Page::Clip;
                 }
@@ -1051,7 +1067,7 @@ impl Editor {
                     && self.page == Page::Clip
                     && ui
                         .toggle_value(&mut lanes_shown, "Lanes")
-                        .on_hover_text("Show or hide the controller lanes")
+                        .on_hover_text(crate::settings::loc("Show or hide the controller lanes"))
                         .changed()
                 {
                     self.controller_lanes.collapsed = !lanes_shown;
@@ -1063,7 +1079,9 @@ impl Editor {
                     && lanes_shown
                     && ui
                         .toggle_value(&mut self.lanes.roll_expression, "MPE")
-                        .on_hover_text("Edit expression for one or more notes below the piano roll")
+                        .on_hover_text(crate::settings::loc(
+                            "Edit expression for one or more notes below the piano roll",
+                        ))
                         .changed()
                 {
                     self.lanes.cancel_gestures();
@@ -1079,7 +1097,9 @@ impl Editor {
                             &mut panel.shown,
                             if compact_header { "◫" } else { "Side panel" },
                         )
-                        .on_hover_text("Show or hide the clip editor side panel");
+                        .on_hover_text(crate::settings::loc(
+                            "Show or hide the clip editor side panel",
+                        ));
                     response.widget_info(|| {
                         WidgetInfo::selected(
                             WidgetType::SelectableLabel,
@@ -1094,7 +1114,10 @@ impl Editor {
                     let panel = &mut self.clip_panel.midi;
                     let showing = panel.shown && panel.picked == Section::Generate;
                     if ui
-                        .add_enabled(enabled, egui::Button::selectable(showing, "Generate"))
+                        .add_enabled(
+                            enabled,
+                            egui::Button::selectable(showing, crate::settings::loc("Generate")),
+                        )
                         .clicked()
                     {
                         panel.shown = true;
@@ -1109,7 +1132,9 @@ impl Editor {
                     && !self.floating
                     && ui
                         .button("Float")
-                        .on_hover_text("Open clip editor in a separate window")
+                        .on_hover_text(crate::settings::loc(
+                            "Open clip editor in a separate window",
+                        ))
                         .clicked()
                 {
                     self.floating = true;
@@ -1359,7 +1384,7 @@ impl Editor {
         // The velocity lane alone leaves room for the tools.
         let compact_tools = short && show_lanes && (show_mpe || self.controller_lanes.has_lanes());
         let mut toolbar = |ui: &mut Ui, editor: &mut Self, out: &mut Vec<Command>| {
-            if ui.button("Octave −").clicked() {
+            if ui.button(crate::settings::loc("Octave −")).clicked() {
                 editor.high = editor.high.saturating_sub(12);
             }
             if ui.button("Octave +").clicked() {
@@ -1380,32 +1405,37 @@ impl Editor {
             );
             ui.add_enabled_ui(!editor.dragging_notes(), |ui| {
                 editor.scale.controls(ui);
-                ui.toggle_value(&mut requested_fold, "Fold").on_hover_text(
-                    "Show scale pitches or drum pads and keep every pitch used in the clip",
-                );
+                ui.toggle_value(&mut requested_fold, crate::settings::loc("Fold"))
+                    .on_hover_text(crate::settings::loc(
+                        "Show scale pitches or drum pads and keep every pitch used in the clip",
+                    ));
             });
-            ui.toggle_value(&mut editor.clip_panel.hear, "Hear")
-                .on_hover_text("Audition notes while editing");
+            ui.toggle_value(&mut editor.clip_panel.hear, crate::settings::loc("Hear"))
+                .on_hover_text(crate::settings::loc("Audition notes while editing"));
             fit_notes |= ui
                 .button("Fit")
-                .on_hover_text("Fit rows to notes (Shift+F)")
+                .on_hover_text(crate::settings::loc("Fit rows to notes (Shift+F)"))
                 .clicked();
             if ui
                 .button("−")
-                .on_hover_text("Zoom out piano roll")
+                .on_hover_text(crate::settings::loc("Zoom out piano roll"))
                 .clicked()
             {
                 editor.zoom *= 0.7;
                 zoomed = true;
             }
-            if ui.button("+").on_hover_text("Zoom in piano roll").clicked() {
+            if ui
+                .button("+")
+                .on_hover_text(crate::settings::loc("Zoom in piano roll"))
+                .clicked()
+            {
                 editor.zoom *= 1.45;
                 zoomed = true;
             }
             add_note = ui
                 .add_enabled(
                     !editor.tools.generate.active(),
-                    egui::Button::new("Add note"),
+                    egui::Button::new(crate::settings::loc("Add note")),
                 )
                 .clicked();
             duplicate = ui
@@ -1413,21 +1443,25 @@ impl Editor {
                     !editor.selected_notes.is_empty()
                         && !editor.dragging_notes()
                         && !editor.tools.generate.active(),
-                    egui::Button::new("Duplicate notes"),
+                    egui::Button::new(crate::settings::loc("Duplicate notes")),
                 )
-                .on_hover_text("Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)")
+                .on_hover_text(crate::settings::loc(
+                    "Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)",
+                ))
                 .clicked();
             if !editor.clip_panel.midi.shown {
                 editor.quantize_menu(ui, clips);
                 if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
-                    ui.menu_button("Display", |ui| {
+                    ui.menu_button(crate::settings::loc("Display"), |ui| {
                         ui.checkbox(
                             &mut editor.clip_panel.articulation_colours,
-                            "Colour by articulation",
+                            crate::settings::loc("Colour by articulation"),
                         );
                     });
                 }
-                ui.menu_button("Clip", |ui| editor.midi_properties(ui, target, out, false));
+                ui.menu_button(crate::settings::loc("Clip"), |ui| {
+                    editor.midi_properties(ui, target, out, false)
+                });
             }
         };
         let palette = |ui: &mut Ui, editor: &mut Self| {
@@ -1437,12 +1471,14 @@ impl Editor {
         };
         if compact_tools {
             ui.horizontal(|ui| {
-                ui.menu_button("Piano roll tools", |ui| {
+                ui.menu_button(crate::settings::loc("Piano roll tools"), |ui| {
                     ui.horizontal_wrapped(|ui| toolbar(ui, self, out));
                     palette(ui, self);
                 });
                 if !self.selected_notes.is_empty() {
-                    ui.menu_button("Note properties", |ui| self.note_properties(ui, clips, out));
+                    ui.menu_button(crate::settings::loc("Note properties"), |ui| {
+                        self.note_properties(ui, clips, out)
+                    });
                 }
             });
         } else {
@@ -1494,7 +1530,9 @@ impl Editor {
         );
         let pad_rows = pads.as_ref().filter(|pads| !pads.is_empty());
         if folded && !pitches.compact {
-            ui.label(secondary("Fold is on. All pitch rows are visible."));
+            ui.label(secondary(crate::settings::loc(
+                "Fold is on. All pitch rows are visible.",
+            )));
         }
         let insertion = self.note.map_or_else(
             || pitches.pitch(pitches.near(self.high.saturating_sub(4))),
@@ -3060,8 +3098,8 @@ impl Editor {
                 Section::Clip => {
                     self.midi_properties(ui, target, out, true);
                     if ClipSet::can_expand(&clips.clips) {
-                        ui.checkbox(&mut self.clip_panel.expand_notes, "Auto expand")
-                        .on_hover_text("Grow MIDI clips when notes are drawn, moved, copied or stretched past an edge");
+                        ui.checkbox(&mut self.clip_panel.expand_notes, crate::settings::loc("Auto expand"))
+                        .on_hover_text(crate::settings::loc("Grow MIDI clips when notes are drawn, moved, copied or stretched past an edge"));
                     }
                 }
                 Section::Notes => {
@@ -3069,12 +3107,17 @@ impl Editor {
                     if !self.selected_notes.is_empty() {
                         side_panel::more(ui, 6.0, |ui| self.note_properties(ui, clips, out));
                     } else {
-                        ui.label(secondary("Select a note to edit its properties."));
+                        ui.label(secondary(crate::settings::loc(
+                            "Select a note to edit its properties.",
+                        )));
                     }
                 }
                 Section::Scale => {
                     ui.horizontal_wrapped(|ui| self.scale.controls(ui));
-                    ui.checkbox(&mut self.tools.keep_scale, "Keep drawn notes in the scale");
+                    ui.checkbox(
+                        &mut self.tools.keep_scale,
+                        crate::settings::loc("Keep drawn notes in the scale"),
+                    );
                     let remove = || {
                         ClipSet::unique_notes(
                             clips
@@ -3088,7 +3131,7 @@ impl Editor {
                     if ui
                         .add_enabled(
                             self.scale.enabled && remove().next().is_some(),
-                            egui::Button::new("Remove out of scale"),
+                            egui::Button::new(crate::settings::loc("Remove out of scale")),
                         )
                         .clicked()
                     {
@@ -3111,7 +3154,10 @@ impl Editor {
                     }
                 }
                 Section::Display => {
-                    ui.checkbox(&mut self.label_all_notes, "Label all notes");
+                    ui.checkbox(
+                        &mut self.label_all_notes,
+                        crate::settings::loc("Label all notes"),
+                    );
                     let speed = &mut self.clip_panel.wheel_quarters;
                     if ui
                         .add(
@@ -3125,7 +3171,7 @@ impl Editor {
                                     }
                                 }),
                         )
-                        .on_hover_text("Note velocity steps per wheel notch")
+                        .on_hover_text(crate::settings::loc("Note velocity steps per wheel notch"))
                         .changed()
                     {
                         self.velocity_wheel = None;
@@ -3133,7 +3179,7 @@ impl Editor {
                     if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
                         ui.checkbox(
                             &mut self.clip_panel.articulation_colours,
-                            "Colour by articulation",
+                            crate::settings::loc("Colour by articulation"),
                         );
                     }
                 }
@@ -3170,7 +3216,10 @@ impl Editor {
         }
         let region = midi_loop(target.data);
         let mut enabled = region.is_some();
-        if ui.checkbox(&mut enabled, "Loop source").changed() {
+        if ui
+            .checkbox(&mut enabled, crate::settings::loc("Loop source"))
+            .changed()
+        {
             let region = enabled.then_some(ClipLoop {
                 begin: 0.0,
                 end: length,
@@ -3246,8 +3295,8 @@ impl Editor {
                     linked: true,
                 });
             }
-            let make_unique =
-                target.data["clipSourceId"].is_number() && ui.button("Make unique").clicked();
+            let make_unique = target.data["clipSourceId"].is_number()
+                && ui.button(crate::settings::loc("Make unique")).clicked();
             if make_unique {
                 out.push(Command::MakeClipUnique { clip });
             }
@@ -3347,8 +3396,12 @@ impl Editor {
                 if let Some(gain) = numeric_edit(ui, "Gain", *gain, 0.0..=8.0, 0.01) {
                     out.push(Command::SetClipGain { clip, gain });
                 }
+                clip_pitch(ui, clip, number(&target.data["pitchSemitones"], 0.0), out);
                 let mut reversed = *reverse;
-                if ui.checkbox(&mut reversed, "Reverse").changed() {
+                if ui
+                    .checkbox(&mut reversed, crate::settings::loc("Reverse"))
+                    .changed()
+                {
                     out.push(Command::SetClipReversed { clip, reversed });
                 }
             });
@@ -3356,7 +3409,10 @@ impl Editor {
         let mut clip_controls = |ui: &mut Ui, out: &mut Vec<Command>, in_panel| {
             if target.session_slot.is_none() {
                 let mut active = target.clip.active;
-                if ui.checkbox(&mut active, "Active").changed() {
+                if ui
+                    .checkbox(&mut active, crate::settings::loc("Active"))
+                    .changed()
+                {
                     out.push(Command::SetClipActive { clip, active });
                 }
                 take_control(ui, target, out);
@@ -3368,8 +3424,10 @@ impl Editor {
                 if target.session_slot.is_none()
                     && audio_split_supported(target.data)
                     && ui
-                        .add_enabled(can_split, egui::Button::new("Split"))
-                        .on_hover_text("Split at the marked waveform position or playhead")
+                        .add_enabled(can_split, egui::Button::new(crate::settings::loc("Split")))
+                        .on_hover_text(crate::settings::loc(
+                            "Split at the marked waveform position or playhead",
+                        ))
                         .clicked()
                 {
                     out.push(Command::SplitAudioClip { clip, split_frame });
@@ -3429,7 +3487,9 @@ impl Editor {
                                 out,
                             );
                         } else {
-                            ui.label(secondary("Source audio required for warp."));
+                            ui.label(secondary(crate::settings::loc(
+                                "Source audio required for warp.",
+                            )));
                         }
                     }
                     Section::Adsr => {
@@ -3496,9 +3556,12 @@ impl Editor {
         let Some(wave) = wave else {
             self.audio_tools.cancel();
             if wave_result.is_some() {
-                ui.colored_label(themed(DANGER), "Source audio is missing or unreadable.");
+                ui.colored_label(
+                    themed(DANGER),
+                    crate::settings::loc("Source audio is missing or unreadable."),
+                );
             } else {
-                ui.label(secondary("Reading source audio…"));
+                ui.label(secondary(crate::settings::loc("Reading source audio…")));
             }
             return;
         };
@@ -3506,7 +3569,7 @@ impl Editor {
             self.audio_tools.cancel();
             ui.colored_label(
                 themed(DANGER),
-                "No audio frames in the selected source range.",
+                crate::settings::loc("No audio frames in the selected source range."),
             );
             return;
         }
@@ -3847,9 +3910,9 @@ fn audio_trim(
     out: &mut Vec<Command>,
 ) {
     if !source_editable(target.data) {
-        ui.label(secondary(
+        ui.label(secondary(crate::settings::loc(
             "This clip plays a part of an older warp or loop.",
-        ));
+        )));
     } else {
         ui.horizontal_wrapped(|ui| {
             let frames = wave.frames as f64;
@@ -3897,7 +3960,7 @@ fn adsr_control(
         side_panel::more(ui, 7.0, body);
         true
     } else {
-        egui::CollapsingHeader::new("ADSR")
+        egui::CollapsingHeader::new(crate::settings::loc("ADSR"))
             .show(ui, body)
             .body_returned
             .is_some()
@@ -3989,9 +4052,9 @@ fn take_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
             );
         }
     }
-    chooser
-        .response
-        .on_hover_text("Use Up and Down to select a take, or Enter to open the list.");
+    chooser.response.on_hover_text(crate::settings::loc(
+        "Use Up and Down to select a take, or Enter to open the list.",
+    ));
     if let Some(index) = requested.filter(|&index| index != current) {
         out.push(Command::SelectAudioTake {
             track: target.track.id,
@@ -4362,6 +4425,33 @@ fn number(value: &Value, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
+/// Whole steps around the clip's rounded pitch (AudioClipEditorView.cs:381, 766).
+fn clip_pitch(ui: &mut Ui, clip: ClipId, semitones: f64, out: &mut Vec<Command>) {
+    let pitch = semitones.round();
+    ui.horizontal(|ui| {
+        ui.label(secondary("Pitch"));
+        for (glyph, name, step) in [("−", "Lower pitch", -1.), ("+", "Raise pitch", 1.)] {
+            let next = (pitch + step).clamp(-48., 48.);
+            let response = ui
+                .add_enabled(next != pitch, egui::Button::new(glyph))
+                .on_hover_text(name);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), name)
+            });
+            if response.clicked() {
+                out.push(Command::SetClipPitch {
+                    clip,
+                    semitones: next,
+                });
+            }
+            if step < 0. {
+                let sign = if pitch > 0. { "+" } else { "" };
+                ui.label(format!("{sign}{pitch} st").replace('-', "−"));
+            }
+        }
+    });
+}
+
 fn numeric_edit(
     ui: &mut Ui,
     name: &str,
@@ -4396,7 +4486,9 @@ fn live_numeric_edit(
                 .update_while_editing(false),
         )
         .labelled_by(label.id)
-        .on_hover_text("Drag to adjust, or press Enter to confirm an entered value");
+        .on_hover_text(crate::settings::loc(
+            "Drag to adjust, or press Enter to confirm an entered value",
+        ));
     if response.dragged() {
         ui.data_mut(|data| data.insert_temp(draft_id, (current, value)));
         return (None, response);
@@ -6160,7 +6252,8 @@ mod performance {
             .collect();
         assert_eq!(painted.len(), NOTES);
         let chosen = painted[NOTES / 2];
-        let anchor = pos2(chosen.left() + 0.35, chosen.center().y);
+        // The outer thirds of a narrow note resize it.
+        let anchor = chosen.center();
         let moved = anchor + vec2(36.0, -PITCH_ROW);
         let button = |pos, pressed| Event::PointerButton {
             pos,

@@ -3,6 +3,7 @@
 mod managed;
 use super::{Preferences, Translation};
 use crate::Action;
+use crate::settings::loc;
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{Context, Ui};
 pub(crate) use managed::Ready;
@@ -314,7 +315,7 @@ impl Updates {
                 }));
                 let hash = ui.add(
                     eframe::egui::TextEdit::singleline(&mut self.approval)
-                        .hint_text("SHA-256")
+                        .hint_text(loc("SHA-256"))
                         .char_limit(64)
                         .desired_width(ui.available_width()),
                 );
@@ -322,7 +323,7 @@ impl Updates {
                     eframe::egui::WidgetInfo::labeled(
                         eframe::egui::WidgetType::TextEdit,
                         true,
-                        "SHA-256",
+                        loc("SHA-256"),
                     )
                 });
                 let approved = asset.approved(&self.approval);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Controller lane layout adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 
 use eframe::egui::{
@@ -206,7 +207,7 @@ impl Lanes {
         let grip = ui.interact(area, id, Sense::click_and_drag());
         grip.widget_info(|| {
             if folded {
-                WidgetInfo::labeled(WidgetType::Button, true, "Expand controller lanes")
+                WidgetInfo::labeled(WidgetType::Button, true, loc("Expand controller lanes"))
             } else {
                 WidgetInfo::labeled(WidgetType::Other, true, "Resize Velocity")
             }
@@ -220,9 +221,11 @@ impl Lanes {
                 numeric(9.0),
                 crate::theme::color(SUBTLE),
             );
-            grip.on_hover_text("Expand controller lanes")
+            grip.on_hover_text(loc("Expand controller lanes"))
         } else {
-            grip.on_hover_text("Drag to resize. Up and Down resize the focused divider.")
+            grip.on_hover_text(loc(
+                "Drag to resize. Up and Down resize the focused divider.",
+            ))
         };
         ui.painter().hline(
             area.x_range(),
@@ -279,9 +282,9 @@ impl Lanes {
             add = ui
                 .add_enabled(
                     preferences.controllers.len() < MAX_LANES,
-                    Button::new("+ lane"),
+                    Button::new(loc("+ lane")),
                 )
-                .on_hover_text("Add controller lane")
+                .on_hover_text(loc("Add controller lane"))
                 .clicked();
         });
         if controls.tool == crate::editor::tools::Tool::Line {
@@ -331,7 +334,7 @@ impl Lanes {
                             .ui(ui, |ui| chosen = picker(ui, &existing));
                             let hide = ui
                                 .small_button("×")
-                                .on_hover_text("Hide lane and keep its data");
+                                .on_hover_text(loc("Hide lane and keep its data"));
                             hide.widget_info(|| {
                                 WidgetInfo::labeled(
                                     WidgetType::Button,
@@ -423,7 +426,9 @@ impl Lanes {
         });
         let grip = grip
             .on_hover_and_drag_cursor(CursorIcon::ResizeVertical)
-            .on_hover_text("Drag to resize. Up and Down resize the focused divider.");
+            .on_hover_text(loc(
+                "Drag to resize. Up and Down resize the focused divider.",
+            ));
         ui.painter().hline(
             area.x_range(),
             area.center().y,
@@ -561,7 +566,7 @@ fn picker(ui: &mut Ui, existing: &[u16]) -> Option<u16> {
         item(ui, cc, &label(cc));
     }
     ui.separator();
-    ui.menu_button("Other CC", |ui| {
+    ui.menu_button(loc("Other CC"), |ui| {
         for group in (0..128).step_by(16) {
             let ids: Vec<u16> = (group..group + 16).filter(|cc| valid(*cc)).collect();
             let (Some(first), Some(last)) = (ids.first(), ids.last()) else {

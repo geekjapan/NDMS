@@ -2,6 +2,7 @@
 // Adapted from Nota ForgeViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::sync::Arc;
 
 use eframe::egui::{self, Align2, FontId, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
@@ -203,7 +204,7 @@ impl View {
     fn chain_button(&mut self, ui: &mut Ui, panel: &Panel<'_>) {
         if choice(panel.value(ROUTING), 3) < 2
             && ui
-                .horizontal(|ui| ui.selectable_label(self.chain, "Chain").clicked())
+                .horizontal(|ui| ui.selectable_label(self.chain, loc("Chain")).clicked())
                 .inner
         {
             self.chain = true;
@@ -344,7 +345,7 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>, view: usize, height: f32) {
         );
         ui.label(format!("Amount +{:.1} dB", amount * 30.0));
         if bypassed {
-            ui.label("Bypassed");
+            ui.label(loc("Bypassed"));
         }
         harmonics(ui, scope, view);
     } else {

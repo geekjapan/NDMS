@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // SamplerSlicePanel.cs and SamplerSliceGrid.cs at ea4778c2.
 
+use crate::settings::loc;
 use std::sync::{Arc, Weak, mpsc};
 
 use eframe::egui::{self, ComboBox, DragValue, Ui};
@@ -317,7 +318,10 @@ impl Settings {
         }
         ui.horizontal_wrapped(|ui| {
             regenerate |= ui
-                .add_enabled(self.method != Method::Manual, egui::Button::new("Generate"))
+                .add_enabled(
+                    self.method != Method::Manual,
+                    egui::Button::new(loc("Generate")),
+                )
                 .on_hover_text("Rebuild generated cuts and keep manual cuts.")
                 .clicked();
             if ui.button("Clear cuts").clicked() {
@@ -428,7 +432,10 @@ pub(super) fn show(
             ][playback];
         }
     }
-    let mut request = ui.button("Detect BPM").clicked().then_some(Request::Tempo);
+    let mut request = ui
+        .button(loc("Detect BPM"))
+        .clicked()
+        .then_some(Request::Tempo);
     if old_bpm == 0. {
         if ui
             .button("Set 120 BPM")
@@ -477,7 +484,7 @@ pub(super) fn show(
         settings.message = "";
     }
     let was_sliced = program.sliced;
-    let toggled = ui.checkbox(&mut program.sliced, "Slice").changed();
+    let toggled = ui.checkbox(&mut program.sliced, loc("Slice")).changed();
     if program.sliced {
         let enabled = toggled && (program.cuts().is_empty() || sample.window.reslice_on_enable);
         let selected = settings.method_controls(ui, program);
@@ -494,7 +501,7 @@ pub(super) fn show(
         }
     }
     if sample.pending.is_some() {
-        ui.small("Analyzing…");
+        ui.small(loc("Analyzing…"));
     } else if !settings.message.is_empty() {
         ui.small(settings.message);
     }

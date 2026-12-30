@@ -13,7 +13,7 @@ use crate::local_catalog::LocalCatalogs;
 
 use super::{arrangement::hardware_pick, launcher::scene_count, track_at};
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeterLevels {
     pub peak_l: f32,
@@ -38,6 +38,15 @@ pub struct MeterView {
 }
 
 impl MeterView {
+    /// The levels of a project that is not playing through an output.
+    pub fn silent(stamp: Stamp) -> Self {
+        Self {
+            stamp,
+            master: MeterLevels::default(),
+            tracks: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn validate(&self) -> io::Result<()> {
         validate(
             self.tracks.len() <= 4096
@@ -134,9 +143,58 @@ fn validate(valid: bool) -> io::Result<()> {
 }
 
 // Check the publication again on the owner thread. An input can disappear after tools/list.
+// Only listening to a device input needs that input. Another track's output is in the project.
 pub(crate) fn can_monitor(
     session: &ProjectSession,
     args: &Value,
+    catalogs: &LocalCatalogs,
+) -> bool {
+    let Ok((id, track)) = track_at(session, args) else {
+        return true;
+    };
+    let audio = track["type"].is_null() || track["type"] == 0;
+    if audio && (args["on"] == false || monitors_track(session, id, track)) {
+        return true;
+    }
+    hears_shared_input(session, track, hardware_pick(track), catalogs)
+}
+
+/// A track or return whose output this track records. The master would feed back into itself,
+/// so neither app plays it.
+fn monitors_track(session: &ProjectSession, id: TrackId, track: &Value) -> bool {
+    track["recordInput"]
+        .as_u64()
+        .and_then(|source| usize::try_from(source.checked_sub(2)?).ok())
+        .and_then(|index| session.track_id(index))
+        .is_some_and(|source| source != id)
+}
+
+/// Whether this edit moves a monitoring track from the project's own audio to a device input
+/// that MCP may not listen to. Nobody approved that input when the monitor went on.
+pub(crate) fn opens_private_input(
+    name: &str,
+    session: &ProjectSession,
+    args: &Value,
+    catalogs: &LocalCatalogs,
+) -> bool {
+    if name != "set_record_input" || args["source"] != 0 {
+        return false;
+    }
+    let Ok((_, track)) = track_at(session, args) else {
+        return false;
+    };
+    let mut hardware = track.clone();
+    hardware["recordInput"] = json!(0);
+    track["monitor"] == true
+        && track["recordInput"].as_i64().unwrap_or(0) != 0
+        && !(catalogs.monitor_control
+            && hears_shared_input(session, &hardware, hardware_pick(track), catalogs))
+}
+
+fn hears_shared_input(
+    session: &ProjectSession,
+    track: &Value,
+    (first, width): (u16, u8),
     catalogs: &LocalCatalogs,
 ) -> bool {
     let Some(view) = catalogs
@@ -146,10 +204,6 @@ pub(crate) fn can_monitor(
     else {
         return false;
     };
-    let Ok((_, track)) = track_at(session, args) else {
-        return false;
-    };
-    let (first, width) = hardware_pick(track);
     (track["type"].is_null() || track["type"] == 0)
         && (track["recordInput"].is_null() || track["recordInput"] == 0)
         && (track["inputFirst"].is_null() || track["inputFirst"] == first)
@@ -166,20 +220,18 @@ pub(crate) fn query(
     let stamp = session.stamp();
     match name {
         "get_track_meter" | "get_master_meter" => {
+            // An edit leaves the levels running. Another project's levels are not this one's.
             let view = catalogs
                 .meters
                 .as_ref()
-                .filter(|view| view.stamp == stamp)
+                .filter(|view| view.stamp.generation == stamp.generation)
                 .ok_or("No current approved mixer meters")?;
             if name == "get_master_meter" {
                 return Ok(json!(view.master));
             }
-            let (track, _) = track_at(session, args)?;
-            let meter = view
-                .tracks
-                .get(&track)
-                .ok_or("No live meter for this track")?;
-            Ok(json!(meter))
+            let track = super::track_id(args)?;
+            let meter = view.tracks.get(&track).copied();
+            Ok(json!(meter.unwrap_or_default()))
         }
         "list_audio_inputs" | "get_track_input" => {
             let view = catalogs
@@ -190,8 +242,11 @@ pub(crate) fn query(
             if name == "list_audio_inputs" {
                 return Ok(view.listing());
             }
-            let (_, node) = track_at(session, args)?;
-            if node["type"].as_u64().unwrap_or(0) != 0 {
+            let index = session.track_index(super::track_id(args)?);
+            let node = index.map_or(&Value::Null, |index| {
+                &session.document().manifest()["tracks"][index]
+            });
+            if index.is_none() || node["type"].as_u64().unwrap_or(0) != 0 {
                 return Ok(json!({"first":1,"width":2,"available":false}));
             }
             let (first, width) = hardware_pick(node);

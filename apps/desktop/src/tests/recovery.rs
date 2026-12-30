@@ -1237,6 +1237,13 @@ fn p08_save_as_matches_the_painted_gain_and_reopens_with_that_value()
     Ok(())
 }
 
+/// Runs the frames that show a chosen start window row as opening and then open it.
+fn finish_opening(ctx: &Context, app: &mut Desktop) {
+    while app.recent.opening().is_some() {
+        desktop_frame(ctx, app, Default::default());
+    }
+}
+
 #[test]
 fn p08_welcome_opens_the_chosen_recent_bundle() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
@@ -1262,6 +1269,7 @@ fn p08_welcome_opens_the_chosen_recent_bundle() -> Result<(), Box<dyn std::error
     assert!(app.path().is_none());
 
     desktop_frame(&ctx, &mut app, activate(&welcome, "Current", None));
+    finish_opening(&ctx, &mut app);
     let opened = desktop_frame(&ctx, &mut app, Default::default());
     assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
     assert_gain(&opened, 0.5);
@@ -1310,6 +1318,7 @@ fn f0109_welcome_single_click_selects_and_double_click_opens()
         Some(egui::accesskit::Toggled::True)
     );
     desktop_frame(&ctx, &mut app, click(1.1));
+    finish_opening(&ctx, &mut app);
     assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
     Ok(())
 }
@@ -1348,6 +1357,7 @@ fn f0109_welcome_arrows_and_return_open_the_selected_project()
         &mut app,
         shortcut(egui::Key::Enter, egui::Modifiers::NONE),
     );
+    finish_opening(&ctx, &mut app);
     assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
 
     let ctx = desktop_context();
@@ -1358,6 +1368,7 @@ fn f0109_welcome_arrows_and_return_open_the_selected_project()
         &mut app,
         shortcut(egui::Key::Enter, egui::Modifiers::NONE),
     );
+    finish_opening(&ctx, &mut app);
     assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
     Ok(())
 }
@@ -1405,6 +1416,7 @@ fn f0112_welcome_dates_use_the_manifest_and_menu_tracks_recent_order()
     assert_eq!(current_date.get(6..10), Some("2001"));
 
     desktop_frame(&ctx, &mut app, activate(&frame, "Current", None));
+    finish_opening(&ctx, &mut app);
     assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
     let edit = desktop_frame(&ctx, &mut app, Default::default());
     desktop_frame(&ctx, &mut app, activate(&edit, "File", None));

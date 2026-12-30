@@ -528,3 +528,39 @@ fn f2154_join_must_not_drop_distinct_note_extensions() {
     let edits = roll.transport_frame(1., vec![press(Key::N)]).1;
     assert!(edits.is_empty(), "{edits:?}");
 }
+
+/// PianoRollView pans both axes with the middle button and edits nothing.
+#[test]
+fn f2154_middle_drag_pans_time_and_pitch_without_edits() {
+    let mut roll = Roll::new();
+    let from = roll.at(2.0, 60);
+    let note = |roll: &mut Roll| {
+        let tone = track_color(Song::read(&roll.session, &roll.assets).tracks[0].color)
+            .gamma_multiply(0.8);
+        roll.frame(Vec::new())
+            .0
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Rect(shape) if shape.fill == tone => Some(shape.rect.min),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let before = note(&mut roll);
+    let delta = vec2(-30.0, 24.0);
+    let to = from + delta;
+    let stamp = roll.session.stamp();
+    assert!(
+        roll.button(from, PointerButton::Middle, true, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(roll.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+    assert!(
+        roll.button(to, PointerButton::Middle, false, Modifiers::NONE)
+            .is_empty()
+    );
+    let moved = note(&mut roll) - before;
+    assert!((moved - delta).length() < 1.0, "{moved:?}");
+    assert_eq!(roll.session.stamp(), stamp);
+}
