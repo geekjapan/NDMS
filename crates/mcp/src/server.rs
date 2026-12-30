@@ -2121,6 +2121,7 @@ async fn queue_call(
                     | HostAction::SampleLoad(_)
                     | HostAction::Multisample(_)
                     | HostAction::MosaicImport(_)
+                    | HostAction::MosaicPack(_)
                     | HostAction::FactoryKit(_)
                     | HostAction::Recorder(_)
                     | HostAction::ProjectHistory(_)

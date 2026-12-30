@@ -989,7 +989,6 @@ fn f0666_pattern_lights_only_the_playing_slot_at_its_loop_position() {
     all(windows, target_pointer_width = "64")
 ))]
 fn f0666_pattern_drag_plays_before_release_and_escape_restores_silence() {
-    use std::time::{Duration, Instant};
     for slot in [false, true] {
         let mut app = Harness::new(Preferences::default());
         let document = ndms_project::ProjectDocument::new()
@@ -1020,10 +1019,8 @@ fn f0666_pattern_drag_plays_before_release_and_escape_restores_silence() {
                 crate::studio::SessionSelection::Slot { track, scene: 1 },
             );
         }
-        app.app
-            .playback
-            .prepare_test_output(&app.context, session, Some(0.))
-            .unwrap();
+        let mut clock = crate::record::stepped::SteppedClock::connect(&mut app.app);
+        app.app.playback.play_recording_test_clock();
         let tick = |app: &mut Harness| {
             let session = &mut app.app.workspace.as_mut().unwrap().session;
             let p = &mut app.app.playback;
@@ -1038,11 +1035,8 @@ fn f0666_pattern_drag_plays_before_release_and_escape_restores_silence() {
             assert!(p.error.is_none(), "{:?}", p.error);
             p.studio_ready(session) && p.playing
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !tick(&mut app) {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        clock.step();
+        assert!(tick(&mut app));
         let session = &app.app.workspace.as_ref().unwrap().session;
         if slot {
             app.app
@@ -1059,25 +1053,26 @@ fn f0666_pattern_drag_plays_before_release_and_escape_restores_silence() {
         let b = rect(&frame, "C2 · Source beat 1.750").unwrap().center();
         app.frame(vec![Event::PointerMoved(a), pointer(a, true)]);
         app.frame(vec![Event::PointerMoved(b)]);
-        let mut read = |app: &mut Harness| {
+        let mut read = |app: &mut Harness, clock: &mut crate::record::stepped::SteppedClock| {
             assert!(tick(app), "playback stopped during the stroke");
             app.app.typing_input(&app.context);
+            clock.step();
             assert_eq!(capture.fault(), None);
             let mut frames = [[0.; 2]; 2048];
             let count = capture.read(&mut frames);
-            std::thread::sleep(Duration::from_millis(2));
             (
                 count,
                 frames[..count].iter().flatten().any(|x| x.abs() > 1e-4),
             )
         };
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !read(&mut app).1 {
-            assert!(
-                Instant::now() < deadline,
-                "no audio from held stroke, Session = {slot}"
-            );
+        let mut sounded = false;
+        for _ in 0..500 {
+            if read(&mut app, &mut clock).1 {
+                sounded = true;
+                break;
+            }
         }
+        assert!(sounded, "no audio from held stroke, Session = {slot}");
         app.frame(vec![Event::Key {
             key: eframe::egui::Key::Escape,
             physical_key: None,
@@ -1089,15 +1084,14 @@ fn f0666_pattern_drag_plays_before_release_and_escape_restores_silence() {
         let w = app.app.workspace.as_ref().unwrap();
         assert!(w.editor.piano_preview(w.session.stamp()).is_none());
         let mut silent = 0;
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while silent < 32_000 {
-            let (count, sounded) = read(&mut app);
-            silent = if sounded { 0 } else { silent + count };
-            assert!(
-                Instant::now() < deadline,
-                "preview kept sounding, Session = {slot}"
-            );
+        for _ in 0..800 {
+            let (count, heard) = read(&mut app, &mut clock);
+            silent = if heard { 0 } else { silent + count };
+            if silent >= 32_000 {
+                break;
+            }
         }
+        assert!(silent >= 32_000, "preview kept sounding, Session = {slot}");
         assert_eq!(capture.dropped_frames(), 0);
         capture.seal();
         assert!(!app.app.workspace.as_ref().unwrap().session.can_undo());
