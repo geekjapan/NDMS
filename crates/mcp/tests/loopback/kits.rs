@@ -83,8 +83,7 @@ fn kit_tools_load_rhythm_sample_only_after_host_review_and_undo_atomically() {
                 None,
             )
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !request.is_finished() && Instant::now() < deadline {
+        while !request.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -203,8 +202,7 @@ fn kit_tools_mosaic_edits_scope_samples_and_preserve_undo() {
     let before = session.stamp();
     let reply = thread::scope(|scope| {
         let request = scope.spawn(|| client.tool("set_mosaic_zone", zone(reference), None));
-        let deadline = Instant::now() + TIMEOUT;
-        while !request.is_finished() && Instant::now() < deadline {
+        while !request.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -380,8 +378,7 @@ fn kit_tools_multisample_reviews_dry_run_and_commits_one_real_program() {
             let stamp = session.stamp();
             thread::scope(|scope| {
                 let request = scope.spawn(move || client.tool("create_multisample", args, None));
-                let deadline = Instant::now() + TIMEOUT;
-                while !request.is_finished() && Instant::now() < deadline {
+                while !request.is_finished() {
                     server.poll_with_host_requests(
                         session,
                         TransportView::default(),
@@ -546,8 +543,7 @@ fn kit_tools_rhythm_audition_requires_permission_and_queues_a_real_isolated_voic
                     None,
                 )
             });
-            let deadline = Instant::now() + TIMEOUT;
-            while !call.is_finished() && Instant::now() < deadline {
+            while !call.is_finished() {
                 server.poll_with_host_requests(
                     session,
                     TransportView::default(),

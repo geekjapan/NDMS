@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::settings::loc;
 
 use ndms_engine::ClickDestination;
 
@@ -30,19 +31,27 @@ impl ClickOutput {
             ClickDestination::Both => "Both",
         };
         ui.horizontal_wrapped(|ui| {
-            let click = ui.label(secondary("Click"));
+            let click = ui.label(secondary(loc("Click")));
             egui::ComboBox::from_id_salt("output-click")
                 .selected_text(text(self.destination))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.destination, ClickDestination::Main, "Main");
+                    ui.selectable_value(&mut self.destination, ClickDestination::Main, loc("Main"));
                     ui.add_enabled_ui(has_cue, |ui| {
-                        ui.selectable_value(&mut self.destination, ClickDestination::Cue, "Cue");
-                        ui.selectable_value(&mut self.destination, ClickDestination::Both, "Both");
+                        ui.selectable_value(
+                            &mut self.destination,
+                            ClickDestination::Cue,
+                            loc("Cue"),
+                        );
+                        ui.selectable_value(
+                            &mut self.destination,
+                            ClickDestination::Both,
+                            loc("Both"),
+                        );
                     });
                 })
                 .response
                 .labelled_by(click.id);
-            let level = ui.label(secondary("Click level"));
+            let level = ui.label(secondary(loc("Click level")));
             let db_label = |db| {
                 if db <= -60 {
                     "Off".into()
@@ -481,7 +490,7 @@ pub(super) fn asio_output_pairs(
     };
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(main_choices.clone().next().is_some(), |ui| {
-            let main = ui.label(secondary("Main"));
+            let main = ui.label(secondary(loc("Main")));
             egui::ComboBox::from_id_salt("asio-main")
                 .selected_text(label(setup.main))
                 .show_ui(ui, |ui| {
@@ -500,11 +509,15 @@ pub(super) fn asio_output_pairs(
             if narrow && setup.cue.is_none() {
                 return;
             }
-            let cue = ui.label(secondary("Cue"));
+            let cue = ui.label(secondary(crate::settings::loc("Cue")));
             egui::ComboBox::from_id_salt("asio-cue")
                 .selected_text(setup.cue.map_or_else(|| "No cue output".into(), label))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut setup.cue, None, "No cue output");
+                    ui.selectable_value(
+                        &mut setup.cue,
+                        None,
+                        crate::settings::loc("No cue output"),
+                    );
                     for pair in asio_choices(supported, Some(setup.main)).filter(|_| !narrow) {
                         ui.selectable_value(&mut setup.cue, Some(pair), label(pair));
                     }

@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::*;
+use crate::settings::loc;
 
 const POINTS: usize = 256;
 const CENTERS: [f64; 8] = [
@@ -141,7 +142,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, view: usize) {
                         state.capture = (!active).then(|| Capture::new(panel.stamp, kind, now));
                     }
                 }
-                if ui.button("Pink target").clicked() {
+                if ui.button(loc("Pink target")).clicked() {
                     state.capture = None;
                     shared.reference = Some((pink(source.as_ref()), "Pink −4.5 dB/oct"));
                 }

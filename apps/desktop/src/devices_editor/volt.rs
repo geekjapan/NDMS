@@ -2,6 +2,7 @@
 // Volt editor behavior follows Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{self, ComboBox, Grid, ScrollArea, Ui};
 use ndms_session::{Command, Stamp};
 
@@ -679,8 +680,8 @@ impl Controls<'_> {
             .data(|data| data.get_temp::<bool>(key))
             .unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut voice, false, "Global");
-            ui.selectable_value(&mut voice, true, "Voice");
+            ui.selectable_value(&mut voice, false, loc("Global"));
+            ui.selectable_value(&mut voice, true, loc("Voice"));
         });
         ui.data_mut(|data| data.insert_temp(key, voice));
         if voice {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::settings::loc;
 use crate::settings::{ConnectionPage, Language};
 use serde::{Deserialize, Serialize};
 
@@ -212,16 +213,16 @@ impl Devices {
         }
         let mut refresh = false;
         let mut action = None;
-        ui.label(strong("Audio output", 16.0));
+        ui.label(strong(loc("Audio output"), 16.0));
         ui.horizontal(|ui| {
-            ui.label(secondary("Device"));
-            if ui.add(quiet_button("Refresh devices")).clicked() {
+            ui.label(secondary(loc("Device")));
+            if ui.add(quiet_button(loc("Refresh devices"))).clicked() {
                 refresh = true;
             }
         });
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.active_draft, 0, "Primary route");
-            ui.selectable_value(&mut self.active_draft, 1, "Backup route");
+            ui.selectable_value(&mut self.active_draft, 0, loc("Primary route"));
+            ui.selectable_value(&mut self.active_draft, 1, loc("Backup route"));
         });
         let route = &mut self.drafts[self.active_draft];
         let draft = &mut route.settings;
@@ -245,7 +246,7 @@ impl Devices {
             .selected_text(label)
             .width(370.0)
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut draft.device_id, None, "System default");
+                ui.selectable_value(&mut draft.device_id, None, loc("System default"));
                 for device in audio
                     .iter()
                     .filter(|device| device.output_channels.is_some_and(|count| count > 0))
@@ -315,7 +316,7 @@ impl Devices {
                 );
                 cue_channels(ui, draft, channels, &self.output_names);
                 if channels > 1 {
-                    ui.collapsing("Individual channels", |ui| {
+                    ui.collapsing(loc("Individual channels"), |ui| {
                         ui.horizontal(|ui| {
                             channel(ui, "Left", &mut draft.pair.left, channels);
                             channel(ui, "Right", &mut draft.pair.right, channels);
@@ -388,7 +389,9 @@ impl Devices {
             action = Some(crate::Action::Connect(candidate));
         }
         if !has_project {
-            ui.label(secondary("Open or create a project to connect an output."));
+            ui.label(secondary(loc(
+                "Open or create a project to connect an output.",
+            )));
         } else if channels > 0
             && let Err(error) = routing
         {
@@ -408,7 +411,7 @@ impl Devices {
             && let OutputMode::WasapiSharedFallback(reason) = &route.mode
         {
             ui.label(RichText::new(reason).color(WARNING));
-            ui.label(secondary("Connecting WASAPI shared output."));
+            ui.label(secondary(loc("Connecting WASAPI shared output.")));
         }
         #[cfg(all(windows, target_pointer_width = "64"))]
         {
@@ -686,7 +689,7 @@ pub(super) fn asio_input_picker(
         }
     };
     ui.horizontal_wrapped(|ui| {
-        let caption = ui.label("ASIO input pair");
+        let caption = ui.label(loc("ASIO input pair"));
         let index = usize::from(*current);
         let selected = if index < names.len() {
             label(index)

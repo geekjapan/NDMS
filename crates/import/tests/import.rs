@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 
 use ndms_import::{
-    ImportError, ImportJob, InputFormat, Preview, Waveform, decode, decode_chamber_ir,
+    ImportError, ImportJob, InputFormat, Preview, Waveform, decode, decode_chamber_ir, decode_mono,
     decode_mono_wav_prefix, decode_with_metadata, stage_import, stage_import_with_progress,
 };
 use ndms_media::Audio;
@@ -106,7 +106,9 @@ fn chamber_flac_retains_both_input_pairs_and_enforces_decode_limits() {
     expected_right[15] = [0.0, -0.75];
     assert_eq!(decoded.audio.frames, expected_left);
     assert_eq!(decoded.right_input.unwrap().frames, expected_right);
-    assert!(ndms_import::decode_file(open()).is_err());
+    // Anywhere else the first two channels play (SampleBuffer.h:65).
+    let (plain, channels) = ndms_import::decode_file(open()).unwrap();
+    assert_eq!((plain.frames, channels), (expected_left, 2));
     assert!(matches!(
         decode_chamber_ir(open(), 127, || false),
         Err(ImportError::TooLarge)
@@ -218,7 +220,50 @@ fn chamber_flac_with_six_channels_keeps_two_pairs_in_file_order() {
     right[21][1] = -0.25;
     assert_eq!(ir.audio.frames, left);
     assert_eq!(ir.right_input.unwrap().frames, right);
-    assert!(ndms_import::decode_file(fixture).is_err());
+    // Anywhere else the first two channels play whole (SampleBuffer.h:65).
+    let (plain, channels) = ndms_import::decode_file(fixture).unwrap();
+    assert_eq!((plain.frames.len(), channels), (40, 2));
+    assert_eq!(plain.frames[2..], left);
+}
+
+#[test]
+fn f0903_an_import_plays_the_first_two_of_any_number_of_channels() {
+    let root = tempfile::tempdir().unwrap();
+    for channels in [3, 6, 256] {
+        let count = usize::from(channels);
+        let samples: Vec<f32> = (0..500 * count).map(|i| i as f32 / 1e6 - 0.05).collect();
+        let path = root.path().join("multichannel.wav");
+        let mut source = float_wav(channels, 48_000, &samples);
+        source.rewind().unwrap();
+        std::io::copy(&mut source, &mut File::create(&path).unwrap()).unwrap();
+        let expected: Vec<_> = (samples.chunks_exact(count))
+            .map(|frame| [frame[0], frame[1]])
+            .collect();
+
+        let staged = stage_import(&path, root.path()).unwrap();
+        assert_eq!(staged.source.source_channels, channels);
+        let (audio, kept) = Audio::read_with_channels(&staged.wav_path).unwrap();
+        assert_eq!((audio.frames, kept), (expected.clone(), 2));
+        let window = Preview::open_import(&path).unwrap().read_frames(490, 100);
+        assert_eq!(window.unwrap(), expected[490..]);
+        // A mono use takes the mean of every channel.
+        let scale = 1.0 / count as f32;
+        let mean = |frame: &[f32]| frame.iter().map(|sample| sample * scale).sum::<f32>();
+        let mean: Vec<_> = samples.chunks_exact(count).map(mean).collect();
+        let (mono, rate) = decode_mono(&path, |_| 400).unwrap();
+        assert_eq!((mono.as_slice(), rate), (&mean[..400], 48_000));
+        let wav = decode_mono_wav_prefix(File::open(&path).unwrap(), 1, 4_096).unwrap();
+        let (mono, _) = Audio::read_wav_bytes_with_decoded_limit(&wav, 4_096).unwrap();
+        assert!(mono.frames.iter().map(|frame| &frame[0]).eq(&mean));
+        // A song from Nota keeps the original file.
+        let (audio, kept) = Audio::read_with_channels(&path).unwrap();
+        assert_eq!((audio.frames, kept), (expected, 2));
+    }
+    let path = root.path().join("none.wav");
+    let mut source = float_wav(257, 48_000, &[0.0; 257]);
+    source.rewind().unwrap();
+    std::io::copy(&mut source, &mut File::create(&path).unwrap()).unwrap();
+    assert!(stage_import(&path, root.path()).is_err());
 }
 
 #[test]

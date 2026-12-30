@@ -45,7 +45,8 @@ struct State {
     graphs: BTreeMap<RateKey, Entries>,
     cursor: Option<Cursor>,
     job: Option<Job>,
-    failure: Option<WarpCache>,
+    /// Clips that stay silent. The others are still built.
+    failures: Vec<WarpCache>,
 }
 
 type Entries = BTreeMap<WarpClipId, Entry>;
@@ -127,10 +128,14 @@ impl WarpBuild {
                 let Some((target, request)) = state.next(rate) else {
                     break;
                 };
-                state.cursor = Some(Cursor {
-                    target,
-                    work: request.start()?,
-                });
+                match request.start() {
+                    Ok(work) => state.cursor = Some(Cursor { target, work }),
+                    Err(ClipError::Storage(_)) => {
+                        state.failures.push(target.cache);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             let mut cursor = state.cursor.take().expect("active cursor");
             let count = budget.min(cursor.work.remaining() as usize);
@@ -155,8 +160,9 @@ impl WarpBuild {
         if let Some(job) = state.job.take() {
             match job.outcome.try_recv() {
                 Ok(Ok(pcm)) => state.publish(job.target.clone(), pcm),
+                Ok(Err(ClipError::Storage(_))) => state.failures.push(job.target.cache.clone()),
                 Ok(Err(error)) => {
-                    state.failure = Some(job.target.cache.clone());
+                    state.failures.push(job.target.cache.clone());
                     return Err(error);
                 }
                 Err(TryRecvError::Empty) => {
@@ -164,7 +170,7 @@ impl WarpBuild {
                     return Ok(state.remaining(rate).max(1));
                 }
                 Err(TryRecvError::Disconnected) => {
-                    state.failure = Some(job.target.cache.clone());
+                    state.failures.push(job.target.cache.clone());
                     return Err(failure("warp worker ended before its result was delivered"));
                 }
             }
@@ -223,6 +229,12 @@ impl Clone for Target {
 }
 
 impl State {
+    fn failed(&self, entry: &Entry) -> bool {
+        self.failures
+            .iter()
+            .any(|cache| cache.same_slot(&entry.cache))
+    }
+
     fn valid(&self, target: &Target) -> bool {
         self.graphs
             .get(&target.rate)
@@ -249,12 +261,7 @@ impl State {
 
     fn next(&self, rate: RateKey) -> Option<(Target, WarpRequest)> {
         let (&id, entry) = self.graphs.get(&rate)?.iter().find(|(_, entry)| {
-            !entry.cache.ready()
-                && entry.held.is_none()
-                && !self
-                    .failure
-                    .as_ref()
-                    .is_some_and(|cache| cache.same_slot(&entry.cache))
+            !entry.cache.ready() && entry.held.is_none() && !self.failed(entry)
         })?;
         Some((
             Target {
@@ -270,24 +277,19 @@ impl State {
         let Some(entries) = self.graphs.get(&rate) else {
             return 0;
         };
-        if entries.values().any(|entry| {
-            self.failure
-                .as_ref()
-                .is_some_and(|cache| cache.same_slot(&entry.cache))
-        }) {
+        let pending = entries
+            .values()
+            .filter(|entry| !entry.cache.ready() && !self.failed(entry))
+            .fold(0_u64, |sum, entry| {
+                sum.saturating_add(if entry.held.is_some() {
+                    1
+                } else {
+                    entry.request.frames()
+                })
+            });
+        if pending == 0 && entries.values().any(|entry| self.failed(entry)) {
             return -1;
         }
-        let pending =
-            entries
-                .values()
-                .filter(|entry| !entry.cache.ready())
-                .fold(0_u64, |sum, entry| {
-                    sum.saturating_add(if entry.held.is_some() {
-                        1
-                    } else {
-                        entry.request.frames()
-                    })
-                });
         let progress = self
             .cursor
             .as_ref()
@@ -403,12 +405,15 @@ impl WarpCacheProvider for Provider {
         let reuse_cache = matching.is_some();
         drop(state);
         if (request.frames() == 0 || !self.deferred) && !reuse_cache {
-            let mut work = request.clone().start()?;
-            work.step(usize::MAX)?;
-            cache.install(
-                work.finish()
-                    .ok_or_else(|| failure("missing completed warp cache"))?,
-            );
+            match request.clone().start().and_then(WarpWork::complete) {
+                Ok(pcm) => cache.install(pcm),
+                // The clip stays silent and the song plays. The remaining count reports it.
+                Err(ClipError::Storage(_)) => {
+                    let mut state = self.owner.0.lock().expect("warp build lock");
+                    state.failures.push(cache.clone());
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.entries.insert(
             id,
@@ -428,6 +433,9 @@ impl Provider {
     pub(crate) fn commit(self) {
         let mut state = self.owner.0.lock().expect("warp build lock");
         state.graphs.retain(|rate, _| *rate == self.rate);
+        let current =
+            |failed: &WarpCache| (self.entries.values()).any(|entry| entry.cache.same_slot(failed));
+        state.failures.retain(current);
         state.graphs.insert(self.rate, self.entries);
         state.cancel_stale();
     }
@@ -563,6 +571,60 @@ fn deferred_build_can_finish_after_the_resident_source_was_unlinked() {
         let next = engine.warp_build.step(rate, CHUNK as i32).unwrap();
         assert!(next < remaining);
         remaining = next;
+    }
+}
+
+#[test]
+fn a_clip_without_room_for_its_stretch_leaves_the_others_playing() {
+    use std::time::{Duration, Instant};
+
+    let audio = Arc::new(ndms_media::Audio {
+        frames: vec![[0.25, -0.5]; 48_000],
+        sample_rate: 48_000,
+    });
+    let clock = ClipTempo::prepare(&TempoMap::constant(60.).unwrap()).unwrap();
+    for deferred in [false, true] {
+        let build = WarpBuild::default();
+        build.set_deferred(deferred);
+        let mut provider = build.provider(48_000.);
+        // The first clip needs more memory than any address space has.
+        let clips = [1e11, 1.0].map(|beats| {
+            let metadata = serde_json::json!({
+                "warpEnabled": 1, "warpMode": 3,
+                "warpMarkers": [{"src": 0, "beat": 0.0}, {"src": 48_000, "beat": beats}]
+            });
+            let id = WarpClipId::Arrangement {
+                track: 0,
+                clip: usize::from(beats == 1.0),
+            };
+            Clip::prepare_with_warp(
+                &metadata,
+                Arc::clone(&audio),
+                2,
+                48_000.,
+                &clock,
+                true,
+                &mut |request| provider.cache(id, Path::new("tone.wav"), request),
+            )
+            .unwrap()
+        });
+        provider.commit();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let remaining = build.poll(48_000.).unwrap();
+            if remaining <= 0 {
+                assert_eq!(remaining, -1);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let [silent, plays] = clips.map(|clip| {
+            let mut output = vec![[0.0; 2]; 24_000];
+            clip.mix(&mut output, 0..24_000);
+            output.iter().all(|frame| *frame == [0.0; 2])
+        });
+        assert!(silent && !plays, "deferred: {deferred}");
     }
 }
 

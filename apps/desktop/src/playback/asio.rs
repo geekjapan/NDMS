@@ -475,7 +475,7 @@ impl Devices {
         capture_active: bool,
         requested_rate: Option<u32>,
     ) -> Option<Action> {
-        ui.label(strong("ASIO", 16.0));
+        ui.label(strong(crate::settings::loc("ASIO"), 16.0));
         let drivers = self
             .inventory
             .as_ref()
@@ -513,13 +513,15 @@ impl Devices {
             .find(|driver| self.driver_id.as_ref() == Some(&driver.id));
         match &self.inventory {
             None => {
-                ui.label(secondary("Refresh devices to list ASIO drivers."));
+                ui.label(secondary(crate::settings::loc(
+                    "Refresh devices to list ASIO drivers.",
+                )));
             }
             Some(Err(error)) => {
                 ui.label(RichText::new(error).color(DANGER));
             }
             Some(Ok(drivers)) if drivers.is_empty() => {
-                ui.label(secondary("No ASIO drivers found."));
+                ui.label(secondary(crate::settings::loc("No ASIO drivers found.")));
             }
             _ => {}
         }
@@ -570,9 +572,9 @@ impl Devices {
                     action = Some(Action::SetClickOutput(id, click));
                 }
             }
-            ui.label(secondary(
+            ui.label(secondary(crate::settings::loc(
                 "Pairs use adjacent channels. Drivers may buffer all available inputs.",
-            ));
+            )));
         }
         // A saved driver that is currently missing can be retried by its exact id.
         // Never let a blank id make negotiation select the first installed driver.
@@ -608,7 +610,7 @@ impl Devices {
             if ui
                 .add_enabled(
                     !active.panel_open() && !capture_active,
-                    quiet_button("ASIO control panel"),
+                    quiet_button(crate::settings::loc("ASIO control panel")),
                 )
                 .clicked()
             {
@@ -624,9 +626,9 @@ impl Devices {
                     .color(WARNING),
                 );
             }
-            ui.label(secondary(
+            ui.label(secondary(crate::settings::loc(
                 "Set the ASIO buffer size in the driver control panel.",
-            ));
+            )));
             let channels = info
                 .input_channels
                 .iter()
@@ -781,7 +783,7 @@ impl super::Devices {
         }
         ui.label(secondary(&active.driver_name));
         if active.input_channels.is_empty() {
-            ui.label(secondary("No inputs on this driver."));
+            ui.label(secondary(crate::settings::loc("No inputs on this driver.")));
             return None;
         }
         let mut first = self.asio.input_pair;

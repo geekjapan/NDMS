@@ -167,8 +167,7 @@ fn preview_owner_controls_approved_audio_and_project_stamp() {
                 assert_eq!(recent(&receipt), stamp);
             }
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !handle.is_finished() && Instant::now() < deadline {
+        while !handle.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),

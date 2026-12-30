@@ -50,6 +50,7 @@ pub(crate) use typing::TypingInput;
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
 mod wasapi;
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, HashMap};
 #[cfg(any(
     unix,
@@ -75,8 +76,8 @@ use ndms_engine::{
     PreparedOfflineHostedInsert, PreparedOfflineRackEffect, PreparedOfflineRackInstrument,
 };
 use ndms_engine::{
-    HybridCounters, HybridObserver, MixerLevel, MixerMeterReader, Renderer, StereoMaster,
-    StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy,
+    HybridCounters, HybridObserver, LiveSources, MixerLevel, MixerMeterReader, Renderer,
+    StereoMaster, StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy, WarpStore,
 };
 use ndms_io::{
     AudioDeviceInfo, ChannelPair, DeviceInventory, Output, OutputNegotiation, OutputSettings,
@@ -172,6 +173,7 @@ struct GraphBindings {
     target: GraphStamp,
     change: GraphChange,
     duration: u64,
+    silent_clips: Vec<String>,
     workers: Vec<HostedWorker>,
     disk_observer: Option<StreamingObserver>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
@@ -296,6 +298,7 @@ pub struct HostedPlan {
     inserts: Vec<HostedBinding>,
     custom: custom_devices::Plan,
     policy: StreamingPolicy,
+    warps: WarpStore,
     lookahead: Option<HybridCounters>,
     render_workers: Option<usize>,
 }
@@ -955,6 +958,8 @@ pub struct Playback {
     click_sounds_dirty: bool,
     external_midi: external_midi::Output,
     streaming: StreamingPolicy,
+    warps: WarpStore,
+    silent_clips: Vec<String>,
     disk_observer: Option<StreamingObserver>,
     lookahead: Option<HybridCounters>,
     render_workers: Option<usize>,
@@ -1057,6 +1062,8 @@ enum StudioRequest {
 
 struct SlotState {
     position_millibeats: Option<u64>,
+    /// The renderer frame that position was read at.
+    frame: u64,
     active: Option<usize>,
     pending: Option<usize>,
 }
@@ -1193,7 +1200,10 @@ impl HostedPlan {
                 Vec::new(),
                 self.custom.programs(),
                 self.policy,
-                mosaic,
+                LiveSources {
+                    mosaic,
+                    warps: Some(&self.warps),
+                },
             )
             .map(|renderer| PreparedGraph {
                 renderer,
@@ -1312,7 +1322,10 @@ impl HostedPlan {
             inserts,
             self.custom.programs(),
             self.policy,
-            mosaic,
+            LiveSources {
+                mosaic,
+                warps: Some(&self.warps),
+            },
         )
         .map(|renderer| {
             // Continuations also need the new strip's latency after a sibling attaches.
@@ -1349,7 +1362,10 @@ impl HostedPlan {
             rate,
             self.custom.programs(),
             self.policy,
-            Some(mosaic),
+            LiveSources {
+                mosaic: Some(mosaic),
+                warps: Some(&self.warps),
+            },
         )
         .map(|renderer| PreparedGraph {
             renderer,
@@ -2002,6 +2018,7 @@ impl Playback {
             inserts: inserts?,
             custom: custom_devices::Plan::default(),
             policy: self.streaming,
+            warps: self.warps.clone(),
             lookahead: self.lookahead.clone(),
             render_workers: self.render_workers,
         })
@@ -2143,23 +2160,22 @@ impl Playback {
         let document = Playback::live_recording_document(session)?;
         let master = StereoMaster::with_gate(self.stereo_gate.clone());
         let prepared = negotiation.and_then(|negotiation| {
-            #[cfg(any(
-                unix,
-                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-            ))]
-            let mut renderer = Renderer::prepare_with_loading_hosted_sources(
+            let mut renderer = Renderer::prepare_with_mosaic_loading(
                 document.as_ref(),
                 negotiation.config().sample_rate,
+                #[cfg(any(
+                    unix,
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                ))]
                 Vec::new(),
                 &Default::default(),
                 plan.policy,
+                LiveSources {
+                    mosaic: None,
+                    warps: Some(&plan.warps),
+                },
             )?;
-            #[cfg(not(any(
-                unix,
-                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-            )))]
-            let mut renderer =
-                Renderer::prepare(document.as_ref(), negotiation.config().sample_rate)?;
+            let silent_clips = renderer.silent_clips().to_vec();
             renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
             renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
             let observer =
@@ -2179,10 +2195,21 @@ impl Playback {
                 device_meters,
                 cv,
                 observer,
+                silent_clips,
             ))
         });
         let connected = prepared.and_then(
-            |(negotiation, renderer, peaks, meters, stereo, device_meters, cv, observer)| {
+            |(
+                negotiation,
+                renderer,
+                peaks,
+                meters,
+                stereo,
+                device_meters,
+                cv,
+                observer,
+                silent_clips,
+            )| {
                 if let Some(output) = &mut self.output {
                     output.reconnect_prepared_with_stereo(
                         negotiation,
@@ -2197,10 +2224,18 @@ impl Playback {
                         master.clone(),
                     )?);
                 }
-                Ok((peaks, meters, stereo, device_meters, cv, observer))
+                Ok((
+                    peaks,
+                    meters,
+                    stereo,
+                    device_meters,
+                    cv,
+                    observer,
+                    silent_clips,
+                ))
             },
         );
-        let (peaks, meters, stereo, device_meters, cv, observer) = match connected {
+        let (peaks, meters, stereo, device_meters, cv, observer, silent_clips) = match connected {
             Ok(readback) => readback,
             Err(error) => {
                 if self
@@ -2217,6 +2252,7 @@ impl Playback {
             }
         };
         self.install_stream_state(target, route, Vec::new());
+        self.silent_clips = silent_clips;
         self.hybrid_observer = observer.map(|observer| (target, observer));
         self.track_peaks = Some((target, peaks));
         self.mixer_reader = Some((target, meters));
@@ -2730,6 +2766,7 @@ impl Playback {
         self.route.attempt = None;
         self.playing = false;
         self.peak = [0.0; 2];
+        self.silent_clips.clear();
         self.disk_observer = None;
         self.hybrid_observer = None;
         self.track_peaks = None;
@@ -3091,6 +3128,7 @@ impl Playback {
         self.held_mix.clear();
         self.hosted_workers = bindings.workers;
         self.render_extent = Some((target, bindings.duration));
+        self.silent_clips = bindings.silent_clips;
         self.disk_observer = bindings.disk_observer;
         if self.hybrid_observer.is_some()
             && let Some(counters) = &self.lookahead
@@ -3181,7 +3219,7 @@ impl Playback {
             }
         }
         if self.external_midi.enabled() {
-            self.cancel_mapped_session();
+            self.keep_screen_session_launches();
         }
         let Some(job) = &self.pending else { return };
         if job.hosted_attach.is_some()
@@ -3304,6 +3342,7 @@ impl Playback {
         };
         let cv_monitors = cv_monitors::CvMonitors::observe(&renderer, session);
         let duration = renderer.duration_frames();
+        let silent_clips = renderer.silent_clips().to_vec();
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
         match destination {
@@ -3362,6 +3401,7 @@ impl Playback {
                         target,
                         change,
                         duration,
+                        silent_clips,
                         workers,
                         disk_observer,
                         hybrid_observer,
@@ -3481,6 +3521,7 @@ impl Playback {
                         self.listener_graph = ListenerGraph::default();
                         self.install_stream_state(target, route, workers);
                         self.render_extent = Some((target, duration));
+                        self.silent_clips = silent_clips;
                         self.disk_observer = disk_observer;
                         self.hybrid_observer = hybrid_observer;
                         self.track_peaks = track_peaks;
@@ -3890,6 +3931,9 @@ impl Playback {
         session: &ProjectSession,
         session_recording: bool,
     ) -> StudioRuntime {
+        let opening = self
+            .opening_session(session)
+            .filter(|_| !self.studio_ready(session));
         let launch = match self.snapshot.filter(|snap| {
             self.output.is_some() && !snap.faulted && !snap.closed && !snap.render_faulted
         }) {
@@ -3918,6 +3962,22 @@ impl Playback {
                             Some((session.track_id(*track)?, slot.pending?))
                         })
                         .collect(),
+                    positions: self
+                        .slots
+                        .iter()
+                        .filter_map(|(track, slot)| {
+                            slot.active?;
+                            let beat = slot.position_millibeats? as f64 / 1000.;
+                            // One track is read per frame, so carry the others forward.
+                            let since = snapshot.position.saturating_sub(slot.frame) as f64
+                                / snapshot.sample_rate;
+                            let since = if snapshot.playing { since.min(1.) } else { 0. };
+                            Some((
+                                session.track_id(*track)?,
+                                beat + since * snapshot.session_bpm / 60.,
+                            ))
+                        })
+                        .collect(),
                 }),
                 frame: snapshot.position,
                 sample_rate: snapshot.sample_rate,
@@ -3932,7 +3992,7 @@ impl Playback {
             }),
         };
         StudioRuntime {
-            launch,
+            launch: opening.map_or(launch, Ok),
             session_recording,
             connectable: self.output.is_none() && !self.preparing,
         }
@@ -4093,6 +4153,11 @@ impl Playback {
         })
     }
 
+    /// Clips that the playing graph leaves out, with the reason.
+    pub fn silent_clips(&self) -> Option<String> {
+        (!self.silent_clips.is_empty()).then(|| self.silent_clips.join(" · "))
+    }
+
     pub fn hosted_graph_ready(&self, session: &ProjectSession) -> bool {
         #[cfg(any(
             unix,
@@ -4219,31 +4284,38 @@ impl Playback {
             return Err("Wait for a current audio graph before sending Session actions.".into());
         }
         let is_group = |index: usize| session.document().manifest()["tracks"][index]["type"] == 3;
-        let mut start_on_submit = matches!(action, StudioPlayback::LaunchScene(_));
+        // The original rolls the clock for every launch, even one that only stops its tracks
+        // (EngineSession.cpp:191-201). A group launches each of its tracks (SessionView.cs:468).
+        let start_on_submit = matches!(
+            action,
+            StudioPlayback::LaunchScene(_)
+                | StudioPlayback::LaunchSlot { .. }
+                | StudioPlayback::LaunchSlotWithVelocity { .. }
+                | StudioPlayback::ToggleSlot { .. }
+        );
         let request = match action {
             StudioPlayback::LaunchScene(scene) => control.queue_scene(expected, scene),
             StudioPlayback::LaunchSlot { track, scene }
-            | StudioPlayback::LaunchSlotWithVelocity { track, scene, .. } => {
+            | StudioPlayback::LaunchSlotWithVelocity { track, scene, .. }
+            | StudioPlayback::ToggleSlot { track, scene } => {
                 let index = map_track(track)?;
                 if is_group(index) {
                     control.queue_slot_group(expected, index, scene)
                 } else {
-                    start_on_submit = true;
-                    if let StudioPlayback::LaunchSlotWithVelocity { velocity, .. } = action {
-                        control.queue_slot_with_velocity(
-                            expected,
-                            index,
-                            scene,
-                            f32::from(velocity) / f32::from(u16::MAX),
-                        )
-                    } else {
-                        control.queue_slot(expected, index, scene)
+                    match action {
+                        StudioPlayback::LaunchSlotWithVelocity { velocity, .. } => control
+                            .queue_slot_with_velocity(
+                                expected,
+                                index,
+                                scene,
+                                f32::from(velocity) / f32::from(u16::MAX),
+                            ),
+                        StudioPlayback::ToggleSlot { .. } => {
+                            control.toggle_slot(expected, index, scene)
+                        }
+                        _ => control.queue_slot(expected, index, scene),
                     }
                 }
-            }
-            StudioPlayback::ToggleSlot { track, scene } => {
-                start_on_submit = true;
-                control.toggle_slot(expected, map_track(track)?, scene)
             }
             StudioPlayback::CancelScene(scene) => control.cancel_scene_if_pending(expected, scene),
             StudioPlayback::CancelSlot { track, scene } => {
@@ -4260,6 +4332,9 @@ impl Playback {
                 } else {
                     control.stop_slot(expected, index)
                 }
+            }
+            StudioPlayback::ReturnTrack(track) => {
+                control.return_track_to_arrangement(expected, map_track(track)?)
             }
             StudioPlayback::ReturnToArrangement => control.return_to_arrangement(expected),
         }
@@ -4420,15 +4495,15 @@ impl Playback {
             return;
         }
         let Some(output) = &self.output else {
-            ui.label(secondary(
+            ui.label(secondary(loc(
                 "Connect an output to see the negotiated stream settings.",
-            ));
+            )));
             return;
         };
         let cfg = output.config();
         let status = output.status();
         if status.needs_reconnect {
-            ui.label(secondary("Audio output needs reconnect."));
+            ui.label(secondary(loc("Audio output needs reconnect.")));
             return;
         }
         #[cfg(all(windows, target_pointer_width = "64"))]
@@ -4478,9 +4553,9 @@ impl Playback {
                     stats.invalidations, stats.drop_ticks
                 ));
             } else {
-                ui.label(secondary(
+                ui.label(secondary(loc(
                     "Lookahead set to Auto · no buffered tracks in the current mix.",
-                ));
+                )));
             }
         }
         egui::Grid::new("output-settings-live")
@@ -4511,7 +4586,7 @@ impl Playback {
                     && let Some(total) =
                         round_trip_frames(input.config.latency_frames, latency, buffer)
                 {
-                    ui.label(secondary("ASIO round trip"));
+                    ui.label(secondary(loc("ASIO round trip")));
                     ui.label(digits(frame_duration(Some(total), cfg.sample_rate), 11.0));
                     ui.end_row();
                 }
@@ -4745,7 +4820,7 @@ fn poll_studio(
                 active,
                 pending,
                 position_millibeats,
-                ..
+                frame,
             } => {
                 slots.insert(
                     track,
@@ -4753,6 +4828,7 @@ fn poll_studio(
                         active,
                         pending,
                         position_millibeats,
+                        frame,
                     },
                 );
             }
@@ -4761,6 +4837,7 @@ fn poll_studio(
                     active: None,
                     pending: None,
                     position_millibeats: None,
+                    frame: 0,
                 });
                 slot.pending = Some(scene);
             }
@@ -4880,9 +4957,13 @@ fn request_slot_state(
     }
     for _ in 0..tracks.len() {
         let track = *cursor % tracks.len();
+        let filled = !array(&tracks[track]["sessionSlots"]).is_empty();
+        if filled && control.observe_slot(expected, track).is_err() {
+            // The same track is next once the callback has caught up.
+            break;
+        }
         *cursor = (track + 1) % tracks.len();
-        if !array(&tracks[track]["sessionSlots"]).is_empty() {
-            let _ = control.read_slot(expected, track);
+        if filled {
             break;
         }
     }
@@ -4974,7 +5055,7 @@ impl Devices {
         let has_project = session.is_some();
         let mut visible = self.visible;
         let mut action = None;
-        egui::Window::new("Audio and MIDI devices")
+        egui::Window::new(loc("Audio and MIDI devices"))
             .open(&mut visible)
             .default_width(500.0)
             .resizable(true)
@@ -4993,12 +5074,12 @@ impl Devices {
                     .as_ref()
                     .and_then(|value| value.as_ref().ok());
                 ui.separator();
-                ui.label(strong("MIDI ports", 16.0));
+                ui.label(strong(loc("MIDI ports"), 16.0));
                 if let Some(inventory) = inventory {
                     if inventory.midi.backend.is_none() {
-                        ui.label(secondary(
+                        ui.label(secondary(loc(
                             "MIDI enumeration is unavailable on this platform.",
-                        ));
+                        )));
                     } else {
                         #[cfg(any(
                             target_os = "macos",

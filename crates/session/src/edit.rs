@@ -898,12 +898,15 @@ impl<'a> Candidate<'a> {
             FlattenAudioTakes { track } => takes::flatten(self, *track)?,
             SetClipGain { .. }
             | SetClipReversed { .. }
+            | SetClipPitch { .. }
             | SetClipActive { .. }
             | SetClipLoop { .. }
             | ResizeMidiClip { .. }
             | StretchMidiClip { .. }
             | TrimMidiClipStart { .. }
             | MakeMidiLoopOccurrenceUnique { .. }
+            | MakeAudioLoopOccurrenceUnique { .. }
+            | SetClipName { .. }
             | SetAudioClipTrim { .. }
             | SplitMidiClipAtBeat { .. }
             | SplitAudioClip { .. }
@@ -1291,8 +1294,8 @@ impl<'a> Candidate<'a> {
         name: &str,
         id: Option<TrackId>,
     ) -> Result<(), SessionError> {
-        // Nota starts a new audio track unnamed. Explicit renames still require text.
-        if kind != TrackKind::Audio || !name.is_empty() {
+        // Nota starts a new track unnamed. Explicit renames still require text.
+        if !name.is_empty() {
             validate_name(name)?;
         }
         let return_index = if kind == TrackKind::Return {
@@ -1424,6 +1427,7 @@ impl<'a> Candidate<'a> {
                     | SetControllerPoint { .. }
                     | SetClipGain { .. }
                     | SetClipReversed { .. }
+                    | SetClipPitch { .. }
                     | SetAudioClipTrim { .. }
                     | SetClipEnvelope { .. }
                     | SetAudioClipAdsr { .. }
