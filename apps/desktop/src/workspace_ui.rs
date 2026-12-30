@@ -2114,15 +2114,23 @@ impl Desktop {
                         .arrangement
                         .additional_midi_selections(&workspace.session, &workspace.song),
                 );
+                let session_recording = (self.view == View::Session)
+                    .then(|| {
+                        MidiTake::editor_target(
+                            &self.live_midi_takes,
+                            self.studio.session_selection(&workspace.session),
+                            None,
+                        )
+                    })
+                    .flatten();
                 let commands = if session_view
-                    && !live_midi
                     && let Some((track, scene)) = session_slot
                     && let Some((clip, row)) =
                         self.studio
                             .clip_detail_data(&workspace.session, track, scene)
                 {
                     ui.add_enabled_ui(!blocked, |ui| {
-                        workspace.editor.show_session_slot(
+                        workspace.editor.show_session_slot_with_recording(
                             ui,
                             &workspace.session,
                             &workspace.song,
@@ -2130,6 +2138,7 @@ impl Desktop {
                             (track, scene, clip, row),
                             self.playback
                                 .pattern_slot_position(&workspace.session, track, scene),
+                            session_recording,
                         )
                     })
                     .inner

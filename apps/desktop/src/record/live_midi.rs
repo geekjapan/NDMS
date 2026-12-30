@@ -20,7 +20,7 @@ pub(crate) struct MidiTake {
     pub(crate) now: f64,
     pub(crate) end: f64,
     notes: Vec<LiveNote>,
-    target_clip: Option<usize>,
+    pub(crate) target_clip: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -345,10 +345,26 @@ impl MidiTake {
         y: impl Fn(u8) -> f32,
         height: f32,
     ) {
+        self.paint_on_roll(painter, color, x, |pitch| Some(y(pitch)), height);
+    }
+
+    /// Overlay live and held recorded notes onto an editable piano roll grid
+    /// (Nota ea4778c2 managed/Nota.App/PianoRollView.cs 2816-2830).
+    pub(crate) fn paint_on_roll(
+        &self,
+        painter: &Painter,
+        color: Color32,
+        x: impl Fn(f64) -> f32,
+        y: impl Fn(u8) -> Option<f32>,
+        height: f32,
+    ) {
         for note in &self.notes {
+            let Some(top) = y(note.pitch) else {
+                continue;
+            };
             let left = x(note.start);
             let right = x(note.end).max(left + 2.0);
-            let rect = Rect::from_min_size(pos2(left, y(note.pitch)), vec2(right - left, height));
+            let rect = Rect::from_min_size(pos2(left, top), vec2(right - left, height));
             if rect.intersects(painter.clip_rect()) {
                 painter.rect_filled(
                     rect,
@@ -883,5 +899,215 @@ pub(super) mod tests {
             generation
         );
         assert!(!desktop.workspace.as_ref().unwrap().session.is_dirty());
+    }
+
+    #[test]
+    fn f0694_editable_piano_roll_overlays_held_notes_and_edits_during_a_take() {
+        // Nota ea4778c2 keeps the piano roll interactive during a take and draws live/held
+        // take notes on top of the clip grid (managed/Nota.App/PianoRollView.cs 2816-2830).
+        let ctx = egui::Context::default();
+        theme::install_offscreen(&ctx, false);
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120},
+                "tracks":[{
+                    "type":1,"armed":true,"name":"Take",
+                    "midiClips":[{
+                        "startBeat":0,"lengthBeats":4,"active":true,
+                        "notes":[{"pitch":60,"start":0.0,"length":1.0,"velocity":0.8}]
+                    }]
+                }]
+            }))
+            .unwrap();
+        let mut desktop = Desktop::empty(None, Vec::new());
+        desktop.workspace = Some(Workspace::new(document, &ctx, false));
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = desktop.workspace.as_ref().unwrap();
+        let generation = workspace.session.stamp().generation;
+        let track = workspace.session.track_id(0).unwrap();
+        let color = theme::track_color(workspace.song.track(track).unwrap().color);
+        let selected = Selection {
+            track,
+            clip: Some(0),
+        };
+        let (mut capture, mut input) = super::super::Capture::synthetic_midi_preview(
+            temp.path(),
+            &workspace.session,
+            ndms_recording::RecordingSpan {
+                start: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: None,
+                project_loop: None,
+            },
+            &[0],
+            true,
+        );
+        // Hold pitch 61 (C#4) from beat 0.5 while recording over the existing clip.
+        assert_eq!(input.push(generation, 12_000, &[event(0, false)]), 1);
+        capture.preview_test_clock(24_000);
+        desktop.recording.phase = Phase::Capturing(Box::new(capture));
+        let takes = await_take(&desktop, |takes| {
+            takes.first().is_some_and(|take| take.notes.len() == 1)
+        });
+        assert_eq!(takes[0].target_clip, Some(0));
+
+        // 1. Live/held note is overlaid on top of the editable piano roll and grows with the clock.
+        let mut paint_roll = |desktop: &mut Desktop, takes: &[MidiTake]| -> Vec<Rect> {
+            let workspace = desktop.workspace.as_mut().unwrap();
+            let mut rects = Vec::new();
+            let drawn = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = workspace.editor.show(
+                            ui,
+                            &workspace.session,
+                            &workspace.song,
+                            &workspace.assets,
+                            Some(selected),
+                            EditorTransport {
+                                beat: takes[0].now,
+                                arrangement: None,
+                                recording: MidiTake::editor_target(takes, None, Some(selected)),
+                            },
+                        );
+                    });
+                },
+            );
+            fn collect_live(shape: &egui::Shape, color: Color32, out: &mut Vec<Rect>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|s| collect_live(s, color, out))
+                    }
+                    egui::Shape::Rect(rect)
+                        if rect.fill == color && (1.0..=11.0).contains(&rect.rect.height()) =>
+                    {
+                        out.push(rect.rect)
+                    }
+                    _ => {}
+                }
+            }
+            for shape in &drawn.shapes {
+                collect_live(&shape.shape, color, &mut rects);
+            }
+            rects
+        };
+        let early = paint_roll(&mut desktop, &takes);
+        assert_eq!(early.len(), 1, "expected live held note overlay: {early:?}");
+        let Phase::Capturing(capture) = &mut desktop.recording.phase else {
+            panic!()
+        };
+        capture.preview_test_clock(48_000);
+        let later = desktop
+            .recording
+            .midi_takes(&desktop.workspace.as_ref().unwrap().session);
+        let grown = paint_roll(&mut desktop, &later);
+        assert_eq!(
+            grown.len(),
+            1,
+            "expected grown held note overlay: {grown:?}"
+        );
+        assert!(
+            grown[0].width() > early[0].width(),
+            "held note should grow on the editable roll ({:?} -> {:?})",
+            early[0],
+            grown[0]
+        );
+
+        // 2. The piano roll remains editable during the take (clicking "Add note" produces a command
+        //    that applies to the open project while the take continues).
+        let mut add_button_pos = None;
+        let out_first = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let workspace = desktop.workspace.as_mut().unwrap();
+                    let _ = workspace.editor.show(
+                        ui,
+                        &workspace.session,
+                        &workspace.song,
+                        &workspace.assets,
+                        Some(selected),
+                        EditorTransport {
+                            beat: later[0].now,
+                            arrangement: None,
+                            recording: MidiTake::editor_target(&later, None, Some(selected)),
+                        },
+                    );
+                });
+            },
+        );
+        for shape in &out_first.shapes {
+            fn find_add(shape: &egui::Shape, found: &mut Option<egui::Pos2>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| find_add(s, found)),
+                    egui::Shape::Text(text) if text.galley.text() == "Add note" => {
+                        *found = Some(text.pos + text.galley.rect.center().to_vec2());
+                    }
+                    _ => {}
+                }
+            }
+            find_add(&shape.shape, &mut add_button_pos);
+        }
+        let pos = add_button_pos.expect("editable piano roll toolbar should show Add note");
+        let mut emitted = Vec::new();
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let workspace = desktop.workspace.as_mut().unwrap();
+                        emitted.extend(workspace.editor.show(
+                            ui,
+                            &workspace.session,
+                            &workspace.song,
+                            &workspace.assets,
+                            Some(selected),
+                            EditorTransport {
+                                beat: later[0].now,
+                                arrangement: None,
+                                recording: MidiTake::editor_target(&later, None, Some(selected)),
+                            },
+                        ));
+                    });
+                },
+            );
+        }
+        assert!(
+            !emitted.is_empty(),
+            "clicking Add note on the piano roll during a take must emit an edit command"
+        );
+        let stamp = desktop.workspace.as_ref().unwrap().session.stamp();
+        desktop.dispatch(crate::Action::PanelCommands(stamp, emitted), &ctx);
+        assert!(desktop.recording.capturing());
+        let clip_notes = desktop
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(clip_notes.len(), 2, "edit should apply while take runs");
     }
 }
