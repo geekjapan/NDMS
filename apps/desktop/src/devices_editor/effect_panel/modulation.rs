@@ -2,6 +2,7 @@
 // Views follow Nota FlangerViews, PhaserViews and ChorusViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::f64::consts::{PI, TAU};
 
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Rect, Shape, Stroke, StrokeKind, Ui};
@@ -371,7 +372,7 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, hz: f64) -> Readings 
         ui.colored_label(VOICE_INK[1], "R");
         ui.label(format!("{hz:.2} Hz · 2 × {:.2} s", hz.recip()));
         if !on {
-            ui.label("Bypassed");
+            ui.label(loc("Bypassed"));
         }
     });
     if let Some(plot) = &plot {
@@ -479,7 +480,7 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) -> Readings {
     let view = ui.id().with("voice units");
     let mut cents = ui.data(|d| d.get_temp::<bool>(view)).unwrap_or(mode == 2);
     ui.horizontal_wrapped(|ui| {
-        ui.strong("Voices");
+        ui.strong(loc("Voices"));
         for (value, label) in [(false, "Delay"), (true, "Detune")] {
             if ui.selectable_value(&mut cents, value, label).clicked() {
                 ui.data_mut(|d| d.insert_temp(view, cents));
@@ -603,7 +604,7 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) -> Readings {
         }
         ui.label(format!("Stereo width {:.0}%", width * 200.0));
         if !on {
-            ui.label("Bypassed");
+            ui.label(loc("Bypassed"));
         }
     });
     if let Some(plot) = &plot {

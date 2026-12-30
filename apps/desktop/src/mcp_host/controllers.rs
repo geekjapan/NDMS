@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::sync::{Arc, Weak};
 
 use eframe::egui;
@@ -79,17 +80,19 @@ impl Grants {
     ) {
         ui.checkbox(
             &mut self.share,
-            "Share this controller input, loaded profile information, and the Session and device selections",
+            loc("Share this controller input, loaded profile information, and the Session and device selections"),
         );
         if self.share && self.input.is_none() {
-            ui.label(
+            ui.label(loc(
                 "For MIDI Learn, connect a uniquely named controller and turn sharing off and on.",
-            );
+            ));
         }
         if self.share {
             ui.checkbox(
                 &mut self.port_names,
-                "Share the names of all MIDI controller ports, including ports connected later",
+                crate::settings::loc(
+                    "Share the names of all MIDI controller ports, including ports connected later",
+                ),
             );
             self.performance.show(ui, prefs);
         } else {
@@ -97,7 +100,7 @@ impl Grants {
             self.performance = inputs::Inputs::default();
         }
         if self.share && scripting {
-            ui.checkbox(&mut self.scripts, "Let approved local scripts read this project's shared MIDI input, recent activity, mappings, profiles and device focus");
+            ui.checkbox(&mut self.scripts, loc("Let approved local scripts read this project's shared MIDI input, recent activity, mappings, profiles and device focus"));
         } else {
             self.scripts = false;
         }
@@ -109,7 +112,7 @@ impl Grants {
                 .is_some_and(|grant| grant.remove);
             ui.checkbox(
                 &mut change,
-                "Let approved local scripts request changes to this MIDI input",
+                loc("Let approved local scripts request changes to this MIDI input"),
             );
             let mut reload = self
                 .script_controls
@@ -121,11 +124,11 @@ impl Grants {
                     .as_ref()
                     .is_some_and(|scope| scope.profile_scope.is_some())
                 {
-                    ui.checkbox(&mut reload, "Let approved local scripts request reloading the selected MIDI profiles for all connected controllers");
+                    ui.checkbox(&mut reload, loc("Let approved local scripts request reloading the selected MIDI profiles for all connected controllers"));
                 }
                 ui.checkbox(
                     &mut remove,
-                    "Let approved local scripts request removing one or all learned mappings",
+                    loc("Let approved local scripts request removing one or all learned mappings"),
                 );
             }
             self.set_script_controls(change, remove, reload);
@@ -133,15 +136,18 @@ impl Grants {
             self.script_controls = None;
         }
         if self.share {
-            ui.checkbox(&mut self.change, "Allow MIDI Learn and controller changes");
+            ui.checkbox(
+                &mut self.change,
+                loc("Allow MIDI Learn and controller changes"),
+            );
             if self.change {
-                ui.checkbox(&mut self.remove, "Allow removal of learned mappings");
+                ui.checkbox(&mut self.remove, loc("Allow removal of learned mappings"));
                 ui.checkbox(
                     &mut self.reload_profiles,
-                    "Allow reloading profile JSON files chosen in Audio and MIDI devices",
+                    loc("Allow reloading profile JSON files chosen in Audio and MIDI devices"),
                 );
                 if controller_test_enabled() {
-                    ui.checkbox(&mut self.simulate, "Allow virtual controller tests");
+                    ui.checkbox(&mut self.simulate, loc("Allow virtual controller tests"));
                 }
             }
         }

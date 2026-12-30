@@ -118,11 +118,8 @@ pub(crate) fn instrument(
 ) -> Result<(), SessionError> {
     let kind = i32::try_from(kind)
         .map_err(|_| SessionError::InvalidEdit("instrument kind is unavailable"))?;
-    edit.create_track_with_id(
-        TrackKind::Instrument,
-        TrackKind::DEFAULT_INSTRUMENT_NAME,
-        id,
-    )?;
+    // Unnamed, so the window shows the instrument's own name (TrackNames.cs:21-25).
+    edit.create_track_with_id(TrackKind::Instrument, "", id)?;
     let track = edit.ids.0.last().expect("new instrument track identity").id;
     crate::device::apply(
         edit,

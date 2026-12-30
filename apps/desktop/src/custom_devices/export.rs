@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,8 +9,6 @@ use std::time::SystemTime;
 use eframe::egui;
 use ndms_scripts::LibraryDirectory;
 use tempfile::NamedTempFile;
-
-use crate::settings::Translation;
 
 #[derive(PartialEq)]
 struct ExistingFile {
@@ -70,15 +69,14 @@ impl<T> Confirmation<T> {
 
     pub(crate) fn show(pending: &mut Option<Self>, ui: &egui::Ui) -> Option<(Destination, T)> {
         let request = pending.as_ref()?;
-        let tr = Translation::shared(ui.ctx());
         let modal = egui::Modal::new(ui.id().with("replace-export")).show(ui.ctx(), |ui| {
             ui.set_max_width(420.0_f32.min(ui.ctx().content_rect().width() - 32.0));
-            ui.heading(tr.text("Replace existing file?"));
+            ui.heading(loc("Replace existing file?"));
             ui.label(request.destination.path.display().to_string());
             ui.horizontal(|ui| {
                 (
-                    ui.button(tr.text("Cancel export")).clicked(),
-                    ui.button(tr.text("Replace")).clicked(),
+                    ui.button(loc("Cancel export")).clicked(),
+                    ui.button(loc("Replace")).clicked(),
                 )
             })
             .inner

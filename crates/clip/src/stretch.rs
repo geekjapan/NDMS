@@ -10,10 +10,9 @@ use crate::{
     warp::{WarpPlan, WarpSource},
 };
 
-const BLOCK: usize = 16_384;
+pub(crate) const BLOCK: usize = 16_384;
 const MAX_RATIO: f64 = 4.0;
 const INPUT_LIMIT: usize = BLOCK * 4 + 8192;
-pub(crate) const MAX_CACHE_FRAMES: usize = 32 * 1024 * 1024;
 
 pub(crate) fn validate_rate(output_rate: f64) -> Result<(), ClipError> {
     if !(1_000.0..=768_000.0).contains(&output_rate) {
@@ -39,25 +38,8 @@ pub(crate) enum Mode {
     ComplexPro,
 }
 
-pub(crate) fn render(
-    audio: &WarpSource,
-    channels: u16,
-    output_rate: f64,
-    pitch: f32,
-    mode: Mode,
-    plan: &WarpPlan,
-) -> Result<Vec<[f32; 2]>, ClipError> {
-    if plan.cache_frames == 0 {
-        return Ok(Vec::new());
-    }
-    let mut work = Work::new(audio, channels, output_rate, pitch, mode, plan)?;
-    work.step(audio, plan, usize::MAX)?;
-    Ok(work.finish())
-}
-
 pub(crate) struct Work {
     stretch: Stretch,
-    samples: Vec<[f32; 2]>,
     channels: u16,
     source: i64,
     lead: f64,
@@ -75,10 +57,6 @@ impl Work {
         plan: &WarpPlan,
     ) -> Result<Self, ClipError> {
         validate_rate(output_rate)?;
-        let length = usize::try_from(plan.cache_frames)
-            .ok()
-            .filter(|&length| length <= MAX_CACHE_FRAMES)
-            .ok_or_else(|| invalid("stretch cache exceeds the clip frame limit"))?;
         let rate_ratio = f64::from(audio.sample_rate()) / output_rate;
         let pitch_factor = pitch_factor(pitch, rate_ratio)?;
 
@@ -101,12 +79,6 @@ impl Work {
             formant,
         )?;
 
-        let mut samples = Vec::new();
-        samples
-            .try_reserve_exact(length)
-            .map_err(|_| invalid("unable to allocate the stretch cache"))?;
-        samples.resize(length, [0.0; 2]);
-
         let source_at = |frame| plan.stream_source_at(frame, audio.frames());
         let ratio_span = plan.ratio_span();
         let start = source_at(0.0);
@@ -121,11 +93,7 @@ impl Work {
             start: 0,
             reversed: false,
         };
-        if let Some(block) = samples.get_mut(..BLOCK) {
-            stretch.process(&silence, BLOCK, block)?;
-        } else {
-            stretch.process(&silence, BLOCK, &mut vec![[0.; 2]; BLOCK])?;
-        }
+        stretch.process(&silence, BLOCK, &mut vec![[0.; 2]; BLOCK])?;
         stretch.seek(
             &silence,
             (stretch.input_latency() + stretch.output_latency() + 1).min(INPUT_LIMIT),
@@ -138,7 +106,6 @@ impl Work {
         let next = start_frame + lookahead as i64;
         Ok(Self {
             stretch,
-            samples,
             channels,
             source: next,
             lead: next as f64 - start,
@@ -147,47 +114,36 @@ impl Work {
         })
     }
 
-    pub(crate) fn written(&self) -> usize {
-        self.written
-    }
-
-    pub(crate) fn step(
+    /// Stretch the next block of at most [`BLOCK`] frames.
+    pub(crate) fn fill(
         &mut self,
         audio: &WarpSource,
         plan: &WarpPlan,
-        budget: usize,
+        output: &mut [[f32; 2]],
     ) -> Result<(), ClipError> {
-        let start = self.written;
-        let end = self.samples.len().min(start.saturating_add(budget));
-        for chunk in self.samples[start..end].chunks_mut(BLOCK) {
-            let next = self.written + chunk.len();
-            let source_end =
-                (plan.stream_source_at(next as f64, audio.frames()) + self.lead).round() as i64;
-            let input_length = (source_end - self.source).clamp(0, INPUT_LIMIT as i64) as usize;
-            let input = Input::prepare(
-                audio,
-                self.source,
-                plan.reverse_source(),
-                input_length,
-                &mut self.input_scratch,
-            )?;
-            self.stretch.process(&input, input_length, chunk)?;
-            if self.channels == 1 {
-                for frame in chunk.iter_mut() {
-                    frame[1] = frame[0];
-                }
+        let next = self.written + output.len();
+        let source_end =
+            (plan.stream_source_at(next as f64, audio.frames()) + self.lead).round() as i64;
+        let input_length = (source_end - self.source).clamp(0, INPUT_LIMIT as i64) as usize;
+        let input = Input::prepare(
+            audio,
+            self.source,
+            plan.reverse_source(),
+            input_length,
+            &mut self.input_scratch,
+        )?;
+        self.stretch.process(&input, input_length, output)?;
+        if self.channels == 1 {
+            for frame in output.iter_mut() {
+                frame[1] = frame[0];
             }
-            if chunk.iter().flatten().any(|value| !value.is_finite()) {
-                return Err(invalid("stretch generated non-finite samples"));
-            }
-            self.source += input_length as i64;
-            self.written = next;
         }
+        if output.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(invalid("stretch generated non-finite samples"));
+        }
+        self.source += input_length as i64;
+        self.written = next;
         Ok(())
-    }
-
-    pub(crate) fn finish(self) -> Vec<[f32; 2]> {
-        self.samples
     }
 }
 

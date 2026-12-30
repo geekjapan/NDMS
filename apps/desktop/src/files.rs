@@ -38,7 +38,7 @@ fn parse_initial_path(
             Some(flag) if flag.eq_ignore_ascii_case("--safe-graphics") => safe = true,
             Some("--help") => {
                 println!(
-                    "{USAGE}\n\n--safe-graphics (or NOTA_SAFE_GRAPHICS=1 or NDMS_SAFE_GRAPHICS=1) draws with the CPU for this launch. Linux requires X11 or XWayland.\n\nSet NDMS_DESKTOP_STATE_DIR to keep settings, logs, autosaves and recovery in a separate directory."
+                    "{USAGE}\n\n--safe-graphics (or NOTA_SAFE_GRAPHICS=1 or NDMS_SAFE_GRAPHICS=1) draws with the CPU for this launch. Linux requires X11 or XWayland.\n\nSet NDMS_DESKTOP_STATE_DIR to keep settings, logs, autosaves and recovery in a separate directory.\n\nSet NDMS_NO_AUDIO_DEVICE=1 to play silently without opening an audio device, unless you connect one in Audio and MIDI devices."
                 );
                 std::process::exit(0);
             }
@@ -177,10 +177,7 @@ pub fn choose_stems_destination(
         return Some(path);
     }
     let title = if name.is_empty() {
-        match language {
-            Language::English => "Choose a folder for the stems",
-            Language::Japanese => "ステムの保存先フォルダーを選択",
-        }
+        language.text("Choose a folder for the stems")
     } else {
         language.text("Choose a parent folder for the stems")
     };
