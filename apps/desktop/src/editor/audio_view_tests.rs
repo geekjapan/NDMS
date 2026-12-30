@@ -354,7 +354,7 @@ fn arrangement_waveform_modes_and_shared_adsr_handles_update_the_same_clip() {
     );
     assert!(commands.is_empty());
     assert!(held.shapes.iter().any(|shape| matches!(&shape.shape,
-        Shape::Text(text) if text.galley.text().starts_with("Attack ") && text.galley.text().ends_with(" ms")
+        Shape::Text(text) if text.galley.text().starts_with("Attack ") && text.galley.text().ends_with("\u{2009}ms")
     )));
     let ghost = tone.linear_multiply(0.22).gamma_multiply(140.0 / 255.0);
     assert!(held.shapes.iter().any(|shape| matches!(&shape.shape,
@@ -465,7 +465,7 @@ fn arrangement_waveform_modes_and_shared_adsr_handles_update_the_same_clip() {
         }]
     );
 
-    let destination = release - vec2((waveform.width() as f32 - 10.0) * 0.1, 0.0);
+    let destination = release - vec2(waveform.width() as f32 * 0.1, 0.0);
     assert!(
         draw_editor(vec![Event::PointerMoved(release), button(release, true)])
             .1
@@ -474,7 +474,7 @@ fn arrangement_waveform_modes_and_shared_adsr_handles_update_the_same_clip() {
     let (held, commands) = draw_editor(vec![Event::PointerMoved(destination)]);
     assert!(commands.is_empty());
     assert!(held.shapes.iter().any(|shape| matches!(&shape.shape,
-        Shape::Text(text) if text.galley.text().starts_with("Release ") && text.galley.text().ends_with(" ms")
+        Shape::Text(text) if text.galley.text().starts_with("Release ") && text.galley.text().ends_with("\u{2009}ms")
     )));
     let (_, commands) = draw_editor(vec![button(destination, false)]);
     let [Command::SetAudioClipAdsr { clip, adsr: both }] = commands.as_slice() else {
@@ -552,7 +552,8 @@ fn smooth_waveform_slopes_between_samples_and_feathers_both_edges_at_device_scal
 }
 
 #[test]
-fn dragging_audio_trim_previews_new_samples_and_dims_the_hidden_region() {
+/// The clip itself takes the new length (ArrangementView.LaneControl.cs 598-622 and 2359-2416).
+fn dragging_audio_trim_shows_new_samples_and_leaves_the_hidden_region_out() {
     let session = session(json!({"sample":SAMPLE, "startBeat":1, "lengthFrames":24_000}));
     let mut samples = vec![[0.0; 2]; 96_000];
     samples[17_000..20_000].fill([0.5, -0.5]);
@@ -601,13 +602,10 @@ fn dragging_audio_trim_previews_new_samples_and_dims_the_hidden_region() {
             .unwrap_or_else(|| panic!("Expected a visible peak contour during {stage}"))
     };
     let contour_ink = |ink: Color32| ink.gamma_multiply(140.0 / 255.0);
+    let clip_ink = contour_ink(track_color(track.color));
     let stamp = session.stamp();
     let (original, _) = draw(vec![]);
-    let (bounds, strongest_original) = peak(
-        original,
-        contour_ink(track_color(track.color)),
-        "initial draw",
-    );
+    let (bounds, strongest_original) = peak(original, clip_ink, "initial draw");
     let edge = pos2(bounds.right(), bounds.top() - 8.0);
     let extend = edge + vec2(120.0, 0.0);
     assert!(
@@ -617,7 +615,7 @@ fn dragging_audio_trim_previews_new_samples_and_dims_the_hidden_region() {
     );
     let (preview, commands) = draw(vec![Event::PointerMoved(extend)]);
     assert!(commands.is_empty());
-    let (revealed, transient) = peak(preview, contour_ink(color(AMBER)), "extension");
+    let (revealed, transient) = peak(preview, clip_ink, "extension");
     assert!((revealed.right() - bounds.right() - 120.0).abs() < 2.0);
     assert!((transient.x - bounds.right() - 80.0).abs() < 8.0);
     assert!(transient.y < strongest_original.y - 4.0);
@@ -625,13 +623,19 @@ fn dragging_audio_trim_previews_new_samples_and_dims_the_hidden_region() {
     let shorten = edge - vec2(40.0, 0.0);
     let (preview, commands) = draw(vec![Event::PointerMoved(shorten)]);
     assert!(commands.is_empty());
-    let mask = color(CANVAS).linear_multiply(0.75);
-    assert!(preview.shapes.iter().any(|shape| {
-        matches!(&shape.shape, Shape::Rect(rect) if rect.fill == mask
-            && rect.rect.x_range().contains(strongest_original.x)
-            && rect.rect.right() == bounds.right())
-    }));
-    let (retained, quiet) = peak(preview, contour_ink(color(AMBER)), "shortening");
+    let body = mix(color(CANVAS), track_color(track.color), 0.18);
+    let bodies: Vec<_> = preview
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Rect(rect) if rect.fill == body => Some(rect.rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert!((bounds.right() - bodies[0].right() - 40.0).abs() < 2.0);
+    assert!(!bodies[0].x_range().contains(strongest_original.x));
+    let (retained, quiet) = peak(preview, clip_ink, "shortening");
     assert!((bounds.right() - retained.right() - 40.0).abs() < 2.0);
     assert!(quiet.y > strongest_original.y + 4.0);
     assert_eq!(session.stamp(), stamp);
@@ -781,15 +785,9 @@ fn check_adsr_draft(pick_adsr: bool) {
         .flatten()
         .flat_map(|tree| &tree.nodes)
     };
-    let label = nodes()
-        .find(|(_, node)| {
-            node.role() == egui::accesskit::Role::Label && node.value() == Some("Attack curve")
-        })
-        .expect("attack curve label")
-        .0;
     let curve = nodes()
         .find(|(_, node)| {
-            node.labelled_by().contains(&label)
+            node.label() == Some("Attack curve")
                 && node.supports_action(egui::accesskit::Action::SetValue)
         })
         .and_then(|(_, node)| node.bounds())
@@ -798,6 +796,7 @@ fn check_adsr_draft(pick_adsr: bool) {
         (curve.x0 + curve.x1) as f32 / 2.0,
         (curve.y0 + curve.y1) as f32 / 2.0,
     );
+    // 140 px run from one end of the cell to the other (CurveCell.cs:24, 84).
     let raised = center - vec2(0.0, 50.0);
     let release = center - vec2(0.0, 70.0);
     let mut handles: Vec<_> = open
@@ -813,7 +812,7 @@ fn check_adsr_draft(pick_adsr: bool) {
         })
         .collect();
     handles.sort_by(|a, b| a.x.total_cmp(&b.x));
-    let mut cases = vec![(center, raised, release, 0.125, 1.0, 0.7)];
+    let mut cases = vec![(center, raised, release, 0.125, 1.0, 1.0)];
     if pick_adsr {
         let [attack, release] = handles.as_slice() else {
             panic!("expected the attack and release squares: {handles:?}");
@@ -846,7 +845,7 @@ fn check_adsr_draft(pick_adsr: bool) {
             assert!(commands.is_empty());
             assert_eq!(session.stamp(), stamp);
             let held_gain = if expected_curve > 0.0 {
-                1.0 / (1.0 + (-2.0_f32).exp())
+                1.0 / (1.0 + (-4.0 * 50.0 * 2.0 / 140.0_f32).exp())
             } else {
                 1.0 / 3.0
             };
@@ -893,7 +892,7 @@ fn check_adsr_draft(pick_adsr: bool) {
                 session.apply(stamp, &commands).unwrap();
                 let committed = heights(&draw(&session, vec![]).0);
                 let gain = if expected_curve > 0.0 {
-                    1.0 / (1.0 + (-2.8_f32).exp())
+                    1.0 / (1.0 + (-4.0_f32).exp())
                 } else {
                     held_gain
                 };
@@ -3265,3 +3264,4 @@ fn f2043_envelope_remapped_fine_motion_is_one_quarter_step_and_undoable() {
 }
 
 mod linked_edits;
+mod split_channels;

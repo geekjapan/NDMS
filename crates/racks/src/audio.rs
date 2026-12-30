@@ -86,21 +86,21 @@ enum Target {
 }
 
 #[derive(Default)]
-struct Compensation {
+pub(crate) struct Compensation {
     ring: Vec<Frame>,
     head: usize,
     filled: usize,
 }
 
 impl Compensation {
-    fn new(frames: usize) -> Self {
+    pub(crate) fn new(frames: usize) -> Self {
         Self {
             ring: vec![[0.; 2]; frames.min(MAX_COMPENSATION)],
             ..Self::default()
         }
     }
 
-    fn process(&mut self, frames: &mut [Frame]) {
+    pub(crate) fn process(&mut self, frames: &mut [Frame]) {
         if self.ring.is_empty() {
             return;
         }
@@ -126,7 +126,7 @@ impl Compensation {
         }
     }
 
-    fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         self.filled = 0;
     }
 }
@@ -389,6 +389,7 @@ impl AudioRack {
         let any_solo = state.chains.iter().any(|chain| chain.solo);
         let mut latency = 0usize;
         let mut reported = 0usize;
+        let mut workers = 0usize;
         let mut tail = 0u64;
         let mut timings = Vec::with_capacity(state.chains.len());
         let mut chains = Vec::with_capacity(state.chains.len());
@@ -426,17 +427,29 @@ impl AudioRack {
             let chain_tail = devices.iter().fold(chain_latency as u64, |sum, dev| {
                 sum.saturating_add(dev.tail())
             });
+            let chain_workers = if hosts.align_workers {
+                chain_latency.saturating_sub(chain_reported)
+            } else {
+                0
+            };
             if mode == Mode::Series {
                 if active {
                     latency = latency.saturating_add(chain_latency);
                     reported = reported.saturating_add(chain_reported);
+                    workers = workers.saturating_add(chain_workers);
                     tail = tail.saturating_add(chain_tail);
                 }
             } else {
                 latency = latency.max(chain_latency);
                 reported = reported.max(chain_reported);
+                workers = workers.max(chain_workers);
             }
-            timings.push((chain_latency, chain_tail));
+            let aligned = if state.pdc {
+                chain_latency
+            } else {
+                chain_workers
+            };
+            timings.push((aligned, chain_tail));
             chains.push(PreparedChain {
                 ramp_limits: vec![usize::MAX; devices.len()],
                 devices,
@@ -449,12 +462,13 @@ impl AudioRack {
             });
         }
         if !state.pdc {
-            latency = 0;
+            // The switch leaves what the plug-ins report in the sound, but not the workers' time.
+            latency = workers;
             reported = 0;
         }
         if mode != Mode::Series {
-            for (chain, (chain_latency, chain_tail)) in chains.iter_mut().zip(timings) {
-                let delay = latency.saturating_sub(chain_latency);
+            for (chain, (aligned, chain_tail)) in chains.iter_mut().zip(timings) {
+                let delay = latency.saturating_sub(aligned);
                 chain.delay = Compensation::new(delay);
                 if chain.active {
                     tail = tail.max(chain_tail.saturating_add(delay.min(MAX_COMPENSATION) as u64));
@@ -481,7 +495,7 @@ impl AudioRack {
                 } = binding.target
                     && let AudioChild::Hosted(host) = &mut chains[chain].devices[slot]
                 {
-                    host.set_macro_parameter(
+                    host.start_macro_parameter(
                         parameter,
                         binding.mapping.value(state.macro_values[index]),
                     );

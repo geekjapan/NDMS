@@ -21,6 +21,7 @@ sys.dont_write_bytecode = True
 from inventory import check_register, collect, collect_notices, is_release_version, release_version, sha256, source
 from native import command, glibc_symbols, inspect, text, version
 from source_build import ARCHIVE, compile_source, inventory_source, prepare_source, verify_build
+from windows_setup import setup_files, without_uninstaller
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "packaging"
@@ -376,6 +377,13 @@ def verify_appimage_runtime(artifact, arch, expected):
     raise ValueError("AppImage embedded runtime checksum differs from the recorded source")
 
 
+def build_setup(stage, artifact, version, files):
+    files.write_text(setup_files(file_inventory(stage), file_names("windows")), encoding="utf-8")
+    define = "/D" if os.name == "nt" else "-D"
+    command("makensis", f"{define}VERSION={version}", f"{define}OUTPUT={artifact}",
+            f"{define}STAGE={stage}", f"{define}FILES={files}", CONFIG / "windows/ndms.nsi")
+
+
 def container(triple, stage, artifact, runtime, document):
     kind, arch = TARGETS[triple]
     _, resources = layout(stage, kind)
@@ -385,6 +393,8 @@ def container(triple, stage, artifact, runtime, document):
         _, installed_resources = layout(extracted, kind)
         if sha256(installed_resources / MANIFEST) != manifest_digest:
             raise ValueError("Extracted package manifest differs from the staged package")
+        if kind == "windows":
+            without_uninstaller(extracted)
         verify_package(triple, extracted)
 
     receipt = {"artifact": artifact.name, "target": triple, "version": document["version"],
@@ -392,11 +402,10 @@ def container(triple, stage, artifact, runtime, document):
     if kind == "macos":
         receipt["macos_ad_hoc_signing"] = image_macos(triple, stage, artifact, document)
     elif kind == "windows":
-        define = "/D" if os.name == "nt" else "-D"
-        command("makensis", f"{define}VERSION={document['version']}", f"{define}OUTPUT={artifact}",
-                f"{define}STAGE={stage}", CONFIG / "windows/ndms.nsi")
         with tempfile.TemporaryDirectory(prefix="setup-", dir=artifact.parent) as scratch:
-            extracted = Path(scratch)
+            build_setup(stage, artifact, document["version"], Path(scratch) / "files.nsh")
+            extracted = Path(scratch) / "payload"
+            extracted.mkdir()
             command("7z", "x", "-y", f"-o{extracted}", artifact)
             if (extracted / "$INSTDIR").is_dir():
                 extracted = extracted / "$INSTDIR"

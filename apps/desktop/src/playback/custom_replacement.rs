@@ -65,15 +65,21 @@ impl Playback {
         session: &mut ProjectSession,
         reviewed: ReplacementReview,
     ) -> Result<Notice, String> {
-        if self.playing || self.custom_replacement.is_some() {
+        if self.custom_replacement.is_some() || self.playing && !reviewed.starts_device() {
             return Err("Playback changed. Review the draft again.".into());
         }
+        let target = reviewed.target();
         let rate = self
             .output
             .as_ref()
             .map_or(48_000, |output| output.sample_rate());
-        self.custom_permissions
-            .apply_stopped(session, reviewed, rate)
+        let notice = self
+            .custom_permissions
+            .apply_stopped(session, reviewed, rate)?;
+        if self.playing && !self.starts_custom_during_playback(target) {
+            self.custom_permissions_changed(Some(session));
+        }
+        Ok(notice)
     }
 
     pub(crate) fn begin_custom_replacement(

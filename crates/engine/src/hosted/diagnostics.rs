@@ -48,6 +48,7 @@ fn processor(rate: u32) -> Result<(HostedProcessor, TraceSink), HostedInsertErro
             budget: super::budget::WorkerBudget::new(),
             stopped_at: u64::MAX.into(),
             sample_phase: 0.into(),
+            scene_meter: 0.into(),
         }),
         automation::AutomationLanes::empty(rate),
     )?;
@@ -1308,11 +1309,12 @@ mod tests {
             export default device({
                 kind: "midi",
                 onNote(n) {
-                    if (n.pitch == 61) {
-                        for (let i = 0; i < 17; i++) send(n);
-                    } else {
-                        send({ ...n, pitch: n.pitch + 7 });
+                    // Five notes in one block use up its instruction budget.
+                    let x = 0;
+                    for (let i = 0; i < 40; i++) {
+                        for (let j = 0; j < 200; j++) x = Math.sin(x + j);
                     }
+                    send({ ...n, pitch: n.pitch + 7, velocity: n.velocity + x * 0 });
                 }
             });
             "#,
@@ -1359,13 +1361,15 @@ mod tests {
             pitch,
             velocity: 1.0,
         };
-        let mut step = |channel, kind| {
-            graph
-                .queue_live_midi(&[LiveMidiEvent::new(Event {
-                    channel,
-                    ..event(0, kind)
-                })])
-                .unwrap();
+        let mut steps = |channel, kinds: &[MidiEventKind]| {
+            for &kind in kinds {
+                graph
+                    .queue_live_midi(&[LiveMidiEvent::new(Event {
+                        channel,
+                        ..event(0, kind)
+                    })])
+                    .unwrap();
+            }
             graph.process_track_tap(
                 &mut [[0.0; 2]; BLOCK_FRAMES],
                 0,
@@ -1373,12 +1377,11 @@ mod tests {
             )
         };
 
-        step(1, press(1, 60)).unwrap();
+        steps(1, &[press(1, 60)]).unwrap();
         assert_eq!(notes.sounding_notes(0), Some([0, 1 << (67 - 64)]));
-        assert!(matches!(
-            step(1, press(2, 61)),
-            Err(RenderError::CustomFault)
-        ));
+        let burst: [_; 5] = std::array::from_fn(|id| press(10 + id as u64, 61));
+        assert!(matches!(steps(1, &burst), Err(RenderError::CustomFault)));
+        let mut step = |channel, kind| steps(channel, &[kind]);
         assert_eq!(notes.sounding_notes(0), Some([0, 0]));
         let before_dry = serials.midi_output_serial();
         assert!(matches!(

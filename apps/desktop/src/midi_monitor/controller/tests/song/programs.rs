@@ -111,11 +111,14 @@ fn hosted_poll(
     controller.sync_project(Some(session));
     let now = midi_host_time();
     controller.queue_timed_for_test(session, packets.iter().map(|&p| (now, p)), true);
+    let surfaces = surface
+        .copied()
+        .and_then(|surface| hosted::Surfaces::new([surface]));
     let (commands, edits, _, _) = controller.poll_with_hosted(
         &Context::default(),
         (Some(session), session.track_id(0)),
         (true, false),
-        (surface, intent),
+        (surfaces.as_ref(), intent),
         &mut |_, _, _, _| {},
         None,
     );

@@ -124,6 +124,10 @@ enum PreparedProgram {
         layout: Arc<MosaicLayout>,
         path: PathBuf,
     },
+    RelinkFolder {
+        layout: Arc<MosaicLayout>,
+        slots: Vec<Option<usize>>,
+    },
 }
 
 impl PartialEq for PreparedFactoryMosaicPreset {
@@ -216,6 +220,27 @@ impl PreparedFactoryMosaicPreset {
         })
     }
 
+    /// Replace missing file references with samples located in a user-selected folder, keeping
+    /// every zone and group setting intact.
+    pub fn relink_folder(
+        layout: Arc<MosaicLayout>,
+        slots: Vec<Option<usize>>,
+        samples: Vec<impl Into<MosaicSample>>,
+    ) -> Result<Self, SessionError> {
+        let samples: Vec<_> = samples.into_iter().map(Into::into).collect();
+        if slots.len() != layout.file_references.len()
+            || !slots.iter().any(Option::is_some)
+            || slots.iter().flatten().any(|&slot| slot >= samples.len())
+        {
+            return Err(SessionError::InvalidEdit("Invalid Mosaic folder relink"));
+        }
+        Ok(Self {
+            program: PreparedProgram::RelinkFolder { layout, slots },
+            samples: samples.into(),
+            overrides: Vec::new(),
+        })
+    }
+
     /// Return only the ordinals and numeric fields used by script edits.
     pub fn script_snapshot(&self) -> Result<String, SessionError> {
         let PreparedProgram::Preset(program) = &self.program else {
@@ -264,6 +289,18 @@ impl PreparedFactoryMosaicPreset {
                     relink_state(candidate, position.track, old, layout, path, &self.samples)?;
                 rack.chains[chain].instrument.payload = Payload::Bytes(state);
             }
+            PreparedProgram::RelinkFolder { layout, slots } => {
+                let old = rack_mosaic_state(rack, chain)?;
+                let state = relink_folder_state(
+                    candidate,
+                    position.track,
+                    old,
+                    layout,
+                    slots,
+                    &self.samples,
+                )?;
+                rack.chains[chain].instrument.payload = Payload::Bytes(state);
+            }
         }
         register_samples(candidate, &self.samples);
         Ok(replaced)
@@ -310,6 +347,23 @@ impl PreparedFactoryMosaicPreset {
                 let reference = candidate.stage_tracked_state(&state)?;
                 set_program_reference(candidate, index, reference)
             }
+            PreparedProgram::RelinkFolder { layout, slots } => {
+                let index = checked_track(candidate, track)?;
+                let node = &candidate.manifest["tracks"][index]["instrument"];
+                let old = crate::device::read_native_state_from(&candidate.document, node)?
+                    .ok_or(SessionError::InvalidEdit("Missing Mosaic program"))?;
+                let mut state =
+                    relink_folder_state(candidate, index, &old, layout, slots, &self.samples)?;
+                let position = crate::identity::DevicePosition {
+                    track: index,
+                    kind: DeviceKind::Instrument,
+                    index: 0,
+                };
+                prune_program_slots(candidate, position, vec![&mut state], program_slots(&old))?;
+                register_samples(candidate, &self.samples);
+                let reference = candidate.stage_tracked_state(&state)?;
+                set_program_reference(candidate, index, reference)
+            }
         }
     }
 }
@@ -325,6 +379,20 @@ fn relink_state(
     let instrument = &mut candidate.manifest["tracks"][index]["instrument"];
     let offset = attach(instrument, candidate.document.to_mut(), samples)?;
     let program = layout.relinked_soundfont(authoring_program(Some(old))?, path, offset)?;
+    Ok(with_mosaic_program(Some(old), &program)?)
+}
+
+fn relink_folder_state(
+    candidate: &mut Candidate<'_>,
+    index: usize,
+    old: &[u8],
+    layout: &MosaicLayout,
+    slots: &[Option<usize>],
+    samples: &[MosaicSample],
+) -> Result<Vec<u8>, SessionError> {
+    let instrument = &mut candidate.manifest["tracks"][index]["instrument"];
+    let offset = attach(instrument, candidate.document.to_mut(), samples)?;
+    let program = layout.relinked_files(authoring_program(Some(old))?, slots, offset)?;
     Ok(with_mosaic_program(Some(old), &program)?)
 }
 

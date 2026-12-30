@@ -231,7 +231,7 @@ impl Control<'_> {
                     && lane["chain"] == chain
                     && lane["slot"] == i64::from(ndms_racks::grouping::MIDI_BASE) - slot as i64
             } else if let Some(name) = name {
-                named_slot(lane, -1) && lane["pluginParamId"] == name
+                named_slot(lane, self.key.1) && lane["pluginParamId"] == name
             } else {
                 AutomationLaneKey::from_lane(lane) == Some(self.key)
                     && lane["pluginParamId"].is_null()

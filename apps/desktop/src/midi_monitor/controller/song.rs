@@ -533,7 +533,7 @@ impl Song {
         session: &ProjectSession,
         source: LaunchSource,
         target: LearnTarget,
-        surface: Option<&hosted::Surface<'_>>,
+        surface: Option<&hosted::Surfaces<'_>>,
     ) -> Result<Command, &'static str> {
         let button = match target {
             LearnTarget::Transport(button) => Some(button),
@@ -660,7 +660,7 @@ pub(super) fn bind(
     session: &ProjectSession,
     source: LaunchSource,
     target: LearnTarget,
-    surface: Option<&hosted::Surface<'_>>,
+    surface: Option<&hosted::Surfaces<'_>>,
 ) -> Result<Command, &'static str> {
     let (target, name) = song_target(session, target, surface)?;
     Ok(Command::SetSongMidiMapping {
@@ -673,7 +673,7 @@ pub(super) fn bind(
 fn song_target(
     session: &ProjectSession,
     target: LearnTarget,
-    surface: Option<&hosted::Surface<'_>>,
+    surfaces: Option<&hosted::Surfaces<'_>>,
 ) -> Result<(SongMidiTarget, String), &'static str> {
     Ok(match target {
         LearnTarget::Fixed(track, param) if session.track_index(track).is_some() => (
@@ -700,8 +700,9 @@ fn song_target(
             .song_target(session)
             .ok_or("Select an available built-in or Custom device parameter. Use a rack macro for a MIDI effect in an Instrument Rack.")?,
         LearnTarget::Hosted(target, name) => {
-            let saved = surface.and_then(|surface| {
-                let (address, parameter) = target.hosted_parameter(session, surface, &name)?;
+            let saved = surfaces.and_then(|surfaces| {
+                let (address, parameter) = target.hosted_parameter(session, surfaces, &name)?;
+                let surface = surfaces.iter().find(|s| s.device == address.device)?;
                 let mut listed = surface.info.parameters.iter();
                 let position = listed.position(|p| p.id == address.parameter)?;
                 let target = target.song_plugin(session, position)?;

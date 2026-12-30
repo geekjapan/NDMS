@@ -28,12 +28,12 @@ pub(super) fn lowest(root: u8) -> u8 {
 
 /// The keyboard around the root. `natural` plays the sample at its own pitch and `playing`
 /// sounds now. Returns the key that was clicked.
-pub(super) fn show(
+pub(in crate::devices_editor) fn show(
     ui: &mut Ui,
     root: u8,
     natural: Option<f64>,
     playing: Option<f32>,
-    keytrack: f64,
+    keytrack: Option<f64>,
 ) -> Option<u8> {
     let low = lowest(root);
     let size = vec2(ui.available_width().max(1.0), HEIGHT);
@@ -103,31 +103,41 @@ pub(super) fn show(
             );
         }
     }
-    // SamplerViews.cs:687 and `device.sampler.range_root_keytrack`.
-    let caption = format!(
-        "range {} — {} · root {} · keytrack {}",
-        note_name(low),
-        note_name((low + 48).min(127)),
-        note_name(root),
-        PERCENT.format(keytrack)
-    );
-    let corner = rect.left_top() + vec2(5.0, 2.0);
-    let taken = painter.text(
-        corner,
-        Align2::LEFT_TOP,
-        caption,
-        theme::numeric(9.0),
-        muted,
-    );
     let hint = "Click a key to make it the root";
-    let galley = painter.layout_no_wrap(hint.to_owned(), theme::readable(9.0), muted);
-    let left = rect.right() - 5.0 - galley.size().x;
-    if taken.right() + 8.0 < left {
-        painter.galley(pos2(left, rect.top() + 2.0), galley, muted);
+    let corner = rect.left_top() + vec2(5.0, 2.0);
+    if let Some(keytrack) = keytrack {
+        // SamplerViews.cs:687 and `device.sampler.range_root_keytrack`.
+        let caption = format!(
+            "range {} — {} · root {} · keytrack {}",
+            note_name(low),
+            note_name((low + 48).min(127)),
+            note_name(root),
+            PERCENT.format(keytrack)
+        );
+        let taken = painter.text(
+            corner,
+            Align2::LEFT_TOP,
+            caption,
+            theme::numeric(9.0),
+            muted,
+        );
+        let galley = painter.layout_no_wrap(hint.to_owned(), theme::readable(9.0), muted);
+        let left = rect.right() - 5.0 - galley.size().x;
+        if taken.right() + 8.0 < left {
+            painter.galley(pos2(left, rect.top() + 2.0), galley, muted);
+        }
+        response.on_hover_text(
+            "Click a key to make it the root — the key that plays the sample as recorded",
+        );
+    } else {
+        let range = format!("{}–{}", note_name(low), note_name((low + 48).min(127)));
+        painter.text(corner, Align2::LEFT_TOP, range, theme::numeric(9.0), muted);
+        if rect.width() > 260.0 {
+            let corner = rect.right_top() + vec2(-5.0, 2.0);
+            painter.text(corner, Align2::RIGHT_TOP, hint, theme::readable(9.0), muted);
+        }
+        response.on_hover_text(hint);
     }
-    response.on_hover_text(
-        "Click a key to make it the root — the key that plays the sample as recorded",
-    );
     picked
 }
 

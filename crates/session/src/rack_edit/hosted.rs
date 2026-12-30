@@ -203,6 +203,21 @@ impl ProjectSession {
         Some(identities.children.get(&address)?.id)
     }
 
+    /// Where a plug-in stands in its rack now, with its saved state.
+    pub(super) fn rack_hosted_leaf(
+        &self,
+        rack: DeviceId,
+        device: DeviceId,
+    ) -> Option<(RackHostedAddress, Arc<[u8]>)> {
+        let (_, identities) =
+            hosted_rack_identities(self.document().manifest(), &self.current.ids, rack)?;
+        identities
+            .children
+            .iter()
+            .find(|(_, leaf)| leaf.id == device)
+            .map(|(&address, leaf)| (address, leaf.state.clone()))
+    }
+
     /// Activated children only. A class in the same binary is a different plug-in.
     pub fn activated_rack_plugins(&self) -> impl Iterator<Item = (DeviceId, PluginId)> {
         self.current

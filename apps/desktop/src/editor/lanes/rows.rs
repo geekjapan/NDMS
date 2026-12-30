@@ -8,6 +8,7 @@ mod hosted;
 mod rack;
 mod rack_midi;
 
+pub(crate) use hosted::LearnTarget;
 use rack_midi::{LaneKey, LaneKey::Flat as Address};
 
 use super::*;
@@ -44,6 +45,7 @@ pub(crate) struct ArrangementLanes {
     clipboard: RangeClipboard,
     pub(crate) approved: Vec<crate::playback::HostedAutomation>,
     card: Option<hosted::Card>,
+    touched: Option<(LearnTarget, u32)>,
 }
 
 enum Destination {
@@ -64,6 +66,7 @@ struct Row {
     selection_target: Option<AutomationTarget>,
     paste_beat: Option<f64>,
     devices: Vec<DeviceControls>,
+    learn: Option<LearnTarget>,
 }
 
 struct DeviceControls {
@@ -175,7 +178,7 @@ impl<'a> Owner<'a> {
                     plugin.automation_parameter_number(lane["pluginParamId"].as_str()?)?;
                 return Some(Address(3, slot, i64::from(parameter)));
             }
-            if self.node["instrument"]["kind"] == 20 {
+            if slot == -1 && self.node["instrument"]["kind"] == 20 {
                 let track = self.id()?;
                 let stage = DeviceKind::Instrument;
                 let id = self.session.device_id(track, stage, 0)?;
@@ -187,7 +190,7 @@ impl<'a> Owner<'a> {
                     controls.instrument_slot(lane["pluginParamId"].as_str()?)? as i64,
                 ));
             }
-            return AutomationLaneKey::named_instrument(self.node, lane).map(LaneKey::from);
+            return AutomationLaneKey::named_control(self.node, lane).map(LaneKey::from);
         }
         LaneKey::from_lane(lane).filter(|key| !matches!(key, Address(2, -1, _)))
     }
@@ -205,7 +208,7 @@ impl<'a> Owner<'a> {
             return Some(&[]);
         };
         if lanes.next().is_some()
-            || if matches!(key, Address(2, -1, _) | Address(3, _, _)) {
+            || if lane["target"] == 3 {
                 lane["suppressRead"] == true
             } else {
                 AutomationLaneKey::concealed(lane)
@@ -442,6 +445,7 @@ impl<'a> Owner<'a> {
                     },
                 ))
             })
+            .chain(self.macros(kind, slot, node))
             .chain(self.rack_controls(kind, slot, node, index))
     }
 
@@ -520,6 +524,7 @@ impl<'a> Owner<'a> {
     ) -> Option<LaneKind> {
         let mut picked = None;
         let mut picked_rack = None;
+        let mut learn = None;
         let mut option = |ui: &mut Ui, id: LaneKey, label: String, quick_access: bool| {
             let Some(points) = self.points(id) else {
                 return;
@@ -654,9 +659,11 @@ impl<'a> Owner<'a> {
                         .parameters()
                         .iter()
                         .map(|(id, name)| (*id, name.as_str()));
-                    hosted::menu(ui, title, parameters, |ui, id, label| {
+                    if hosted::menu(ui, title, parameters, |ui, id, label| {
                         option(ui, Address(3, slot, i64::from(id)), label, false)
-                    });
+                    }) {
+                        learn = self.learn_target(slot);
+                    }
                     continue;
                 }
                 if kind != DeviceKind::Midi
@@ -668,9 +675,11 @@ impl<'a> Owner<'a> {
                         .iter()
                         .map(|focus| (focus.parameter, focus.name.as_str()));
                     ui.push_id(("card", card.device), |ui| {
-                        hosted::menu(ui, title, parameters, |ui, id, label| {
+                        if hosted::menu(ui, title, parameters, |ui, id, label| {
                             option(ui, Address(3, slot, i64::from(id)), label, false)
-                        });
+                        }) {
+                            learn = self.learn_target(slot);
+                        }
                     });
                     continue;
                 }
@@ -688,6 +697,9 @@ impl<'a> Owner<'a> {
                         });
                 });
             }
+        }
+        if learn.is_some() {
+            row.learn = learn;
         }
         if let Some(key) = picked_rack {
             row.clear_drag();
@@ -927,6 +939,7 @@ impl ArrangementLanes {
             .is_some_and(|prior| prior.generation != stamp.generation)
         {
             self.rows.clear();
+            self.touched = None;
             self.clipboard = RangeClipboard::default();
         }
         if self.stamp != Some(stamp) {

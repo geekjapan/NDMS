@@ -348,12 +348,13 @@ fn palette_form_checks_typed_arguments_and_does_not_submit_after_review_changes(
 }
 
 #[test]
-fn f0140_palette_taps_set_bpm_from_activation_time_and_keep_the_playhead() {
+fn f0140_palette_taps_set_bpm_from_activation_time_and_keep_the_playhead_time() {
     let ctx = Context::default();
     let mut app = desktop(&ctx);
     app.dispatch(Action::Seek(2.25), &ctx);
     app.playback.playing = true;
-    for (time, bpm) in [(10.0, 120.0), (10.6, 100.0)] {
+    // 1.125 seconds are beat 1.875 at 100 BPM: reference Transport.h 47-59.
+    for (time, bpm, beat) in [(10.0, 120.0, 2.25), (10.6, 100.0, 1.875)] {
         open(&mut app, &ctx);
         let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("bpm tap".into())]);
         assert!(!node(&nodes, "Tap tempo   ·   Transport").is_disabled());
@@ -369,9 +370,73 @@ fn f0140_palette_taps_set_bpm_from_activation_time_and_keep_the_playhead() {
         assert!(app.palette.is_none());
         let workspace = app.workspace.as_ref().unwrap();
         assert!((workspace.song.base_bpm - bpm).abs() < 1e-9);
-        assert_eq!(app.playback.beat, 2.25);
+        assert!((app.playback.beat - beat).abs() < 1e-9);
         assert_eq!(workspace.session.can_undo(), bpm == 100.0);
     }
+}
+
+#[test]
+fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = desktop(&ctx);
+    app.recording.use_test_recording_input(tmp.path());
+    let workspace = app.workspace.as_mut().unwrap();
+    let session = &mut workspace.session;
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::SetArmed { track, value: true }],
+        )
+        .unwrap();
+    app.playback.connect_recording_test_clock(session);
+    workspace.refresh();
+    app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !app.recording.can_retry_take() {
+        app.recording_tick(&ctx);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    for (time, bpm) in [(10.0, 120.0), (10.6, 100.0)] {
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("bpm tap".into())]);
+        assert!(!node(&nodes, "Tap tempo   ·   Transport").is_disabled());
+        let enter = vec![key(Key::Enter, Modifiers::NONE)];
+        let (_, actions) = frame_at(&mut app, &ctx, enter, Some(time));
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+        app.recording_tick(&ctx);
+        assert!(app.recording.capturing());
+        // Nota EngineRecordingMidi.cpp 402-407: tapping during a running Arrangement take writes
+        // a step to the master Tempo lane rather than changing base_bpm.
+        let tempo = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .playback_tempo()
+            .unwrap()
+            .clock_bpm(app.playback.beat);
+        assert!((tempo - bpm).abs() < 1e-9, "{tempo} BPM");
+    }
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    while app.recording.capturing() {
+        app.recording_tick(&ctx);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let map = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .playback_tempo()
+        .unwrap();
+    assert!(map.has_tempo_lane());
+    assert!((map.clock_bpm(app.playback.beat) - 100.0).abs() < 1e-9);
 }
 
 fn activate_device(app: &mut Desktop, ctx: &Context, modifiers: Modifiers) {
@@ -760,16 +825,32 @@ fn f1880_palette_commands_use_the_live_view_and_project_history() {
     dispatch(&mut app, stale);
     assert!(metronome(&app));
 
-    for (query, label, expected) in [
-        (">undo", &undo, false),
-        (">redo", &redo, true),
-        (">metronome", &metronome_row, false),
+    // The metronome is not an undo step (EngineTransport.cpp:203-208), so it keeps its state.
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::SetVolume {
+            track,
+            value: 0.25,
+        }]),
+        &ctx,
+    );
+    let volume = |app: &Desktop| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        session.document().manifest()["tracks"][0]["volume"].as_f64()
+    };
+    for (query, label, clicks, level, notice) in [
+        (">undo", &undo, true, None, Some("Undo")),
+        (">redo", &redo, true, Some(0.25), Some("Redo")),
+        (">metronome", &metronome_row, false, Some(0.25), None),
     ] {
         let nodes = search(&mut app, query);
         assert!(!node(&nodes, label).is_disabled());
         let actions = enter(&mut app);
         dispatch(&mut app, actions);
-        assert_eq!(metronome(&app), expected);
+        assert_eq!((metronome(&app), volume(&app)), (clicks, level));
+        // MainWindow.Menu.cs:61-72
+        let shown = app.notice.as_ref().map(|notice| notice.message.as_str());
+        assert_eq!(shown, notice);
         assert!(app.palette.is_none());
     }
     for (query, label, expected) in [

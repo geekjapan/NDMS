@@ -667,6 +667,12 @@ fn modular_cv_drop_finds_each_stage_of_an_envelope_graph() {
     graph.ctx.style_mut(|style| style.animation_time = 0.0);
     graph.click(&session, "Track diagram");
     graph.frame(&session, vec![]);
+    let grip = graph.bounds("Resize Synth").center();
+    assert!(
+        graph
+            .drag(&session, grip, grip + egui::vec2(0.0, 48.0))
+            .is_empty()
+    );
     graph.click(&session, "Env");
     graph.frame(&session, vec![]);
     let plot = |graph: &Surface| {

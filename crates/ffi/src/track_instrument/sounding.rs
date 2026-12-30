@@ -139,6 +139,9 @@ pub unsafe extern "C" fn nota_track_instrument_scope(
         };
         let kind = kind_of(instrument);
         let cursor = (kind == Some(18)).then(|| super::twin::record_cursor(engine, track));
+        let revision = (kind == Some(18))
+            .then(|| super::twin::pattern_revision(engine, track))
+            .flatten();
         if engine.instrument_readback().is_none() {
             let _ = engine.session_renderer();
         }
@@ -156,6 +159,11 @@ pub unsafe extern "C" fn nota_track_instrument_scope(
         let count = readback.scope(index, &mut initialized[..capacity]);
         if kind == Some(super::RHYTHM) && count > 2 {
             initialized[2] = engine.rhythm_revision(index) as f32;
+        }
+        if count > 3
+            && let Some(revision) = revision
+        {
+            initialized[3] = revision;
         }
         if count > 24
             && let Some(cursor) = cursor

@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{editor::note_name, theme};
 
-mod keyboard;
+pub(super) mod keyboard;
 mod modulation;
 mod slicing;
 pub(super) mod source;
@@ -478,7 +478,7 @@ fn pitch_page(ui: &mut Ui, fields: &mut Fields<'_>, target: Target<'_>) {
     let shift = (fields.value("transpose") - 0.5) * 48. + (fields.value("detune") - 0.5);
     let natural = (track >= 0.01).then(|| (f64::from(root) - shift / track).round());
     let playing = target.sounding(4).map(f32::round);
-    let mut next = keyboard::show(ui, root, natural, playing, track);
+    let mut next = keyboard::show(ui, root, natural, playing, Some(track));
     row(ui, |ui| {
         let semitones = Unit::Range(-24.0, 24.0, "st", 0);
         fields.number(ui, "transpose", "Transpose", semitones);

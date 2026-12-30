@@ -107,6 +107,56 @@ impl Owner<'_> {
             }
         }
     }
+
+    /// A rack's own parameters are its macros, under their numbers (RackCore.h:396).
+    pub(super) fn macros(
+        &self,
+        stage: DeviceKind,
+        slot: usize,
+        node: &Value,
+    ) -> Vec<(LaneKey, Control)> {
+        let rack = match stage {
+            DeviceKind::Instrument => matches!(node["kind"].as_i64(), Some(3 | 4)),
+            DeviceKind::Audio => node["builtinKind"] == 5,
+            DeviceKind::Midi => node["kind"] == 6,
+        };
+        let owner = self.id().unwrap_or(TrackId::MASTER);
+        let Some((device, state)) = rack
+            .then(|| self.session.device_id(owner, stage, slot))
+            .flatten()
+            .and_then(|device| Some((device, self.session.rack_state(device).ok()?)))
+        else {
+            return Vec::new();
+        };
+        let key = |param| match stage {
+            DeviceKind::Instrument => Address(2, -1, param),
+            DeviceKind::Audio => Address(2, slot as i64, param),
+            DeviceKind::Midi => Address(4, slot as i64, param),
+        };
+        state
+            .macro_values
+            .iter()
+            .enumerate()
+            .map(|(param, &value)| {
+                let target = match self.id() {
+                    Some(_) => AutomationTarget::Device { device, param },
+                    None => AutomationTarget::MasterDevice { index: slot, param },
+                };
+                let control = Control {
+                    place: String::new(),
+                    name: format!("Macro {}", param + 1),
+                    lane: AutomationLane {
+                        target,
+                        device_lane: None,
+                        range: [0., 1.],
+                        current: f64::from(value).clamp(0., 1.),
+                        levels: 0,
+                    },
+                };
+                (key(param as i64), control)
+            })
+            .collect()
+    }
 }
 
 impl Row {

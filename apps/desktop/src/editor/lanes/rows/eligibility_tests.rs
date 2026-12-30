@@ -541,6 +541,88 @@ fn rack_midi_picker_binds_the_second_arp_and_reopens_its_saved_lane() {
     }
 }
 
+/// RackCore.h:396 names a rack's parameters "Macro 1" to "Macro 8". The lane stores the ID of an
+/// instrument or effect rack's macro and counts a MIDI rack's (IRackAccess.cs:142,391).
+#[test]
+fn macros_of_every_rack_are_offered_and_reopen_their_saved_lanes() {
+    use ndms_racks::{RackKind, RackState};
+
+    for (stage, kind, code, master) in [
+        (DeviceKind::Instrument, RackKind::Instrument, 3, false),
+        (DeviceKind::Instrument, RackKind::Drum, 4, false),
+        (DeviceKind::Audio, RackKind::Audio, 5, false),
+        (DeviceKind::Audio, RackKind::Audio, 5, true),
+        (DeviceKind::Midi, RackKind::Midi, 6, false),
+    ] {
+        let name = format!("{kind:?}, Master {master}");
+        let rack = RackState {
+            macro_values: std::array::from_fn(|i| i as f32 / 8.),
+            ..RackState::empty(kind)
+        };
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut track = json!({"type":1,"instrument":{"kind":0}});
+        let mut master_node = json!({});
+        match stage {
+            DeviceKind::Instrument => track["instrument"] = json!({"kind":code,"state":state}),
+            DeviceKind::Midi => track["midiEffects"] = json!([{"kind":code,"state":state}]),
+            // The first device moves the rack to slot 1.
+            DeviceKind::Audio if master => {
+                master_node["devices"] =
+                    json!([{"builtinKind":4},{"builtinKind":code,"state":state}]);
+            }
+            DeviceKind::Audio => {
+                track["devices"] = json!([{"builtinKind":4},{"builtinKind":code,"state":state}]);
+            }
+        }
+        let slot = usize::from(stage == DeviceKind::Audio);
+        let mut session = ProjectSession::new(
+            doc.with_manifest(json!({"formatVersion":39,"master":master_node,"tracks":[track]}))
+                .unwrap(),
+        );
+        let before = song(&session);
+        let owner = Owner::new(&session, before.tracks.first().filter(|_| !master));
+        let macros: Vec<_> = Row::default()
+            .controls(&owner, stage, slot)
+            .iter()
+            .map(|(_, control)| control.clone())
+            .collect();
+        assert_eq!(macros.len(), 8, "{name}");
+        for (index, control) in macros.iter().enumerate() {
+            assert_eq!(control.name, format!("Macro {}", index + 1), "{name}");
+            assert_eq!(control.lane.current, index as f64 / 8., "{name}");
+            assert_eq!(control.lane.range, [0., 1.], "{name}");
+        }
+
+        let target = macros[2].lane.target;
+        let key = owner.address(target).unwrap();
+        assert!(!owner.automated(key));
+        add_point(&mut session, target, 0.75);
+        let after = song(&session);
+        let owner = Owner::new(&session, after.tracks.first().filter(|_| !master));
+        let lane = &owner.node["automation"][0];
+        if stage == DeviceKind::Midi {
+            assert_eq!(
+                (&lane["target"], &lane["paramIndex"]),
+                (&json!(4), &json!(2))
+            );
+        } else {
+            assert_eq!(lane["pluginParamId"], "macro3", "{name}");
+        }
+        let mut row = Row::default();
+        assert_eq!(row.parameter(&owner), Some(key), "{name}");
+        assert_eq!(row.resolve(&owner, key).unwrap().lane.target, target);
+        assert_eq!(owner.points(key).unwrap()[0]["value"], 0.75, "{name}");
+        Renderer::prepare(session.document(), 48_000).unwrap();
+
+        session.undo(session.stamp()).unwrap();
+        let undone = song(&session);
+        let owner = Owner::new(&session, undone.tracks.first().filter(|_| !master));
+        assert!(!owner.automated(key), "{name}");
+    }
+}
+
 #[test]
 fn f2372_rack_picker_preserves_the_owner_chain_and_slot_of_each_custom_curve() {
     use ndms_session::RackEdit;

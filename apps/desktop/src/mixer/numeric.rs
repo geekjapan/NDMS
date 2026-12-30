@@ -122,7 +122,7 @@ pub(crate) fn parse_gain(text: &str, max: f64, floor: f64) -> Option<f64> {
     })
 }
 
-pub(super) fn parse_pan(text: &str, bare_scale: f64) -> Option<f64> {
+pub(crate) fn parse_pan(text: &str, bare_scale: f64) -> Option<f64> {
     parse_pan_on(text, bare_scale, 100.0)
 }
 

@@ -424,6 +424,7 @@ pub(crate) struct BrowserState {
     folders: folders::Folders,
     system_trash: system_trash::SystemTrash,
     pack_roots: Vec<PathBuf>,
+    extra_mosaic_packs: Option<PathBuf>,
     settings_error: Option<String>,
     dirty: bool,
     library: Vec<Entry>,
@@ -4062,19 +4063,6 @@ fn file_location_menu(
         return true;
     }
     false
-}
-
-/// Bytes in NotaNum.cs:84-90, with a plain space.
-pub(crate) fn format_size(bytes: u64) -> String {
-    const K: f64 = 1024.0;
-    let size = bytes as f64;
-    if size < K * K {
-        format!("{} KB", (size / K).round_ties_even().max(1.0))
-    } else if size < K * K * K {
-        format!("{:.1} MB", size / (K * K))
-    } else {
-        format!("{:.2} GB", size / (K * K * K))
-    }
 }
 
 /// FileSize in BrowserView.cs:981-989.

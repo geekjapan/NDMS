@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::{TrackLocation, tracks};
 use crate::devices_editor::{
-    device_name, learnable_effect_parameters, learnable_parameters, stage_values,
+    device_name, learnable_effect_parameters, learnable_parameters, parameter_device, stage_values,
 };
 use crate::midi_monitor::{hosted, profiles::Target as Control};
 
@@ -141,6 +141,7 @@ impl Target {
             ));
         }
         let custom = match self.child {
+            _ if self.track == TrackId::MASTER => return None,
             Some(ChildPath::Custom(path)) => Some(path.stored()),
             None if !self.is_hosted() => None,
             _ => return None,
@@ -448,7 +449,7 @@ impl Target {
             return None;
         }
         let (track, id, plugin) = (device.track, device.id, device.plugin);
-        let (effect, child) = match session.hosted_device(track, id, plugin) {
+        let (effect, child) = match parameter_device(session, track, id, plugin) {
             Some((slot, _)) => (slot.is_some(), None),
             None => {
                 let (rack, child) = session.rack_with_hosted(track, id, plugin)?;
@@ -491,22 +492,28 @@ impl Target {
         })
     }
 
-    /// The parameter in the open editor of the plug-in that this target names.
+    /// The parameter of the plug-in that this target names.
     pub fn hosted_parameter<'a>(
         self,
         session: &ProjectSession,
-        surface: &hosted::Surface<'a>,
+        surfaces: &hosted::Surfaces<'a>,
         name: &str,
     ) -> Option<(hosted::Address, &'a ndms_plugins::ParameterInfo)> {
         if !self.listed {
             let address = self.hosted(session)?;
-            return Some((address, surface.mapped_parameter(address, name)?));
+            return Some((address, surfaces.mapped_parameter(address, name)?));
         }
-        let address = hosted::Address {
-            device: self.hosted_device(session)?,
-            parameter: surface.info.parameters.get(self.index)?.id,
-        };
-        Some((address, surface.parameter(address)?))
+        let device = self.hosted_device(session)?;
+        surfaces.iter().find_map(|surface| {
+            if surface.device != device {
+                return None;
+            }
+            let address = hosted::Address {
+                device,
+                parameter: surface.info.parameters.get(self.index)?.id,
+            };
+            Some((address, surface.parameter(address)?))
+        })
     }
 
     /// Whether this names the same parameter as `address`.
@@ -532,7 +539,7 @@ impl Target {
             return Some((slot, stage_values(track, stage).get(slot)?));
         }
         if let Kind::Hosted(plugin) = self.kind {
-            let (slot, node) = session.hosted_device(self.track, self.id, plugin)?;
+            let (slot, node) = parameter_device(session, self.track, self.id, plugin)?;
             let expected = if slot.is_some() {
                 DeviceKind::Audio
             } else {
@@ -540,8 +547,7 @@ impl Target {
             };
             return (self.stage == expected).then_some((slot.unwrap_or(0), node));
         }
-        let track = tracks(session).get(session.track_index(self.track)?)?;
-        stage_values(track, self.stage)
+        stage_values(owner(session, self.track)?, self.stage)
             .iter()
             .enumerate()
             .find(|(slot, _)| session.device_id(self.track, self.stage, *slot) == Some(self.id))
@@ -645,14 +651,18 @@ fn name(stage: DeviceKind, kind: i32) -> Option<String> {
     .map(device_name)
 }
 
+fn owner(session: &ProjectSession, track: TrackId) -> Option<&Value> {
+    if track == TrackId::MASTER {
+        return Some(&session.document().manifest()["master"]);
+    }
+    tracks(session).get(session.track_index(track)?)
+}
+
 pub(in crate::midi_monitor) fn choices(
     session: &ProjectSession,
     track: TrackId,
 ) -> Vec<(Target, String)> {
-    let Some(node) = session
-        .track_index(track)
-        .and_then(|index| tracks(session).get(index))
-    else {
+    let Some(node) = owner(session, track) else {
         return Vec::new();
     };
     let mut choices = Vec::new();
@@ -700,6 +710,11 @@ pub(in crate::midi_monitor) fn choices(
                 };
                 (target, format!("{} {name} · {}", slot + 1, p.name))
             }));
+        }
+    }
+    if track == TrackId::MASTER {
+        for (_, label) in &mut choices {
+            label.insert_str(0, "Master · ");
         }
     }
     choices

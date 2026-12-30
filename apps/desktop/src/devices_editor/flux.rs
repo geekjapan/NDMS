@@ -28,12 +28,12 @@ pub(super) const KIND: i32 = 11;
 const TARGETS: &[&str] = &["Filter", "Pitch", "Space", "Vector"];
 const RATES: &[&str] = &["1/1", "1/2", "1/4", "1/8", "1/8T", "1/16"];
 const AGE: Unit = Unit::Regions(&[
-    (0.12, "clean"),
-    (0.45, "vintage"),
-    (0.78, "worn"),
+    (0.119_999, "clean"),
+    (0.449_999, "vintage"),
+    (0.779_999, "worn"),
     (1., "broken"),
 ]);
-const ENV: Unit = Unit::Regions(&[(0.4, "pad"), (0.6, "pad→pluck"), (1., "pluck")]);
+const ENV: Unit = Unit::Regions(&[(0.399_999, "pad"), (0.599_999, "pad→pluck"), (1., "pluck")]);
 
 pub(super) fn show(
     ui: &mut Ui,

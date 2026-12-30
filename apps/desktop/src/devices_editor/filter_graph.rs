@@ -116,6 +116,11 @@ fn show_inner(
     ui.push_id(("filter-graph", card.id), |ui| {
         let selection = ui.id().with("filter");
         let mut selected = ui.data(|data| data.get_temp::<usize>(selection).unwrap_or_default());
+        if registration.slug == "twin"
+            && let Some(side) = super::twin::turned_to(ui, card)
+        {
+            selected = side;
+        }
         if let Some((index, _)) = target {
             selected = index;
         } else if choices.len() > 1 {
@@ -399,6 +404,15 @@ fn draw(
             egui::pos2(plot.left() + 4.0, y_at(db)),
             align,
             label,
+            font.clone(),
+            muted,
+        );
+    }
+    if let Some(amount) = filter.sweep {
+        clipped.text(
+            egui::pos2(plot.right() - 4.0, y_at(top)),
+            Align2::RIGHT_TOP,
+            format!("env {:+.0} %", amount * 100.0).replace('-', "−"),
             font.clone(),
             muted,
         );

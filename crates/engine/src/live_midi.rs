@@ -11,10 +11,9 @@ use crate::{Frame, RenderError, Renderer, TrackSource, rack::TrackInstrument};
 
 mod pressed;
 mod scopes;
-mod twin_input;
+pub use ndms_instruments::TwinInput;
 use pressed::{PitchMask, PressedKeys};
 use scopes::{GrainScope, OutputTap};
-pub use twin_input::TwinInput;
 
 pub const LIVE_MIDI_CAPACITY: usize = 1024;
 const MIDI_PITCHES: usize = 128;
@@ -194,7 +193,7 @@ pub struct InstrumentReadback {
 }
 
 struct TrackReadback {
-    twin: std::sync::OnceLock<Arc<TwinInput>>,
+    twin: Option<Arc<TwinInput>>,
     sounding: [AtomicU64; 2],
     playheads: [AtomicU32; SAMPLE_PLAYHEADS],
     active_voices: AtomicI32,
@@ -224,7 +223,7 @@ impl TrackReadback {
             synth_scope,
             actions,
             pitch_wheel,
-            twin: Default::default(),
+            twin: instrument.and_then(TrackInstrument::twin_input),
             sounding: Default::default(),
             playheads: std::array::from_fn(|_| AtomicU32::new((-1.0_f32).to_bits())),
             active_voices: AtomicI32::new(
@@ -246,9 +245,8 @@ impl TrackReadback {
 }
 
 impl InstrumentReadback {
-    /// Start observing from the editor thread. The renderer only reads initialized slots.
     pub fn twin_input(&self, track: usize) -> Option<&Arc<TwinInput>> {
-        Some(self.tracks.get(track)?.twin.get_or_init(Default::default))
+        self.tracks.get(track)?.twin.as_ref()
     }
 
     pub fn lfo_playback(
@@ -547,12 +545,6 @@ impl LiveMidi {
         if frames != 0 {
             for item in self.pending.drain(..std::mem::take(&mut self.block_len)) {
                 let event = item.event;
-                if !item.replayed
-                    && let Some(observer) = &self.instruments
-                    && let Some(input) = observer.shared.tracks[event.track].twin.get()
-                {
-                    input.publish(event.kind);
-                }
                 if let MidiEventKind::Controller {
                     controller: 1,
                     value,
@@ -584,8 +576,8 @@ impl LiveMidi {
         if let Some(observer) = &mut self.instruments {
             for (track, readback) in observer.state.iter_mut().zip(&observer.shared.tracks) {
                 *track = SoundingTrack::default();
-                if let Some(input) = readback.twin.get() {
-                    input.publish(MidiEventKind::AllNotesOff);
+                if let Some(input) = &readback.twin {
+                    input.interrupt();
                 }
                 for word in &readback.sounding {
                     word.store(0, Relaxed);
@@ -689,6 +681,9 @@ impl LiveMidi {
                     _ => false,
                 };
                 observer.state[track].observe(events, &readback.sounding, channel_panic);
+                if let Some(input) = &readback.twin {
+                    input.publish(events);
+                }
             }
             if let Some(positions) = instrument.sample_playheads() {
                 for (published, position) in readback.playheads.iter().zip(positions) {

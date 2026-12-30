@@ -59,6 +59,8 @@ mod samples;
 mod scene_capture;
 mod script_tools;
 #[cfg(test)]
+mod tempo_tests;
+#[cfg(test)]
 mod transfer;
 
 const SESSION_ACTIONS: &[SessionActionKind] = &[
@@ -129,6 +131,26 @@ impl Grants {
             return true;
         }
         self.midi.sharing
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn mosaic_packs_folder(&self) -> Option<&Path> {
+        self.mosaic.presets_path()
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn mosaic_packs_folder(&self) -> Option<&Path> {
+        None
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn take_mosaic_packs_changed(&mut self) -> bool {
+        self.mosaic.take_packs_changed()
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn take_mosaic_packs_changed(&mut self) -> bool {
+        false
     }
 
     pub(super) fn show(
@@ -453,6 +475,9 @@ fn export_draft(spec: &ExportRequest, rate: Option<u32>) -> ExportDraft {
 
 impl Desktop {
     pub(super) fn stop_mcp(&mut self) {
+        if self.mcp.server.is_some() {
+            crate::daily_log::info("MCP server stopped");
+        }
         {
             self.scripts.clear_host_tools();
             self.scripts.clear_mcp_publication();

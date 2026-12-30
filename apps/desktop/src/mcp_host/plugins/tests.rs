@@ -407,6 +407,8 @@ fn open_plugin_editor_shows_the_parameters_of_a_plugin_without_a_window() {
                 ..Default::default()
             };
             let output = ctx.run(input, |ctx| {
+                // Closing first keeps the settings for the project, as each frame does.
+                app.tick_live_plugin_moves(ctx);
                 app.poll_plugin_editor(ctx, &mut vec![]);
                 app.mcp_reviews(ctx);
             });
