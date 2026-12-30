@@ -14,9 +14,9 @@ use std::{
 use crate::edit_grid::{GridScale, GridTarget};
 use crate::midi_monitor::cue_learn::{Transport, transport_menu};
 use crate::palette::DetachedOrigin;
-use crate::record::live_midi::MidiTake;
+use crate::record::{input_setup::SharedInputs, live_midi::MidiTake};
 use crate::settings::{
-    ConnectionPage, Language, Preferences, SessionGridOrientation, Shortcut, Translation,
+    ConnectionPage, Language, Page, Preferences, SessionGridOrientation, Shortcut, Translation,
 };
 use crate::song::ClipContent;
 use crate::theme::*;
@@ -30,6 +30,7 @@ pub(super) mod app_menu;
 mod automation_override_tests;
 #[cfg(test)]
 mod clip_maximized_tests;
+mod command_keys;
 pub(crate) mod detached_keys;
 mod detail;
 pub(crate) mod dock;
@@ -45,6 +46,8 @@ mod project_key;
 #[cfg(test)]
 mod quit_dialog_tests;
 mod recent_projects;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod system_menu;
 pub(crate) use recent_projects::RecentProjects;
 mod right_dock;
 pub(crate) use right_dock::review_custom_source;
@@ -770,7 +773,9 @@ impl Desktop {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(3.0);
-                    if !self.collapsed_app_menu(ctx) {
+                    if self.in_system_menu_bar() {
+                        // Nota draws no menus in the window there (MainWindow.MenuKeys.cs:47).
+                    } else if !self.collapsed_app_menu(ctx) {
                         self.app_menus(ui, actions, false, None);
                     } else if self.show_welcome || self.workspace.is_none() {
                         self.menu_key(ui, actions);
@@ -1105,6 +1110,16 @@ impl Desktop {
                     .flatten()
             },
         );
+        if SharedInputs::share(
+            ctx,
+            self.recording
+                .input_layout(self.playback.asio_input(), &self.settings.current),
+        ) {
+            actions.push(Action::OpenPaletteSettings(
+                Page::Connection(ConnectionPage::Inputs),
+                egui::ViewportId::ROOT,
+            ));
+        }
         let track_menu = crate::arrangement::add_track::TrackMenu {
             language,
             recent: &recent,
@@ -1620,11 +1635,16 @@ impl Desktop {
         let edge = dock::Edge::Browser(side);
         let area = ctx.available_rect();
         let inspector_width = if self.show_inspector { 254.0 } else { 0.0 };
-        let width = edge.size(
-            ctx,
-            &mut self.settings.current.dock_sizes.browser,
-            (area.width() - inspector_width - 360.0).max(area.width().min(190.0)),
-        );
+        let folded = self.browser.folded();
+        let width = if folded {
+            crate::browser::FOLDED_WIDTH
+        } else {
+            edge.size(
+                ctx,
+                &mut self.settings.current.dock_sizes.browser,
+                (area.width() - inspector_width - 360.0).max(area.width().min(190.0)),
+            )
+        };
         let browser_panel = match side {
             dock::BrowserSide::Left => egui::SidePanel::left("sample-browser"),
             dock::BrowserSide::Right => egui::SidePanel::right("sample-browser"),
@@ -1672,15 +1692,17 @@ impl Desktop {
                     &content.response(),
                     "ui:browser",
                 );
-                edge.show(
-                    ui,
-                    area,
-                    width,
-                    self.settings
-                        .preview()
-                        .ui_language()
-                        .text("Reset browser width"),
-                );
+                if !folded {
+                    edge.show(
+                        ui,
+                        area,
+                        width,
+                        self.settings
+                            .preview()
+                            .ui_language()
+                            .text("Reset browser width"),
+                    );
+                }
                 commands
             })
             .inner;
@@ -4203,6 +4225,37 @@ impl Desktop {
             "Export needs a supported audio arrangement"
         }
     }
+}
+
+/// Whether a primary press is the second of a double-click, known as it goes down
+/// (Avalonia's ClickCount == 2). Call it once for every press on the widget.
+pub(crate) fn pointer_double_press(response: &egui::Response, position: egui::Pos2) -> bool {
+    let ctx = &response.ctx;
+    let (time, since_click) =
+        ctx.input(|input| (input.time, f64::from(input.pointer.time_since_last_click())));
+    let (delay, distance) = ctx.options(|options| {
+        (
+            options.input_options.max_double_click_delay,
+            options.input_options.max_click_dist,
+        )
+    });
+    let key = egui::Id::new("ndms.press-count");
+    ctx.data_mut(|data| {
+        let count = data
+            .get_temp::<(egui::Id, egui::Pos2, f64, u32)>(key)
+            .filter(|(widget, origin, pressed, _)| {
+                let elapsed = time - pressed;
+                *widget == response.id
+                    && position.distance(*origin) <= distance
+                    // The first press ended as a click, not a drag, and egui times from its release.
+                    && since_click <= elapsed
+                    && since_click < delay
+                    && elapsed < 2. * delay
+            })
+            .map_or(1, |(.., count)| count + 1);
+        data.insert_temp(key, (response.id, position, time, count));
+        count == 2
+    })
 }
 
 pub(crate) fn pointer_double_click(response: &egui::Response) -> bool {

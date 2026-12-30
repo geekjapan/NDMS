@@ -481,3 +481,51 @@ fn macro_steps_include_groups_skip_returns_and_only_move_the_host_while_followin
     );
     assert!(!session.can_undo());
 }
+
+/// Nota RemoteHub.State.cs 502 leaves only groups without devices, and 611-640 follows the
+/// controller to any track.
+#[test]
+fn f0808_macros_follow_the_controller_to_a_return() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":2,"name":"Echo","devices":[{"builtinKind":7,"params":[0.35,0.45]}]},
+                {"type":1,"name":"Synthetic Pads"}]
+        }))
+        .unwrap();
+    let mut transport = Transport::from_manifest(document.manifest(), 48_000).unwrap();
+    let mut session = ProjectSession::new(document);
+    let echo = session.track_id(0).unwrap();
+    let id = session.device_id(echo, DeviceKind::Audio, 0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        macros: true,
+        ..Default::default()
+    });
+    present_controls(&hub, &session);
+    let mut phone = Socket::open(addr);
+    let welcome = phone.pair(&hub);
+    assert!(hub.set_access(welcome["id"].as_str().unwrap(), Access::Control));
+    phone.send(json!({"t":"sub","s":"Macros"}));
+    phone.received();
+    hub.set_controller_focus(
+        session.stamp(),
+        focus(KnobTarget::Device {
+            track: Some(echo),
+            device: Some((id, "Auto Filter".into())),
+            page: 0,
+        }),
+    );
+    hub.tick(&mut session, &mut transport, |_| {});
+    let shown = phone.until(|p| p["t"] == "mac" && p["id"] == json!(echo));
+    assert_eq!(shown["k"][0]["n"], "Frequency");
+
+    for (ph, v) in [(1, 0.35), (2, 0.8)] {
+        phone.send(json!({"t":"mac","i":0,"v":v,"ph":ph}));
+        phone.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+    }
+    let written = &session.document().manifest()["tracks"][0]["devices"][0]["params"][0];
+    assert_eq!(written, 0.8);
+}

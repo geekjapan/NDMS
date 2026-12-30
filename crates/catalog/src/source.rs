@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use ndms_network::Network;
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
@@ -130,8 +131,10 @@ impl Source {
     pub(crate) fn reader(&self, cancel: &Cancellation) -> Result<Box<dyn Read>, Error> {
         match &self.0 {
             Location::File { path, .. } => Ok(Box::new(regular_file(path)?)),
-            Location::Nota(kind) => read_public(index_url(*kind), false, cancel),
-            Location::Archive(url) => read_public(url.as_str(), true, cancel),
+            Location::Nota(kind) => {
+                read_public(index_url(*kind), false, cancel, &Network::default())
+            }
+            Location::Archive(url) => read_public(url.as_str(), true, cancel, &Network::default()),
             Location::Http(url) => read_loopback(url, Duration::from_secs(12)),
         }
     }
@@ -250,27 +253,26 @@ fn read_public(
     address: &str,
     archive: bool,
     cancel: &Cancellation,
+    network: &Network,
 ) -> Result<Box<dyn Read>, Error> {
     #[cfg(test)]
     if plugin_tests::RESPONSES.with_borrow(Option::is_some) {
         return public_response(address, archive, cancel, plugin_tests::respond);
     }
-    let config = ureq::Agent::config_builder()
-        .https_only(true)
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_resolve(Some(Duration::from_secs(5)))
-        .timeout_connect(Some(Duration::from_secs(5)));
-    let agent = if archive {
-        until_idle(config, Duration::from_secs(15))
-    } else {
-        config.timeout_global(Some(Duration::from_secs(20)))
-    }
-    .build()
-    .new_agent();
     public_response(address, archive, cancel, |address| {
-        agent
+        let config = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_resolve(Some(Duration::from_secs(5)))
+            .timeout_connect(Some(Duration::from_secs(5)));
+        let config = if archive {
+            until_idle(config, Duration::from_secs(15))
+        } else {
+            config.timeout_global(Some(Duration::from_secs(20)))
+        };
+        network
+            .agent(address, config)
             .get(address)
             .header("User-Agent", "NDMS-catalog")
             .call()
@@ -433,6 +435,43 @@ mod public_tests {
         );
         assert!(Source::loopback(&skill.description()).is_err());
         assert!(skill.asset(file).unwrap().asset(file).is_err());
+    }
+
+    /// The first line that reaches a proxy on this computer while `work` runs. The proxy turns every
+    /// request away, so nothing leaves the computer.
+    fn asked_of_a_proxy(work: impl FnOnce(&ndms_network::Network)) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = proxy.local_addr().unwrap();
+        let asked = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+            line.trim_end().to_owned()
+        });
+        let network = ndms_network::Network::new(move |name| {
+            (name == "https_proxy").then(|| address.to_string().into())
+        });
+        work(&network);
+        // If nobody asked, this connection says nothing in their place.
+        drop(std::net::TcpStream::connect(address));
+        asked.join().unwrap()
+    }
+
+    #[test]
+    fn f1687_public_indexes_and_archives_are_read_through_the_proxy() {
+        let archive = "https://github.com/example/repo/archive/v1.zip";
+        for (address, is_archive, host) in [
+            (index_url(Kind::Skill), false, "nota-daw.github.io"),
+            (archive, true, "github.com"),
+        ] {
+            let asked = asked_of_a_proxy(|network| {
+                let cancel = Cancellation::default();
+                assert!(read_public(address, is_archive, &cancel, network).is_err());
+            });
+            assert_eq!(asked, format!("CONNECT {host}:443 HTTP/1.1"));
+        }
     }
 
     #[test]

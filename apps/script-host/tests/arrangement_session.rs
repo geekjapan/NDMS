@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::{ProjectDocument, StreamedAudio};
@@ -180,13 +183,7 @@ fn invalid_or_occupied_destinations_abort_the_batch_even_if_script_catches_error
                 try {{ nota.arrangement_clip_to_session({args}); }} catch (e) {{}}
             }}}})"#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "clip copy should reject {args} after {prior}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
         assert!(!session.can_undo());

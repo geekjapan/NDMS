@@ -255,7 +255,7 @@ impl Spectrum {
         let parameter =
             |index: usize| f32::from_bits(capture.config[index].load(Ordering::Relaxed));
         let exp = |index, low: f64, high: f64| low * (high / low).powf(f64::from(parameter(index)));
-        let now = Instant::now();
+        let now = crate::observation::clock::meter_now();
         let period = 1.0 / (10.0 + f64::from(parameter(36)) * 50.0);
         if self.last.is_some_and(|(stamp, sample)| {
             now.duration_since(stamp).as_secs_f64() < period && sample == head
@@ -487,7 +487,7 @@ impl Trace {
         if !scope || parameter(1) >= 0.5 || mode == 2 && self.single_done {
             return;
         }
-        let now = Instant::now();
+        let now = crate::observation::clock::meter_now();
         let period = 1.0 / (10.0 + f64::from(parameter(36)) * 50.0);
         if self.last_scope.is_some_and(|(stamp, sample)| {
             now.duration_since(stamp).as_secs_f64() < period && sample == head
