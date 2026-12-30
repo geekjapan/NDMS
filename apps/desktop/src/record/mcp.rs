@@ -205,7 +205,7 @@ impl RecordingState {
                 position_beats: if take.pending {
                     0.0
                 } else {
-                    (view.position_beats - plan.start_beat).max(0.0)
+                    take.position(view.position_beats)
                 },
             });
         }

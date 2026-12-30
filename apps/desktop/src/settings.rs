@@ -2164,6 +2164,8 @@ impl Language {
             "4/4 · Common time" => "4/4 · 四拍子",
             "3/4 · Waltz" => "3/4 · ワルツ",
             "Tap tempo" => "タップテンポ",
+            "Applies after recording" => "録音後に適用",
+            "Applies when recording starts" => "録音の開始時に適用",
             "Discard and retry take" => "テイクを破棄して録り直す",
             "Tap the beat to set the tempo" => "拍に合わせてタップしてテンポを設定",
             "Automation" => "オートメーション",
