@@ -15,13 +15,22 @@ use crate::settings::MpeInputPreferences;
 
 #[cfg(test)]
 thread_local! {
-    static INPUT_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static HOST_TIME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// Put live input on a stepped transport's frame instead of the host clock.
+/// Put live input on a stepped transport's clock instead of the host clock.
 #[cfg(test)]
-pub(crate) fn set_input_frame(frame: Option<u64>) {
-    INPUT_FRAME.set(frame);
+pub(crate) fn set_host_time(time: Option<u64>) {
+    HOST_TIME.set(time);
+}
+
+/// The time that live input arrives at now.
+pub(crate) fn host_time() -> u64 {
+    #[cfg(test)]
+    if let Some(time) = HOST_TIME.get() {
+        return time;
+    }
+    ndms_io::midi_host_time()
 }
 
 pub(super) struct Plan {
@@ -326,7 +335,7 @@ impl Source {
     ) -> Result<Self, IoError> {
         let started = InputClock {
             frame: start_frame,
-            host_time: ndms_io::midi_host_time(),
+            host_time: host_time(),
         };
         let mut hardware = Vec::new();
         let mut unavailable = None;
@@ -499,12 +508,7 @@ impl Source {
         let Some(clock) = self.clock() else {
             return Ok(self.started.frame);
         };
-        #[cfg(test)]
-        if let Some(frame) = INPUT_FRAME.get() {
-            return Ok(frame);
-        }
-        let elapsed =
-            ndms_io::midi_host_delta_frames(clock.host_time, ndms_io::midi_host_time(), rate)?;
+        let elapsed = ndms_io::midi_host_delta_frames(clock.host_time, host_time(), rate)?;
         Ok(clock
             .frame
             .saturating_add_signed(self.after_lead_in(elapsed)))
@@ -519,15 +523,28 @@ impl Source {
 
     pub(super) fn preview_sample(&self, rate: u32) -> Option<i128> {
         let clock = self.clock()?;
-        let elapsed =
-            ndms_io::midi_host_delta_frames(clock.host_time, ndms_io::midi_host_time(), rate)
-                .ok()?;
+        let elapsed = ndms_io::midi_host_delta_frames(clock.host_time, host_time(), rate).ok()?;
         let start = i128::from(clock.frame);
         let Some(lead_in) = &self.arrangement_lead_in else {
             return Some(start + i128::from(elapsed.max(0)));
         };
         let (frame, pickup) = arrangement_midi_time(clock.frame, lead_in, elapsed, None)?;
         Some(i128::from(frame) - i128::from(pickup.unwrap_or(0)))
+    }
+
+    /// Move the start of a Session take that waited for playback to launch its slot.
+    pub(super) fn start_at(&mut self, frame: u64) {
+        for routes in self
+            .hardware
+            .iter_mut()
+            .map(|(_, routes)| routes)
+            .chain(self.virtual_routes.values_mut())
+            .chain([&mut self.gamepad])
+        {
+            if let Some(gate) = &mut routes.gate {
+                gate.frame = frame;
+            }
+        }
     }
 
     fn fold_keys_before_start(&mut self, start: u64) {

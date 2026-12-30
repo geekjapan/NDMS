@@ -337,7 +337,18 @@ impl Editor {
                     Self::set_preview(&mut self.panel, playback, None);
                     if let Some(recording) = recording {
                         recording.show_count_in(ui, language);
+                        preferences.count_in_bars = recording.count_in_bars();
                         ui.separator();
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(tr("Count-in"));
+                            for (bars, label) in
+                                [(0, "Off"), (1, "1 bar"), (2, "2 bars"), (4, "4 bars")]
+                            {
+                                let bars_now = &mut preferences.count_in_bars;
+                                ui.selectable_value(bars_now, bars, tr(label));
+                            }
+                        });
                     }
                     if let Some(edited) = crate::edit_grid::meter_accent_editor(ui, marker) {
                         actions.push(Action::PanelCommands(
@@ -656,7 +667,7 @@ fn read_sound(path: &Path) -> Result<Audio, String> {
     }
     let mut preview = ndms_import::Preview::open_import(path).map_err(|error| error.to_string())?;
     let info = preview.metadata();
-    if !(1..=384_000).contains(&info.sample_rate) || !(1..=8).contains(&info.channels) {
+    if !(1..=384_000).contains(&info.sample_rate) || !(1..=8).contains(&info.source_channels) {
         return Err("Invalid click sound format".into());
     }
     let max_frames = (2 * info.sample_rate) as usize;

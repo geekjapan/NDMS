@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::settings::loc;
 
 #[cfg(test)]
 mod tests;
@@ -455,7 +456,7 @@ impl Desktop {
             if ui
                 .add_enabled(
                     self.playback.has_remembered_custom_approvals(),
-                    egui::Button::new("Forget all remembered Custom DSP approvals"),
+                    egui::Button::new(loc("Forget all remembered Custom DSP approvals")),
                 )
                 .on_hover_text(concat!(
                     "Remove approvals saved on this computer and deactivate ",

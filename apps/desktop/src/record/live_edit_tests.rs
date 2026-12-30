@@ -863,7 +863,7 @@ fn edits_around_tempo_changes_in_one_count_in_leave_the_take_unchanged() {
         let mut app = open(project, &ctx, tmp.path());
         let mut clock = SteppedClock::connect(&mut app);
         app.playback.seek(4.0);
-        clock.step(&mut app);
+        clock.step();
         app.recording.settings.count_in_bars = 1;
         app.recording_action(RecordingAction::Start, &ctx);
         assert!(capture(&app).count_in_waiting());
@@ -904,7 +904,7 @@ fn edits_around_tempo_changes_in_one_count_in_leave_the_take_unchanged() {
             }
             app.playback.wait_for_prepared_graph();
             tick(&mut app, &ctx);
-            clock.step(&mut app);
+            clock.step();
             assert!(capture(&app).count_in_waiting());
             left.push(remaining(&mut app));
         }
@@ -916,7 +916,7 @@ fn edits_around_tempo_changes_in_one_count_in_leave_the_take_unchanged() {
             !capture(app).count_in_waiting()
         });
         for _ in 0..120 {
-            clock.step(&mut app);
+            clock.step();
             tick(&mut app, &ctx);
         }
         assert!(!capture(&app).stopping(), "{:?}", app.recording.message);

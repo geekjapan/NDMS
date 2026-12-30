@@ -2,6 +2,7 @@
 // Nota tool MIDI Learn behavior adapted from MidiLearnService.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{Context, Id, Response};
 use ndms_session::{LaunchSource, Stamp};
 
@@ -37,7 +38,7 @@ pub(crate) fn menu(response: &Response, stamp: Stamp) {
         return;
     };
     response.context_menu(|ui| {
-        if ui.button("MIDI Learn Run").clicked() {
+        if ui.button(loc("MIDI Learn Run")).clicked() {
             ui.data_mut(|data| data.insert_temp(Id::new(PICK), pick));
             ui.close();
         }

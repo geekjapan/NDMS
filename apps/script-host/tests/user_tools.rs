@@ -10,9 +10,12 @@
     )
 ))]
 
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 
+use common::in_time;
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
     BundleScript, CallableTool, Cancellation, ScriptError, ScriptHost, preview_tool_patch,
@@ -344,11 +347,14 @@ fn mixed_patch_watches_and_runs_with_revocable_user_tool_grant() {
     let mut watch = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let run = watch
-        .prepare_event(&host, &session, "beat", json!({"beat":1}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(run, watch.cancellation()).unwrap();
+    let staged = in_time(|| {
+        let run = watch
+            .prepare_event(&host, &session, "beat", json!({"beat":1}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, watch.cancellation())
+    })
+    .unwrap();
     watch.apply_event(&host, &mut session, staged).unwrap();
     assert_eq!(
         watch.preview(&session).unwrap().manifest()["transport"]["bpm"],
@@ -365,11 +371,14 @@ fn mixed_patch_watches_and_runs_with_revocable_user_tool_grant() {
     let mut watch = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let run = watch
-        .prepare_event(&host, &session, "beat", json!({"beat":3}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(run, watch.cancellation()).unwrap();
+    let staged = in_time(|| {
+        let run = watch
+            .prepare_event(&host, &session, "beat", json!({"beat":3}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, watch.cancellation())
+    })
+    .unwrap();
     host.revoke(target.fingerprint());
     assert!(matches!(
         watch.apply_event(&host, &mut session, staged),
@@ -429,17 +438,20 @@ fn listener_uses_only_inspected_grants_and_withdrawal_cancels_pending_edits() {
         grant(&host, &session, &reader),
     ];
     let run = |watch: &ndms_scripts::ListenerSession, session: &ProjectSession| {
-        let run = watch
-            .prepare_listener(&host, session, 0, json!({"beat":3}))
-            .unwrap()
-            .unwrap();
-        assert!(
-            watch
-                .prepare_listener(&host, session, 0, json!({"beat":4}))
+        in_time(|| {
+            let run = watch
+                .prepare_listener(&host, session, 0, json!({"beat":3}))
                 .unwrap()
-                .is_none()
-        );
-        host.execute(run, watch.cancellation()).unwrap()
+                .unwrap();
+            assert!(
+                watch
+                    .prepare_listener(&host, session, 0, json!({"beat":4}))
+                    .unwrap()
+                    .is_none()
+            );
+            host.execute(run, watch.cancellation())
+        })
+        .unwrap()
     };
     let staged = run(&watch, &session);
     assert_eq!(
@@ -522,11 +534,13 @@ fn listener_user_tools_cannot_reenter_raise_access_or_commit_partial_edits() {
     ];
     let mut watch = watch_with_tools(&host, &session, &caller, &tools);
     let run = |watch: &ndms_scripts::ListenerSession, session: &ProjectSession, beat| {
-        let run = watch
-            .prepare_event(&host, session, "beat", json!({"beat":beat}))
-            .unwrap()
-            .unwrap();
-        host.execute(run, watch.cancellation())
+        in_time(|| {
+            let run = watch
+                .prepare_event(&host, session, "beat", json!({"beat":beat}))
+                .unwrap()
+                .unwrap();
+            host.execute(run, watch.cancellation())
+        })
     };
     let stamp = session.stamp();
     for beat in 1..=7 {
@@ -718,10 +732,14 @@ fn nested_failures_discard_all_edits_even_when_javascript_catches_them() {
         let initial = session.stamp();
         let cancel = Cancellation::default();
         let tools = std::slice::from_ref(&tool);
-        let run = host
-            .prepare_bundle_with_tools(&session, &caller, json!({}), tools)
-            .unwrap();
-        let error = host.execute(run, &cancel).err().expect("run must fail");
+        let error = in_time(|| {
+            let run = host
+                .prepare_bundle_with_tools(&session, &caller, json!({}), tools)
+                .unwrap();
+            host.execute(run, &cancel)
+        })
+        .err()
+        .expect("run must fail");
         assert!(error.to_string().contains(expected), "{error}");
         assert_eq!(session.stamp(), initial);
     }

@@ -82,7 +82,7 @@ impl Take {
             notes: Vec::new(),
         };
         take.app.playback.play_recording_test_clock();
-        take.clock.step(&mut take.app);
+        take.clock.step();
         take.input = take.app.playback.test_clock_position();
         take
     }
@@ -117,7 +117,7 @@ impl Take {
 
     /// Render a block, and give every input the same span of time.
     fn render(&mut self) {
-        self.clock.step(&mut self.app);
+        self.clock.step();
         let generation = session(&self.app).stamp().generation;
         let start = self.input;
         self.input += BLOCK;

@@ -10,6 +10,8 @@
     )
 ))]
 
+mod common;
+
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -291,11 +293,14 @@ fn rack_chain_edits_are_run_only_in_patches_and_listeners() {
     let listener = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let run = listener
-        .prepare_event(&host, &session, "bar", json!({"bar":1}))
-        .unwrap()
-        .unwrap();
-    let result = host.execute(run, listener.cancellation()).map(|_| ());
+    let result = common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "bar", json!({"bar":1}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .map(|_| ());
     assert!(
         matches!(result, Err(ScriptError::Rejected(_))),
         "{result:?}"

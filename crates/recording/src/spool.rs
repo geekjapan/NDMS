@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -716,7 +717,7 @@ impl Spool {
 
     pub fn drain(
         &mut self,
-        audio: &mut [Consumer<AudioFrame>],
+        audio: &mut [VecDeque<AudioFrame>],
         event_queues: [&mut Consumer<Event>; 3],
         rolling_bounds: Option<Range<u64>>,
         previews: &mut [TakePreview],
@@ -728,9 +729,8 @@ impl Spool {
             _ => None,
         };
         for (queue, writer) in audio.iter_mut().zip(&mut self.audio) {
-            let incoming = queue.slots();
-            for _ in 0..incoming {
-                let packet = queue.pop().map_err(|_| RecordingError::Worker)?;
+            let incoming = queue.len();
+            for packet in queue.drain(..) {
                 if rolling_bounds
                     .as_ref()
                     .is_none_or(|bounds| bounds.contains(&packet.frame))

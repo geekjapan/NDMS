@@ -2,6 +2,7 @@
 // Adapted from Nota DevicePatchParams.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Ui};
 use serde_json::{Value, json};
 
@@ -26,7 +27,7 @@ pub(super) fn show(ui: &mut Ui, document: &Value) -> Option<ParameterEdit> {
     let mut edit = None;
     ui.horizontal_wrapped(|ui| {
         if document["kind"] == "instrument" {
-            ui.label("Voices")
+            ui.label(loc("Voices"))
                 .on_hover_text("1 to 64. Leave blank for 8.");
             let voices = document["voices"]
                 .as_i64()
@@ -37,7 +38,7 @@ pub(super) fn show(ui: &mut Ui, document: &Value) -> Option<ParameterEdit> {
             }
             ui.separator();
         }
-        ui.strong("Parameters");
+        ui.strong(loc("Parameters"));
         let add = ui.button("Add parameter");
         if project_focus(ui, add).clicked() {
             edit = Some(ParameterEdit::Add);

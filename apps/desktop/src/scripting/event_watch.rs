@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::playback::{GraphChange, ListenerGraph, cv_monitors::CvReadback};
+use crate::settings::loc;
 use ndms_realtime::Snapshot;
 use ndms_remote::Fader;
 
@@ -351,7 +352,9 @@ impl EventWatch {
     ) -> Option<Intent> {
         let stop = ui
             .horizontal_wrapped(|ui| {
-                let stop = ui.add(theme::quiet_button("Stop event watch")).clicked();
+                let stop = ui
+                    .add(theme::quiet_button(loc("Stop event watch")))
+                    .clicked();
                 if running {
                     ui.spinner();
                 }
@@ -360,8 +363,10 @@ impl EventWatch {
             .inner;
         show_listeners(ui, self.listener.listeners(), Some(self));
         if let Some(preview) = self.listener.preview(session) {
-            ui.label("Temporary project preview");
-            ui.label("Temporary changes clear on playback start, stop or watch exit.");
+            ui.label(loc("Temporary project preview"));
+            ui.label(loc(
+                "Temporary changes clear on playback start, stop or watch exit.",
+            ));
             let before = session.document().manifest();
             let after = preview.manifest();
             let transport = &after["transport"];
@@ -378,7 +383,7 @@ impl EventWatch {
                         transport["loopStart"], transport["loopEnd"]
                     ));
                 } else {
-                    ui.label("Preview loop off");
+                    ui.label(loc("Preview loop off"));
                 }
             }
             for (index, track) in crate::song::array(&after["tracks"]).iter().enumerate() {
@@ -401,7 +406,7 @@ impl EventWatch {
 }
 
 pub(super) fn show_listeners(ui: &mut Ui, specs: &[ListenerSpec], watch: Option<&EventWatch>) {
-    ui.label(theme::strong("Listens to", 14.0));
+    ui.label(theme::strong(loc("Listens to"), 14.0));
     for (index, spec) in specs.iter().enumerate() {
         ui.add_space(4.0);
         let status = watch.map(|watch| &watch.status[index]);

@@ -398,6 +398,9 @@ impl Bar<'_> {
                     ),
                     actions,
                 );
+                self.app
+                    .recording
+                    .restore_count_in(&self.app.settings.current);
             }
             Group::Optional(part) => self.part(ui, part, false, remote_label, actions),
         }

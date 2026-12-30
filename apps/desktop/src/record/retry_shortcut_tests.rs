@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::record::stepped::SteppedClock;
 use egui::{
     Event, FullOutput, Key, Modifiers, RawInput, Shape,
     accesskit::{Action as AccessAction, ActionRequest},
@@ -251,7 +252,6 @@ fn f0876_explicit_performance_retry_skips_armed_hardware_without_an_input_grant(
 
 #[test]
 fn f1055_session_launch_take_starts_before_the_callback_reports_playback() {
-    use std::time::Instant;
     let ctx = Context::default();
     let scratch = tempfile::tempdir().unwrap();
     let mut app = Desktop::empty(None, Vec::new());
@@ -261,29 +261,22 @@ fn f1055_session_launch_take_starts_before_the_callback_reports_playback() {
     app.workspace = Some(Workspace::new(project, &ctx, false));
     app.recording.settings.session_slots = true;
     app.recording.recovery_root = Some(scratch.path().to_owned());
-    let session = &app.workspace.as_ref().unwrap().session;
-    app.playback.connect_recording_test_clock(session);
+    let mut clock = SteppedClock::connect(&mut app);
     app.playback.play_recording_test_clock();
     app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
     let mut following = 0;
-    while following < 20 {
+    clock.run_until(&mut app, "a take that follows playback", |app| {
         app.recording_tick(&ctx);
         let Phase::Capturing(capture) = &app.recording.phase else {
             panic!("take ended early: {:?}", app.recording.message);
         };
         assert!(!capture.stopping(), "{:?}", app.recording.message);
         following += usize::from(!capture.rolling_waiting());
-        assert!(Instant::now() < deadline, "software clock stalled");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+        following == 20
+    });
     app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
-    while app.recording.capturing() {
-        app.recording_tick(&ctx);
-        assert!(Instant::now() < deadline, "take did not finish");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    app.finish_take(&ctx);
     assert!(
         !app.workspace.as_ref().unwrap().session.can_undo(),
         "a silent Session has nothing to land"
@@ -292,7 +285,6 @@ fn f1055_session_launch_take_starts_before_the_callback_reports_playback() {
 
 fn retry_performance(explicit: bool) {
     use crate::studio::StudioPlayback;
-    use std::time::Instant;
     let ctx = Context::default();
     crate::theme::install_offscreen(&ctx, false);
     let scratch = tempfile::tempdir().unwrap();
@@ -311,63 +303,49 @@ fn retry_performance(explicit: bool) {
     app.recording.recovery_root = Some(scratch.path().to_owned());
     let session = &app.workspace.as_ref().unwrap().session;
     let track = session.track_id(0).unwrap();
-    app.playback.connect_recording_test_clock(session);
+    let mut clock = SteppedClock::connect(&mut app);
     app.playback.play_recording_test_clock();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let wait = || {
-        assert!(Instant::now() < deadline, "software clock stalled");
-        std::thread::sleep(Duration::from_millis(1));
-    };
-    while app.playback.slot_recording_clock(session).is_none() {
-        wait();
-    }
+    clock.step();
     let launch = |scene| Action::Studio(StudioPlayback::LaunchSlot { track, scene });
     app.dispatch(launch(0), &ctx);
-    while app
-        .playback
-        .slot_recording_clock(&app.workspace.as_ref().unwrap().session)
-        .is_none_or(|clock| !clock.session_slots_active)
-    {
-        wait();
-    }
+    clock.run_until(&mut app, "the playing slot", |app| {
+        app.playback
+            .slot_recording_clock(&app.workspace.as_ref().unwrap().session)
+            .is_some_and(|clock| clock.session_slots_active)
+    });
     app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
     let original = app.recording.active_take_journal().unwrap().to_owned();
-    let await_scene = |app: &mut Desktop, scene, min_beats| {
-        loop {
+    let await_scene = |clock: &mut SteppedClock, app: &mut Desktop, scene, min_beats| {
+        clock.run_until(app, "the recorded scene", |app| {
             app.recording_tick(&ctx);
-            if app
-                .recording
+            app.recording
                 .session_clips(&app.workspace.as_ref().unwrap().session)
                 .iter()
                 .any(|clip| {
                     clip.scene == scene && clip.span.end_beat - clip.span.start_beat > min_beats
                 })
-            {
-                break;
-            }
-            wait();
-        }
+        });
     };
-    await_scene(&mut app, 0, 0.1);
+    await_scene(&mut clock, &mut app, 0, 0.1);
     app.dispatch(launch(1), &ctx);
-    await_scene(&mut app, 1, 0.1);
+    await_scene(&mut clock, &mut app, 1, 0.1);
     press_retry(&mut app, &ctx);
     assert!(app.recording.retry.is_some());
-    while app.recording.retry.is_some() || !app.recording.can_retry_take() {
+    clock.run_until(&mut app, "the new take", |app| {
         app.recording_tick(&ctx);
-        wait();
-    }
+        app.recording.retry.is_none() && app.recording.can_retry_take()
+    });
     assert!(app.playback.playing);
     assert_ne!(app.recording.active_take_journal().unwrap(), original);
     assert!(!app.workspace.as_ref().unwrap().session.can_undo());
     // Restart preserves the playing slot's phase. Include one entire loop even if the
     // journal was closed during the silent half of the slot.
-    await_scene(&mut app, 1, 1.05);
+    await_scene(&mut clock, &mut app, 1, 1.05);
     app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
-    while app.recording.capturing() {
+    clock.run_until(&mut app, "the finished take", |app| {
         app.recording_tick(&ctx);
-        wait();
-    }
+        !app.recording.capturing()
+    });
     let session = &mut app.workspace.as_mut().unwrap().session;
     let landed = session.document().manifest().clone();
     assert_eq!(app.recording.permission_attempt, 0);

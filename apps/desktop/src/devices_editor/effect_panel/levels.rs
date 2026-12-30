@@ -2,6 +2,7 @@
 // Graphs adapted from Nota CeilingViews and LevelViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::collections::VecDeque;
 
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Ui};
@@ -597,7 +598,7 @@ fn ceiling_loudness(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
         };
         ui.label(format!("{verdict} · {difference:+.1} LU from target"));
     } else {
-        ui.weak("Measuring");
+        ui.weak(loc("Measuring"));
     }
     panel.pad_fields(ui, &plot, [10]);
 }
@@ -642,7 +643,7 @@ fn level_action(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
     let read = !scope.is_empty();
     if panel.value(2) >= 0.5 {
         if ui
-            .add_enabled(read, egui::Button::new("Reset"))
+            .add_enabled(read, egui::Button::new(loc("Reset")))
             .on_hover_text("Restart the loudness measurement")
             .clicked()
         {
@@ -662,7 +663,7 @@ fn level_action(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
 fn gain_mode(ui: &mut Ui, panel: &mut Panel<'_>, level: Option<f64>) {
     let manual = panel.value(2) < 0.5;
     ui.horizontal_wrapped(|ui| {
-        let button = ui.selectable_label(manual, "Manual");
+        let button = ui.selectable_label(manual, loc("Manual"));
         panel.automation(ui, 2, &button);
         if button.clicked() && !manual {
             if let Some(level) = level {
@@ -670,7 +671,7 @@ fn gain_mode(ui: &mut Ui, panel: &mut Panel<'_>, level: Option<f64>) {
             }
             panel.set(2, 0.0);
         }
-        let button = ui.selectable_label(!manual, "Auto");
+        let button = ui.selectable_label(!manual, loc("Auto"));
         panel.automation(ui, 2, &button);
         if button.clicked() && manual {
             panel.set(2, 1.0);
@@ -760,7 +761,7 @@ fn level_card(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bo
         if bypassed {
             ui.label("Bypass");
         } else if !read || scope[18] < 0.5 {
-            ui.label("Waiting for signal");
+            ui.label(loc("Waiting for signal"));
         } else {
             let status = if scope[15] > 0.5 {
                 "Holding"
@@ -896,7 +897,7 @@ fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool)
             } else if level.is_some() {
                 ui.weak(format!("Applied {db:+.1} dB"));
             } else {
-                ui.weak("Applied —");
+                ui.weak(loc("Applied —"));
             }
             ui.weak(format!("Max ±{max:.1} dB"));
         });

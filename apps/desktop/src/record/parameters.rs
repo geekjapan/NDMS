@@ -1541,7 +1541,6 @@ mod tests {
     fn pendulum_reset_returns_inside_its_own_take_at_loop_and_stop_boundaries() {
         use crate::record::{Capture, Phase, RecordingAction, live_midi::tests::event};
         use ndms_recording::RecordingSpan;
-        use std::time::{Duration, Instant};
 
         let ctx = Context::default();
         let temp = tempfile::tempdir().unwrap();
@@ -1595,12 +1594,7 @@ mod tests {
             });
         }
         app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while app.recording.capturing() {
-            app.recording_tick(&ctx);
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        app.finish_take(&ctx);
         for (take, end) in [(1, 0.5), (0, 1.)] {
             app.recording_action(RecordingAction::SelectTake(take), &ctx);
             let Phase::Review(review) = &app.recording.phase else {
