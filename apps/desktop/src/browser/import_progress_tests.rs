@@ -261,9 +261,14 @@ fn f0903_cancel_or_stale_drop_discards_queued_files_and_skips_broken_audio() {
     assert!(!app.browser.importing_audio());
     drop_audio_files(&ctx, &mut app, point, &paths);
     let s = &mut app.workspace.as_mut().unwrap().session;
-    let changed = s.apply(before, &[Command::SetTempo { bpm: 103. }]).unwrap();
+    s.apply(before, &[Command::SetTempo { bpm: 103. }]).unwrap();
     app.poll_panels(&ctx);
-    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), changed);
+    assert!(app.browser.importing_audio());
+    app.replace(ndms_project::ProjectDocument::new(), &ctx);
+    app.poll_panels(&ctx);
+    let opened = &app.workspace.as_ref().unwrap().session;
+    assert_ne!(opened.stamp().generation, before.generation);
+    assert!(opened.track_id(0).is_none());
     assert!(!app.browser.importing_audio());
     drop_audio_files(&ctx, &mut app, point, &paths);
     wait_for_audio_import(&ctx, &mut app);
@@ -464,7 +469,7 @@ fn f0945_dropped_loop_shows_processing_track_and_commits_in_one_undo() {
 }
 
 #[test]
-fn f0945_failed_and_stale_imports_leave_no_track_and_allow_another_drop() {
+fn f0945_imports_land_in_the_edited_song_and_only_fail_without_their_track() {
     let ctx = Context::default();
     let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
     app.workspace = Some(crate::Workspace::new(
@@ -513,20 +518,36 @@ fn f0945_failed_and_stale_imports_leave_no_track_and_allow_another_drop() {
         .apply(initial, &[Command::SetTempo { bpm: 96.0 }])
         .unwrap();
     wait_for_audio_import(&ctx, &mut app);
-    let session = &app.workspace.as_ref().unwrap().session;
-    assert_eq!(session.stamp(), newer);
-    assert!(session.track_id(0).is_none());
-    assert!(app.browser.preferences.recent.is_empty());
-    assert!(app.browser.notice.as_ref().unwrap().is_err());
-
-    queue(&mut app, &valid);
-    wait_for_audio_import(&ctx, &mut app);
     let session = &mut app.workspace.as_mut().unwrap().session;
     assert_eq!(session.stamp().revision, newer.revision + 1);
     let clip = &session.document().manifest()["tracks"][0]["audioClips"][0];
     assert_eq!(clip["name"], "valid");
     assert_eq!(clip["startBeat"], 2.0);
-    assert!(session.undo(session.stamp()).is_ok());
+    let track = session.track_id(0).unwrap();
+    let recent = app.browser.preferences.recent.clone();
+
+    // Only the loss of its own track cancels an import (ImportSession.cs:60).
+    app.browser.request_drop(
+        AudioDrop::File(valid.clone()),
+        session.stamp(),
+        AudioImportTarget::Arrangement { track, beat: 8.0 },
+    );
+    app.poll_panels(&ctx);
+    assert!(app.browser.importing_audio());
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session
+        .apply(session.stamp(), &[Command::DeleteTrack { track }])
+        .unwrap();
+    let deleted = session.stamp();
+    app.poll_panels(&ctx);
+    assert!(!app.browser.importing_audio());
+    let notice = app.browser.notice.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(notice, "Cancelled import of valid.wav.");
+    assert_eq!(app.browser.preferences.recent, recent);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    assert_eq!(session.stamp(), deleted);
+    session.undo(deleted).unwrap();
+    session.undo(session.stamp()).unwrap();
     assert!(session.track_id(0).is_none());
     assert_eq!(session.document().manifest()["transport"]["bpm"], 96.0);
 }
@@ -684,15 +705,17 @@ fn f0945_long_import_draws_decoded_audio_only_and_drops_cancelled_or_stale_peaks
         if track.is_none() {
             app.browser.cancel_audio_import(&ctx);
         } else {
-            session
+            let edited = session
                 .apply(stamp, &[Command::SetTempo { bpm: 100. }])
                 .unwrap();
-            assert!(
-                app.browser
-                    .arrangement_audio_imports(session)
-                    .placeholder
-                    .is_none()
-            );
+            let imports = app.browser.arrangement_audio_imports(session);
+            assert!(imports.placeholder.is_some());
+            session
+                .apply(edited, &[Command::DeleteTrack { track: existing }])
+                .unwrap();
+            let imports = app.browser.arrangement_audio_imports(session);
+            assert!(imports.placeholder.is_none());
+            app.workspace.as_mut().unwrap().refresh();
         }
         app.poll_panels(&ctx);
         assert!(!app.browser.importing_audio());
@@ -707,6 +730,7 @@ fn f0945_long_import_draws_decoded_audio_only_and_drops_cancelled_or_stale_peaks
         assert!(app.browser.preferences.recent.is_empty());
     }
     let session = &mut app.workspace.as_mut().unwrap().session;
+    session.undo(session.stamp()).unwrap();
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &initial);
     assert_eq!(fs::metadata(path).unwrap().len(), 44 + u64::from(bytes));

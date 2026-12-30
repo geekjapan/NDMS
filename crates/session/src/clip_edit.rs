@@ -56,6 +56,16 @@ fn edit_clip(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionE
                 object(clip, "audio clip")?.insert("reversed".into(), json!(reversed));
             }
         }
+        SetClipPitch { clip, semitones } => {
+            validate_number(
+                *semitones,
+                -48.,
+                48.,
+                "clip pitch must be from -48 to 48 semitones",
+            )?;
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            set_number(edit.clip_mut(pos)?, "pitchSemitones", *semitones, 0.)?;
+        }
         SetClipActive { clip, active } => {
             let pos = edit.clip_position(*clip)?;
             let clip = edit.clip_mut(pos)?;
@@ -1115,11 +1125,12 @@ impl ClipWarp {
 impl ClipWarpMode {
     pub fn from_clip(clip: &Value) -> Result<Self, SessionError> {
         if clip["warpMode"].is_null() {
-            // Legacy enabled clips play in Beats. New Rust warp edits default to Re-Pitch.
+            // A saved warp without a mode loads as Beats (ProjectModel.cs:539). Other clips start
+            // in Complex (Track.h:87).
             return Ok(if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
                 Self::Beats
             } else {
-                Self::RePitch
+                Self::Complex
             });
         }
         clip["warpMode"]

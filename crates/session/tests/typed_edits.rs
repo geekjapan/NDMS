@@ -194,8 +194,49 @@ fn scoped_import_and_geometry_are_undoable() {
         .unwrap();
     assert_eq!(
         session.document().manifest()["tracks"][0]["audioClips"][0]["warpMode"],
-        5
+        3, // Track.h:87
     );
+}
+
+/// Nota starts every clip in Complex (Track.h:87) and keeps that mode when warp first turns on.
+#[test]
+fn a_first_warp_keeps_the_pitch_of_imported_audio() {
+    let root = Scratch::new();
+    let bundle = root.0.join("tone.nota");
+    fs::create_dir_all(bundle.join("samples")).unwrap();
+    let tone = |frame: usize| (frame as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin();
+    Audio {
+        sample_rate: 48_000,
+        frames: (0..48_000).map(|frame| [0.5 * tone(frame); 2]).collect(),
+    }
+    .write_wav(&bundle.join("samples/source.wav"))
+    .unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{"type":0, "audioClips":[
+        {"sample":"samples/source.wav", "startBeat":0, "lengthFrames":48_000}
+    ]}]);
+    fs::write(bundle.join("project.json"), manifest.to_string()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    let marker = |beat, source_frame| WarpMarker { beat, source_frame };
+    let warp = Some(ClipWarp {
+        beats: 4.0,
+        markers: vec![marker(0.0, 0.0), marker(4.0, 48_000.0)],
+    });
+    let stamp = session.stamp();
+    session
+        .apply(stamp, &[Command::SetAudioClipWarp { clip, warp }])
+        .unwrap();
+    let audio = ndms_engine::Renderer::prepare(session.document(), 48_000)
+        .unwrap()
+        .render(96_000, 512)
+        .unwrap();
+    let crossings = audio.frames[24_000..72_000]
+        .windows(2)
+        .filter(|pair| pair[0][0] < 0.0 && pair[1][0] >= 0.0)
+        .count();
+    assert!((438..=442).contains(&crossings), "{crossings} Hz");
 }
 
 #[test]

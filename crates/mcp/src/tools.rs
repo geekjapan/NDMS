@@ -30,6 +30,7 @@ mod project_settings;
 mod rack;
 pub(crate) mod rhythm;
 pub(crate) mod skills;
+mod track_edits;
 pub use skills::{BundledSkill, SkillDocument, SkillSource, bundled_skills};
 pub(crate) mod twin;
 
@@ -1111,12 +1112,12 @@ pub(crate) fn query(
             }))
         }
         "get_send" => {
-            let (_, track) = track_at(session, args)?;
-            let bus = index(args, "bus")?;
-            if bus >= 4 {
-                return Err("Unknown return bus".into());
-            }
-            Ok(json!(number(&track["sends"][bus], 0.)))
+            // An unknown track or bus sends nothing (TrackLifecycle.cpp trackSend).
+            let track = session.track_index(track_id(args)?);
+            let bus = args["bus"].as_u64().and_then(|bus| usize::try_from(bus).ok());
+            Ok(json!(track.zip(bus).map_or(0., |(track, bus)| {
+                number(&manifest["tracks"][track]["sends"][bus], 0.)
+            })))
         }
         "list_returns" => Ok(json!(
             items(&manifest["tracks"])
@@ -1255,23 +1256,33 @@ pub(crate) fn edit(
             }
         }
         "add_audio_track" | "add_group_track" | "add_return_track" => {
-            let (kind, title) = match name {
-                "add_group_track" => (TrackKind::Group, "Group"),
-                "add_return_track" => (TrackKind::Return, "Return"),
-                _ => (TrackKind::Audio, ""),
+            let kind = match name {
+                "add_group_track" => TrackKind::Group,
+                "add_return_track" => TrackKind::Return,
+                _ => TrackKind::Audio,
             };
-            let position = items(&session.document().manifest()["tracks"]).len();
+            let tracks = items(&session.document().manifest()["tracks"]);
+            let returns = tracks.iter().filter(|track| track["type"] == 2).count();
+            if kind == TrackKind::Return && returns >= 4 {
+                return Ok(json!(0));
+            }
+            let position = tracks.len();
+            // Unnamed, so the window shows "Group" or "Return N" (TrackNames.cs:14-28).
             apply(
                 session,
                 &[Command::CreateTrack {
                     kind,
-                    name: title.into(),
+                    name: String::new(),
                 }],
             )?;
             Ok(json!(session.track_id(position)))
         }
         "add_instrument_track" => {
-            let command = assistant::creation(name, args, session)?;
+            // Any other kind adds a Volt (InstrumentTools.cs:59-63).
+            const VOLT: u64 = 6;
+            let kind = args["kind"].as_u64().filter(|kind| *kind <= 19);
+            let args = json!({"kind": kind.unwrap_or(VOLT)});
+            let command = assistant::creation(name, &args, session)?;
             let position = items(&session.document().manifest()["tracks"]).len();
             apply(session, &[command])?;
             Ok(json!(session.track_id(position)))
@@ -1279,15 +1290,22 @@ pub(crate) fn edit(
         "group_tracks" => {
             let tracks: Vec<TrackId> = serde_json::from_value(args["trackIds"].clone())
                 .map_err(|_| "Invalid track ids")?;
-            let position = tracks
-                .iter()
-                .map(|track| session.track_index(*track).ok_or("Unknown group member"))
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .min()
-                .ok_or("No group members")?;
-            apply(session, &[Command::GroupTracks { tracks }])?;
-            Ok(json!(session.track_id(position)))
+            let Some(tracks) = track_edits::group_members(session, &tracks) else {
+                return Ok(json!(-1));
+            };
+            let reservation = session.reserve_track();
+            let group = reservation.id();
+            apply(
+                session,
+                &[
+                    Command::GroupReservedTracks {
+                        reservation,
+                        tracks,
+                    },
+                    Command::ResetTrackName { track: group },
+                ],
+            )?;
+            Ok(json!(group))
         }
         "add_midi_clip" => {
             let (_, value) = track_at(session, args)?;
@@ -1325,24 +1343,16 @@ pub(crate) fn edit(
             Ok(Value::Null)
         }
         "remove_track" => {
-            apply(
-                session,
-                &[Command::DeleteTrack {
-                    track: track_id(args)?,
-                }],
-            )?;
+            let track = track_id(args)?;
+            if session.track_index(track).is_none() {
+                return Ok(json!(false));
+            }
+            apply(session, &[Command::DeleteTrack { track }])?;
             Ok(json!(true))
         }
-        "move_track" => {
-            apply(
-                session,
-                &[Command::MoveTrack {
-                    track: track_id(args)?,
-                    index: index(args, "toIndex")?,
-                }],
-            )?;
-            Ok(Value::Null)
-        }
+        "rename_track" | "set_track_volume" | "set_track_pan" | "set_track_mute"
+        | "set_track_solo" | "set_track_arm" | "set_track_monitor" | "set_send" | "move_track"
+        | "set_track_group" => track_edits::edit(name, args, session, expected),
         "add_notes" => {
             let command = assistant::creation(name, args, session)?;
             apply(session, &[command])?;
@@ -1542,10 +1552,18 @@ fn project_command(name: &str, args: &Value) -> Result<Command, String> {
             track,
             value: args["armed"] == true,
         }),
-        "rename_track" => Ok(Command::RenameTrack {
-            track,
-            name: args["name"].as_str().unwrap_or_default().into(),
-        }),
+        "rename_track" => {
+            let name = args["name"].as_str().unwrap_or_default();
+            // An empty name brings back the one the window derives (TrackNames.cs:14-28).
+            Ok(if name.trim().is_empty() {
+                Command::ResetTrackName { track }
+            } else {
+                Command::RenameTrack {
+                    track,
+                    name: name.into(),
+                }
+            })
+        }
         "set_track_volume" => {
             let value = number(&args["volume"], f64::NAN);
             if !(0.0..=1.0).contains(&value) {
@@ -1569,17 +1587,6 @@ fn project_command(name: &str, args: &Value) -> Result<Command, String> {
                 .clamp(0., 1.);
             Ok(Command::SetSend { track, bus, value })
         }
-        "set_track_group" => Ok(Command::SetTrackGroup {
-            track,
-            group: if args["groupId"].as_i64() == Some(-1) {
-                None
-            } else {
-                Some(
-                    serde_json::from_value(args["groupId"].clone())
-                        .map_err(|_| "Invalid groupId")?,
-                )
-            },
-        }),
         "set_track_solo" => Ok(Command::SetSolo {
             track,
             value: args["solo"].as_bool().unwrap_or(false),
