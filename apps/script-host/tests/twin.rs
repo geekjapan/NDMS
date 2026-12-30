@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -249,6 +252,11 @@ fn caught_rejections_abort_the_batch_without_changing_the_project() {
             }}}});
         "#
         );
+        if access != "read" {
+            let reason = refused(&source, |source| execute(&host, &session, source, &cancel));
+            assert_eq!(reason, error, "{call}");
+            continue;
+        }
         match execute(&host, &session, &source, &cancel) {
             Err(ScriptError::Rejected(reason)) => assert_eq!(reason, error, "{call}"),
             Err(other) => panic!("{call}: {other:?}"),

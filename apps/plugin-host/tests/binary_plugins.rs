@@ -306,7 +306,7 @@ fn vst2_nota_state_restores_pcm_and_rejects_failed_adoption() {
 
 #[test]
 #[ignore = "requires an explicitly selected self-built NDMS VST2 fixture library"]
-fn vst2_save_preserves_opaque_state_at_the_size_limit() {
+fn f2252_vst2_save_keeps_the_whole_bank_like_nota() {
     let path = std::env::var_os("NDMS_TEST_VST2_FIXTURE").expect("path to the self-built fixture");
     let worker = Path::new(env!("CARGO_BIN_EXE_ndms-plugin-host"));
     let uid = u32::from_be_bytes(*b"NDG2");
@@ -314,13 +314,13 @@ fn vst2_save_preserves_opaque_state_at_the_size_limit() {
     let approval = StagedBinary::stage(BinaryFormat::Vst2, Path::new(&path))
         .unwrap()
         .approve();
-    for (bank_size, programs, selected, gain, expected) in [
-        (32744_u16, 2, 1_u32, 0.25_f32, Some((b"NV2S", 32768))),
-        (32745, 2, 1, 0.25, Some((b"NV2S", 28))),
-        (32763, 1, 0, 0.3125, Some((b"NDP2", 32768))),
-        (32763, 2, 1, 0.3125, None),
-        (32764, 1, 0, 0.3125, None),
-        (32764, 2, 1, 0.25, Some((b"NV2S", 28))),
+    // Vst2StateCodec.cpp:82-105 saves the bank chunk whatever its size.
+    for (bank_size, programs, selected, gain) in [
+        (32744_u16, 2, 1_u32, 0.25_f32),
+        (32745, 2, 1, 0.25),
+        (32763, 1, 0, 0.3125),
+        (32764, 2, 1, 0.3125),
+        (u16::MAX, 2, 1, 0.25),
     ] {
         let mut seed = b"NV2S".to_vec();
         for field in [1, 3, uid, selected, 11] {
@@ -337,13 +337,13 @@ fn vst2_save_preserves_opaque_state_at_the_size_limit() {
         let saved = host.save_state();
         assert_eq!(host.parameter(0).unwrap(), gain);
         host.close().unwrap();
-        let Some((tag, size)) = expected else {
-            assert!(matches!(saved, Err(ndms_plugins::PluginError::Rejected(_))));
-            continue;
-        };
         let saved = saved.unwrap();
-        assert_eq!(saved.as_bytes().len(), size);
-        assert_eq!(&saved.as_bytes()[..4], tag);
+        assert_eq!(saved.as_bytes().len(), 24 + usize::from(bank_size));
+        let mut header = b"NV2S".to_vec();
+        for field in [1, 3, uid, selected, u32::from(bank_size)] {
+            header.extend(field.to_le_bytes());
+        }
+        assert_eq!(saved.as_bytes()[..24], header);
         let mut host = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
         host.restore_state(&saved).unwrap();
         assert_eq!(host.parameter(0).unwrap(), gain);

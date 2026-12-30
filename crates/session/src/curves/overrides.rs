@@ -244,6 +244,21 @@ impl ProjectSession {
         )
     }
 
+    /// A pressed plug-in control takes over its lane. The plug-in keeps the value it last heard.
+    pub fn touch_hosted_parameter(
+        &mut self,
+        expected: Stamp,
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
+    ) -> Result<Stamp, SessionError> {
+        self.apply_with_overrides(
+            expected,
+            std::iter::once(ManualTarget::HostedParameter(device, plugin, parameter)),
+            |_| Ok(expected),
+        )
+    }
+
     /// Hold the tempo at the project BPM without editing its lane.
     pub fn hold_tempo(&mut self, expected: Stamp) -> Result<Stamp, SessionError> {
         self.apply_with_overrides(expected, std::iter::once(ManualTarget::Tempo), |_| {
@@ -463,6 +478,14 @@ impl ProjectSession {
             self.stamp.revision = next;
         }
         Ok(self.stamp)
+    }
+
+    /// The curve that still plays the control set by `command`.
+    pub fn playing_lane(&self, command: &Command) -> Option<&Value> {
+        let target = ManualTarget::from_command(command)?;
+        let (owner, lane) = target.locate(&self.current)?;
+        let owner = automation_owner(self.document().manifest(), owner);
+        (!self.manual_automation.contains(&target)).then(|| &owner["automation"][lane])
     }
 
     pub fn overridden_automation(

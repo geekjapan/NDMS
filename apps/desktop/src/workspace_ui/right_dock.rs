@@ -179,7 +179,7 @@ impl Desktop {
         ctx.request_repaint();
     }
 
-    pub(super) fn toggle_scripts_dock(&mut self, ctx: &Context) {
+    pub(crate) fn toggle_scripts_dock(&mut self, ctx: &Context) {
         if self.scripts_visible {
             self.close_scripts_dock(ctx);
         } else {
@@ -192,6 +192,9 @@ impl Desktop {
         self.scripts_visible = false;
         ctx.data_mut(|data| data.remove::<Arc<SavedReview>>(egui::Id::new(SAVED_REVIEW)));
         self.scripts.suspend_interaction();
+        if let Err(error) = self.keep_typed_script(ctx) {
+            self.error("Scripts closed", error);
+        }
         surrender_pane_focus(ctx, SCRIPTS);
     }
 
@@ -225,6 +228,9 @@ impl Desktop {
                 | "ui:browser.collapse"
                 | "cmd:view.toggleBrowser" => {
                     self.browser_visible = true;
+                    if anchor == "ui:browser" {
+                        self.browser.set_folded(false, false);
+                    }
                     if anchor == "ui:browser.search" {
                         self.browser.reveal_manual_tab("ui:browser.tab.files");
                     }

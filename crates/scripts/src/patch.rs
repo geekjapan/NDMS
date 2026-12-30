@@ -8,13 +8,13 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::wire::{
-    DESTROY_OPERATIONS, MAX_EDITS, MAX_SOURCE, Operation, READ_OPERATIONS, project_operations,
-};
-use crate::{CallableTool, ParameterKind, ScriptError, ToolDeclaration};
+use crate::wire::{DESTROY_OPERATIONS, MAX_SOURCE, Operation, READ_OPERATIONS, project_operations};
+use crate::{CallableTool, ParameterKind, ScriptError, ToolAccess, ToolDeclaration};
 
 pub const MAX_TOOL_PATCH_BLOCKS: usize = 512;
 pub const MAX_TOOL_PATCH_WIRES: usize = 2048;
+/// Box visits while one patch is lowered. A box can be reached along many paths.
+const MAX_VISITS: usize = 4 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct ToolPatchPorts {
@@ -349,6 +349,8 @@ struct Graph<'a> {
     flow: BTreeMap<Endpoint<'a>, Vec<&'a str>>,
     values: BTreeMap<Endpoint<'a>, Endpoint<'a>>,
     visit_budget: usize,
+    /// The most that a reached block does (Nota.Scripting/Patches/ToolPatchCompiler.cs 118).
+    changes: bool,
     destructive: bool,
     origins: Option<Vec<(usize, &'a str)>>,
 }
@@ -456,7 +458,8 @@ fn lower(
         tools: BTreeMap::new(),
         flow: BTreeMap::new(),
         values: BTreeMap::new(),
-        visit_budget: MAX_EDITS * 4,
+        visit_budget: MAX_VISITS,
+        changes: false,
         destructive: false,
         origins: line.map(|_| Vec::new()),
     };
@@ -574,16 +577,6 @@ fn lower(
         return Ok((None, patch.meta, None));
     }
     let mut output = String::new();
-    let mut limits = String::new();
-    if patch.blocks.iter().any(|block| {
-        matches!(
-            block.kind.as_str(),
-            "logic.repeat" | "logic.forEach" | "list.range"
-        )
-    }) {
-        writeln!(limits, "let remaining = {MAX_EDITS};").unwrap();
-        writeln!(limits, "function bounded(n) {{ if (!Number.isFinite(n) || n > {MAX_EDITS}) throw Error('Patch count limit exceeded'); return Math.max(0,n); }}").unwrap();
-    }
     if let Some(run) = run {
         let name = if patch.meta.name.is_empty() {
             "Patch tool"
@@ -594,8 +587,10 @@ fn lower(
         graph.follow((run, "fired"), &mut FlowScope::new(run), &mut body)?;
         let access = if graph.destructive {
             "destroy"
-        } else {
+        } else if graph.changes {
             "change"
+        } else {
+            "read"
         };
         writeln!(
             output,
@@ -605,7 +600,6 @@ fn lower(
             Value::Object(parameters)
         )
         .unwrap();
-        output.push_str(&limits);
         if let Some(map) = &mut graph.origins {
             for (offset, _) in map {
                 *offset += output.len();
@@ -617,7 +611,6 @@ fn lower(
     for event in events {
         let kind = event.kind.strip_prefix("event.").unwrap();
         writeln!(output, "on({}, function(ev) {{", json!(kind)).unwrap();
-        output.push_str(&limits);
         graph.follow(
             (&event.id, "fired"),
             &mut FlowScope::new(&event.id),
@@ -696,7 +689,8 @@ impl<'a> Graph<'a> {
                         format!("list_{name}.length")
                     } else {
                         let times = self.expr(id, "times", scope, &mut Vec::new(), json!(4))?;
-                        writeln!(out, "{{ const n_{name} = bounded(Math.floor({times}));").unwrap();
+                        writeln!(out, "{{ const n_{name} = Math.max(0,Math.floor({times}));")
+                            .unwrap();
                         format!("n_{name}")
                     };
                     writeln!(
@@ -704,12 +698,6 @@ impl<'a> Graph<'a> {
                         "for (let i_{name} = 0; i_{name} < {length}; i_{name}++) {{"
                     )
                     .unwrap();
-                    if let Some(map) = &mut self.origins {
-                        map.push((out.len(), id));
-                    }
-                    out.push_str(
-                        "if (--remaining < 0) throw Error('Patch iteration limit exceeded');\n",
-                    );
                     let mut inner = scope.clone();
                     inner.loops.insert(id);
                     self.follow((id, "each"), &mut inner, out)?;
@@ -740,6 +728,7 @@ impl<'a> Graph<'a> {
                     let tool = self
                         .user_tool(kind)
                         .ok_or_else(|| invalid(id, "user tool is unavailable"))?;
+                    let changes = tool.can != ToolAccess::Read;
                     let mut arguments = Vec::new();
                     for (field, parameter) in &tool.params {
                         if block.params.contains_key(field)
@@ -771,6 +760,7 @@ impl<'a> Graph<'a> {
                         arguments.join(",")
                     )
                     .unwrap();
+                    self.changes |= changes;
                     self.follow((id, "done"), scope, out)?;
                 }
                 operation => {
@@ -798,6 +788,7 @@ impl<'a> Graph<'a> {
                             && block.params.get("chain").and_then(Value::as_str)
                                 == Some("instrument"));
                     self.destructive |= destructive;
+                    self.changes |= !READ_OPERATIONS.iter().any(|(name, _)| *name == operation);
                     if self.block(scope.event)?.kind != "event.run" {
                         let issue = match operation {
                             _ if crate::mosaic::is_edit(operation) => {
@@ -841,7 +832,6 @@ impl<'a> Graph<'a> {
                             }
                             "group_devices"
                             | "ungroup_rack"
-                            | "set_macro"
                             | "set_macro_name"
                             | "set_macro_curve"
                             | "add_macro_mapping"
@@ -894,7 +884,8 @@ impl<'a> Graph<'a> {
                             // These edits can be staged by the worker in an event handler.
                             "rename_track" | "set_track_color" | "set_track_volume"
                             | "set_track_pan" | "set_track_mute" | "set_track_solo"
-                            | "set_send" | "set_tempo" | "set_loop" => None,
+                            | "set_send" | "set_tempo" | "set_loop" | "set_master_volume"
+                            | "set_device_params" | "set_device_bypass" | "set_macro" => None,
                             _ if READ_OPERATIONS.iter().any(|(name, _)| *name == operation) => None,
                             _ => Some("this edit requires an On run block"),
                         };
@@ -1112,7 +1103,7 @@ impl<'a> Graph<'a> {
             }
             "list.range" => {
                 let count = self.expr(id, "count", scope, path, json!(4))?;
-                format!("Array.from({{length:bounded(Math.ceil({count}))}},(_,i)=>i)")
+                format!("(n=>{{const r=[];for(let i=0;i<n;i++)r.push(i);return r;}})({count})")
             }
             "list.length" | "list.get" => {
                 let list = self.expr(id, "list", scope, path, Value::Null)?;

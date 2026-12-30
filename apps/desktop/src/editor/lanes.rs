@@ -42,7 +42,7 @@ pub(super) struct Lanes {
     cc_gesture: Option<controller::gesture::State>,
     cc_selection: Option<((ndms_session::ClipId, u16, Stamp), usize)>,
     pub(super) cc_focus: Option<eframe::egui::Id>,
-    cc_line_shape: controller::gesture::LineShape,
+    pub(super) cc_line_shape: controller::gesture::LineShape,
     automation_control: AutomationControl,
     range_gesture: Option<RangeGesture>,
     automation_range: Option<[f64; 2]>,

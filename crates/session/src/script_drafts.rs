@@ -144,16 +144,16 @@ fn update(
     Ok(Some(next.with_same_audio_order(manifest)?))
 }
 
-impl ProjectSession {
-    /// The document to store while these drafts wait, without touching the open project.
-    pub fn document_with_script_drafts(
-        &self,
-        put: &[ScriptDraft],
-        remove: &[String],
-    ) -> Result<Option<ProjectDocument>, SessionError> {
-        update(self.document(), put, remove)
-    }
+/// The document to store while these drafts wait. An open project does not change.
+pub fn document_with_script_drafts(
+    document: &ProjectDocument,
+    put: &[ScriptDraft],
+    remove: &[String],
+) -> Result<Option<ProjectDocument>, SessionError> {
+    update(document, put, remove)
+}
 
+impl ProjectSession {
     /// Store pending drafts with their scripts. A proposal is not an edit, so there is no Undo
     /// step, and a decided draft does not return when an earlier edit is undone.
     pub fn set_script_drafts(

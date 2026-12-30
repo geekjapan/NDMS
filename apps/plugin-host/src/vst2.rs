@@ -31,7 +31,7 @@ const MAX_PARAMETERS: i32 = 1024;
 const MAX_EVENTS: usize = 1024;
 const MAX_SHELL_PLUGINS: usize = 512;
 const SCAN_RATE: u32 = 48_000;
-const MAX_CHUNK: usize = 32 * 1024;
+const MAX_CHUNK: usize = PluginState::MAX_BYTES - NOTA_STATE_HEADER;
 const STATE_TAG: &[u8; 4] = b"NDP2";
 const NOTA_STATE_TAG: &[u8; 4] = b"NV2S";
 const NOTA_STATE_HEADER: usize = NOTA_STATE_TAG.len() + 5 * size_of::<u32>();
@@ -605,7 +605,7 @@ impl Vst2Unit {
         if length < 0 || data.is_null() {
             return Err(PluginError::InvalidState);
         }
-        if length as usize > MAX_CHUNK - STATE_TAG.len() - 1 {
+        if length as usize > MAX_CHUNK {
             return Ok(NativeChunk::Oversized);
         }
         Ok(NativeChunk::Bytes(
@@ -921,23 +921,14 @@ impl PluginBackend for Vst2Unit {
         let program_count = self.program_count();
         let program = self.active_program(program_count)?.unwrap_or(-1) as i32;
         let chunk = if self.chunks {
-            const MAX_NOTA_CHUNK: usize = MAX_CHUNK - NOTA_STATE_HEADER;
             match self.native_chunk(0)? {
-                NativeChunk::Bytes(bank) if bank.len() <= MAX_NOTA_CHUNK => Some((3, bank)),
+                NativeChunk::Bytes(bank) => Some((3, bank)),
                 bank => match (bank, self.native_chunk(1)?) {
-                    (_, NativeChunk::Bytes(preset)) if preset.len() <= MAX_NOTA_CHUNK => {
-                        Some((1, preset))
-                    }
+                    (_, NativeChunk::Bytes(preset)) => Some((1, preset)),
                     (NativeChunk::Empty, NativeChunk::Empty) => None,
-                    (NativeChunk::Bytes(bank), _) if program_count <= 1 => {
-                        let mut bytes = STATE_TAG.to_vec();
-                        bytes.push(1);
-                        bytes.extend(bank);
-                        return PluginState::from_bytes(self.info.descriptor.id, bytes);
-                    }
                     _ => {
                         return Err(PluginError::Rejected(
-                            "VST2 state exceeds the 32 KiB limit".into(),
+                            "VST2 state exceeds the 128 MiB limit".into(),
                         ));
                     }
                 },

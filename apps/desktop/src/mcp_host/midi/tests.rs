@@ -289,7 +289,7 @@ fn f2269_scoped_port_picker_routes_twins_and_forgets_replaced_devices() {
         "Share MIDI output Twin (11)",
         "Share MIDI output Twin (12)",
         "Allow route edits to Twin (12)",
-        "Allow MIDI input edits while stopped",
+        "Allow MIDI input edits",
     ] {
         toggle(&mut app, &ctx, label);
     }
@@ -459,7 +459,7 @@ fn f2272_link_a_device_to_its_track_handle_only_with_both_grants() {
     let devices = |app: &mut Desktop| call(app, "list_midi_devices", json!({}));
     toggle(&mut app, &ctx, "Share saved MIDI routes");
     toggle(&mut app, &ctx, "Share MIDI input Twin (12)");
-    toggle(&mut app, &ctx, "Allow MIDI input edits while stopped");
+    toggle(&mut app, &ctx, "Allow MIDI input edits");
     toggle(
         &mut app,
         &ctx,

@@ -11,7 +11,9 @@
 ))]
 
 mod common;
+mod refused;
 
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -192,17 +194,17 @@ fn malformed_rack_edits_cannot_commit_earlier_valid_changes() {
         ),
         ("set_rack_volume", json!({"trackId":u32::MAX,"value":0.75})),
     ] {
-        let run = host
-            .prepare(
-                &session,
-                source,
-                json!({"trackId":track,"operation":operation,"args":args}),
-            )
-            .unwrap();
-        assert!(
-            matches!(host.execute(run, &cancel), Err(ScriptError::Rejected(_))),
-            "{operation}: {args}"
-        );
+        refused(source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host
+                .prepare(
+                    &session,
+                    source,
+                    json!({"trackId":track,"operation":operation,"args":args}),
+                )
+                .unwrap();
+            host.execute(run, &cancel)
+        });
         assert_eq!(session.stamp(), initial);
     }
     let run = host.prepare(&session, source, json!({
@@ -387,13 +389,13 @@ fn the_script_and_candidate_reject_incompatible_new_racks() {
         (3, "set_kit_swing"),
         (4, "set_rack_glide"),
     ] {
-        let run = host
-            .prepare(&session, source, json!({"kind":kind,"operation":operation}))
-            .unwrap();
-        assert!(matches!(
-            host.execute(run, &cancel),
-            Err(ScriptError::Rejected(_))
-        ));
+        refused(source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host
+                .prepare(&session, source, json!({"kind":kind,"operation":operation}))
+                .unwrap();
+            host.execute(run, &cancel)
+        });
     }
     let stamp = session.stamp();
     for (kind, edit) in [
