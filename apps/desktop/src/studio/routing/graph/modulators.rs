@@ -246,10 +246,10 @@ pub(super) fn show(
         commands: &mut input.commands,
     };
     let english = language == Language::English;
-    let text = |label, japanese| if english { label } else { japanese };
-    let depth = text("Depth", "深さ");
-    let attack = text("Attack", "アタック");
-    let release = text("Release", "リリース");
+    let pick = |label, japanese| if english { label } else { japanese };
+    let depth = pick("Depth", "深さ");
+    let attack = pick("Attack", "アタック");
+    let release = pick("Release", "リリース");
     let mut body = ui.new_child(
         egui::UiBuilder::new()
             .id_salt((node.id, "settings"))
@@ -272,11 +272,11 @@ pub(super) fn show(
                     );
                     let sync = rows.value(TempoSync) > 0.5;
                     ui.horizontal(|ui| {
-                        caption(ui, text("Timing", "同期"));
+                        caption(ui, pick("Timing", "同期"));
                         let label = if sync {
-                            text("Sync", "同期")
+                            pick("Sync", "同期")
                         } else {
-                            text("Free", "フリー")
+                            pick("Free", "フリー")
                         };
                         let toggle = ui.selectable_label(sync, label);
                         toggle.widget_info(|| {
@@ -284,21 +284,21 @@ pub(super) fn show(
                                 egui::WidgetType::Checkbox,
                                 ui.is_enabled(),
                                 sync,
-                                format!("{} · {}", node.title, text("Sync", "同期")),
+                                format!("{} · {}", node.title, pick("Sync", "同期")),
                             )
                         });
                         if toggle.clicked() {
                             rows.set(ui, TempoSync, f64::from(u8::from(!sync)));
                         }
                     });
-                    let rate = text("Rate", "レート");
+                    let rate = pick("Rate", "レート");
                     if sync {
                         rows.number(ui, rate, RateBeats, 0.0625..=4.0, Unit::Beats);
                     } else {
                         rows.number(ui, rate, RateHz, 0.01..=20.0, Unit::Hertz);
                     }
                     rows.number(ui, depth, Depth, 0.0..=1.0, Unit::Percent);
-                    rows.number(ui, text("Phase", "位相"), Phase, 0.0..=1.0, Unit::Degrees);
+                    rows.number(ui, pick("Phase", "位相"), Phase, 0.0..=1.0, Unit::Degrees);
                 }
                 1 => {
                     rows.number(ui, attack, Attack, 0.1..=500.0, Unit::Milliseconds);
@@ -314,24 +314,24 @@ pub(super) fn show(
                             ["ベロシティ", "ゲート", "音高"]
                         },
                     );
-                    let smooth = text("Smooth", "平滑化");
+                    let smooth = pick("Smooth", "平滑化");
                     rows.number(ui, smooth, Attack, 0.1..=500.0, Unit::Milliseconds);
                     rows.number(ui, depth, Depth, 0.0..=1.0, Unit::Percent);
                 }
                 3 => {
-                    let decay = text("Decay", "ディケイ");
-                    let sustain = text("Sustain", "サステイン");
+                    let decay = pick("Decay", "ディケイ");
+                    let sustain = pick("Sustain", "サステイン");
                     rows.number(ui, attack, Attack, 0.1..=2000.0, Unit::Milliseconds);
                     rows.number(ui, decay, Decay, 1.0..=2000.0, Unit::Milliseconds);
                     rows.number(ui, sustain, Sustain, 0.0..=1.0, Unit::Percent);
                     rows.number(ui, release, Release, 1.0..=4000.0, Unit::Milliseconds);
                     rows.number(ui, depth, Depth, 0.0..=1.0, Unit::Percent);
                 }
-                4 => rows.number(ui, text("Macro", "マクロ"), Depth, 0.0..=1.0, Unit::Percent),
+                4 => rows.number(ui, pick("Macro", "マクロ"), Depth, 0.0..=1.0, Unit::Percent),
                 5 => {
                     rows.list(
                         ui,
-                        text("Operation", "演算"),
+                        pick("Operation", "演算"),
                         &if english {
                             [
                                 "Add", "Subtract", "Multiply", "Invert", "Scale", "Min", "Max",
@@ -340,8 +340,8 @@ pub(super) fn show(
                             ["加算", "減算", "乗算", "反転", "拡大", "最小", "最大"]
                         },
                     );
-                    rows.number(ui, text("Gain", "ゲイン"), Depth, 0.0..=2.0, Unit::Plain);
-                    let offset = text("Offset", "オフセット");
+                    rows.number(ui, pick("Gain", "ゲイン"), Depth, 0.0..=2.0, Unit::Plain);
+                    let offset = pick("Offset", "オフセット");
                     rows.number(ui, offset, Offset, -1.0..=1.0, Unit::Plain);
                 }
                 _ => {}

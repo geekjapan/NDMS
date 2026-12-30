@@ -161,7 +161,7 @@ fn f0317_the_overview_and_the_picker_select_the_master() {
         .iter()
         .filter(|(_, node)| node.label() == Some("Master"))
         .map(|(id, _)| *id)
-        .last()
+        .next_back()
         .unwrap();
     assert!(canvas.frame(&session, vec![click(picked)]).select_master);
 }

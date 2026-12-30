@@ -53,7 +53,8 @@ fn every_setting_of_every_modulator_can_be_changed_and_undone() {
         .collect();
     let mut session = song(json!(kinds), json!([]));
     // The field, the value in the file, and a value past the limit with what Nota keeps of it.
-    let settings: [(i32, ModulatorField, &str, Value, Option<(f64, f64)>); 24] = [
+    type Setting<'a> = (i32, ModulatorField, &'a str, Value, Option<(f64, f64)>);
+    let settings: [Setting<'_>; 24] = [
         (0, Choice, "waveform", json!(4), None),
         (0, TempoSync, "tempoSync", json!(false), None),
         (0, RateHz, "rateHz", json!(7.25), None),
