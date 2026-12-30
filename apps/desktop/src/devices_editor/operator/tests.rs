@@ -231,6 +231,10 @@ fn filter_amp_draws_measured_harmonics_and_clears_when_silent() {
         let phase = std::f32::consts::TAU * i as f32 * 32.0 / filter_graph::SPECTRUM_SAMPLES as f32;
         *sample = 0.5 * phase.sin() + 0.25 * (phase * 2.0).sin();
     }
+    // FilterGraphBase.cs:371-376 reads the spectrum every 33 ms and smooths rise (0.6) / fall (0.15).
+    for _ in 0..8 {
+        spectrum_frame(&ctx, &session, &audio, vec![]);
+    }
     let sounding = spectrum_frame(&ctx, &session, &audio, vec![]);
     let spectrum = |output: &egui::FullOutput| {
         output.shapes.iter().find_map(|shape| match &shape.shape {
@@ -259,6 +263,9 @@ fn filter_amp_draws_measured_harmonics_and_clears_when_silent() {
     assert!(editor::find_text_position(&sounding.shapes, "Routing").is_none());
 
     audio.fill(0.0);
+    for _ in 0..60 {
+        spectrum_frame(&ctx, &session, &audio, vec![]);
+    }
     let silent = spectrum_frame(&ctx, &session, &audio, vec![]);
     assert!(spectrum(&silent).is_none());
 }

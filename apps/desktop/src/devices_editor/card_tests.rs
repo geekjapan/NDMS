@@ -103,8 +103,10 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
     let (open, edits) = frame(&session, vec![]);
     assert!(edits.is_empty(), "{title}");
     let scaled = match (stage, kind) {
-        // Nota names these three fields after the parameter and drives them by its stored 0–1
-        // value: PhysicalSynth.cpp:94, WavetableParams.cpp:215, BassSynth.cpp:98, Knob.cs:141-143.
+        // Nota names these fields after the parameter and drives them by its stored 0–1
+        // value: SamplerInstrumentCard.cs:731, PhysicalSynth.cpp:94, WavetableParams.cpp:215,
+        // BassSynth.cpp:98, Knob.cs:141-143.
+        (DeviceKind::Instrument, 1) => Some(("Mod Wheel", "modwheel", 0.0, 1.0)),
         (DeviceKind::Instrument, 2) => Some(("Noise Env", "noiseenv", 0.0, 1.0)),
         (DeviceKind::Instrument, 5) => Some(("Sub Level", "sublevel", 0.0, 1.0)),
         // VoltSynth.cpp:182 names it.
