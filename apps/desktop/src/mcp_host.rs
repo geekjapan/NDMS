@@ -115,6 +115,9 @@ pub(super) struct Grants {
 }
 
 impl Grants {
+    pub(crate) fn shares_session(&self) -> bool {
+        self.session
+    }
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn allow_script_export_for_test(&mut self) {
         self.allow_export = true;

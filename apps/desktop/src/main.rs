@@ -2807,6 +2807,14 @@ impl Desktop {
                 playing: playback.playing,
                 position_beats: playback.beat,
             };
+            scripts.session_runtime = if self.mcp.host.shares_session() {
+                playback.session_view(&workspace.session).map(|mut view| {
+                    self.recording.share_slot_capture(&mut view);
+                    view
+                })
+            } else {
+                None
+            };
             let owner = |session: &mut ProjectSession, transport: &mut TransportView, command| {
                 let command = match command {
                     ndms_mcp::ProjectOwnerCommand::Transport(command) => command,
@@ -4309,6 +4317,13 @@ impl Desktop {
                         .then(|| RoutingEdit::before(&workspace.session));
                     self.scripts.record_version_history =
                         self.settings.current.record_version_history;
+                    self.scripts.session_runtime = self
+                        .playback
+                        .session_view(&workspace.session)
+                        .map(|mut view| {
+                            self.recording.share_slot_capture(&mut view);
+                            view
+                        });
                     if self.scripts.dispatch_local(
                         action,
                         &mut workspace.session,
@@ -5151,6 +5166,13 @@ impl Desktop {
             return;
         };
         self.scripts.selection_changed(ctx, workspace);
+        self.scripts.session_runtime =
+            self.playback
+                .session_view(&workspace.session)
+                .map(|mut view| {
+                    self.recording.share_slot_capture(&mut view);
+                    view
+                });
         let playback = scripting::ListenerPlayback {
             scene: self.playback.listener_session_clock(),
             cv: self

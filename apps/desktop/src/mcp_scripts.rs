@@ -22,6 +22,7 @@ pub(crate) struct McpScripts {
     source_view: Option<SourceView>,
     drafts: Vec<PendingUserTool>,
     run: Option<Pending>,
+    pub(crate) session_runtime: Option<ndms_mcp::SessionRuntimeView>,
 }
 
 struct SourceView {
@@ -306,6 +307,8 @@ impl McpScripts {
                 &panel.tools_for(&publication.bundle),
             )
             .and_then(|run| {
+                let run =
+                    crate::scripting::with_runtime(run, self.session_runtime.as_ref(), session)?;
                 run.with_transport(
                     session,
                     ScriptTransport {

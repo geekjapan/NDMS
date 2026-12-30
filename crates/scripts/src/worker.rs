@@ -341,7 +341,7 @@ fn collect(
             && let Err(Failure::Source(mut diagnostic)) = result
             && diagnostic.message == reason
         {
-            diagnostic.log = std::mem::take(&mut state.log);
+            state.give_log(&mut diagnostic);
             return Err(Failure::Source(diagnostic));
         }
         return Err(reason.into());
@@ -355,7 +355,7 @@ fn collect(
             && state.project.patch_diagnostics
             && let Err(Failure::Source(mut diagnostic)) = result
         {
-            diagnostic.log = std::mem::take(&mut state.log);
+            state.give_log(&mut diagnostic);
             return Err(Failure::Source(diagnostic));
         }
         return Err((*reason).into());
@@ -411,7 +411,7 @@ fn collect(
         if state.local_run
             && let Failure::Source(diagnostic) = &mut failure
         {
-            diagnostic.log = std::mem::take(&mut state.log);
+            state.give_log(diagnostic);
         }
         failure
     })?;
@@ -438,6 +438,7 @@ fn collect(
             .map(|used| used.into_iter().collect()),
         result,
         log: std::mem::take(&mut state.log),
+        warnings: std::mem::take(&mut state.warnings),
         // A listening script registers once and reports the same handlers with every event.
         declaration: if listener {
             state.declaration.clone()
@@ -565,6 +566,8 @@ struct Staging {
     user_presets: Option<std::collections::BTreeMap<String, ndms_session::preset::PresetPatch>>,
     new_track_ids: Option<std::vec::IntoIter<u32>>,
     log: Vec<String>,
+    /// The lines of the log that `warn` wrote.
+    warnings: Vec<usize>,
     log_bytes: usize,
     log_full: bool,
     base: Option<Box<Checkpoint>>,
@@ -590,6 +593,11 @@ struct Staging {
 }
 
 impl Staging {
+    fn give_log(&mut self, diagnostic: &mut crate::SourceDiagnostic) {
+        diagnostic.log = std::mem::take(&mut self.log);
+        diagnostic.warnings = std::mem::take(&mut self.warnings);
+    }
+
     /// Leave a catalogue operation out of the time limit, CatalogBridge.cs line 115. Its arguments
     /// can run a getter of the script, so call this once they are encoded.
     fn operation(&self) -> Option<Paused> {
@@ -2060,11 +2068,15 @@ fn install_bridge<'js>(
     })?;
     let write_log = Function::new(ctx.clone(), {
         let state = state.clone();
-        move |line: String| {
+        move |line: String, warning: bool| {
             let mut state = state.borrow_mut();
             // A long log loses its last lines. The run goes on, as with Nota's console.
             state.log_bytes = state.log_bytes.saturating_add(line.len());
             if state.log_bytes <= MAX_LOG_BYTES && state.log.len() < MAX_LOG_LINES {
+                if warning {
+                    let index = state.log.len();
+                    state.warnings.push(index);
+                }
                 state.log.push(line);
             } else if !state.log_full {
                 state.log_full = true;
@@ -3309,7 +3321,7 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     }
     if name == "get_session" {
         tool["description"] =
-            "Read the authored Session grid. Filled slots are saved clips. Live playback status is unavailable."
+            "Read the Session grid: the scenes, every slot with a clip or a take and its state (filled, queued, playing, recording or record pending), and the scene and loop position that each track plays. States and positions are those of the start of the run."
                 .into();
     }
     if name == "capture_scene" {

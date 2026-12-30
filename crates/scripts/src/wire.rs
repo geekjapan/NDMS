@@ -156,6 +156,9 @@ pub(crate) struct Output {
     pub used_user_tools: Option<Vec<[u8; 16]>>,
     pub result: Value,
     pub log: Vec<String>,
+    /// The lines of the log that `warn` wrote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<usize>,
     pub declaration: Option<ToolDeclaration>,
     pub listeners: Vec<ListenerSpec>,
     pub stop_mode: Option<StopMode>,

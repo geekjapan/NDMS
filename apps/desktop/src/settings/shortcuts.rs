@@ -484,7 +484,7 @@ impl Editor {
                 let conflicts = prefs.conflicts_for(id, slot, binding);
                 if conflicts
                     .iter()
-                    .any(|&(other, _)| other.is_fixed() || other == id || matches!(id, UserTool(_)))
+                    .any(|&(other, _)| other.is_fixed() || other == id)
                 {
                     return;
                 }
@@ -672,13 +672,12 @@ impl Editor {
                 } else if self_conflict {
                     ui.colored_label(theme::WARNING, tr("The same action already uses this key"));
                 }
-                let button = if conflicts.is_empty() || matches!(id, UserTool(_)) {
+                let button = if conflicts.is_empty() {
                     "Confirm"
                 } else {
                     "Replace"
                 };
-                let allowed =
-                    valid && !self_conflict && (!matches!(id, UserTool(_)) || conflicts.is_empty());
+                let allowed = valid && !self_conflict;
                 (
                     conflicts,
                     button,

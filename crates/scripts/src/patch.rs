@@ -141,6 +141,12 @@ fn run_operations() -> impl Iterator<Item = &'static Operation> {
     ])
 }
 
+pub(crate) fn is_operation(name: &str) -> bool {
+    project_operations()
+        .chain(run_operations())
+        .any(|(operation, _)| *operation == name)
+}
+
 fn operation_fields(operation: &str) -> Option<&'static [&'static str]> {
     crate::wire::operation_fields(operation).or_else(|| {
         run_operations()
