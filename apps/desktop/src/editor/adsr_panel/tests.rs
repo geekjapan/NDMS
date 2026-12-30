@@ -350,7 +350,7 @@ fn f0915_the_editor_handles_stand_on_the_edges_of_the_played_part() {
         })
         .collect();
     squares.sort_by(|a, b| a.x.total_cmp(&b.x));
-    let top = wave.y0 as f32 + crate::editor::TIME_HEADER + 6.;
+    let top = wave.y0 as f32 + crate::editor::WAVE_TOP + 6.;
     let edges = [wave.x0, wave.x1].map(|x| pos2(x as f32, top));
     assert_eq!(squares.len(), 2);
     for (square, edge) in squares.into_iter().zip(edges) {

@@ -413,15 +413,15 @@ impl Modal {
             | Self::Changes(_)
             | Self::ExportBeforeTransition(_)
             | Self::VersionNote { .. }
-            | Self::Versions(_) => true,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            Self::ReplaceProject { .. } => true,
+            | Self::Versions(_)
+            | Self::ReplaceProject { .. } => true,
             Self::TrashBrowserProject(_)
             | Self::Help(_)
             | Self::Export(_)
             | Self::ExportFailed { .. }
             | Self::Recovery
-            | Self::Rename { .. } => false,
+            | Self::Rename { .. }
+            | Self::UnfinishedSaves(_) => false,
         }
     }
 }

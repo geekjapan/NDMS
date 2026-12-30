@@ -2957,7 +2957,8 @@ fn f0772_the_phone_hears_whether_its_undo_did_anything() {
     let mut phone = Socket::open(addr);
     let id = phone.pair(&hub)["id"].as_str().unwrap().to_owned();
     assert!(hub.set_access(&id, Access::Control));
-    phone.send(json!({"t":"mute","id":track,"on":true}));
+    // RemoteHub.Apply.cs:118-124 records a fader release in history (mute at :134 does not).
+    phone.send(json!({"t":"vol","id":track,"v":0.5,"ph":2}));
     for message in ["Undone", "Nothing to undo"] {
         phone.send(json!({"t":"undo"}));
         phone.received();

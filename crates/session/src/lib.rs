@@ -648,6 +648,7 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: self.piano_folds.clone(),
             manual_automation,
+            direct_parameters: self.direct_parameters.clone(),
             last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
