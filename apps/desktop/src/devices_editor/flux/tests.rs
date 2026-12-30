@@ -100,7 +100,8 @@ fn pad(output: &egui::FullOutput) -> Rect {
         .iter()
         .find_map(|shape| match &shape.shape {
             Shape::Rect(shape)
-                if shape.fill == theme::WELL && (shape.rect.height() - 132.0).abs() < 0.1 =>
+                if shape.fill == theme::role("BgSunken")
+                    && (shape.rect.height() - 132.0).abs() < 0.1 =>
             {
                 Some(shape.rect)
             }
@@ -230,10 +231,12 @@ fn actual_rendered_sidechain_reaches_the_react_card() {
     let (reacting, edits) = harness.frame(vec![]);
     assert!(edits.is_empty());
     editor::text_position(&reacting.shapes, "Envelope · Transients · Tilt · 0/bar");
+    // FluxReactScope.cs:110
     assert!(reacting.shapes.iter().any(|shape| matches!(&shape.shape,
-        Shape::Rect(bar) if bar.fill == theme::TRACKS[0] && bar.rect.height() > 0.0)));
+        Shape::Rect(bar) if bar.fill == theme::role("VizInk") && bar.rect.height() > 0.0)));
+    // FluxVectorPad.cs:121
     let ghost = reacting.shapes.iter().filter(|shape| matches!(&shape.shape,
-        Shape::LineSegment { stroke, .. } if stroke.color == theme::TRACKS[0] && stroke.width == 1.3));
+        Shape::LineSegment { stroke, .. } if stroke.color == theme::role("TextTertiary") && stroke.width == 1.3));
     assert!(ghost.count() > 3);
 
     harness.apply(&[Command::SetInstrumentSidechain {
@@ -244,7 +247,7 @@ fn actual_rendered_sidechain_reaches_the_react_card() {
     let (stale, _) = harness.frame(vec![]);
     editor::text_position(&stale.shapes, "No source assigned");
     assert!(!stale.shapes.iter().any(|shape| matches!(&shape.shape,
-        Shape::Rect(bar) if bar.fill == theme::TRACKS[0])));
+        Shape::Rect(bar) if bar.fill == theme::role("VizInk"))));
 }
 
 #[test]

@@ -272,16 +272,6 @@ impl Hosts {
     }
 }
 
-/// A row of kind 1 is a macro on a rack, and a control of its own on any other instrument.
-pub(super) fn is_rack(node: &Value, kind: DeviceKind) -> bool {
-    let racks: &[i32] = match kind {
-        DeviceKind::Instrument => &[3, 4],
-        DeviceKind::Audio => &[5],
-        DeviceKind::Midi => &[6],
-    };
-    device::code(node, kind).is_ok_and(|code| racks.contains(&code))
-}
-
 fn nested(rack: &RackState, outer: Option<usize>) -> Option<&RackState> {
     match outer {
         None => Some(rack),

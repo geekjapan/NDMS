@@ -396,14 +396,14 @@ impl<'a> GridControls<'a> {
                         format!("Output of {name} · {text}"),
                     )
                 });
-                ui.painter().rect_filled(rect, 3., theme::color(WELL));
+                ui.painter().rect_filled(rect, 3., theme::role("Well"));
                 paint_lines(
                     ui,
                     rect.shrink2(vec2(6., 1.)),
                     [(
                         &*text,
                         theme::readable(10.),
-                        theme::color(theme::INK),
+                        theme::role("TextPrimary"),
                         (rect.height() - 15.).max(0.) / 2.,
                     )],
                 );
@@ -426,8 +426,8 @@ impl<'a> GridControls<'a> {
             value: !track.solo,
         };
         for (at, (label, name, on, tone, command)) in [
-            ("M", "Mute", track.mute, WARNING, mute),
-            ("S", "Solo", track.solo, theme::SOLO, solo),
+            ("M", "Mute", track.mute, theme::role("Mute"), mute),
+            ("S", "Solo", track.solo, theme::role("Solo"), solo),
         ]
         .into_iter()
         .enumerate()

@@ -116,7 +116,7 @@ const THEME_COLORS: [(&str, Color32, [&str; 2]); 22] = [
     ("Record", theme::DANGER, ["#B3262C", "#B54A32"]),
     ("Success", theme::GREEN, ["#22692B", "#2C7A3E"]),
     ("Solo", theme::SOLO, ["#3F78B8", "#3E6288"]),
-    ("Mute", theme::MUTED, ["#E0A030", "#837010"]),
+    ("Mute", theme::WARNING, ["#E0A030", "#837010"]),
 ];
 
 const RADIUS_STEPS: [(&str, f64); 7] = [

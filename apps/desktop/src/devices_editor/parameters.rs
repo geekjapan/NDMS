@@ -144,6 +144,34 @@ impl Parameter {
         }
     }
 
+    /// The knob for the same control on a device inside a rack.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(super) fn child_knob(
+        self,
+        child: super::RackChild,
+        code: i32,
+    ) -> crate::midi_monitor::DeviceKnob {
+        crate::midi_monitor::DeviceKnob::Child {
+            child,
+            code,
+            index: self.index,
+            levels: self.levels(),
+            name: self.name.into_owned(),
+            value: self.value,
+            low: self.low,
+            high: self.high,
+        }
+    }
+
+    /// Whether an instrument's control moves by itself, as its automation lanes require.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(super) fn automatable(&self, instrument: i32) -> bool {
+        ndms_instruments::named_automation_parameter(instrument, self.index).is_some()
+            && self.snapshot
+            && self.high > self.low
+            && self.value.is_finite()
+    }
+
     /// How a stored value of this control reads.
     pub(super) fn text(&self, value: f64) -> String {
         match self.control {
@@ -151,7 +179,6 @@ impl Parameter {
             _ => format!("{value:.3}"),
         }
     }
-
     fn levels(&self) -> u16 {
         match self.control {
             Control::Pentad(format, _) => format.levels(),
@@ -263,26 +290,71 @@ impl Parameter {
                     return;
                 }
                 let entry = matches!(self.control, Control::Physical(..)).then_some(response.id);
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                if let Some(child) = audition.and_then(Audition::child) {
+                    crate::midi_monitor::marks::rack_child(ui, &response, child, self.index);
+                }
                 match host {
-                    Host::Card(card, chain, eligible) if self.snapshot => {
-                        if card.stage != DeviceKind::Audio {
-                            record_touch(ui, card, chain, self.index, touch);
+                    Host::Card(card, chain, eligible) => {
+                        #[cfg(any(
+                            target_os = "macos",
+                            target_os = "linux",
+                            target_os = "windows"
+                        ))]
+                        let mut marked = false;
+                        if self.snapshot {
+                            if card.stage != DeviceKind::Audio {
+                                record_touch(ui, card, chain, self.index, touch);
+                            }
+                            match card.stage {
+                                DeviceKind::Audio if eligible.contains(&self.index) => {
+                                    show_effect_automation(
+                                        ui,
+                                        &response,
+                                        chain.session,
+                                        card,
+                                        self.index,
+                                        entry,
+                                    );
+                                    #[cfg(any(
+                                        target_os = "macos",
+                                        target_os = "linux",
+                                        target_os = "windows"
+                                    ))]
+                                    {
+                                        marked = true;
+                                    }
+                                }
+                                DeviceKind::Instrument => {
+                                    instrument_control(ui, &response, card, chain, self.index);
+                                    #[cfg(any(
+                                        target_os = "macos",
+                                        target_os = "linux",
+                                        target_os = "windows"
+                                    ))]
+                                    {
+                                        marked = true;
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
-                        match card.stage {
-                            DeviceKind::Audio if eligible.contains(&self.index) => {
-                                show_effect_automation(
-                                    ui,
-                                    &response,
-                                    chain.session,
-                                    card,
-                                    self.index,
-                                    entry,
-                                );
-                            }
-                            DeviceKind::Instrument => {
-                                instrument_control(ui, &response, card, chain, self.index)
-                            }
-                            _ => {}
+                        #[cfg(any(
+                            target_os = "macos",
+                            target_os = "linux",
+                            target_os = "windows"
+                        ))]
+                        if !marked {
+                            // ControllerFocusOverlay.cs:117 / EffectCardEditing.cs:74: draw knob
+                            // numbers and pickup hints on every device control, even non-automatable.
+                            crate::midi_monitor::marks::control(
+                                ui,
+                                &response,
+                                AutomationTarget::Device {
+                                    device: card.id,
+                                    param: self.index,
+                                },
+                            );
                         }
                     }
                     Host::Rack(session) => {
@@ -290,7 +362,7 @@ impl Parameter {
                             child.show(ui, &response, session, self.index, entry);
                         }
                     }
-                    _ => {}
+                    Host::Local => {}
                 }
                 if let Some(value) = value {
                     changed(self.index, value);
@@ -465,6 +537,16 @@ pub(super) fn instrument_control(
     cv_control(ui, response, index);
     if let Some((control, name)) = instrument_automation(card, chain, index) {
         control.named(ui, response, name);
+    } else {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        crate::midi_monitor::marks::control(
+            ui,
+            response,
+            AutomationTarget::Device {
+                device: card.id,
+                param: index,
+            },
+        );
     }
 }
 
@@ -514,6 +596,16 @@ pub(super) fn show_effect_automation(
         } else {
             control.show(ui, response);
         }
+    } else {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        crate::midi_monitor::marks::control(
+            ui,
+            response,
+            AutomationTarget::Device {
+                device: card.id,
+                param: index,
+            },
+        );
     }
 }
 

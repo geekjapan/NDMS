@@ -87,7 +87,7 @@ impl Status {
                 ui.button(loc("Cancel")).clicked().then_some(Action::GiveUp)
             }
             Self::TimedOut => {
-                ui.colored_label(WARNING, loc("Plug-in isn't responding."));
+                ui.colored_label(role("Warning"), loc("Plug-in isn't responding."));
                 match ui.button(loc("Keep waiting")).clicked() {
                     true => Some(Action::KeepWaiting),
                     false => ui
@@ -106,7 +106,7 @@ impl Status {
                 None
             }
             Self::Failed(reason) => {
-                ui.colored_label(WARNING, loc("Plug-in couldn't load for playback."));
+                ui.colored_label(role("Warning"), loc("Plug-in couldn't load for playback."));
                 ui.label(secondary(reason));
                 ui.button(loc("Try again"))
                     .clicked()
@@ -2545,7 +2545,7 @@ pub(super) mod tests {
             policy: StreamingPolicy::Memory,
             warps: Default::default(),
             lookahead: None,
-            render_workers: None,
+            render_threads: Default::default(),
         };
         let mut pending_senders = Vec::new();
         for binding in inserts {

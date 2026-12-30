@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // DSP adapted from instruments/wavetable/WavetableSynth.{cpp,h} at Nota ea4778c2.
 
-use rayon_core::{ThreadPool, join};
+use crate::helpers::{Helpers, for_each_in_groups};
 
 use super::{Aurora, IDLE_SAMPLES, Modulation, Patch, Stage, VOICES, Voice, VoiceEngine};
 
@@ -12,10 +12,14 @@ static VOICE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 const MIN_VOICES: usize = 12;
 const MIN_FRAMES: usize = 32;
 const CHUNK_FRAMES: usize = 256;
+/// WavetableSynth.cpp:622.
+pub(super) const GROUPS: usize = 4;
 
 struct VoiceSamples {
     frames: [[f32; 2]; CHUNK_FRAMES],
     rendered: usize,
+    /// Rendered frames before the voice's envelope ended.
+    active: usize,
 }
 
 impl Aurora {
@@ -27,12 +31,13 @@ impl Aurora {
         &mut self,
         mut output: &mut [[f32; 2]],
         increment: [f64; 2],
-        pool: &ThreadPool,
+        helpers: &dyn Helpers,
     ) {
         let mut modulation = [Modulation::default(); CHUNK_FRAMES];
         let mut samples: [_; VOICES] = std::array::from_fn(|_| VoiceSamples {
             frames: [[0.0; 2]; CHUNK_FRAMES],
             rendered: 0,
+            active: 0,
         });
         loop {
             // The quiet gate can only close after this many more frames.
@@ -47,16 +52,22 @@ impl Aurora {
             for frame in &mut modulation[..chunk] {
                 *frame = self.tick_modulation(increment);
             }
-            let active_frames = pool.install(|| {
-                self.patch.render_voice_batch(
-                    &mut self.voices,
-                    &mut samples,
-                    &modulation[..chunk],
-                    self.global,
-                    self.mod_wheel,
-                    self.tables,
-                )
+            let (patch, global, wheel, tables) =
+                (&self.patch, self.global, self.mod_wheel, self.tables);
+            let mut jobs: [_; VOICES] = [const { None }; VOICES];
+            for (job, pair) in jobs
+                .iter_mut()
+                .zip(self.voices.iter_mut().zip(&mut samples))
+            {
+                *job = Some(pair);
+            }
+            for_each_in_groups(helpers, &mut jobs, GROUPS, |_, job| {
+                if let Some((voice, samples)) = job {
+                    let modulation = &modulation[..chunk];
+                    patch.render_voice(voice, samples, modulation, global, wheel, tables);
+                }
             });
+            let active_frames = samples.iter().map(|voice| voice.active).max().unwrap_or(0);
 
             // Preserve the serial floating-point sum in voice-slot order.
             let mut mix = [[0.0; 2]; CHUNK_FRAMES];
@@ -78,68 +89,36 @@ impl Aurora {
 }
 
 impl Patch {
-    fn render_voice_batch(
+    fn render_voice(
         &self,
-        voices: &mut [Voice],
-        samples: &mut [VoiceSamples],
+        voice: &mut Voice,
+        samples: &mut VoiceSamples,
         modulation: &[Modulation],
         global: [f32; 3],
         mod_wheel: f32,
         tables: &[f32],
-    ) -> usize {
-        if voices.len() > 4 {
-            let mid = voices.len() / 2;
-            let (left_voices, right_voices) = voices.split_at_mut(mid);
-            let (left_samples, right_samples) = samples.split_at_mut(mid);
-            let (left_frames, right_frames) = join(
-                || {
-                    self.render_voice_batch(
-                        left_voices,
-                        left_samples,
-                        modulation,
-                        global,
-                        mod_wheel,
-                        tables,
-                    )
-                },
-                || {
-                    self.render_voice_batch(
-                        right_voices,
-                        right_samples,
-                        modulation,
-                        global,
-                        mod_wheel,
-                        tables,
-                    )
-                },
-            );
-            return left_frames.max(right_frames);
+    ) {
+        samples.rendered = 0;
+        samples.active = 0;
+        if voice.envelope[0].stage == Stage::Off {
+            return;
         }
-
-        let mut active_frames = 0;
-        for (voice, samples) in voices.iter_mut().zip(samples) {
-            samples.rendered = 0;
+        for (&controls, frame) in modulation.iter().zip(&mut samples.frames) {
+            *frame = self.voice_sample(voice, controls, global, mod_wheel, tables);
+            samples.rendered += 1;
             if voice.envelope[0].stage == Stage::Off {
-                continue;
+                break;
             }
-            for (&controls, frame) in modulation.iter().zip(&mut samples.frames) {
-                *frame = self.voice_sample(voice, controls, global, mod_wheel, tables);
-                samples.rendered += 1;
-                if voice.envelope[0].stage == Stage::Off {
-                    break;
-                }
-            }
-            let ended = voice.envelope[0].stage == Stage::Off;
-            active_frames = active_frames.max(samples.rendered - usize::from(ended));
         }
+        let ended = voice.envelope[0].stage == Stage::Off;
+        samples.active = samples.rendered - usize::from(ended);
         #[cfg(test)]
-        if active_frames > 0
+        if samples.active > 0
             && let Some(index) = rayon_core::current_thread_index()
             && let Some(bit) = 1usize.checked_shl(index as u32)
         {
             VOICE_WORKERS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
         }
-        active_frames
     }
 }
 

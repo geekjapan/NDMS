@@ -297,6 +297,13 @@ impl State {
                     &mut edits,
                 );
             }
+            if let Some(label) = rack_label(session, learner.rack_mappings, control) {
+                activity.buttons.insert((edge.pad, edge.button), label);
+            }
+            if captured && let Some(label) = learned_rack_label(session, edits.song_mappings.last())
+            {
+                activity.buttons.insert((edge.pad, edge.button), label);
+            }
             if transport_receiving && !initial && !captured {
                 learner.press_transport(control, (false, true), session, &mut edits);
             }
@@ -313,7 +320,8 @@ impl State {
             } else if captured {
                 activity
                     .buttons
-                    .insert((edge.pad, edge.button), control.label());
+                    .entry((edge.pad, edge.button))
+                    .or_insert_with(|| control.label());
             }
         }
 
@@ -368,6 +376,15 @@ impl State {
                     edges,
                     &mut edits,
                 );
+            }
+            if (captured || axis.from_rest)
+                && let Some(label) = rack_label(session, learner.rack_mappings, axis.control)
+            {
+                activity.axes.insert(axis.pad, label);
+            }
+            if captured && let Some(label) = learned_rack_label(session, edits.song_mappings.last())
+            {
+                activity.axes.insert(axis.pad, label);
             }
             if transport_receiving
                 && !captured
@@ -557,4 +574,57 @@ impl Learner<'_> {
         *self.error = result.err();
         true
     }
+}
+
+fn rack_label(
+    session: &ProjectSession,
+    mappings: &[rack_learn::Mapping],
+    control: PadControl,
+) -> Option<String> {
+    mappings
+        .iter()
+        .find(|entry| entry.binding.source == control.launch_source())
+        .map(|entry| entry.target.label(session, entry.track))
+}
+
+fn learned_rack_label(
+    session: &ProjectSession,
+    command: Option<&ndms_session::Command>,
+) -> Option<String> {
+    let ndms_session::Command::EditRack {
+        rack,
+        edit:
+            ndms_session::RackEdit::SetChainMidiMapping {
+                chain,
+                solo,
+                mapping: Some(_),
+            },
+    } = command?
+    else {
+        return None;
+    };
+    let tracks = super::mapping::tracks(session).len();
+    let track = (0..tracks).find_map(|index| {
+        let track = session.track_id(index)?;
+        [
+            ndms_session::DeviceKind::Instrument,
+            ndms_session::DeviceKind::Audio,
+            ndms_session::DeviceKind::Midi,
+        ]
+        .into_iter()
+        .any(|kind| {
+            (0..)
+                .map_while(|slot| session.device_id(track, kind, slot))
+                .any(|id| id == *rack)
+        })
+        .then_some(track)
+    })?;
+    Some(
+        rack_learn::Target {
+            rack: *rack,
+            chain: *chain,
+            solo: *solo,
+        }
+        .label(session, track),
+    )
 }

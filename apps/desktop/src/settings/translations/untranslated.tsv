@@ -36,6 +36,7 @@ open	Allow MIDI Learn and controller changes
 open	Allow MIDI input edits
 open	Allow MIDI output role edits
 open	Allow Session playback commands, including starting the clock
+open	Allow all
 open	Allow built-in device commands for this project
 open	Allow offscreen theme previews
 open	Allow only this effect and version in the open project.
@@ -54,12 +55,14 @@ open	Applies to local runs and event watches. Only shared labels, metadata and o
 open	Apply MIDI inputs
 open	Apply and send result
 open	Apply bend output
+open	Apply card
 open	Apply changes to the draft, then save them in the assignment editor.
 open	Apply clean up
 open	Apply step size to all rows
 open	Apply this edit, then send the result shown above and the messages so far to the model.
 open	Apply value
 open	Approve and remember on this PC
+open	Approve every valid source listed above for its exact current content. Changing any source revokes its approval.
 open	Approve only code you trust. Remembering saves the reviewed text on this PC and rechecks it when you open the project or library. MCP sharing stays separate.
 open	Approve this version
 open	Approved local scripts can also read output rate, dropouts and DSP load.
@@ -174,6 +177,7 @@ open	Closing the panel ends access and temporary try-ons.
 open	Combine with envelope
 open	Command
 open	Compile without running or saving
+open	Complete:
 open	Condition: {0}
 open	Confirm removal
 open	Confirm the device in the next dialog. Saving a preset is outside project undo.
@@ -223,6 +227,7 @@ open	Destination track
 open	Disable feedback
 open	Disabled
 open	Disabled articulations fall back to the default during playback.
+open	Discard card changes
 open	Discard preview
 open	Discard the unsaved messages in this chat?
 open	Discard unsaved messages
@@ -334,6 +339,7 @@ open	JSON source
 open	Keep assignment
 open	Keep candidate audio for reviewed MCP loading
 open	Keep drawn notes in the scale
+open	Keep editing against current
 open	Keep existing
 open	Keep for later
 open	Keep journal and close review
@@ -585,6 +591,7 @@ open	Rename chat
 open	Rendering theme preview…
 open	Repeat a tool result with the same seed
 open	Replace existing file?
+open	Replace the layout with parameter columns. Apply card to save.
 open	Request model names and available details from this server. No chat or project data is sent.
 open	Reset all envelopes
 open	Reset colour
@@ -598,6 +605,8 @@ open	Return sends
 open	Review MCP requests to save Browser presets
 open	Review a new Browser preset?
 open	Review a scan of the shared Samples folder?
+open	Review and apply card…
+open	Review and approve the edited card layout without stopping playback.
 open	Review and confirm the preset destinations before the run applies.
 open	Review and run a tool locally. No tool data goes to the model.
 open	Review approved sample loading requests
@@ -660,6 +669,7 @@ open	Save presets and copies of their samples in new library folders.
 open	Save scene
 open	Save slot
 open	Save the current edits as a version in a new project copy?
+open	Save the edited card layout to the project.
 open	Save the open project. Version recording is off.
 open	Save the selected text locally and recheck it when this project opens.
 open	Save this Browser preset?
@@ -800,7 +810,6 @@ open	The script runs again on its original snapshot with each confirmed result. 
 open	The script used earlier results. Cancelling stops here and keeps completed operations.
 open	The selected address changed or is unavailable. Check it and confirm again.
 open	The server may still be loading the model. This can take a few minutes.
-open	The version history or a copy beside this project keeps its previous files.
 open	The voice will play through the active audio output.
 open	Theme preview
 open	This MIDI address is already assigned to another function.
@@ -814,6 +823,7 @@ open	This build or platform does not support the pinned ONNX Runtime.
 open	This can change an edit made outside this script.
 open	This chat is too long to send whole. The model first summarizes these messages
 open	This clip plays a part of an older warp or loop.
+open	This device\'s saved source changed during editing. Keep editing against the current version, or discard the draft.
 open	This model cannot use tools. Choose another model to work with the project.
 open	This panel, after approval
 open	This project has no VST3 plug-ins.
@@ -847,6 +857,8 @@ open	Use the copied reference as the MCP path. Each import needs your confirmati
 open	Use this model. Nothing is sent until you send a request.
 open	VST3 bundles contain executable code. Use a trusted catalog. Installation stores them in NDMS only. Scanning or loading requires a separate approval.
 open	VST3 scanning is unavailable on this platform.
+open	Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved. Shortcut: Ctrl+S.
+open	Validate the draft, then review its source before approving it for this project. Shortcut: Ctrl+S.
 open	Verified
 open	Verify a local runtime and model in Audio analysis.
 open	Verify and use installed models
@@ -923,8 +935,6 @@ raw	Active ASIO inputs · {channels}
 raw	Adaptive fit
 raw	Add
 raw	Add a Volt track with the detected notes.
-raw	Add an audio effect
-raw	Add an audio effect: search the browser
 raw	Add box
 raw	Add chain
 raw	Add control
@@ -1180,7 +1190,6 @@ raw	Cutoff {:.0} Hz · Resonance {:.0}%
 raw	Cutoff {:.0} → {:.0} Hz
 raw	DSP {}
 raw	Damping {:.0} Hz
-raw	DangerBright
 raw	Deactivate this version. If remembered, also forget it on this computer and deactivate all matching devices.
 raw	Decoded audio / estimated total in memory
 raw	Delay (ms)
@@ -1203,7 +1212,7 @@ raw	Device dropouts: {} frames
 raw	Device dropouts: {} frames    ·    Audio queue: {} lost frames    ·    MIDI queue: {} lost events
 raw	Dice
 raw	Dice range −{range} to +{range} semitones
-raw	Dim amber shows added content below Nyquist.
+raw	Dim grey shows added content below Nyquist.
 raw	Discard draft
 raw	Discard selection
 raw	Discard update
@@ -1255,13 +1264,11 @@ raw	Duo {count}/2
 raw	Duplicate box
 raw	Duplicate device
 raw	Duplicate linked
-raw	EQ
 raw	EQ Match
 raw	EQ at {} · Click to move
 raw	EXT · VCA feedback
 raw	EXT · patched
 raw	Echo spectrum
-raw	Edit
 raw	Edit card
 raw	Edit matching clips together. Hold Alt to pick one clip.
 raw	Edit point
@@ -1574,7 +1581,7 @@ raw	Medium
 raw	Merge MIDI chains
 raw	Metadata only
 raw	Middle
-raw	Middle {y_value:.1} · {mid_hz:.0} Hz
+raw	Middle {y_value:.1} · {marker:.0} Hz
 raw	Missing on import · {}
 raw	Missing sample · Playing synth
 raw	Missing · {} / {} files
@@ -1707,7 +1714,6 @@ raw	Out {}
 raw	Output
 raw	Output of {name} · {text}
 raw	Output stage
-raw	Output {label} on this device. Main plays on its first pair.
 raw	Output {port}
 raw	Output {}
 raw	Output · {output}
@@ -1831,7 +1837,6 @@ raw	Re-arm
 raw	Re-roll
 raw	React
 raw	React source
-raw	Read
 raw	Read and clear virtual test port feedback
 raw	Read only
 raw	Reading IR…
@@ -1878,7 +1883,6 @@ raw	Remove chain instrument
 raw	Remove command
 raw	Remove control
 raw	Remove cut {}
-raw	Remove device
 raw	Remove effect
 raw	Remove from approval
 raw	Remove mapping
@@ -1894,12 +1898,11 @@ raw	Remove this saved chat?
 raw	Remove warp marker {}
 raw	Remove {endpoint} {title}
 raw	Remove {label}
-raw	Remove {name}
 raw	Remove {title} and its wires
 raw	Remove {} → {}
 raw	Remove {}…
 raw	Rename
-raw	Render workers · {} / {} selected · {} inserts · {} dry fallbacks · {} failures
+raw	Render workers · {} / {} selected · {} tracks · {} failures
 raw	Repeats to −48 dB · {count}
 raw	Repeats {low} — {high}
 raw	Replace
@@ -1910,7 +1913,6 @@ raw	Replace the Mosaic program on track {} ({name})?
 raw	Replace the Mosaic program on {name}.
 raw	Replace the existing file at {}?
 raw	Replace the graph with its DSP script. Use Back to the patch to restore the graph before saving.
-raw	Replace the layout with parameter columns. Undo restores the original layout.
 raw	Replace this draft with a starter graph. Undo restores the script.
 raw	Replaces {instrument} on the destination track.
 raw	Request Mosaic presets for installed packs
@@ -2124,7 +2126,6 @@ raw	Structure
 raw	Sub
 raw	Suggested file · {}.{}
 raw	Sum
-raw	Sum bus {label}
 raw	Sum {db:.1} dB
 raw	Sum −∞ dB
 raw	Switch the sidechain tap between Pre FX and Post FX.
@@ -2142,8 +2143,6 @@ raw	Target {}
 raw	Target — what the reaction drives
 raw	Targets: {count}
 raw	Test controller · {name}
-raw	TextHeading
-raw	TextStrong
 raw	The collection is unavailable.
 raw	The destination collides with an existing breakpoint or starts before zero.
 raw	The model asked for {waiting} more {calls} after this one. Declining ends the request.
@@ -2217,8 +2216,6 @@ raw	User IR unavailable
 raw	User presets
 raw	User profiles folder: {}
 raw	Validate draft
-raw	Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved.
-raw	Validate the draft, then review its source before approving it for this project.
 raw	Validated {:?} DSP · {} parameters
 raw	Vector pad
 raw	Velocity
@@ -2282,7 +2279,6 @@ raw	attack · decay · sustain · release
 raw	bar
 raw	bars
 raw	bypass
-raw	carrier → out
 raw	cc{}={}
 raw	core
 raw	custom-dsp-preview
@@ -2312,7 +2308,6 @@ raw	low to high is pitch · {held} notes held
 raw	macos
 raw	midi-input-{}
 raw	midi-output-{}
-raw	mod → {}
 raw	modwheel
 raw	ms
 raw	none
@@ -2370,7 +2365,6 @@ raw	{duration_ms} ms
 raw	{error} Open JSON to repair the source.
 raw	{events} {unit} · −24 dBFS
 raw	{help}\nDouble-click to open
-raw	{hz:.1} Hz · {} · {:.1} dB · bin {bin:.1}
 raw	{hz:.1} Hz · {} · {age:.2} s ago
 raw	{hz:.2} Hz · 2 × {:.2} s
 raw	{hz:.2} Hz · Period {:.0} ms

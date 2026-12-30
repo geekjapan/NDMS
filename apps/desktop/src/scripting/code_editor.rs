@@ -21,13 +21,7 @@ pub(super) fn edit(
     let gutter = gutter_width(ui, lines, &fonts.regular);
     let mut layout = |ui: &Ui, buffer: &dyn egui::TextBuffer, width: f32| {
         let text = buffer.as_str();
-        let mut job = syntax::job(
-            &fonts,
-            ui.visuals().dark_mode,
-            text,
-            0..text.len(),
-            display_editor_text,
-        );
+        let mut job = syntax::job(&fonts, text, 0..text.len(), display_editor_text);
         job.wrap.max_width = width;
         ui.fonts_mut(|fonts| fonts.layout_job(job))
     };
@@ -70,7 +64,7 @@ pub(super) fn edit(
         ui.painter().rect_stroke(
             marked.intersect(gutter),
             0.0,
-            egui::Stroke::new(1.0, theme::DANGER),
+            egui::Stroke::new(1.0, theme::role("Danger")),
             egui::StrokeKind::Inside,
         );
     }
@@ -123,7 +117,7 @@ pub(super) fn review(
     let page = &source[range.clone()];
     let lines = javascript_line_breaks(page).count();
     let fonts = syntax::EditorFonts::resolve(ui);
-    let mut job = syntax::job(&fonts, ui.visuals().dark_mode, source, range, |text| {
+    let mut job = syntax::job(&fonts, source, range, |text| {
         display_review_text(text).into()
     });
     // Keep an empty final line in the galley even when the editor ends at a line break.
@@ -164,7 +158,7 @@ pub(super) fn review(
         error_line,
         &fonts.regular,
     ) {
-        let wash = theme::DANGER.gamma_multiply(0.20);
+        let wash = theme::role("Danger").gamma_multiply_u8(0x38); // CodeEditor.cs:151
         ui.painter().set(
             background,
             egui::epaint::RectShape::filled(marked, 0.0, wash),
@@ -195,7 +189,7 @@ fn gutter_width(ui: &Ui, last_line: usize, font: &FontId) -> f32 {
     let text = last_line.to_string();
     let width = ui.fonts_mut(|fonts| {
         fonts
-            .layout_no_wrap(text, font.clone(), theme::MUTED)
+            .layout_no_wrap(text, font.clone(), theme::role("TextTertiary"))
             .size()
             .x
     });
@@ -232,11 +226,7 @@ fn paint_gutter(
                 Align2::RIGHT_CENTER,
                 line.to_string(),
                 font.clone(),
-                if error_line == Some(line) {
-                    theme::DANGER
-                } else {
-                    theme::MUTED
-                },
+                theme::role("TextTertiary"), // CodeEditor.cs:39
             );
         }
         starts_line = visual.ends_with_newline;

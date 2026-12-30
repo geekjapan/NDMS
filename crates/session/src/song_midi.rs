@@ -79,11 +79,58 @@ pub struct SongMidiMapping {
 
 // InstrumentCardEditing.LearnTarget uses PluginParam (-1) for the instrument.
 // The two effect chains use their own indices and distinct kinds.
-fn device_fields(kind: DeviceKind, slot: usize) -> (i64, i64) {
+// An audio rack's macros are PluginParam at its own index (IRackAccess.cs:143).
+fn device_fields(kind: DeviceKind, slot: usize, rack: bool) -> (i64, i64) {
     match kind {
+        DeviceKind::Audio if rack => (1, slot as i64),
         DeviceKind::Audio => (0, slot as i64),
         DeviceKind::Midi => (2, slot as i64),
         DeviceKind::Instrument => (1, -1),
+    }
+}
+
+fn device_index(kind: DeviceKind, slot: usize) -> i64 {
+    device_fields(kind, slot, false).1
+}
+
+fn is_rack(kind: DeviceKind, code: i64) -> bool {
+    i32::try_from(code).is_ok_and(|code| device::is_rack(kind, code))
+}
+
+fn accepts_device_kind(stage: DeviceKind, rack: bool, kind: i64) -> bool {
+    kind == device_fields(stage, 0, rack).0 || (stage == DeviceKind::Audio && rack && kind == 0)
+}
+
+fn resolve_device_parameter(
+    row: &Value,
+    stage: DeviceKind,
+    code: i64,
+    rack: bool,
+) -> Option<usize> {
+    if rack {
+        let parameter = match row["ParamId"].as_str().filter(|id| !id.is_empty()) {
+            Some(id) => ndms_racks::MACRO_IDS
+                .iter()
+                .position(|known| *known == id)?,
+            None => row_index(row, "ParamIndex")?,
+        };
+        ndms_racks::MACRO_IDS.get(parameter)?;
+        Some(parameter)
+    } else if stage == DeviceKind::Instrument && code != 20 {
+        // An instrument's control is found by its saved ID, because its number can change
+        // (MidiLearnService.cs, `PluginParamIndex`). Twin's numbers moved before IDs were saved.
+        let known = instrument_parameters(code)?;
+        let parameter = match row["ParamId"].as_str().filter(|id| !id.is_empty()) {
+            Some(id) => known.iter().position(|p| p.id == id)?,
+            None if code == TWIN => ndms_instruments::twin_authoring::twin_parameter_from_v1(
+                row_index(row, "ParamIndex")?,
+            ),
+            None => row_index(row, "ParamIndex")?,
+        };
+        known.get(parameter)?;
+        Some(parameter)
+    } else {
+        row_index(row, "ParamIndex")
     }
 }
 
@@ -96,7 +143,7 @@ fn direct_position(row: &Value) -> Option<DevicePosition> {
     let track = row_index(row, "TrackIndex")?;
     let (kind, index) = match (row["Kind"].as_i64()?, row["DeviceIndex"].as_i64()?) {
         (1, -1) => (DeviceKind::Instrument, 0),
-        (0, index) if index >= 0 => (DeviceKind::Audio, index as usize),
+        (0 | 1, index) if index >= 0 => (DeviceKind::Audio, index as usize),
         (2, index) if index >= 0 => (DeviceKind::Midi, index as usize),
         _ => return None,
     };
@@ -140,22 +187,6 @@ fn instrument_parameters(code: i64) -> Option<&'static [ndms_instruments::Parame
         .iter()
         .find(|registration| i64::from(registration.kind) == code)
         .map(|registration| registration.parameters)
-}
-
-/// An instrument's control is found by its saved ID, because its number can change
-/// (MidiLearnService.cs, `PluginParamIndex`). Twin's numbers moved before IDs were saved.
-fn instrument_parameter(row: &Value, code: i64) -> Option<usize> {
-    let number = row_index(row, "ParamIndex")?;
-    if code == 20 {
-        return Some(number);
-    }
-    let known = instrument_parameters(code)?;
-    let index = match row["ParamId"].as_str().filter(|id| !id.is_empty()) {
-        Some(id) => known.iter().position(|parameter| parameter.id == id)?,
-        None if code == TWIN => ndms_instruments::twin_authoring::twin_parameter_from_v1(number),
-        None => number,
-    };
-    (index < known.len()).then_some(index)
 }
 
 fn allowed(target: ControllerTarget) -> bool {
@@ -224,10 +255,9 @@ impl ProjectSession {
                         parameter: row_index(row, "ParamIndex")?,
                         plugin: plugin_parameter(row, plugin)?,
                     }
-                } else if let Some((pos, target)) = place.filter(|(pos, target)| {
-                    !matches!(target, ChildMidiTarget::Macro { .. })
-                        || child::is_rack(device::node(manifest, *pos), pos.kind)
-                }) {
+                } else if let Some((pos, target)) =
+                    place.filter(|(_, target)| !matches!(target, ChildMidiTarget::Macro { .. }))
+                {
                     let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
                     let leaf = hosts.leaf(self.document(), manifest, pos, target)?;
                     if row
@@ -258,8 +288,12 @@ impl ProjectSession {
                 } else if matches!(kind, 0..=2) {
                     let pos = direct_position(row)?;
                     let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
-                    let node = device::node(self.document().manifest(), pos);
+                    let node = device::node(manifest, pos);
                     let code = builtin(node, pos.kind)?;
+                    let rack = is_rack(pos.kind, code);
+                    if !accepts_device_kind(pos.kind, rack, kind) {
+                        return None;
+                    }
                     if row.get("NdmsBuiltin").is_some_and(|k| k != code) {
                         return None;
                     }
@@ -267,11 +301,7 @@ impl ProjectSession {
                         Some(c) => Some(serde_json::from_value(c.clone()).ok()?),
                         None => None,
                     };
-                    let parameter = if pos.kind == DeviceKind::Instrument {
-                        instrument_parameter(row, code)?
-                    } else {
-                        row_index(row, "ParamIndex")?
-                    };
+                    let parameter = resolve_device_parameter(row, pos.kind, code, rack)?;
                     SongMidiTarget::Device {
                         device,
                         parameter,
@@ -312,6 +342,7 @@ pub(crate) fn edit(
     }
     let mut parameter_id = None;
     let mut hosted = None;
+    let mut device_match = None;
     let program = match target {
         SongMidiTarget::ChildProgram { program, .. } => Some(program),
         _ => None,
@@ -336,11 +367,16 @@ pub(crate) fn edit(
             let pos = device::position(candidate, device)?;
             let code = builtin(device::get(candidate, pos), pos.kind)
                 .ok_or(SessionError::InvalidEdit("missing built-in device"))?;
-            let (kind, slot) = device_fields(pos.kind, pos.index);
+            let rack = is_rack(pos.kind, code);
+            let (kind, slot) = device_fields(pos.kind, pos.index, rack);
             if parameter > i32::MAX as usize {
                 return Err(SessionError::InvalidEdit("invalid device mapping"));
             }
-            if pos.kind == DeviceKind::Instrument && code != 20 {
+            if rack {
+                let id = ndms_racks::MACRO_IDS.get(parameter);
+                let id = id.ok_or(SessionError::InvalidEdit("invalid rack macro mapping"))?;
+                parameter_id = (kind == 1).then(|| (*id).to_owned());
+            } else if pos.kind == DeviceKind::Instrument && code != 20 {
                 let known = instrument_parameters(code).and_then(|known| known.get(parameter));
                 parameter_id = Some(
                     known
@@ -349,6 +385,7 @@ pub(crate) fn edit(
                         .to_owned(),
                 );
             }
+            device_match = Some((pos.kind, code, rack, parameter));
             (
                 kind,
                 pos.track as i64,
@@ -427,22 +464,30 @@ pub(crate) fn edit(
     };
     let ids = &candidate.ids;
     let matches = |r: &Value| {
-        r["Kind"] == kind
-            && r.get("TrackIndex").map_or(Some(-1), Value::as_i64) == Some(track)
-            && r.get("DeviceIndex").map_or(Some(-1), Value::as_i64) == Some(slot)
-            && match builtin {
-                Some(code) if kind == 1 && sub < 0 && custom.is_none() => {
-                    instrument_parameter(r, code).map(|index| index as i64) == Some(param)
-                }
-                _ => match hosted.and_then(|asked: PluginMidiParameter| {
-                    asked.id.zip(plugin_parameter(r, asked.plugin)?.id)
-                }) {
-                    Some((asked, saved)) => asked == saved,
-                    None => r.get("ParamIndex").map_or(Some(-1), Value::as_i64) == Some(param),
-                },
+        let target_matches = match device_match {
+            Some((stage, code, rack, parameter)) => {
+                r["Kind"]
+                    .as_i64()
+                    .is_some_and(|row_kind| accepts_device_kind(stage, rack, row_kind))
+                    && r.get("TrackIndex").map_or(Some(-1), Value::as_i64) == Some(track)
+                    && r.get("DeviceIndex").map_or(Some(-1), Value::as_i64) == Some(slot)
+                    && r.get("NdmsBuiltin").is_none_or(|k| k == code)
+                    && resolve_device_parameter(r, stage, code, rack) == Some(parameter)
             }
-            && (sub < 0 || r["Sub"].as_i64() == Some(sub))
-            && read_control(r, ids).is_some()
+            None => {
+                r["Kind"] == kind
+                    && r.get("TrackIndex").map_or(Some(-1), Value::as_i64) == Some(track)
+                    && r.get("DeviceIndex").map_or(Some(-1), Value::as_i64) == Some(slot)
+                    && match hosted.and_then(|asked: PluginMidiParameter| {
+                        asked.id.zip(plugin_parameter(r, asked.plugin)?.id)
+                    }) {
+                        Some((asked, saved)) => asked == saved,
+                        None => r.get("ParamIndex").map_or(Some(-1), Value::as_i64) == Some(param),
+                    }
+                    && (sub < 0 || r["Sub"].as_i64() == Some(sub))
+            }
+        };
+        target_matches && read_control(r, ids).is_some()
     };
     let rows = editable(candidate.document.to_mut())?;
     let Some(mapping) = mapping else {
@@ -487,6 +532,7 @@ pub(crate) fn edit(
     fields.remove("NdmsCustom");
     fields.remove("NdmsPlugin");
     fields.remove("ScopeTrackIndex");
+    fields.remove("ParamId");
     fields.extend(update.as_object().unwrap().clone());
     if move_after_peers {
         let rebound = rows.remove(first);
@@ -529,7 +575,7 @@ pub(crate) fn remap_devices(
 
 pub(crate) fn move_slot(row: &mut Value, dest: DevicePosition) -> bool {
     if direct_position(row).is_some() {
-        row["DeviceIndex"] = json!(device_fields(dest.kind, dest.index).1);
+        row["DeviceIndex"] = json!(device_index(dest.kind, dest.index));
         return true;
     }
     crate::rack_edit::host(dest).is_ok_and(|host| child::move_host(row, host))

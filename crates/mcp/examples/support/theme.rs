@@ -23,5 +23,6 @@ pub fn templates() -> Arc<ThemeTemplates> {
     Arc::new(ThemeTemplates {
         studio: draft(AppearanceLook::New, "#65758A"),
         classic: draft(AppearanceLook::Classic, "#6A6251"),
+        built_in: Vec::new(),
     })
 }

@@ -105,7 +105,8 @@ impl Routes {
         let line = theme::color(theme::GRID);
         if routed(amount) {
             let depth = 0.09 + 0.25 * (2. * (amount - 0.5).abs()).min(1.) as f32;
-            let wash = theme::mix(well, theme::color(theme::INK), depth);
+            let wash = theme::color(theme::INK).gamma_multiply(depth);
+            ui.painter().rect_filled(rect, 2., well);
             let widgets = &mut ui.style_mut().visuals.widgets;
             for visuals in [
                 &mut widgets.inactive,
@@ -171,7 +172,7 @@ pub(in crate::devices_editor) fn mix(ui: &mut Ui, levels: &[f64]) {
                     if width > 0.5 {
                         let part =
                             Rect::from_min_size(pos2(left, bar.top()), vec2(width, bar.height()));
-                        let ink = theme::mix(well, theme::color(theme::INK), strength);
+                        let ink = theme::color(theme::INK).gamma_multiply(strength);
                         ui.painter().rect_filled(part, 0., ink);
                     }
                     left += width;

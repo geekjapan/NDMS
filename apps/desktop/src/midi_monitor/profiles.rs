@@ -1346,6 +1346,40 @@ mod tests {
         assert!(init.is_err());
     }
 
+    /// ControllerProfile.cs:313-326 takes every message of any length.
+    #[test]
+    fn f1055_a_setup_can_have_many_messages_and_long_ones() {
+        let hex = |bytes: &[u8]| {
+            let pairs: Vec<_> = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+            pairs.join(" ")
+        };
+        let light = |index: u8| vec![0x90, index, 1];
+        let mut display = vec![0x20; 600];
+        display[0] = 0xf0;
+        display[599] = 0xf7;
+        let mut init: Vec<_> = (0..100).map(|index| hex(&light(index))).collect();
+        init.push(hex(&display));
+        // One entry can hold more than one message.
+        init.push("F0 01 F7 B0 07 7F, FF".into());
+        let profile = json!({
+            "format":1,"id":"user.long","name":"Long","match":{"portNames":["^long"]},
+            "init":init,
+            "controls":[{"role":"knob","index":1,"message":"cc","channel":1,"number":1}],
+        });
+        let bytes = profile.to_string();
+        let read = parse(
+            bytes.as_bytes(),
+            true,
+            String::new(),
+            false,
+            &mut |warning: &str| panic!("{warning}"),
+        );
+        let mut expected: Vec<_> = (0..100).map(light).collect();
+        expected.push(display);
+        expected.extend([vec![0xf0, 1, 0xf7], vec![0xb0, 7, 0x7f], vec![0xff]]);
+        assert_eq!(read.unwrap().setup.init, expected);
+    }
+
     #[test]
     fn f1055_launchkey_routes_on_matched_daw_pair_only() -> io::Result<()> {
         let catalog = Catalog::default();

@@ -345,7 +345,8 @@ fn map_shift_locks_the_dominant_axis_and_solo_dims_other_tracks_except_returns()
     for (label, expected) in [
         ("Stereo Map · Lead", track_color(0)),
         ("Stereo Map · Room", track_color(27)),
-        ("Stereo Map · Muted", CONTROL),
+        // StereoMapView.cs:319.
+        ("Stereo Map · Muted", role("SurfaceHover")),
     ] {
         let center = node_center(&output, label);
         assert!(
@@ -457,7 +458,8 @@ fn map_cloud_uses_post_fader_pcm_and_meter_stops_when_hidden() {
             .shapes
             .into_iter()
             .filter_map(|shape| match shape.shape {
-                egui::Shape::Ellipse(cloud) if cloud.stroke.color == DANGER => Some(cloud),
+                // StereoMapView.cs:308.
+                egui::Shape::Ellipse(cloud) if cloud.stroke.color == role("Danger") => Some(cloud),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -538,11 +540,12 @@ fn map_and_compact_mode_follow_the_actual_mixer_between_dock_and_window() {
     let detached = frame(None);
     frame(Some(action(&detached, "Stereo Map · Master")));
     let detached = frame(None);
+    // StereoMapView.cs:316.
     let master_ring = |output: &FullOutput| {
         let center = node_center(output, "Stereo Map · Master");
         output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Circle(circle)
-                if circle.center == center && circle.radius == 11.0 && circle.stroke.color == AMBER)
+                if circle.center == center && circle.radius == 11.0 && circle.stroke.color == role("Accent"))
         })
     };
     assert!(master_ring(&detached));

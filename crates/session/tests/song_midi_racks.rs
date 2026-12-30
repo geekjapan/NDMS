@@ -585,9 +585,10 @@ fn an_instruments_own_controls_and_rack_macros_are_saved_as_plug_in_parameters()
     let bus = device(&session, 0, DeviceKind::Audio, 1);
     let notes = device(&session, 0, DeviceKind::Midi, 0);
     let beat = device(&session, 1, DeviceKind::Instrument, 0);
-    let on_rack = |device, index| SongMidiTarget::Child {
+    let on_rack = |device, parameter| SongMidiTarget::Device {
         device,
-        target: Inner::Macro { index },
+        parameter,
+        custom: None,
     };
     let own = |parameter| SongMidiTarget::Device {
         device: beat,
@@ -606,7 +607,7 @@ fn an_instruments_own_controls_and_rack_macros_are_saved_as_plug_in_parameters()
     let addresses = [
         json!([1, 0, -1, 2, null, 0]),
         json!([1, 0, 1, 7, null, 1]),
-        json!([1, 0, -1000, 0, null, 2]),
+        json!([2, 0, 0, 0, null, 2]),
         json!([1, 1, -1, 3, null, 3]),
     ];
     assert_eq!(rows(&session), addresses);
@@ -619,9 +620,17 @@ fn an_instruments_own_controls_and_rack_macros_are_saved_as_plug_in_parameters()
         .document()
         .midi_map_rows()
         .iter()
-        .map(|row| row["ParamId"].as_str().unwrap().to_owned())
+        .map(|row| row["ParamId"].as_str().map(str::to_owned))
         .collect();
-    assert_eq!(ids, ["macro3", "macro8", "macro1", rhythm.parameters[3].id]);
+    assert_eq!(
+        ids,
+        [
+            Some("macro3".to_owned()),
+            Some("macro8".to_owned()),
+            None,
+            Some(rhythm.parameters[3].id.to_owned()),
+        ]
+    );
 
     // The effect rack takes its macro along, and drops it when it goes.
     apply(

@@ -301,13 +301,14 @@ impl Editor {
             if member.id == focus {
                 let painter = ui.painter();
                 let label = Rect::from_center_size(anchor - vec2(0., 16.), vec2(85., 18.));
-                painter.rect_filled(label, 3., WELL);
+                // PatternLane.cs:201,206
+                painter.rect_filled(label, 3., role("TooltipBg"));
                 painter.text(
                     label.center(),
                     Align2::CENTER_CENTER,
                     format!("Velocity {:.0}", (velocity * 127.).round_ties_even()),
                     numeric(11.),
-                    INK,
+                    role("TooltipText"),
                 );
             }
             if before != velocity {

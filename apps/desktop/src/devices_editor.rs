@@ -10,11 +10,13 @@ use serde_json::Value;
 
 use crate::browser::device_drop;
 use crate::settings::Language;
-use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
+use crate::theme::{self, PANEL};
 use crate::workspace_ui::documentation;
 
 mod aurora;
 mod bass;
+#[cfg(test)]
+mod card_colour_tests;
 #[cfg(test)]
 mod card_tests;
 mod clipboard;
@@ -88,6 +90,7 @@ mod xl;
 use compare::Compare;
 pub(crate) use compare::CompareEdit;
 use parameters::{AutomationEditor, parameter_groups, parameters, patch};
+pub(crate) use racks::RackChild;
 use racks::{RackInspector, rack_kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1320,12 +1323,12 @@ impl DeviceEditor {
                 }
                 let add = ui
                     .add(Button::new("+").min_size(egui::vec2(28.0, 22.0)))
-                    .on_hover_text("Add an audio effect: search the browser");
+                    .on_hover_text(loc("Add an audio effect: search the browser"));
                 add.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Button,
                         ui.is_enabled(),
-                        "Add an audio effect",
+                        loc("Add an audio effect"),
                     )
                 });
                 self.find_effect |= add.clicked();
@@ -1476,10 +1479,12 @@ impl DeviceEditor {
         let border = if highlighted {
             ui.visuals().selection.stroke.color
         } else {
-            theme::role_color("BorderDefault", LINE)
+            // NotaThemeService.cs:290
+            theme::role("Seam")
         };
-        let fill = if highlighted {
-            theme::color(SELECTED)
+        // DeviceChainView.Fold.cs:81, DeviceChainView.Shell.cs:518-520: picking only adds the ring.
+        let fill = if folded {
+            theme::role("DeviceHeader")
         } else {
             theme::role_color("SurfaceCard", theme::color(PANEL))
         };
@@ -1667,10 +1672,17 @@ impl DeviceEditor {
                     self.header_keys(ui, &title, chain, commands);
                     title.context_menu(|ui| {
                         self.selection_menu(ui, card, chain, commands, |editor, ui| {
-                            if !folded {
+                            if folded {
+                                editor.controller_pages_item(
+                                    ui,
+                                    chain.session,
+                                    card,
+                                    chain.language,
+                                );
+                            } else {
                                 details(editor, ui);
-                                ui.separator();
                             }
+                            ui.separator();
                         });
                     });
                 }
@@ -1996,7 +2008,8 @@ impl DeviceEditor {
             } else {
                 self.browser_plugin_catalog(chain.session.stamp().generation)
             };
-            if let Some(open) = self.racks.show(
+            let place = self.racks.place;
+            let open = self.racks.show(
                 ui,
                 chain,
                 card,
@@ -2016,7 +2029,13 @@ impl DeviceEditor {
                     ))]
                     hosted: Some(&mut self.plugins),
                 },
-            ) {
+            );
+            if in_window {
+                self.racks.place = place;
+            } else if self.racks.place != place {
+                self.select_in_rack(card.id, self.racks.place);
+            }
+            if let Some(open) = open {
                 self.open_child(ui.ctx(), card, chain, open);
             }
             return;
@@ -2026,7 +2045,11 @@ impl DeviceEditor {
             return;
         }
         if let Some(reason) = unsupported(card) {
-            ui.label(RichText::new(reason).color(WARNING).size(12.0));
+            ui.label(
+                RichText::new(reason)
+                    .color(theme::role("Warning"))
+                    .size(12.0),
+            );
             return;
         }
         if !in_window && card.stage == DeviceKind::Instrument && kind(card) == Some(mosaic::KIND) {
@@ -2422,7 +2445,11 @@ impl DeviceEditor {
                             .show(ui, card, chain, &params, eligible, commands),
                         Err(error) => {
                             ui.collapsing(crate::settings::loc("Automation"), |ui| {
-                                ui.label(RichText::new(error).color(WARNING).size(12.0));
+                                ui.label(
+                                    RichText::new(error)
+                                        .color(theme::role("Warning"))
+                                        .size(12.0),
+                                );
                             });
                         }
                     }
@@ -2456,9 +2483,7 @@ impl DeviceEditor {
                     let automation = automation_support
                         .and_then(|support| support.parameters.as_ref().ok())
                         .map(|eligible| (card, chain, eligible.as_slice()))
-                        .or_else(|| {
-                            (card.stage != DeviceKind::Midi).then_some((card, chain, &[][..]))
-                        });
+                        .or(Some((card, chain, &[][..])));
                     let audition = (card.stage == DeviceKind::Audio)
                         .then(|| Audition::insert(chain.session, card.id));
                     parameter_groups(ui, &params, automation, audition, |index, value| {
@@ -2472,7 +2497,11 @@ impl DeviceEditor {
             }
             Ok(_) => {}
             Err(reason) => {
-                ui.label(RichText::new(reason).color(WARNING).size(12.0));
+                ui.label(
+                    RichText::new(reason)
+                        .color(theme::role("Warning"))
+                        .size(12.0),
+                );
             }
         }
     }
@@ -2967,13 +2996,10 @@ fn remove_key(ui: &mut Ui, header: egui::Rect, name: &str) -> bool {
     end.spacing_mut().button_padding.x = 0.0;
     let key = end
         .add(Button::new("×").frame_when_inactive(false).min_size(size))
-        .on_hover_text("Remove device");
+        .on_hover_text(loc("Remove device"));
+    let label = crate::settings::Translation::shared(ui.ctx()).format("Remove {0}", &[name]);
     key.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            end.is_enabled(),
-            format!("Remove {name}"),
-        )
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, end.is_enabled(), &label)
     });
     key.clicked()
 }

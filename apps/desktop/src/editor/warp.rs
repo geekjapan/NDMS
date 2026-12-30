@@ -20,8 +20,7 @@ use crate::edit_grid::{EditGrid, GridScale, GridSettings, PhraseBars, project_ba
 use crate::settings::Language;
 use crate::song::{ClipContent, Waveform, array};
 use crate::theme::{
-    AMBER, GRID, MUTED, PANEL, SUBTLE, WELL, WaveformStyle, color as themed, role_color, secondary,
-    track_color,
+    AMBER, MUTED, WELL, WaveformStyle, color as themed, role, secondary, track_color,
 };
 use serde_json::Value;
 
@@ -319,7 +318,7 @@ pub(super) fn controls(
         let value = match (detecting, found) {
             (Some(Goal::Tempo | Goal::Transients), _) => secondary(tr("Detecting…")),
             (_, Some((_, bpm))) => RichText::new(format!("{bpm:.2} BPM")),
-            _ => RichText::new("—").color(themed(SUBTLE)),
+            _ => RichText::new("—").color(role("TextDisabled")), // AudioClipEditorView.cs:688
         };
         ui.label(value).labelled_by(label.id);
     });
@@ -813,12 +812,15 @@ pub(super) fn waveform(
             mirror(left).max(mirror(right)),
             PhraseBars::Off,
         );
-        for beat in lines
+        // AudioClipEditorView.cs:793-794
+        let [beat_ink, bar_ink] = ["GridSubBeat", "BorderDefault"].map(role);
+        for (beat, ink) in lines
             .subdivisions
             .into_iter()
-            .chain(lines.bars.into_iter().map(|(_, beat)| beat))
+            .map(|beat| (beat, beat_ink))
+            .chain(lines.bars.into_iter().map(|(_, beat)| (beat, bar_ink)))
         {
-            painter.vline(x(beat), rect.y_range(), Stroke::new(1.0, themed(GRID)));
+            painter.vline(x(beat), rect.y_range(), Stroke::new(1.0, ink));
         }
     }
     let wave_area = super::wave_area(&painter, rect);
@@ -886,11 +888,7 @@ pub(super) fn waveform(
         );
         let picked = picked == Some(index);
         if picked {
-            painter.vline(
-                at,
-                wave_area.y_range(),
-                Stroke::new(1.0, role_color("AccentDim", themed(AMBER))),
-            );
+            painter.vline(at, wave_area.y_range(), Stroke::new(1.0, role("AccentDim")));
         }
         let hot = picked || hovered.is_some_and(|px| (x(mark.beat) - px).abs() <= 7.0);
         let top = strip + 6.0;
@@ -1027,7 +1025,7 @@ fn paint_marker_position(
     let text = painter.layout_no_wrap(
         format!("{}.{}.{}", bar + 1, quarters / 4 + 1, quarters % 4 + 1),
         crate::theme::numeric(9.0),
-        role_color("AccentBright", themed(AMBER)),
+        role("AccentBright"),
     );
     let width = text.size().x + 12.0;
     let left = if at.x + 9.0 + width > right {
@@ -1040,11 +1038,8 @@ fn paint_marker_position(
     painter.rect(
         chip.shrink(0.5),
         crate::theme::radius(crate::theme::RadiusStep::Switch, 3),
-        role_color("AccentSubtle", themed(PANEL).lerp_to_gamma(accent, 0.16)),
-        Stroke::new(
-            1.0,
-            role_color("BorderBrass", themed(PANEL).lerp_to_gamma(accent, 0.7)),
-        ),
+        role("AccentSubtle"),
+        Stroke::new(1.0, role("BorderBrass")),
         egui::StrokeKind::Middle,
     );
     painter.galley(

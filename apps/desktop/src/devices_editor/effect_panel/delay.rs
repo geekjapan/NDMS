@@ -7,7 +7,7 @@ use eframe::egui::{self, Align2, Stroke, StrokeKind, Ui};
 
 use super::compact::{Controls, PERCENT, Scale, cell};
 use super::{Panel, frequency, physical::Dial, tabs};
-use crate::theme::{AMBER, GRID, MUTED, SOLO};
+use crate::theme::role;
 
 pub(super) mod graph;
 use graph::{Cut, History, LEVEL_POINTS, POINT_SECONDS, axis, duration, handle, hz_label, levels};
@@ -382,16 +382,28 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
             repeats.feedback = panel.edit(g, FEEDBACK, next);
         }
     }
+    // DelayViews.cs:148,156,254
+    let lane_at = |at: egui::Pos2| usize::from(at.y >= rect.center().y);
+    let held = plot.gesture.map(|g| {
+        if linked && !repeats.ping {
+            0
+        } else {
+            lane_at(g.start)
+        }
+    });
+    let hot = held.or_else(|| plot.response.hover_pos().map(lane_at));
 
     let p = ui.painter().with_clip_rect(plot.rect);
     if repeats.frozen {
-        p.rect_stroke(plot.rect, 3, Stroke::new(1.0, AMBER), StrokeKind::Inside);
+        let frame = role("Accent");
+        p.rect_stroke(plot.rect, 3, Stroke::new(1.0, frame), StrokeKind::Inside);
     }
+    let grid = role("VizGrid");
     let x = |t: f64| egui::lerp(rect.x_range(), (t / window).clamp(0.0, 1.0) as f32);
     if synced {
         for i in 1..=8 {
             let at = x(f64::from(i) * beat);
-            p.vline(at, rect.y_range(), Stroke::new(1.0, GRID));
+            p.vline(at, rect.y_range(), Stroke::new(1.0, grid));
             if rect.width() >= 220.0 && i % 2 == 0 {
                 let label = match i {
                     2 => "½ bar",
@@ -418,7 +430,7 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
             .unwrap_or(2.0);
         for i in 1..=(window / step).floor() as usize {
             let t = i as f64 * step;
-            p.vline(x(t), rect.y_range(), Stroke::new(1.0, GRID));
+            p.vline(x(t), rect.y_range(), Stroke::new(1.0, grid));
             if rect.width() * (step / window) as f32 >= 44.0 {
                 let align = if window - t < step * 0.5 {
                     Align2::RIGHT_TOP
@@ -460,15 +472,17 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
                 ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0) as f32,
             )
         };
-        for db in [FLOOR_DB, -24.0] {
-            p.hline(rect.x_range(), y(db), Stroke::new(1.0, GRID));
+        // DelayViews.cs:214-255
+        for (db, ink) in [(FLOOR_DB, role("GridBeat")), (-24.0, grid)] {
+            p.hline(rect.x_range(), y(db), Stroke::new(1.0, ink));
         }
         if rect.width() >= 70.0 {
-            axis(
-                &p,
+            p.text(
                 egui::pos2(rect.left(), top - 1.0),
                 Align2::LEFT_BOTTOM,
                 if lane == 0 { "L" } else { "R" },
+                egui::FontId::monospace(9.0),
+                role("TextSecondary"),
             );
             if lane == 0 {
                 axis(
@@ -494,15 +508,17 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
                 sounding = Some(((*age - first) / interval) as usize);
             }
         }
-        p.vline(rect.left(), top..=base, Stroke::new(1.4, MUTED));
+        let dry = role("TextTertiary");
+        p.vline(rect.left(), top..=base, Stroke::new(1.4, dry));
         let mut last_label = f32::NEG_INFINITY;
         for (i, (sec, db)) in repeats.echoes(lane).enumerate() {
-            let ink = if sounding == Some(i) {
-                AMBER
+            let lit = i == 0 && hot == Some(lane);
+            let ink = if lit || sounding == Some(i) {
+                role("AccentBright")
             } else if lane == 0 {
-                SOLO
+                role("VizInk")
             } else {
-                MUTED
+                role("TextSecondary")
             };
             let at = egui::pos2(x(sec), y(db).min(base - 2.0));
             p.vline(
@@ -511,7 +527,7 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
                 Stroke::new(if sounding == Some(i) { 2.4 } else { 1.6 }, ink),
             );
             if i == 0 {
-                handle(&p, at, true);
+                handle(&p, at, held == Some(lane));
             } else {
                 p.circle_filled(at, 2.0, ink);
             }
@@ -520,11 +536,12 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
                 && at.x - last_label >= 32.0
                 && rect.right() - at.x >= 24.0
             {
-                axis(
-                    &p,
+                p.text(
                     at + egui::vec2(5.0, -1.0),
                     Align2::LEFT_BOTTOM,
                     format!("{db:.0}"),
+                    egui::FontId::monospace(9.0),
+                    role(if lit { "AccentBright" } else { "TextAxis" }), // DelayViews.cs:266
                 );
                 last_label = at.x;
             }
@@ -576,7 +593,7 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>) {
         return;
     };
     let rect = plot.rect.shrink2(egui::vec2(7.0, 16.0));
-    let [low, high] = graph::edit_cuts(
+    let ([low, high], held) = graph::edit_cuts(
         ui,
         panel,
         &plot,
@@ -602,11 +619,12 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>) {
     let hi = point(high.1);
     if lo.x < hi.x {
         let band = egui::Rect::from_x_y_ranges(lo.x..=hi.x, rect.y_range());
-        p.rect_filled(band, 0.0, AMBER.gamma_multiply(0.08));
+        p.rect_filled(band, 0.0, role("Accent").gamma_multiply_u8(0x0C));
     }
+    let grid = role("VizGrid");
     for db in [0.0, -12.0, -24.0, -36.0] {
         let y = y(db);
-        p.hline(rect.x_range(), y, Stroke::new(1.0, GRID));
+        p.hline(rect.x_range(), y, Stroke::new(1.0, grid));
         if rect.width() >= 130.0 && db != -36.0 {
             axis(
                 &p,
@@ -621,10 +639,10 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>) {
         (0..=96)
             .map(|i| point(frequency(f64::from(i) / 96.0)))
             .collect(),
-        Stroke::new(1.8, SOLO),
+        Stroke::new(1.8, role("AccentBright")), // FilterGraphBase.cs:129
     ));
-    handle(&p, lo, low.0 > 0.001);
-    handle(&p, hi, high.0 < 0.999);
+    handle(&p, lo, held == Some(0));
+    handle(&p, hi, held == Some(1));
     ui.horizontal_wrapped(|ui| {
         let low_label = if low.0 <= 0.001 {
             "off".to_owned()

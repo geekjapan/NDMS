@@ -14,6 +14,7 @@ use serde_json::Value;
 use super::card_learn::OnScreen;
 use super::cue_learn::Transport;
 use super::{gamepad::PadControl, hosted, minilab, profiles, tool_learn};
+use crate::devices_editor::RackChild;
 
 pub(super) mod device;
 
@@ -515,6 +516,13 @@ impl Binding {
         match self.source()? {
             Source::Midi(_, control) => Some(control),
             Source::Gamepad(_) => None,
+        }
+    }
+
+    pub fn gamepad_control(&self, session: Option<&ProjectSession>) -> Option<PadControl> {
+        match self.source()? {
+            Source::Gamepad(control) if self.in_project(session) => Some(control),
+            _ => None,
         }
     }
 
@@ -1328,7 +1336,7 @@ impl LearnTarget {
                 let param = target.parameter(session)?;
                 let value = param.value(value);
                 target
-                    .child_edit(value)
+                    .child_edit(session, value)
                     .unwrap_or(Command::SetDeviceParameter {
                         device: param.id,
                         index: param.index,
@@ -1366,10 +1374,12 @@ impl LearnTarget {
             profiles::Target::Macro { rack, index } => {
                 device::Target::for_macro(session, rack, index).map(Self::Device)
             }
-            // The card names the parameter of a plug-in itself.
+            // The card names the parameter of a plug-in itself. A device in a rack is picked in
+            // the list.
             profiles::Target::Send(..)
             | profiles::Target::RackGain(..)
-            | profiles::Target::Hosted(_) => None,
+            | profiles::Target::Hosted(_)
+            | profiles::Target::Child { .. } => None,
         }
     }
 
@@ -1492,7 +1502,7 @@ fn apply(
             };
             if change.write_continuous {
                 let next = parameter.value(value);
-                if let Some(command) = target.child_edit(next) {
+                if let Some(command) = target.child_edit(session, next) {
                     let entry = edits
                         .rack_parameters
                         .iter_mut()
@@ -1612,6 +1622,7 @@ pub(super) struct Edits {
     pub cue_level: Option<(f64, f64)>,
     pub devices: BTreeMap<(DeviceId, usize), (f64, f64)>,
     pub macros: BTreeMap<(DeviceId, usize), (f64, f64)>,
+    children: Vec<(RackChild, usize, (f64, f64))>,
     pub sends: BTreeMap<(TrackId, u8), (f64, f64)>,
     pub hosted: BTreeMap<(DeviceId, u32), hosted::Edit>,
     pub launches: Vec<super::session_launch::Edge>,
@@ -1637,6 +1648,27 @@ impl Edits {
         self.latched
             .iter()
             .find_map(|&(held, value)| (held == target).then_some(value))
+    }
+
+    pub(super) fn child(&self, child: RackChild, index: usize) -> Option<(f64, f64)> {
+        let mut edits = self.children.iter();
+        edits.find_map(|&(known, i, values)| (known == child && i == index).then_some(values))
+    }
+
+    /// The value before and after this poll for a device inside a rack.
+    pub(super) fn child_mut(
+        &mut self,
+        child: RackChild,
+        index: usize,
+        value: f64,
+    ) -> &mut (f64, f64) {
+        let mut edits = self.children.iter();
+        let at = edits.position(|&(known, i, _)| known == child && i == index);
+        let at = at.unwrap_or_else(|| {
+            self.children.push((child, index, (value, value)));
+            self.children.len() - 1
+        });
+        &mut self.children[at].2
     }
 
     pub(super) fn surface_volume(
@@ -1738,6 +1770,21 @@ impl Edits {
                             index,
                             value: Some(value),
                             name: None,
+                        },
+                    }),
+            )
+            .chain(
+                self.children
+                    .into_iter()
+                    .filter(|(_, _, (old, new))| (old - new).abs() > f64::EPSILON)
+                    .map(|(child, index, (_, value))| Command::EditRack {
+                        rack: child.rack,
+                        edit: ndms_session::RackEdit::SetDeviceParameter {
+                            chain: child.chain,
+                            kind: child.stage,
+                            slot: child.slot,
+                            index,
+                            value,
                         },
                     }),
             )

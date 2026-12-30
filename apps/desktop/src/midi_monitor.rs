@@ -83,7 +83,7 @@ fn context_menu(response: &Response, contents: impl FnOnce(&mut Ui)) {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) use mcp::{ControllerInputScope, InputActivity, ScriptControllerSnapshot};
+pub(crate) use mcp::{ControllerInputScope, InputActivity, McpScope, ScriptControllerSnapshot};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod minilab;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1741,6 +1741,31 @@ impl Monitor {
         let now = ndms_io::midi_host_time();
         let packets = packets.iter().map(|&packet| (now, packet));
         self.controller.queue_timed_for_test(session, packets, true);
+    }
+
+    /// Connect a port whose knobs are on the device that the editor shows, then play packets.
+    pub(crate) fn turn_for_test(
+        &mut self,
+        ctx: &Context,
+        (session, track): (&ProjectSession, TrackId),
+        editor: &mut crate::devices_editor::DeviceEditor,
+        packets: &[[u8; 3]],
+    ) -> Vec<Command> {
+        let mut commands = Vec::new();
+        for packets in [&[], packets] {
+            self.plug_for_test(session, "X-Touch Mini", packets);
+            let mut budget = Self::PACKET_LIMIT;
+            let (edits, ..) = self.poll_hosted(
+                ctx,
+                (Some(session), Some(track)),
+                (true, false, &[], &mut budget),
+                true,
+                editor,
+                |_, _, _, _| {},
+            );
+            commands.extend(edits.into_iter().map(|edit| edit.command));
+        }
+        commands
     }
 }
 

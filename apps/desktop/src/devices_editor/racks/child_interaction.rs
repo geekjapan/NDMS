@@ -11,7 +11,7 @@ use ndms_session::{
 };
 
 use super::authoring::{CHILD_LIMIT, chain_limit, edit_name};
-use super::{ChainDetails, ChildAddress, ChildDetails, RackEditor};
+use super::{ChainDetails, ChildAddress, ChildDetails, RackEditor, RackPlace};
 use crate::devices_editor::clipboard::{self, Action};
 use crate::devices_editor::transfer::HeaderDrag;
 use crate::theme::menu::{self, Glyph};
@@ -94,6 +94,11 @@ pub(super) fn header(
     body: impl FnOnce(&mut Ui, &mut RackEditor<'_>),
 ) {
     let location = location(ui, edit);
+    let place = |slot| RackPlace::Device {
+        chain: index,
+        stage: address.kind,
+        slot,
+    };
     if !drag_valid(ui) && egui::DragAndDrop::has_payload_of_type::<Drag>(ui.ctx()) {
         egui::DragAndDrop::clear_payload(ui.ctx());
     }
@@ -103,11 +108,17 @@ pub(super) fn header(
         CollapsingState::load_with_default_open(ui.ctx(), id, false).show_header(ui, |ui| {
             let title = ui.add_sized(
                 [ui.available_width().max(1.0), ui.spacing().interact_size.y],
-                Button::selectable(false, &child.name)
-                    .truncate()
-                    .sense(egui::Sense::click_and_drag()),
+                Button::selectable(
+                    edit.is_selected(index, address.kind, address.slot),
+                    &child.name,
+                )
+                .truncate()
+                .sense(egui::Sense::click_and_drag()),
             );
             clicked = title.clicked();
+            if clicked || title.drag_started_by(egui::PointerButton::Primary) {
+                edit.select(place(address.slot));
+            }
             if clicked || title.secondary_clicked() || title.drag_started() {
                 title.request_focus();
             }
@@ -143,7 +154,7 @@ pub(super) fn header(
                     );
                     if released {
                         egui::DragAndDrop::clear_payload(ui.ctx());
-                        edit.apply_checked(
+                        if edit.apply_checked(
                             ui,
                             RackEdit::MoveChild {
                                 chain: index,
@@ -151,7 +162,9 @@ pub(super) fn header(
                                 slot: drag.slot,
                                 index: destination,
                             },
-                        );
+                        ) {
+                            edit.select(place(destination));
+                        }
                     }
                 }
             }
@@ -269,6 +282,13 @@ pub(super) fn drop_on_chain(
                     destination: index,
                 },
             );
+            if moved {
+                edit.select(RackPlace::Device {
+                    chain: index,
+                    stage: drag.kind,
+                    slot: count(chain, drag.kind),
+                });
+            }
         }
     }
     moved
@@ -303,6 +323,7 @@ fn run(
     if action == Action::Paste {
         let (session, outer_chain, commands) = edit.clipboard_context();
         let mut batch = Vec::new();
+        let mut pasted = None;
         let mut drops_routes = false;
         let total = clipboard::get(ui.ctx(), session.stamp()).len();
         let snapshots: Vec<_> = snapshots(ui, session.stamp(), rack_kind, chain, index).collect();
@@ -317,6 +338,14 @@ fn run(
                 .enumerate()
             {
                 drops_routes |= snapshot.has_external_key() || snapshot.has_midi_route();
+                if offset == 0 {
+                    // The first audio effect takes the selection, else the first MIDI effect.
+                    pasted = Some(RackPlace::Device {
+                        chain: index,
+                        stage: kind,
+                        slot: at,
+                    });
+                }
                 batch.push(Command::PasteDeviceClipboard {
                     destination: DeviceClipboardDestination::Rack {
                         rack,
@@ -338,7 +367,11 @@ fn run(
             return;
         }
         let notice = clipboard::paste_notice(skipped, drops_routes);
-        clipboard::apply(ui, session, commands, batch, notice.as_deref());
+        if clipboard::apply(ui, session, commands, batch, notice.as_deref())
+            && let Some(pasted) = pasted
+        {
+            edit.select(pasted);
+        }
         return;
     }
 
@@ -353,15 +386,20 @@ fn run(
     match action {
         Action::Delete => edit.remove(child.name.clone(), removal),
         Action::Duplicate if child.can_copy => {
-            edit.apply_checked(
-                ui,
-                RackEdit::DuplicateChild {
+            let copy = RackEdit::DuplicateChild {
+                chain: index,
+                kind,
+                slot,
+                index: slot + 1,
+            };
+            let copied = edit.apply_checked(ui, copy);
+            if copied {
+                edit.select(RackPlace::Device {
                     chain: index,
-                    kind,
-                    slot,
-                    index: slot + 1,
-                },
-            );
+                    stage: kind,
+                    slot: slot + 1,
+                });
+            }
         }
         Action::Copy | Action::Cut if child.can_copy => {
             let capture = |edit: &mut RackEditor<'_>| {
@@ -378,6 +416,9 @@ fn run(
                 Ok(snapshot) if action == Action::Copy || edit.apply_checked(ui, removal) => {
                     let (session, _, _) = edit.clipboard_context();
                     clipboard::set(ui.ctx(), session.stamp(), vec![snapshot]);
+                    if action == Action::Cut {
+                        edit.select(RackPlace::Nothing);
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {

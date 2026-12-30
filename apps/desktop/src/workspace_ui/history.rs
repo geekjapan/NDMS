@@ -16,7 +16,7 @@ use ndms_session::{ProjectSession, Stamp};
 use crate::settings::Translation;
 use crate::startup::unfinished::begin_replacing;
 use crate::theme::menu::{self, Glyph};
-use crate::theme::{AMBER, DANGER, SUBTLE, quiet_button, secondary, strong};
+use crate::theme::{quiet_button, role, secondary, strong};
 use crate::{Action, Desktop, Modal, Transition, files};
 
 mod graph;
@@ -150,7 +150,8 @@ impl Docked {
             .show(ui, |ui| match self.view.as_mut()? {
                 Ok(view) => view.show_contents(ui, &controls, false),
                 Err(error) => {
-                    ui.label(secondary(error.as_str()).color(DANGER));
+                    // HistoryView.cs:94.
+                    ui.label(secondary(error.as_str()).color(role("TextTertiary")));
                     None
                 }
             })
@@ -276,7 +277,9 @@ impl HistoryBrowser {
                     if ui
                         .add_enabled(
                             can_remove && controls.can_clear,
-                            Button::new(RichText::new(tr("Remove all versions")).color(DANGER)),
+                            Button::new(
+                                RichText::new(tr("Remove all versions")).color(role("TextHeading")),
+                            ),
                         )
                         .clicked()
                     {
@@ -313,7 +316,9 @@ impl HistoryBrowser {
                     (
                         ui.add_enabled(
                             can_remove,
-                            Button::new(RichText::new(tr("Remove versions")).color(DANGER)),
+                            Button::new(
+                                RichText::new(tr("Remove versions")).color(role("TextHeading")),
+                            ),
                         )
                         .clicked(),
                         ui.add(quiet_button(tr("Cancel"))).clicked(),
@@ -399,7 +404,7 @@ impl HistoryBrowser {
             return Some(choice);
         }
         if let Some(error) = &self.error {
-            ui.label(RichText::new(error).color(DANGER));
+            ui.label(RichText::new(error).color(role("Danger")));
         }
         if let Some(choice) = self.retained(ui, language) {
             return Some(choice);
@@ -522,7 +527,7 @@ impl HistoryBrowser {
                     };
                     let child = point(row, item.lane);
                     let parent = point(parent, self.graph.rows[parent].lane);
-                    let stroke = Stroke::new(1.0, SUBTLE);
+                    let stroke = Stroke::new(1.0, role("TextDisabled"));
                     if child.x == parent.x {
                         ui.painter().line_segment([child, parent], stroke);
                     } else {
@@ -543,7 +548,7 @@ impl HistoryBrowser {
                 ui.painter().circle_filled(
                     dot,
                     if head { 4.0 } else { 3.0 },
-                    if head { AMBER } else { SUBTLE },
+                    role(if head { "Accent" } else { "TextMuted" }),
                 );
                 let mut caption = self.title(item.version, language);
                 if version.starred {

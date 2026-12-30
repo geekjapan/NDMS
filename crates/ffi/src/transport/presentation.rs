@@ -11,6 +11,8 @@ use std::{
     time::Instant,
 };
 
+use ndms_transport::Exchange;
+
 use crate::{NotaEngine, guarded, state::Engine};
 
 const CAPACITY: usize = 1024;
@@ -48,9 +50,23 @@ const _: () = {
 struct Slot {
     owner: AtomicUsize,
     visible: AtomicUsize,
-    sequence: AtomicU64,
+    played: Exchange<Played>,
+}
+
+/// What the last rendered block played, and when.
+struct Played {
+    /// Zero before the first block.
     timestamp: AtomicU64,
     values: [AtomicU64; 8],
+}
+
+impl Played {
+    const fn new() -> Self {
+        Self {
+            timestamp: AtomicU64::new(0),
+            values: [const { AtomicU64::new(0) }; 8],
+        }
+    }
 }
 
 impl Slot {
@@ -58,53 +74,53 @@ impl Slot {
         Self {
             owner: AtomicUsize::new(0),
             visible: AtomicUsize::new(0),
-            sequence: AtomicU64::new(0),
-            timestamp: AtomicU64::new(0),
-            values: [const { AtomicU64::new(0) }; 8],
+            played: Exchange::new([const { Played::new() }; 3]),
         }
     }
 
     fn snapshot(&self, handle: usize) -> Option<NotaTransportSnapshot> {
-        use Ordering::Acquire;
-        for _ in 0..3 {
-            let before = self.sequence.load(Acquire);
-            if (before & 1) != 0 {
-                continue;
-            }
-            let timestamp = self.timestamp.load(Acquire);
-            let [
-                start_beat,
-                position_beats,
-                bpm,
-                loop_start,
-                loop_end,
-                duration_seconds,
-                leading,
-                flags,
-            ] = self.values.each_ref().map(|field| field.load(Acquire));
-            if before != self.sequence.load(Acquire) {
-                continue;
-            }
-            if timestamp == 0
-                || self.visible.load(Acquire) != handle
-                || self.owner.load(Acquire) != handle
-            {
-                return None;
-            }
-            return Some(NotaTransportSnapshot {
-                start_beat: f64::from_bits(start_beat),
-                position_beats: f64::from_bits(position_beats),
-                bpm: f64::from_bits(bpm),
-                loop_start: f64::from_bits(loop_start),
-                loop_end: f64::from_bits(loop_end),
-                duration_seconds: f64::from_bits(duration_seconds),
-                elapsed_seconds: now().saturating_sub(timestamp) as f64 * 1e-9
-                    - f64::from_bits(leading),
-                playing: (flags & 1) as i32,
-                looping: ((flags >> 1) & 1) as i32,
-            });
+        use Ordering::{Acquire, Relaxed};
+        let (timestamp, values) = self.played.read(|played| {
+            let values = played.values.each_ref().map(|field| field.load(Relaxed));
+            (played.timestamp.load(Relaxed), values)
+        });
+        if timestamp == 0
+            || self.visible.load(Acquire) != handle
+            || self.owner.load(Acquire) != handle
+        {
+            return None;
         }
-        None
+        let [
+            start_beat,
+            position_beats,
+            bpm,
+            loop_start,
+            loop_end,
+            duration_seconds,
+            leading,
+            flags,
+        ] = values;
+        Some(NotaTransportSnapshot {
+            start_beat: f64::from_bits(start_beat),
+            position_beats: f64::from_bits(position_beats),
+            bpm: f64::from_bits(bpm),
+            loop_start: f64::from_bits(loop_start),
+            loop_end: f64::from_bits(loop_end),
+            duration_seconds: f64::from_bits(duration_seconds),
+            elapsed_seconds: now().saturating_sub(timestamp) as f64 * 1e-9
+                - f64::from_bits(leading),
+            playing: (flags & 1) as i32,
+            looping: ((flags >> 1) & 1) as i32,
+        })
+    }
+
+    fn publish(&self, timestamp: u64, values: [u64; 8]) {
+        self.played.publish(|played| {
+            for (field, value) in played.values.iter().zip(values) {
+                field.store(value, Ordering::Relaxed);
+            }
+            played.timestamp.store(timestamp, Ordering::Relaxed);
+        });
     }
 }
 
@@ -118,17 +134,16 @@ impl Publisher {
                 .compare_exchange(0, handle, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
         })?;
-        slot.timestamp.store(0, Ordering::Release);
+        slot.publish(0, [0; 8]);
         slot.visible.store(handle, Ordering::Release);
         Some(Self(slot))
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.0.timestamp.store(0, Ordering::Release);
+        self.0.publish(0, [0; 8]);
     }
 
     pub(super) fn publish(&self, engine: &Engine, start: f64, leading: usize, frames: usize) {
-        use Ordering::{AcqRel, Release};
         let playing = engine.playing();
         let project = &engine.document().manifest()["transport"];
         let loop_start = project["loopStart"].as_f64().unwrap_or(0.0);
@@ -150,13 +165,7 @@ impl Publisher {
             delay.to_bits(),
             u64::from(playing) | (u64::from(looping) << 1),
         ];
-        let slot = self.0;
-        slot.sequence.fetch_add(1, AcqRel);
-        for (field, value) in slot.values.iter().zip(fields) {
-            field.store(value, Release);
-        }
-        slot.timestamp.store(now(), Release);
-        slot.sequence.fetch_add(1, Release);
+        self.0.publish(now(), fields);
     }
 }
 
@@ -247,4 +256,43 @@ fn host_snapshot_spans_scratch_blocks_and_wraps_a_half_sample_seam() {
     assert_eq!(second.start_beat, 1.0);
     assert!((second.position_beats - (1.0 + 1024.0 / 22050.0)).abs() < 1e-12);
     nota_engine_destroy(handle);
+}
+
+#[test]
+fn a_host_always_gets_a_whole_snapshot_while_the_engine_renders() {
+    use std::sync::atomic::AtomicBool;
+    const HANDLE: usize = usize::MAX - 7;
+    let publisher = Publisher::bind(HANDLE).unwrap();
+    let slot = publisher.0;
+    assert!(slot.snapshot(HANDLE).is_none(), "nothing was rendered yet");
+    let block = |value: u32| [f64::from(value).to_bits(); 8];
+    slot.publish(now(), block(1));
+    let done = AtomicBool::new(false);
+    let bad = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let mut value = 1;
+            while !done.load(Ordering::Relaxed) {
+                value += 1;
+                slot.publish(now(), block(value));
+            }
+        });
+        let bad = (0..20_000).find(|_| {
+            let Some(read) = slot.snapshot(HANDLE) else {
+                return true;
+            };
+            let fields = [
+                read.position_beats,
+                read.bpm,
+                read.loop_start,
+                read.loop_end,
+            ];
+            fields.iter().any(|field| *field != read.start_beat)
+        });
+        done.store(true, Ordering::Relaxed);
+        bad
+    });
+    assert_eq!(bad, None);
+    let mut publisher = publisher;
+    publisher.invalidate();
+    assert!(slot.snapshot(HANDLE).is_none());
 }

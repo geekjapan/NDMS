@@ -239,6 +239,18 @@ impl Panel<'_> {
             super::parameters::show_effect_automation(
                 ui, response, session, self.card, index, None,
             );
+        } else {
+            // ControllerFocusOverlay.cs:117 / ArpMidiBody.cs:117: draw controller knob numbers and
+            // MIDI Learn outline even on non-automatable MIDI effect controls.
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            crate::midi_monitor::marks::control(
+                ui,
+                response,
+                ndms_session::AutomationTarget::Device {
+                    device: self.card.id,
+                    param: index,
+                },
+            );
         }
     }
 

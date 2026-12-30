@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{Frame, InstrumentKeys, MidiEvent, MidiRender, TempoMap, TrackInstrument};
-use crate::{TrackSource, midi_effects::CcRoute, routing_activity::ActivityBlock};
+use super::{Frame, InstrumentKeys, MidiEvent, MidiRender, MidiScratch, TempoMap, TrackInstrument};
+use crate::{TrackSource, midi_effects::CcRoute, routing_activity::ActivityBlock, strands::Tracks};
 use rayon_core::ThreadPool;
 
 #[derive(Default)]
@@ -65,10 +65,13 @@ impl OfflinePool {
 
     /// Prepare MIDI once on the calling thread, then render disjoint native sources
     /// for the exact mixer sub-block, including feedback splits.
-    pub fn stage(
+    ///
+    /// # Safety
+    /// Nothing else may refer to any track until this returns.
+    pub unsafe fn stage(
         &mut self,
-        tracks: &mut [TrackSource],
-        midi: &mut MidiRender,
+        tracks: Tracks<'_>,
+        (midi, scratch): (&MidiRender, &mut MidiScratch),
         tempo: &TempoMap,
         rate: f64,
         start: u64,
@@ -78,6 +81,8 @@ impl OfflinePool {
             return true;
         }
         self.last = Some(start);
+        // SAFETY: guaranteed by the caller.
+        let tracks = unsafe { tracks.all() };
         for (index, (track, leaf)) in tracks.iter_mut().zip(&mut self.leaves).enumerate() {
             if !leaf.enabled {
                 continue;
@@ -85,9 +90,14 @@ impl OfflinePool {
             let TrackSource::Instrument(instrument) = track else {
                 unreachable!()
             };
-            let Some(events) =
-                midi.prepare_events(instrument, tempo, rate, index, start, (frames, activity))
-            else {
+            let Some(events) = midi.prepare_events(
+                scratch,
+                instrument,
+                (tempo, rate),
+                index,
+                start,
+                (frames, activity),
+            ) else {
                 self.active = false;
                 return false;
             };
@@ -123,7 +133,7 @@ fn render(
             unreachable!()
         };
         let keys = InstrumentKeys {
-            pool: Some(pool),
+            helpers: Some(pool),
             ..Default::default()
         };
         instrument.begin_part_block();

@@ -8,10 +8,9 @@ use super::compact::{Controls, PERCENT, Scale, WIDE, card_columns, number_row};
 use super::{Panel, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
 use crate::devices_editor::parameters::units::Quantity;
-use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, SUBTLE, color as themed};
+use crate::theme::role;
 
 const NAMES: [&str; 3] = ["Low", "Mid", "High"];
-const COLORS: [Color32; 3] = [MUTED, SOLO, SUBTLE];
 const GAP: f64 = 0.0335;
 const VIEW_DB: f64 = 72.0;
 const SPECTRUM_FLOOR: f32 = -120.0;
@@ -41,6 +40,11 @@ fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
             1,
         );
     });
+}
+
+/// PrismViews.cs:33.
+fn colors() -> [Color32; 3] {
+    ["TextSecondary", "VizInk", "TextTertiary"].map(role)
 }
 
 struct Bands {
@@ -278,9 +282,15 @@ fn settings(
             .get(16)
             .filter(|&&v| v > 0.05 && panel.value(8) >= 0.5)
         {
-            ui.colored_label(themed(AMBER), format!("−0.3 dBFS · {clip:.1} dB"));
+            // PrismDeviceBody.cs:568
+            ui.colored_label(role("Warning"), format!("−0.3 dBFS · {clip:.1} dB"));
         } else {
-            ui.label("−0.3 dBFS");
+            let ink = if panel.value(8) >= 0.5 {
+                "TextPrimary"
+            } else {
+                "TextTertiary"
+            };
+            ui.colored_label(role(ink), "−0.3 dBFS");
         }
     } else {
         controls.segments(ui, panel, 5, "Detector", &["Peak", "RMS"]);
@@ -373,9 +383,11 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize, 
     let mut hot = ui
         .input(|input| input.pointer.hover_pos())
         .and_then(|pos| rect.contains(pos).then(|| hit(pos.x, cross)).flatten());
+    let mut dragged = None;
     if let Some(g) = plot.drag(ui) {
         if let Some(index) = hit(g.start.x, cross) {
-            hot = Some(index);
+            dragged = Some(index);
+            hot = dragged;
             if g.reset || g.at != g.start {
                 let next = f64::from((g.at.x - rect.left()) / rect.width());
                 let next = match (index, count) {
@@ -405,15 +417,18 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize, 
     };
     for (i, span) in edges.windows(2).enumerate() {
         let id = first + i;
-        let color = COLORS[id].gamma_multiply(if id == *band { 0.16 } else { 0.08 });
+        // PrismViews.cs:188
+        let color = colors()[id].gamma_multiply_u8(if id == *band { 0x22 } else { 0x14 });
         p.rect_filled(
             Rect::from_x_y_ranges(x(span[0])..=x(span[1]), rect.y_range()),
             0.0,
             color,
         );
     }
+    // PrismViews.cs:189-228
+    let grid = Stroke::new(1.0, role("SurfaceCard"));
     for hz in [100.0, 1_000.0, 10_000.0] {
-        p.vline(x(fraction(hz)), rect.y_range(), Stroke::new(1.0, GRID));
+        p.vline(x(fraction(hz)), rect.y_range(), grid);
     }
     let mut any = false;
     let y = |db: f32| egui::lerp(rect.y_range(), ((-6.0 - db) / 90.0).clamp(0.0, 1.0));
@@ -424,7 +439,7 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize, 
         any = true;
         if layer == 0 {
             let mut mesh = Mesh::default();
-            let color = MUTED.gamma_multiply(0.18);
+            let color = role("BorderStrong").gamma_multiply(0.18);
             for (index, &db) in bands.iter().enumerate() {
                 let at = x(index as f64 / (bands.len() - 1) as f64);
                 mesh.colored_vertex(egui::pos2(at, rect.bottom()), color);
@@ -443,13 +458,22 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize, 
             y,
             Stroke::new(
                 if layer == 0 { 1.0 } else { 1.4 },
-                if layer == 0 { MUTED } else { INK },
+                if layer == 0 {
+                    role("BorderStrong")
+                } else {
+                    role("TextSecondary")
+                },
             ),
         ));
     }
     for (i, &value) in cross[..count - 1].iter().enumerate() {
         let active = hot == Some(i);
-        let tint = if active { AMBER } else { COLORS[i + 1] };
+        // PrismViews.cs:230
+        let tint = if dragged == Some(i) {
+            role("Accent")
+        } else {
+            colors()[i + 1]
+        };
         p.vline(
             x(value),
             rect.y_range(),
@@ -469,8 +493,8 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize, 
     });
     if any {
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(MUTED, crate::settings::loc("Input"));
-            ui.colored_label(INK, crate::settings::loc("Output"));
+            ui.colored_label(role("TextTertiary"), crate::settings::loc("Input"));
+            ui.colored_label(role("TextSecondary"), crate::settings::loc("Output"));
         });
     } else {
         ui.label("No live spectrum");
@@ -560,10 +584,12 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize, height: f32) {
     let mut hot = ui
         .input(|input| input.pointer.hover_pos())
         .and_then(|pos| plot.rect.contains(pos).then(|| hit(pos, &curve)).flatten());
+    let mut dragged = None;
     if let Some(g) = plot.drag(ui)
         && let Some(index) = hit(g.start, &curve)
     {
-        hot = Some(index);
+        dragged = Some(index);
+        hot = dragged;
         let (offset, span, travel) = if index == 0 {
             (0, 60.0, 160.0)
         } else {
@@ -587,46 +613,58 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize, height: f32) {
     let p = ui
         .painter()
         .with_clip_rect(plot.rect.intersect(ui.clip_rect()));
-    p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
-    p.vline(rect.center().x, rect.y_range(), Stroke::new(1.0, GRID));
+    // PrismViews.cs:368-388
+    let grid = Stroke::new(1.0, role("SurfaceCard"));
+    p.hline(rect.x_range(), rect.center().y, grid);
+    p.vline(rect.center().x, rect.y_range(), grid);
     p.line_segment(
         [rect.left_bottom(), rect.right_top()],
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, role("SurfaceRaised")),
     );
     p.add(Shape::line(
         (0..=144)
             .map(|i| curve.point(rect, -VIEW_DB + f64::from(i) * 0.5))
             .collect(),
-        Stroke::new(2.0, COLORS[band]),
+        Stroke::new(2.0, colors()[band]),
     ));
     if let Some(&level) = panel
         .scope
         .get(6 + band)
         .filter(|&&db| db.is_finite() && db > -72.0)
     {
-        p.circle_filled(curve.point(rect, f64::from(level.min(0.0))), 2.2, INK);
+        p.circle_filled(
+            curve.point(rect, f64::from(level.min(0.0))),
+            2.2,
+            role("TextPrimary"),
+        );
     }
     for index in 0..2 {
         let pos = curve.handle(rect, index);
-        let tint = if hot == Some(index) {
-            AMBER
+        let tint = if dragged == Some(index) {
+            role("Accent")
         } else if index == 0 {
-            INK
+            role("TextPrimary")
+        } else if curve.below {
+            role("TextSecondary")
         } else {
-            MUTED
+            role("TextDisabled")
         };
         if index == 0 || curve.below || hot == Some(index) {
             p.circle_filled(pos, 3.6, tint);
         } else {
-            p.circle_stroke(pos, 3.6, Stroke::new(1.0, SUBTLE));
+            p.circle_stroke(pos, 3.6, Stroke::new(1.0, role("TextDisabled")));
         }
     }
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Above {:.1} dB", curve.threshold[0]));
         if curve.below {
-            ui.label(format!("Below {:.1} dB", curve.threshold[1]));
+            // PrismViews.cs:392
+            ui.colored_label(
+                role("TextSecondary"),
+                format!("Below {:.1} dB", curve.threshold[1]),
+            );
         } else {
-            ui.label("Below off");
+            ui.colored_label(role("TextDisabled"), "Below off");
         }
     });
     let [above, below] = [0, 1].map(|i| curve.handle(rect, i));
@@ -653,26 +691,31 @@ fn time(ui: &mut Ui, panel: &Panel<'_>, band: usize, height: f32) {
         .painter()
         .with_clip_rect(plot.rect.intersect(ui.clip_rect()));
     let y = |db: f32| egui::lerp(rect.y_range(), (-db / 60.0).clamp(0.0, 1.0));
+    // PrismViews.cs:424-451
+    let grid = Stroke::new(1.0, role("SurfaceCard"));
     for db in [-12.0, -24.0, -36.0, -48.0] {
-        p.hline(rect.x_range(), y(db), Stroke::new(1.0, GRID));
+        p.hline(rect.x_range(), y(db), grid);
     }
     let curve = Curve::read(panel, base(band));
     p.hline(
         rect.x_range(),
         y(curve.threshold[0] as f32),
-        Stroke::new(1.0, AMBER),
+        Stroke::new(1.0, colors()[band].gamma_multiply_u8(0x90)),
     );
     if curve.below && curve.threshold[1] >= -60.0 {
         p.hline(
             rect.x_range(),
             y(curve.threshold[1] as f32),
-            Stroke::new(1.0, SUBTLE),
+            Stroke::new(1.0, role("BorderStrong")),
         );
     }
     let mut any = false;
     if let Some(observer) = panel.observer {
         let mut samples = [0.0; 256];
-        for (offset, color) in [SUBTLE, COLORS[band]].into_iter().enumerate() {
+        for (offset, color) in [role("BorderStrong"), colors()[band]]
+            .into_iter()
+            .enumerate()
+        {
             let count =
                 observer.read_recorded_layer_wave((2 + band * 2 + offset) as i32, &mut samples);
             if count >= 2 {
@@ -688,8 +731,8 @@ fn time(ui: &mut Ui, panel: &Panel<'_>, band: usize, height: f32) {
     }
     if any {
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(SUBTLE, "Band input");
-            ui.colored_label(COLORS[band], crate::settings::loc("Detector"));
+            ui.colored_label(role("TextTertiary"), "Band input");
+            ui.colored_label(role("TextPrimary"), crate::settings::loc("Detector"));
         });
     } else {
         ui.label("No live detector envelope");

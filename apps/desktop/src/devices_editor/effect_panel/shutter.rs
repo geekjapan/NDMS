@@ -25,7 +25,7 @@ const PEAK_HOLD: usize = 14;
 const EXTERNAL: usize = 15;
 
 use super::{Panel, tabs};
-use crate::theme::{GRID, INK, LINE, MUTED, SOLO};
+use crate::theme::role;
 
 const TARGET: usize = 16;
 const RATE: usize = 17;
@@ -433,7 +433,8 @@ fn pattern(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
         *value = quantize(*value, levels);
     }
     let play = playback(panel.scope, target, count);
-    let ink = [MUTED.gamma_multiply(0.65), INK, MUTED][target];
+    // ShutterViews.cs:540-588
+    let ink = [role("TextDisabled"), role("VizInk"), role("TextSecondary")][target];
     let p = ui.painter().with_clip_rect(rect);
     let column = rect.width() / count as f32;
     let x = |i: usize| rect.left() + i as f32 * column;
@@ -441,16 +442,17 @@ fn pattern(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
         p.rect_filled(
             Rect::from_x_y_ranges(x(step)..=x(step + 1), rect.y_range()),
             0,
-            SOLO.gamma_multiply(0.18),
+            role("AccentBright").gamma_multiply_u8(0x18),
         );
     }
+    let [rule, strong] = [role("VizGrid"), role("BorderStrong")];
     for i in 1..levels as usize {
         let y = rect.bottom() - i as f32 * rect.height() / levels;
-        p.hline(rect.x_range(), y, Stroke::new(1.0, GRID));
+        p.hline(rect.x_range(), y, Stroke::new(1.0, rule));
     }
     for (i, &value) in values.iter().enumerate() {
         if i > 0 {
-            let color = if i % 4 == 0 { LINE } else { GRID };
+            let color = if i % 4 == 0 { strong } else { rule };
             p.vline(x(i), rect.y_range(), Stroke::new(1.0, color));
         }
         if value > 0.0 {
@@ -462,7 +464,7 @@ fn pattern(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
                     egui::pos2(x(i + 1) - inset, rect.bottom()),
                 ),
                 0,
-                ink.gamma_multiply(0.22),
+                ink.gamma_multiply_u8(0x34),
             );
             p.hline(x(i) + inset..=x(i + 1) - inset, y, Stroke::new(1.0, ink));
         }
@@ -480,7 +482,7 @@ fn pattern(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     let mode = ["Pattern off", "Volume", "Map · Pattern Out"][target];
     if let Some((phase, step)) = play {
         let position = egui::lerp(rect.x_range(), phase);
-        p.vline(position, rect.y_range(), Stroke::new(1.0, SOLO));
+        p.vline(position, rect.y_range(), Stroke::new(1.0, role("Accent")));
         ui.label(format!("{mode} · Step {}/{count}", step + 1));
     } else {
         ui.label(format!("{mode} · {count} steps · {levels:.0} levels"));
@@ -897,7 +899,11 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                Shape::Circle(circle) if circle.radius == 3.5 && circle.fill == INK => {
+                // ShutterViews.cs:322-323
+                Shape::Circle(circle)
+                    if circle.radius == 3.5
+                        && [role("TextSecondary"), role("TextTertiary")].contains(&circle.fill) =>
+                {
                     Some(circle.center)
                 }
                 _ => None,

@@ -137,10 +137,42 @@ impl TrackInstrument {
         matches!(self, Self::ExternalMidi(Some(output)) if output.suppress_note_replays())
     }
 
+    /// Prepare to share this instrument with idle workers. Returns into how many parts it
+    /// can split.
+    pub(crate) fn reserve_helpers(&mut self) -> usize {
+        match self {
+            Self::Leaf(leaf) => leaf.helper_tasks(),
+            Self::Rack(rack, _) => rack.reserve_helpers(),
+            _ => 0,
+        }
+    }
+
+    /// A plug-in, also inside a rack, keeps its whole strip on the audio thread.
+    pub(crate) fn renders_on_audio_thread(&self) -> bool {
+        match self {
+            Self::Rack(rack, _) => rack.hosts_plugins(),
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            Self::Hosted(_) => true,
+            Self::Leaf(_) | Self::Custom(_) | Self::ExternalMidi(_) => false,
+        }
+    }
+
     pub(crate) fn is_native(&self) -> bool {
         match self {
             Self::Leaf(_) => true,
             Self::Rack(rack, _) => rack.is_builtin(),
+            _ => false,
+        }
+    }
+
+    /// Whether an editor action waits for the next render.
+    pub(crate) fn has_pending_action(&self) -> bool {
+        match self {
+            Self::Leaf(leaf) => leaf.awaits_action(),
+            Self::Rack(rack, _) => rack.has_pending_action(),
             _ => false,
         }
     }
@@ -524,7 +556,7 @@ impl TrackInstrument {
             }
             Self::Leaf(leaf) => {
                 leaf.set_transport(beat, rate * 60.0 / bpm, !keys.stopped);
-                leaf.process_with_key_offline(frames, events, keys.direct, keys.pool);
+                leaf.process_with_helpers(frames, events, keys.direct, keys.helpers);
             }
             Self::Custom(custom) => {
                 let _ = custom.process_instrument(
@@ -560,7 +592,7 @@ impl TrackInstrument {
                             .iter()
                             .any(|replay| replay.excludes_rack_event(chain, event))
                     },
-                    keys.pool,
+                    keys.helpers,
                 );
             }
         }

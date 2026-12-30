@@ -38,6 +38,7 @@ mod launch_mapping;
 pub mod live_freeze;
 mod live_mix;
 mod mod_wheel;
+use curves::caught::KeptParameters;
 pub use launch_mapping::{LaunchMapping, LaunchSource, LaunchTarget};
 use live_mix::LiveMix;
 pub use live_mix::{ListenerEdit, ListenerTarget, MixerStep};
@@ -368,14 +369,14 @@ struct Snapshot {
 
 #[derive(Debug)]
 enum History {
-    Snapshot(Snapshot, Vec<LiveMix>),
+    Snapshot(Snapshot, Vec<LiveMix>, KeptParameters),
     NoteStarts(Arc<NoteStarts>),
     Fader(FaderHistory),
 }
 
 impl History {
     fn snapshot(snapshot: Snapshot) -> Self {
-        Self::Snapshot(snapshot, Vec::new())
+        Self::Snapshot(snapshot, Vec::new(), KeptParameters::default())
     }
 
     fn open_fader(&self) -> bool {
@@ -398,7 +399,9 @@ impl History {
     /// The project on the other side of this step.
     fn restore(&self, current: &Snapshot) -> Result<Snapshot, SessionError> {
         match self {
-            Self::Snapshot(previous, mix) => previous.keep_live_mix(current, mix),
+            Self::Snapshot(previous, mix, kept) => {
+                kept.restore(previous.keep_live_mix(current, mix)?, current)
+            }
             Self::NoteStarts(patch) => {
                 let mut snapshot = current.clone();
                 let mut patch = patch.as_ref().clone();
@@ -1523,7 +1526,7 @@ impl ProjectSession {
         if stamp != expected {
             self.velocity_wheel = Some((*start, stamp));
             if continuing
-                && let Some(History::Snapshot(before, _)) = self.undo.back()
+                && let Some(History::Snapshot(before, ..)) = self.undo.back()
                 && self.document().manifest() == before.document.manifest()
             {
                 self.undo.pop_back();
@@ -1572,12 +1575,14 @@ impl ProjectSession {
 
     fn exchange_history(&mut self, entry: &mut History) -> Result<(), SessionError> {
         match entry {
-            History::Snapshot(snapshot, mix) => {
+            History::Snapshot(snapshot, mix, kept) => {
                 self.saved.consolidate(&self.current.document)?;
                 let next = snapshot.keep_live_mix(&self.current, mix)?;
+                let next = kept.restore(next, &self.current)?;
                 let next = self.restore_piano_folds(&next)?;
                 *snapshot = std::mem::replace(&mut self.current, next);
                 mix.clear();
+                kept.clear();
                 Ok(())
             }
             History::NoteStarts(patch) => self.exchange_note_starts(patch),

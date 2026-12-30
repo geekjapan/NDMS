@@ -105,7 +105,6 @@ impl Target {
         let inner = match self.child {
             Some(ChildPath::Rack(path)) => Some(path.song(self.stage, self.index)?),
             Some(ChildPath::Gain(path)) => Some(path.song()),
-            Some(ChildPath::Macros) => Some(ChildMidiTarget::Macro { index: self.index }),
             Some(ChildPath::Rhythm(path)) => Some(path.song(self.index)),
             Some(ChildPath::Custom(path)) => match path.song(self.index) {
                 Some(target) => {
@@ -119,7 +118,7 @@ impl Target {
                 None => None,
             },
             Some(ChildPath::Plugin(_)) => return None,
-            None => None,
+            Some(ChildPath::Macros) | None => None,
         };
         if let Some(target) = inner {
             let parameter = self.parameter(session)?;
@@ -143,6 +142,7 @@ impl Target {
         let custom = match self.child {
             _ if self.track == TrackId::MASTER => return None,
             Some(ChildPath::Custom(path)) => Some(path.stored()),
+            Some(ChildPath::Macros) => None,
             None if !self.is_hosted() => None,
             _ => return None,
         };
@@ -152,7 +152,12 @@ impl Target {
                 parameter: self.index,
                 custom,
             },
-            self.parameter(session)?.name,
+            match self.child {
+                Some(ChildPath::Macros) => {
+                    rack::macro_label(&session.rack_state(self.id).ok()?, self.index)
+                }
+                _ => self.parameter(session)?.name,
+            },
         ))
     }
 
@@ -371,6 +376,7 @@ impl Target {
                 // the reviewed controls. Dispatch still requires the local grant.
                 return custom::from_nota(session, target, None, parameter_id);
             }
+            (None, None) if is_rack(stage, code) => target.child = Some(ChildPath::Macros),
             (None, None) => {}
             (None, Some(_)) => return None,
         }
@@ -420,12 +426,8 @@ impl Target {
 
     /// A macro knob of a rack outside any rack. MacroPanel.cs 168.
     pub fn for_macro(session: &ProjectSession, rack: DeviceId, index: usize) -> Option<Self> {
-        let target = Self {
-            child: Some(ChildPath::Macros),
-            ..Self::from_song(session, rack, index, None, None)?
-        };
-        target.parameter(session)?;
-        Some(target)
+        Self::for_control(session, rack, index)
+            .filter(|target| target.child == Some(ChildPath::Macros))
     }
 
     pub fn control(self, session: &ProjectSession) -> Option<Control> {
@@ -554,9 +556,15 @@ impl Target {
             .filter(|(_, node)| kind(self.stage, node) == Some(self.kind))
     }
 
-    pub(super) fn child_edit(self, value: f64) -> Option<ndms_session::Command> {
+    pub(super) fn child_edit(
+        self,
+        session: &ProjectSession,
+        value: f64,
+    ) -> Option<ndms_session::Command> {
         Some(match self.child? {
-            ChildPath::Custom(path) => path.command(self.id, self.index, value)?,
+            ChildPath::Custom(path) => {
+                path.command(session, self.track, self.id, self.index, value)?
+            }
             ChildPath::Rack(path) => path.command(self.id, self.index, value),
             ChildPath::Gain(path) => path.command(self.id, value),
             ChildPath::Macros => ndms_session::Command::EditRack {
@@ -622,6 +630,14 @@ fn track_parameters(
     node: &Value,
 ) -> impl Iterator<Item = Parameter> {
     learnable_parameters(session.document(), stage, node).map(Parameter::from_card(id))
+}
+
+/// A rack's own controls are its macros.
+fn is_rack(stage: DeviceKind, kind: i32) -> bool {
+    matches!(
+        (stage, kind),
+        (DeviceKind::Audio, 5) | (DeviceKind::Midi, 6) | (DeviceKind::Instrument, 3 | 4)
+    )
 }
 
 /// The parameters of an effect inside a rack or a Rhythm voice.
@@ -690,10 +706,7 @@ pub(in crate::midi_monitor) fn choices(
             if stage == DeviceKind::Instrument && kind == 12 {
                 rhythm::choices(session, host, &mut choices);
             }
-            if matches!(
-                (stage, kind),
-                (DeviceKind::Audio, 5) | (DeviceKind::Midi, 6) | (DeviceKind::Instrument, 3 | 4)
-            ) {
+            if is_rack(stage, kind) {
                 if let Ok(state) = session.rack_state_with_budget(id, &mut budget) {
                     rack::choices(&state, host, slot, &mut choices);
                     custom::rack_choices(session, &state, host, slot, &mut choices);

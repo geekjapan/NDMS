@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex, Weak};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{AppearanceLook, AppearanceView, ThemeTemplates, theme_selection};
+use super::{
+    AppearanceLook, AppearanceView, BuiltInTheme, ThemeTemplates, UserThemeView,
+    built_in_selection, theme_selection,
+};
 use crate::{Toolsets, host_request::HostPublications, local_catalog::LocalCatalogs, tools};
 
 /// Bind just the six appearance operations offered to local scripts.
@@ -120,7 +123,7 @@ impl ThemeReadPublication {
     pub fn snapshot(&self) -> Result<String, String> {
         let changed = "The desktop appearance is no longer shared";
         let owner = self.owner.upgrade().ok_or(changed)?;
-        let (view, templates) = {
+        let (view, templates, selection) = {
             let state = owner.lock().expect("MCP catalog lock");
             if !std::ptr::eq(
                 self.lease.as_ptr(),
@@ -131,26 +134,33 @@ impl ThemeReadPublication {
             (
                 state.host.appearance_view.ok_or(changed)?,
                 state.host.theme_templates.clone(),
+                state
+                    .host
+                    .user_theme_view
+                    .as_ref()
+                    .map(UserThemeView::built_in_only),
             )
         };
         let files = templates
             .as_ref()
             .map(|templates| {
-                let variants = |look: AppearanceLook| -> Result<[Value; 2], String> {
-                    let id = look.theme_id();
+                let variants = |id: &str| -> Result<[Value; 2], String> {
                     Ok([
                         templates.file(&json!({"id":id,"look":"new"}))?,
                         templates.file(&json!({"id":id,"look":"classic"}))?,
                     ])
                 };
-                Ok::<_, String>([
-                    variants(AppearanceLook::New)?,
-                    variants(AppearanceLook::Classic)?,
-                ])
+                let built_in = BuiltInTheme::ALL.iter().take(templates.built_in.len());
+                [AppearanceLook::New, AppearanceLook::Classic]
+                    .map(AppearanceLook::theme_id)
+                    .into_iter()
+                    .chain(built_in.map(|theme| theme.id()))
+                    .map(variants)
+                    .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?;
         let snapshot = ThemeReadSnapshot {
-            listing: view.listing(None, templates.as_deref(), None, None),
+            listing: view.listing(None, selection.as_ref(), None),
             files,
         };
         serde_json::to_string(&snapshot).map_err(|_| "Invalid desktop appearance snapshot".into())
@@ -161,7 +171,8 @@ impl ThemeReadPublication {
 #[serde(deny_unknown_fields)]
 pub struct ThemeReadSnapshot {
     listing: Value,
-    files: Option<[[Value; 2]; 2]>,
+    /// The two NDMS ids, then each of `BuiltInTheme::ALL`, in the new look and the classic one.
+    files: Option<Vec<[Value; 2]>>,
 }
 
 impl ThemeReadSnapshot {
@@ -185,9 +196,16 @@ impl ThemeReadSnapshot {
             .files
             .as_ref()
             .ok_or("Theme templates are unavailable")?;
-        let (selected, requested) = theme_selection(&args)?;
-        Ok(&files[usize::from(selected == AppearanceLook::Classic)]
-            [usize::from(requested == AppearanceLook::Classic)])
+        let classic = |look| usize::from(look == AppearanceLook::Classic);
+        let (index, look) = match built_in_selection(&args)? {
+            Some((index, look)) => (2 + index, look),
+            None => {
+                let (selected, requested) = theme_selection(&args)?;
+                (classic(selected), requested)
+            }
+        };
+        let file = files.get(index).ok_or("Theme templates are unavailable")?;
+        Ok(&file[classic(look)])
     }
 }
 
@@ -242,6 +260,12 @@ mod script_theme_tests {
             parse("revert_try_on", json!({})).unwrap(),
             HostAction::Theme(ThemeAction::Revert)
         );
+        for theme in BuiltInTheme::ALL {
+            assert_eq!(
+                parse("apply_theme", json!({"id":theme.id()})).unwrap(),
+                HostAction::Appearance(AppearanceAction::ApplyBuiltIn(theme))
+            );
+        }
         for (name, args) in [
             ("apply_theme", json!({"id":"not-in-this-catalog"})),
             (
@@ -265,6 +289,7 @@ mod script_theme_tests {
         let templates = Arc::new(ThemeTemplates {
             studio: stock_theme(New, "#253040"),
             classic: stock_theme(Classic, "#405060"),
+            built_in: Vec::new(),
         });
         let appearance = Some(AppearanceView {
             stored: New,
@@ -304,6 +329,62 @@ mod script_theme_tests {
         assert_eq!(parsed["id"], "ndms-studio");
         assert_eq!(parsed["name"], "NDMS Studio");
         assert_eq!(&parsed["colors"], &templates.classic.data()["colors"]);
+
+        // NotaColourTheme.cs:52 lists these four, and ThemeAccess.cs:42 gives the new look first.
+        let listed = &view.query("list_themes", json!({})).unwrap()["themes"];
+        let ids: Vec<_> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|theme| &theme["id"])
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "studio-dark",
+                "studio-light",
+                "ember-graphite",
+                "ember-paper"
+            ]
+        );
+        let kinds: Vec<_> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|theme| &theme["kind"])
+            .collect();
+        assert_eq!(kinds, ["dark", "light", "dark", "light"]);
+        assert!(
+            view.query("get_theme", json!({"id":"studio-light"}))
+                .is_err()
+        );
+
+        let mut with_built_in = (*templates).clone();
+        with_built_in.built_in = BuiltInTheme::ALL
+            .map(|theme| {
+                ["#112233", "#445566"].map(|color| {
+                    let mut file = stock_theme(New, color).data().clone();
+                    file["id"] = json!(theme.id());
+                    file["name"] = json!(theme.label());
+                    crate::theme_template(file).unwrap()
+                })
+            })
+            .into();
+        owner
+            .lock()
+            .unwrap()
+            .host
+            .set_theme_templates(Some(Arc::new(with_built_in)));
+        let publication = ThemeReadPublication::capture(&owner).unwrap();
+        let view: ThemeReadSnapshot =
+            serde_json::from_str(&publication.snapshot().unwrap()).unwrap();
+        for (look, color) in [(json!(null), "#112233"), (json!("classic"), "#445566")] {
+            let args = json!({"id":"ember-paper","look":look});
+            let file = view.query("get_theme", args).unwrap().as_str().unwrap();
+            let file: Value = serde_json::from_str(file).unwrap();
+            assert_eq!(file["id"], "ember-paper");
+            assert_eq!(file["colors"]["Panel"], color);
+        }
 
         {
             let mut state = owner.lock().unwrap();

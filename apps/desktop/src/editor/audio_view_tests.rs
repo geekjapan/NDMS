@@ -623,7 +623,8 @@ fn dragging_audio_trim_shows_new_samples_and_leaves_the_hidden_region_out() {
     let shorten = edge - vec2(40.0, 0.0);
     let (preview, commands) = draw(vec![Event::PointerMoved(shorten)]);
     assert!(commands.is_empty());
-    let body = mix(color(CANVAS), track_color(track.color), 0.18);
+    // ArrangementView.cs:3798-3799
+    let body = mix(role("BgApp"), track_color(track.color), 0.20);
     let bodies: Vec<_> = preview
         .shapes
         .iter()
@@ -1518,8 +1519,9 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
             );
             let (preview, edits) = draw(vec![Event::PointerMoved(end)]);
             assert!(edits.is_empty());
+            // AudioClipEditorView.cs:875
             assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
-                Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && (a.x-end.x).abs()<0.5 && stroke.color==color(INK))));
+                Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && (a.x-end.x).abs()<0.5 && stroke.color==role("TextStrong"))));
             if cancel {
                 assert!(
                     draw(vec![envelope_key(Key::Escape, Modifiers::NONE)])
@@ -1789,7 +1791,7 @@ fn f0268_audio_header_sets_the_played_envelope_grid_and_saves_one_edit() {
         let snapped_x = line[0].lerp(*line.last().unwrap(), 1.5 / 4.).x;
         assert!(output.shapes.iter().any(|entry| matches!(&entry.shape,
             Shape::LineSegment { points: [a,b], stroke }
-                if a.x == b.x && (a.x - snapped_x).abs() < 0.5 && stroke.color == themed(GRID))));
+                if a.x == b.x && (a.x - snapped_x).abs() < 0.5 && stroke.color == role("GridSubBeat"))));
         for (mods, expected) in [(Modifiers::ALT, 1.6), (Modifiers::NONE, 1.5)] {
             let (_, pending) = view.draw(
                 &session,
@@ -2677,12 +2679,13 @@ fn zoomed_reversed_waveforms_anchor_scroll_trim_and_restore_the_sample_view() {
         let (output, commands) =
             view.draw(&session, 0, 4., wave_wheel(at(0.25), vec2(0., 1.), true));
         assert!(commands.is_empty());
-        assert!(has_line(&output, color(INK), 0.25));
-        assert!(has_line(&output, color(INK), 0.85));
+        // AudioClipEditorView.cs:875
+        assert!(has_line(&output, role("TextStrong"), 0.25));
+        assert!(has_line(&output, role("TextStrong"), 0.85));
         let (output, commands) =
             view.draw(&session, 0, 4., wave_wheel(at(0.4), vec2(-1., 0.), false));
         assert!(commands.is_empty());
-        assert!(has_line(&output, color(INK), 0.13));
+        assert!(has_line(&output, role("TextStrong"), 0.13));
         if warp {
             let marks = warp_marks(&output, &[MUTED]);
             assert!(marks.iter().any(|mark| (mark.x - at(0.43).x).abs() < 0.6));
@@ -2690,7 +2693,7 @@ fn zoomed_reversed_waveforms_anchor_scroll_trim_and_restore_the_sample_view() {
         let (output, _) = view.click(&session, 0, 4., &output, "Envelope");
         assert!(has_line(&output, color(AMBER), 0.0));
         let (output, _) = view.click(&session, 0, 4., &output, "Sample");
-        assert!(has_line(&output, color(INK), 0.13));
+        assert!(has_line(&output, role("TextStrong"), 0.13));
         let start = at(0.13);
         let end = at(0.43);
         view.draw(
@@ -3036,7 +3039,8 @@ fn zoomed_loop_marker_drag_only_commits_on_release_and_preserves_the_source_phas
         );
         let (preview, commands) = view.draw(&session, 0, 8., vec![Event::PointerMoved(to)]);
         assert!(commands.is_empty());
-        assert!(preview.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==color(AMBER) && (a.x-to.x).abs()<0.5)));
+        // AudioClipEditorView.cs:792 and 1904
+        assert!(preview.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==role("AccentDim") && (a.x-to.x).abs()<0.5)));
         let mut events = vec![button(to, false)];
         if cancel {
             events.push(envelope_key(Key::Escape, Modifiers::NONE));

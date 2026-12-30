@@ -5,6 +5,7 @@
 pub mod authoring;
 mod automation;
 mod effects;
+mod parallel;
 mod parameters;
 mod route_names;
 mod sequence;
@@ -1270,6 +1271,152 @@ impl Twin {
         self.quiet_frames = 0;
         other.quiet_frames = 0;
     }
+
+    fn render_spans(&mut self, output: &mut [[f32; 2]], helpers: Option<&dyn crate::Helpers>) {
+        self.commit_controls();
+        let hang =
+            self.silent_hangover(self.parts.iter().any(|part| part.controls.fx.enabled()[3]));
+        if self.quiet_frames > hang && !self.sequence.needs_service(self.playing) {
+            self.transport_frame += output.len() as f64;
+            return;
+        }
+        let voice_frame = VoiceFrame {
+            rate: self.rate,
+            oversampling: self.oversampling,
+            expression_coeff: self.expression_coefficient,
+            mod_wheel: self.mod_wheel,
+        };
+        // The loudest part, so two that cancel each other still count as sounding.
+        let mut peak = 0.0_f32;
+        let mut cursor = 0;
+        while cursor < output.len() {
+            let parts = if self.layout.mode == 0 && self.upper_quiet_frames.is_none() {
+                1
+            } else {
+                2
+            };
+            if self.clock == 0 {
+                self.update();
+            }
+            let count = (CONTROL - self.clock).min(output.len() - cursor);
+            let mut part_buffers = [[[0.0; 2]; CONTROL]; 2];
+            let shared = helpers
+                .filter(|_| self.can_share_voices(count))
+                .map(|helpers| self.share_voices(helpers, voice_frame));
+            for frame in 0..count {
+                if self.sequence.needs_service(self.playing) {
+                    self.sequence_events(self.transport_frame + frame as f64);
+                }
+                let mut mix = shared
+                    .as_ref()
+                    .map_or([[[0.0; 2]; 2]; 2], |mixes| mixes[frame]);
+                // A smaller cap limits new notes only. Released slots still render their tails.
+                let voices = if shared.is_some() { 0 } else { VOICES };
+                for index in 0..voices {
+                    if !self.voices[index].active {
+                        continue;
+                    }
+                    let fade = if self.voices[index].fade > 0 {
+                        self.voices[index].fade -= 1;
+                        if self.voices[index].fade == 0 {
+                            if let Some(note) = self.voices[index].pending.take() {
+                                let envs = &mut self.voices[index].envs;
+                                envs.iter_mut().for_each(|env| env.level = 0.0);
+                                self.start(index, note);
+                            } else {
+                                self.voices[index].end();
+                                continue;
+                            }
+                        }
+                        if self.voices[index].fade == 0 {
+                            1.0
+                        } else {
+                            self.voices[index].fade as f32 * (1.0 / self.fade_length as f32)
+                        }
+                    } else {
+                        1.0
+                    };
+
+                    let part = self.voices[index].part;
+                    let lfo = self.parts[part].vibrato[self.clock];
+                    let expression = self.voices[index]
+                        .own
+                        .unwrap_or(self.parts[part].expression);
+                    let signal = self.voices[index].tick(voice_frame, expression, fade, lfo);
+                    for (sum, signal) in mix[part].iter_mut().zip(signal) {
+                        sum[0] += signal[0];
+                        sum[1] += signal[1];
+                    }
+                }
+                for (part, part_buffer) in part_buffers.iter_mut().enumerate().take(parts) {
+                    for (channel, output) in part_buffer[frame].iter_mut().enumerate() {
+                        let signal = if self.oversampling == 2 {
+                            self.parts[part].decimator[channel].tick(
+                                mix[part][0][channel],
+                                mix[part][1][channel],
+                                &STEEP,
+                            )
+                        } else {
+                            mix[part][0][channel]
+                        };
+                        *output = signal * 0.353;
+                    }
+                }
+
+                self.clock = (self.clock + 1) % CONTROL;
+            }
+            let context = ProcessContext {
+                start_frame: self.transport_frame as u64,
+                beat: f64::NAN, // Twin's internal modulators are free running.
+                bpm: self.rate * 60.0 / self.samples_per_beat,
+                playing: false,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            };
+            let destination = &mut output[cursor..cursor + count];
+            for (part, buffer) in self.parts.iter_mut().zip(&mut part_buffers).take(parts) {
+                part.fx.process(&mut buffer[..count], context);
+                for (output, sample) in destination.iter_mut().zip(&buffer[..count]) {
+                    output[0] += sample[0];
+                    output[1] += sample[1];
+                    peak = peak.max(sample[0].abs()).max(sample[1].abs());
+                }
+            }
+            if parts == 2 {
+                let sounding = self
+                    .voices
+                    .iter()
+                    .any(|voice| voice.active && voice.part == 1)
+                    || part_buffers[1][..count]
+                        .iter()
+                        .flatten()
+                        .any(|sample| sample.abs() > 1e-5);
+                let hang = self.silent_hangover(self.parts[1].controls.fx.enabled()[3]);
+                self.upper_quiet_frames = if sounding {
+                    Some(0)
+                } else {
+                    self.upper_quiet_frames
+                        .map(|quiet| quiet.saturating_add(count))
+                        .filter(|&quiet| quiet <= hang)
+                };
+            }
+            cursor += count;
+            self.transport_frame += count as f64;
+        }
+        if !self.sequence.needs_service(self.playing)
+            && !self.voices.iter().any(|voice| voice.active)
+            && peak <= 1e-5
+        {
+            self.quiet_frames = self.quiet_frames.saturating_add(output.len());
+        } else {
+            self.quiet_frames = 0;
+        }
+        self.peak_db = if peak > 1e-9 {
+            20.0 * peak.log10()
+        } else {
+            SILENT_DB
+        };
+    }
 }
 
 impl VoiceEngine for Twin {
@@ -1447,147 +1594,21 @@ impl VoiceEngine for Twin {
         }
     }
 
+    fn helper_tasks(&self) -> usize {
+        parallel::GROUPS
+    }
+
     fn render(&mut self, output: &mut [[f32; 2]]) {
-        self.commit_controls();
-        let hang =
-            self.silent_hangover(self.parts.iter().any(|part| part.controls.fx.enabled()[3]));
-        if self.quiet_frames > hang && !self.sequence.needs_service(self.playing) {
-            self.transport_frame += output.len() as f64;
-            return;
-        }
-        let voice_frame = VoiceFrame {
-            rate: self.rate,
-            oversampling: self.oversampling,
-            expression_coeff: self.expression_coefficient,
-            mod_wheel: self.mod_wheel,
-        };
-        // The loudest part, so two that cancel each other still count as sounding.
-        let mut peak = 0.0_f32;
-        let mut cursor = 0;
-        while cursor < output.len() {
-            let parts = if self.layout.mode == 0 && self.upper_quiet_frames.is_none() {
-                1
-            } else {
-                2
-            };
-            if self.clock == 0 {
-                self.update();
-            }
-            let count = (CONTROL - self.clock).min(output.len() - cursor);
-            let mut part_buffers = [[[0.0; 2]; CONTROL]; 2];
-            for frame in 0..count {
-                if self.sequence.needs_service(self.playing) {
-                    self.sequence_events(self.transport_frame + frame as f64);
-                }
-                let mut mix = [[[0.0; 2]; 2]; 2];
-                // A smaller cap limits new notes only. Released slots still render their tails.
-                for index in 0..VOICES {
-                    if !self.voices[index].active {
-                        continue;
-                    }
-                    let fade = if self.voices[index].fade > 0 {
-                        self.voices[index].fade -= 1;
-                        if self.voices[index].fade == 0 {
-                            if let Some(note) = self.voices[index].pending.take() {
-                                let envs = &mut self.voices[index].envs;
-                                envs.iter_mut().for_each(|env| env.level = 0.0);
-                                self.start(index, note);
-                            } else {
-                                self.voices[index].active = false;
-                                self.voices[index].gate = false;
-                                self.voices[index].envs =
-                                    std::array::from_fn(|_| voice::Env::default());
-                                continue;
-                            }
-                        }
-                        if self.voices[index].fade == 0 {
-                            1.0
-                        } else {
-                            self.voices[index].fade as f32 * (1.0 / self.fade_length as f32)
-                        }
-                    } else {
-                        1.0
-                    };
+        self.render_spans(output, None);
+    }
 
-                    let part = self.voices[index].part;
-                    let lfo = self.parts[part].vibrato[self.clock];
-                    let expression = self.voices[index]
-                        .own
-                        .unwrap_or(self.parts[part].expression);
-                    let signal = self.voices[index].tick(voice_frame, expression, fade, lfo);
-                    for (sum, signal) in mix[part].iter_mut().zip(signal) {
-                        sum[0] += signal[0];
-                        sum[1] += signal[1];
-                    }
-                }
-                for (part, part_buffer) in part_buffers.iter_mut().enumerate().take(parts) {
-                    for (channel, output) in part_buffer[frame].iter_mut().enumerate() {
-                        let signal = if self.oversampling == 2 {
-                            self.parts[part].decimator[channel].tick(
-                                mix[part][0][channel],
-                                mix[part][1][channel],
-                                &STEEP,
-                            )
-                        } else {
-                            mix[part][0][channel]
-                        };
-                        *output = signal * 0.353;
-                    }
-                }
-
-                self.clock = (self.clock + 1) % CONTROL;
-            }
-            let context = ProcessContext {
-                start_frame: self.transport_frame as u64,
-                beat: f64::NAN, // Twin's internal modulators are free running.
-                bpm: self.rate * 60.0 / self.samples_per_beat,
-                playing: false,
-                beats_per_bar: 4.0,
-                sidechain: None,
-            };
-            let destination = &mut output[cursor..cursor + count];
-            for (part, buffer) in self.parts.iter_mut().zip(&mut part_buffers).take(parts) {
-                part.fx.process(&mut buffer[..count], context);
-                for (output, sample) in destination.iter_mut().zip(&buffer[..count]) {
-                    output[0] += sample[0];
-                    output[1] += sample[1];
-                    peak = peak.max(sample[0].abs()).max(sample[1].abs());
-                }
-            }
-            if parts == 2 {
-                let sounding = self
-                    .voices
-                    .iter()
-                    .any(|voice| voice.active && voice.part == 1)
-                    || part_buffers[1][..count]
-                        .iter()
-                        .flatten()
-                        .any(|sample| sample.abs() > 1e-5);
-                let hang = self.silent_hangover(self.parts[1].controls.fx.enabled()[3]);
-                self.upper_quiet_frames = if sounding {
-                    Some(0)
-                } else {
-                    self.upper_quiet_frames
-                        .map(|quiet| quiet.saturating_add(count))
-                        .filter(|&quiet| quiet <= hang)
-                };
-            }
-            cursor += count;
-            self.transport_frame += count as f64;
-        }
-        if !self.sequence.needs_service(self.playing)
-            && !self.voices.iter().any(|voice| voice.active)
-            && peak <= 1e-5
-        {
-            self.quiet_frames = self.quiet_frames.saturating_add(output.len());
-        } else {
-            self.quiet_frames = 0;
-        }
-        self.peak_db = if peak > 1e-9 {
-            20.0 * peak.log10()
-        } else {
-            SILENT_DB
-        };
+    fn render_with_helpers(
+        &mut self,
+        output: &mut [[f32; 2]],
+        _: Option<&[[f32; 2]]>,
+        helpers: &dyn crate::Helpers,
+    ) {
+        self.render_spans(output, Some(helpers));
     }
 
     fn reset(&mut self) {

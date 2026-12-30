@@ -3,7 +3,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
-use crate::devices_editor::{builtin_kind, registered_slug, stage_values, surface_parameters};
+use crate::devices_editor::{
+    RackChild, builtin_kind, registered_slug, stage_values, surface_parameters,
+};
 use crate::midi_monitor::PageParameter;
 use ndms_session::{AutomationTarget, DeviceId, DeviceKind};
 use serde::{Deserialize, Serialize};
@@ -33,16 +35,34 @@ pub(super) struct Layout {
 #[derive(PartialEq)]
 pub(super) struct Focus {
     device: DeviceId,
+    child: Option<RackChild>,
     key: String,
 }
 
 impl Focus {
     fn of(session: &ProjectSession, knobs: &[DeviceKnob]) -> Option<Self> {
-        let device = knobs.first()?.device()?;
+        let knob = knobs.first()?;
+        let device = knob.device()?;
+        let (child, key) = match knob {
+            DeviceKnob::Child { child, code, .. } => (Some(*child), type_key(child.stage, *code)),
+            DeviceKnob::Hosted { address, .. } => {
+                (None, Some(format!("{PLUGIN}{}", address.device.plugin)))
+            }
+            _ => (None, device_key(session, device)),
+        };
         Some(Self {
             device,
-            key: device_key(session, device).unwrap_or_default(),
+            child,
+            key: key.unwrap_or_default(),
         })
+    }
+
+    fn holds(&self, knob: &DeviceKnob) -> bool {
+        let child = match knob {
+            DeviceKnob::Child { child, .. } => Some(*child),
+            _ => None,
+        };
+        knob.device() == Some(self.device) && child == self.child
     }
 }
 
@@ -322,7 +342,8 @@ impl Controller {
 
     fn focused_pages(&self, knobs: &[DeviceKnob]) -> Option<&Vec<Page>> {
         let focus = self.page_focus.as_ref()?;
-        (knobs.first()?.device()? == focus.device).then(|| self.pages.layout.get(&focus.key))?
+        let same = focus.holds(knobs.first()?);
+        same.then(|| self.pages.layout.get(&focus.key))?
     }
 
     /// The page under the knobs, for a device that may have moved since the last poll.
@@ -381,9 +402,8 @@ pub(super) fn resolve<'a>(
     knobs: &'a [DeviceKnob],
     remote: Option<&RemotePages>,
 ) -> Cow<'a, [DeviceKnob]> {
-    let focused = knobs.first().and_then(DeviceKnob::device);
     let pages = focus
-        .filter(|focus| remote.is_none() && focused == Some(focus.device))
+        .filter(|focus| remote.is_none() && knobs.first().is_some_and(|knob| focus.holds(knob)))
         .and_then(|focus| Some((&focus.key, layout.get(&focus.key)?)));
     let Some((key, pages)) = pages else {
         return knob_page(page, knobs, remote);
@@ -685,7 +705,7 @@ mod tests {
         });
         let mut c = Controller::default();
         let opened = |c: &Controller| {
-            let request = editor::Request::new("Plug-in".into(), knobs.to_vec());
+            let request = editor::Request::new("Plug-in".into(), knobs.to_vec(), None);
             editor::Editor::open(&request, &session, &c.pages.layout).unwrap()
         };
         let mut edit = opened(&c);

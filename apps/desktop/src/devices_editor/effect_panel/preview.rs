@@ -8,6 +8,7 @@ use ndms_session::{
 };
 
 use super::Panel;
+use crate::devices_editor::RackChild;
 use crate::devices_editor::racks::builtin_rack;
 
 type Pending = Option<(Stamp, Vec<EffectTouch>)>;
@@ -95,6 +96,8 @@ pub(in crate::devices_editor) struct Audition {
     /// The track or the Master around a rack child, whose other tracks can key it.
     rack_track: Option<TrackId>,
     pub(in crate::devices_editor) target: Option<EffectTarget>,
+    /// The device in a chain that a controller's knobs can be on.
+    child: Option<RackChild>,
 }
 
 #[derive(Clone, Copy)]
@@ -110,7 +113,19 @@ impl Audition {
             lanes: Some(Lanes::Parameters(device)),
             rack_track: None,
             target: insert_id(session, device).map(EffectTarget::Insert),
+            child: None,
         }
+    }
+
+    pub(in crate::devices_editor) fn on_child(self, child: RackChild) -> Self {
+        Self {
+            child: Some(child),
+            ..self
+        }
+    }
+
+    pub(in crate::devices_editor) fn child(self) -> Option<RackChild> {
+        self.child
     }
 
     pub(in crate::devices_editor) fn rack_child(
@@ -219,6 +234,7 @@ impl Audition {
             lanes: None,
             rack_track: None,
             target: None,
+            child: None,
         }
     }
 

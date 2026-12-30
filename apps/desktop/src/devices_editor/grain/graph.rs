@@ -12,7 +12,7 @@ use super::{Card, Chain, ControlValue, instrument_control, record_touch};
 use crate::{
     browser::{BrowserAudio, ClipSample},
     song::Waveform,
-    theme,
+    theme::role,
 };
 
 const HEIGHT: f32 = 104.0;
@@ -106,7 +106,15 @@ pub(super) fn show(
     response.widget_info(|| {
         egui::WidgetInfo::slider(response.enabled(), visual, "Grain read position")
     });
-    paint(ui, frame, plot, visual as f32, display, hover_drop);
+    let dragging = pointer_position.is_some() && !committed;
+    paint(
+        ui,
+        frame,
+        plot,
+        (visual as f32, dragging),
+        display,
+        hover_drop,
+    );
     instrument_control(ui, &response, card, chain, control.index);
     if pointer_position.is_some() {
         record_touch(ui, card, chain, control.index, Some((visual, committed)));
@@ -122,13 +130,21 @@ pub(super) fn show(
     (edit, drop)
 }
 
-fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, hover_drop: bool) {
+fn paint(
+    ui: &Ui,
+    frame: Rect,
+    plot: Rect,
+    (position, dragging): (f32, bool),
+    display: Display<'_>,
+    hover_drop: bool,
+) {
     let painter = ui.painter();
+    // GrainWaveViz.cs:26-187.
     painter.rect(
         frame,
         3,
-        theme::color(theme::WELL),
-        Stroke::new(1.0, theme::color(theme::LINE)),
+        role("BgSunken"),
+        Stroke::new(1.0, role("GraphBorder")),
         StrokeKind::Inside,
     );
     let painter = painter.with_clip_rect(frame);
@@ -143,14 +159,10 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
                 plot.y_range(),
             ),
             0,
-            theme::color(theme::SOLO).gamma_multiply(0.12),
+            role("VizInk").gamma_multiply_u8(0x20),
         );
     }
-    painter.hline(
-        plot.x_range(),
-        middle,
-        Stroke::new(1.0, theme::color(theme::GRID)),
-    );
+    painter.hline(plot.x_range(), middle, Stroke::new(1.0, role("GridBar")));
     if let Some(wave) = display
         .waveform
         .filter(|wave| wave.frames > 0 && wave.sample_rate > 0)
@@ -160,17 +172,13 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
         for tick in 1..divisions {
             let fraction = tick as f32 / divisions as f32;
             let grid_x = x_at(fraction);
-            painter.vline(
-                grid_x,
-                plot.y_range(),
-                Stroke::new(1.0, theme::color(theme::GRID)),
-            );
+            painter.vline(grid_x, plot.y_range(), Stroke::new(1.0, role("VizGrid")));
             painter.text(
                 egui::pos2(grid_x - 3.0, plot.bottom()),
                 Align2::RIGHT_BOTTOM,
                 format!("{:.2} s", length * f64::from(fraction)),
                 FontId::monospace(9.0),
-                theme::color(theme::MUTED),
+                role("TextAxis"),
             );
         }
         let [low, high] = wave.peaks(0, wave.frames);
@@ -178,6 +186,7 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
         let columns = ((plot.width() / 3.0) as usize)
             .clamp(1, 320)
             .min(wave.frames);
+        let ink = role("VizInk");
         for column in 0..columns {
             let [low, high] = wave.peaks(
                 column * wave.frames / columns,
@@ -187,14 +196,15 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
             painter.vline(
                 x,
                 middle - high / maximum * amplitude..=middle - low / maximum * amplitude,
-                Stroke::new(1.2, theme::color(theme::MUTED)),
+                Stroke::new(1.2, ink),
             );
         }
     }
     if display.band.is_some() {
+        let ink = role(if dragging { "AccentBright" } else { "Accent" });
         painter.extend(Shape::dashed_line(
             &[egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
-            Stroke::new(1.3, theme::color(theme::AMBER)),
+            Stroke::new(1.3, ink),
             3.0,
             3.0,
         ));
@@ -205,12 +215,9 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
         .filter(|&&head| (0.0..=1.0).contains(&head))
     {
         let x = x_at(head);
-        painter.vline(
-            x,
-            plot.y_range(),
-            Stroke::new(1.2, theme::color(theme::AMBER)),
-        );
+        painter.vline(x, plot.y_range(), Stroke::new(1.2, role("AccentBright")));
     }
+    let ink = role("TextSecondary");
     for grain in display.grains.chunks_exact(3) {
         let [position, pan, level] = [grain[0], grain[1], grain[2]];
         if ![position, pan, level].iter().all(|value| value.is_finite()) {
@@ -224,7 +231,7 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
         painter.circle_filled(
             point,
             1.2 + level * 2.2,
-            theme::color(theme::SOLO).gamma_multiply(0.35 + level * 0.55),
+            ink.gamma_multiply_u8([0x55, 0x99, 0xDD][((level * 3.0) as usize).min(2)]),
         );
     }
     painter.text(
@@ -232,13 +239,13 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
         Align2::LEFT_TOP,
         format!("{:.0} gr/s", display.rate),
         FontId::monospace(10.0),
-        theme::color(theme::MUTED),
+        role("TextAxis"),
     );
     if hover_drop {
         painter.rect_stroke(
             frame,
             3,
-            Stroke::new(2.0, theme::color(theme::AMBER)),
+            Stroke::new(2.0, role("AccentBright")),
             StrokeKind::Inside,
         );
     }

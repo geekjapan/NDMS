@@ -85,7 +85,7 @@ fn guide(output: &FullOutput) -> Option<f32> {
             points: [left, right],
             stroke,
         } = entry.shape
-            && stroke.color == AMBER
+            && stroke.color == role("AccentBright") // ArrangementView.cs:209
             && (stroke.width - 2.).abs() < 0.05
             && (right.x - left.x - HEADER).abs() < 1.
             && (left.y - right.y).abs() < 0.05

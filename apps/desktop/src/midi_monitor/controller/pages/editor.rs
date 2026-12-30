@@ -15,13 +15,15 @@ const MAX_PAGES: usize = 1024;
 pub(in crate::midi_monitor::controller) struct Request {
     name: String,
     knobs: Arc<[DeviceKnob]>,
+    type_key: Option<String>,
 }
 
 impl Request {
-    pub fn new(name: String, knobs: Vec<DeviceKnob>) -> Self {
+    pub fn new(name: String, knobs: Vec<DeviceKnob>, type_key: Option<String>) -> Self {
         Self {
             name,
             knobs: knobs.into(),
+            type_key,
         }
     }
 }
@@ -32,14 +34,18 @@ pub(crate) fn menu(
     label: &str,
     name: impl FnOnce() -> String,
     knobs: Vec<DeviceKnob>,
+    type_key: Option<String>,
 ) {
     if !ui
-        .add_enabled(!knobs.is_empty(), egui::Button::new(label))
+        .add_enabled(
+            !knobs.is_empty() || type_key.is_some(),
+            egui::Button::new(label),
+        )
         .clicked()
     {
         return;
     }
-    let request = Request::new(name(), knobs);
+    let request = Request::new(name(), knobs, type_key);
     ui.data_mut(|data| data.insert_temp(egui::Id::new(REQUEST), Some(request)));
     ui.ctx()
         .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
@@ -92,14 +98,23 @@ pub(in crate::midi_monitor::controller) struct Editor {
 
 impl Editor {
     pub fn open(request: &Request, session: &ProjectSession, layout: &Layout) -> Option<Self> {
-        let key = Focus::of(session, &request.knobs)?.key;
+        let key = Focus::of(session, &request.knobs)
+            .map(|focus| focus.key)
+            .or_else(|| request.type_key.clone())?;
         let params: Vec<_> = request
             .knobs
             .iter()
             .filter_map(DeviceKnob::parameter)
             .map(|(index, name)| (index, name.to_owned()))
             .collect();
-        let pages = layout.pages(&key, &params);
+        let mut pages = layout.pages(&key, &params);
+        // DevicePageEditor.cs:48: start with one empty page when the plug-in is not yet loaded.
+        if pages.is_empty() {
+            pages.push(Page {
+                name: None,
+                params: Vec::new(),
+            });
+        }
         Some(Self {
             generation: session.stamp().generation,
             device: request.name.clone(),
@@ -232,7 +247,8 @@ impl Editor {
 }
 
 impl Controller {
-    /// Shows the editor that a device card asked for, over the main window.
+    /// Shows the editor that a device card asked for, as a dialog of the main window
+    /// (MainWindow.Controllers.cs:80).
     pub(in crate::midi_monitor) fn show_page_editor(
         &mut self,
         ctx: &Context,
@@ -260,46 +276,45 @@ impl Controller {
         {
             return;
         }
-        let mut open = true;
         let mut save = None;
         let mut cancel = false;
         let title = format!("{} · {}", language.text("Controller pages"), editor.device);
-        egui::Window::new(title)
-            .id(egui::Id::new("controller-pages"))
-            .open(&mut open)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(secondary(language.text(
-                    "Pages apply to every device of this type, in every project.",
-                )));
-                if self.pages.blocked {
-                    let blocked =
-                        "The pages in this project could not be read, so they cannot be changed.";
-                    ui.label(secondary(language.text(blocked)).color(WARNING));
-                }
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| editor.list(ui, language));
-                    ui.add_space(16.0);
-                    egui::Grid::new("controller-page-knobs")
-                        .num_columns(2)
-                        .show(ui, |ui| editor.knobs(ui, language));
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let change = |ui: &mut Ui, label, enabled| {
-                        let button = egui::Button::new(language.text(label));
-                        ui.add_enabled(enabled && !self.pages.blocked, button)
-                            .clicked()
-                    };
-                    if change(ui, "Reset pages", editor.edited) {
-                        save = Some(false);
-                    }
-                    if change(ui, "Save", true) {
-                        save = Some(true);
-                    }
-                    cancel = ui.button(language.text("Cancel")).clicked();
-                });
+        let dialog = egui::Modal::new(egui::Id::new("controller-pages")).show(ctx, |ui| {
+            ui.heading(&title);
+            ui.label(secondary(language.text(
+                "Pages apply to every device of this type, in every project.",
+            )));
+            if self.pages.blocked {
+                let blocked =
+                    "The pages in this project could not be read, so they cannot be changed.";
+                ui.label(secondary(language.text(blocked)).color(crate::theme::role("Warning")));
+            }
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| editor.list(ui, language));
+                ui.add_space(16.0);
+                egui::Grid::new("controller-page-knobs")
+                    .num_columns(2)
+                    .show(ui, |ui| editor.knobs(ui, language));
             });
+            ui.separator();
+            ui.horizontal(|ui| {
+                let change = |ui: &mut Ui, label, enabled| {
+                    let button = egui::Button::new(language.text(label));
+                    ui.add_enabled(enabled && !self.pages.blocked, button)
+                        .clicked()
+                };
+                if change(ui, "Reset pages", editor.edited) {
+                    save = Some(false);
+                }
+                if change(ui, "Save", true) {
+                    save = Some(true);
+                }
+                cancel = ui.button(language.text("Cancel")).clicked();
+            });
+        });
+        dialog
+            .response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Window, true, &title));
         if let Some(save) = save {
             self.apply_page(if save {
                 editor.save()
@@ -310,7 +325,7 @@ impl Controller {
                 }
             });
             ctx.request_repaint();
-        } else if open && !cancel {
+        } else if !cancel {
             self.page_editor = Some(editor);
         }
     }

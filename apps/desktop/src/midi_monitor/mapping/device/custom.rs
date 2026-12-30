@@ -92,42 +92,61 @@ impl Path {
     ) -> Option<Vec<Parameter>> {
         let device = location(track, id, self.stage, self.rack);
         let controls = Review::controller_parameters(session, device)?;
-        if self.binding != controls.binding {
-            return None;
-        }
-        let control = controls
-            .parameters
-            .iter()
-            .find(|p| p.id == self.parameter)?;
-        Some(vec![Parameter {
-            id,
-            index: usize::from(control.slot),
-            name: control.name.clone(),
-            current: control.current,
-            min: 0.0,
-            max: 1.0,
-        }])
+        // Nota CustomDeviceBody.cs:46 binds MIDI Learn to the parameter slot so edits to the
+        // script keep working on the same slot.
+        Some(
+            controls
+                .parameters
+                .iter()
+                .map(|control| Parameter {
+                    id,
+                    index: usize::from(control.slot),
+                    name: control.name.clone(),
+                    current: control.current,
+                    min: 0.0,
+                    max: 1.0,
+                })
+                .collect(),
+        )
     }
 
     pub(super) fn command(
         self,
+        session: &ProjectSession,
+        track: TrackId,
         device: DeviceId,
-        parameter: usize,
+        slot: usize,
         normalized: f64,
     ) -> Option<Command> {
         let normalized = normalized as f32;
-        let Some(Place { outer, chain, slot }) = self.rack else {
+        let target = location(track, device, self.stage, self.rack);
+        let controls = Review::controller_parameters(session, target)?;
+        let control = (self.binding == controls.binding)
+            .then(|| controls.parameters.iter().find(|p| p.id == self.parameter))
+            .flatten()
+            .or_else(|| {
+                controls
+                    .parameters
+                    .iter()
+                    .find(|p| usize::from(p.slot) == slot)
+            })?;
+        let Some(Place {
+            outer,
+            chain,
+            slot: rack_slot,
+        }) = self.rack
+        else {
             return Some(Command::SetCustomDeviceParameter {
                 device,
-                parameter_id: self.parameter,
+                parameter_id: control.id,
                 normalized,
             });
         };
         let control = RackCustomParameter {
             outer_chain: outer,
             chain,
-            slot,
-            parameter: u8::try_from(parameter).ok()?,
+            slot: rack_slot,
+            parameter: control.slot,
         };
         Some(control.command(device, normalized))
     }

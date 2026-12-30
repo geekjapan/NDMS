@@ -158,10 +158,14 @@ impl Editor {
                         ));
                     }
                     Some(Err(error)) => {
-                        let text = egui::RichText::new("Waveform unavailable")
-                            .color(theme::color(theme::WARNING));
-                        ui.add(egui::Label::new(text).truncate())
-                            .on_hover_text(*error);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("Waveform unavailable")
+                                    .color(theme::role("Warning")),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(*error);
                     }
                     None => {
                         ui.small("Loading waveform…");

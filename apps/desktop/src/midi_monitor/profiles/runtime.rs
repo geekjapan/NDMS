@@ -8,6 +8,7 @@ use std::sync::Arc;
 use ndms_io::MidiIdentity;
 use ndms_session::{AutomationTarget, DeviceId, ProjectSession, TrackId};
 
+use crate::devices_editor::RackChild;
 use crate::midi_monitor::hosted;
 
 use super::high_resolution::{Address, Decoder, Value};
@@ -30,6 +31,10 @@ pub(in crate::midi_monitor) enum Target {
     },
     Macro {
         rack: DeviceId,
+        index: usize,
+    },
+    Child {
+        child: RackChild,
         index: usize,
     },
     Hosted(hosted::Address),
@@ -608,6 +613,7 @@ impl Runtime {
             Target::RackGain(..)
             | Target::Device { .. }
             | Target::Macro { .. }
+            | Target::Child { .. }
             | Target::Hosted(_) => return None,
             Target::Master => {
                 let held = edits
