@@ -848,7 +848,6 @@ fn f1992_session_double_click_opens_clip_detail_and_slot_edits_are_undoable() {
     all(windows, target_pointer_width = "64")
 ))]
 fn f0666_pattern_lights_only_the_playing_slot_at_its_loop_position() {
-    use std::time::{Duration, Instant};
     let mut app = Harness::new(Preferences::default());
     let document = ndms_project::ProjectDocument::new()
         .with_manifest(serde_json::json!({
@@ -879,42 +878,39 @@ fn f0666_pattern_lights_only_the_playing_slot_at_its_loop_position() {
             crate::studio::SessionSelection::Slot { track, scene },
         );
     };
-    app.app
-        .playback
-        .prepare_test_output(&app.context, session, Some(8.))
-        .unwrap();
-    let wait = |app: &mut Harness, active: bool| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let session = &mut app.app.workspace.as_mut().unwrap().session;
-            let p = &mut app.app.playback;
-            p.tick(
-                &app.context,
-                session,
-                &tempo,
-                128.,
-                Default::default(),
-                |_| {},
-            );
-            assert!(p.error.is_none(), "{:?}", p.error);
-            if p.studio_ready(session) && p.playing {
-                if !active {
-                    return 0;
-                }
-                if let Some(&beat) = p.remote_slot_positions(session).get(&track)
-                    && (300..450).contains(&beat)
-                    && p.beat > 9.2
-                {
-                    return beat;
+    let mut clock = crate::record::stepped::SteppedClock::connect(&mut app.app);
+    app.app.playback.seek_recording_test_clock(8.);
+    app.app.playback.play_recording_test_clock();
+    let wait =
+        |app: &mut Harness, clock: &mut crate::record::stepped::SteppedClock, active: bool| {
+            for _ in 0..800 {
+                app.app.playback.wait_for_prepared_graph();
+                clock.step();
+                let session = &mut app.app.workspace.as_mut().unwrap().session;
+                let p = &mut app.app.playback;
+                p.tick(
+                    &app.context,
+                    session,
+                    &tempo,
+                    128.,
+                    Default::default(),
+                    |_| {},
+                );
+                assert!(p.error.is_none(), "{:?}", p.error);
+                if p.studio_ready(session) && p.playing {
+                    if !active {
+                        return 0;
+                    }
+                    if let Some(&beat) = p.remote_slot_positions(session).get(&track)
+                        && (300..450).contains(&beat)
+                        && p.beat > 9.2
+                    {
+                        return beat;
+                    }
                 }
             }
-            assert!(
-                Instant::now() < deadline,
-                "Session launch did not reach the second step"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    };
+            panic!("Session launch did not reach the second step");
+        };
     select(&mut app, 1);
     let playing = |frame: &FullOutput| {
         let at = rect(frame, "C2 · Source beat 1.250")
@@ -923,7 +919,7 @@ fn f0666_pattern_lights_only_the_playing_slot_at_its_loop_position() {
         frame.shapes.iter().any(|s| matches!(&s.shape, eframe::egui::Shape::Rect(r)
             if r.stroke.color == crate::theme::AMBER && r.stroke.width == 1.5 && r.rect.contains(at)))
     };
-    wait(&mut app, false);
+    wait(&mut app, &mut clock, false);
     assert!(!playing(&app.frame(vec![])));
     app.app
         .playback
@@ -932,7 +928,7 @@ fn f0666_pattern_lights_only_the_playing_slot_at_its_loop_position() {
             crate::studio::StudioPlayback::LaunchSlot { track, scene: 1 },
         )
         .unwrap();
-    let beat = wait(&mut app, true);
+    let beat = wait(&mut app, &mut clock, true);
     assert!(playing(&app.frame(vec![])), "slot at {beat} millibeats");
     select(&mut app, 0);
     assert!(!playing(&app.frame(vec![])));
@@ -953,7 +949,7 @@ fn f0666_pattern_lights_only_the_playing_slot_at_its_loop_position() {
         );
         assert_eq!(row["sessionSlots"][1]["notes"], serde_json::json!([]));
         assert_eq!(row["midiClips"][0]["notes"], serde_json::json!([]));
-        wait(&mut app, true);
+        wait(&mut app, &mut clock, true);
         assert!(playing(&app.frame(vec![])));
     }
     let scale = rect(&app.frame(vec![]), "Scale").unwrap().center();
@@ -975,7 +971,7 @@ fn f0666_pattern_lights_only_the_playing_slot_at_its_loop_position() {
             app.app.playback.studio_ready(session),
             "changing the grid must not rebuild audio"
         );
-        wait(&mut app, true);
+        wait(&mut app, &mut clock, true);
         assert!(playing(&app.frame(vec![])));
     }
     app.app.playback.stop();

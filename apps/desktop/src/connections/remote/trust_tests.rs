@@ -764,25 +764,6 @@ fn f0772_the_connect_panel_shows_each_phones_link_screen_and_track() {
     target_os = "macos",
     all(windows, target_pointer_width = "64")
 ))]
-/// The peak of the last quarter of 8192 fresh frames at the master.
-fn loudest(fixture: &Fixture, app: &mut Desktop) -> f32 {
-    let session = &app.workspace.as_ref().unwrap().session;
-    let mut capture = app.playback.capture_test_master(session);
-    let mut frames = [[0.0; 2]; 8192];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while capture.available_frames() < frames.len() {
-        assert_eq!(capture.fault(), None);
-        assert!(std::time::Instant::now() < deadline, "no audio arrived");
-        fixture.frame(app, None);
-    }
-    capture.seal();
-    assert_eq!(capture.read(&mut frames), frames.len());
-    frames[6144..]
-        .iter()
-        .flatten()
-        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
-}
-
 /// The peak of the last quarter of 8192 fresh frames stepped synchronously at the master.
 fn loudest_stepped(
     fixture: &Fixture,
@@ -923,16 +904,10 @@ fn f0808_a_held_custom_device_knob_is_heard_before_its_release() {
     app.playback
         .apply_custom_action(session, Action::Approve { stamp, review })
         .unwrap();
-    app.playback
-        .prepare_test_output(&fixture.ctx, session, Some(4.0))
-        .unwrap();
-    for _ in 0..600 {
-        if app.playback.playing {
-            break;
-        }
-        app.playback.wait_for_prepared_graph();
-        fixture.frame(&mut app, None);
-    }
+    let mut clock = crate::record::stepped::SteppedClock::connect(&mut app);
+    app.playback.play_recording_test_clock();
+    clock.step();
+    fixture.frame(&mut app, None);
     assert!(app.playback.playing, "the silent output");
     app.remote.listen.port.clear();
     fixture.click(&mut app, REMOTE, "Start on this computer");
@@ -949,7 +924,7 @@ fn f0808_a_held_custom_device_knob_is_heard_before_its_release() {
         })
         .expect("Macros shows the device");
     assert_eq!(page["k"][0]["v"], 1.0);
-    let open = loudest(&fixture, &mut app);
+    let open = loudest_stepped(&fixture, &mut app, &mut clock);
     assert!(open > 1e-3, "{open}");
 
     let held = |app: &Desktop| {
@@ -959,7 +934,7 @@ fn f0808_a_held_custom_device_knob_is_heard_before_its_release() {
     phone.send(json!({"t":"mac","i":0,"v":0.9,"ph":1}));
     phone.send(json!({"t":"mac","i":0,"v":0.0,"ph":0}));
     fixture.until(&mut app, "the held move", |app| held(app) == Some(0.0));
-    let closed = loudest(&fixture, &mut app);
+    let closed = loudest_stepped(&fixture, &mut app, &mut clock);
     assert!(closed < open * 0.2, "{open} -> {closed}");
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.stamp(), stamp);
