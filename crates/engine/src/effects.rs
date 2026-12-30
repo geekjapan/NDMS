@@ -587,6 +587,19 @@ impl Effects {
         self.leaf_effect(id)?.utility_gain_match()
     }
 
+    pub(crate) fn commit_auto_shift_learn(
+        &mut self,
+        id: EffectId,
+    ) -> Option<ndms_effects::AutoShiftKey> {
+        let Insert::Leaf(effect) = id
+            .slot
+            .and_then(|slot| self.strip_mut(id.node)?.get_mut(slot)?.as_mut())?
+        else {
+            return None;
+        };
+        effect.commit_auto_shift_learn()
+    }
+
     pub(crate) fn run_builtin_action(
         &mut self,
         id: EffectId,

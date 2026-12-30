@@ -5652,6 +5652,7 @@ impl Desktop {
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);
         self.tick_strata(ctx);
+        self.tick_auto_shift(ctx);
         self.tick_card_job(ctx);
         if let Some(workspace) = &self.workspace
             && (workspace.session.is_dirty() || self.scripts.unsaved_drafts())
