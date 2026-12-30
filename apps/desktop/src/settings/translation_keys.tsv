@@ -313,14 +313,14 @@ palette.devices.analog_synth	Analog synth
 palette.devices.arp_synth	Arp synth
 palette.devices.fm_synth	FM synth
 palette.devices.granular_synth	Granular synth
-palette.devices.vector_morph_synth	Vector morph synth
+palette.devices.vector_morph_synth	Vector-morph synth
 palette.devices.drum_machine	Drum machine
 palette.devices.mono_synth	Mono synth
 palette.devices.poly_synth	Poly synth
 palette.devices.paraphonic_synth	Paraphonic synth
 palette.devices.morphing_poly	Morphing poly
 palette.devices.hardware_synth	Hardware synth
-palette.devices.custom_instrument	Custom instrument
+palette.devices.custom_instrument	Your own instrument
 palette.devices.electric_piano	Electric piano
 palette.devices.multisample	Multisample
 palette.devices.built_in	Built-in
@@ -332,20 +332,20 @@ palette.devices.hybrid_reverb	Hybrid reverb
 palette.devices.gain	Gain
 palette.devices.gate	Gate
 palette.devices.amplifier	Amplifier
-palette.devices.envelope_lfo	Envelope + LFO
+palette.devices.envelope_lfo	Envelope / LFO
 palette.devices.vintage_saturator	Vintage saturator
 palette.devices.saturator	Saturator
-palette.devices.auto_pan	Auto pan
+palette.devices.auto_pan	Auto-pan
 palette.devices.flanger	Flanger
 palette.devices.phaser	Phaser
 palette.devices.chorus	Chorus
-palette.devices.color	Color
-palette.devices.custom	Custom effect
+palette.devices.color	Pitch quantizer
+palette.devices.custom	Your own effect
 palette.devices.vocoder	Vocoder
-palette.devices.shifter	Shifter
-palette.devices.fusion	Fusion
+palette.devices.shifter	Pitch shifter
+palette.devices.fusion	Morphing and cross-synthesis
 palette.devices.pitch_correction	Pitch correction
-palette.devices.glitch_repeats	Glitch repeats
+palette.devices.glitch_repeats	Glitch & repeats
 palette.devices.bit_crusher	Bit crusher
 palette.devices.dynamic_eq	Dynamic EQ
 palette.devices.limiter	Limiter
@@ -357,7 +357,7 @@ palette.devices.force_note_length	Force note length
 palette.devices.velocity_shaping	Velocity shaping
 palette.devices.random_transpose	Random transpose
 palette.devices.chains_of_midi_effects	Chains of MIDI effects
-palette.devices.custom_midi	Custom MIDI
+palette.devices.custom_midi	Your own MIDI effect
 palette.modular.modulator	Modulator
 palette.modular.converter	Converter
 palette.modular.control	Control
