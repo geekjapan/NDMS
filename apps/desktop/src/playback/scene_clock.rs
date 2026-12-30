@@ -288,7 +288,10 @@ mod tests {
         assert_eq!(stage.saved(), (160.0, 7, 8));
         // The launched clip plays on through the new tempo map.
         let before = stage.heard().session_beat;
-        assert!((8.0..8.5).contains(&before), "{before}");
+        // The playhead keeps its sample, so beat 8 at 120 BPM is beat 32/3 at 160
+        // (EngineSessionScenes.cpp 371-380, Transport.h 47-59).
+        let boundary = 32.0 / 3.0;
+        assert!((boundary..boundary + 0.5).contains(&before), "{before}");
         stage.run("the clip half a beat later", |app| {
             let heard = app.playback.snapshot.unwrap();
             assert_eq!(heard.active_scene, Some(0));

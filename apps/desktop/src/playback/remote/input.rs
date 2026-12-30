@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ndms_engine::{LIVE_MIDI_CAPACITY, LiveMidiEvent};
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
@@ -17,6 +17,16 @@ pub(crate) const PHONE_NOTES: u64 = 0xa000_0000_0000_0000;
 pub(crate) struct Input {
     generation: u64,
     held: BTreeMap<(u64, TrackId, u8), (GraphStamp, usize)>,
+    /// Every key that a phone holds down, also where it does not sound.
+    keys: BTreeSet<(u64, TrackId, u8)>,
+}
+
+impl Input {
+    pub(in crate::playback) fn pitches(&self) -> u128 {
+        self.keys
+            .iter()
+            .fold(0, |mask, (_, _, pitch)| mask | (1 << pitch))
+    }
 }
 
 /// Release against the accepted press address even while an edit is preparing.
@@ -33,7 +43,19 @@ pub(super) fn route(
     }
     if input.generation != graph.generation {
         input.held.clear();
+        input.keys.clear();
         input.generation = graph.generation;
+    }
+    match event.action {
+        HostAction::NoteOn { track, pitch, .. }
+            if pitch < 128 && input.keys.len() < LIVE_MIDI_CAPACITY =>
+        {
+            input.keys.insert((event.connection, track, pitch));
+        }
+        HostAction::NoteOff { track, pitch } => {
+            input.keys.remove(&(event.connection, track, pitch));
+        }
+        _ => {}
     }
     let note_id = |pitch: u8| PHONE_NOTES | (event.connection << 7) | u64::from(pitch);
     let (track, channel, kind) = match event.action {

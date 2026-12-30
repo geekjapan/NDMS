@@ -223,9 +223,10 @@ impl Editor {
         workspace: &Workspace,
         playback: &mut Playback,
         settings: &mut crate::settings::Settings,
-        blocked: bool,
+        recording: Option<&mut crate::record::RecordingState>,
         actions: &mut Vec<Action>,
     ) {
+        let blocked = recording.is_none();
         let language = settings.preview().ui_language();
         let translation = settings.preview().translation();
         let preferences = &mut settings.current;
@@ -343,8 +344,18 @@ impl Editor {
                         for (bars, label) in
                             [(0, "Off"), (1, "1 bar"), (2, "2 bars"), (4, "4 bars")]
                         {
+                            let label = tr(label);
                             let bars_now = &mut preferences.count_in_bars;
-                            ui.selectable_value(bars_now, bars, tr(label));
+                            let response = ui.selectable_value(bars_now, bars, label);
+                            let selected = *bars_now == bars;
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::RadioButton,
+                                    response.enabled(),
+                                    selected,
+                                    label,
+                                )
+                            });
                         }
                     });
                     if let Some(edited) = crate::edit_grid::meter_accent_editor(ui, marker) {

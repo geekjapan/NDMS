@@ -517,6 +517,11 @@ impl<'a> Instrument<'a> {
             return Err("The selected instrument exceeds the Mosaic PCM frame limit");
         }
         let (program, sources) = self.program("published-samples");
+        let names: Vec<_> = sources
+            .iter()
+            .map(|&source| collection[source].name.as_str())
+            .collect();
+        let program = ndms_instruments::mosaic_program_with_named_roots(&program, &names);
         let assets = sources
             .into_iter()
             .map(|source| {

@@ -11,7 +11,11 @@ use ndms_racks::{
     links::LinkOwner,
 };
 
-use crate::{DeviceId, DeviceKind, ProjectSession, SessionError, Stamp, TrackId, edit::Candidate};
+use crate::{
+    DeviceId, DeviceKind, ProjectSession, SessionError, Stamp, TrackId,
+    device::{Location, bus_mut},
+    edit::Candidate,
+};
 
 pub(crate) mod cards;
 
@@ -103,11 +107,10 @@ impl Candidate<'_> {
                 "use the desktop to regroup hosted or Custom devices",
             ));
         }
-        let saved = match owner {
-            LinkOwner::Track(index) if scope == Scope::DeviceCards => {
-                cards::wrap(&mut self.manifest["tracks"][index], plan)?
-            }
-            _ => Value::Null,
+        let saved = if scope == Scope::DeviceCards {
+            cards::wrap(bus_mut(&mut self.manifest, owner), plan)?
+        } else {
+            Value::Null
         };
         self.document = Cow::Owned(grouping::group_with_budget(
             &self.document,
@@ -116,16 +119,16 @@ impl Candidate<'_> {
             plan,
             self.grouping_budget.as_mut(),
         )?);
+        if saved.as_object().is_some_and(|map| !map.is_empty()) {
+            let field = &mut bus_mut(&mut self.manifest, owner)[plan.family.field()];
+            let row = if instrument {
+                field
+            } else {
+                &mut field[plan.index]
+            };
+            row[cards::FIELD] = saved;
+        }
         if let LinkOwner::Track(track) = owner {
-            if saved.as_object().is_some_and(|map| !map.is_empty()) {
-                let field = &mut self.manifest["tracks"][track][plan.family.field()];
-                let row = if instrument {
-                    field
-                } else {
-                    &mut field[plan.index]
-                };
-                row[cards::FIELD] = saved;
-            }
             self.sync_track_sidecars()?;
             if instrument {
                 remap_rack_devices(self, track, DeviceKind::Instrument, &[None])?;
@@ -173,18 +176,14 @@ impl Candidate<'_> {
         &mut self,
         rack: DeviceId,
     ) -> Result<Ungrouped, SessionError> {
-        let pos = crate::device::position(self, rack)?;
-        let family = match pos.kind {
+        let location = Location::resolve(&self.ids, rack)?;
+        let family = match location.kind() {
             DeviceKind::Audio => Family::Effect,
             DeviceKind::Midi => Family::Midi,
             DeviceKind::Instrument => Family::Instrument,
         };
-        self.ungroup_rack(
-            Some(self.ids.0[pos.track].id),
-            family,
-            pos.index,
-            Scope::DeviceCards,
-        )
+        let track = location.track().ok().map(|pos| self.ids.0[pos.track].id);
+        self.ungroup_rack(track, family, location.index(), Scope::DeviceCards)
     }
 
     pub(crate) fn ungroup_rack(
@@ -253,14 +252,14 @@ impl Candidate<'_> {
             &rack,
         )?;
         self.document = Cow::Owned(document);
+        cards::restore(
+            bus_mut(&mut self.manifest, owner),
+            family,
+            index,
+            &result,
+            &saved,
+        );
         if let LinkOwner::Track(track) = owner {
-            cards::restore(
-                &mut self.manifest["tracks"][track],
-                family,
-                index,
-                &result,
-                &saved,
-            );
             self.sync_track_sidecars()?;
             if family == Family::Instrument {
                 remap_rack_devices(self, track, DeviceKind::Instrument, &[None])?;
@@ -311,10 +310,11 @@ impl Candidate<'_> {
     }
 
     fn rack_owner(&self, track: Option<TrackId>, scope: Scope) -> Result<LinkOwner, SessionError> {
-        let Some(track) = track else {
-            return Ok(LinkOwner::Master);
+        let track = match track {
+            None => return Ok(LinkOwner::Master),
+            Some(TrackId::MASTER) if scope == Scope::DeviceCards => return Ok(LinkOwner::Master),
+            Some(track) => self.track_index(track)?,
         };
-        let track = self.track_index(track)?;
         let frozen = &self.manifest["tracks"][track]["frozenState"];
         if scope == Scope::DeviceCards && !frozen.is_null() && frozen != "" {
             return Err(SessionError::InvalidEdit(
@@ -339,7 +339,7 @@ fn remap_rack_devices(
     )
 }
 
-fn bus(manifest: &Value, owner: LinkOwner) -> &Value {
+pub(crate) fn bus(manifest: &Value, owner: LinkOwner) -> &Value {
     match owner {
         LinkOwner::Master => &manifest["master"],
         LinkOwner::Track(track) => &manifest["tracks"][track],

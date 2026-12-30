@@ -266,7 +266,7 @@ impl Launches {
         // Scripted outputs run on the silent clock. Play would look for a real one again.
         app.playback.test_silent_route = true;
         app.finish_startup(
-            startup::Prepared::read(vec![], None),
+            startup::Prepared::read(vec![], None, None),
             Some(self.root.path().into()),
             &self.ctx,
         );

@@ -605,6 +605,7 @@ impl Renderer {
             .all(|(next, old)| match (next, old) {
                 (TrackSource::Instrument(next), TrackSource::Instrument(old)) => {
                     next.instrument.can_attach_hosted_from(&old.instrument)
+                        && next.chain.can_attach_custom_from(&old.chain)
                 }
                 _ => std::mem::discriminant(next) == std::mem::discriminant(old),
             })
@@ -789,16 +790,19 @@ impl Renderer {
         true
     }
 
-    /// Adopt the new Arrangement clock at the outgoing beat and carry compatible
+    /// Adopt the new Arrangement clock at the outgoing playhead and carry compatible
     /// Session launches across the change, including their sub-frame phase.
     pub fn continue_session_tempo_from(&mut self, previous: &mut Self) {
-        let position = self.strata_tempo_position(previous);
+        let beat = previous.session_beat();
+        let position = self.tempo_position(previous);
         self.seek_for_graph_install_with_phase(position);
         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi)
             && midi.continue_session_tempo(old, position)
         {
             self.arrangement_running = previous.arrangement_running;
+            let jump = self.session_beat() - beat;
             self.continue_session_wires_at_beat(previous, true, ReplacementVoices::Chase);
+            self.time_jump(jump);
         }
     }
 

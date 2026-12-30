@@ -205,7 +205,7 @@ impl RecordingState {
                 position_beats: if take.pending {
                     0.0
                 } else {
-                    (view.position_beats - plan.start_beat).max(0.0)
+                    take.position(view.position_beats)
                 },
             });
         }
@@ -385,6 +385,12 @@ impl Desktop {
             _ => unreachable!("stop handled above"),
         };
         self.recording.open = true;
+        if self.needs_a_chosen_input(track) {
+            self.recording.message =
+                Some("Select an audio input device in Recording first.".into());
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+            return;
+        }
         match self.authorize_slot(ctx, track, scene) {
             Ok(()) => {
                 self.recording.message = None;

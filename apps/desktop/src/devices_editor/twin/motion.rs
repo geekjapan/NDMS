@@ -2,7 +2,7 @@
 // Motion sampling and record-arm actions follow TwinInstrumentCard.cs at ea4778c2.
 
 use super::{Controls, Live};
-use crate::{mixer, theme};
+use crate::theme;
 use eframe::egui::{self, ComboBox, Id, Ui};
 use ndms_effects::ActionSender;
 use ndms_instruments::twin_authoring::{MotionLane, motion_target};
@@ -59,7 +59,17 @@ pub(super) fn show(
         .iter()
         .find(|p| p.kind == super::KIND)?
         .parameters;
-    let name = |i: usize| params.get(i).map_or("Unknown", |p| p.id);
+    // The card names its own side's controls by their short names (TwinInstrumentCard.cs:779-781).
+    let name = |i: usize| {
+        let name = ndms_instruments::parameter_name(super::KIND, i).unwrap_or("Unknown");
+        match (params.get(i), name.split_once(" · ")) {
+            (Some(p), Some((_, short))) if p.id.starts_with(side) => {
+                format!("{short} ({})", if side.ends_with("a.") { "A" } else { "B" })
+            }
+            (Some(p), Some((_, short))) if p.id.starts_with(&side[..3]) => short.into(),
+            _ => name.to_owned(),
+        }
+    };
     let mut commit = None;
     ui.horizontal_wrapped(|ui| {
         ui.label("Motion");
@@ -74,7 +84,7 @@ pub(super) fn show(
         ComboBox::from_id_salt("target")
             .width(144.)
             .truncate()
-            .selected_text(target.map_or("No target", name))
+            .selected_text(target.map_or_else(|| "No target".into(), name))
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut target, None, crate::settings::loc("No target"));
                 for id in [
@@ -84,14 +94,14 @@ pub(super) fn show(
                     "padz".into(),
                 ] {
                     let (index, _) = controls.parameter(&id);
-                    ui.selectable_value(&mut target, Some(index), id);
+                    ui.selectable_value(&mut target, Some(index), name(index));
                 }
-                for (index, p) in params
+                for (index, _) in params
                     .iter()
                     .enumerate()
                     .filter(|(i, p)| p.id.starts_with(side) && motion_target(*i))
                 {
-                    ui.selectable_value(&mut target, Some(index), p.id);
+                    ui.selectable_value(&mut target, Some(index), name(index));
                 }
             });
         if target != current.target {
@@ -149,23 +159,7 @@ pub(super) fn show(
     let mut sample = None;
     if let Some(index) = current.target.filter(|&i| motion_target(i)) {
         ui.horizontal_wrapped(|ui| {
-            let id = name(index);
-            let original = controls.params[index].value();
-            let (value, response, touch) =
-                mixer::number_response_with_touch(ui, original, 0.0..=1., 0.005, 3, id);
-            super::super::parameters::record_touch(ui, controls.card, chain, index, touch);
-            super::super::parameters::instrument_control(
-                ui,
-                &response,
-                controls.card,
-                chain,
-                index,
-            );
-            if let Some(value) = value {
-                controls.set(index, value);
-            }
-            let value = touch.map(|(v, _)| v).or(value).unwrap_or(original) as f32;
-            sample = Some(value);
+            sample = Some(controls.field(ui, index, &name(index)) as f32);
             if ui.button("Write step").clicked() {
                 commit = Some(Edit::MotionValue {
                     lane,

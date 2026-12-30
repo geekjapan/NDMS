@@ -622,6 +622,118 @@ fn f0317_headers_follow_side_and_open_group_chain_in_docked_track_view_only() {
     assert!(has_target(&ui.root));
 }
 
+fn placed(out: &FullOutput, label: &str) -> Option<Rect> {
+    let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+    nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some(label) && node.bounds().is_some())
+        .map(|(_, node)| {
+            let b = node.bounds().unwrap();
+            Rect::from_min_max(
+                pos2(b.x0 as f32, b.y0 as f32),
+                pos2(b.x1 as f32, b.y1 as f32),
+            )
+        })
+}
+
+#[test]
+fn f0317_returns_and_master_stay_under_the_scrolling_headers() {
+    // Modular shows the Arrangement's own column, footer included
+    // (ArrangementView.HeadersOnly.cs:6-10, 105-114 and ArrangementView.cs:479, 3332).
+    let mut ui = DesktopWindows::new();
+    let mut tracks: Vec<_> = (0..24)
+        .map(|i| serde_json::json!({"type":0,"name":format!("Audio {i}")}))
+        .collect();
+    tracks[0]["modulators"] = serde_json::json!([{"id":3,"kind":4}]);
+    tracks.extend((0..2).map(|i| {
+        serde_json::json!({"type":2,"name":format!("Return {i}"),"returnIndex":i,
+            "devices":[{"name":format!("Echo {i} Gain"),"builtinKind":4,"params":[-7.0,0.0]}]})
+    }));
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({"formatVersion":39,"bpm":120,"tracks":tracks}))
+        .unwrap();
+    ui.app.replace(doc, &ui.ctx);
+    let workspace = ui.app.workspace.as_mut().unwrap();
+    let first = workspace.session.track_id(0).unwrap();
+    workspace.arrangement.select(first);
+    let volume = |name: &str| format!("Arrangement volume {name}");
+    let footer = ["Return 0", "Return 1", "Master"];
+    ui.idle(ROOT);
+    let arrangement = footer.map(|name| placed(&ui.root, &volume(name)).expect(name));
+    ui.app.view = View::Modular;
+    ui.idle(ROOT);
+    ui.click(ROOT, "Track diagram");
+    ui.idle(ROOT);
+
+    let rows = footer.map(|name| placed(&ui.root, &volume(name)).expect(name));
+    for (row, own) in rows.iter().zip(arrangement) {
+        assert_eq!(
+            row.size(),
+            own.size(),
+            "the same card as in the Arrangement"
+        );
+    }
+    assert!(rows[0].bottom() < rows[1].top() && rows[1].bottom() < rows[2].top());
+    let tracks = center(&ui.root, "Audio 1");
+    assert!(placed(&ui.root, &volume("Audio 23")).is_none());
+    for name in ["Audio 1", "Return 0", "Master"] {
+        let meter = format!("Reset Arrangement {name} meter peak hold");
+        assert!(placed(&ui.root, &meter).is_some(), "{meter}");
+    }
+
+    for _ in 0..40 {
+        ui.frame(raw(
+            ROOT,
+            true,
+            vec![
+                Event::PointerMoved(tracks),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -120.),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ));
+    }
+    ui.idle(ROOT);
+    let last = placed(&ui.root, &volume("Audio 23")).expect("the tracks scroll");
+    assert!(last.bottom() < rows[0].top());
+    assert_eq!(
+        footer.map(|name| placed(&ui.root, &volume(name)).unwrap()),
+        rows
+    );
+
+    // A CV cable reaches a Return's parameters (HeadersOnly.cs:105-114).
+    let from = center(&ui.root, "Macro 3 · CV out");
+    let to = center(&ui.root, "Return 1");
+    drag(&mut ui, from, to);
+    control(&ui.root, "Echo 1 Gain");
+    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+    let manifest = |ui: &DesktopWindows| {
+        let session = &ui.app.workspace.as_ref().unwrap().session;
+        session.document().manifest().clone()
+    };
+    assert_eq!(manifest(&ui)["tracks"][0]["cvLinks"][0]["targetTrack"], 25);
+
+    let nodes = &ui
+        .root
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes;
+    let name = nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Master"))
+        .filter_map(|(_, node)| node.bounds())
+        .map(|b| pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.))
+        .find(|at| at.x < rows[2].right() && at.y > rows[1].bottom())
+        .expect("Master's name");
+    drag(&mut ui, name, name);
+    let arrangement = &ui.app.workspace.as_ref().unwrap().arrangement;
+    assert!(arrangement.master_selected);
+}
+
 #[test]
 fn f0317_header_mute_stays_on_the_clicked_track_across_undo_and_redo() {
     let mut ui = track_diagram();

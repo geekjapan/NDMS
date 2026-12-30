@@ -1563,3 +1563,69 @@ fn f2344_searches_nota_titles_and_keeps_existing_get_field_paths() {
         source
     );
 }
+
+// F2344-6, F2344-8, F2344-9, F2344-11: Run button, separate patch window with grouped browser,
+// selecting a wire and deleting it with Delete, and red borders on every broken box.
+#[test]
+fn f2344_patch_window_wire_delete_run_button_and_multi_box_errors() {
+    let mut app = Headless::new();
+    let two_errors = json!({
+        "format": "nota.patch", "formatVersion": 1, "kind": "tool",
+        "meta": {"name": "Broken"},
+        "blocks": [
+            {"id": "run", "type": "event.run", "params": {}},
+            {"id": "a", "type": "op.set_tempo", "params": {}},
+            {"id": "b", "type": "op.rename_track", "params": {}}
+        ],
+        "wires": [
+            {"from": "run.fired", "to": "a.run"},
+            {"from": "a.done", "to": "b.run"}
+        ],
+        "layout": {"run": [0, 0], "a": [220, 0], "b": [440, 0]}
+    })
+    .to_string();
+    app.click("New tool patch");
+    {
+        let draft = app.panel.draft.as_mut().unwrap();
+        draft.asset.name = "Broken".into();
+        draft.asset.source = two_errors;
+        draft.patch_graph.source_changed();
+    }
+    app.frame(vec![]);
+
+    // F2344-11: both broken boxes ("a" and "b") are recorded in block_errors.
+    let draft = app.panel.draft.as_ref().unwrap();
+    assert!(draft.patch_graph.block_errors.contains_key("a"));
+    assert!(draft.patch_graph.block_errors.contains_key("b"));
+    assert!(!draft.patch_graph.block_errors.contains_key("run"));
+    // F2344-6: Run button exists and is disabled when unapproved / broken.
+    assert!(app.control("Run").1.is_disabled());
+
+    // F2344-9: selecting a wire and pressing Delete removes only that wire, and Undo restores it.
+    let draft = app.panel.draft.as_mut().unwrap();
+    draft.patch_graph.selected_wire = Some(("a".into(), "done".into(), "b".into(), "run".into()));
+    assert!(
+        draft
+            .patch_graph
+            .remove_selected(&mut draft.asset.source, &draft.asset.name)
+    );
+    assert_eq!(app.patch()["wires"].as_array().unwrap().len(), 1);
+    app.click("Undo patch edit");
+    assert_eq!(app.patch()["wires"].as_array().unwrap().len(), 2);
+
+    // F2344-8: opening the separate patch window shows the grouped foldable browser and adds blocks on click.
+    app.click("Open patch window");
+    assert!(app.panel.draft.as_ref().unwrap().patch_graph.window_open);
+    app.frame(vec![]);
+    assert!(app.sees("▾ Events ("));
+    app.click("▾ Events (14)");
+    assert!(app.sees("▸ Events (14)"));
+    assert!(app.sees("▾ Logic ("));
+    assert!(app.sees("▾ Values ("));
+    let before_blocks = app.patch()["blocks"].as_array().unwrap().len();
+    app.click("Yes or no");
+    assert_eq!(
+        app.patch()["blocks"].as_array().unwrap().len(),
+        before_blocks + 1
+    );
+}

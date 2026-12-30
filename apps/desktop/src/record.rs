@@ -3,8 +3,10 @@
 mod arming;
 pub(crate) mod automation_loop;
 mod capture;
+mod default_input;
 mod history;
 pub(crate) mod input_setup;
+pub(crate) mod live_audio;
 pub(crate) mod live_midi;
 mod mcp;
 mod monitor;
@@ -38,7 +40,7 @@ use ndms_recording::{Recording, RecordingError};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
 use self::capture::{AudioSource, Capture, CaptureReport, Settings};
-use self::input_setup::{InputLayout, device_picker, devices, physical_label};
+use self::input_setup::{InputLayout, physical_label};
 use crate::playback::{AsioInput, GraphReadiness, Playback};
 use crate::settings::input_setup::InputSetup;
 use crate::settings::{Language, Preferences, Settings as AppSettings, Shortcut};
@@ -48,9 +50,23 @@ use crate::{Action, Desktop, Workspace, files};
 #[cfg(test)]
 mod arrangement_tests;
 #[cfg(test)]
+mod count_in_tempo_tests;
+#[cfg(test)]
+mod live_tempo_tests;
+#[cfg(test)]
 mod loop_mode_tests;
 #[cfg(test)]
+mod loop_tempo_tests;
+#[cfg(test)]
+mod punch_tempo_tests;
+#[cfg(test)]
 mod retry_shortcut_tests;
+#[cfg(test)]
+mod slot_tempo_tests;
+#[cfg(test)]
+mod tapped_tempo_tests;
+#[cfg(test)]
+pub(crate) mod tempo_follow_tests;
 #[cfg(test)]
 mod transport_tests;
 
@@ -61,11 +77,13 @@ pub(crate) struct RecordingState {
     open: bool,
     devices: Option<Vec<AudioDeviceInfo>>,
     pending_input: Option<String>,
+    default_input: default_input::DefaultInput,
     settings: Settings,
     monitor: monitor::Monitoring,
     phase: Phase,
     loop_preview: live_midi::LoopPreview,
     pending_arms: Option<arming::PendingArms>,
+    tapped_tempo: Option<tempo::TappedTempo>,
     message: Option<String>,
     recovery_root: Option<PathBuf>,
     active_slot: Option<slot::Active>,
@@ -219,6 +237,7 @@ pub(crate) enum RecordingAction {
 
 impl RecordingState {
     pub(crate) fn sync_asio_input(&mut self, active: Option<AsioInput<'_>>) {
+        self.default_input.keep_running_driver(active);
         if self.settings.audio_device.as_deref().is_some_and(|id| {
             id.starts_with("asio:") && active.is_none_or(|active| active.config.device_id != id)
         }) {
@@ -243,6 +262,14 @@ impl RecordingState {
             recovery_root: root.map(|root| root.join(crate::settings::storage::RECORDINGS)),
             ..Self::default()
         }
+    }
+
+    /// An armed gamepad input starts a MIDI take without a hardware port.
+    #[cfg(test)]
+    pub(crate) fn with_test_gamepad(root: &Path) -> Self {
+        let mut state = Self::with_recovery_root(Some(root));
+        state.settings.gamepad = true;
+        state
     }
 
     pub(crate) fn reveal(&mut self) {
@@ -295,13 +322,12 @@ impl RecordingState {
 
     fn input_settings(&self, preferences: &Preferences) -> Settings {
         Settings {
+            audio_device: self.audio_device().map(str::to_owned),
             input_port: self.monitor.port(),
             // Headless recording tests can feed synthetic notes without a platform gamepad driver.
             gamepad: preferences.gamepad_input_enabled() || (cfg!(test) && self.settings.gamepad),
             disabled_inputs: self
-                .settings
-                .audio_device
-                .as_deref()
+                .audio_device()
                 .and_then(|device| preferences.audio_input_setups.get(InputSetup::key(device)))
                 .map(|setup| setup.disabled.clone())
                 .unwrap_or_default(),
@@ -362,6 +388,26 @@ impl RecordingState {
     #[cfg(test)]
     pub(crate) fn set_test_count_in(&mut self, bars: u8) {
         self.settings.count_in_bars = bars;
+    }
+
+    pub(crate) fn show_count_in(&mut self, ui: &mut Ui, language: Language) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(language.text("Count-in"));
+            for (bars, label) in [(0, "Off"), (1, "1 bar"), (2, "2 bars"), (4, "4 bars")] {
+                let label = language.text(label);
+                let bars_now = &mut self.settings.count_in_bars;
+                let response = ui.selectable_value(bars_now, bars, label);
+                let selected = *bars_now == bars;
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::RadioButton,
+                        response.enabled(),
+                        selected,
+                        label,
+                    )
+                });
+            }
+        });
     }
 
     #[cfg(test)]
@@ -636,7 +682,7 @@ impl RecordingState {
         };
         let row = &tracks[index];
         if row["type"] != 1
-            && self.settings.audio_device.is_none()
+            && !self.may_have_input()
             && (row["recordInput"].is_null() || row["recordInput"] == 0)
         {
             return RecordTarget::Automation;
@@ -666,6 +712,7 @@ impl Desktop {
     }
 
     pub(crate) fn recording_action(&mut self, action: RecordingAction, ctx: &Context) {
+        self.find_default_input_for(&action);
         let action = match action {
             RecordingAction::Toggle => {
                 if self.tempo_recording.transport_armed {
@@ -886,6 +933,10 @@ impl Desktop {
             self.scripts.pause_listeners(&workspace.session);
         }
         let receive = if hardware {
+            if self.recording.default_input_unknown() {
+                self.recording
+                    .find_default_input(self.playback.asio_input());
+            }
             self.request_recording_permission(ctx)?
         } else if self.playback.listener_restore_pending() {
             // No input permission is required. Wait only for the original playback clock.
@@ -1101,11 +1152,33 @@ impl Desktop {
         Ok(())
     }
 
+    /// Read the Session events that no take needs. A take without a Session pass still learns
+    /// from them where a new tempo started to play.
+    pub(crate) fn drain_session_events(&mut self) {
+        if self.recording.session_capture() || self.recording.awaits_tempo() {
+            return;
+        }
+        while let Some(event) = self.playback.recording_session_event() {
+            self.playback.accept_scene_snapshot_event(event);
+        }
+    }
+
     fn poll_session_capture(&mut self) {
+        if self.recording.slot_take_in_progress() {
+            self.poll_slot_tempo();
+            return;
+        }
         let Phase::Capturing(capture) = &mut self.recording.phase else {
             return;
         };
         let Some(request) = capture.session_request() else {
+            if capture.awaits_tempo() && capture.follows_graph() {
+                while let Some(event) = self.playback.recording_session_event() {
+                    self.playback.accept_scene_snapshot_event(event);
+                    capture.session_event(event);
+                }
+                capture.session_loss(self.playback.recording_session_loss());
+            }
             return;
         };
         for _ in 0..1024 {
@@ -1115,7 +1188,10 @@ impl Desktop {
             capture.session_event(event);
         }
         let loss = self.playback.recording_session_loss();
-        match self.playback.recording_session_clock(request) {
+        match self
+            .playback
+            .recording_session_clock(request, capture.tempo_graphs())
+        {
             Some((rate, Some(frame))) => capture.session_position(Some((rate, frame)), loss),
             Some((_, None)) => {}
             None => capture.session_position(None, loss),
@@ -1138,6 +1214,7 @@ impl Desktop {
         });
         self.update_loop_preview(ctx);
         self.commit_recording_arms(ctx, None);
+        self.commit_tapped_tempo(ctx);
         self.finish_mcp_stops();
     }
 
@@ -1210,6 +1287,7 @@ impl Desktop {
             }
         }
         self.poll_session_capture();
+        self.poll_take_tempo();
         self.poll_slot_recording();
         let awaiting_slot_retry = self.recording.awaiting_slot_retry();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
@@ -1296,6 +1374,20 @@ impl Desktop {
                 retry.defers_restart(std::time::Instant::now(), || {
                     self.playback.arrangement_callback_playing()
                 })
+            })
+        {
+            ctx.request_repaint_after(Duration::from_millis(12));
+            return;
+        }
+        // A tempo set just before the retry still has to reach the output.
+        if matches!(self.recording.phase, Phase::Finishing(..))
+            && self
+                .recording
+                .retry
+                .as_ref()
+                .is_some_and(|retry| !retry.cancelled())
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                self.playback.graph_readiness(&workspace.session) == GraphReadiness::Preparing
             })
         {
             ctx.request_repaint_after(Duration::from_millis(12));
@@ -1694,10 +1786,7 @@ impl RecordingState {
         let playing = playback.playing;
         let gamepad = preferences.gamepad_input_enabled();
         let language = preferences.ui_language();
-        ui.horizontal(|ui| {
-            ui.label("Count-in bars");
-            ui.add(egui::DragValue::new(&mut self.settings.count_in_bars).range(0..=4));
-        });
+        self.show_count_in(ui, language);
         ui.checkbox(&mut self.settings.session_slots, "Record Session launches");
         if self.settings.session_slots {
             ui.label(secondary(
@@ -1728,7 +1817,7 @@ impl RecordingState {
                 loc("Allow physical inputs and one internal bus in the same take, with more than one destination. By default, the first armed audio track chooses the input mode."),
             );
         let available = self.input_layout(asio, preferences);
-        let has_input_device = available.is_some();
+        let has_input_device = available.is_some() || self.default_input_unknown();
 
         let manifest = workspace.session.document().manifest();
         let selection = capture::AudioSelection::arrangement(
@@ -1882,7 +1971,7 @@ impl RecordingState {
                 "Arm an audio or MIDI track."
             })
         } else if physical_armed && !has_input_device {
-            Some("Select an audio input device.")
+            Some("No audio input was found. Connect one or select it in Recording.")
         } else if midi_armed
             && !cfg!(any(
                 target_os = "macos",
@@ -1931,26 +2020,18 @@ impl RecordingState {
         settings: &AppSettings,
         actions: &mut Vec<Action>,
     ) {
-        let inventory = self.devices.as_deref();
+        let listed = self.devices.is_some();
         let preferences = &settings.current;
         let language = preferences.ui_language();
         let tr = |label| language.text(label);
-        if inventory.is_none() {
+        if !listed {
             ui.label(secondary(loc(
                 "Refresh devices to list system inputs and MIDI sources.",
             )));
         }
         ui.horizontal_wrapped(|ui| {
-            let mut devices = devices(inventory, asio);
-            device_picker(
-                ui,
-                devices.clone(),
-                &mut self.settings.audio_device,
-                language,
-            );
-            if let Some(device) =
-                devices.find(|device| Some(device.id) == self.settings.audio_device.as_deref())
-            {
+            self.show_device_picker(ui, asio, language);
+            if let Some(device) = self.selected_device(asio) {
                 let layout = device.layout;
                 if layout.active.is_some() {
                     let channels = (0..layout.channels)

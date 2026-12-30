@@ -199,6 +199,41 @@ fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>, midi: bool) {
             }
         }
     });
+    let route = if let Some(track) = panel.owner() {
+        Some((
+            track,
+            crate::devices_editor::sidechain::Route::track(panel.card.value),
+        ))
+    } else if let Some((owner, nested)) = panel.nested_sidechain() {
+        nested
+            .route(panel.session, owner)
+            .map(|route| (owner, route))
+    } else {
+        None
+    };
+    if let Some((owner, route)) = route {
+        ui.add_enabled_ui(midi, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label(loc("Source"));
+                if let Some(change) = crate::devices_editor::sidechain::picker(
+                    ui,
+                    panel.session,
+                    owner,
+                    route,
+                    (label.id, "None"),
+                    false,
+                    false,
+                ) {
+                    panel
+                        .commands
+                        .push(ndms_session::Command::SetDeviceSidechain {
+                            device: panel.card.id,
+                            source: change.source,
+                        });
+                }
+            });
+        });
+    }
     panel.dials(
         ui,
         &[

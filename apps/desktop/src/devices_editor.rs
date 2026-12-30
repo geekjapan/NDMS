@@ -26,7 +26,7 @@ mod effect_panel;
 use effect_panel::preview::Audition;
 pub(crate) use effect_panel::{
     Request as EffectRequest,
-    preview::{insert_id, lane_target, node_id, rack_macros},
+    preview::{audition, insert_id, lane_target, node_id, rack_macros},
     take_effect_previews,
 };
 mod envelope;
@@ -38,7 +38,7 @@ mod flux;
 mod grain;
 mod master;
 mod parameters;
-pub(crate) use parameters::{automation_parameters, instrument_level_name};
+pub(crate) use parameters::{automation_parameters, graph_entry, instrument_level_name};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use parameters::{
     learnable_effect_parameters, learnable_parameters, surface_parameters,
@@ -49,7 +49,7 @@ mod midi_panel;
 mod mosaic;
 pub(crate) use mosaic::{
     FileImport as MosaicFileImport, open as open_sample, show_mapping as show_mosaic_mapping,
-    take_audition as take_mosaic_audition,
+    take_audition as take_mosaic_audition, take_pack_install as take_mosaic_pack_install,
 };
 mod operator;
 mod pendulum;
@@ -84,7 +84,7 @@ mod window;
 mod xl;
 use compare::Compare;
 pub(crate) use compare::CompareEdit;
-use parameters::{AutomationEditor, parameter_groups, parameters};
+use parameters::{AutomationEditor, parameter_groups, parameters, patch};
 use racks::{RackInspector, rack_kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +245,30 @@ pub(crate) struct DeviceEditor {
     plugins: plugins::PluginInspector,
 }
 
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+impl DeviceEditor {
+    pub(crate) fn poll_lane_learn(
+        &mut self,
+        _ctx: &egui::Context,
+    ) -> Option<(crate::editor::LearnTarget, u32)> {
+        None
+    }
+
+    pub(crate) fn learn_lane(
+        &mut self,
+        _session: &ProjectSession,
+        _target: crate::editor::LearnTarget,
+    ) -> Result<(), &'static str> {
+        Err("This system has no plug-in editors.")
+    }
+}
+
 impl DeviceEditor {
     pub(crate) fn take_find_effect(&mut self) -> bool {
         std::mem::take(&mut self.find_effect)
@@ -381,6 +405,18 @@ impl DeviceEditor {
 
     pub(crate) fn has_plugin_editor(&self) -> bool {
         false
+    }
+
+    pub(crate) fn has_live_moves(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn undo_live_moves(&mut self) {}
+
+    pub(crate) fn follow_automation_recording(&mut self, _writing: bool) {}
+
+    pub(crate) fn take_recorded_moves(&mut self) -> Vec<Command> {
+        Vec::new()
     }
 
     pub(crate) fn begin_project_snapshot(
@@ -809,6 +845,22 @@ impl DeviceEditor {
         self.plugins.select_discovered_plugin(session, format, path);
     }
 
+    /// Asks for the approval of an Audio Unit that macOS lists.
+    pub(crate) fn select_registered_unit(
+        &mut self,
+        session: &ProjectSession,
+        unit: ndms_plugins::RegisteredUnit,
+    ) {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        self.plugins.select_registered_unit(session, unit);
+    }
+
     pub(crate) fn review_discovered_plugins(
         &mut self,
         ui: &mut egui::Ui,
@@ -1043,14 +1095,8 @@ impl DeviceEditor {
             return false;
         }
         track.is_some_and(|track| {
-            session.track_index(track).is_some_and(|index| {
-                xl::active(
-                    session,
-                    track,
-                    &session.document().manifest()["tracks"][index],
-                )
-                .is_some()
-            })
+            device_owner(session, track)
+                .is_some_and(|(node, _)| xl::active(session, track, node).is_some())
         })
     }
 
@@ -1065,8 +1111,18 @@ impl DeviceEditor {
     ) {
         self.aurora
             .retain(session.stamp(), selected_track, self.selected);
-        let Some((track, index)) =
-            selected_track.and_then(|track| session.track_index(track).map(|index| (track, index)))
+        if ui.is_enabled() {
+            let available = |device| {
+                session
+                    .song_midi_device(device)
+                    .is_some_and(|(_, stage, kind)| {
+                        stage == DeviceKind::Instrument && kind == aurora::KIND
+                    })
+            };
+            self.aurora.finish_imports(available, commands);
+        }
+        let Some((track, (node, name))) =
+            selected_track.and_then(|track| Some((track, device_owner(session, track)?)))
         else {
             self.track_selection(None);
             self.racks.cancel_confirmation();
@@ -1075,10 +1131,21 @@ impl DeviceEditor {
             return;
         };
         let tracks = array(&session.document().manifest()["tracks"]);
-        let node = &tracks[index];
+        // Nota shows the Master in the same view as a track (DeviceChainView.cs:112-117).
+        let master = track == TrackId::MASTER;
+        let drop_target = if master {
+            device_drop::Target::Master
+        } else {
+            device_drop::Target::track(track)
+        };
         self.track_selection(Some((session.stamp().generation, track)));
 
-        ui.add(egui::Label::new(theme::strong(track_name(node, index), 15.0)).truncate());
+        let title = if master {
+            "Master · Audio Effects".into()
+        } else {
+            name
+        };
+        ui.add(egui::Label::new(theme::strong(title, 15.0)).truncate());
         clipboard::show_notice(ui, session);
         ui.separator();
         ScrollArea::vertical()
@@ -1134,49 +1201,38 @@ impl DeviceEditor {
                                 ui,
                                 stage_label.rect,
                                 session,
-                                device_drop::Target::track(track),
+                                drop_target,
                                 Some(stage),
                                 None,
                             );
-                            if ui.is_enabled()
-                                && stage_label
-                                    .dnd_hover_payload::<crate::custom_devices::library::Drag>()
-                                    .is_some_and(|drag| drag.entry.stage() == stage)
-                            {
-                                ui.painter().rect_stroke(
-                                    stage_label.rect.expand(2.0),
-                                    2.0,
-                                    ui.visuals().selection.stroke,
-                                    egui::StrokeKind::Outside,
-                                );
-                                if let Some(drag) = stage_label
-                                    .dnd_release_payload::<crate::custom_devices::library::Drag>()
-                                {
-                                    match (*drag).clone().insert(session, track) {
-                                        Ok(command) => commands.push(command),
-                                        Err(error) => {
-                                            ui.label(RichText::new(error).color(WARNING));
-                                        }
-                                    }
-                                }
-                            }
                             let label = match stage {
                                 DeviceKind::Instrument => {
-                                    commands
-                                        .extend(self.choose_instrument(ui, session, track, index));
+                                    if let Some(index) = session.track_index(track) {
+                                        commands.extend(
+                                            self.choose_instrument(ui, session, track, index),
+                                        );
+                                    }
                                     return;
                                 }
                                 DeviceKind::Midi => "Add MIDI effect",
                                 DeviceKind::Audio => "Add audio effect",
                             };
-                            if let Some(builtin_kind) =
-                                device_picker(ui, label, available_devices(stage))
-                            {
-                                commands.push(Command::InsertDevice {
-                                    track,
-                                    kind: stage,
-                                    builtin_kind,
-                                    index: values.len(),
+                            let choices = available_devices(stage)
+                                .into_iter()
+                                .filter(|(kind, _)| !master || *kind != 28);
+                            if let Some(builtin_kind) = device_picker(ui, label, choices) {
+                                commands.push(if master {
+                                    Command::AppendMasterBuiltinEffect {
+                                        kind: builtin_kind,
+                                        preset: None,
+                                    }
+                                } else {
+                                    Command::InsertDevice {
+                                        track,
+                                        kind: stage,
+                                        builtin_kind,
+                                        index: values.len(),
+                                    }
                                 });
                             }
                         });
@@ -1188,7 +1244,7 @@ impl DeviceEditor {
                                 any(target_arch = "x86_64", target_arch = "aarch64")
                             )
                         ))]
-                        if stage == DeviceKind::Audio {
+                        if stage == DeviceKind::Audio && !master {
                             self.plugins.catalog(
                                 ui,
                                 session,
@@ -1207,14 +1263,7 @@ impl DeviceEditor {
                             }));
                             let mut rect = row.rect;
                             rect.max.x = ui.clip_rect().right();
-                            device_drop::drop_on(
-                                ui,
-                                rect,
-                                session,
-                                device_drop::Target::track(track),
-                                Some(stage),
-                                None,
-                            );
+                            device_drop::drop_on(ui, rect, session, drop_target, Some(stage), None);
                         }
 
                         let spacing = ui.spacing().item_spacing.y;
@@ -1247,7 +1296,7 @@ impl DeviceEditor {
                                         ui,
                                         rect,
                                         session,
-                                        device_drop::Target::track(track),
+                                        drop_target,
                                         Some(stage),
                                         None,
                                     );
@@ -1639,10 +1688,7 @@ impl DeviceEditor {
                                 if ui.add_enabled(slot.is_some(), Button::new(label)).clicked()
                                     && let Some(index) = slot
                                 {
-                                    commands.push(Command::MoveDevice {
-                                        device: card.id,
-                                        index,
-                                    });
+                                    commands.push(chain.move_card(card.id, index));
                                 }
                             }
                         }
@@ -1651,6 +1697,7 @@ impl DeviceEditor {
                         }
                     });
                 }
+                self.master_gain_match(ui, card, chain);
                 self.card_body(
                     ui,
                     card,
@@ -1838,6 +1885,9 @@ impl DeviceEditor {
             xl,
         }: CardLayout,
     ) {
+        if self.master_body(ui, card, chain) {
+            return;
+        }
         #[cfg(any(
             target_os = "macos",
             all(
@@ -1872,10 +1922,10 @@ impl DeviceEditor {
             return;
         }
         if let Some(rack_kind) = rack_kind(card) {
-            let plugins = if rack_kind == ndms_racks::RackKind::Audio {
-                self.browser_plugin_catalog(chain.session.stamp().generation)
-            } else {
+            let plugins = if rack_kind == ndms_racks::RackKind::Midi {
                 Vec::new()
+            } else {
+                self.browser_plugin_catalog(chain.session.stamp().generation)
             };
             if let Some(open) = self.racks.show(
                 ui,
@@ -2080,6 +2130,24 @@ impl DeviceEditor {
                         meters.read(chain.session, chain.track, &mut scope, &mut audio)
                     });
                     let observed = live.map_or(&[][..], |(scope, _, _)| scope);
+                    let voices = self
+                        .device_meters
+                        .as_ref()
+                        .and_then(|meters| meters.active_voices(chain.session, chain.track))
+                        .and_then(|active| patch::voices(instrument_kind?, &params, active));
+                    if let Some(voices) = voices {
+                        ui.label(theme::secondary(format!("Voices {voices}")));
+                    }
+                    // The wheel turns the instrument itself: some do not hear a MIDI one.
+                    let track_wheel = Some(
+                        self.device_meters
+                            .as_ref()
+                            .and_then(|meters| meters.pitch_wheel(chain.session, chain.track))
+                            .map_or(
+                                volt::wheel::Route::Track(chain.track, card.id),
+                                volt::wheel::Route::Rack,
+                            ),
+                    );
                     match instrument_kind {
                         Some(0) => synth::show(ui, card, chain, &params, commands, live, true),
                         Some(1) => self.sampler.show(
@@ -2105,14 +2173,14 @@ impl DeviceEditor {
                                 chain,
                                 &params,
                                 commands,
-                                aurora::Source::Track(live),
+                                aurora::Source::Track(live, track_wheel),
                             );
                         }
                         Some(volt::KIND) => {
                             let live = volt::Live {
                                 scope: observed,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
-                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                                pitch_wheel: track_wheel,
                             };
                             volt::show(ui, card, chain, &params, commands, live, volt_view);
                         }
@@ -2120,7 +2188,7 @@ impl DeviceEditor {
                             let live = volt::Live {
                                 scope: observed,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
-                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                                pitch_wheel: track_wheel,
                             };
                             bass::show(ui, card, chain, &params, commands, live);
                         }
@@ -2137,7 +2205,7 @@ impl DeviceEditor {
                             volt::Live {
                                 scope: observed,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
-                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                                pitch_wheel: track_wheel,
                             },
                         ),
                         Some(operator::KIND) => operator::show(
@@ -2155,7 +2223,7 @@ impl DeviceEditor {
                                 }),
                                 scope: observed,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
-                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                                pitch_wheel: track_wheel,
                             },
                         ),
                         Some(rhythm::KIND) => {
@@ -2186,8 +2254,11 @@ impl DeviceEditor {
                             chain,
                             &params,
                             commands,
-                            observed,
-                            live.map(|(_, rate, audio)| (rate, audio)),
+                            volt::Live {
+                                scope: observed,
+                                spectrum: live.map(|(_, rate, audio)| (rate, audio)),
+                                pitch_wheel: track_wheel,
+                            },
                         ),
                         Some(flux::KIND) => flux::show(
                             ui,
@@ -2233,10 +2304,7 @@ impl DeviceEditor {
                                 chain.track.into(),
                                 twin::Live {
                                     scope: observed,
-                                    keys: reader.and_then(|(track, r)| {
-                                        let input = r.twin_input(track)?;
-                                        Some(twin::Keys { input, gates: &[] })
-                                    }),
+                                    input: reader.and_then(|(track, r)| r.twin_input(track)),
                                     actions: reader
                                         .and_then(|(track, r)| r.instrument_actions(track)),
                                     lfos: twin::lfos(|part, lfo| {
@@ -2447,17 +2515,6 @@ enum InstrumentMenu {
     },
     /// A plug-in or Custom instrument, which is removed before the next one goes in.
     Swap,
-}
-
-pub(crate) fn can_insert_custom_instrument(
-    session: &ProjectSession,
-    track: TrackId,
-    index: usize,
-) -> bool {
-    matches!(
-        instrument_menu(session, track, index),
-        Some(InstrumentMenu::Insert | InstrumentMenu::Choose { custom: true })
-    )
 }
 
 fn instrument_menu(

@@ -741,12 +741,10 @@ fn short_phased_loop_select_all_deletes_only_arranged_source_notes() {
     assert_eq!(roll.notes(1), &[original[0].clone(), original[2].clone()]);
     roll.undo();
 
-    roll.editor.controller_lanes.roll_open = true;
+    // The lanes stay below a repeated loop (PianoRollView.Controllers.cs:211-219).
+    assert!(roll.control("Lanes").1.is_empty());
     assert!(roll.control("Repeat").1.is_empty());
-    let output = roll.frame(Vec::new()).0;
-    assert!(output.shapes.iter().any(|shape| {
-        matches!(&shape.shape, Shape::Text(text) if text.galley.text().contains("loop’s source controllers"))
-    }));
+    assert!(roll.control("+ lane").1.is_empty());
     let contains_controller = |output: &egui::FullOutput| {
         output
             .platform_output
@@ -760,9 +758,67 @@ fn short_phased_loop_select_all_deletes_only_arranged_source_notes() {
                     .is_some_and(|label| label.contains("controller lane"))
             })
     };
-    assert!(!contains_controller(&output));
+    assert!(contains_controller(&roll.frame(Vec::new()).0));
     assert!(roll.control("MPE & CC").1.is_empty());
     assert!(contains_controller(&roll.frame(Vec::new()).0));
+}
+
+/// The lanes edit the active clip whatever the set is (PianoRollView.Controllers.cs:211-219). They
+/// show the first pass of the loop, under its notes.
+#[test]
+fn f0706_the_controller_lane_of_a_shifted_loop_lines_up_with_the_notes() {
+    let mut roll = roll_with_clips(true, false, |manifest| {
+        manifest["tracks"][0]["midiClips"][0] = json!({
+            "name": "Repeat", "startBeat": 2, "lengthBeats": 4,
+            "loop": {"begin":0,"end":4,"offset":2,"duration":4},
+            "notes": [{"pitch":60,"start":2.5,"length":0.5,"velocity":0.8}],
+            "controllers": [{"ctl":1,"channel":0,"beats":[2.5],"values":[0.5]}]
+        });
+        [(0, 1), (1, 0)]
+    });
+    let other = roll.session.document().manifest()["tracks"][0]["midiClips"][1].clone();
+    assert!(roll.control("Lanes").1.is_empty());
+    assert!(roll.control("+ lane").1.is_empty());
+    roll.editor.controller_lanes.resize(0, 56.0);
+    let (canvas, _) = grid(&mut roll);
+    let (output, _) = roll.frame(Vec::new());
+    let lane = output
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find_map(|(_, node)| {
+            node.label()?
+                .contains("controller lane")
+                .then(|| node.bounds())?
+        })
+        .expect("the controller lane");
+    let lane = Rect::from_min_max(
+        pos2(lane.x0 as f32, lane.y0 as f32),
+        pos2(lane.x1 as f32, lane.y1 as f32),
+    );
+    // The clip starts at beat 2, so source beat 2.5 is at beat 2.5 of the roll.
+    let note = canvas.left() + canvas.width() * 2.5 / 11.0;
+    let point = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Circle(mark)
+                if lane.contains(mark.center) && (mark.center.x - note).abs() < 1.0 =>
+            {
+                Some(mark.center)
+            }
+            _ => None,
+        })
+        .expect("the controller point below its note");
+    let edits = roll.stroke(&[point, point + vec2(canvas.width() * 0.5 / 11.0, 0.0)]);
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    let clips = &roll.session.document().manifest()["tracks"][0]["midiClips"];
+    let beat = clips[0]["controllers"][0]["beats"][0].as_f64().unwrap();
+    assert!((beat - 3.0).abs() < 0.01, "{beat}");
+    assert_eq!(clips[1], other);
 }
 
 #[test]
@@ -1012,7 +1068,7 @@ fn track_mode_preference_round_trip_and_one_clip_use_the_arrangement_axis() {
     roll.apply(&[Command::DeleteClip { clip: untouched }]);
     assert!(roll.control("Track mode").1.is_empty());
     let preferences = serde_json::to_string(&roll.editor.clip_panel).unwrap();
-    roll.editor = Editor::default();
+    roll.editor = Editor::folded();
     roll.editor.clip_panel = serde_json::from_str(&preferences).unwrap();
 
     let output = roll.frame(Vec::new()).0;
@@ -1171,7 +1227,7 @@ fn sized_roll(roll: &mut Roll, width: f32, height: f32) -> egui::FullOutput {
 }
 
 fn roll_layout(roll: &mut Roll, width: f32) -> (Rect, Rect) {
-    let output = sized_roll(roll, width, 360.);
+    let output = sized_roll(roll, width, EDITOR_SCREEN.y);
     let tree = output.platform_output.accesskit_update.unwrap();
     let rect = |name: &str| {
         let bounds = tree
@@ -2126,13 +2182,15 @@ fn f0611_right_click_assigns_only_the_hit_track_in_open_clips_and_track_mode() {
         .unwrap();
         let mut events = Vec::new();
         timeline.arrangement_track_events(0, 0, 4000, |e| match e.kind {
-            ndms_midi::MidiEventKind::ArticulationAction(
-                ndms_midi::ArticulationAction::KeyOn {
-                    pitch: 24,
-                    velocity: 99,
-                    ..
-                },
-            ) => events.push((e.frame_offset, 24)),
+            ndms_midi::MidiEventKind::ArticulationAction {
+                action:
+                    ndms_midi::ArticulationAction::KeyOn {
+                        pitch: 24,
+                        velocity: 99,
+                        ..
+                    },
+                ..
+            } => events.push((e.frame_offset, 24)),
             ndms_midi::MidiEventKind::NoteOn { pitch, .. } => events.push((e.frame_offset, pitch)),
             _ => {}
         });

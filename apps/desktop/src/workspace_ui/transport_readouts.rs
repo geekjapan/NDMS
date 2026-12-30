@@ -11,7 +11,7 @@ use crate::{
     Workspace, playback::Playback, record::tempo::Gesture, settings::Language, song::Song, theme::*,
 };
 
-pub(super) struct Clock {
+pub(crate) struct Clock {
     pub beat: f64,
     pub bpm: f64,
     pub meter: MeterMarker,

@@ -214,8 +214,7 @@ enum NativePanel {
     Strata(Arc<[u8]>),
     Mosaic(Option<usize>, usize),
     Aurora(Vec<u8>),
-    /// The program and the rack gates in front of it.
-    Twin(Vec<u8>, Vec<twin::Gate>),
+    Twin(Vec<u8>),
     Sampler(sampler::RackSample),
 }
 
@@ -567,28 +566,6 @@ impl Page {
                         rack.map(|_| scope),
                         false,
                     ),
-                    twin::KIND => {
-                        envelope::show(ui, card, chain, params, &mut edits, scope);
-                        if let Some(NativePanel::Twin(state, gates)) = &self.panel {
-                            let live = twin::Live {
-                                scope,
-                                keys: rack.and(meters).and_then(|meters| {
-                                    let (track, reader) =
-                                        meters.instrument_reader(chain.session, chain.track)?;
-                                    let input = reader.twin_input(track)?;
-                                    Some(twin::Keys { input, gates })
-                                }),
-                                actions,
-                                lfos: twin::lfos(|part, lfo| {
-                                    rack.and_then(|(rack, chain)| {
-                                        rack.lfo_playback(chain, part, lfo)
-                                    })
-                                }),
-                            };
-                            let source = ndms_session::twin::TwinSource::Chain(state);
-                            twin::show(ui, card, chain, params, &mut edits, source, live);
-                        }
-                    }
                     operator::KIND => {
                         let wheel = rack
                             .and_then(|(rack, i)| rack.pitch_wheel(i))
@@ -626,10 +603,37 @@ impl Page {
                         );
                     }
                     consort::KIND => {
-                        consort::show(ui, card, chain, params, &mut edits, scope, None);
+                        let live = volt::Live {
+                            scope,
+                            spectrum: None,
+                            pitch_wheel: rack
+                                .and_then(|(rack, i)| rack.pitch_wheel(i))
+                                .map(volt::wheel::Route::Rack),
+                        };
+                        consort::show(ui, card, chain, params, &mut edits, live);
                     }
                     keys::KIND => {
                         keys::show(ui, card, chain, params, &mut edits, scope);
+                    }
+                    twin::KIND => {
+                        envelope::show(ui, card, chain, params, &mut edits, scope);
+                        if let Some(NativePanel::Twin(state)) = &self.panel {
+                            let live = twin::Live {
+                                scope,
+                                input: rack.and_then(|(rack, i)| rack.twin_input(i)),
+                                actions,
+                                lfos: twin::lfos(|part, lfo| {
+                                    rack.and_then(|(rack, i)| rack.lfo_playback(i, part, lfo))
+                                }),
+                            };
+                            let source = ndms_session::twin::TwinSource::Chain(state);
+                            twin::show(ui, card, chain, params, &mut edits, source, live);
+                        }
+                        let graph = filter_graph::Live {
+                            spectrum: None,
+                            scope,
+                        };
+                        filter_graph::show(ui, card, chain, params, &mut edits, graph);
                     }
                     mosaic::KIND => {
                         if let Some(NativePanel::Mosaic(outer_chain, index)) = self.panel {
@@ -722,6 +726,53 @@ impl Page {
                         outer_chain,
                         RackEdit::EditAuroraWavetable { chain, osc, edit },
                     ));
+                }
+                Command::SetTrackSidechain {
+                    source,
+                    part,
+                    tap_pre,
+                    ..
+                } => {
+                    if let ChildAddress::Rack {
+                        outer_chain,
+                        chain,
+                        stage: DeviceKind::Audio,
+                        slot,
+                    } = address
+                    {
+                        commands.push(rack_command(
+                            parent.id,
+                            outer_chain,
+                            RackEdit::SetSidechain {
+                                chain,
+                                slot,
+                                source,
+                                part,
+                                tap_pre,
+                            },
+                        ));
+                    }
+                }
+                Command::SetDeviceSidechain { device, source } if device == id => {
+                    if let ChildAddress::Rack {
+                        outer_chain,
+                        chain,
+                        stage: DeviceKind::Audio,
+                        slot,
+                    } = address
+                    {
+                        commands.push(rack_command(
+                            parent.id,
+                            outer_chain,
+                            RackEdit::SetSidechain {
+                                chain,
+                                slot,
+                                source,
+                                part: None,
+                                tap_pre: None,
+                            },
+                        ));
+                    }
                 }
                 Command::SetSampleRoot { root: note, .. } => root = Some(note),
                 Command::SetSamplerProgram { program: edit, .. } => program = Some(edit),
@@ -925,16 +976,9 @@ impl ChildAddress {
                             aurora::KIND => {
                                 Some(NativePanel::Aurora(child.payload.bytes()?.to_vec()))
                             }
-                            twin::KIND => {
-                                let gates = outer_chain
-                                    .map(|outer| twin::Gate::new(root.kind, &root.chains[outer]))
-                                    .into_iter()
-                                    .chain([twin::Gate::new(rack.kind, part)]);
-                                Some(NativePanel::Twin(
-                                    child.payload.bytes().unwrap_or_default().to_vec(),
-                                    gates.collect(),
-                                ))
-                            }
+                            twin::KIND => Some(NativePanel::Twin(
+                                child.payload.bytes().unwrap_or_default().to_vec(),
+                            )),
                             sampler::KIND => Some(NativePanel::Sampler(sampler::RackSample::new(
                                 part.sampler.clone(),
                                 &value["sampler"],

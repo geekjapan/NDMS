@@ -333,6 +333,14 @@ mod tests {
         app.dispatch_profile_action(&ctx, turn(127).unwrap(), false);
         let workspace = app.workspace.as_ref().unwrap();
         assert_eq!(workspace.selected_track(), workspace.session.track_id(2));
+        // Tempo steps reach a running take. Track steps wait for it.
+        for (action, available) in [
+            (Tempo(1), true),
+            (Steps(Pair::Tempo, 2), true),
+            (Steps(Pair::Tracks, 2), false),
+        ] {
+            assert_eq!(action.available_while_recording(), available);
+        }
         app.dispatch_profile_action(&ctx, Tempo(1), false);
         assert_eq!(app.workspace.as_ref().unwrap().song.base_bpm, 121.0);
         app.dispatch_profile_action(&ctx, Undo, false);

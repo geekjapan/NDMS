@@ -200,7 +200,8 @@ fn f0138_transport_drags_commit_one_edit_and_preserve_legacy_meter_parts() {
         ui.session().document().manifest()["transport"]["bpm"],
         141.0
     );
-    assert_eq!(ui.app.playback.beat, 6.25);
+    // The stopped playhead keeps its time: reference Transport.h 47-59.
+    assert_eq!(ui.app.playback.beat, 6.25 * 141.0 / 120.0);
     ui.app.dispatch(Action::Undo, &ui.ctx);
     assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(0.0), 120.0);
     assert!(!ui.session().can_undo());

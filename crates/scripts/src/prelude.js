@@ -182,7 +182,8 @@
     register(event, options);
     push(listeners, handler);
   };
-  const write = (...args) => logLine(args.map(arg => typeof arg === 'string' ? arg : stringify(arg) ?? String(arg)).join(' '));
+  const join = args => args.map(arg => typeof arg === 'string' ? arg : stringify(arg) ?? String(arg)).join(' ');
+  const write = (...args) => logLine(join(args), false);
   const { abs, max, min, random, trunc } = Math;
   const SampleBuffer = Int32Array;
   let nextRandom = random;
@@ -223,7 +224,7 @@
     seed: value => { nextRandom = seededRandom(value); },
     jitter: amplitude => (nextRandom() * 2 - 1) * +amplitude,
     log: write,
-    warn: write,
+    warn: (...args) => logLine(join(args), true),
     clamp: (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max)),
   });
   const parameter = (fields) => Object.defineProperty(fields, 'describe', {

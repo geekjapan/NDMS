@@ -8,19 +8,27 @@ use egui::{Event, FullOutput, Modifiers, RawInput, Shape, accesskit::ActionReque
 use super::*;
 
 fn session() -> (Context, Desktop) {
+    session_with(serde_json::json!([{"type": 1, "armed": true,
+        "midiClips": [{"startBeat": 0, "lengthBeats": 4, "notes": []}]}]))
+}
+
+fn session_with(tracks: serde_json::Value) -> (Context, Desktop) {
     let ctx = Context::default();
     ctx.enable_accesskit();
     install_offscreen(&ctx, false);
     let document = ndms_project::ProjectDocument::new()
         .with_manifest(serde_json::json!({
-            "formatVersion": 39, "tracks": [{"type": 1, "armed": true,
-                "midiClips": [{"startBeat": 0, "lengthBeats": 4, "notes": []}]}]
+            "formatVersion": 39, "tracks": tracks
         }))
         .unwrap();
     let mut workspace = Workspace::new(document, &ctx, false);
     workspace.arrangement.selection.as_mut().unwrap().clip = Some(0);
+    workspace.editor.controller_lanes =
+        serde_json::from_value(serde_json::json!({"collapsed": true})).unwrap();
     let mut app = Desktop::empty(None, vec![]);
     app.workspace = Some(workspace);
+    render(&ctx, &mut app, input(true, vec![]));
+    app.workspace.as_mut().unwrap().editor.scroll_to_key(62);
     (ctx, app)
 }
 
@@ -89,6 +97,59 @@ fn highlights(output: &FullOutput) -> Vec<&str> {
                 .expect("pressed key has a visible pitch label")
         })
         .collect()
+}
+
+/// EngineRecordingMidi.cpp:340-349, RemoteHub.cs:139-154 and MainWindow.Detail.cs:825-826: the
+/// roll shows the keys of every player, whatever track they play and before any sound.
+#[test]
+fn f0839_keys_of_a_phone_or_the_keyboard_light_the_roll_of_another_track() {
+    use ndms_remote::{HostAction, RemoteEvent};
+
+    let clip = serde_json::json!([{"startBeat": 0, "lengthBeats": 4, "notes": []}]);
+    let (ctx, mut app) = session_with(serde_json::json!([
+        {"type": 1, "midiClips": clip},
+        {"type": 1, "armed": true, "midiInputChannel": 5, "midiClips": clip},
+    ]));
+    let phone = |app: &mut Desktop, connection, on| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(1).unwrap();
+        let action = if on {
+            HostAction::NoteOn {
+                track,
+                pitch: 61,
+                velocity: 0.8,
+            }
+        } else {
+            HostAction::NoteOff { track, pitch: 61 }
+        };
+        let event = RemoteEvent {
+            host_time: None,
+            connection,
+            generation: session.stamp().generation,
+            action,
+        };
+        app.playback
+            .remote_input(session, &event, &mut app.recording);
+        assert!(app.playback.error.is_none(), "{:?}", app.playback.error);
+    };
+    let shown = |app: &mut Desktop, events| {
+        render(&ctx, app, input(true, events));
+        let output = render(&ctx, app, input(true, vec![]));
+        highlights(&output)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    phone(&mut app, 1, true);
+    phone(&mut app, 2, true);
+    assert_eq!(shown(&mut app, vec![]), ["C♯4"]);
+    phone(&mut app, 1, false);
+    assert_eq!(shown(&mut app, vec![]), ["C♯4"], "the other phone holds it");
+    phone(&mut app, 2, false);
+    assert!(shown(&mut app, vec![]).is_empty());
+
+    assert_eq!(shown(&mut app, vec![key(Key::A, true)]), ["C4"]);
+    assert!(shown(&mut app, vec![key(Key::A, false)]).is_empty());
 }
 
 #[test]

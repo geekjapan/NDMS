@@ -941,6 +941,9 @@ pub(super) fn query(
     transport: crate::TransportView,
     host: &HostPublications,
 ) -> Result<Value, String> {
+    if let Some(value) = super::rack::without_target(name, args, session)? {
+        return Ok(value);
+    }
     match name {
         "get_effect_rack_macros"
         | "get_midi_rack_macros"
@@ -1254,6 +1257,11 @@ pub(crate) fn edit_parameters(
         .unwrap_or_default();
     let sample = sampler::sample(&target, session, host);
     let mut restart = None;
+    // Raw edits stop the call before any unit value is read (DeviceInterfaceTools.cs:126,226-288
+    // at ea4778c2). Mosaic lists the errors of both.
+    if !args["raw"].is_null() && !mosaic::supports(&target) {
+        raw::parse(&args["raw"], &parameters)?;
+    }
     let commands = if let Some(profile) = midi::profile(&target) {
         profile.changes(&target, &parameters, args, transport)?
     } else if eq8::supports(&target) {

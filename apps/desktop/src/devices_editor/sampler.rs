@@ -20,6 +20,7 @@ use super::{
 };
 use crate::theme;
 
+pub(super) mod keyboard;
 mod modulation;
 mod slicing;
 pub(super) mod source;
