@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 
 use crate::spool::{Event, Recording, Take};
 use crate::{
-    InputTime, LoopClock, MidiMode, RecordingConfig, RecordingError, SessionSpan, SessionWrap,
-    SlotTempo,
+    InputTime, LaneLead, LoopClock, MidiMode, RecordingConfig, RecordingError, SessionSpan,
+    SessionWrap, SlotTempo, TempoLane,
 };
 
 /// The length of a note that ends before the beat it started on, as Nota's foldMidiLane gives it.
@@ -817,7 +817,14 @@ impl Recording {
                     timeline.beat(frame)
                 })
             };
-            let lap_spans = timeline.played_laps(start..stop, launch, capture)?;
+            let lap_spans = (timeline
+                .played_laps(start..stop, launch, capture)?
+                .into_iter())
+            .map(|(mut span, frames)| {
+                span.start_beat = launched(span.start_beat);
+                span.end_beat = launched(span.end_beat);
+                (span, frames)
+            });
             let wraps = if timeline.laps.is_some() {
                 &[]
             } else {
@@ -924,14 +931,25 @@ pub fn select_saved_audio_take(
 }
 
 /// A recorded Session clock position and the tempo effective from that frame.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct SessionTempoAnchor {
     pub frame: u64,
     pub beat: f64,
     pub bpm: f64,
+    /// The Tempo lane that leads from there. `bpm` is only its tempo on `beat`.
+    lane: Option<Arc<TempoMap>>,
 }
 
 impl SessionTempoAnchor {
+    pub fn fixed(frame: u64, beat: f64, bpm: f64) -> Self {
+        Self {
+            frame,
+            beat,
+            bpm,
+            lane: None,
+        }
+    }
+
     /// Map a frame using the most recent anchor in ascending frame order.
     pub fn beat_at_frame(anchors: &[Self], frame: u64, rate: u32, fallback: &TempoMap) -> f64 {
         Self::anchored_beat(anchors, frame, rate)
@@ -944,14 +962,35 @@ impl SessionTempoAnchor {
         Some(anchors[..index].last()?.beat_at(frame, rate))
     }
 
-    fn beat_at(self, frame: u64, rate: u32) -> f64 {
-        self.beat + (frame - self.frame) as f64 * (self.bpm / (60.0 * f64::from(rate)))
+    fn beat_at(&self, frame: u64, rate: u32) -> f64 {
+        let played = frame - self.frame;
+        match &self.lane {
+            Some(lane) => {
+                lane.beat_at_sample(lane.sample_at(self.beat, rate) + played as f64, rate)
+            }
+            None => self.beat + played as f64 * (self.bpm / (60.0 * f64::from(rate))),
+        }
+    }
+
+    /// The tempo that plays on a frame from this anchor on.
+    pub fn bpm_at(&self, frame: u64, rate: u32) -> f64 {
+        let lane = self.lane.as_ref();
+        lane.map_or(self.bpm, |lane| lane.clock_bpm(self.beat_at(frame, rate)))
+    }
+
+    /// The sample of the song that plays on a frame from this anchor on.
+    pub fn sample_at(&self, frame: u64, rate: u32) -> f64 {
+        let beat = self.beat_at(frame, rate);
+        match &self.lane {
+            Some(lane) => lane.sample_at(beat, rate),
+            None => beat * 60.0 * f64::from(rate) / self.bpm,
+        }
     }
 
     /// Whether `next` keeps the time that this clock has reached there.
-    fn keeps_time(self, next: Self, rate: u32) -> bool {
-        let seconds = |anchor: Self| anchor.beat_at(next.frame, rate) * 60.0 / anchor.bpm;
-        (seconds(self) - seconds(next)).abs() <= 1.0 / f64::from(rate) + 1e-9
+    fn keeps_time(&self, next: &Self, rate: u32) -> bool {
+        let samples = |anchor: &Self| anchor.sample_at(next.frame, rate);
+        (samples(self) - samples(next)).abs() <= 1.0 + 1e-6
     }
 
     /// The beats that a Session slot plays in `frames`. Its own counter runs on where a tempo
@@ -1003,7 +1042,7 @@ impl SessionTempoAnchor {
 }
 
 /// A project tempo edit that a take continued through.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProjectTempo {
     pub frame: u64,
     pub beat: f64,
@@ -1019,14 +1058,32 @@ pub struct ProjectTempo {
     /// before the take's first sample has them, and `frame` is that sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count_in: Option<u64>,
+    /// The Tempo lane that a hand wrote, in place of a fixed or held tempo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<TempoLane>,
 }
 
 impl ProjectTempo {
-    fn anchor(&self) -> SessionTempoAnchor {
-        let Self {
-            frame, beat, bpm, ..
-        } = *self;
-        SessionTempoAnchor { frame, beat, bpm }
+    pub fn anchor(&self) -> SessionTempoAnchor {
+        SessionTempoAnchor {
+            lane: self.lane.as_ref().map(|lane| Arc::clone(&lane.map)),
+            ..SessionTempoAnchor::fixed(self.frame, self.beat, self.bpm)
+        }
+    }
+
+    /// The clock that plays from the edit on.
+    pub fn clock(&self) -> Result<Arc<TempoMap>, RecordingError> {
+        Ok(match &self.lane {
+            Some(lane) => Arc::clone(&lane.map),
+            None => Arc::new(TempoMap::constant(self.bpm)?),
+        })
+    }
+
+    /// Whether the playhead keeps its beat, as it does where a held tempo starts, changes or ends.
+    /// It keeps its sample otherwise.
+    pub fn keeps_beat(&self) -> bool {
+        let released = |lane: &TempoLane| matches!(lane.before, LaneLead::Held(_));
+        self.held || self.lane.as_ref().is_some_and(released)
     }
 
     pub(crate) fn valid(&self) -> bool {
@@ -1087,9 +1144,41 @@ impl LeadIn {
 /// The clocks at the two ends of a take whose project tempo was edited.
 struct Retimed {
     opening_bpm: f64,
-    /// The tempo that lays the audio out, or None while the opening lane still does.
-    bpm: Option<f64>,
-    held: bool,
+    /// The clock that lays the audio out, or None while the opening lane still does.
+    layout: Option<Arc<TempoMap>>,
+    /// How far fixed tempos moved the beat that the take started on.
+    moved: f64,
+}
+
+impl Retimed {
+    /// `fixed` is the tempo of a lane that still leads, or the last one set without a lane.
+    fn new(
+        opening_bpm: f64,
+        changes: &[&ProjectTempo],
+        fixed: Option<f64>,
+    ) -> Result<Self, RecordingError> {
+        let mut retimed = Self {
+            opening_bpm,
+            layout: None,
+            moved: 1.0,
+        };
+        let Some(last) = changes.last() else {
+            return Ok(retimed);
+        };
+        if let Some(lane) = &last.lane {
+            retimed.layout = Some(Arc::clone(&lane.map));
+            let first = changes.iter().find_map(|change| change.lane.as_ref());
+            if let Some(LaneLead::Fixed(bpm)) = first.map(|lane| &lane.before) {
+                retimed.moved = bpm / opening_bpm;
+            }
+        } else if let Some(bpm) = fixed {
+            retimed.layout = Some(Arc::new(TempoMap::constant(bpm)?));
+            if !last.held {
+                retimed.moved = bpm / opening_bpm;
+            }
+        }
+        Ok(retimed)
+    }
 }
 
 struct Timeline {
@@ -1215,28 +1304,30 @@ impl Timeline {
     fn audio_beat(&self, start: u64, frames: u64) -> f64 {
         if let Some(laps) = &self.laps {
             // EngineRecordingAudio.cpp 344-404 lays every lap out from the loop start.
-            return match self.retimed.as_ref().and_then(|take| take.bpm) {
+            return match self.layout() {
                 None => self.map.frame_to_beat(start + frames, self.rate),
-                Some(bpm) => {
+                Some(layout) => {
+                    let first = self.map.frame_to_beat(laps.audio_start, self.rate);
                     // A take that starts before the loop has its first lap there.
-                    let offset = (start + frames) as f64 - laps.audio_start as f64;
-                    self.map.frame_to_beat(laps.audio_start, self.rate)
-                        + offset * bpm / (60.0 * f64::from(self.rate))
+                    let played = (start + frames) as f64 - laps.audio_start as f64;
+                    layout.beat_at_sample(layout.sample_at(first, self.rate) + played, self.rate)
                 }
             };
         }
         match &self.retimed {
             None => self.beat(start + frames),
-            Some(Retimed { bpm: None, .. }) => self.map.frame_to_beat(start + frames, self.rate),
-            Some(Retimed {
-                opening_bpm,
-                bpm: Some(bpm),
-                held,
-            }) => {
-                let ratio = if *held { 1.0 } else { bpm / opening_bpm };
-                self.cue(start) * ratio + frames as f64 * bpm / (60.0 * f64::from(self.rate))
-            }
+            Some(take) => match &take.layout {
+                None => self.map.frame_to_beat(start + frames, self.rate),
+                Some(layout) => {
+                    let first = layout.sample_at(self.cue(start) * take.moved, self.rate);
+                    layout.beat_at_sample(first + frames as f64, self.rate)
+                }
+            },
         }
+    }
+
+    fn layout(&self) -> Option<&TempoMap> {
+        self.retimed.as_ref()?.layout.as_deref()
     }
 
     fn midi_beat(&self, start: u64, offset: i128) -> f64 {
@@ -1266,26 +1357,27 @@ impl Timeline {
                 _ => None,
             })
         };
+        let edits = changes().collect::<Vec<_>>();
         let (Some(first), Some(last), Some(region)) =
-            (changes().next(), changes().next_back(), config.project_loop)
+            (edits.first(), edits.last(), config.project_loop)
         else {
             return Ok(());
         };
-        let lane = self.map.has_tempo_lane();
         let bpm = if last.held {
             last.bpm
         } else {
             self.map.bpm_at(0.0)
         };
+        let fixed = first.previous.map(|_| bpm);
+        let written = edits.iter().find_map(|edit| edit.lane.as_ref());
         if let Some(previous) = first.previous {
             self.map = TempoMap::constant(previous)?;
+        } else if let Some(lane) = written.and_then(|lane| lane.before.lane()) {
+            // A later lap can have written the lane ahead of the beats that an earlier one played.
+            self.map = TempoMap::clone(lane);
         }
         let begin = self.map.frame_to_beat(config.begin(), self.rate);
-        self.retimed = Some(Retimed {
-            opening_bpm: self.map.clock_bpm(begin),
-            bpm: (!lane).then_some(bpm),
-            held: last.held,
-        });
+        self.retimed = Some(Retimed::new(self.map.clock_bpm(begin), &edits, fixed)?);
         if last.held {
             self.session_tempo = Some(TempoMap::constant(bpm)?);
         }
@@ -1301,10 +1393,10 @@ impl Timeline {
     }
 
     /// The beats of an edited count-in, and the last edit in it.
-    fn edited_count_in(
+    fn edited_count_in<'a>(
         &self,
-        events: &[Event],
-    ) -> Result<Option<(LeadIn, ProjectTempo)>, RecordingError> {
+        events: &'a [Event],
+    ) -> Result<Option<(LeadIn, &'a ProjectTempo)>, RecordingError> {
         let mut edits = events.iter().filter_map(|event| match event {
             Event::ProjectTempo(change) if change.count_in.is_some() => Some(change),
             _ => None,
@@ -1321,7 +1413,7 @@ impl Timeline {
             lead_in.edit(change);
             last = change;
         }
-        Ok(Some((lead_in, *last)))
+        Ok(Some((lead_in, last)))
     }
 
     fn capture_tempo(
@@ -1332,54 +1424,53 @@ impl Timeline {
         incomplete: bool,
     ) -> Result<Option<f64>, RecordingError> {
         let mut opening = None;
-        let lane = self.map.has_tempo_lane();
-        let mut last_edit = None;
+        let first = events.iter().find_map(|event| match event {
+            Event::ProjectTempo(change) => Some(change),
+            _ => None,
+        });
         // The fixed project tempo that played until the first edit.
-        let before = (events.iter())
-            .find_map(|event| match event {
-                Event::ProjectTempo(change) => Some(change.previous),
-                _ => None,
-            })
-            .flatten();
+        let before = first.and_then(|change| change.previous);
+        let lane = match first {
+            Some(_) => before.is_none(),
+            None => self.map.has_tempo_lane(),
+        };
+        let mut edits: Vec<&ProjectTempo> = Vec::new();
         // The latest clock that a project tempo set. Scene steps after it continue its beats.
         let mut project = None;
         if let Some((lead_in, change)) = self.edited_count_in(events)? {
             // The take plays from its first sample at the last tempo of the count-in.
             self.anchors.push(change.anchor());
-            project = self.anchors.last().copied();
-            last_edit = Some(change);
+            project = self.anchors.last().cloned();
+            edits.push(change);
             self.lead_in = Some(lead_in);
         }
         for event in events {
-            let (frame, beat, bpm, initial, edit) = match *event {
+            let (anchor, initial, edit) = match event {
                 Event::ProjectTempo(change) if change.count_in.is_some() => continue,
-                Event::Tempo { .. } if lane && last_edit.is_none() => continue,
-                Event::Tempo {
+                Event::Tempo { .. } if lane && edits.is_empty() => continue,
+                &Event::Tempo {
                     frame,
                     beat,
                     bpm,
                     initial,
-                } => (frame, beat, bpm, initial, None),
-                Event::ProjectTempo(change) => {
-                    (change.frame, change.beat, change.bpm, false, Some(change))
-                }
+                } => (SessionTempoAnchor::fixed(frame, beat, bpm), initial, None),
+                Event::ProjectTempo(change) => (change.anchor(), false, Some(change)),
                 _ => continue,
             };
-            last_edit = edit.or(last_edit);
+            let SessionTempoAnchor {
+                frame, beat, bpm, ..
+            } = anchor;
+            edits.extend(edit);
             if let Some(bpm) = before.filter(|_| self.anchors.is_empty() && !initial) {
                 // No callback reported the clock of the opening frame.
                 let frame = start.min(frame);
-                self.anchors.push(SessionTempoAnchor {
-                    frame,
-                    beat: frame as f64 * bpm / (60.0 * f64::from(self.rate)),
-                    bpm,
-                });
-                project = self.anchors.last().copied();
+                let beat = frame as f64 * bpm / (60.0 * f64::from(self.rate));
+                (self.anchors).push(SessionTempoAnchor::fixed(frame, beat, bpm));
+                project = self.anchors.last().cloned();
             }
-            let anchor = SessionTempoAnchor { frame, beat, bpm };
-            let moved = edit.is_some_and(|edit| !edit.held)
+            let moved = edit.is_some_and(|edit| !edit.keeps_beat())
                 && (self.anchors.last()).is_some_and(|last| frame > last.frame)
-                && project.is_some_and(|clock| clock.keeps_time(anchor, self.rate));
+                && (project.as_ref()).is_some_and(|clock| clock.keeps_time(&anchor, self.rate));
             let inconsistency = match self.anchors.last() {
                 Some(_) if moved => None,
                 Some(_) if initial && (self.lead_in.is_none() || self.anchors.len() > 1) => {
@@ -1390,7 +1481,9 @@ impl Timeline {
                         && (frame <= previous.frame
                             || beat <= previous.beat
                             || (previous.beat_at(frame, self.rate) - beat).abs()
-                                > previous.bpm / (60.0 * f64::from(self.rate)) + 1e-9) =>
+                                > previous.bpm_at(frame, self.rate)
+                                    / (60.0 * f64::from(self.rate))
+                                    + 1e-9) =>
                 {
                     Some("inconsistent Session tempo anchors")
                 }
@@ -1412,14 +1505,14 @@ impl Timeline {
                 opening = Some(bpm);
             }
             if initial || edit.is_some() {
-                project = Some(anchor);
+                project = Some(anchor.clone());
             }
             if let Some(previous) = self.anchors.last_mut() {
                 if frame == previous.frame && beat == previous.beat {
                     *previous = anchor;
                     continue;
                 }
-                if bpm == previous.bpm {
+                if bpm == previous.bpm && anchor.lane.is_none() {
                     continue;
                 }
             }
@@ -1429,6 +1522,7 @@ impl Timeline {
             self.anchors.push(anchor);
         }
 
+        let last_edit = edits.last().copied();
         if let Some(change) = last_edit {
             // The project already carries the edited tempo. Only later scenes add steps.
             opening = None;
@@ -1438,17 +1532,18 @@ impl Timeline {
                 self.map.bpm_at(0.0)
             };
             let first = self.anchors.first().expect("anchored project tempo edit");
-            self.retimed = Some(Retimed {
-                opening_bpm: if let Some(lead) = &self.lead_in {
-                    lead.bpm
-                } else if lane {
-                    self.map.clock_bpm(self.map.frame_to_beat(start, self.rate))
-                } else {
-                    first.bpm
-                },
-                bpm: (!lane).then_some(bpm),
-                held: change.held,
-            });
+            let opening_bpm = if let Some(lead) = &self.lead_in {
+                lead.bpm
+            } else if lane {
+                self.map.clock_bpm(self.map.frame_to_beat(start, self.rate))
+            } else {
+                first.bpm
+            };
+            self.retimed = Some(Retimed::new(opening_bpm, &edits, (!lane).then_some(bpm))?);
+            if let Some(lane) = &change.lane {
+                // A take that began under a held tempo ends on the lane.
+                self.map = TempoMap::clone(&lane.map);
+            }
             if change.held {
                 self.session_tempo = Some(TempoMap::constant(bpm)?);
             }
@@ -1592,8 +1687,8 @@ impl MidiReplay {
         for lane in &self.lanes {
             let mut events: Vec<_> = lane
                 .iter()
-                .copied()
                 .filter(|event| event.frame() <= self.latest)
+                .cloned()
                 .collect();
             events.sort_by_key(|e| e.frame());
             let Some(Event::Midi { event, .. }) = events.first() else {

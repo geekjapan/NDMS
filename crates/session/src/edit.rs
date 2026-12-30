@@ -322,7 +322,7 @@ impl<'a> Candidate<'a> {
             SetMute { track, value } => set_mute(self.track_mut(*track)?, *value)?,
             SetSolo { track, value } => set_solo(self.track_mut(*track)?, *value)?,
             SetTempo { bpm } => {
-                validate_number(*bpm, 20., 300., "tempo must be between 20 and 300 BPM")?;
+                validate_number(*bpm, 20., 999., "tempo must be between 20 and 999 BPM")?;
                 self.set_base_tempo(*bpm)?;
             }
             MapTempoBoundary {

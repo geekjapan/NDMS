@@ -156,13 +156,16 @@ impl Rig {
 
     /// Tap another tempo and play until it sounds.
     fn tap(&mut self, bpm: f64) {
+        super::live_tempo_tests::tick(&mut self.app, &self.ctx);
+        let before = self.app.workspace.as_ref().unwrap().session.stamp();
         super::live_tempo_tests::tap(&mut self.app, &self.ctx, bpm);
-        let session = &self.app.workspace.as_ref().unwrap().session;
-        assert_eq!(session.document().manifest()["transport"]["bpm"], bpm);
+        let current = self.app.workspace.as_ref().unwrap().session.stamp();
+        assert_ne!(current, before);
         self.app.playback.wait_for_prepared_graph();
         super::live_tempo_tests::tick(&mut self.app, &self.ctx);
         for _ in 0..1_000 {
-            if self.app.playback.recording_test_snapshot().session_bpm == bpm {
+            let snap = self.app.playback.recording_test_snapshot();
+            if snap.stamp.revision == current.revision && snap.session_bpm == bpm {
                 return;
             }
             self.step();
@@ -569,22 +572,31 @@ fn a_tempo_change_keeps_an_input_at_another_rate_in_its_place() {
                 assert!(!rig.app.recording.capturing(), "{what}: no punch-out");
             }
             let (saved, recording) = rig.saved();
-            assert_eq!(saved.manifest()["transport"]["bpm"], 150.0, "{what}");
             let [take] = recording.takes() else {
                 panic!("{what}: one take");
             };
             let start = take.start_frame as f64 / f64::from(output);
             let seconds = take.frame_count as f64 / f64::from(output);
             if counted {
+                assert_eq!(saved.manifest()["transport"]["bpm"], 150.0, "{what}");
                 assert_eq!(take.start_frame, u64::from(output) / 4, "{what}");
             } else {
-                // Transport.h 47-59 keeps the playhead's sample on setBpm, so punch-out lands at
-                // its beat under 150 BPM: (start * 4.0 + 2.0) * 60.0 / 150.0.
-                let expected = (start * 4.0 + 2.0) * 60.0 / 150.0 - start;
-                assert!(
-                    (seconds - expected).abs() <= 2.0 / f64::from(output),
-                    "{what}: {seconds} != {expected}"
+                // In a running Arrangement take, tapping writes a step into the master Tempo lane
+                // (EngineAutomationWrite.cpp 174-240). The beats left after the tap take 1.6x as long.
+                let map = ndms_transport::TempoMap::from_manifest(saved.manifest()).unwrap();
+                assert!(map.has_tempo_lane(), "{what}");
+                let end_frame = take.start_frame + take.frame_count;
+                assert_eq!(
+                    map.clock_bpm(map.frame_to_beat(end_frame, output)),
+                    150.0,
+                    "{what}"
                 );
+                let punch_out = map.beat_to_frame(start * 4.0 + 2.0, output);
+                assert!(
+                    end_frame.abs_diff(punch_out) <= 2,
+                    "{what}: end {end_frame} != punch_out {punch_out}"
+                );
+                assert!((0.55..0.75).contains(&seconds), "{what}: {seconds}");
             }
             for (lane, rate) in [(0, input), (1, output)] {
                 let audio = Audio::read(&take.audio[lane].path).unwrap();

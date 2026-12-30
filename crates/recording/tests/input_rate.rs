@@ -281,6 +281,7 @@ fn a_tempo_edit_keeps_every_lap_of_an_input_at_another_rate() {
             bpm: EDITED,
             previous: Some(BPM),
             held: false,
+            lane: None,
             region: Some(landing),
             count_in: None,
         };
@@ -355,6 +356,7 @@ fn a_tempo_edit_in_the_count_in_keeps_the_time_of_an_input_at_another_rate() {
                 bpm,
                 previous: Some(BPM),
                 held: false,
+                lane: None,
                 region: None,
                 count_in: Some(u64::from(clock) / 4),
             }
