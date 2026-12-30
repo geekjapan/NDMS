@@ -42,6 +42,7 @@ struct SavedHeight {
 impl Arrangement {
     pub(crate) fn load_layout(&mut self, root: &Path, song: &Song) {
         self.sizing = Sizing::default();
+        self.sizing.follow(song);
         self.folded_groups.clear();
         self.tempo_lane.range = None;
         self.restore_lanes(song, None);
@@ -129,7 +130,7 @@ impl Arrangement {
         let layout = SavedLayout {
             version: 1,
             header_width: self.sizing.header,
-            master_height: (self.sizing.master != ROW).then_some(self.sizing.master),
+            master_height: (self.sizing.master != FOOTER_ROW).then_some(self.sizing.master),
             tempo_lane_range: self.tempo_lane.range,
             automation_shown: self.saved_lanes(song),
             collapsed_groups: Some(

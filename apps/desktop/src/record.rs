@@ -6,6 +6,7 @@ mod capture;
 mod default_input;
 mod history;
 pub(crate) mod input_setup;
+pub(crate) mod live_audio;
 pub(crate) mod live_midi;
 mod mcp;
 mod monitor;

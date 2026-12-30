@@ -891,6 +891,9 @@ impl Language {
                 "次のクリップまでにループが収まりません。"
             }
             "{count} clips" => "{count} 個のクリップ",
+            "Offset {value} beats" => "オフセット {value} 拍",
+            "Learn (touch a control in the plug-in)" => "学習（プラグイン内のコントロールを操作）",
+            "Show the left and right channels separately" => "左右のチャンネルを分けて表示",
             "Activate" => "有効にする",
             "Deactivate" => "無効にする",
             "Select a scene or slot first." => "先にシーンかスロットを選んでください。",

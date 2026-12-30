@@ -25,14 +25,14 @@ pub(crate) mod compact;
 mod cue;
 mod devices;
 mod folds;
-pub(crate) use folds::fold_button;
+pub(crate) use folds::fold_button_response;
 pub(crate) mod group_link;
 mod levels;
 mod midi_input;
 mod midi_routes;
 mod numeric;
 mod sections;
-pub(crate) use numeric::{parse_gain, parse_parameter_quantity, select_all};
+pub(crate) use numeric::{parse_gain, parse_pan, parse_parameter_quantity, select_all};
 mod stereo_map;
 mod track_faders;
 

@@ -869,15 +869,11 @@ open	Zoom out piano roll
 open	bar.beat
 open	chain
 open	device
-open	duplicate
 open	file
 open	http://127.0.0.1:PORT/index.json
 open	layer
 open	macro
-open	note
-open	preset
 open	root
-open	zone
 open	{0} line
 open	{0} tools are waiting.
 open	{:.0} dB
@@ -1039,7 +1035,6 @@ raw	Band label unavailable
 raw	Band labels
 raw	Band timing
 raw	Bar {:.0} · beat {:.1}
-raw	Bar {:.0} · {:.0} notes · {:.0} changed · {:.0} dropped
 raw	Bark H2 {bark:.0} dB
 raw	Basic Pitch converts the selected audio into editable MIDI notes.
 raw	Beat division
@@ -1164,10 +1159,8 @@ raw	Correction {:+.1} dB · Δ {:+.1} LU
 raw	Correction {cents:+.0} ¢
 raw	Correlation {correlation:+.2}
 raw	Could not verify local addresses. Refresh to try again.
-raw	Count-in bars
 raw	Counting in
 raw	Create MIDI clip
-raw	Create multisample
 raw	Create multisample…
 raw	Crest {:.1} dB
 raw	Ctrl+S to save and review. Ctrl+Enter runs approved source.
@@ -1331,7 +1324,6 @@ raw	Find a box to add
 raw	Find controls or parameters
 raw	Find patch nodes
 raw	Find similar samples
-raw	Finding notes in the samples… {done} / {total}
 raw	Finish reviewing the current preview first.
 raw	Finishing sandbox verification…
 raw	First
@@ -1380,7 +1372,6 @@ raw	Group into rack
 raw	Group routing
 raw	Group {group} · Take {}
 raw	Group · {label}
-raw	Groups
 raw	HOLD · Tail held · input muted
 raw	HP
 raw	HP {hp:.0} · LP {lp:.0} Hz · Q {q:.2}
@@ -1406,7 +1397,6 @@ raw	Host time {}
 raw	Hover the keyboard to probe at velocity 100.
 raw	IR waveform unavailable
 raw	IR {:.3} s
-raw	Ignored on import
 raw	Images
 raw	Images above {:.0} Hz {}
 raw	Import a Mosaic instrument
@@ -1498,7 +1488,6 @@ raw	Learn assignment
 raw	Learn {label}
 raw	Left
 raw	Legacy file ·
-raw	Length  ·  {length} beats
 raw	Let clients with Control start recording
 raw	Level
 raw	Level match {:+.1} dB
@@ -1702,7 +1691,6 @@ raw	Nota はグループとメンバーを交互にミュートするため、�
 raw	Note map
 raw	Note source · manual notes or MIDI from another instrument track
 raw	Note: {note}
-raw	Nothing to map.
 raw	Now ±{:.0} ¢ · {band} · {hiss}
 raw	Nyquist {nyquist:.0} Hz
 raw	Nyquist {nyquist:.0} Hz · filter above
@@ -1832,7 +1820,6 @@ raw	Preparing the reviewed replacement for playback…
 raw	Preset bank:program or name (optional)
 raw	Preset · {name}
 raw	Preset · {preset}
-raw	Presets will appear in Nota Mosaic → Packs → {}. {destination}
 raw	Press the button you want to assign.
 raw	Preview DSP code
 raw	Preview · {} clips
@@ -1857,7 +1844,6 @@ raw	Rack mode
 raw	Rack plug-ins are added bypassed.
 raw	Rack selector
 raw	Rack settings
-raw	Random output preview · waiting for MIDI
 raw	Randomize using Complexity
 raw	Range (frames)
 raw	Range moves are unavailable when points share a beat.
@@ -1879,8 +1865,6 @@ raw	Reading plug-in settings for project save…
 raw	Reading plug-in settings…
 raw	Reading saved rack…
 raw	Reading saved waveforms…
-raw	Reading the files…
-raw	Reading the files… {done}
 raw	Reading {} / {} files · {:.1} MiB
 raw	Reading…
 raw	Reads the project
@@ -2061,7 +2045,6 @@ raw	Save to the project and keep editing. Subsequent graph edits save automatica
 raw	Saved target is read-only.
 raw	Saved waveforms unavailable
 raw	Saved {}
-raw	Saving the presets and loading the samples…
 raw	Scan Apple Lowpass
 raw	Scan required · {name}
 raw	Script completed without edits.
@@ -2206,7 +2189,6 @@ raw	The preset with this name would move to Preset Trash.
 raw	The primary input skipped {} armed audio tracks.
 raw	The project changed during editing. Copy the draft before reopening the source.
 raw	The shape of the roll: how often each step comes up
-raw	There are no audio files here. Use WAV, AIFF, FLAC or MP3 samples.
 raw	These samples could not be read, so their zones are silent.
 raw	This approval applies only to the open project.
 raw	This box is already on the board.

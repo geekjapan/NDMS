@@ -109,8 +109,22 @@ fn disk_overview_matches_eager_bins_of_large_sparse_wav() {
     assert_eq!(disk.peaks, memory.peaks);
     assert_eq!(disk.peaks(8191, 8193), [-0.75, 0.5]);
     assert_eq!(disk.peaks(frames - 1, frames), [-0.625, 0.875]);
-    let overview = disk.smooth_statistics(0.0, frames as f64);
-    assert_eq!(overview, memory.smooth_statistics(0.0, frames as f64));
+    assert!(disk.stereo && memory.stereo);
+    // One overview bin holds the frames 8191 and 8192.
+    for (channels, samples) in [
+        (Channels::Left, [-0.75_f32, 0.25]),
+        (Channels::Right, [0.125, 0.5]),
+    ] {
+        let [low, high, rms] = disk.channel_statistics(channels, 8192, 8193);
+        assert_eq!([low, high], [samples[0].min(0.), samples[1]]);
+        let squares = samples.map(|sample| sample * sample).iter().sum::<f32>();
+        assert!((rms - (squares / disk.bin_frames as f32).sqrt()).abs() < 1e-6);
+    }
+    let overview = disk.smooth_channel_statistics(Channels::Both, 0.0, frames as f64);
+    assert_eq!(
+        overview,
+        memory.smooth_channel_statistics(Channels::Both, 0.0, frames as f64)
+    );
     let expected_rms = (2.046875 / (2 * frames) as f64).sqrt() as f32;
     assert!((overview[2] - expected_rms).abs() < 1e-9);
     assert!(Waveform::from_wav(&path, &AtomicBool::new(true)).is_err());
@@ -149,7 +163,7 @@ fn f0904_long_waveform_seeks_to_the_visible_range_and_reuses_it_on_redraw() {
     // An invalid frame outside the requested slice would break a full decode.
     file.write_all(&f32::NAN.to_le_bytes()).unwrap();
     let mut overview = Waveform::empty(EXPORT_RATE, TOTAL);
-    overview.peaks.fill([0.; 2]);
+    overview.peaks.fill([[0.; 2]; 2]);
     for (at, level) in [(START + 1000, 1_f32), (START + 7000, 0.75)] {
         file.seek(SeekFrom::Start(header + at as u64 * 8)).unwrap();
         file.write_all(&level.to_le_bytes()).unwrap();
@@ -185,6 +199,11 @@ fn f0904_long_waveform_seeks_to_the_visible_range_and_reuses_it_on_redraw() {
             );
             samples = [1000, 4000, 7000].map(|offset| {
                 let point = (START + offset) as f64 - base;
+                assert_eq!(
+                    wave.channel_statistics(Channels::Right, point as usize, point as usize + 1),
+                    [0.; 3],
+                    "the pulses are on the left"
+                );
                 wave.statistics(point as usize, point as usize + 1)
             });
         });

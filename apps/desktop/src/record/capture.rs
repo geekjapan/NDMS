@@ -1315,6 +1315,36 @@ impl Capture {
         tracks: &[usize],
         arrangement: bool,
     ) -> (Self, ndms_recording::MidiInput) {
+        let (capture, midi, _) =
+            Self::synthetic_preview(root, session, span, tracks, &[], arrangement);
+        (capture, midi)
+    }
+
+    /// Arrangement audio lanes, each with a track index and its channel count.
+    #[cfg(test)]
+    pub(super) fn synthetic_audio_preview(
+        root: &Path,
+        session: &ProjectSession,
+        span: Range,
+        lanes: &[(usize, u16)],
+    ) -> (Self, Vec<ndms_recording::AudioInput>) {
+        let (capture, _, audio) = Self::synthetic_preview(root, session, span, &[], lanes, true);
+        (capture, audio)
+    }
+
+    #[cfg(test)]
+    fn synthetic_preview(
+        root: &Path,
+        session: &ProjectSession,
+        span: Range,
+        tracks: &[usize],
+        lanes: &[(usize, u16)],
+        arrangement: bool,
+    ) -> (
+        Self,
+        ndms_recording::MidiInput,
+        Vec<ndms_recording::AudioInput>,
+    ) {
         let origin = Origin::from_session(session);
         let rate = 48_000;
         let config = RecordingConfig {
@@ -1325,9 +1355,16 @@ impl Capture {
             punch_out: span.punch_out,
             loop_frames: span.loop_frames,
             project_loop: span.project_loop,
-            audio_queue_frames: 0,
+            audio_queue_frames: 16_384,
             event_queue_capacity: 16,
-            audio: Vec::new(),
+            audio: lanes
+                .iter()
+                .map(|&(track, channels)| AudioRoute {
+                    track,
+                    channels,
+                    source: Source::Internal,
+                })
+                .collect(),
             midi: tracks
                 .iter()
                 .map(|&track| MidiRoute {
@@ -1377,6 +1414,7 @@ impl Capture {
                 placement: None,
             },
             stream.midi,
+            stream.audio,
         )
     }
 
@@ -2015,6 +2053,26 @@ impl Capture {
         Some((self.recorder.midi_replay(self.now)?, self.rate, opening))
     }
 
+    pub(super) fn arrangement_audio_previews(
+        &self,
+        session: &ProjectSession,
+    ) -> Vec<super::live_audio::AudioTake> {
+        if self.arrangement_beat().is_none()
+            || self.stopping()
+            || self.count_in_waiting
+            || self.awaiting_punch()
+            || self.origin.stamp != session.stamp()
+        {
+            return Vec::new();
+        }
+        (self.recorder.take_previews().into_iter().flatten())
+            .filter(ndms_recording::TakePreview::is_audio)
+            .filter_map(|preview| {
+                super::live_audio::AudioTake::new(session, preview, self.span, self.rate)
+            })
+            .collect()
+    }
+
     pub(super) fn arrangement_midi_previews(
         &self,
         session: &ProjectSession,
@@ -2047,6 +2105,7 @@ impl Capture {
         let replace = self.recorder.preview_replace_start(&previews, self.now);
         previews
             .into_iter()
+            .filter(|preview| !preview.is_audio())
             .filter_map(|preview| {
                 let beat = |frame| self.beat_at_sample(frame, tempo);
                 let part = |frame| match self.laps() {
@@ -5497,6 +5556,7 @@ mod tests {
                                 beat: 0.0,
                                 playing: true,
                                 recording: &[],
+                                audio_recording: &[],
                                 session_recording: &previews,
                                 pending_audio_track: None,
                                 mixer: Default::default(),

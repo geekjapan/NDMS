@@ -640,6 +640,14 @@ impl Desktop {
         {
             ctx.request_repaint();
         }
+        if let Some(workspace) = &mut self.workspace
+            && let Some(problem) =
+                workspace
+                    .arrangement
+                    .follow_learn(ctx, &workspace.session, &mut self.device_editor)
+        {
+            self.error("Learn could not start", problem);
+        }
     }
 
     fn file_menu(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -1476,6 +1484,7 @@ impl Desktop {
                 workspace.arrangement.freeze_availability = freeze_availability;
                 workspace.arrangement.can_transcribe = self.analysis.can_transcribe();
                 let session_recording = self.recording.session_clips(&workspace.session);
+                let audio_takes = self.recording.audio_takes(&workspace.session);
                 let audio_imports = self.browser.arrangement_audio_imports(&workspace.session);
                 let audio_track_pending = audio_imports.placeholder.is_some();
                 workspace.arrangement.prepare_hosted_automation(
@@ -1492,6 +1501,7 @@ impl Desktop {
                         beat: self.playback.beat,
                         playing: self.playback.playing,
                         recording: &self.live_midi_takes,
+                        audio_recording: &audio_takes,
                         session_recording: &session_recording,
                         pending_audio_track: Some(audio_imports),
                         mixer: mixer::compact::Readout::of(&self.playback, &workspace.session),

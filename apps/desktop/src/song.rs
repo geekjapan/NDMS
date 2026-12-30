@@ -354,12 +354,32 @@ pub(super) fn number(value: &Value, fallback: f64) -> f64 {
         .unwrap_or(fallback)
 }
 
+/// Which channels of a [`Waveform`] one drawing shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Channels {
+    Both,
+    Left,
+    Right,
+}
+
+impl Channels {
+    fn sides(self) -> std::ops::Range<usize> {
+        match self {
+            Self::Both => 0..2,
+            Self::Left => 0..1,
+            Self::Right => 1..2,
+        }
+    }
+}
+
 pub struct Waveform {
     pub sample_rate: u32,
     pub frames: usize,
+    /// The file has a left and a right channel. A mono file fills both sides alike.
+    pub(crate) stereo: bool,
     bin_frames: usize,
-    peaks: Vec<[f32; 2]>,
-    squares: Vec<f64>,
+    peaks: Vec<[[f32; 2]; 2]>,
+    squares: Vec<[f64; 2]>,
 }
 
 impl Waveform {
@@ -372,9 +392,10 @@ impl Waveform {
         Self {
             sample_rate,
             frames,
+            stereo: true,
             bin_frames,
-            peaks: vec![[f32::INFINITY, f32::NEG_INFINITY]; frames.div_ceil(bin_frames)],
-            squares: vec![0.0; frames.div_ceil(bin_frames)],
+            peaks: vec![[[f32::INFINITY, f32::NEG_INFINITY]; 2]; frames.div_ceil(bin_frames)],
+            squares: vec![[0.0; 2]; frames.div_ceil(bin_frames)],
         }
     }
 
@@ -403,6 +424,7 @@ impl Waveform {
         cancelled: &AtomicBool,
     ) -> Result<Self, String> {
         let mut wave = Self::empty(reader.sample_rate(), range.len());
+        wave.stereo = reader.channels() > 1;
         let mut block = [[0.0; 2]; 8192];
         for start in (0..wave.frames).step_by(block.len()) {
             if cancelled.load(Ordering::Relaxed) {
@@ -451,15 +473,19 @@ impl Waveform {
     fn add_frames(&mut self, mut start: usize, mut frames: &[[f32; 2]]) {
         while !frames.is_empty() {
             let bin = start / self.bin_frames;
-            let [low, high] = &mut self.peaks[bin];
+            let peaks = &mut self.peaks[bin];
             let squares = &mut self.squares[bin];
             let count = frames.len().min(self.bin_frames - start % self.bin_frames);
             let (chunk, remaining) = frames.split_at(count);
-            for &sample in chunk.iter().flatten() {
-                *low = low.min(sample);
-                *high = high.max(sample);
-                let sample = f64::from(sample);
-                *squares += sample * sample;
+            for frame in chunk {
+                for ((&sample, [low, high]), squares) in
+                    frame.iter().zip(&mut *peaks).zip(&mut *squares)
+                {
+                    *low = low.min(sample);
+                    *high = high.max(sample);
+                    let sample = f64::from(sample);
+                    *squares += sample * sample;
+                }
             }
             start += count;
             frames = remaining;
@@ -471,11 +497,17 @@ impl Waveform {
         [low.min(0.0), high.max(0.0)]
     }
 
-    pub(crate) fn smooth_statistics(&self, start: f64, end: f64) -> [f32; 3] {
+    pub(crate) fn smooth_channel_statistics(
+        &self,
+        channels: Channels,
+        start: f64,
+        end: f64,
+    ) -> [f32; 3] {
         let width = self.bin_frames as f64;
         let first = start.floor() as usize;
         if end - start >= width || self.peaks.is_empty() {
-            return self.statistics(first, (end.ceil() as usize).max(first.saturating_add(1)));
+            let end = (end.ceil() as usize).max(first.saturating_add(1));
+            return self.channel_statistics(channels, first, end);
         }
         let at = start.midpoint(end);
         if at < 0.0 || at > self.frames as f64 {
@@ -492,28 +524,47 @@ impl Waveform {
         } else {
             (bin, (bin + 1).min(last))
         };
-        let a = self.statistics(left * self.bin_frames, left * self.bin_frames + 1);
+        let at_bin = |bin: usize| {
+            let start = bin * self.bin_frames;
+            self.channel_statistics(channels, start, start + 1)
+        };
+        let a = at_bin(left);
         if left == right {
             return a;
         }
-        let b = self.statistics(right * self.bin_frames, right * self.bin_frames + 1);
+        let b = at_bin(right);
         let blend = ((at - center(left)) / (center(right) - center(left))) as f32;
         std::array::from_fn(|i| a[i] + blend * (b[i] - a[i]))
     }
 
     pub(crate) fn statistics(&self, start: usize, end: usize) -> [f32; 3] {
+        self.channel_statistics(Channels::Both, start, end)
+    }
+
+    pub(crate) fn channel_statistics(
+        &self,
+        channels: Channels,
+        start: usize,
+        end: usize,
+    ) -> [f32; 3] {
         let first = (start / self.bin_frames).min(self.peaks.len());
         let last = end.div_ceil(self.bin_frames).min(self.peaks.len());
         if first >= last {
             return [0.0; 3];
         }
+        let sides = channels.sides();
         let [low, high] = self.peaks[first..last]
             .iter()
+            .flat_map(|bin| &bin[sides.clone()])
             .fold([f32::INFINITY, f32::NEG_INFINITY], |[low, high], [a, b]| {
                 [low.min(*a), high.max(*b)]
             });
-        let samples = 2 * ((last * self.bin_frames).min(self.frames) - first * self.bin_frames);
-        let squares = self.squares[first..last].iter().sum::<f64>();
+        let frames = (last * self.bin_frames).min(self.frames) - first * self.bin_frames;
+        let samples = sides.len() * frames;
+        let squares = self.squares[first..last]
+            .iter()
+            .flat_map(|bin| &bin[sides.clone()])
+            .sum::<f64>();
         [low, high, (squares / samples as f64).sqrt() as f32]
     }
 }
@@ -709,8 +760,11 @@ impl Assets {
                         if streaming {
                             Waveform::from_wav(&path, &cancelled)
                         } else {
-                            Audio::read(&path)
-                                .map(Waveform::from_audio)
+                            Audio::read_with_channels(&path)
+                                .map(|(audio, channels)| Waveform {
+                                    stereo: channels > 1,
+                                    ..Waveform::from_audio(audio)
+                                })
                                 .map_err(|error| error.to_string())
                         }
                     })
