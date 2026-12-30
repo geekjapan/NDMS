@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use eframe::egui::Color32;
 use ndms_session::{Command, CvDevice, DeviceId, DeviceKind, ProjectSession, TrackId, TrackOutput};
@@ -157,6 +158,8 @@ pub(super) struct Graph {
     /// The kind of each modulator.
     pub(super) modulators: BTreeMap<NodeId, u8>,
     pub(super) cv_ports: CvPorts,
+    /// What the parameter menus of the cards name.
+    pub(super) names: Arc<super::modulate::Names>,
 }
 
 impl Graph {
@@ -464,6 +467,7 @@ impl Graph {
             racks::detectors(&mut graph, session, strips, master);
         }
         graph.read_cv(session, strips, master);
+        graph.names = Arc::new(super::modulate::Names::of(&graph, strips));
         graph
     }
 

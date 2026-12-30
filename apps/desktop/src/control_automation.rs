@@ -4,13 +4,14 @@
 
 use eframe::egui::{self, Context, Id, Popup, Response, SetOpenCommand, Stroke, Ui, vec2};
 use ndms_session::{
-    AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit, Command, ProjectSession, Stamp,
-    TrackId,
+    AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit, Command, DeviceId, ProjectSession,
+    Stamp, TrackId,
 };
 use serde_json::Value;
 
 use crate::{
     devices_editor::HostedFocus,
+    studio::modulate,
     theme::{AMBER, DANGER, MUTED, color as themed},
 };
 
@@ -70,6 +71,21 @@ impl Control<'_> {
         self.show_inner(ui, response, None, Some(ValueEntry::Field(field)));
     }
 
+    /// The menu of a card row in the track diagram that has no lane items.
+    pub(crate) fn show_modulation(&self, ui: &Ui, response: &Response) {
+        if !response.enabled() || !modulate::offers(ui, self.session, self.target) {
+            return;
+        }
+        let stamp = self.session.stamp();
+        popup(ui, response, stamp).show(|ui| {
+            if ui.button("Reset to default").clicked() {
+                post(ui.ctx(), stamp, Request::Reset(self.reset.clone()));
+                ui.close();
+            }
+            modulate::items(ui, self.session, self.target);
+        });
+    }
+
     /// Mark a graph that is the control of one parameter.
     pub(crate) fn mark(&self, ui: &Ui, response: &Response) {
         if let Some(lane) = self.lane(None) {
@@ -104,6 +120,7 @@ impl Control<'_> {
             self.request(ui, choice, lane);
             ui.close();
         }
+        modulate::items(ui, self.session, self.target);
     }
 
     fn show_inner(
@@ -123,6 +140,7 @@ impl Control<'_> {
             Menu {
                 stamp: self.session.stamp(),
                 control: Some(&self),
+                plugin: None,
                 overridden: lane.resume.is_some(),
                 automated: lane.delete.is_some(),
                 resettable: !matches!(entry, Some(ValueEntry::Graph(_))),
@@ -245,10 +263,12 @@ pub(crate) enum Choice {
     Delete,
 }
 
+/// The menu of a plug-in's control, which is one of the parameters that the plug-in lists.
 pub(crate) fn menu(
     ui: &Ui,
     response: &Response,
     stamp: Stamp,
+    plugin: (DeviceId, usize),
     overridden: bool,
     automated: bool,
     resettable: bool,
@@ -259,6 +279,7 @@ pub(crate) fn menu(
         Menu {
             stamp,
             control: None,
+            plugin: Some(plugin),
             overridden,
             automated,
             resettable,
@@ -270,6 +291,7 @@ pub(crate) fn menu(
 struct Menu<'a> {
     stamp: Stamp,
     control: Option<&'a Control<'a>>,
+    plugin: Option<(DeviceId, usize)>,
     overridden: bool,
     automated: bool,
     resettable: bool,
@@ -306,6 +328,7 @@ fn menu_inner(
     Menu {
         stamp,
         control,
+        plugin,
         overridden,
         automated,
         resettable,
@@ -317,26 +340,7 @@ fn menu_inner(
         return None;
     }
 
-    let secondary =
-        response.contains_pointer() && ui.input(|input| input.pointer.secondary_clicked());
-    let keyboard = response.has_focus()
-        && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
-    let id = response
-        .id
-        .with(("control-automation", stamp.generation, stamp.revision));
-    let mut popup = Popup::menu(response)
-        .id(id)
-        .open_memory(if secondary || keyboard {
-            Some(SetOpenCommand::Bool(true))
-        } else if response.clicked() {
-            Some(SetOpenCommand::Bool(false))
-        } else {
-            None
-        });
-    if secondary || !keyboard && Popup::position_of_id(ui.ctx(), id).is_some() {
-        popup = popup.at_pointer_fixed();
-    }
-    popup
+    popup(ui, response, stamp)
         .show(|ui| {
             match entry {
                 Some(ValueEntry::Field(id)) if ui.button("Type value…").clicked() => {
@@ -350,9 +354,38 @@ fn menu_inner(
             if selected.is_some() {
                 ui.close();
             }
+            if let Some(control) = control {
+                modulate::items(ui, control.session, control.target);
+            } else if let Some((device, parameter)) = plugin {
+                modulate::plugin_items(ui, device, parameter);
+            }
             selected
         })
         .and_then(|menu| menu.inner)
+}
+
+fn popup<'a>(ui: &Ui, response: &'a Response, stamp: Stamp) -> Popup<'a> {
+    let secondary =
+        response.contains_pointer() && ui.input(|input| input.pointer.secondary_clicked());
+    let keyboard = response.has_focus()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    let id = response
+        .id
+        .with(("control-automation", stamp.generation, stamp.revision));
+    let popup = Popup::menu(response)
+        .id(id)
+        .open_memory(if secondary || keyboard {
+            Some(SetOpenCommand::Bool(true))
+        } else if response.clicked() {
+            Some(SetOpenCommand::Bool(false))
+        } else {
+            None
+        });
+    if secondary || !keyboard && Popup::position_of_id(ui.ctx(), id).is_some() {
+        popup.at_pointer_fixed()
+    } else {
+        popup
+    }
 }
 
 fn items(

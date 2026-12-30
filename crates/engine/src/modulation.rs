@@ -101,6 +101,26 @@ impl Address {
             _ => None,
         }
     }
+
+    fn is_hosted_effect(self, effects: &Effects, tracks: &[TrackSource]) -> bool {
+        match self.endpoint {
+            Endpoint::Audio { insert, child } => effects.is_hosted(insert, child),
+            Endpoint::InstrumentAudio {
+                track,
+                outer,
+                chain,
+                slot,
+            } => matches!(
+                tracks.get(track),
+                Some(TrackSource::Instrument(source))
+                    if source
+                        .instrument
+                        .rack(outer)
+                        .is_some_and(|rack| rack.is_hosted_chain_effect(chain, slot))
+            ),
+            _ => false,
+        }
+    }
 }
 
 enum Feed {
@@ -124,6 +144,18 @@ impl Port {
             range: Parameter { min: 0.0, max: 1.0 },
             initial: 1.0,
             feed: Feed::Output(output),
+            mapped: Vec::new(),
+            affected: Vec::new(),
+        }
+    }
+
+    /// A plug-in or Custom control, which a cable drives from 0 to 1.
+    fn normalized(address: Address, initial: f32) -> Self {
+        Self {
+            address,
+            range: Parameter { min: 0.0, max: 1.0 },
+            initial,
+            feed: Feed::Parameter(None),
             mapped: Vec::new(),
             affected: Vec::new(),
         }
@@ -347,10 +379,15 @@ impl Modulation {
         }
 
         links.retain(|link| match link.source {
-            Source::Parameter(index) if matches!(ports[index].feed, Feed::Output(_)) => {
-                ports[index].address.output(effects, prepared).is_some()
+            Source::Parameter(index) => {
+                let Port { address, feed, .. } = &ports[index];
+                match feed {
+                    Feed::Output(_) => address.output(effects, prepared).is_some(),
+                    // Nothing here reads a plug-in's control back, so such a cable stays silent.
+                    Feed::Parameter(_) => !address.is_hosted_effect(effects, prepared),
+                }
             }
-            _ => true,
+            Source::Modulator(_) => true,
         });
         for link in &links {
             let Address {
@@ -371,6 +408,21 @@ impl Modulation {
                 host.bind_cv(parameter, link.base);
             }
             match endpoint {
+                Endpoint::Audio { insert, child } => {
+                    effects.bind_cv(insert, child, parameter, link.base);
+                }
+                Endpoint::InstrumentAudio {
+                    track,
+                    outer,
+                    chain,
+                    slot,
+                } => {
+                    if let TrackSource::Instrument(source) = &mut prepared[track]
+                        && let Some(rack) = source.instrument.rack_mut(outer)
+                    {
+                        rack.bind_chain_effect_cv(chain, slot, parameter, link.base);
+                    }
+                }
                 Endpoint::InstrumentParameter { track, outer: None } => {
                     if let TrackSource::Instrument(source) = &mut prepared[track] {
                         source.instrument.bind_hosted_cv(parameter, link.base);
@@ -639,7 +691,7 @@ impl Modulation {
                             if let TrackSource::Instrument(source) = &mut tracks[track]
                                 && let Some(rack) = source.instrument.rack_mut(outer)
                             {
-                                rack.set_chain_parameter(chain, slot, parameter, value);
+                                rack.set_chain_effect_cv(chain, slot, parameter, value);
                             }
                         }
                         Endpoint::Midi {
@@ -1032,7 +1084,12 @@ impl PortResolver<'_> {
                 let device = rows(node, "devices")?
                     .get(slot)
                     .ok_or_else(|| invalid("missing CV device"))?;
+                let normalized = self.effects.cv_default(insert, None, parameter);
                 let kind = match device["builtinKind"].as_i64() {
+                    // EngineCvTopology.cpp:77-85 offers every control of a plug-in effect.
+                    Some(-1) if let Some(initial) = normalized => {
+                        return Ok(Port::normalized(address, initial));
+                    }
                     Some(kind) => u32::try_from(kind)
                         .map_err(|_| unsupported("hosted effect parameter endpoint"))?,
                     None if device["builtinKind"].is_null() => 0,
@@ -1052,9 +1109,7 @@ impl PortResolver<'_> {
                     .map(|n| n as f32);
                 (
                     if kind == 28 {
-                        let initial = self
-                            .effects
-                            .custom_cv_value(insert, parameter)
+                        let initial = normalized
                             .ok_or_else(|| invalid("invalid Custom audio CV parameter index"))?;
                         (Parameter { min: 0.0, max: 1.0 }, initial)
                     } else {
@@ -1068,9 +1123,11 @@ impl PortResolver<'_> {
                 insert,
                 child: Some((chain, slot)),
             } => {
-                let supported = self
-                    .effects
-                    .supports_cv(insert, Some((chain, slot)), parameter);
+                let child = Some((chain, slot));
+                if let Some(initial) = self.effects.cv_default(insert, child, parameter) {
+                    return Ok(Port::normalized(address, initial));
+                }
+                let supported = self.effects.supports_cv(insert, child, parameter);
                 let state = self.rack_state(insert.node, insert.slot)?;
                 let device = child_audio(state, chain, slot)?;
                 if let Some(output) =
@@ -1089,9 +1146,14 @@ impl PortResolver<'_> {
                 chain,
                 slot,
             } => {
-                let supported = self
-                    .instrument_rack(track, outer)
-                    .is_some_and(|rack| rack.supports_chain_parameter(chain, slot, parameter));
+                let rack = self.instrument_rack(track, outer);
+                if let Some(initial) =
+                    rack.and_then(|rack| rack.chain_effect_cv_default(chain, slot, parameter))
+                {
+                    return Ok(Port::normalized(address, initial));
+                }
+                let supported =
+                    rack.is_some_and(|rack| rack.supports_chain_parameter(chain, slot, parameter));
                 let state = nested_state(self.rack_state(NodeId::Track(track), None)?, outer)?;
                 let device = child_audio(state, chain, slot)?;
                 if let Some(output) =

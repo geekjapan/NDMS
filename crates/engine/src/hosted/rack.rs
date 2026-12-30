@@ -478,6 +478,18 @@ impl HostedEffect for RackPlugin {
         self.processor.set_mapped_parameter(index, value);
     }
 
+    fn cv_default(&self, index: u32) -> Option<f32> {
+        self.processor.cv_default(index)
+    }
+
+    fn bind_cv(&mut self, index: u32, base: f32) {
+        self.processor.bind_cv(index, base);
+    }
+
+    fn set_cv(&mut self, index: u32, value: f32) {
+        self.processor.set_cv(index, value);
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         self.processor
             .process_with_sidechain(frames, context.start_frame, &[], context.sidechain);

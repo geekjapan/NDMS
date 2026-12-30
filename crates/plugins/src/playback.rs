@@ -92,8 +92,8 @@ impl PluginControl {
         Ok(())
     }
 
-    /// An instrument's values in the order of its parameters, as they were after its saved
-    /// state was restored. An unreadable control is NaN. Empty until the worker is ready.
+    /// The values in the order of the parameters, as they were after the saved state was
+    /// restored. An unreadable control is NaN. Empty until the worker is ready.
     pub fn starting_values(&self) -> &[f32] {
         self.status.values.get().map_or(&[], AsRef::as_ref)
     }
@@ -575,9 +575,7 @@ impl PlaybackWorker {
         if !host.supports_au_workgroup {
             self.workgroup = None;
         }
-        if host.info().instrument {
-            let _ = self.status.values.set(starting_values(&mut host)?);
-        }
+        let _ = self.status.values.set(starting_values(&mut host)?);
         let mut revision = 1;
         self.status
             .latency_frames

@@ -926,6 +926,10 @@ impl ndms_racks::CustomEffect for CustomDevice {
     fn faulted(&self) -> bool {
         self.faulted()
     }
+
+    fn normalized_parameter(&self, slot: u32) -> Option<f32> {
+        self.normalized_parameter(slot)
+    }
 }
 
 impl Processor for CustomDevice {

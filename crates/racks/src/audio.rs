@@ -622,6 +622,45 @@ impl AudioRack {
         }
     }
 
+    /// The value from 0 to 1 of a plug-in or Custom control in a chain. Built-in effects
+    /// keep their own ranges and return `None`.
+    pub fn chain_effect_cv_default(
+        &self,
+        chain: usize,
+        slot: usize,
+        parameter: u32,
+    ) -> Option<f32> {
+        self.chains
+            .get(chain)?
+            .devices
+            .get(slot)?
+            .cv_default(parameter)
+    }
+
+    /// Reserves a plug-in's control for a cable, with the value it has without the cable.
+    pub fn bind_chain_effect_cv(&mut self, chain: usize, slot: usize, parameter: u32, base: f32) {
+        if let Some(AudioChild::Hosted(host)) = self
+            .chains
+            .get_mut(chain)
+            .and_then(|chain| chain.devices.get_mut(slot))
+        {
+            host.bind_cv(parameter, base);
+        }
+    }
+
+    /// A cable's value: from 0 to 1 for a plug-in or Custom control.
+    pub fn set_chain_effect_cv(&mut self, chain: usize, slot: usize, parameter: u32, value: f32) {
+        match self
+            .chains
+            .get_mut(chain)
+            .and_then(|chain| chain.devices.get_mut(slot))
+        {
+            Some(AudioChild::Hosted(host)) => host.set_cv(parameter, value),
+            Some(device) => device.set_parameter(parameter, value),
+            None => {}
+        }
+    }
+
     /// End a chain device's next ramp at its own automation split. Other devices keep the
     /// span given by [`Processor::set_ramp_frames`].
     pub fn limit_chain_ramp(&mut self, chain: usize, slot: usize, frames: usize) {
@@ -958,6 +997,14 @@ impl AudioChild {
             // A removed Custom knob leaves a dormant automation slot.
             Self::Custom(_) => parameter < 64,
             Self::Effect(effect) => effect.supports_parameter(parameter),
+        }
+    }
+
+    pub(crate) fn cv_default(&self, parameter: u32) -> Option<f32> {
+        match self {
+            Self::Hosted(host) => host.cv_default(parameter),
+            Self::Custom(effect) => effect.normalized_parameter(parameter),
+            Self::Bypassed | Self::UnavailableHosted | Self::Effect(_) => None,
         }
     }
 

@@ -17,6 +17,7 @@ use crate::{
     DeviceKind, ProjectSession, SessionError,
     edit::{Candidate, list},
     identity::{Identities, items},
+    program_authoring::{CustomControls, custom_kind},
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -126,25 +127,34 @@ impl ProjectSession {
             .into_iter()
             .flat_map(|device| {
                 let rack = device.rack(self.document());
+                let custom = device.custom(self.document(), self.document().manifest());
                 (0..device.parameter_count()).filter_map(move |index| {
                     if device.rack_kind().is_some() && rack.is_none() {
                         return None;
                     }
                     let info = device.parameter(index, Port::Target, true)?;
+                    let info = named_knob(info, device, custom.as_ref(), index)?;
                     Some((index, named_macro(info, rack.as_ref(), index)))
                 })
             })
     }
 
-    /// The name on screen, which only the saved rack state knows for a renamed macro.
+    /// The name on screen, which only the saved rack state or the script of a Custom device
+    /// knows.
     pub(super) fn cv_target_info(
         &self,
         target: CvParameter,
         info: CvParameterInfo,
     ) -> CvParameterInfo {
-        let rack = locate_device(self.document().manifest(), &self.current.ids, target.device)
-            .and_then(|device| device.rack(self.document()));
-        named_macro(info, rack.as_ref(), target.parameter)
+        let document = self.document();
+        let Some(device) = locate_device(document.manifest(), &self.current.ids, target.device)
+        else {
+            return info;
+        };
+        let custom = device.custom(document, document.manifest());
+        let info =
+            named_knob(info.clone(), device, custom.as_ref(), target.parameter).unwrap_or(info);
+        named_macro(info, device.rack(document).as_ref(), target.parameter)
     }
 
     pub fn cv_input(&self, owner: CvOwner, target: i32, port: CvInput) -> Option<Option<i32>> {
@@ -227,12 +237,35 @@ fn named_macro(
     info
 }
 
+/// A Custom device names its knobs in its script. A slot without a knob has no port.
+fn named_knob(
+    mut info: CvParameterInfo,
+    device: ParameterDevice<'_>,
+    custom: Option<&CustomControls>,
+    index: usize,
+) -> Option<CvParameterInfo> {
+    if device.is_custom() {
+        info.name = custom?.knob(index)?.name.clone().into();
+    }
+    Some(info)
+}
+
 fn port(info: ParameterInfo) -> CvParameterInfo {
     CvParameterInfo {
         name: info.name.into(),
         minimum: info.minimum,
         maximum: info.maximum,
         default: info.default,
+    }
+}
+
+/// A control of a plug-in or a Custom device, before its own name is known.
+fn normalized(label: &str, index: usize) -> CvParameterInfo {
+    CvParameterInfo {
+        name: format!("{label} {}", index + 1).into(),
+        minimum: 0.0,
+        maximum: 1.0,
+        default: 0.0,
     }
 }
 
@@ -250,17 +283,34 @@ impl ParameterDevice<'_> {
         ndms_racks::read_state(document, self.rack_kind()?, self.row["state"].as_str()).ok()
     }
 
-    /// An instrument plug-in. Its controls are known only while it is loaded.
-    fn is_hosted_instrument(self) -> bool {
-        self.kind == DeviceKind::Instrument
-            && self.row["pluginId"]
+    /// A plug-in. Its controls are known only while it is loaded.
+    fn is_hosted(self) -> bool {
+        let plugin = || {
+            self.row["pluginId"]
                 .as_str()
                 .is_some_and(|id| !id.is_empty())
+        };
+        match self.kind {
+            DeviceKind::Audio => self.row["builtinKind"].as_i64() == Some(-1) && plugin(),
+            DeviceKind::Instrument => plugin(),
+            DeviceKind::Midi => false,
+        }
+    }
+
+    fn is_custom(self) -> bool {
+        custom_kind(self.kind, self.row).is_ok()
+    }
+
+    /// The knobs that a Custom device's script declares. The script itself does not run.
+    fn custom(self, document: &ProjectDocument, manifest: &Value) -> Option<CustomControls> {
+        self.is_custom()
+            .then(|| CustomControls::read(document, manifest, self.kind, self.row).ok())?
     }
 
     fn parameter_count(self) -> usize {
         match self.kind {
             _ if self.rack_kind().is_some() => MACROS,
+            _ if self.is_custom() => ndms_custom::MAX_PARAMETERS,
             DeviceKind::Audio => audio_parameters(self.row).map_or(0, |(_, params)| params.len()),
             DeviceKind::Instrument => self.instrument().map_or(0, |entry| entry.parameters.len()),
             DeviceKind::Midi => self.midi().map_or(0, MidiEffectKind::param_count),
@@ -312,6 +362,14 @@ impl ParameterDevice<'_> {
                     default: 0.0,
                 })
             }
+            // EngineCvTopology.cpp:70-86 offers each control of these devices.
+            _ if self.is_custom() => (matches!(port, Port::Target)
+                && index < ndms_custom::MAX_PARAMETERS)
+                .then(|| normalized("Control", index)),
+            DeviceKind::Audio if self.is_hosted() => {
+                i32::try_from(index).ok()?;
+                matches!(port, Port::Target).then(|| normalized("Parameter", index))
+            }
             DeviceKind::Audio => {
                 let (kind, params) = audio_parameters(self.row)?;
                 let info = if CvOutput::from_parameter(kind, index).is_some() {
@@ -325,14 +383,9 @@ impl ParameterDevice<'_> {
                 };
                 info.map(self::port)
             }
-            DeviceKind::Instrument if self.is_hosted_instrument() => {
+            DeviceKind::Instrument if self.is_hosted() => {
                 i32::try_from(index).ok()?;
-                Some(CvParameterInfo {
-                    name: format!("Parameter {}", index + 1).into(),
-                    minimum: 0.0,
-                    maximum: 1.0,
-                    default: 0.0,
-                })
+                Some(normalized("Parameter", index))
             }
             DeviceKind::Instrument => {
                 let entry = self.instrument()?;
@@ -358,9 +411,13 @@ impl ParameterDevice<'_> {
         }
     }
 
-    fn value(self, document: &ProjectDocument, index: usize) -> Option<f64> {
+    fn value(self, document: &ProjectDocument, manifest: &Value, index: usize) -> Option<f64> {
         let info = self.parameter(index, Port::Target, true)?;
         let value = match self.kind {
+            _ if self.is_custom() => {
+                let controls = self.custom(document, manifest)?;
+                f64::from(controls.value(self.row, controls.knob(index)?))
+            }
             _ if self.rack_kind().is_some() => {
                 f64::from(*self.rack(document)?.macro_values.get(index)?)
             }
@@ -411,7 +468,7 @@ pub(super) fn locate_device<'a>(
         DeviceKind::Midi => strip["midiEffects"].get(slot)?,
     };
     if let CvDevice::Master { kind_id, .. } = device
-        && row["builtinKind"].as_u64() != Some(u64::from(kind_id))
+        && row["builtinKind"].as_i64() != Some(i64::from(kind_id))
     {
         return None;
     }
@@ -532,7 +589,7 @@ fn connect(
     replace: Option<(usize, CvLinkIdentity)>,
 ) -> Result<(), SessionError> {
     let device = locate_device(&edit.manifest, &edit.ids, target.device).ok_or(ENDPOINT)?;
-    let initial = if device.is_hosted_instrument() {
+    let initial = if device.is_hosted() {
         device
             .parameter(target.parameter, Port::Target, true)
             .ok_or(ENDPOINT)?;
@@ -543,7 +600,7 @@ fn connect(
             ))?
     } else {
         device
-            .value(&edit.document, target.parameter)
+            .value(&edit.document, &edit.manifest, target.parameter)
             .ok_or(ENDPOINT)?
     };
     let destination = device.track;

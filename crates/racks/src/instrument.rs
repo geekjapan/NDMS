@@ -1070,6 +1070,54 @@ impl InstrumentRack {
         }
     }
 
+    pub fn is_hosted_chain_effect(&self, chain: usize, slot: usize) -> bool {
+        matches!(
+            self.branches
+                .get(chain)
+                .and_then(|branch| branch.effects.get(slot)),
+            Some(AudioChild::Hosted(_) | AudioChild::UnavailableHosted)
+        )
+    }
+
+    /// The value from 0 to 1 of a plug-in or Custom control in a chain. Built-in effects
+    /// keep their own ranges and return `None`.
+    pub fn chain_effect_cv_default(
+        &self,
+        chain: usize,
+        slot: usize,
+        parameter: u32,
+    ) -> Option<f32> {
+        self.branches
+            .get(chain)?
+            .effects
+            .get(slot)?
+            .cv_default(parameter)
+    }
+
+    /// Reserves a plug-in's control for a cable, with the value it has without the cable.
+    pub fn bind_chain_effect_cv(&mut self, chain: usize, slot: usize, parameter: u32, base: f32) {
+        if let Some(AudioChild::Hosted(host)) = self
+            .branches
+            .get_mut(chain)
+            .and_then(|chain| chain.effects.get_mut(slot))
+        {
+            host.bind_cv(parameter, base);
+        }
+    }
+
+    /// A cable's value: from 0 to 1 for a plug-in or Custom control.
+    pub fn set_chain_effect_cv(&mut self, chain: usize, slot: usize, parameter: u32, value: f32) {
+        match self
+            .branches
+            .get_mut(chain)
+            .and_then(|chain| chain.effects.get_mut(slot))
+        {
+            Some(AudioChild::Hosted(host)) => host.set_cv(parameter, value),
+            Some(device) => device.set_parameter(parameter, value),
+            None => {}
+        }
+    }
+
     pub fn set_chain_midi_parameter(
         &mut self,
         chain: usize,

@@ -564,11 +564,61 @@ impl Effects {
         }
     }
 
-    pub(crate) fn custom_cv_value(&self, id: EffectId, parameter: u32) -> Option<f32> {
-        let Insert::Custom(custom) = self.insert(id)? else {
-            return None;
-        };
-        custom.normalized_parameter(parameter)
+    pub(crate) fn is_hosted(&self, id: EffectId, child: Option<(usize, usize)>) -> bool {
+        match (self.insert(id), child) {
+            (Some(Insert::Rack(rack)), Some((chain, slot))) => {
+                rack.is_hosted_chain_effect(chain, slot)
+            }
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (Some(Insert::Hosted(_)), None) => true,
+            _ => false,
+        }
+    }
+
+    /// The value from 0 to 1 of a plug-in or Custom control. Built-in effects keep their own
+    /// ranges and return `None`.
+    pub(crate) fn cv_default(
+        &self,
+        id: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> Option<f32> {
+        match (self.insert(id)?, child) {
+            (Insert::Rack(rack), Some((chain, slot))) => {
+                rack.chain_effect_cv_default(chain, slot, parameter)
+            }
+            (Insert::Custom(custom), None) => custom.normalized_parameter(parameter),
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (Insert::Hosted(hosted), None) => hosted.cv_default(parameter),
+            _ => None,
+        }
+    }
+
+    /// Reserves a plug-in's control for a cable, with the value it has without the cable.
+    pub(crate) fn bind_cv(
+        &mut self,
+        id: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+        base: f32,
+    ) {
+        match (self.insert_mut(id), child) {
+            (Some(Insert::Rack(rack)), Some((chain, slot))) => {
+                rack.bind_chain_effect_cv(chain, slot, parameter, base);
+            }
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (Some(Insert::Hosted(hosted)), None) => hosted.bind_cv(parameter, base),
+            _ => {}
+        }
     }
 
     fn leaf_effect(&self, id: EffectId) -> Option<&Effect> {
@@ -1377,6 +1427,13 @@ impl Effects {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if let Insert::Hosted(hosted) = effect {
+            for write in self
+                .cv_writes
+                .iter()
+                .filter(|write| write.effect == id && write.child.is_none())
+            {
+                hosted.set_cv(write.parameter, write.value);
+            }
             let key = effect_sidechain(tracks, key, 0, frames.len());
             hosted.process_with_sidechain(frames, start, &[], key);
             return false;
@@ -1458,7 +1515,7 @@ impl Effects {
             for write in self.cv_writes.iter().filter(|write| write.effect == id) {
                 match (&mut *effect, write.child) {
                     (Insert::Rack(rack), Some((chain, slot))) => {
-                        rack.set_chain_parameter(chain, slot, write.parameter, write.value);
+                        rack.set_chain_effect_cv(chain, slot, write.parameter, write.value);
                     }
                     (effect, None) => {
                         effect.set_parameter(write.parameter, write.value);

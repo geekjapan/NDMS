@@ -692,7 +692,7 @@ impl DeviceEditor {
             playback.rack_hosted_parameters(session)
         });
         self.cv_ports = session.map_or_else(Default::default, |session| {
-            playback.instrument_cv_ports(session)
+            playback.plugin_cv_ports(session)
         });
     }
 

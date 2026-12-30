@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, DeviceKind, ProjectSession, Stamp, TrackId};
 
 use super::{Strip, StudioInput};
 use crate::{devices_editor::ModularCardSize, settings::Language, theme};
@@ -17,6 +17,7 @@ mod cv;
 mod layout;
 mod midi;
 mod model;
+pub(crate) mod modulate;
 mod modulators;
 mod scope;
 mod shortcuts;
@@ -242,6 +243,7 @@ impl Editor {
                 .is_some_and(|(old, _)| old.generation != stamp.generation)
             {
                 self.layout = None;
+                self.cv = cv::Editor::default();
                 self.cv_scopes = scope::Editor::default();
                 self.front = None;
                 self.focused = None;
@@ -250,7 +252,7 @@ impl Editor {
                 self.no_match = false;
             }
             self.patch = None;
-            self.cv = cv::Editor::default();
+            self.cv = self.cv.after_edit();
             let graph = Graph::project(session, strips, scope.is_none(), Some(devices));
             self.approval_revision = approval_revision;
             self.cv_scopes.retain(&graph.nodes);
@@ -328,7 +330,9 @@ impl Editor {
             .any(|changed| changed);
             if search.changed() || filters_changed || graph_changed || scope_changed {
                 self.patch = None;
-                self.cv = cv::Editor::default();
+                if search.changed() || filters_changed || scope_changed {
+                    self.cv = cv::Editor::default();
+                }
                 let found = graph.search(strips, &self.search, &self.signals, scope);
                 self.no_match = !self.search.trim().is_empty() && found.is_none();
                 if search.changed()
@@ -806,6 +810,18 @@ impl Editor {
                                 && jack == Jack::Cv
                                 && graph.cv_devices.contains_key(&node.id)
                         });
+                        // ModularView.Cards.cs:225-247: an instrument keeps the menu of its card.
+                        let menu = (controls.stage != DeviceKind::Instrument)
+                            .then(|| graph.cv_devices.get(&node.id))
+                            .flatten()
+                            .map(|&device| modulate::Card {
+                                names: graph.names.clone(),
+                                track,
+                                id,
+                                device,
+                                ports: graph.cv_ports.get(&device).cloned(),
+                                language,
+                            });
                         let hit = card.add_enabled_ui(device_edits, |ui| {
                             let remove = controls.show(
                                 ui,
@@ -823,14 +839,21 @@ impl Editor {
                                 .max_height(body_height)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    devices.modular_card(
-                                        ui,
-                                        session,
-                                        (track, id, controls.stage, controls.slot),
-                                        language,
-                                        (size, remove, capture_cv),
-                                        &mut input.commands,
-                                    )
+                                    let (hit, choice) = modulate::around(ui, menu, |ui| {
+                                        devices.modular_card(
+                                            ui,
+                                            session,
+                                            (track, id, controls.stage, controls.slot),
+                                            language,
+                                            (size, remove, capture_cv),
+                                            &mut input.commands,
+                                        )
+                                    });
+                                    if let Some(choice) = choice {
+                                        let song = (graph, session);
+                                        self.cv.modulate(ui, song, node, choice, input);
+                                    }
+                                    hit
                                 })
                                 .inner
                         });
@@ -1300,6 +1323,8 @@ impl Editor {
             }
         }
         self.cv.show(ui, graph, session, language, input);
+        self.cv
+            .show_link(ui, graph, (device_edits, language), input);
     }
 
     pub(super) fn show_scope_windows(

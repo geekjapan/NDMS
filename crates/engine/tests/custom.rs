@@ -1152,6 +1152,24 @@ fn check_rack_grant(kind: ndms_racks::RackKind, nested: bool, master: bool) {
     };
     lane["automation"][0]["suppressRead"] = json!(true);
     check(&manifest, 0.75, true);
+    // EngineCvTopology.cpp:70-86 lets a cable drive a Custom knob in a chain.
+    let lane = if master {
+        &mut manifest["master"]
+    } else {
+        &mut manifest["tracks"][0]
+    };
+    lane["modulators"] = json!([{"id":0,"kind":4,"depth":1.0}]);
+    lane["cvLinks"] = json!([{
+        "source":0, "targetKind":0, "targetChain":0, "targetSlot":1, "param":1,
+        "device":match (audio, nested) {
+            (true, _) => 0,
+            (_, false) => -1,
+            (_, true) => ndms_racks::grouping::DRUM_BASE,
+        },
+        "base":0.75, "depth":-0.5
+    }]);
+    check(&manifest, 0.25, false);
+    check(&manifest, 0.25, true);
     let mut graph =
         Renderer::prepare_with_custom(&doc.with_manifest(manifest).unwrap(), RATE, &programs)
             .unwrap();

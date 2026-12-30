@@ -13,6 +13,7 @@ use crate::studio::{StudioInput, StudioState};
 mod cables;
 mod cv;
 mod master;
+mod modulate;
 mod modulators;
 mod racks;
 mod scope;
@@ -36,6 +37,7 @@ struct Surface {
     devices: crate::devices_editor::DeviceEditor,
     selected: Option<ndms_session::TrackId>,
     editable: bool,
+    language: Language,
 }
 
 impl Surface {
@@ -55,7 +57,7 @@ impl Surface {
             session,
             selected,
             &mut devices,
-            (None, true),
+            (None, true, Language::English),
             vec![],
         );
         let mut surface = Self {
@@ -66,6 +68,7 @@ impl Surface {
             devices,
             selected,
             editable: true,
+            language: Language::English,
         };
         if surface.studio.routing.view != super::View::Global {
             surface.click(session, "Routing graph");
@@ -90,7 +93,7 @@ impl Surface {
             session,
             self.selected,
             &mut self.devices,
-            (cv, self.editable),
+            (cv, self.editable, self.language),
             events,
         );
         self.tree = output.platform_output.accesskit_update.unwrap();
@@ -158,7 +161,11 @@ fn frame(
     session: &ProjectSession,
     selected: Option<ndms_session::TrackId>,
     devices: &mut crate::devices_editor::DeviceEditor,
-    (cv, editable): (Option<crate::playback::cv_monitors::CvReadback<'_>>, bool),
+    (cv, editable, language): (
+        Option<crate::playback::cv_monitors::CvReadback<'_>>,
+        bool,
+        Language,
+    ),
     events: Vec<egui::Event>,
 ) -> (StudioInput, egui::FullOutput) {
     let mut input = StudioInput::default();
@@ -178,7 +185,7 @@ fn frame(
                     session,
                     selected,
                     None,
-                    Language::English,
+                    language,
                     crate::studio::ModularCards {
                         headers: None,
                         shortcuts: Some(&Default::default()),

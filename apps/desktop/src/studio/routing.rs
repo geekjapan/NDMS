@@ -16,6 +16,7 @@ use super::{StudioInput, index, label, project_tracks, track_name};
 
 mod graph;
 pub(crate) use graph::activity::{Activity, RoutingMeters};
+pub(crate) use graph::modulate;
 
 pub(super) use graph::Editor as RoutingEditor;
 
