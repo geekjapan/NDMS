@@ -5,6 +5,7 @@ mod mosaic {
     mod loading;
     mod sf2_import;
     mod sfz;
+    mod swap;
 }
 
 use std::fs;

@@ -442,10 +442,11 @@ impl Desktop {
                 replace: !self.recording.loop_record_replace(),
             }),
             TempoDown | TempoUp => {
-                let bpm = (workspace.song.base_bpm.round()
-                    + if id == TempoUp { 1.0 } else { -1.0 })
-                .clamp(20., 300.);
-                Action::PanelCommands(stamp, vec![Command::SetTempo { bpm }])
+                let step = if id == TempoUp { 1 } else { -1 };
+                let bpm = self
+                    .stepped_tempo_bpm(step)
+                    .unwrap_or(workspace.song.base_bpm);
+                Action::TempoGesture(stamp, Some(crate::record::tempo::Gesture::Set(bpm)))
             }
             NewInstrument | NewAudio | NewReturn => {
                 let index = match id {

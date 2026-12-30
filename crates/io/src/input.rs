@@ -99,15 +99,21 @@ pub struct InputClock {
 #[derive(Clone, Default)]
 pub struct RecordingClock {
     host_time: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    frames_after_origin: i64,
+    count_in: Option<ndms_realtime::CountInClock>,
     rolling_frame: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl RecordingClock {
-    /// Start input at a fixed sample offset after the first count-in callback.
-    pub fn after_count_in(mut self, frames: i64) -> Self {
-        self.frames_after_origin = frames;
+    /// Start input on the first sample after the count-in, which moves while its tempo changes.
+    pub fn after_count_in(mut self, count_in: impl Into<ndms_realtime::CountInClock>) -> Self {
+        self.count_in = Some(count_in.into());
         self
+    }
+
+    /// The take's first sample, counted from the first output sample that this clock started on.
+    /// The output renders ahead of the input, so the input reaches a final value.
+    pub(crate) fn frames_after_origin(&self) -> i64 {
+        (self.count_in.as_ref()).map_or(0, |clock| clock.frames().try_into().unwrap_or(i64::MAX))
     }
 
     pub fn start(&self, host_time: u64) {

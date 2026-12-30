@@ -279,9 +279,7 @@ impl Map {
                     cycle: selection.zone == Some(index) && matches!(part, Part::Move),
                 }));
                 selection.zone = Some(index);
-            } else if matches!(target, Target::Track { .. })
-                && let Some(pitch) = self.key_at(origin)
-            {
+            } else if let Some(pitch) = self.key_at(origin) {
                 capture = Some(Capture::Key(HeldKey {
                     frame,
                     target,

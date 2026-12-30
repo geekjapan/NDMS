@@ -381,7 +381,9 @@ mod tests {
                 slot: Some(0)
             },
         ));
-        assert_eq!(replacement.position(), 3000);
+        // The playhead keeps its sample while the slot keeps its beat 0.0625: reference
+        // Transport.h 47-59 and RenderSessionAndMonitor.cpp 222-247.
+        assert_eq!(replacement.position(), 1500);
         replacement.process(&mut [[0.0; 2]; 4000]);
         assert_eq!(active.iter().map(step).collect::<Vec<_>>(), [0.0; 2]);
         replacement.process(&mut [[0.0; 2]; 5100]);

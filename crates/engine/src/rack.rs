@@ -7,11 +7,11 @@ use ndms_midi::{MidiEvent, MidiTimeline};
 use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
 use ndms_project::ProjectDocument;
 use ndms_racks::{InstrumentRack, MidiRack, RackKind, RackState};
-use ndms_transport::{MeterMap, TempoMap};
+use ndms_transport::{MeterMap, MeterMarker, TempoMap};
 use serde_json::Value;
 
 use crate::{
-    Frame, InstrumentKeys, MIX_FRAMES, RenderError,
+    Frame, InstrumentKeys, MIX_FRAMES, RenderError, SessionMeter,
     custom::{CustomDevice, CustomPrograms},
     instrument::push_bounded,
     instrument_automation::AutomationClock,
@@ -367,6 +367,13 @@ impl TrackInstrument {
         }
     }
 
+    pub(crate) fn twin_input(&self) -> Option<std::sync::Arc<ndms_instruments::TwinInput>> {
+        match self {
+            Self::Leaf(instrument) => ndms_instruments::TwinInput::observe(instrument),
+            _ => None,
+        }
+    }
+
     pub(crate) fn sample_playheads(&self) -> Option<[f32; SAMPLE_PLAYHEADS]> {
         match self {
             Self::Leaf(instrument) => instrument.sample_playheads(),
@@ -465,13 +472,24 @@ impl TrackInstrument {
         }
     }
 
+    /// The pinned transport hands its signature to every instrument, wherever it sits
+    /// (RenderHelpers.h:305, RackInstrument.h:51).
+    fn set_scene_meter(&mut self, meter: Option<SessionMeter>) {
+        let meter = meter
+            .map(|meter| MeterMarker::new(0, meter.numerator.into(), meter.denominator.into()));
+        match self {
+            Self::Leaf(leaf) => leaf.set_scene_meter(meter),
+            Self::Rack(rack, _) => rack.set_scene_meter(meter),
+            _ => {}
+        }
+    }
+
     pub(crate) fn reset_voices_for_stop(&mut self) {
         match self {
             Self::Rack(rack, _) => rack.reset_voices_for_stop(),
             _ => self.reset(),
         }
     }
-
     pub(crate) fn process(
         &mut self,
         (frames, keys): (&mut [Frame], InstrumentKeys<'_>),
@@ -481,6 +499,7 @@ impl TrackInstrument {
         beat: f64,
         bpm: f64,
     ) {
+        self.set_scene_meter(keys.scene_meter);
         match self {
             Self::ExternalMidi(destination) => {
                 if let Some(destination) = destination {

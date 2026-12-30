@@ -237,11 +237,15 @@ fn zones(layout: &MosaicLayout) -> Vec<Value> {
     layout.zones.iter().enumerate().map(|(index, zone)| {
         let [low, high] = zone.keys.map(|note| note_name(note.into()));
         let [soft, loud] = zone.velocities;
-        json!({"index":index,"file":format!("Sample {}",zone.file+1),
+        let mut row = json!({"index":index,"file":format!("Sample {}",zone.file+1),
             "root":note_name(zone.root.into()),"keys":format!("{low}-{high}"),"velocity":format!("{soft}-{loud}"),
             "group":zone.group,"step":zone.step,"release":zone.release,
             "tuneCents":zone.tune_cents,"gainDb":zone.gain_db,"pan":zone.pan,
-            "loop":LOOPS[usize::from(zone.loop_mode)]})
+            "loop":LOOPS[usize::from(zone.loop_mode)]});
+        if zone.crossfade > 0.0 {
+            row["crossfadeMs"] = json!((f64::from(zone.crossfade) * 1e5).round() / 100.0);
+        }
+        row
     }).collect()
 }
 

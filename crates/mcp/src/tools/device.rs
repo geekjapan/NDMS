@@ -1293,6 +1293,11 @@ pub(crate) fn edit_parameters(
         .unwrap_or_default();
     let sample = sampler::sample(&target, session, host);
     let mut restart = None;
+    // Raw edits stop the call before any unit value is read (DeviceInterfaceTools.cs:126,226-288
+    // at ea4778c2). Mosaic and profiled audio effects check part and raw together in Plan.
+    if !args["raw"].is_null() && !mosaic::supports(&target) && profiles::of(&target).is_none() {
+        raw::parse(&args["raw"], &parameters)?;
+    }
     let commands = if let Some(profile) = midi::profile(&target) {
         profile.changes(&target, &parameters, args, transport)?
     } else if eq8::supports(&target) {

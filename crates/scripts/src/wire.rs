@@ -1297,6 +1297,7 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
             "gainDb",
             "pan",
             "loop",
+            "crossfadeMs",
             "group",
             "step",
             "release",

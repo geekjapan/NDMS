@@ -51,19 +51,22 @@ fn listener_clock_follows_the_playing_scene_at_its_effective_phase() {
     audio.process(&mut [[0.0; 2]; 1]);
     let snapshot = control.snapshot();
     assert_eq!(snapshot.active_scene, Some(0));
+    // The scene's 90 BPM puts one second on the fourth eighth: reference Transport.h 47-59.
     assert_eq!(
         poll(snapshot),
         [
-            ("bar".into(), json!({"bar": 2, "beat": 2})),
-            ("beat".into(), json!({"bar": 2, "beat": 2})),
+            ("bar".into(), json!({"bar": 2, "beat": 1})),
+            ("beat".into(), json!({"bar": 2, "beat": 1})),
             ("tempo".into(), json!({"bpm": 90.0})),
         ],
     );
-    audio.process(&mut [[0.0; 2]; 16_000]);
-    assert_eq!(
-        poll(control.snapshot()),
-        [("beat".into(), json!({"bar": 2, "beat": 3}))],
-    );
+    for beat in [2, 3] {
+        audio.process(&mut [[0.0; 2]; 16_000]);
+        assert_eq!(
+            poll(control.snapshot()),
+            [("beat".into(), json!({"bar": 2, "beat": beat}))],
+        );
+    }
     audio.process(&mut [[0.0; 2]; 16_000]);
     assert_eq!(
         poll(control.snapshot()),

@@ -701,12 +701,7 @@ fn recording_clip(
     let color = theme::track_color(track_palette_index(tracks, index));
     let (length, content) = if let Some((preview, frame)) = input {
         let tempo = session.playback_tempo().ok()?;
-        let relative_beat = |frame: u64| {
-            let frame = frame
-                .saturating_sub(plan.count_in_frames)
-                .max(plan.start_frame);
-            (tempo.frame_to_beat(frame, plan.rate) - plan.start_beat).max(0.0)
-        };
+        let relative_beat = |frame: u64| take.beats(&tempo, frame.into());
         let duration = relative_beat(frame);
         match plan.kind {
             SessionTakeKind::Audio => (
@@ -724,9 +719,7 @@ fn recording_clip(
                 });
                 let end = notes.clone().map(|(_, _, end)| end).fold(0.0, f64::max);
                 let length = (((end + 1e-6) / 4.0).ceil() * 4.0).max(4.0);
-                let length = plan
-                    .clip_length(&tempo, frame.saturating_sub(plan.count_in_frames))
-                    .map_or(length, |limit| length.min(limit));
+                let length = (take.length(&tempo, frame)).map_or(length, |limit| length.min(limit));
                 let bars = preview_note_bars(
                     notes.map(|(pitch, start, end)| (pitch, start, end - start)),
                     length,

@@ -13,6 +13,7 @@ use std::{
     path::Path,
     ptr::{self, NonNull, addr_of},
     slice,
+    sync::{Mutex, PoisonError},
 };
 use vst::{
     api::{
@@ -54,11 +55,21 @@ thread_local! {
     static HOST: Cell<*const HostContext> = const { Cell::new(ptr::null()) };
 }
 
+/// The parameter each loaded effect reported last. An editor may report from its own thread,
+/// where [`HOST`] is not set.
+static TOUCHES: Mutex<Vec<(usize, Option<u32>)>> = Mutex::new(Vec::new());
+
+fn touches<T>(change: impl FnOnce(&mut Vec<(usize, Option<u32>)>) -> T) -> T {
+    change(&mut TOUCHES.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 struct HostContext {
     id: i32,
     sample_rate: u32,
     level: Cell<i32>,
     time: UnsafeCell<TimeInfo>,
+    /// The host changes a parameter now, so a report from this thread is not a touch.
+    setting: Cell<bool>,
 }
 
 impl HostContext {
@@ -71,6 +82,7 @@ impl HostContext {
                 sample_rate: f64::from(sample_rate),
                 ..TimeInfo::default()
             }),
+            setting: Cell::new(false),
         }
     }
 
@@ -108,6 +120,19 @@ extern "C" fn host_callback(
     }
     if matches!(opcode, Ok(HostOp::CanDo)) && editor::can_resize(data) {
         return 1;
+    }
+    if matches!(opcode, Ok(HostOp::Automate)) {
+        let own = HOST.with(|host| unsafe { host.get().as_ref() }.is_some_and(|h| h.setting.get()));
+        if !own {
+            touches(|effects| {
+                if let Some((_, touched)) =
+                    effects.iter_mut().find(|(at, _)| *at == effect as usize)
+                {
+                    *touched = u32::try_from(index).ok();
+                }
+            });
+        }
+        return 0;
     }
     HOST.with(|host| {
         // Foreign callbacks on other threads cannot use the worker's control state.
@@ -189,6 +214,7 @@ impl Effect {
             processing: false,
             editor: None,
         };
+        touches(|effects| effects.push((effect.as_ptr() as usize, None)));
         if plugin.dispatch(OpCode::GetApiVersion, 0, 0, ptr::null_mut(), 0.0) < 2400 {
             return Err(PluginError::Rejected(
                 "VST2.4-compatible plugin required".into(),
@@ -339,6 +365,7 @@ impl Drop for Effect {
     fn drop(&mut self) {
         self.close_editor();
         self.stop();
+        touches(|effects| effects.retain(|(at, _)| *at != self.effect.as_ptr() as usize));
         self.dispatch(OpCode::Shutdown, 0, 0, ptr::null_mut(), 0.0);
     }
 }
@@ -897,10 +924,19 @@ impl PluginBackend for Vst2Unit {
         let set = self
             .set_parameter_fn
             .ok_or(PluginError::Protocol("VST2 parameter setter missing"))?;
-        self.plugin
-            .host
-            .invoke(|| set(self.plugin.effect.as_ptr(), id as i32, value));
+        let host = &self.plugin.host;
+        host.setting.set(true);
+        host.invoke(|| set(self.plugin.effect.as_ptr(), id as i32, value));
+        host.setting.set(false);
         Ok(())
+    }
+
+    fn take_last_touched(&mut self) -> Option<u32> {
+        let effect = self.plugin.effect.as_ptr() as usize;
+        touches(|effects| {
+            let (_, touched) = effects.iter_mut().find(|(at, _)| *at == effect)?;
+            touched.take()
+        })
     }
 
     fn parameter_text(&mut self, id: u32) -> Result<String, PluginError> {
