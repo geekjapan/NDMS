@@ -21,7 +21,14 @@ pub use approval::WorkerExecutable;
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
-pub use approval::{ApprovedBinary, StagedBinary};
+mod authority;
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+pub use authority::{ApprovedBinary, StagedBinary};
+mod registered;
+pub use registered::{RegisteredUnit, UnitKey, UnitSource};
 
 #[cfg(any(
     unix,
@@ -43,7 +50,8 @@ mod playback;
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub use client::{
-    OpenCancellation, PluginHost, probe, probe_binary, scan, scan_binary, scan_binary_cancellable,
+    OpenCancellation, PluginHost, probe, probe_binary, registered_units, scan, scan_binary,
+    scan_binary_cancellable,
 };
 #[cfg(unix)]
 pub use playback::{AudioUnitTarget, AudioUnitWorkgroups};
@@ -52,7 +60,7 @@ pub use playback::{AudioUnitTarget, AudioUnitWorkgroups};
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub use playback::{
-    PlaybackConfig, PluginCommand, PluginControl, PluginEffect, PluginEvent,
+    ParameterTouches, PlaybackConfig, PluginCommand, PluginControl, PluginEffect, PluginEvent,
     prepare_playback_for_callback, start_binary_playback_for_callback, start_playback,
     start_playback_for_callback,
 };
@@ -443,10 +451,58 @@ impl MidiEvent {
 #[serde(deny_unknown_fields)]
 pub struct PluginState {
     id: PluginId,
+    #[serde(with = "state_bytes")]
     bytes: Vec<u8>,
 }
 
+/// Small states stay number lists, which older v3 workers read. Larger ones are Base64 text.
+mod state_bytes {
+    use std::fmt;
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserializer, Serialize, Serializer, de};
+
+    const MAX_LIST_BYTES: usize = 32 * 1024;
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], out: S) -> Result<S::Ok, S::Error> {
+        if bytes.len() <= MAX_LIST_BYTES {
+            bytes.serialize(out)
+        } else {
+            out.serialize_str(&STANDARD.encode(bytes))
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+
+        impl<'de> de::Visitor<'de> for Bytes {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str("plug-in state bytes")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<Vec<u8>, E> {
+                STANDARD.decode(text).map_err(E::custom)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut list: A) -> Result<Vec<u8>, A::Error> {
+                let mut bytes = Vec::new();
+                while let Some(byte) = list.next_element()? {
+                    bytes.push(byte);
+                }
+                Ok(bytes)
+            }
+        }
+
+        input.deserialize_any(Bytes)
+    }
+}
+
 impl PluginState {
+    /// The largest state that NDMS saves for a plug-in: as large as any other saved device state.
+    pub const MAX_BYTES: usize = 128 * 1024 * 1024;
+
     pub fn from_bytes(id: PluginId, bytes: Vec<u8>) -> Result<Self, PluginError> {
         let state = Self { id, bytes };
         state.validate_for(id)?;
@@ -463,7 +519,7 @@ impl PluginState {
 
     #[doc(hidden)]
     pub fn validate_for(&self, id: PluginId) -> Result<(), PluginError> {
-        if self.id != id || self.bytes.is_empty() || self.bytes.len() > 32 * 1024 {
+        if self.id != id || self.bytes.is_empty() || self.bytes.len() > Self::MAX_BYTES {
             return Err(PluginError::InvalidState);
         }
         Ok(())

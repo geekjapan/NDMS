@@ -16,7 +16,8 @@ use crate::{
 
 #[derive(Clone, Copy)]
 pub(crate) enum Sampling {
-    Stopped,
+    /// Live input on a stopped transport reads every lane at the parked beat.
+    Parked(f64),
     BlockStart,
     SongGrid,
 }
@@ -114,11 +115,16 @@ struct Lane {
 }
 
 impl MidiAutomation {
-    pub(crate) fn swap_curve(&mut self, parameter: usize, curve: &mut Automation) -> bool {
+    pub(crate) fn swap_curve(
+        &mut self,
+        child: Option<(usize, usize)>,
+        parameter: usize,
+        curve: &mut Automation,
+    ) -> bool {
         let Some(lane) = self
             .lanes
             .iter_mut()
-            .find(|lane| !lane.driven_by_cv && lane.child.is_none() && lane.parameter == parameter)
+            .find(|lane| !lane.driven_by_cv && lane.child == child && lane.parameter == parameter)
         else {
             return false;
         };
@@ -339,7 +345,7 @@ impl MidiAutomation {
         let grid = Grid::new(clock, frame);
         for lane in self.lanes.iter().filter(|lane| !lane.driven_by_cv) {
             let value = match sampling {
-                Sampling::Stopped => continue,
+                Sampling::Parked(beat) => lane.curve.value_at(beat),
                 Sampling::BlockStart => lane.curve.value_at(beat),
                 Sampling::SongGrid => lane.curve.sample_piece(
                     grid.frame,

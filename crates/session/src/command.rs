@@ -143,7 +143,10 @@ impl ClipWarpMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClipEnvelopeLane {
     Volume,
+    /// An audio clip only.
     Pan,
+    /// A MIDI clip only. It scales the velocity of the notes.
+    Velocity,
 }
 
 impl ClipEnvelopeLane {
@@ -151,6 +154,7 @@ impl ClipEnvelopeLane {
         match self {
             Self::Volume => "volumeEnvelope",
             Self::Pan => "panEnvelope",
+            Self::Velocity => "velocityEnvelope",
         }
     }
 }
@@ -225,7 +229,7 @@ pub enum RecordInput {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
     Audio,
@@ -473,6 +477,12 @@ pub enum Command {
     LoadRhythmVoiceSample {
         track: TrackId,
         voice: u8,
+        sample: PreparedDeviceSample,
+    },
+    #[serde(skip)]
+    AddMosaicZone {
+        track: TrackId,
+        changes: crate::MosaicZoneEdit,
         sample: PreparedDeviceSample,
     },
     #[serde(skip)]
@@ -849,6 +859,28 @@ pub enum Command {
         start_beat: f64,
         clip: ClipSnapshot,
     },
+    /// Fill each track's slots from `scene` down with its copied clips in time order. `bpm`
+    /// is the playing tempo, which gives an unwarped clip its length in beats.
+    #[serde(skip)]
+    PasteClipsToSession {
+        clips: Vec<(TrackId, ClipSnapshot)>,
+        scene: usize,
+        bpm: f64,
+    },
+    /// Land the clips at their beats, or all of them later by the same amount when one
+    /// would cover a clip.
+    #[serde(skip)]
+    PasteClipBlock {
+        clips: Vec<(TrackId, f64, ClipSnapshot)>,
+    },
+    /// Land one pass of each slot (its track and scene) on the track that follows it. They
+    /// start together, after any clips one of them would cover.
+    #[serde(skip)]
+    PasteSessionSlots {
+        slots: Vec<(TrackId, usize, TrackId)>,
+        start_beat: f64,
+        move_slots: bool,
+    },
     #[serde(skip)]
     PasteClipRange {
         clips: Vec<(TrackId, f64, ClipSnapshot)>,
@@ -983,6 +1015,16 @@ pub enum Command {
         delay_ms: f64,
         fade_ms: f64,
         replace_bend: bool,
+    },
+    /// Write a manual vibrato depth envelope to an unused continuous MIDI CC lane on `clip`
+    /// (Nota PianoRollView.Vibrato.cs:63-99).
+    GenerateNoteVibratoController {
+        clip: ClipId,
+        notes: Vec<NoteId>,
+        controller: u8,
+        depth_percent: f64,
+        delay_ms: f64,
+        fade_ms: f64,
     },
     #[serde(skip)]
     StoreNoteLilt {
@@ -1207,6 +1249,11 @@ pub enum Command {
     AppendMasterBuiltinEffect {
         kind: i32,
         preset: Option<(crate::preset::PresetPatch, (String, String))>,
+    },
+    /// Put the effect that was just appended to the Master at this position.
+    #[serde(skip)]
+    PlaceMasterEffect {
+        index: usize,
     },
     MoveDevice {
         device: DeviceId,
@@ -1585,6 +1632,16 @@ pub enum Command {
         expected_state: Option<String>,
         bytes: Vec<u8>,
     },
+    /// One mapped move that automation recording writes to a lane. The plug-in plays it already.
+    #[serde(skip)]
+    RecordHostedParameter {
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
+        value: f64,
+        /// The value a new lane starts from. The plug-in reports it shortly after the move.
+        before: Option<f64>,
+    },
     #[serde(skip)]
     SetHostedPluginPreview {
         device: DeviceId,
@@ -1662,6 +1719,21 @@ impl Command {
             track,
             voice,
             sample: PreparedDeviceSample::new(asset, 60, name),
+        }
+    }
+
+    /// Add a new zone with owner-approved audio to a native Mosaic instrument (F2315-9).
+    pub fn add_mosaic_zone(
+        track: TrackId,
+        changes: crate::MosaicZoneEdit,
+        asset: PreparedAudio,
+        root: u8,
+        name: String,
+    ) -> Self {
+        Self::AddMosaicZone {
+            track,
+            changes,
+            sample: PreparedDeviceSample::new(asset, root, name),
         }
     }
 

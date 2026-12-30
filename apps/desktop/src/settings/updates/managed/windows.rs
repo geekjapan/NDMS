@@ -32,6 +32,9 @@ use windows_sys::Win32::{
 
 const MANIFEST: &str = "licenses/package.json";
 const DESKTOP: &str = "ndms-desktop.exe";
+/// The setup writes it beside the listed files, so the manifest cannot name it.
+/// An install from before it existed lacks it, and nothing here runs it.
+const UNINSTALLER: &str = "Uninstall.exe";
 const PROGRAMS: [&str; 5] = [
     DESKTOP,
     "ndms.exe",
@@ -223,6 +226,8 @@ fn verify(root: &Path, version: &str, expected: &str) -> io::Result<()> {
             if dirs.remove(&relative) {
                 directory(&entry.path())?;
                 pending.push((entry.path(), format!("{relative}/")));
+            } else if relative == UNINSTALLER {
+                locked(&entry.path())?;
             } else {
                 let expected = doc
                     .files

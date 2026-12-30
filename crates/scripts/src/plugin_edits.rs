@@ -50,7 +50,7 @@ struct SharedCatalog {
     plugin_automation: Option<automation::Publication>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Catalog {
     entries: Vec<Entry>,
     pub(crate) automation: Option<automation::Publication>,

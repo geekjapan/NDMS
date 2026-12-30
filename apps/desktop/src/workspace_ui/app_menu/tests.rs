@@ -324,7 +324,8 @@ fn f1946_keyboard_focus_alt_chords_and_ime_keep_text_editing() {
     assert!(labeled(&ui.idle(), "File").is_none());
     ui.frame(Modifiers::NONE, vec![Event::Ime(ImeEvent::Disabled)]);
 
-    let before = ui.frame(Modifiers::ALT, vec![]);
+    // X11 can report the end of text input together with the key.
+    let before = ui.frame(Modifiers::ALT, vec![Event::Ime(ImeEvent::Disabled)]);
     assert!(labeled(&before, "File").is_none());
     ui.idle();
     let opened = ui.idle();
@@ -409,10 +410,13 @@ fn f1946_collapsed_and_full_menus_run_mixer_and_transport_and_reflect_the_state(
             Some(egui::accesskit::Toggled::True)
         );
         ui.press(Key::Escape);
+        // The click is no step to undo (EngineTransport.cpp:203-208).
+        assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
         ui.app.dispatch(Action::Undo, &ui.ctx);
-        assert!(!manifest(&ui.app));
-        ui.app.dispatch(Action::Redo, &ui.ctx);
         assert!(manifest(&ui.app));
+        let transport = submenu(&mut ui, "Transport");
+        ui.click(&transport, &click);
+        assert!(!manifest(&ui.app));
     }
 }
 
@@ -518,4 +522,44 @@ fn f1946_grid_menu_shows_the_saved_binding_and_checks_the_actual_setting() {
         labeled(&grid, &snap).unwrap().1.toggled(),
         Some(egui::accesskit::Toggled::False)
     );
+}
+
+#[test]
+fn f1946_the_edit_menu_lists_every_command_in_every_view() {
+    for (view, maximized) in [
+        (View::Arrangement, false),
+        (View::Session, false),
+        (View::Modular, false),
+        (View::Arrangement, true),
+    ] {
+        let mut ui = Harness::new();
+        ui.app.settings.current.show_menu_bar = true;
+        ui.app.view = view;
+        ui.app.clip_maximized = maximized;
+        let tree = ui.idle();
+        ui.click(&tree, "Edit");
+        ui.idle();
+        let tree = ui.idle();
+        for label in [
+            "Duplicate",
+            "Insert scene",
+            "Split",
+            "Consolidate",
+            "Duplicate time",
+            "Insert silence",
+            "Lock envelopes",
+            "Cut",
+            "Copy",
+            "Paste",
+            "Paste bounced audio",
+            "Delete",
+        ] {
+            let found = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label())
+                .any(|name| name == label || name.starts_with(label));
+            assert!(found, "{label} is missing, maximized: {maximized}");
+        }
+    }
 }

@@ -76,12 +76,12 @@ impl Pending {
             } => Ok(DeviceActionReadback::UtilityGain { live, gain }),
             SessionOutcome::DeviceAction {
                 live,
-                result: BuiltinDeviceOutcome::LevelMeasurement(measurement),
-            } => Ok(DeviceActionReadback::Level { live, measurement }),
+                result: BuiltinDeviceOutcome::AutoShiftLearn(learned),
+            } => Ok(DeviceActionReadback::AutoShiftLearn { live, learned }),
             SessionOutcome::DeviceAction {
                 live,
-                result: BuiltinDeviceOutcome::LearnedKey(key),
-            } => Ok(DeviceActionReadback::LearnedKey { live, key }),
+                result: BuiltinDeviceOutcome::LevelMeasurement(measurement),
+            } => Ok(DeviceActionReadback::Level { live, measurement }),
             SessionOutcome::DeviceAction {
                 result: BuiltinDeviceOutcome::Unmeasured,
                 ..
@@ -99,7 +99,11 @@ impl Pending {
             } => {
                 let applied = expected == session.stamp()
                     && receipt.stamp == stamp(session)
-                    && matches!(result, Ok(DeviceActionReadback::State { .. }));
+                    && matches!(
+                        result,
+                        Ok(DeviceActionReadback::State { .. }
+                            | DeviceActionReadback::AutoShiftLearn { .. })
+                    );
                 let _ = reply.try_send(if applied {
                     Ok(())
                 } else {

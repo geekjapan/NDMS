@@ -12,7 +12,7 @@ const TEMP: &str = "NDMS_SAVE_TEST_WORKING_DIR";
 const SCRIPT_ID: &str = "9296d77f-1728-4cca-95e3-f81b2442b416";
 const SCRIPT: &str = "scripting/9296d77f-1728-4cca-95e3-f81b2442b416.js";
 
-fn change(doc: &ProjectDocument, bpm: u32) -> ProjectDocument {
+pub(crate) fn change(doc: &ProjectDocument, bpm: u32) -> ProjectDocument {
     let mut manifest = doc.manifest().clone();
     manifest["transport"]["bpm"] = json!(bpm);
     doc.with_manifest(manifest).unwrap()
@@ -30,7 +30,7 @@ fn with_script(doc: &ProjectDocument, source: &str) -> ProjectDocument {
 }
 
 /// A song with a recorded version, a note from its owner and a nested asset.
-fn song(dir: &Path, name: &str, bpm: u32) -> ProjectDocument {
+pub(crate) fn song(dir: &Path, name: &str, bpm: u32) -> ProjectDocument {
     let saved = save_version(&change(&ProjectDocument::new(), bpm), &dir.join(name), None).unwrap();
     fs::write(saved.root().join("Lyrics.txt"), b"first verse").unwrap();
     fs::create_dir_all(saved.root().join("sketches")).unwrap();
@@ -56,14 +56,14 @@ fn retained(doc: &ProjectDocument) -> Vec<RetainedCopy> {
     retained_copies(doc.root()).unwrap()
 }
 
-fn bpm(path: &Path) -> u64 {
+pub(crate) fn bpm(path: &Path) -> u64 {
     ProjectDocument::open(path).unwrap().manifest()["transport"]["bpm"]
         .as_u64()
         .unwrap()
 }
 
 /// Every file of a tree, to show that nothing in it changed.
-fn tree(root: &Path) -> BTreeMap<PathBuf, (u64, [u8; 32])> {
+pub(crate) fn tree(root: &Path) -> BTreeMap<PathBuf, (u64, [u8; 32])> {
     Contents::read(root).unwrap().0
 }
 
@@ -200,16 +200,19 @@ fn an_outside_change_keeps_every_copy() {
         Err(HistoryError::ChangedProject(_))
     ));
     assert_eq!(bpm(doc.root()), 125);
-    // Another process holds the project.
-    let doc = ProjectDocument::open(doc.root()).unwrap();
-    let (copy, saved, previous) = save(&change(&doc, 127), true);
-    let lock = io::lock_directory(saved.root()).unwrap();
-    assert!(matches!(
-        copy.settle_previous(&previous),
-        Err(HistoryError::Busy(_))
-    ));
-    assert_eq!(bpm(&previous), 125);
-    drop(lock);
+    // Another process holds the project. Windows cannot lock a folder.
+    #[cfg(unix)]
+    {
+        let doc = ProjectDocument::open(doc.root()).unwrap();
+        let (copy, saved, previous) = save(&change(&doc, 127), true);
+        let lock = io::lock_directory(saved.root()).unwrap();
+        assert!(matches!(
+            copy.settle_previous(&previous),
+            Err(HistoryError::Busy(_))
+        ));
+        assert_eq!(bpm(&previous), 125);
+        drop(lock);
+    }
 }
 
 #[test]
@@ -426,6 +429,7 @@ fn a_stop_at_any_stage_keeps_the_project_and_what_only_the_copy_holds() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_shared_folder_becomes_private_before_its_versions_are_switched() {
     use std::os::unix::fs::PermissionsExt;

@@ -384,6 +384,17 @@ impl ProjectSession {
         Ok(self.twin_program(source.into())?.pattern(pattern)?.into())
     }
 
+    /// Whether a clip would play the same notes on the same parts as this pattern.
+    pub fn twin_converts_pattern<'a>(
+        &self,
+        source: impl Into<TwinSource<'a>>,
+        pattern: u8,
+    ) -> Result<bool, SessionError> {
+        Ok(self
+            .twin_program(source.into())?
+            .can_convert_pattern(pattern))
+    }
+
     pub fn twin_routes<'a>(
         &self,
         source: impl Into<TwinSource<'a>>,
@@ -460,6 +471,23 @@ pub(crate) fn apply_rack(
     chain: usize,
     edit: &TwinEdit,
 ) -> Result<bool, SessionError> {
+    change_rack_program(rack, chain, |program| edit_program(program, edit))
+}
+
+/// The patterns of a preset go to a Twin on a rack chain too (PresetService.cs:200).
+pub(crate) fn load_rack_patterns(
+    rack: &mut RackState,
+    chain: usize,
+    patterns: &native::PresetPatterns,
+) -> Result<bool, SessionError> {
+    change_rack_program(rack, chain, |program| Ok(program.load_patterns(patterns)?))
+}
+
+fn change_rack_program(
+    rack: &mut RackState,
+    chain: usize,
+    change: impl FnOnce(&mut TwinProgram) -> Result<(), SessionError>,
+) -> Result<bool, SessionError> {
     let child = rack
         .chains
         .get_mut(chain)
@@ -471,7 +499,7 @@ pub(crate) fn apply_rack(
         })
         .ok_or(SessionError::InvalidEdit("chain needs a Twin instrument"))?;
     let mut program = read_chain_program(child.payload.bytes().unwrap_or_default())?;
-    edit_program(&mut program, edit)?;
+    change(&mut program)?;
     let Some(state) = program.edited_state() else {
         return Ok(false);
     };

@@ -755,16 +755,6 @@ impl Processor for DynamicEq {
         self.gate.observe(silent && crate::quiet_audio(frames));
     }
 
-    fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
-        if id != 0 {
-            return false;
-        }
-        if let Some(meter) = &mut self.meter {
-            meter.clear();
-        }
-        true
-    }
-
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
         Some(crate::ScopeLayout::Deferred)
     }
@@ -797,6 +787,18 @@ impl Processor for DynamicEq {
             .filter(|band| band.config.active)
             .map(|band| band.reduction as f32)
             .fold(0.0, f32::min)
+    }
+
+    fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
+        if id != 0 {
+            return false;
+        }
+        let latency = self.latency_frames();
+        if let Some(meter) = &mut self.meter {
+            meter.clear();
+            meter.publish(&self.bands, latency, false);
+        }
+        true
     }
 
     fn reset(&mut self) {

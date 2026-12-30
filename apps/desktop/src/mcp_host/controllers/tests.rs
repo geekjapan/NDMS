@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::time::{Duration, Instant};
-
 use eframe::egui::Context;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::mcp_host::appearance::http_tests;
 
 #[test]
 fn f2315_parameter_pass_withdraws_script_learn_before_the_next_midi_poll() {
@@ -57,7 +54,6 @@ fn f2315_parameter_pass_withdraws_script_learn_before_the_next_midi_poll() {
 
 #[test]
 fn session_selection_http_shares_only_the_current_session_view() {
-    use crate::mcp_host::appearance::http_tests;
     use ndms_project::ProjectDocument;
 
     let fixture = tempfile::tempdir().unwrap();
@@ -104,7 +100,7 @@ fn session_selection_http_shares_only_the_current_session_view() {
     http_tests::assert_disabled(&read(&mut app));
 }
 
-fn tick(app: &mut Desktop, ctx: &Context) {
+fn poll(app: &mut Desktop, ctx: &Context) {
     let workspace = app.workspace.as_mut().unwrap();
     let selected = workspace.selected_track();
     let commands = app.midi_monitor.poll(
@@ -118,36 +114,12 @@ fn tick(app: &mut Desktop, ctx: &Context) {
         let stamp = workspace.session.stamp();
         workspace.session.apply(stamp, &commands).unwrap();
     }
-    app.tick_mcp(ctx);
 }
 
 fn call(app: &mut Desktop, ctx: &Context, name: &str, args: Value) -> Value {
-    let endpoint: SocketAddr = app.mcp.server.as_ref().unwrap().local_addr();
-    let body = json!({
-        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args},
-    })
-    .to_string();
-    let caller = std::thread::spawn(move || {
-        let timeout = Duration::from_secs(3);
-        let mut connection = TcpStream::connect_timeout(&endpoint, timeout).unwrap();
-        connection.set_read_timeout(Some(timeout)).unwrap();
-        write!(
-            connection,
-            "POST /mcp HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        ).unwrap();
-        let mut response = String::new();
-        connection.read_to_string(&mut response).unwrap();
-        let (_, payload) = response.split_once("\r\n\r\n").unwrap();
-        serde_json::from_str::<Value>(payload).unwrap()
-    });
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !caller.is_finished() && Instant::now() < deadline {
-        tick(app, ctx);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let reply = caller.join().unwrap();
-    tick(app, ctx);
+    let reply = http_tests::call(app, ctx, name, args, |app| poll(app, ctx));
+    poll(app, ctx);
+    app.tick_mcp(ctx);
     reply
 }
 

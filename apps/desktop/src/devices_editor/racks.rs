@@ -7,10 +7,10 @@ use eframe::egui::{self, Ui};
 use ndms_project::ProjectDocument;
 use ndms_racks::{Child, EmbeddedSample, RackKind, RackState};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
-    Card, Chain, device_name, kind, mosaic,
+    Card, Chain, builtin_kind, device_name, mosaic,
     parameters::{Parameter, parameter_groups, parameters},
     registered_slug, sampler,
     window::{ChildAddress as WindowChild, ChildOpen, DockControls, rack_child_open_controls},
@@ -270,6 +270,33 @@ impl RackInspector {
         }
     }
 
+    /// The Custom Audio Effect of a chain in a window of its own, with the same review.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show_detached_custom(
+        &mut self,
+        ui: &mut Ui,
+        chain: Chain<'_>,
+        card: Card<'_>,
+        (outer_chain, index, slot): (Option<usize>, usize, usize),
+        bypassed: bool,
+        commands: &mut Vec<Command>,
+        surface: RackSurface<'_>,
+    ) {
+        let mut root = RackEditor::new(
+            card,
+            chain.session,
+            chain.track,
+            commands,
+            &mut self.confirmation,
+            &mut self.pending_custom,
+            &surface,
+        );
+        match outer_chain {
+            Some(outer) => root.nested(outer).show_custom(ui, index, slot, bypassed),
+            None => root.show_custom(ui, index, slot, bypassed),
+        }
+    }
+
     pub(super) fn request_removal(
         &mut self,
         stamp: Stamp,
@@ -302,7 +329,11 @@ impl RackInspector {
 }
 
 pub(super) fn rack_kind(card: Card<'_>) -> Option<RackKind> {
-    match (card.stage, kind(card)) {
+    builtin_rack(card.stage, card.value)
+}
+
+pub(super) fn builtin_rack(stage: DeviceKind, value: &Value) -> Option<RackKind> {
+    match (stage, builtin_kind(stage, value)) {
         (DeviceKind::Instrument, Some(3)) => Some(RackKind::Instrument),
         (DeviceKind::Instrument, Some(4)) => Some(RackKind::Drum),
         (DeviceKind::Audio, Some(5)) => Some(RackKind::Audio),
@@ -465,7 +496,7 @@ impl RackDetails {
                 self.show_children(ui, index, edit, outer_chain, dock, open);
             });
             let title = row.inner.union(toggle).with_new_rect(row.response.rect);
-            child_interaction::chain_row(ui, &title, self.controls.kind, chain, index, edit);
+            child_interaction::chain_row(ui, &title, self.controls.kind, &self.chains, index, edit);
             if rename {
                 // The row takes the keyboard focus above, so the name asks for it afterwards.
                 authoring::ask_rename(ui.ctx(), authoring::chain_row_id(edit.device(), index));
@@ -759,7 +790,7 @@ fn child_device(
                         .iter()
                         .any(|entry| entry.kind == child.kind)
             }
-            _ => parameters.as_ref().is_ok_and(|values| !values.is_empty()),
+            _ => custom || parameters.as_ref().is_ok_and(|values| !values.is_empty()),
         };
     let address = (can_detach
         || stage != DeviceKind::Instrument

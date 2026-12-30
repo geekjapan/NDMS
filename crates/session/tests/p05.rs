@@ -1198,3 +1198,178 @@ fn stored_lilt_takes_retime_the_release_and_keep_drawn_bends_on_copies_and_bypas
     session.redo(session.stamp()).unwrap();
     assert_eq!(get(&session), &after);
 }
+
+/// Nota PianoRollView.Vibrato.cs:63-99 writes a trapezoidal vibrato depth envelope to an unused
+/// continuous CC lane and rejects reserved/switch/automated/used CCs and overlapping notes.
+#[test]
+fn f0739_manual_vibrato_writes_cc_envelope_validates_constraints_and_undoes() {
+    let manifest = json!({
+        "formatVersion": 39,
+        "transport": { "bpm": 120.0 },
+        "tracks": [{
+            "name": "Lead",
+            "type": 1,
+            "midiClips": [{
+                "startBeat": 0.0,
+                "lengthBeats": 4.0,
+                "notes": [
+                    { "pitch": 60, "start": 0.0, "length": 1.0, "velocity": 0.8 },
+                    { "pitch": 62, "start": 1.0, "length": 1.0, "velocity": 0.8 },
+                    { "pitch": 64, "start": 2.5, "length": 0.1, "velocity": 0.8 },
+                    { "pitch": 67, "start": 0.25, "length": 0.5, "velocity": 0.8, "muted": true }
+                ]
+            }, {
+                "startBeat": 4.0,
+                "lengthBeats": 4.0,
+                "notes": [
+                    { "pitch": 65, "start": 0.0, "length": 1.0, "velocity": 0.8 }
+                ]
+            }]
+        }]
+    });
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let clip0 = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let clip1 = session.clip_id(track, ClipKind::Midi, 1).unwrap();
+    let n0 = session.note_id(clip0, 0).unwrap();
+    let n1 = session.note_id(clip0, 1).unwrap();
+    let n_short = session.note_id(clip0, 2).unwrap();
+    let n_muted = session.note_id(clip0, 3).unwrap();
+    let n_other = session.note_id(clip1, 0).unwrap();
+    let before = get(&session).clone();
+
+    // Reject reserved (6, 38, 98), switch (64..=69), short-only, and cross-clip selections.
+    for bad_cc in [6, 38, 64, 69, 98, 120] {
+        assert!(
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::GenerateNoteVibratoController {
+                        clip: clip0,
+                        notes: vec![n0],
+                        controller: bad_cc,
+                        depth_percent: 40.0,
+                        delay_ms: 50.0,
+                        fade_ms: 50.0,
+                    }]
+                )
+                .is_err(),
+            "CC {bad_cc} should be rejected"
+        );
+    }
+    assert!(
+        session
+            .apply(
+                session.stamp(),
+                &[Command::GenerateNoteVibratoController {
+                    clip: clip0,
+                    notes: vec![n0, n_other],
+                    controller: 1,
+                    depth_percent: 40.0,
+                    delay_ms: 50.0,
+                    fade_ms: 50.0,
+                }]
+            )
+            .is_err()
+    );
+    assert!(
+        session
+            .apply(
+                session.stamp(),
+                &[Command::GenerateNoteVibratoController {
+                    clip: clip0,
+                    notes: vec![n_short],
+                    controller: 1,
+                    depth_percent: 40.0,
+                    delay_ms: 50.0,
+                    fade_ms: 50.0,
+                }]
+            )
+            .is_err()
+    );
+
+    // Adjacent notes with delay=0 deduplicate the shared zero point at beat 1.0,
+    // muted overlapping note is ignored, and short note is skipped.
+    // At 120 BPM (2 beats/sec), delay=0, fade=50ms -> 0.1 beats.
+    apply(
+        &mut session,
+        &[Command::GenerateNoteVibratoController {
+            clip: clip0,
+            notes: vec![n1, n0, n_short],
+            controller: 1,
+            depth_percent: 50.0,
+            delay_ms: 0.0,
+            fade_ms: 50.0,
+        }],
+    );
+    let after = get(&session).clone();
+    let lane = &after["tracks"][0]["midiClips"][0]["controllers"][0];
+    assert_eq!(lane["ctl"], 1);
+    let beats: Vec<f64> = lane["beats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    let values: Vec<f64> = lane["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    let expected_beats = [0.0, 0.1, 0.9, 1.0, 1.1, 1.9, 2.0];
+    let expected_values = [0.0, 0.5, 0.5, 0.0, 0.5, 0.5, 0.0];
+    assert_eq!(beats.len(), expected_beats.len());
+    for (got, exp) in beats.iter().zip(expected_beats) {
+        assert!((got - exp).abs() < 1e-9, "{beats:?} vs {expected_beats:?}");
+    }
+    for (got, exp) in values.iter().zip(expected_values) {
+        assert!(
+            (got - exp).abs() < 1e-9,
+            "{values:?} vs {expected_values:?}"
+        );
+    }
+
+    // Re-running on an already populated CC lane is rejected.
+    assert!(
+        session
+            .apply(
+                session.stamp(),
+                &[Command::GenerateNoteVibratoController {
+                    clip: clip0,
+                    notes: vec![n0],
+                    controller: 1,
+                    depth_percent: 40.0,
+                    delay_ms: 50.0,
+                    fade_ms: 50.0,
+                }]
+            )
+            .is_err()
+    );
+
+    // Undo restores the empty clip; unmuting the overlapping note rejects CC generation.
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(get(&session), &before);
+    apply(
+        &mut session,
+        &[Command::SetNoteMute {
+            note: n_muted,
+            muted: false,
+        }],
+    );
+    assert!(
+        session
+            .apply(
+                session.stamp(),
+                &[Command::GenerateNoteVibratoController {
+                    clip: clip0,
+                    notes: vec![n0],
+                    controller: 11,
+                    depth_percent: 40.0,
+                    delay_ms: 50.0,
+                    fade_ms: 50.0,
+                }]
+            )
+            .is_err()
+    );
+}

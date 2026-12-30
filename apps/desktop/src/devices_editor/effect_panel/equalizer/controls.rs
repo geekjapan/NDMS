@@ -65,6 +65,17 @@ pub(super) fn header(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: O
             toggle(ui, panel, collision, "Sidechain collision");
             toggle(ui, panel, layout.piano, "Piano ruler");
             toggle(ui, panel, layout.labels, "Band labels");
+            ui.separator();
+            if ui
+                .add_enabled(
+                    panel.observer.is_some() && panel.card.value["bypassed"] != true,
+                    egui::Button::new("Reset peaks"),
+                )
+                .clicked()
+            {
+                panel.device_action(0, 0, 0.0);
+                ui.close();
+            }
         });
     });
 }
@@ -173,7 +184,7 @@ pub(super) fn band(
                 let thr = panel.value(base + 6);
                 number(ui, panel, base + 6, "Thresh", thr, (1, " dB"), 0.15);
                 toggle(ui, panel, 109 + selected, "Auto threshold");
-                band_key(ui, panel, selected);
+                band_key_menu(ui, panel, selected);
             });
             if view == VIEW_XL {
                 timing(ui, panel, selected);
@@ -196,26 +207,30 @@ pub(super) fn band(
     });
 }
 
-/// The key of one band. The global sidechain keys every band until one of them takes its own
-/// signal; the others then keep the external key (DynamicEqDeviceBody.cs:331-344).
-pub(super) fn band_key(ui: &mut Ui, panel: &mut Panel<'_>, selected: usize) {
-    const ALL: usize = 81;
-    const KEY: usize = 84;
-    let all = panel.value(ALL) >= 0.5;
-    let mut external = usize::from(all || panel.value(KEY + selected) >= 0.5);
-    let before = external;
-    let response = choice_box(ui, "Band key", &["Self", "External"], 0..2, &mut external);
-    panel.automation(ui, KEY + selected, &response);
-    if external == before {
+pub(super) fn band_key_menu(ui: &mut Ui, panel: &mut Panel<'_>, selected: usize) {
+    let global_ext = panel.value(81) >= 0.5;
+    let old = usize::from(global_ext || panel.value(84 + selected) >= 0.5);
+    let mut next = old;
+    let response = choice_box(ui, "Band key", &["Self", "External"], 0..2, &mut next);
+    panel.automation(ui, 84 + selected, &response);
+    if next == old {
         return;
     }
-    if external == 0 && all {
-        for other in (0..8).filter(|&band| band != selected) {
-            panel.set(KEY + other, 1.0);
+    // DynamicEqDeviceBody.cs:331-343: selecting Self while global External key is active
+    // moves all other bands to External and clears the global switch in one edit.
+    if next == 0 {
+        if global_ext {
+            for other in 0..8 {
+                if other != selected {
+                    panel.set(84 + other, 1.0);
+                }
+            }
+            panel.set(81, 0.0);
         }
-        panel.set(ALL, 0.0);
+        panel.set(84 + selected, 0.0);
+    } else {
+        panel.set(84 + selected, 1.0);
     }
-    panel.set(KEY + selected, external as f64);
 }
 
 fn timing(ui: &mut Ui, panel: &mut Panel<'_>, selected: usize) {

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::{END, EPSILON, Region, Remap, array, lanes, number};
 use crate::audio_clock::whole_frames;
+use crate::audio_region::keep_marked_region;
 use crate::clip_edit::{AudioGeometry, audio_geometry, played_frames};
 use crate::edit::{Candidate, object, set_number, validate_position, validate_span};
 use crate::identity::ClipIdentity;
@@ -88,14 +89,6 @@ pub(super) fn apply(
         return Ok(());
     };
     for (track, identity) in tracks.iter_mut().zip(&mut edit.ids.0) {
-        if track["frozenState"]
-            .as_str()
-            .is_some_and(|state| !state.is_empty())
-        {
-            return Err(SessionError::InvalidEdit(
-                "section content cannot remap frozen track audio",
-            ));
-        }
         let mut copied = Vec::new();
         for kind in [ClipKind::Midi, ClipKind::Audio] {
             let field = kind.field();
@@ -904,6 +897,8 @@ fn slice_audio(
             };
         set_number(clip, "sourceOffsetFrames", offset, 0.)?;
         clip["lengthFrames"] = json!(tail - head);
+        let whole = (source.offset, source.frames);
+        keep_marked_region(clip, whole, (offset, tail - head));
     }
     if mode == AudioSlice::Section {
         object(clip, "audio clip")?.remove("clipSourceId");

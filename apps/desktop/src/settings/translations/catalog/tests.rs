@@ -11,6 +11,14 @@ use std::{
     time::Instant,
 };
 
+#[test]
+fn f2138_the_translation_catalog_is_read_through_the_proxy() {
+    let asked = crate::settings::updates::tests::asked_of_a_proxy(|network| {
+        assert_eq!(fetch_through(network, INDEX, 1), Err(UNREACHABLE));
+    });
+    assert_eq!(asked, "CONNECT raw.githubusercontent.com:443 HTTP/1.1");
+}
+
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const HASH: &str = "7fb1533646276f1334f034cb374bd90620c3404856d1930e6942d62e2f08ff47";
 const FRENCH: &str = r#"{"formatVersion":2,"code":"fr","name":"Francais","plural":"one_is_0_1","strings":{"common.file":"Fichier"}}"#;

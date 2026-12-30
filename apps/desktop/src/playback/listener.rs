@@ -5,10 +5,19 @@ use serde_json::Value;
 
 /// Only controls that change the prepared renderer. Volume and pan stay on the
 /// fader path so a gesture can take precedence without rebuilding the graph.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub(crate) struct ListenerGraph {
     tracks: Vec<(usize, &'static str, Value)>,
     pub(super) transport: Vec<(&'static str, Value)>,
+    /// Where the device states that `tracks` names are kept.
+    devices: Option<Box<ProjectDocument>>,
+}
+
+impl PartialEq for ListenerGraph {
+    fn eq(&self, other: &Self) -> bool {
+        // The names of device states come from their content.
+        self.tracks == other.tracks && self.transport == other.transport
+    }
 }
 
 impl ListenerGraph {
@@ -26,6 +35,14 @@ impl ListenerGraph {
                     graph.tracks.push((i, key, track[key].clone()));
                 }
             }
+            for key in ["instrument", "devices", "midiEffects"] {
+                if track[key] != before["tracks"][i][key] {
+                    graph.tracks.push((i, key, track[key].clone()));
+                    graph
+                        .devices
+                        .get_or_insert_with(|| Box::new(preview.clone()));
+                }
+            }
         }
         if let Some(bpm) = tempo {
             graph.transport.push(("bpm", Value::from(bpm)));
@@ -36,6 +53,16 @@ impl ListenerGraph {
             }
         }
         graph
+    }
+
+    /// The previewed tempo, and whether it leads over a Tempo lane.
+    pub(super) fn tempo(&self, session: &ProjectSession) -> Option<(TempoMap, bool)> {
+        let (_, bpm) = self.transport.iter().find(|(key, _)| *key == "bpm")?;
+        let tempo = TempoMap::constant(bpm.as_f64()?).ok()?;
+        Some((
+            tempo,
+            session.tempo_automated() || session.tempo_overridden(),
+        ))
     }
 
     pub(super) fn apply(&self, document: ProjectDocument) -> Result<ProjectDocument, String> {
@@ -58,7 +85,9 @@ impl ListenerGraph {
                 }
             }
         }
-        document
+        self.devices
+            .as_deref()
+            .unwrap_or(&document)
             .with_manifest(data)
             .map_err(|error| error.to_string())
     }
@@ -71,6 +100,17 @@ impl Playback {
                 .output
                 .as_mut()
                 .is_some_and(|output| output.control().listener_preview_pending())
+    }
+
+    pub(super) fn follow_listener_tempo(&mut self, session: &ProjectSession, next: &ListenerGraph) {
+        let Ok(project) = session.playback_tempo() else {
+            return;
+        };
+        let project = (project, session.tempo_overridden());
+        let before = self.listener_graph.tempo(session);
+        let (before, was_held) = before.unwrap_or_else(|| project.clone());
+        let (after, held) = next.tempo(session).unwrap_or(project);
+        self.move_playhead(&before, &after, held || was_held);
     }
 
     pub(crate) fn sync_listener_graph(

@@ -51,6 +51,7 @@ fn new(state: Option<&[u8]>, dto: Value, rate: u32) -> Result<Instrument, Instru
             ("text.wav", &b"not audio"[..]),
             ("cut.wav", &wav[..wav.len() - 100]),
             ("empty.wav", &[]),
+            ("other.wav", &wav[..]),
         ] {
             std::fs::write(bundle.join("samples").join(name), bytes).unwrap();
         }
@@ -670,3 +671,5 @@ fn pad_insert_readback_and_actions_stay_with_the_graph_that_plays_the_pads() {
 
 #[path = "rhythm/automation.rs"]
 mod automation;
+#[path = "rhythm/edits.rs"]
+mod edits;

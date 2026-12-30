@@ -345,7 +345,12 @@ fn factory_kits_drag_from_browser_to_existing_and_new_tracks() {
         );
         assert!(session.track_id(1).is_none());
 
-        let empty = Pos2::new(1060.0, 440.0);
+        // The lanes of the turned grid are 73 high beside the mixer rows, after heads of 44, so the
+        // empty space starts lower (SessionView.Axis.cs:58, 65-73, 81).
+        let empty = match orientation {
+            SessionGridOrientation::Down => Pos2::new(1060.0, 440.0),
+            SessionGridOrientation::Across => Pos2::new(1060.0, 590.0),
+        };
         start_drag(&mut desktop, empty);
         finish(&mut desktop, empty, original + 2);
         let session = &desktop.workspace.as_ref().unwrap().session;

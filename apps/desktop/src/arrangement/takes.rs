@@ -177,6 +177,7 @@ impl Arrangement {
                 .anchor(header)
                 .open_memory(menu)
                 .show(|ui| {
+                    menu::header(ui, &label, None, "");
                     for (label, command) in [
                         (
                             "Use whole take",
@@ -187,18 +188,28 @@ impl Arrangement {
                             },
                         ),
                         (
+                            "Flatten takes",
+                            Command::FlattenAudioTakes { track: track.id },
+                        ),
+                        (
                             "Delete take",
                             Command::DeleteAudioTake {
                                 track: track.id,
                                 take_id: id,
                             },
                         ),
-                        (
-                            "Flatten takes",
-                            Command::FlattenAudioTakes { track: track.id },
-                        ),
                     ] {
-                        let button = ui.add_enabled(!frozen, Button::new(label));
+                        let (icon, ink) = match command {
+                            Command::CompAudioTake { .. } => (menu::Glyph::Tick, None),
+                            Command::FlattenAudioTakes { .. } => {
+                                (menu::Glyph::Consolidate, Some(themed(DANGER)))
+                            }
+                            _ => {
+                                ui.separator();
+                                (menu::Glyph::Trash, Some(themed(DANGER)))
+                            }
+                        };
+                        let button = menu::command(ui, icon, label, ink, !frozen, "");
                         if keyboard && label == "Use whole take" {
                             button.request_focus();
                         }

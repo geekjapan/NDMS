@@ -28,10 +28,13 @@ mod plugin_edits;
 pub use patch::{
     MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, PatchValueKind, ToolPatchPorts,
     preview_tool_patch, preview_tool_patch_with_tools, tool_patch_block_at, tool_patch_block_kinds,
-    tool_patch_ports, tool_patch_value_wire_error, validate_reviewable_tool_patch,
-    validate_tool_patch,
+    tool_patch_errors, tool_patch_ports, tool_patch_value_wire_error,
+    validate_reviewable_tool_patch, validate_tool_patch,
 };
 mod process;
+#[cfg(feature = "worker")]
+#[doc(hidden)]
+pub use process::LISTENER_WORKER;
 #[cfg(all(windows, feature = "worker"))]
 #[doc(hidden)]
 pub use process::windows::serve_windows_worker;
@@ -50,13 +53,15 @@ mod sections;
 pub use sections::listener_sections;
 mod sidechains;
 mod source_reads;
+pub use arrangement::launcher::{SessionRuntimeView, SessionSlotState, SessionSlotView};
 pub use bundle::{
     BundleScript, BundleScriptKind, new_script_id, review_bundle_script, review_library_script,
     review_library_script_in, review_session_script,
 };
 pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 pub use exchange::{ImportedTool, read_nota_tool};
-pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
+pub use listeners::{ListenerOverlay, ListenerSession, ListenerSpec, ScriptInspection, StopMode};
+pub use midi_routes::{SharedMidiInput, SharedMidiOutput};
 pub use source_reads::{
     SharedCustomDeviceSource, SharedCustomDeviceState, SharedUserToolDeclaration,
     SharedUserToolDraft, SharedUserToolSource,
@@ -80,7 +85,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use ndms_session::{
     Command, CommandSnapshot, EditPreview, ProjectSession, SessionError, Stamp, TrackId,
@@ -170,6 +175,9 @@ pub struct SourceDiagnostic {
     pub message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<String>,
+    /// The lines of the log that `warn` wrote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<usize>,
 }
 
 impl std::fmt::Display for SourceDiagnostic {
@@ -564,7 +572,7 @@ impl ScriptHost {
         inspection: &ScriptInspection,
     ) -> Result<ListenerSession, ScriptError> {
         review.verify_session(session)?;
-        if inspection.stamp != session.stamp()
+        if inspection.stamp.generation != session.stamp().generation
             || inspection.fingerprint != review.fingerprint()
             || inspection.listeners.is_empty()
         {
@@ -584,10 +592,11 @@ impl ScriptHost {
             declaration: inspection.tool.clone(),
             generation: session.stamp().generation,
             cancel: Cancellation::default(),
-            preview: None,
+            overlay: ListenerOverlay::default(),
             listeners: inspection.listeners.clone(),
             approval: inspection.approval.clone(),
             in_flight: Arc::default(),
+            worker: Arc::default(),
         })
     }
 
@@ -629,7 +638,7 @@ impl ScriptHost {
         request.user_tools = Self::lower_tools(None, tools)?;
         // Leave room for a caller, its arguments and track IDs without reserving session IDs.
         request.source.clear();
-        request.new_track_ids = Some(vec![u32::MAX; MAX_EDITS]);
+        request.new_track_ids = Some(vec![u32::MAX; MAX_TRACKS]);
         // A control byte in a valid JS comment can become six JSON bytes (\\u00xx).
         if serde_json::to_vec(&request)?.len() + 6 * MAX_SOURCE + MAX_ARGUMENTS > wire::MAX_REQUEST
         {
@@ -862,7 +871,7 @@ impl ScriptHost {
         let mut reserved = Vec::new();
         let new_track_ids = matches!(mode, RunMode::Run | RunMode::Published { .. }).then(|| {
             let mut public_ids = Vec::new();
-            for _ in 0..MAX_EDITS.min(MAX_TRACKS - count) {
+            for _ in count..MAX_TRACKS {
                 let reservation = session.reserve_track();
                 let Some(public_id) = script_track_id(reservation.id()) else {
                     break;
@@ -942,6 +951,7 @@ impl ScriptHost {
             reserved,
             review,
             event_permit: None,
+            listener_worker: None,
             version_publication: None,
             midi_controller_lease: None,
             theme_action_lease: None,
@@ -1047,7 +1057,13 @@ impl ScriptHost {
                 "hosted automation is not shared for this revision",
             ));
         }
-        let outcome = process::evaluate(&self.executable, &run.request, check)?;
+        let outcome = match &run.listener_worker {
+            Some(worker) => worker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .evaluate(&self.executable, &run.request, check)?,
+            None => process::evaluate(&self.executable, &run.request, check)?,
+        };
         let output = outcome.map_err(|failure| {
             failure.into_error(javascript_line_breaks(&run.request.source).count() + 1)
         })?;
@@ -1421,11 +1437,20 @@ impl ScriptHost {
                 {
                     return Err(ScriptError::Input("user preset edits are not approved"));
                 }
+                if request.mosaic_sound().is_some() {
+                    if !matches!(run.request.mode, RunMode::Run) {
+                        return Err(ScriptError::Input(
+                            "factory Mosaic presets require a local tool run",
+                        ));
+                    }
+                    loaded_mosaic_preset = true;
+                }
                 let mut reservation = None;
                 let staged = request
                     .stage(
                         &mut project,
                         &mut arrangement,
+                        &mut staged_mosaic_programs,
                         || {
                             let (id, reserved) = reserved.next()?;
                             reservation = Some(reserved);
@@ -1434,7 +1459,13 @@ impl ScriptHost {
                         |reference| (run.user_preset_resolver.as_deref()?)(reference),
                     )
                     .map_err(ScriptError::Input)?;
-                staged.append_commands(&mut ids, reservation, &mut commands)?;
+                staged.append_commands(&mut ids, reservation, &mut commands, |sound| {
+                    check()?;
+                    Ok(ndms_session::PreparedFactoryMosaicPreset::prepare(
+                        sound,
+                        || check().is_err(),
+                    )?)
+                })?;
             } else if let Some((track, destination)) = sample_info::import::stage_destination(
                 &mut project,
                 &mut arrangement,
@@ -1890,6 +1921,7 @@ impl ScriptHost {
             stop_mode: output.stop_mode,
             result: output.result,
             log: output.log,
+            warnings: output.warnings,
         })
     }
 
@@ -2224,6 +2256,7 @@ impl ScriptHost {
                 result: Value::Null,
                 draft: None,
                 log: Vec::new(),
+                warnings: Vec::new(),
             };
             *next = Some(HostContinuation::new(self.clone(), staged));
             return Ok(outcome);
@@ -2443,7 +2476,9 @@ fn validate_edit_access(
             validate_clip_edits = true;
         }
         let operation = edit.destructive_operation();
-        let requires_change = edit.requires_change_tool();
+        // Events were limited to restorable values above.
+        let requires_change =
+            edit.requires_change_tool() && !matches!(request.mode, RunMode::Event { .. });
         let grant = provenance.next_if(|grant| grant.index == index);
         if edit.mosaic_import().is_some() {
             let selected = if matches!(edit, wire::Edit::CreateMultisample { dry_run: false, .. }) {
@@ -2494,7 +2529,7 @@ fn validate_edit_access(
         } else if requires_change && !direct_change {
             return Err(denied());
         }
-        validate_clip_edits |= requires_change || operation.is_some();
+        validate_clip_edits |= edit.requires_change_tool() || operation.is_some();
     }
     if provenance.next().is_some() {
         return Err(denied());
@@ -2554,6 +2589,7 @@ pub struct ScriptRun {
     reserved: Vec<(u32, TrackReservation)>,
     review: Option<BundleScript>,
     event_permit: Option<EventPermit>,
+    listener_worker: Option<Arc<Mutex<process::ListenerWorker>>>,
     midi_controller_lease: Option<Weak<()>>,
     theme_action_lease: Option<Weak<()>>,
     host_lease: Option<Weak<()>>,
@@ -2678,6 +2714,28 @@ impl ScriptRun {
         Ok(self)
     }
 
+    /// Show the script what the owner's Session playback does at this revision.
+    pub fn with_session_runtime(mut self, view: &SessionRuntimeView) -> Result<Self, ScriptError> {
+        if view.stamp != self.stamp || !view.validate() {
+            return Err(ScriptError::Input("invalid Session playback snapshot"));
+        }
+        self.request.arrangement.slot_states = view
+            .active_slots
+            .iter()
+            .filter_map(|slot| {
+                let track = script_track_id(slot.track)
+                    .filter(|id| self.ids.iter().any(|pair| pair.0 == *id))?;
+                Some(arrangement::launcher::SlotState {
+                    track,
+                    scene: slot.scene,
+                    state: slot.state,
+                    beats: slot.position_beats,
+                })
+            })
+            .collect();
+        Ok(self)
+    }
+
     /// Attach the local owner's active-slot snapshot from this project's revision.
     pub fn with_session_capture(
         mut self,
@@ -2770,9 +2828,20 @@ pub struct StagedRun {
     approval: Arc<Approval>,
     result: Value,
     log: Vec<String>,
+    warnings: Vec<usize>,
 }
 
 impl StagedRun {
+    /// The edits that a commit applies as one undo step.
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    /// Whether an event handler left edits that stay in the project.
+    pub fn keeps_edits(&self) -> bool {
+        self.stop_mode == Some(StopMode::Keep) && !self.commands.is_empty()
+    }
+
     pub fn declaration(&self) -> Option<&ToolDeclaration> {
         self.declaration.as_ref()
     }
@@ -2843,6 +2912,7 @@ impl StagedRun {
             draft: self.draft,
             result: self.result,
             log: self.log,
+            warnings: self.warnings,
         }
     }
 }
@@ -2854,6 +2924,8 @@ pub struct RunResult {
     pub draft: Option<EditorDraft>,
     pub result: Value,
     pub log: Vec<String>,
+    /// The lines of the log that `warn` wrote.
+    pub warnings: Vec<usize>,
 }
 
 #[cfg(test)]

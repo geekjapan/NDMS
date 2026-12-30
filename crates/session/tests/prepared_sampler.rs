@@ -964,3 +964,77 @@ fn f1621_nested_drum_drop_adds_a_pad_and_replaces_mosaic_without_touching_siblin
         assert_eq!(session.rack_state(rack).unwrap(), after);
     }
 }
+
+#[test]
+fn f1621_one_drop_fills_several_pads_of_a_nested_drum_rack_or_none() {
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 36,
+        instrument: Child {
+            kind: 17,
+            ..Default::default()
+        },
+        choke_group: 5,
+        ..Default::default()
+    });
+    let mut root = RackState::empty(RackKind::Instrument);
+    root.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&root.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({
+            "formatVersion":39, "tracks":[{"type":1, "instrument":{"kind":3, "state":state}}]
+        }))
+        .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let before = session.rack_state(rack).unwrap();
+    let load = |session: &ProjectSession, note, pads: &[u8]| {
+        let target = PreparedSampleTarget::NestedDrumPad {
+            rack,
+            outer_chain: 0,
+            note,
+        };
+        session
+            .prepare_sample_assignment(session.stamp(), target, 60, "Sample 1")
+            .unwrap()
+            .prepare_pads(pads.iter().map(|above| (*above, audio())).collect())
+    };
+    // Pad 100 does not exist, so the first two stay as they were too.
+    assert!(load(&session, 98, &[0, 1, 2]).is_err());
+    assert!(load(&session, 36, &[]).is_err());
+    let chain = PreparedSampleTarget::RackChain { rack, chain: 0 };
+    assert!(
+        session
+            .prepare_sample_assignment(session.stamp(), chain, 60, "Sample 1")
+            .unwrap()
+            .prepare_pads(vec![(0, audio())])
+            .is_err()
+    );
+
+    let (edit, owner) = load(&session, 36, &[0, 2]).unwrap();
+    assert_eq!(owner, track);
+    session.commit_preview(edit).unwrap();
+    let after = session.rack_state(rack).unwrap();
+    let pads = &after.chains[0].instrument.payload.rack().unwrap().chains;
+    let roots: Vec<_> = pads
+        .iter()
+        .map(|pad| (pad.trigger, pad.sampler.as_ref().unwrap().root))
+        .collect();
+    assert_eq!(roots, [(36, 36), (38, 38)]);
+    assert_eq!(pads[0].choke_group, 5);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), after);
+}

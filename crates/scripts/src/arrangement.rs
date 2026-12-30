@@ -13,7 +13,7 @@ use crate::sections::Sections;
 use crate::wire::Edit;
 
 mod consolidation;
-mod launcher;
+pub(crate) mod launcher;
 mod moves;
 
 pub(crate) use moves::ClipMove;
@@ -40,7 +40,7 @@ struct ControllerLane {
     curves: Vec<f64>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Arrangement {
     tracks: BTreeMap<u32, ClipTrack>,
     scene_count: Option<usize>,
@@ -51,6 +51,9 @@ pub(crate) struct Arrangement {
     launcher: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) active_slots: Option<BTreeMap<u32, usize>>,
+    /// What the owner's playback does with each slot. It stays as it was at the start of the run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) slot_states: Vec<launcher::SlotState>,
     pub sections: Sections,
     #[serde(skip)]
     clips_need_refresh: bool,
@@ -62,7 +65,7 @@ pub(crate) struct Arrangement {
     slots_need_refresh: bool,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct ClipTrack {
     order: usize,
     slots: Option<BTreeMap<usize, Clip>>,
@@ -221,6 +224,7 @@ impl Arrangement {
             tempo_lanes: moves::capture_clock(manifest, tempo_overridden),
             launcher,
             active_slots: None,
+            slot_states: Vec::new(),
             sections: Sections::capture(&manifest["sections"]),
             clips_need_refresh: false,
             written_notes: 0,
@@ -254,6 +258,7 @@ impl Arrangement {
             if let Some(active) = &mut self.active_slots {
                 active.remove(&id);
             }
+            self.slot_states.retain(|slot| slot.track != id);
         }
         for (order, id) in ids.enumerate() {
             if let Some(track) = self.tracks.get_mut(&id) {
@@ -851,6 +856,12 @@ impl Arrangement {
                 true
             });
         }
+        self.slot_states.retain_mut(|slot| {
+            layout
+                .remap(slot.scene)
+                .map(|scene| slot.scene = scene)
+                .is_some()
+        });
         self.scene_count = Some(next);
         // Keep the legacy Session note and clip operations limited to the original scene layout.
         self.slots_need_refresh = true;
@@ -874,7 +885,7 @@ impl Arrangement {
         start: f64,
         end: f64,
     ) -> Result<EditResult, &'static str> {
-        if track_ids.len() > crate::wire::MAX_EDITS {
+        if track_ids.len() > crate::wire::MAX_BATCH_ITEMS {
             return Err("too many tracks to consolidate");
         }
         if end <= start + 1e-9 || track_ids.is_empty() {
@@ -1010,6 +1021,7 @@ pub(crate) enum EditResult {
     Void,
     Value(Value),
     Unchanged(Value),
+    #[cfg_attr(not(feature = "worker"), allow(dead_code))]
     ClipMoved(ClipMove),
     ArrangementClipCopy {
         length: f64,

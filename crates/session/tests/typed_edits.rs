@@ -92,6 +92,44 @@ fn unchanged_instrument_value_keeps_implicit_cv_base_and_history() {
     assert_eq!(session.document().manifest(), &before);
 }
 
+/// An import past 4 GB is staged with the 64-bit sizes of RF64.
+#[test]
+fn f0903_rf64_audio_is_placed_saved_and_reopened() {
+    let root = Scratch::new();
+    let source = root.0.join("long.wav");
+    wav(&source);
+    let riff = fs::read(&source).unwrap();
+    let data = riff.len() as u64 - 44;
+    let mut bytes = b"RF64\xff\xff\xff\xffWAVEds64\x1c\0\0\0".to_vec();
+    for size in [72 + data, data, 48_000] {
+        bytes.extend(size.to_le_bytes());
+    }
+    bytes.extend([0; 4]);
+    bytes.extend(&riff[12..40]);
+    bytes.extend([0xff; 4]);
+    bytes.extend(&riff[44..]);
+    fs::write(&source, &bytes).unwrap();
+
+    let mut session = session(json!([{"type":0}]));
+    let track = session.track_id(0).unwrap();
+    session
+        .import_audio_named(session.stamp(), track, 1., &root.0, &source, "Long")
+        .unwrap();
+    let saved = root.0.join("Long.nota");
+    ndms_storage::save_as(session.document(), &saved).unwrap();
+    let reopened = ProjectDocument::open(&saved).unwrap();
+    let clip = &reopened.manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(clip["lengthFrames"], 0);
+    let sample = reopened
+        .resolve_sample(clip["sample"].as_str().unwrap())
+        .unwrap();
+    let (audio, channels) = Audio::read_with_channels(&sample).unwrap();
+    assert_eq!(
+        (channels, audio.frames.len(), audio.frames[0][0]),
+        (1, 48_000, 1.)
+    );
+}
+
 #[test]
 fn scoped_import_and_geometry_are_undoable() {
     let root = Scratch::new();
@@ -913,11 +951,24 @@ fn joint_midi_trim_preserves_authored_data_and_updates_loop_duration() {
         length_beats: length,
     };
 
-    assert!(session.apply(original_stamp, &[trim(0, 4.5, 1.)]).is_err());
-    assert_eq!(session.stamp(), original_stamp);
+    // ClipArrangementOps.cpp:430-455 trimClip accepts an edge inside a note and keeps the note.
+    session.apply(original_stamp, &[trim(0, 4.5, 1.)]).unwrap();
+    let hidden = &session.document().manifest()["tracks"][0]["midiClips"][0];
+    assert_eq!(hidden["startBeat"], 4.5);
+    assert_eq!(hidden["lengthBeats"], 1.);
+    assert_eq!(
+        hidden["notes"],
+        json!([{"start":0.,"length":2,"pitch":60,"extension":{"pressure":[0,0.25]}}])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &baseline);
+    // 1e-4 beat stays the shortest clip (ClipArrangementOps.cpp:428).
+    let stamp = session.stamp();
+    assert!(session.apply(stamp, &[trim(0, 4.5, 0.00005)]).is_err());
+    assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &baseline);
 
-    session.apply(original_stamp, &[trim(0, 9., 3.)]).unwrap();
+    session.apply(stamp, &[trim(0, 9., 3.)]).unwrap();
     let clips = &session.document().manifest()["tracks"][0]["midiClips"];
     let mut expected = baseline["tracks"][0]["midiClips"][0].clone();
     expected["startBeat"] = json!(9.);

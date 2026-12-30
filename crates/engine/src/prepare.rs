@@ -691,8 +691,8 @@ pub(super) fn renderer(
             duration = duration.max(end);
         }
     }
+    let tail = effects.tail_frames();
     if duration > 0 {
-        let tail = effects.tail_frames();
         duration = if tail == u64::MAX || duration == u64::MAX {
             // Frozen effects and held arpeggios remain renderable in bounded blocks. Default-range export
             // still rejects an unbounded timeline.
@@ -703,11 +703,15 @@ pub(super) fn renderer(
     }
     let (streams, streaming_observer) = audio_by_path.start()?;
     if custom.expects_replacement() {
-        let instruments = prepared.iter().filter(|track| {
-            matches!(track, TrackSource::Instrument(source)
-                if matches!(&source.instrument, TrackInstrument::Custom(device) if device.replacing()))
-        }).count();
-        if instruments + effects.replacement_count() != 1 {
+        let sources = prepared.iter().map(|track| match track {
+            TrackSource::Instrument(source) => {
+                let instrument = matches!(&source.instrument,
+                    TrackInstrument::Custom(device) if device.replacing());
+                usize::from(instrument) + source.chain.replacing_custom()
+            }
+            _ => 0,
+        });
+        if sources.sum::<usize>() + effects.replacement_count() != 1 {
             return Err(RenderError::Custom {
                 location: "live edit".into(),
                 source: crate::custom::CustomError::Invalid("missing or duplicate replacement"),
@@ -733,6 +737,7 @@ pub(super) fn renderer(
         audio_units,
         bypass_fade_track: None,
         duration,
+        insert_tail: tail.saturating_add(output_latency as u64),
         tracks: prepared,
         silent_monitor_inputs: Vec::new(),
         hardware_monitor_routes: Vec::new(),
@@ -747,6 +752,7 @@ pub(super) fn renderer(
         click_sounds: Default::default(),
         stopped_click: crate::metronome::StoppedClick::with_room(),
         tempo,
+        tempo_lead: super::TempoLead::Project,
         midi,
         midi_preview: false,
         faulted: false,
@@ -1116,7 +1122,7 @@ fn midi_sources(
         .collect()
 }
 
-fn prepare_midi_clip_volume(
+pub(crate) fn prepare_midi_clip_volume(
     track: &Value,
     tempo: &TempoMap,
     rate: f64,

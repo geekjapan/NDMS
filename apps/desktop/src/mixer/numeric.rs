@@ -12,7 +12,7 @@ pub(super) enum Scale {
 }
 
 impl Scale {
-    fn format(self, value: f64) -> String {
+    pub(super) fn format(self, value: f64) -> String {
         match self {
             Self::Gain if value <= 0.001 => "−∞ dB".into(),
             Self::Gain => format!("{:+.1} dB", 20.0 * value.log10()).replace('-', "−"),
@@ -122,7 +122,7 @@ pub(crate) fn parse_gain(text: &str, max: f64, floor: f64) -> Option<f64> {
     })
 }
 
-pub(super) fn parse_pan(text: &str, bare_scale: f64) -> Option<f64> {
+pub(crate) fn parse_pan(text: &str, bare_scale: f64) -> Option<f64> {
     parse_pan_on(text, bare_scale, 100.0)
 }
 
@@ -389,7 +389,10 @@ pub(super) fn double_click_reset(ui: &Ui, response: &egui::Response, stamp: Stam
         let previous = data.get_temp::<(Stamp, Id, f64)>(key);
         data.insert_temp(key, (stamp, response.id, time));
         previous
-            .is_some_and(|(owner, id, at)| owner == stamp && id == response.id && time - at < delay)
+            // The first click can itself take over from automation, which is an edit.
+            .is_some_and(|(owner, id, at)| {
+                owner.generation == stamp.generation && id == response.id && time - at < delay
+            })
     })
 }
 

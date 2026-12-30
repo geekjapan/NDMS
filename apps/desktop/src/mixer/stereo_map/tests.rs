@@ -620,3 +620,35 @@ fn f1028_returning_a_dot_takes_over_both_automated_lanes_and_no_others() {
         assert!(!session.can_undo());
     }
 }
+
+#[test]
+fn f1028_pressing_a_dot_takes_over_its_automated_lanes_before_it_moves() {
+    let doc = project();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["automation"] = json!([
+        {"target":0,"points":[{"beat":0,"value":0.8}]},
+        {"target":1,"points":[{"beat":0,"value":0.2}]}
+    ]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    for (modifiers, held) in [(Modifiers::ALT, 0), (Modifiers::NONE, 2)] {
+        let ctx = context();
+        let frame = |events| {
+            let time = ctx.input(|input| input.time) + 0.1;
+            plot_frame(&ctx, &session, None, input(events, time, modifiers)).1
+        };
+        let (output, _) = plot_frame(&ctx, &session, None, input(vec![], 0.1, modifiers));
+        let p = node_center(&output, "Stereo Map · Lead");
+        frame(vec![Event::PointerMoved(p), primary(p, true, modifiers)]);
+        frame(vec![]);
+        assert_eq!(mix_previews(&ctx, session.stamp()).count(), held);
+        let released = frame(vec![primary(p, false, modifiers)]);
+        assert_eq!(mix_previews(&ctx, session.stamp()).count(), 0);
+        assert_eq!(released.selection, Some(MixerSelection::Track(track)));
+        assert_eq!(released.commands.len(), held);
+        session
+            .apply_manual(session.stamp(), &released.commands)
+            .unwrap();
+        assert_eq!(session.track_mix_overrides(track), [held == 2; 2]);
+    }
+}

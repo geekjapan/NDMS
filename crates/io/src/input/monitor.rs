@@ -87,7 +87,7 @@ impl InputDevice {
             outputs.push(OutputMonitor {
                 generation,
                 track: Some(route),
-                gain: 0.25,
+                gain: 1.0,
                 sink: output,
             });
         }
@@ -365,8 +365,10 @@ mod tests {
                 assert_eq!(transport.snapshot().playing, block == 1);
                 let start = if rate != 48_000 && block == 0 { 48 } else { 0 };
                 for [left, right] in &output[start..] {
+                    // RenderSessionAndMonitor.cpp:277-289 copies the input unscaled:
+                    // 0.5 * 0.5 + 0.75 on the left, 0.5 * 0.5 - 0.25 on the right.
                     assert!(
-                        (left - 0.25 * center).abs() < 1e-6 && right.abs() < 1e-6,
+                        (left - center).abs() < 1e-6 && right.abs() < 1e-6,
                         "{rate} Hz, {block}: {left} {right}"
                     );
                 }

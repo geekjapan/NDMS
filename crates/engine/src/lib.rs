@@ -38,7 +38,7 @@ pub use midi_keys::{ScaleSource, auto_shift_scale_source};
 mod midi_preview;
 pub use midi_effects::MidiEffectReadback;
 pub use midi_preview::MidiPreview;
-pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
+pub use ndms_midi_effects::{DeviceWrites, MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 mod loop_fade;
 mod metronome;
 mod modulation;
@@ -111,6 +111,11 @@ pub fn prepare_mixer_automation(
     target: MixTarget,
 ) -> Result<MixerAutomation, RenderError> {
     Ok(Mixer::prepare_track_automation(manifest, target)?)
+}
+
+/// Value of one saved lane at a beat, as playback reads it. None without points.
+pub fn automation_value_at(lane: &serde_json::Value, beat: f64) -> Option<f32> {
+    midi_preview::lane_curve(lane).map(|curve| curve.value_at(beat))
 }
 
 /// Upper bound for authored Master volume and transient Master fader touches.
@@ -272,6 +277,16 @@ pub struct HardwareMonitorRoute {
     pub width: u8,
 }
 
+/// What sets the tempo of a graph.
+#[derive(Clone, Copy, PartialEq)]
+enum TempoLead {
+    Project,
+    /// A manual tempo over the Tempo lane.
+    Hand,
+    /// The lane again, from the graph that ends a manual tempo.
+    Released,
+}
+
 /// A prepared arrangement renderer. Build and drop it on the control thread.
 pub struct Renderer {
     sample_rate: f64,
@@ -293,6 +308,7 @@ pub struct Renderer {
     audio_units: Vec<ndms_plugins::AudioUnitTarget>,
     bypass_fade_track: Option<usize>,
     duration: u64,
+    insert_tail: u64,
     external_midi_clock: Option<(Arc<ExternalMidiClock>, bool)>,
     tracks: Vec<TrackSource>,
     silent_monitor_inputs: Vec<usize>,
@@ -307,6 +323,7 @@ pub struct Renderer {
     click_sounds: ClickSounds,
     stopped_click: metronome::StoppedClick,
     tempo: ndms_transport::TempoMap,
+    tempo_lead: TempoLead,
     midi: Option<MidiRender>,
     midi_preview: bool,
     faulted: bool,
@@ -969,7 +986,7 @@ impl Renderer {
         self.callback_left = callback - output.len();
         let preview = preview_position.is_some();
         if let Some(midi) = &mut self.midi {
-            midi.begin_live_block(self.position, preview, &self.tracks);
+            midi.begin_live_block(self.position, preview_position, &self.tracks);
         }
         if !preview {
             self.preview_frame = None;
@@ -985,7 +1002,10 @@ impl Renderer {
             source.begin_bypass_fade(output.len());
         }
         if let Some(activity) = &mut self.routing_activity {
-            activity.begin(output.len(), self.sample_rate);
+            let stamp = activity.begin(output.len(), self.sample_rate);
+            if let Some(block) = stamp {
+                self.measure_racks(block);
+            }
         }
         let player = !preview && self.midi.as_ref().is_some_and(MidiRender::uses_player);
         // Post-FX MIDI wires are produced once per span, before the mixer pulls sources.
@@ -1117,13 +1137,7 @@ impl Renderer {
         if self.midi.as_mut().is_some_and(|midi| {
             midi.wrap_session(start, phase) || midi.retain_midi_on_wrap(start, phase, self.position)
         }) {
-            let jump = start_beat - old_beat;
-            for track in &mut self.tracks {
-                if let TrackSource::Instrument(source) = track {
-                    source.chain.time_jump(jump);
-                    source.instrument.midi_time_jump(jump);
-                }
-            }
+            self.time_jump(start_beat - old_beat);
         } else {
             for track in &mut self.tracks {
                 if let TrackSource::Instrument(source) = track {
@@ -1143,6 +1157,16 @@ impl Renderer {
         self.loop_fade.wrap();
         self.position = start;
         self.set_sample_phase(phase);
+    }
+
+    /// Move the beats that MIDI devices are waiting for along with the playhead's.
+    fn time_jump(&mut self, beats: f64) {
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(source) = track {
+                source.chain.time_jump(beats);
+                source.instrument.midi_time_jump(beats);
+            }
+        }
     }
 
     /// Playback that resumes after a hold starts at full level, even inside a seam's fade.
@@ -1196,6 +1220,11 @@ impl Renderer {
                 session_audio,
                 silent_monitor_inputs,
                 routing_activity,
+                #[cfg(any(
+                    unix,
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                ))]
+                hosted_clock,
                 ..
             } = self;
             let activity = routing_activity.as_ref().map(|activity| activity.block());
@@ -1231,6 +1260,13 @@ impl Renderer {
             };
             let session_meter = midi.as_ref().and_then(|midi| midi.player.scene_meter());
             effects.set_session_meter(start, session_meter, clocks);
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            if let Some(clock) = hosted_clock {
+                clock.set_scene_meter(session_meter);
+            }
             let click = if preview {
                 stopped_click.take(output.len())
             } else {
@@ -1289,7 +1325,6 @@ impl Renderer {
                         }
                         let (track, mut keys) =
                             keyed_source(tracks, index, instrument_key, rack_keys, start);
-                        keys.stopped = preview;
                         keys.offline = offline;
                         if keys.direct.is_none()
                             && rack_keys.is_empty()
@@ -1385,6 +1420,7 @@ impl Renderer {
                                     frames,
                                     key.connected.then_some(key.frames),
                                 );
+                                effects.report_midi_keys(id, activity);
                             }
                         }
                     }
@@ -1794,7 +1830,6 @@ impl Renderer {
 
     pub fn stop_with_phase(&mut self, frame: u64, phase: f64, emit: impl FnMut(SessionTransition)) {
         let tail_frame = self.preview_frame.unwrap_or(self.position);
-        self.effects.finish_captures();
         self.seek_inner((frame, phase), false, true, true, emit);
         self.preview_frame = Some(tail_frame);
     }
@@ -1821,6 +1856,9 @@ impl Renderer {
         if !session_seek && let Some(midi) = &mut self.midi {
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
+        if self.preview_frame.is_some() {
+            self.forget_roll();
+        }
         self.mixer.reset();
         self.bypass_fade_track = None;
         if keep_effects {
@@ -1845,6 +1883,8 @@ impl Renderer {
             if let TrackSource::Instrument(source) = track {
                 if rolling {
                     source.release_for_playback_seek();
+                } else if keep_effects {
+                    source.stop_keeping_effects();
                 } else {
                     source.reset();
                 }
@@ -1898,6 +1938,18 @@ impl Renderer {
         for track in &mut self.tracks {
             if let TrackSource::Instrument(source) = track {
                 source.reset();
+            }
+        }
+    }
+
+    /// The last blocks ran the MIDI effects on a stopped transport.
+    fn forget_roll(&mut self) {
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(source) = track {
+                source.chain.forget_roll();
+                if let rack::TrackInstrument::Rack(rack, _) = &mut source.instrument {
+                    rack.midi_forget_roll();
+                }
             }
         }
     }
@@ -2019,6 +2071,36 @@ impl Renderer {
         self.effects.continue_unchanged(&mut previous.effects);
     }
 
+    /// Keep Strata loops playing through any edit that left their saved layers alone, wherever
+    /// the device now sits. Loops already moved with their insert are not touched.
+    pub fn continue_loops_from(&mut self, previous: &mut Self) {
+        if let Some(old) = &mut previous.insert_waves {
+            old.reclaim(&mut previous.effects);
+        }
+        self.visit_strata(&mut |next| {
+            let mut continued = false;
+            previous.visit_strata(&mut |old| {
+                continued = continued || next.continue_loop_from(old);
+            });
+        });
+    }
+
+    fn visit_strata(&mut self, visit: &mut dyn FnMut(&mut ndms_effects::Effect)) {
+        let mut strata = |effect: &mut ndms_effects::Effect| {
+            if effect.id() == Some("strata") {
+                visit(effect);
+            }
+        };
+        self.effects.visit_effects_mut(&mut strata);
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(source) = track
+                && let Some(rack) = source.instrument.rack_mut(None)
+            {
+                rack.visit_effects_mut(&mut strata);
+            }
+        }
+    }
+
     /// Transfer audio state across a clip edit or a change to the instrument switch.
     /// Call only when the track layout and insert settings are unchanged.
     pub fn continue_sound_from(
@@ -2037,7 +2119,7 @@ impl Renderer {
                 (self.tracks.get_mut(track), previous.tracks.get_mut(track))
         {
             let changed = next.bypassed != old.bypassed;
-            let mut continued_sampler = false;
+            let mut continued_program = false;
             if !next.bypassed
                 && !old.bypassed
                 && let (
@@ -2045,13 +2127,12 @@ impl Renderer {
                     crate::rack::TrackInstrument::Leaf(old),
                 ) = (&mut next.instrument, &mut old.instrument)
             {
-                next.continue_rhythm_from(old);
-                continued_sampler = next.continue_sampler_from(old);
+                continued_program = next.continue_program_from(old);
             } else if next.bypassed && !old.bypassed {
                 next.fade_from(old);
                 self.bypass_fade_track = Some(track);
             }
-            if !changed && !continued_sampler {
+            if !changed && !continued_program {
                 return;
             }
             if changed
@@ -2073,7 +2154,7 @@ impl Renderer {
                 {
                     next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
                     if (index != track && next.instrument.continue_unchanged(&mut old.instrument))
-                        || (index == track && continued_sampler)
+                        || (index == track && continued_program)
                     {
                         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
                             midi.continue_track_notes(old, index);
@@ -2295,6 +2376,11 @@ impl Renderer {
         self.duration
     }
 
+    /// How long the inserts and their delay compensation ring after the last source.
+    pub fn insert_tail_frames(&self) -> u64 {
+        self.insert_tail
+    }
+
     fn arrangement_audio_clips(&self) -> impl Iterator<Item = &Clip> {
         self.tracks
             .iter()
@@ -2355,13 +2441,66 @@ impl Renderer {
         Ok(())
     }
 
-    fn strata_tempo_position(&self, previous: &Self) -> (u64, f64) {
-        let sample = self
-            .tempo
-            .sample_at(previous.session_beat(), self.sample_rate)
-            + self.tempo.sample_phase();
+    /// Say that a manual tempo leads over the Tempo lane of this graph.
+    pub fn hold_tempo(&mut self, held: bool) {
+        self.tempo_lead = if held {
+            TempoLead::Hand
+        } else {
+            TempoLead::Project
+        };
+        if let Some(midi) = &mut self.midi {
+            midi.player.hold_tempo(held);
+        }
+    }
+
+    /// Say that this graph's Tempo lane takes over from a tempo that was held until now.
+    pub fn release_tempo(&mut self) {
+        self.tempo_lead = TempoLead::Released;
+    }
+
+    /// Where the outgoing playhead stands on this graph's tempo. A tempo edit keeps the sample
+    /// position, so its beat moves. Taking, moving or releasing a held tempo keeps the beat.
+    fn tempo_position(&self, previous: &Self) -> (u64, f64) {
+        if self.tempo_lead == TempoLead::Project
+            && previous.tempo_lead != TempoLead::Hand
+            && self.sample_rate == previous.sample_rate
+        {
+            return (previous.position, previous.tempo.sample_phase());
+        }
+        let sample = self.tempo.seconds_at(previous.session_beat()) * self.sample_rate;
         let frame = sample.round();
         (frame as u64, sample - frame)
+    }
+
+    /// Install this graph's tempo at the outgoing playhead and drop the outgoing launches.
+    pub fn seek_for_tempo_install(&mut self, previous: &Self) {
+        self.seek_for_graph_install_with_phase(self.tempo_position(previous));
+    }
+
+    /// Whether the playhead wraps at the loop end.
+    pub fn loop_armed(&self) -> bool {
+        self.loop_armed
+    }
+
+    /// Start from the loop start if a tempo change left the waiting playhead past the loop end.
+    pub fn enter_loop(&mut self) {
+        if !self.loop_armed {
+            self.wrap_to_loop_start();
+        }
+    }
+
+    /// A tempo change can put a rolling playhead past the loop end it was heading for. It wraps
+    /// there, while one that already played on past the loop stays outside. A fade from the last
+    /// seam goes on.
+    pub fn wrap_passed_loop(&mut self, previous: &Self) {
+        self.loop_fade.continue_from(&previous.loop_fade);
+        if previous.loop_armed
+            && !self.loop_armed
+            && let (Some(window), Some(old)) = (&self.loop_window, &previous.loop_window)
+            && window.beats == old.beats
+        {
+            self.wrap_to_loop_start();
+        }
     }
 
     /// Request the active Session pages on the replacement's clock without waiting for disk.
@@ -2374,7 +2513,7 @@ impl Renderer {
             return true;
         }
 
-        let position = self.strata_tempo_position(previous);
+        let position = self.tempo_position(previous);
         self.session_stream_pages_ready(MIX_FRAMES, |track| {
             old.player
                 .active_audio_slot_at_tempo(&old.timeline, &next.player, position, track)
@@ -2789,6 +2928,8 @@ pub(crate) struct InstrumentKeys<'a> {
     pub notes: ndms_racks::NoteTimelines<'a>,
     pub pool: Option<&'a rayon_core::ThreadPool>,
     pub prepared: Option<(&'a [Frame], &'a [ndms_midi::MidiEvent])>,
+    /// The beat automation reads while the transport is stopped.
+    pub parked: Option<f64>,
     pub stopped: bool,
     pub offline: bool,
     pub rack_replays: &'a [LiveMidiEvent],
@@ -2904,6 +3045,7 @@ fn keyed_source<'a>(
             notes: ndms_racks::NoteTimelines::default(),
             pool: None,
             prepared: None,
+            parked: None,
             stopped: false,
             offline: false,
             rack_replays: &[],

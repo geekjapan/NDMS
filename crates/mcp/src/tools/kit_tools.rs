@@ -64,6 +64,7 @@ pub(crate) fn mosaic_zone(args: &Value) -> Result<MosaicZoneEdit, String> {
         gain_db: args["gainDb"].as_f64(),
         pan: args["pan"].as_f64(),
         loop_mode,
+        crossfade: args["crossfadeMs"].as_f64().map(|ms| ms / 1000.0),
         group,
         step,
         release: args["release"].as_bool(),

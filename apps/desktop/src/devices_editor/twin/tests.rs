@@ -10,6 +10,8 @@ use serde_json::json;
 use super::*;
 use crate::devices_editor::{parameters::parameters, tests as editor_tests};
 
+mod display;
+
 fn project() -> ProjectSession {
     ProjectSession::new(
         ProjectDocument::new()
@@ -39,6 +41,20 @@ fn live_frame(
     events: Vec<Event>,
     live: Live<'_>,
 ) -> (Vec<ClippedShape>, Vec<Command>) {
+    let (output, commands) =
+        full_frame(ctx, session, width, time, events, live, |_, _, _, _, _| {});
+    (output.shapes, commands)
+}
+
+fn full_frame(
+    ctx: &Context,
+    session: &ProjectSession,
+    width: f32,
+    time: f64,
+    events: Vec<Event>,
+    live: Live<'_>,
+    below: impl Fn(&mut Ui, Card<'_>, Chain<'_>, &[Parameter], &mut Vec<Command>),
+) -> (egui::FullOutput, Vec<Command>) {
     let track = session.track_id(0).unwrap();
     let tracks = session.document().manifest()["tracks"].as_array().unwrap();
     let node = &tracks[0];
@@ -95,10 +111,11 @@ fn live_frame(
                     "{} exceeds {right} at {width} time={time}",
                     ui.min_rect().right()
                 );
+                below(ui, card, chain, &params, &mut commands);
             });
         },
     );
-    (output.shapes, commands)
+    (output, commands)
 }
 
 fn pointer(pos: Pos2, pressed: bool) -> Event {
@@ -187,6 +204,47 @@ fn pad_drag_waits_for_pressure_to_settle_and_undoes_both_axes_together() {
     assert_eq!(z, 0.0);
     session.undo(session.stamp()).unwrap();
     assert_eq!(values(&session), [0.5, 0.5, 0.0]);
+}
+
+/// The pinned pad sets its values on every move and tick (TwinInstrumentCard.cs:429-432).
+#[test]
+fn the_pad_is_heard_while_it_moves_and_while_pressure_falls() {
+    let session = project();
+    let ctx = editor_tests::test_context();
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let axes = AXES.map(|id| ndms_instruments::twin_authoring::twin_parameter_index(id).unwrap());
+    let rect = pad_rect(&frame(&ctx, &session, 230., 0., vec![]).0);
+    let at = rect.left_top() + rect.size() * egui::vec2(0.25, 0.2);
+    let touch = |time, events| {
+        let commands = frame(&ctx, &session, 230., time, events).1;
+        let touches = crate::record::parameters::take_touches_of(&ctx, device);
+        assert_eq!(touches.iter().map(|t| t.0).collect::<Vec<_>>(), axes);
+        let ended = touches[0].2;
+        assert!(touches.iter().all(|t| t.2 == ended));
+        assert_eq!(commands.is_empty(), !ended);
+        ([touches[0].1, touches[1].1, touches[2].1], ended)
+    };
+    let near = |[x, y, z]: [f64; 3], pressure: f64| {
+        assert!((x - 0.25).abs() < 1e-3 && (y - 0.8).abs() < 1e-3, "{x} {y}");
+        assert!((z - pressure).abs() < 1e-6, "{z} {pressure}");
+    };
+    let press = vec![
+        Event::PointerMoved(rect.center()),
+        pointer(rect.center(), true),
+    ];
+    assert_eq!(touch(0.1, press), ([0.5, 0.5, 0.], false));
+    let (held, _) = touch(0.35, vec![Event::PointerMoved(at)]);
+    near(held, 0.5);
+    let (released, ended) = touch(0.35, vec![pointer(at, false)]);
+    near(released, 0.5);
+    assert!(!ended);
+    let (falling, ended) = touch(0.45, vec![]);
+    near(falling, 0.1);
+    assert!(!ended);
+    let (settled, ended) = touch(0.6, vec![]);
+    near(settled, 0.);
+    assert!(ended);
 }
 
 #[test]
@@ -697,7 +755,8 @@ fn twin_lane_picker_distinguishes_selectors_from_matrix_endpoints_and_omits_view
     ] {
         let index = ndms_session::builtin_instrument_parameter_index(KIND, id).unwrap();
         let (_, name, _, steps) = parameters.iter().find(|(i, ..)| *i == index).unwrap();
-        assert_eq!(name, id);
+        // The picker shows the instrument's own names (ArrangementView.Automation.cs:956-963).
+        assert_eq!(name, ndms_instruments::parameter_name(KIND, index).unwrap());
         assert_eq!(*steps, levels, "{id}");
     }
 }
@@ -716,7 +775,9 @@ fn show_automation_on_compact_release_selects_the_displayed_side() {
     let draw = |time, events| frame(&ctx, &s, 600., time, events).0;
     let bank = editor_tests::text_position(&draw(0.2, vec![]), "B");
     draw(0.3, click(bank));
-    let pos = editor_tests::text_position(&draw(0.4, vec![]), "0.250");
+    // TwinInstrumentCard.cs:111,1165: 0.003 s · 5000^0.25.
+    // The release reads 0.003 s · 5000^0.25 (TwinInstrumentCard.cs:111,1165).
+    let pos = editor_tests::text_position(&draw(0.4, vec![]), "25 ms");
     let secondary = |pressed| Event::PointerButton {
         pos,
         button: PointerButton::Secondary,
@@ -855,9 +916,7 @@ fn step_record_uses_live_chords_until_last_release_and_disarms_off_tab() {
             events,
             Live {
                 scope: &[],
-                keys: observation
-                    .twin_input(0)
-                    .map(|input| Keys { input, gates: &[] }),
+                input: observation.twin_input(0),
                 actions: observation.instrument_actions(0),
                 ..Live::default()
             },
@@ -935,7 +994,8 @@ fn motion_lane_four_edits_bake_at_the_current_bar_and_undo_together() {
     p.edit("Add C4");
     p.press("M4");
     p.press("No target");
-    p.edit("padx");
+    // The menu names the target (TwinInstrumentCard.cs:779).
+    p.edit("Pad X");
     p.edit("Smooth");
     p.edit("Write step");
     let track = p.session.track_id(0).unwrap();
@@ -1023,7 +1083,7 @@ fn motion_record_samples_playback_steps_once_and_moves_with_the_selected_lane() 
             events,
             Live {
                 scope: &values[..n],
-                keys: reader.twin_input(0).map(|input| Keys { input, gates: &[] }),
+                input: reader.twin_input(0),
                 actions: reader.instrument_actions(0),
                 ..Live::default()
             },

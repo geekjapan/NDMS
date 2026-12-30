@@ -102,7 +102,7 @@ impl Effect {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Input {
     kind: i64,
     flux: bool,
@@ -219,7 +219,7 @@ fn items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Sidechains {
     tracks: BTreeMap<u32, Input>,
     master: Option<Input>,

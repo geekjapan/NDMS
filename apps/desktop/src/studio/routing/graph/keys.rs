@@ -72,6 +72,7 @@ impl Key {
                     (None, DeviceKind::Instrument) => -1,
                     (None, _) => index as i32,
                 };
+                let &(kind, parts) = graph.rack_effects.get(&node.id)?;
                 Place::Rack {
                     rack,
                     outer_chain: drum,
@@ -79,7 +80,8 @@ impl Key {
                         host,
                         chain,
                         slot,
-                        kind: *graph.rack_effects.get(&node.id)?,
+                        kind,
+                        parts,
                     },
                 }
             }

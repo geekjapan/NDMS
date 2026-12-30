@@ -39,7 +39,14 @@ pub(crate) fn slot_recording(engine: &Engine, track: i32) -> Option<SlotTake> {
 pub(crate) fn provisional_length(engine: &Engine, track: i32, scene: i32) -> Option<f64> {
     let slot = slot_recording(engine, track)?;
     (slot.scene == scene && slot.fresh && slot.midi && !slot.cancelled && !slot.awaiting_count_in)
-        .then_some(if slot.limit > 0.0 { slot.limit } else { 4096.0 })
+        .then(|| slot.growing_length())
+}
+
+impl SlotTake {
+    /// How long a fresh slot is while the take runs (kGrowingTakeBeats, RecordingTypes.h:30).
+    fn growing_length(&self) -> f64 {
+        if self.limit > 0.0 { self.limit } else { 4096.0 }
+    }
 }
 
 pub(crate) fn playing_scene(engine: &Engine, track: i32) -> Option<i32> {
@@ -712,7 +719,13 @@ fn land(engine: &mut Engine, take: &mut Take, slot: SlotTake) -> Result<bool, No
     let Some(midi) = take.midi.iter().find(|lane| lane.track == slot.track) else {
         return Ok(false);
     };
-    let notes = midi_notes(midi, slot, length, live_length, |held, note| {
+    // The slot is rounded after the take. What was played keeps the beats of the running slot.
+    let turn = if slot.fresh {
+        slot.growing_length()
+    } else {
+        length
+    };
+    let notes = midi_notes(midi, slot, turn, live_length, |held, note| {
         held.clone()
             .finish(&mut engine.note_expressions)
             .attach(note);
@@ -731,20 +744,20 @@ fn land(engine: &mut Engine, take: &mut Take, slot: SlotTake) -> Result<bool, No
             .as_array_mut()
             .ok_or(NotaResult::InvalidArg)?
             .extend(notes);
-        let passes = (live_length / length).floor() as usize;
+        let passes = (live_length / turn).floor() as usize;
         super::controller::fold(
             entry,
             midi.controllers.iter().copied().map(|mut control| {
                 let elapsed = (control.beat - slot.start_beat).max(0.0);
-                control.pass = (elapsed / length).floor() as usize;
-                control.beat = elapsed.rem_euclid(length);
+                control.pass = (elapsed / turn).floor() as usize;
+                control.beat = elapsed.rem_euclid(turn);
                 control
             }),
             |pass| {
                 if pass < passes {
-                    length
+                    turn
                 } else {
-                    live_length.rem_euclid(length)
+                    live_length.rem_euclid(turn)
                 }
             },
         )?;
@@ -782,7 +795,7 @@ pub(crate) fn live_notes(engine: &Engine, track: i32, scene: i32) -> Vec<Value> 
 fn midi_notes(
     midi: &MidiLane,
     slot: SlotTake,
-    length: f64,
+    turn: f64,
     live_length: f64,
     mut attach_held: impl FnMut(&super::expression::Captured, &mut Value),
 ) -> Vec<Value> {
@@ -791,8 +804,18 @@ fn midi_notes(
         |note: super::NotaRecordHeldNote, end: f64| {
             let start = (note.start_beat - slot.start_beat)
                 .max(0.0)
-                .rem_euclid(length);
-            let duration = (end - note.start_beat).min(length - start);
+                .rem_euclid(turn);
+            let mut duration = end - note.start_beat;
+            if slot.fresh {
+                duration = duration.min(turn - start);
+            } else if duration >= turn {
+                // RenderMidiAndSynth.cpp:961 measures over a clip on the clip's own clock, and
+                // RecordingMidiFold.cpp:228 gives a note of no length a tenth of a beat.
+                duration = duration.rem_euclid(turn);
+                if duration <= 0.0 {
+                    duration = 0.1;
+                }
+            }
             (duration > 0.0).then(|| json!({
             "pitch": note.pitch, "start": start, "length": duration, "velocity": note.velocity
         }))
@@ -1152,6 +1175,106 @@ mod tests {
         assert!(session::slot(&engine, tracks[2], 2).is_none());
         engine.redo().unwrap();
         assert_eq!(engine.document().manifest(), &landed);
+    }
+
+    /// RecordingMidiFold.cpp:226-228 writes a note as long as it was played, and
+    /// EngineRecordingMidi.cpp:245-265 then rounds only the slot. Measured with the pinned engine.
+    #[test]
+    fn a_note_held_past_the_rounded_slot_keeps_its_played_length() {
+        use crate::recording::{controller::record_control, record_midi};
+        use ndms_midi::MidiEventKind;
+        const BLOCK: usize = 64;
+        let mut engine = Engine::new();
+        engine.set_mode(true, Some(48_000.0)).unwrap();
+        let track = instrument(&mut engine);
+        engine
+            .edit_manifest(|project| {
+                project["sceneCount"] = json!(2);
+                project["session"]["launchQuant"] = json!(1.0);
+                Ok(())
+            })
+            .unwrap();
+        let roll = |engine: &mut Engine, beat: f64| {
+            while (engine.frame() as f64) < beat * 24_000.0 {
+                engine
+                    .render_arrangement(&mut [[0.0; 2]; BLOCK], None, false, None)
+                    .unwrap();
+            }
+        };
+        let key = |engine: &mut Engine, pitch, on| {
+            record_midi(engine, track, pitch, if on { 0.75 } else { 0.0 }, on, -1);
+        };
+        let control = |engine: &mut Engine, value| {
+            let kind = MidiEventKind::ControlChange {
+                controller: 11,
+                value,
+            };
+            record_control(engine, track, 0, kind).unwrap();
+        };
+        let near = |value: &Value, want: f64| {
+            let got = value.as_f64().unwrap();
+            assert!((got - want).abs() < 0.006, "{got} is not {want}");
+        };
+        let before = engine.document().manifest().clone();
+        assert!(start(&mut engine, track, 0).unwrap());
+        let from = slot_recording(&engine, track).unwrap().start_beat;
+        for (beat, pitch, on, value) in [
+            (0.2, 61, true, 20),
+            (1.2, 62, true, 90),
+            (1.35, 61, false, 40),
+            (1.4, 62, false, 110),
+        ] {
+            roll(&mut engine, from + beat);
+            key(&mut engine, pitch, on);
+            control(&mut engine, value);
+        }
+        roll(&mut engine, from + 1.45);
+        stop(&mut engine, None, false).unwrap();
+        let slot = session::slot(&engine, track, 0).unwrap().clone();
+        assert_eq!(slot["lengthBeats"], 1.0);
+        let notes = slot["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 2);
+        for (note, [start, length]) in notes.iter().zip([[0.2, 1.15], [1.2, 0.2]]) {
+            near(&note["start"], start);
+            near(&note["length"], length);
+        }
+        let beats = slot["controllers"][0]["beats"].as_array().unwrap();
+        assert_eq!(beats.len(), 4, "{beats:?}");
+        for (beat, want) in beats.iter().zip([0.2, 1.2, 1.35, 1.4]) {
+            near(beat, want);
+        }
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("long.nota");
+        ndms_storage::save_as(engine.document(), &path).unwrap();
+        let saved = ndms_project::ProjectDocument::open(&path).unwrap();
+        let index = engine.track_index(track).unwrap();
+        assert_eq!(saved.manifest()["tracks"][index]["sessionSlots"][0], slot);
+        engine.undo().unwrap();
+        assert_eq!(engine.document().manifest(), &before);
+        engine.redo().unwrap();
+        assert_eq!(session::slot(&engine, track, 0), Some(&slot));
+
+        // Over a clip the clock wraps (RenderMidiAndSynth.cpp:961), so a note keeps what is
+        // left of its length after whole turns of the clip.
+        assert!(start(&mut engine, track, 0).unwrap());
+        let from = slot_recording(&engine, track).unwrap().start_beat;
+        for (beat, pitch, on) in [
+            (0.7, 64, true),
+            (1.2, 64, false),
+            (1.6, 65, true),
+            (2.8, 65, false),
+        ] {
+            roll(&mut engine, from + beat);
+            key(&mut engine, pitch, on);
+        }
+        stop(&mut engine, None, false).unwrap();
+        let notes = &session::slot(&engine, track, 0).unwrap()["notes"];
+        assert_eq!(notes.as_array().unwrap().len(), 4);
+        for (note, [start, length]) in [(2, [0.7, 0.5]), (3, [0.6, 0.2])] {
+            near(&notes[note]["start"], start);
+            near(&notes[note]["length"], length);
+        }
     }
 
     #[test]

@@ -8,8 +8,10 @@ use super::*;
 use crate::song::Waveform;
 use ndms_session::{ClipAdsr, ClipEnvelopeLane, ClipEnvelopePoint, ClipLoop, ClipWarp};
 
+/// The channels of a stereo clip are stacked from this content height, a row of 80 px.
+pub(super) const MIN_SPLIT_HEIGHT: f32 = 56.0;
+
 pub(super) struct AudioWaveform<'a> {
-    pub(super) id: ClipId,
     reference: &'a str,
     wave: &'a Arc<Waveform>,
     start: f64,
@@ -68,7 +70,6 @@ impl<'a> AudioWaveform<'a> {
         };
         let timing = &authored["loopTiming"];
         Self {
-            id: item.id,
             reference,
             wave,
             start,
@@ -83,6 +84,13 @@ impl<'a> AudioWaveform<'a> {
             adsr: audio_view::read_adsr(authored),
             volume: audio_tools::read_points(authored, ClipEnvelopeLane::Volume),
         }
+    }
+
+    /// The clip with another loop and length, as a loop drag shows it.
+    pub(super) fn looped(mut self, region: Option<ClipLoop>, length: f64) -> Self {
+        self.region = region;
+        self.length = length;
+        self
     }
 
     pub(super) fn set_linear(&mut self, offset: f64, frames: f64, rate: f64) {
@@ -108,20 +116,14 @@ impl<'a> AudioWaveform<'a> {
             window: [low, high],
         } = &self.source
         {
-            let saved = &authored["warpSourceWindow"];
-            let (first, last) = if saved.is_null() {
-                (0., mapping.beats)
-            } else {
-                (saved["playStart"].as_f64()?, saved["playEnd"].as_f64()?)
-            };
-            if first < 0. || first > *low || *high > last || last > mapping.beats {
+            if *low < 0. || *high > mapping.beats {
                 return None;
             }
             // Beats of material before the clip's start, and from its start to the far end.
             let (before, ahead) = if self.reverse {
-                (last - high, high - first)
+                (mapping.beats - high, *high)
             } else {
-                (low - first, last - low)
+                (*low, mapping.beats - low)
             };
             (
                 (self.start - before).max(0.),
@@ -275,8 +277,13 @@ impl<'a> AudioWaveform<'a> {
             painter,
             area,
             wave,
-            (waveform_style(), ink),
-            self.adsr != ClipAdsr::default() || !self.volume.is_empty(),
+            audio_view::WaveLook {
+                style: waveform_style(),
+                ink,
+                shaped: self.adsr != ClipAdsr::default() || !self.volume.is_empty(),
+                // Retained takes and rows with less room keep one shape for both channels.
+                split: self.wave.stereo && retained.is_none() && area.height() >= MIN_SPLIT_HEIGHT,
+            },
             |x| source_at(x) - base,
             |x| {
                 let beat = local(x);

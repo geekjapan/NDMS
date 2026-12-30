@@ -187,6 +187,96 @@ fn auto_shift_follows_the_routed_target_and_releases_it() {
     }
 }
 
+#[test]
+fn auto_shift_learn_commits_on_non_start_cancel_args_and_auto_publishes_live_key() {
+    // Pinned Nota AutoShift.cpp:83: intArg 1=start, 2=cancel, anything else=commit.
+    for arg in [-1, 0, 1, 2, 3, 42] {
+        assert!(ndms_effects::accepts_builtin_action(
+            10,
+            ndms_effects::DeviceAction {
+                id: 1,
+                index: arg,
+                value: 0.0,
+            },
+        ));
+    }
+
+    // Feed a synthetic A major scale while learning, then commit with intArg=3.
+    let mut effect = prepare(
+        10,
+        &[0., 0.25, 1., 0.15, 0.5, 1., 0.3636, 0., 0.0],
+        SAMPLE_RATE,
+    );
+    let observer = effect.enable_observation().unwrap();
+    assert!(effect.device_action(1, 1, 0.0));
+    let notes = [
+        440.0_f64, 493.883_30, 554.365_26, 587.329_54, 659.255_11, 739.988_85, 830.609_40,
+    ];
+    for block in 0..48 {
+        let start = block * 1024;
+        let hz = notes[(block / 4) % notes.len()];
+        let mut audio: [Frame; 1024] = std::array::from_fn(|i| {
+            let t = (start + i) as f64 / f64::from(SAMPLE_RATE);
+            let s = (0.35 * (std::f64::consts::TAU * hz * t).sin()) as f32;
+            [s, s]
+        });
+        process(&mut effect, &mut audio, context(start, SAMPLE_RATE, None));
+    }
+    let learned = effect
+        .commit_auto_shift_learn()
+        .expect("should commit learned key");
+    assert_eq!(learned.key, 9); // A
+    assert_eq!(learned.scale, 1); // Major
+    assert!(learned.manual);
+
+    // Confirm device_action(1, 3, 0.0) also commits on a fresh instance (AutoShift.cpp:83).
+    let mut other = prepare(
+        10,
+        &[0., 0.25, 1., 0.15, 0.5, 1., 0.3636, 0., 0.0],
+        SAMPLE_RATE,
+    );
+    let other_obs = other.enable_observation().unwrap();
+    assert!(other.device_action(1, 1, 0.0));
+    for block in 0..48 {
+        let start = block * 1024;
+        let hz = notes[(block / 4) % notes.len()];
+        let mut audio: [Frame; 1024] = std::array::from_fn(|i| {
+            let t = (start + i) as f64 / f64::from(SAMPLE_RATE);
+            let s = (0.35 * (std::f64::consts::TAU * hz * t).sin()) as f32;
+            [s, s]
+        });
+        process(&mut other, &mut audio, context(start, SAMPLE_RATE, None));
+    }
+    assert!(other.device_action(1, 3, 0.0));
+    let mut tail = [[0.0; 2]; 512];
+    process(&mut other, &mut tail, context(48 * 1024, SAMPLE_RATE, None));
+    let mut scope = [0.0; ndms_effects::EFFECT_SCOPE_CAPACITY];
+    let n = other_obs.read_scope(&mut scope);
+    assert_eq!(scope[15], 0.0);
+    assert_eq!(ndms_effects::auto_shift_live_key(&scope[..n]), Some((9, 1)));
+
+    // Auto mode (source=0.0) publishes detected key & scale via auto_shift_live_key once total >= 3.0.
+    let mut auto = prepare(
+        10,
+        &[0., 0.25, 1., 0.15, 0.5, 1., 0.3636, 0., 0.0],
+        SAMPLE_RATE,
+    );
+    let auto_obs = auto.enable_observation().unwrap();
+    for block in 0..220 {
+        let start = block * 1024;
+        let hz = notes[(block / 4) % notes.len()];
+        let mut audio: [Frame; 1024] = std::array::from_fn(|i| {
+            let t = (start + i) as f64 / f64::from(SAMPLE_RATE);
+            let s = (0.35 * (std::f64::consts::TAU * hz * t).sin()) as f32;
+            [s, s]
+        });
+        process(&mut auto, &mut audio, context(start, SAMPLE_RATE, None));
+    }
+    let n = auto_obs.read_scope(&mut scope);
+    assert_eq!(ndms_effects::auto_shift_live_key(&scope[..n]), Some((9, 1)));
+    let _ = observer;
+}
+
 fn signal(kind: u32, i: usize, rate: u32, sidechain: bool) -> Frame {
     match kind {
         10 => {

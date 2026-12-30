@@ -24,7 +24,7 @@ def compile_fixture(output):
     build = subprocess.run([
         "cargo", "build", "--locked", "--offline", "-p", "ndms-desktop",
         "--target", triple, "--message-format=json-render-diagnostics",
-    ], cwd=test_setup.ROOT, env={**os.environ, "CARGO_BUILD_JOBS": "20"},
+    ], cwd=test_setup.ROOT, env={"CARGO_BUILD_JOBS": "20", **os.environ},
         stdout=subprocess.PIPE, check=True)
     libs = {}
     host_deps = set()
@@ -43,13 +43,13 @@ def compile_fixture(output):
             "-L", f"dependency={libs['serde_json'].parent}"]
     for directory in sorted(host_deps):
         args.extend(["-L", f"dependency={directory}"])
-    for name in ("windows_sys", "ndms_catalog", "serde_json", "serde", "semver", "tempfile", "ureq"):
+    for name in ("windows_sys", "ndms_catalog", "ndms_network", "serde_json", "serde", "semver", "tempfile", "ureq"):
         args.extend(["--extern", f"{name}={libs[name]}"])
     subprocess.run([*args, test_setup.HERE / "fixture.rs", "-o", output], check=True,
                    env={**os.environ, "CARGO_PKG_VERSION": "1.0.0"})
 
 
-class Update(test_setup.WineTest):
+class Fixture(test_setup.WineTest):
 
     @classmethod
     def setUpClass(cls):
@@ -61,13 +61,16 @@ class Update(test_setup.WineTest):
         subprocess.run(["rustc", "--edition=2024", "--target", "x86_64-pc-windows-gnu",
                         "-O", "-C", "strip=symbols", test_setup.HERE / "probe.rs",
                         "-o", cls.probe], check=True)
-        cls.current = cls.package("1.0.0")
-        cls.setup = cls.package("2.0.0")
-        cls.wine(cls.current, "/S")
         cls.desktop = cls.installed / "ndms-desktop.exe"
+        cls.install()
 
     @classmethod
-    def package(cls, version, *, target="x86_64-pc-windows-msvc", bad_machine=False):
+    def install(cls):
+        cls.setup = cls.package("2.0.0")
+        cls.wine(cls.package("1.0.0"), "/S")
+
+    @classmethod
+    def payload(cls, version, *, target="x86_64-pc-windows-msvc", bad_machine=False):
         stage = cls.base / f"stage-{version}-{target}-{bad_machine}"
         (stage / "licenses").mkdir(parents=True)
         programs = ["ndms-desktop.exe", "ndms.exe", "ndms-plugin-host.exe",
@@ -89,15 +92,48 @@ class Update(test_setup.WineTest):
             "source": {"cargo_lock_sha256": files["licenses/Cargo.lock"]}, "files": files,
         }
         (stage / "licenses/package.json").write_text(json.dumps(doc))
+        return stage
+
+    @classmethod
+    def package(cls, version, **options):
+        stage = cls.payload(version, **options)
         installer = stage.parent / (stage.name + ".exe")
         cls.build(stage, installer, version)
         return installer
+
+
+class Installed(Fixture):
+    """Needs no makensis: the folder is laid out as the setup leaves it."""
+
+    @classmethod
+    def install(cls):
+        shutil.copytree(cls.payload("1.0.0"), cls.installed)
+
+    def test_only_an_ordinary_uninstaller_is_allowed_beside_the_listed_files(self):
+        self.wine(self.desktop)
+        uninstaller = self.installed / "Uninstall.exe"
+        uninstaller.write_bytes(b"uninstaller")
+        self.wine(self.desktop)
+        linked = self.base / "external-uninstaller"
+        linked.hardlink_to(uninstaller)
+        self.wine(self.desktop, success=False)
+        linked.unlink()
+        uninstaller.rename(self.installed / "licenses/Uninstall.exe")
+        self.wine(self.desktop, success=False)
+        (self.installed / "licenses/Uninstall.exe").unlink()
+        uninstaller.mkdir()
+        self.wine(self.desktop, success=False)
+        uninstaller.rmdir()
+        self.wine(self.desktop)
+
+
+class Update(Fixture):
 
     def stage(self, setup, *args, pin=None, success=True):
         scratch = Path(tempfile.mkdtemp(dir=self.installed.parent, prefix="fixture-"))
         candidate = scratch / "NDMS-Update.exe"
         shutil.copyfile(setup, candidate)
-        windows_path = "C:\\" + str(candidate.relative_to(self.prefix / "drive_c")).replace("/", "\\")
+        windows_path = self.windows_path(candidate)
         before = set(self.installed.parent.glob(".ndms-update-*"))
         self.wine(self.desktop, windows_path, pin or digest(setup), *args, success=success and args != ("abnormal",))
         if not success or args in (("cancel",), ("discard",)):

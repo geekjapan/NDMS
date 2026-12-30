@@ -62,6 +62,27 @@ impl Renderer {
         }
     }
 
+    /// Mark the callback under which every observed rack measures its devices.
+    pub(crate) fn measure_racks(&self, block: u32) {
+        self.effects.measure_racks(block);
+        for source in &self.tracks {
+            let TrackSource::Instrument(source) = source else {
+                continue;
+            };
+            source.chain.measure_racks(block);
+            if let TrackInstrument::Rack(rack, _) = &source.instrument {
+                if let Some(readback) = rack.readback() {
+                    readback.measure(block);
+                }
+                rack.visit_nested_drums(|_, drum| {
+                    if let Some(readback) = drum.readback() {
+                        readback.measure(block);
+                    }
+                });
+            }
+        }
+    }
+
     fn visit_racks(&mut self, mut register: impl FnMut(RackObserver)) {
         self.effects.observe_audio_racks(|node, index, readback| {
             register(RackObserver {
@@ -360,7 +381,9 @@ mod tests {
                 slot: Some(0)
             },
         ));
-        assert_eq!(replacement.position(), 3000);
+        // The playhead keeps its sample while the slot keeps its beat 0.0625: reference
+        // Transport.h 47-59 and RenderSessionAndMonitor.cpp 222-247.
+        assert_eq!(replacement.position(), 1500);
         replacement.process(&mut [[0.0; 2]; 4000]);
         assert_eq!(active.iter().map(step).collect::<Vec<_>>(), [0.0; 2]);
         replacement.process(&mut [[0.0; 2]; 5100]);

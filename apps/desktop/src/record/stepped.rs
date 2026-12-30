@@ -23,9 +23,28 @@ pub(crate) fn host_time() -> u64 {
 impl SteppedClock {
     pub(crate) fn connect(app: &mut Desktop) -> Self {
         let session = &app.workspace.as_ref().expect("open project").session;
-        let mut clock = Self(app.playback.connect_stepped_test_clock(session));
+        let output = app.playback.connect_stepped_test_clock(session);
+        Self::start(output)
+    }
+
+    /// Play into a synthetic device with this many outputs.
+    pub(crate) fn connect_device(app: &mut Desktop, id: &str, channels: u16) -> Self {
+        let session = &app.workspace.as_ref().expect("open project").session;
+        let output = app
+            .playback
+            .connect_stepped_test_device(session, id, channels);
+        Self::start(output)
+    }
+
+    fn start(output: ndms_io::StepClock) -> Self {
+        let mut clock = Self(output);
         clock.step();
         clock
+    }
+
+    /// The interleaved samples that the last step sent to the device.
+    pub(crate) fn heard(&self) -> &[f32] {
+        self.0.block()
     }
 
     /// Render blocks while the UI thread is busy, before it can look at the transport again.

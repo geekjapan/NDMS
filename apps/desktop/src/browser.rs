@@ -6,7 +6,9 @@ pub(crate) mod device_drop;
 mod device_tests;
 mod devices;
 mod factory_presets;
+mod fold;
 mod folders;
+pub(crate) use fold::FOLDED_WIDTH;
 #[cfg(test)]
 mod import_graph_tests;
 mod import_progress;
@@ -26,6 +28,7 @@ mod rail_tests;
 mod result_tests;
 mod results;
 mod sample_index;
+pub(crate) use sample_index::SharedFile;
 mod sample_player;
 mod spectrum;
 pub(crate) mod system_trash;
@@ -43,7 +46,7 @@ pub(crate) use track::{
 };
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -67,7 +70,7 @@ use library::{Entry, Preferences, Scan, normalize, scan, supported};
 use navigation::{Files, KeyAction, Mode, Row};
 use presets::PresetState;
 
-pub(crate) const AUDIO_EXTENSIONS: &[&str] = &["wav", "aif", "aiff", "flac", "mp3"];
+pub(crate) const AUDIO_EXTENSIONS: &[&str] = &["wav", "wave", "aif", "aiff", "flac", "mp3"];
 
 pub(crate) struct BrowserAudio(pub PathBuf);
 
@@ -155,6 +158,17 @@ pub(crate) fn take_sample_drop(ui: &Ui, rect: egui::Rect) -> Option<AudioDrop> {
     ClipSample::take(ui, rect)
         .map(AudioDrop::Clip)
         .or_else(|| take_audio_drop(ui, rect).map(|(drop, _)| drop))
+}
+
+/// A Session slot takes the first of the dropped files (SessionView.Grid.cs:444).
+pub(crate) fn take_slot_audio_drop(ui: &Ui, slot: egui::Rect) -> Option<AudioDrop> {
+    if let Some(sample) = ClipSample::take(ui, slot) {
+        return Some(AudioDrop::Clip(sample));
+    }
+    Some(match take_audio_drop_at(ui, slot, Some(slot))?.0 {
+        AudioDrop::Files(files) => AudioDrop::File(files.into_iter().next()?),
+        drop => drop,
+    })
 }
 
 pub(crate) fn take_arrangement_audio_drop(
@@ -274,7 +288,8 @@ struct Pending {
     original_source: Option<PathBuf>,
     destination: Destination,
     progress: Arc<Mutex<ImportPreview>>,
-    remaining: std::vec::IntoIter<PathBuf>,
+    /// Files dropped with or after this one, in the order they land.
+    remaining: VecDeque<(PathBuf, Destination)>,
 }
 
 impl Pending {
@@ -298,6 +313,23 @@ pub(crate) struct PendingAudioTrack<'a> {
     pub name: std::borrow::Cow<'a, str>,
     pub beat: f64,
     pub preview: ImportPreview,
+}
+
+impl<'a> PendingAudioTrack<'a> {
+    /// `None` for a Session slot, which the arrangement does not show.
+    fn new(source: &'a Path, target: AudioImportTarget, preview: ImportPreview) -> Option<Self> {
+        let (track, beat) = match target {
+            AudioImportTarget::NewArrangementTrack { beat } => (None, beat),
+            AudioImportTarget::Arrangement { track, beat } => (Some(track), beat),
+            AudioImportTarget::Session { .. } => return None,
+        };
+        Some(Self {
+            track,
+            name: source.file_name()?.to_string_lossy(),
+            beat,
+            preview,
+        })
+    }
 }
 
 struct ImportGraphNotice {
@@ -406,6 +438,7 @@ pub(crate) struct BrowserState {
     other_tab: Option<Tab>,
     in_modular: bool,
     tool_bounds: Option<egui::Rect>,
+    folded: bool,
     pub(crate) modular: modular::Browser,
     pub(crate) history: crate::workspace_ui::history::Docked,
     audition: Option<Audition>,
@@ -415,11 +448,11 @@ pub(crate) struct BrowserState {
     ephemeral: Option<tempfile::TempDir>,
     preferences: Preferences,
     library_locations: OnceCell<user_dirs::Locations>,
-    default_folders_due: bool,
     last_import_folder: Option<PathBuf>,
     folders: folders::Folders,
     system_trash: system_trash::SystemTrash,
     pack_roots: Vec<PathBuf>,
+    extra_mosaic_packs: Option<PathBuf>,
     settings_error: Option<String>,
     dirty: bool,
     library: Vec<Entry>,
@@ -504,6 +537,7 @@ impl BrowserState {
         if let Some(path) = self.settings_path() {
             match Preferences::load(&path) {
                 Ok(settings) => {
+                    self.folded = settings.folded;
                     self.preferences = settings;
                     self.rebuild_files();
                     if self.preferences.browse_mode {
@@ -523,7 +557,6 @@ impl BrowserState {
                     if !self.preferences.roots.is_empty() {
                         self.requests.push(Request::Refresh);
                     }
-                    self.default_folders_due = true;
                 }
                 Err(error) => self.settings_error = Some(error),
             }
@@ -606,6 +639,7 @@ impl BrowserState {
 
     pub(crate) fn request_import(&mut self) {
         self.requests.push(Request::ChooseFile { new_track: true });
+        self.set_folded(false, true);
     }
 
     pub(crate) fn set_pack_roots(&mut self, ctx: &Context, mut roots: Vec<PathBuf>) {
@@ -685,6 +719,7 @@ impl BrowserState {
     }
 
     pub(crate) fn locate_clip_file(&mut self, path: PathBuf) -> Result<(), String> {
+        self.set_folded(false, true);
         self.pending_clip_location = None;
         let in_tree = self.in_approved_folder(&path);
         if in_tree && !self.library.iter().any(|entry| entry.path == path) {
@@ -890,17 +925,8 @@ impl BrowserState {
 
     fn pending_audio_track(&self, session: &ProjectSession) -> Option<PendingAudioTrack<'_>> {
         let pending = (self.pending.as_ref()).filter(|pending| pending.can_land(session))?;
-        let (track, beat) = match pending.destination.target {
-            AudioImportTarget::NewArrangementTrack { beat } => (None, beat),
-            AudioImportTarget::Arrangement { track, beat } => (Some(track), beat),
-            AudioImportTarget::Session { .. } => return None,
-        };
-        Some(PendingAudioTrack {
-            track,
-            name: pending.source.file_name()?.to_string_lossy(),
-            beat,
-            preview: pending.progress.lock().ok()?.clone(),
-        })
+        let preview = pending.progress.lock().ok()?.clone();
+        PendingAudioTrack::new(&pending.source, pending.destination.target, preview)
     }
 
     pub(crate) fn arrangement_audio_imports(
@@ -908,17 +934,14 @@ impl BrowserState {
         session: &ProjectSession,
     ) -> ArrangementAudioImports<'_> {
         let placeholder = self.pending_audio_track(session);
-        let mut queued = Vec::new();
-        if let (Some(first), Some(pending)) = (&placeholder, &self.pending) {
-            queued.extend(pending.remaining.as_slice().iter().filter_map(|path| {
-                Some(PendingAudioTrack {
-                    track: None,
-                    name: path.file_name()?.to_string_lossy(),
-                    beat: first.beat,
-                    preview: ImportPreview::default(),
-                })
-            }));
-        }
+        let queued = (self.pending.iter())
+            .filter(|pending| pending.destination.stamp.generation == session.stamp().generation)
+            .flat_map(|pending| &pending.remaining)
+            .filter(|(_, destination)| target_exists(session, destination.target))
+            .filter_map(|(path, destination)| {
+                PendingAudioTrack::new(path, destination.target, ImportPreview::default())
+            })
+            .collect();
         ArrangementAudioImports {
             placeholder,
             queued,
@@ -1071,12 +1094,14 @@ impl BrowserState {
             _ => return false,
         };
         self.select_tab(tab);
+        self.set_folded(false, false);
         true
     }
 
     /// Show Audio Effects with the keyboard in its search.
     pub(crate) fn find_audio_effect(&mut self) {
         self.select_tab(Tab::AudioEffects);
+        self.set_folded(false, true);
         self.devices.focus_search = true;
     }
 
@@ -1226,7 +1251,8 @@ impl BrowserState {
         self.devices.drop_empty_category(&target);
         let selected_track = target.selected_track;
         let mut commands = Vec::new();
-        let scope = theme::panel(theme::PANEL, 10, 9).show(ui, |ui| {
+        let margin = if self.folded { fold::FOLDED_MARGIN } else { 10 };
+        let scope = theme::panel(theme::PANEL, margin, 9).show(ui, |ui| {
             if ui.available_height().is_finite() {
                 ui.set_min_height(ui.available_height());
             }
@@ -1240,6 +1266,9 @@ impl BrowserState {
             let tr = &Translation::shared(ui.ctx());
             ui.allocate_ui_with_layout(ui.available_size_before_wrap(), layout, |ui| {
                 self.show_rail(ui, right);
+                if self.folded {
+                    return;
+                }
                 ui.vertical(|ui| {
                     ui.set_min_width(ui.available_width());
                     let generation = session.stamp().generation;
@@ -1407,6 +1436,9 @@ impl BrowserState {
                 });
             });
         });
+        if self.folded {
+            return commands;
+        }
         self.tool_bounds = matches!(self.tab, Tab::Map | Tab::History)
             .then(|| scope.response.rect.intersect(ui.clip_rect()));
         if matches!(self.tab, Tab::Files | Tab::Settings)
@@ -1457,6 +1489,7 @@ impl BrowserState {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 egui::ScrollArea::vertical()
                     .id_salt("browser rail")
+                    .max_height((ui.available_height() - fold::KEY_HEIGHT).max(24.0))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for (tab, name) in [
@@ -1478,7 +1511,7 @@ impl BrowserState {
                             if matches!(tab, Tab::Files | Tab::Map | Tab::TrackInspector) {
                                 ui.separator();
                             }
-                            let active = self.tab == tab;
+                            let active = self.tab == tab && !self.folded;
                             let response = ui
                                 .push_id(name, |ui| {
                                     ui.add_sized(
@@ -1532,12 +1565,14 @@ impl BrowserState {
                             if response.clicked() {
                                 self.devices.clear_notice();
                                 self.select_tab(tab);
+                                self.set_folded(false, true);
                                 if tab == Tab::Files {
                                     self.files.focus_list = true;
                                 }
                             }
                         }
                     });
+                self.fold_key(ui);
             },
         );
     }
@@ -3250,9 +3285,6 @@ impl BrowserState {
         selected_track: Option<TrackId>,
         start_beat: f64,
     ) -> Result<bool, String> {
-        if std::mem::take(&mut self.default_folders_due) {
-            self.adopt_default_folders(ctx);
-        }
         if let Some((result, refresh_projects)) = self.system_trash.poll(ctx) {
             self.notice = Some(result);
             if refresh_projects {
@@ -3287,7 +3319,14 @@ impl BrowserState {
         if lost.is_some_and(|pending| {
             pending.destination.stamp.generation == session.stamp().generation
         }) {
+            let remaining = self
+                .pending
+                .as_mut()
+                .map(|p| std::mem::take(&mut p.remaining));
             self.cancel_audio_import(ctx);
+            if let Err(error) = self.prepare_next(session, remaining.unwrap_or_default()) {
+                self.notice = Some(Err(error));
+            }
         } else if lost.is_some() {
             self.pending = None;
             let message = "The project changed during audio import. Choose the destination again.";
@@ -3479,7 +3518,7 @@ impl BrowserState {
                     }
                 }
                 Request::DropFiles(paths, destination) => {
-                    self.prepare_dropped_files(session, paths.into_iter(), destination)
+                    self.prepare_dropped_files(session, paths, destination)
                 }
                 Request::Prepare {
                     source,
@@ -3647,15 +3686,7 @@ impl BrowserState {
                     self.notice = Some(Ok(Translation::shared(ctx).format("Added {0}", &[&name])));
                     Ok(())
                 });
-            let next = if pending.remaining.len() > 0
-                && pending.destination.stamp.generation == session.stamp().generation
-            {
-                let destination =
-                    Self::destination(session, None, pending.destination.target.beat());
-                self.prepare_dropped_files(session, pending.remaining, destination)
-            } else {
-                Ok(())
-            };
+            let next = self.prepare_next(session, pending.remaining);
             if let Err(error) = result.and(next) {
                 ctx.request_repaint();
                 self.notice = Some(Err(error.clone()));
@@ -3734,26 +3765,43 @@ impl BrowserState {
     fn prepare_dropped_files(
         &mut self,
         session: &ProjectSession,
-        mut paths: std::vec::IntoIter<PathBuf>,
-        mut destination: Destination,
+        paths: Vec<PathBuf>,
+        first: Destination,
+    ) -> Result<(), String> {
+        if first.stamp != session.stamp() {
+            return Err("The project changed before import. Choose the destination again.".into());
+        }
+        // Each file after the first gets a track of its own.
+        let others = Self::destination(session, None, first.target.beat());
+        let destinations = std::iter::once(first).chain(std::iter::repeat(others));
+        let files = paths.into_iter().zip(destinations);
+        // Nota decodes them side by side (MainWindow.AudioImport.cs:43); here they take turns.
+        if let Some(pending) = &mut self.pending {
+            pending.remaining.extend(files);
+            return Ok(());
+        }
+        self.prepare_next(session, files.collect())
+    }
+
+    /// Start the next waiting file that can be read. Edits to the song do not move its place.
+    fn prepare_next(
+        &mut self,
+        session: &ProjectSession,
+        mut files: VecDeque<(PathBuf, Destination)>,
     ) -> Result<(), String> {
         let mut outcome = Ok(());
-        while let Some(source) = paths.next() {
+        while let Some((source, mut destination)) = files.pop_front() {
+            if destination.stamp.generation != session.stamp().generation {
+                break;
+            }
+            destination.stamp = session.stamp();
             match self.prepare(session, source, false, Intent::Insert(destination)) {
                 Ok(()) => {
-                    self.pending
-                        .as_mut()
-                        .expect("pending audio insert")
-                        .remaining = paths;
+                    let pending = self.pending.as_mut().expect("pending audio insert");
+                    pending.remaining = files;
                     break;
                 }
-                Err(error) => {
-                    if self.pending.is_some() || destination.stamp != session.stamp() {
-                        return Err(error);
-                    }
-                    outcome = Err(error);
-                    destination = Self::destination(session, None, destination.target.beat());
-                }
+                Err(error) => outcome = Err(error),
             }
         }
         outcome
@@ -3797,8 +3845,9 @@ impl BrowserState {
         if !target_exists(session, destination.target) || !beat.is_finite() || beat < 0.0 {
             return Err("Choose an audio track and a valid position.".into());
         }
-        if self.pending.is_some() {
-            return Err("An audio file is already being prepared.".into());
+        if let Some(pending) = &mut self.pending {
+            pending.remaining.push_back((source, destination));
+            return Ok(());
         }
         let root = self.staging_root()?;
         let original_source =
@@ -4043,19 +4092,6 @@ fn file_location_menu(
         return true;
     }
     false
-}
-
-/// Bytes in NotaNum.cs:84-90, with a plain space.
-pub(crate) fn format_size(bytes: u64) -> String {
-    const K: f64 = 1024.0;
-    let size = bytes as f64;
-    if size < K * K {
-        format!("{} KB", (size / K).round_ties_even().max(1.0))
-    } else if size < K * K * K {
-        format!("{:.1} MB", size / (K * K))
-    } else {
-        format!("{:.2} GB", size / (K * K * K))
-    }
 }
 
 /// FileSize in BrowserView.cs:981-989.
@@ -5035,7 +5071,8 @@ mod tests {
             ]);
         }
         let menu = frame(vec![]);
-        assert!(label_position(&menu, "Drum - (take).wav · Sample").is_some());
+        // The kind stands apart at the right edge (BrowserView.cs 1677, 1687).
+        assert!(label_position(&menu, "Sample").is_some());
         let label = format!("Show in {}", crate::file_reveal::manager_name());
         let reveal = label_position(&menu, &label).expect("show file menu action");
         frame(vec![
@@ -5734,11 +5771,13 @@ mod tests {
 
     #[test]
     fn a_local_drop_uses_the_arrangement_lane_and_beat_under_the_pointer() {
-        check_local_drop("wav", |path| {
-            let audio = drop_audio();
-            audio.write_wav(path).unwrap();
-            audio
-        });
+        for extension in ["wav", "wave"] {
+            check_local_drop(extension, |path| {
+                let audio = drop_audio();
+                audio.write_wav(path).unwrap();
+                audio
+            });
+        }
     }
 
     // AudioFile.cpp:28 and AudioImport.cpp:53
@@ -6111,19 +6150,27 @@ mod tests {
             click_label(&ctx, &mut desktop, "Audition preset");
             let session = &mut desktop.workspace.as_mut().unwrap().session;
             let mut block = None;
-            let changed = desktop
-                .browser
-                .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
-                    audition.wait_until_prepared();
-                    block = audition.render_prepared()?;
-                    Ok(block.is_none())
-                })
-                .unwrap();
-            assert!(!changed);
-            assert_eq!(session.stamp(), stamp);
-            assert_eq!(*session.document().manifest(), expected);
-            assert!(!session.is_dirty());
-            assert!(session.can_undo() && session.can_redo());
+            // Look once while the worker still renders, then once more when it is done.
+            for wait in [false, true] {
+                if block.is_some() {
+                    break;
+                }
+                let changed = desktop
+                    .browser
+                    .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
+                        if wait {
+                            audition.wait_until_prepared();
+                        }
+                        block = audition.render_prepared()?;
+                        Ok(block.is_none())
+                    })
+                    .unwrap();
+                assert!(!changed);
+                assert_eq!(session.stamp(), stamp);
+                assert_eq!(*session.document().manifest(), expected);
+                assert!(!session.is_dirty());
+                assert!(session.can_undo() && session.can_redo());
+            }
             let pcm = block.unwrap_or_else(|| {
                 panic!("preset \"{label}\" did not reach the synthetic endpoint")
             });
