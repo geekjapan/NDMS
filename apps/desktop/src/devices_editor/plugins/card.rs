@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::mpsc::{SyncSender, TrySendError},
@@ -178,7 +179,7 @@ impl ParameterCard {
         let mut matches = Vec::new();
         ui.horizontal_wrapped(|ui| {
             let search = egui::TextEdit::singleline(&mut view.filter)
-                .hint_text("Filter parameters")
+                .hint_text(loc("Filter parameters"))
                 .desired_width(132.0);
             if ui.add(search).changed() {
                 view.page = 0;
@@ -319,7 +320,7 @@ fn parameter_cell(
                 return (None, None);
             }
             Some(None) => {
-                ui.label(theme::secondary("Unavailable"));
+                ui.label(theme::secondary(loc("Unavailable")));
                 return (None, None);
             }
         };
@@ -374,7 +375,12 @@ fn parameter_cell(
                 );
                 change = knob.or(numeric.map(|value| value as f32));
                 if let Some(address) = address {
-                    crate::midi_monitor::marks::hosted(ui, &knob_response, address);
+                    crate::midi_monitor::marks::hosted(
+                        ui,
+                        &knob_response,
+                        address,
+                        &parameter.name,
+                    );
                 }
                 if let Some((lane, resume, address)) = automation {
                     let track = address.owner();
@@ -382,6 +388,10 @@ fn parameter_cell(
                     let resettable = parameter.default.is_finite()
                         && (parameter.min..=parameter.max).contains(&parameter.default);
                     for response in [&knob_response, &numeric_response] {
+                        if lane.is_some() && resume.is_none() {
+                            let hosted = control_automation::Press::Hosted(address.clone());
+                            control_automation::press(ui, response, stamp, hosted);
+                        }
                         let choice = control_automation::menu(
                             ui,
                             response,

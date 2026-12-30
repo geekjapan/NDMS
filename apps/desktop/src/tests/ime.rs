@@ -262,3 +262,38 @@ fn f0120_shift_space_pauses_at_the_playhead_and_space_stops_at_the_anchor() {
     }
     assert_eq!(app.playback.beat, 0.0);
 }
+
+/// X11 reports the end of text input together with the first key pressed after a text field.
+#[test]
+fn f2043_the_first_key_after_a_text_field_runs_its_command() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let ended = || Event::Ime(ImeEvent::Disabled);
+    let space = || key(Key::Space, Modifiers::NONE);
+    frame(&ctx, &mut app, vec![], true);
+    let (_, actions) = frame(&ctx, &mut app, vec![ended(), space()], true);
+    assert!(matches!(actions.as_slice(), [Action::PlayStop]));
+
+    // The keys of a composition stay with it, also in the frame that ends it.
+    frame(&ctx, &mut app, preedit("に"), true);
+    let (_, actions) = frame(&ctx, &mut app, vec![ended(), space()], true);
+    assert!(actions.is_empty());
+
+    let accepts = |events| {
+        let mut accepts = false;
+        let input = RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            accepts = ctx.input(crate::settings::editor_keys::accept_input);
+        });
+        accepts
+    };
+    assert!(accepts(vec![ended(), space()]));
+    assert!(!accepts(vec![
+        Event::Ime(ImeEvent::Commit("日".into())),
+        ended(),
+        space()
+    ]));
+}

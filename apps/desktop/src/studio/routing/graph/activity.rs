@@ -215,8 +215,7 @@ pub(super) fn opacity(
     {
         return 1.;
     }
-    let bypassed =
-        matches!(wire.to, (NodeId::Device(id), Jack::Sidechain) if graph.devices[&id].bypassed);
+    let bypassed = matches!(wire.to, (NodeId::Device(id), Jack::Sidechain | Jack::MidiKey) if graph.devices[&id].bypassed);
     let value = activity
         .filter(|_| !bypassed)
         .and_then(|a| a.level(session, wire, owner, now))

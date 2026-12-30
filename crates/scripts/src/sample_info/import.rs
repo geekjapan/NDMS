@@ -97,7 +97,7 @@ impl ScriptRun {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Descriptor {
     reference: String,
     name: String,
@@ -169,7 +169,7 @@ impl Grant {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Args {
     path: String,
@@ -405,12 +405,7 @@ impl<'a> Assignment<'a> {
             name: name.clone(),
         };
         if self.track.is_none() {
-            project.add_track(
-                track,
-                TrackKind::Instrument,
-                TrackKind::DEFAULT_INSTRUMENT_NAME,
-                Some(code),
-            );
+            project.add_track(track, TrackKind::Instrument, "", Some(code));
             arrangement.add_track(track, TrackKind::Instrument);
         } else if project.native_instrument_kind(track) != Some(code as i32) {
             return Err("sample needs a matching native instrument");

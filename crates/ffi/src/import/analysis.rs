@@ -33,7 +33,7 @@ pub(super) fn analyze(
         duration_sec: total as f64 / sample_rate,
         sample_rate,
         bpm: detect_tempo(frames, metadata.sample_rate),
-        channels: i32::from(metadata.channels),
+        channels: i32::from(metadata.source_channels),
         key_tonic,
         key_mode,
         key_confidence,

@@ -328,10 +328,25 @@ impl Editor {
                 }
                 Tab::Options => {
                     Self::set_preview(&mut self.panel, playback, None);
-                    if let Some(recording) = recording {
-                        recording.show_count_in(ui, language);
-                        ui.separator();
-                    }
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Count-in"));
+                        for (bars, label) in
+                            [(0, "Off"), (1, "1 bar"), (2, "2 bars"), (4, "4 bars")]
+                        {
+                            let label = tr(label);
+                            let bars_now = &mut preferences.count_in_bars;
+                            let response = ui.selectable_value(bars_now, bars, label);
+                            let selected = *bars_now == bars;
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::RadioButton,
+                                    response.enabled(),
+                                    selected,
+                                    label,
+                                )
+                            });
+                        }
+                    });
                     if let Some(edited) = crate::edit_grid::meter_accent_editor(ui, marker) {
                         actions.push(Action::PanelCommands(
                             stamp,
@@ -646,7 +661,7 @@ fn read_sound(path: &Path) -> Result<Audio, String> {
     }
     let mut preview = ndms_import::Preview::open_import(path).map_err(|error| error.to_string())?;
     let info = preview.metadata();
-    if !(1..=384_000).contains(&info.sample_rate) || !(1..=8).contains(&info.channels) {
+    if !(1..=384_000).contains(&info.sample_rate) || !(1..=8).contains(&info.source_channels) {
         return Err("Invalid click sound format".into());
     }
     let max_frames = (2 * info.sample_rate) as usize;

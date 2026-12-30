@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Arrangement, ProjectView, script_track_id};
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct QueuedLaunches {
     pub(crate) revision: Option<u64>,
@@ -442,8 +442,11 @@ mod tests {
         manifest["tracks"] = json!([{"type":0,"name":"Audio"},{"type":3,"name":"Group"}]);
         let document = document.with_manifest(manifest).unwrap();
         let tracks = document.manifest()["tracks"].as_array().unwrap();
-        let arrangement =
-            Arrangement::capture(&document, [(1, &tracks[0]), (2, &tracks[1])].into_iter());
+        let arrangement = Arrangement::capture(
+            &document,
+            false,
+            [(1, &tracks[0]), (2, &tracks[1])].into_iter(),
+        );
         let project = ProjectView {
             queued_launches: QueuedLaunches {
                 revision: Some(17),

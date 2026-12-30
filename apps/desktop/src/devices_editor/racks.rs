@@ -7,10 +7,10 @@ use eframe::egui::{self, Ui};
 use ndms_project::ProjectDocument;
 use ndms_racks::{Child, EmbeddedSample, RackKind, RackState};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
-    Card, Chain, device_name, kind, mosaic,
+    Card, Chain, builtin_kind, device_name, mosaic,
     parameters::{Parameter, parameter_groups, parameters},
     registered_slug, sampler,
     window::{ChildAddress as WindowChild, ChildOpen, DockControls, rack_child_open_controls},
@@ -302,7 +302,11 @@ impl RackInspector {
 }
 
 pub(super) fn rack_kind(card: Card<'_>) -> Option<RackKind> {
-    match (card.stage, kind(card)) {
+    builtin_rack(card.stage, card.value)
+}
+
+pub(super) fn builtin_rack(stage: DeviceKind, value: &Value) -> Option<RackKind> {
+    match (stage, builtin_kind(stage, value)) {
         (DeviceKind::Instrument, Some(3)) => Some(RackKind::Instrument),
         (DeviceKind::Instrument, Some(4)) => Some(RackKind::Drum),
         (DeviceKind::Audio, Some(5)) => Some(RackKind::Audio),
@@ -434,14 +438,19 @@ impl RackDetails {
                 id,
                 false,
             );
-            let mut clicked = false;
+            let (mut clicked, mut rename) = (false, false);
             let mut header = state.show_header(ui, |ui| {
                 let title = chain.row(ui, index, level, edit);
                 clicked = title.clicked();
+                rename = crate::workspace_ui::pointer_double_click(&title);
                 title
             });
             if clicked {
                 header.toggle();
+            }
+            rename &= edit.mapping.is_none();
+            if rename {
+                header.set_open(true);
             }
             let (toggle, row, _) = header.body(|ui| {
                 if edit.mapping.is_some() {
@@ -460,6 +469,10 @@ impl RackDetails {
             });
             let title = row.inner.union(toggle).with_new_rect(row.response.rect);
             child_interaction::chain_row(ui, &title, self.controls.kind, chain, index, edit);
+            if rename {
+                // The row takes the keyboard focus above, so the name asks for it afterwards.
+                authoring::ask_rename(ui.ctx(), authoring::chain_row_id(edit.device(), index));
+            }
             edit.browser_drop(
                 ui,
                 title.rect,
@@ -659,7 +672,7 @@ fn child_actions(
                 index: count,
             });
         }
-        if ui.button("Remove device").clicked() {
+        if ui.button(crate::settings::loc("Remove device")).clicked() {
             edit.remove(
                 child.name.clone(),
                 RackEdit::RemoveChild { chain, kind, slot },

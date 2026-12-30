@@ -3,7 +3,7 @@
 use std::collections::{HashMap, TryReserveError, hash_map::Entry};
 use std::sync::{Arc, Mutex};
 
-mod automation;
+pub(crate) mod automation;
 mod budget;
 mod midi;
 mod rack;
@@ -584,10 +584,15 @@ impl HostedClock {
         );
     }
 
+    fn parked(&self) -> Option<u64> {
+        let frame = self.stopped_at.load(std::sync::atomic::Ordering::Relaxed);
+        (frame != u64::MAX).then_some(frame)
+    }
+
     fn snapshot(&self, frame: u64) -> ndms_plugins::PluginTransport {
-        let stopped = self.stopped_at.load(std::sync::atomic::Ordering::Relaxed);
-        let playing = stopped == u64::MAX;
-        let frame = if playing { frame } else { stopped };
+        let parked = self.parked();
+        let playing = parked.is_none();
+        let frame = parked.unwrap_or(frame);
         let beat = self
             .tempo
             .beat_at_sample(frame as f64 + self.phase(), self.rate);
@@ -959,6 +964,10 @@ impl HostedProcessor {
         })
     }
 
+    pub(crate) fn swap_curve(&mut self, id: u32, next: &mut automation::TimedCurve) -> bool {
+        self.automation.swap_curve(id, next)
+    }
+
     fn accepts_sidechain(&self) -> bool {
         self.host
             .info()
@@ -1165,6 +1174,7 @@ impl HostedProcessor {
         let key = sidechain.filter(|_| self.accepts_sidechain());
         let gain = key.map_or(1., |key| 10_f32.powf(key.gain_db.clamp(-24., 24.) * 0.05));
         let mix = key.map_or(self.mix, |key| key.mix);
+        let parked = self.clock.parked();
         if self.tile_offset != 0 && self.automation.takes_offsets() {
             self.append_mapped_parameters();
         }
@@ -1181,11 +1191,11 @@ impl HostedProcessor {
                 };
             }
             let offset = self.tile_offset;
-            if !self.invalid_tile {
+            if !self.invalid_tile && (offset == 0 || parked.is_none()) {
                 self.invalid_tile = !self.automation.append(
                     &self.clock.tempo,
                     self.clock.phase(),
-                    absolute,
+                    parked.unwrap_or(absolute),
                     offset,
                     &mut self.parameters,
                     &mut self.parameter_count,

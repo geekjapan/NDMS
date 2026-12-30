@@ -246,15 +246,12 @@ impl Action {
         )
     }
 
-    /// What a phone may do during a take. It may end the take, but not edit or move the song.
-    pub(crate) fn performance(&self, phone: Option<&crate::PhoneControls>) -> bool {
-        self.note_input()
-            || matches!(
-                self,
-                Self::Sub { .. } | Self::Cc { .. } | Self::Stop | Self::Rec { on: false }
-            )
-            || (phone.is_some_and(|p| p.writing)
-                && matches!(self, Self::Xy { .. } | Self::Mac { .. }))
+    /// A later step of a finger that is already down on a knob or the XY pad.
+    pub(crate) fn continues_touch(&self) -> bool {
+        matches!(
+            self,
+            Self::Mac { ph: 0 | 2, .. } | Self::Xy { ph: 0 | 2, .. }
+        )
     }
 
     pub(crate) fn needs_current_layout(&self) -> bool {

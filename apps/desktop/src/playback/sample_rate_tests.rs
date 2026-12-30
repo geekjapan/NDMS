@@ -7,7 +7,7 @@ const NULL_DEVICE: &str = "pcm.!default { type null }\n";
 const NO_DEVICE: &str = "# The virtual device is unavailable\n";
 
 /// ALSA rereads its configuration only when the modification second changes.
-fn write_config(path: &std::path::Path, text: &str, second: u64) {
+pub(super) fn write_config(path: &std::path::Path, text: &str, second: u64) {
     fs::write(path, text).unwrap();
     fs::File::open(path)
         .unwrap()
@@ -25,6 +25,7 @@ fn isolated(fixtures: &[&str]) -> bool {
             config.as_os_str()
         );
         assert_eq!(fs::read_to_string(&config).unwrap(), NULL_DEVICE);
+        asio::startup_tests::host::use_virtual_devices();
         return true;
     }
     let dir = tempfile::tempdir().unwrap();

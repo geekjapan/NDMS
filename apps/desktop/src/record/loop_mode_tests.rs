@@ -105,10 +105,16 @@ fn f0148_restored_count_in_accepts_only_the_original_range() {
         crate::theme::install_offscreen(&ctx, false);
         let mut store = Store::default();
         if let Some(value) = stored {
-            store.0.insert("count_in_bars".into(), value.into());
+            store
+                .0
+                .insert("preferences".into(), format!("(count_in_bars: {value})"));
         }
-        let mut app =
-            Desktop::initialize_preferences(&ctx, None, Preferences::default(), Some(&store));
+        let mut app = Desktop::initialize_preferences(
+            &ctx,
+            None,
+            Preferences::load(Some(&store)),
+            Some(&store),
+        );
         app.show_welcome = false;
         app.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
         app.recording.reveal();

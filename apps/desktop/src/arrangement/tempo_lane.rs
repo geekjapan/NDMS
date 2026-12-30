@@ -2,9 +2,11 @@
 // Tempo gestures follow Nota ArrangementView.AutoEditor.cs and SegmentBend.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use ndms_session::{AutomationBreakpoint as Point, AutomationLaneKey, BuiltinAutomationEdit};
 
 use super::*;
+use crate::mixer::compact;
 
 const TEMPO: AutomationLaneKey = AutomationLaneKey(6, -1, -1);
 const EPSILON: f64 = 1e-6;
@@ -17,6 +19,8 @@ pub(super) struct TempoLane {
     moving: Option<(Stamp, Option<TempoRange>)>,
     drag: Option<(Stamp, Gesture)>,
     selection: Option<[f64; 2]>,
+    /// The current press already acted as the second of a double-click.
+    pressed_twice: bool,
 }
 
 use crate::editor::{LaneKind, TempoRange};
@@ -26,6 +30,8 @@ enum Gesture {
     Move(usize, Pos2),
     Bend(usize),
     Select(f64),
+    /// Added by the second press of a double-click, saved on release.
+    Add(Point, Pos2),
 }
 
 #[derive(Clone, Copy)]
@@ -233,6 +239,7 @@ impl Arrangement {
         tempo_response: Option<&egui::Response>,
         mapping: &super::tempo_mapping::MappingState,
         playing: bool,
+        mixer: compact::Readout<'_>,
         language: crate::settings::Language,
         output: &mut ArrangementInput,
     ) {
@@ -260,52 +267,58 @@ impl Arrangement {
         } else {
             None
         };
-        let selected = ui
+        let (selected, line, bounds) = ui
             .scope_builder(
                 egui::UiBuilder::new().max_rect(header.shrink2(vec2(10.0, 4.0))),
                 |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(header));
-                    let selected = ui
-                        .horizontal(|ui| {
-                            let master = ui.selectable_label(self.master_selected, "Master");
-                            master.context_menu(|ui| self.track_height_presets(ui, None, language));
-                            let selected = master.clicked();
-                            let (_, toggle) = ui.allocate_space(vec2(21., 20.));
-                            self.lane_switch(ui, None, toggle, session, "Master");
-                            if let Some(choice) = self.lanes.picker(ui, session, None, 80., target)
-                            {
-                                if !self.automation.shows(self.automation_mode, None) {
-                                    self.automation.toggle(None);
-                                    self.sizing.changed = true;
-                                }
-                                self.tempo_lane.target = Some(choice);
-                                self.tempo_lane.drag = None;
-                                self.tempo_lane.moving = None;
-                                self.tempo_lane.selection = None;
-                                target = choice;
-                            }
-                            selected
-                        })
-                        .inner;
-                    if let Some([mut low, mut high]) = ranges.filter(|_| header.height() >= 54.0) {
-                        ui.horizontal(|ui| {
-                            let low_edit = ui
-                                .add(tempo_bound(&mut low, 20.0..=(high - 1.0)))
-                                .on_hover_text("Tempo lane minimum BPM");
-                            let high_edit = ui
-                                .add(tempo_bound(&mut high, (low + 1.0)..=300.0))
-                                .on_hover_text("Tempo lane maximum BPM");
-                            ui.label("BPM");
-                            if low_edit.changed() || high_edit.changed() {
-                                self.tempo_lane.range = Some([low, high]);
+                    let egui::InnerResponse {
+                        inner: selected,
+                        response: line,
+                    } = ui.horizontal(|ui| {
+                        let master = ui.selectable_label(self.master_selected, loc("Master"));
+                        master.context_menu(|ui| self.track_height_presets(ui, None, language));
+                        let selected = master.clicked();
+                        let (_, toggle) = ui.allocate_space(vec2(21., 20.));
+                        self.lane_switch(ui, None, toggle, session, "Master");
+                        if let Some(choice) = self.lanes.picker(ui, session, None, 80., target) {
+                            if !self.automation.shows(self.automation_mode, None) {
+                                self.automation.toggle(None);
                                 self.sizing.changed = true;
                             }
-                        });
-                    }
-                    selected
+                            self.tempo_lane.target = Some(choice);
+                            self.tempo_lane.drag = None;
+                            self.tempo_lane.moving = None;
+                            self.tempo_lane.selection = None;
+                            target = choice;
+                        }
+                        selected
+                    });
+                    let bounds =
+                        ranges
+                            .filter(|_| header.height() >= 54.0)
+                            .map(|[mut low, mut high]| {
+                                ui.horizontal(|ui| {
+                                    let low_edit = ui
+                                        .add(tempo_bound(&mut low, 20.0..=(high - 1.0)))
+                                        .on_hover_text(loc("Tempo lane minimum BPM"));
+                                    let high_edit = ui
+                                        .add(tempo_bound(&mut high, (low + 1.0)..=300.0))
+                                        .on_hover_text(loc("Tempo lane maximum BPM"));
+                                    ui.label(loc("BPM"));
+                                    if low_edit.changed() || high_edit.changed() {
+                                        self.tempo_lane.range = Some([low, high]);
+                                        self.sizing.changed = true;
+                                    }
+                                })
+                                .response
+                                .rect
+                            });
+                    (selected, line.rect, bounds)
                 },
             )
             .inner;
+        self.master_levels(ui, header, (line, bounds), session, mixer, playing, output);
         if selected {
             self.select_master();
             output.selection_detail = Some(SelectionDetail::Follow);
@@ -392,6 +405,88 @@ impl Arrangement {
         }
     }
 
+    /// Master's volume after its name on a low row and under it on a taller one, with its meter at
+    /// the edge (ArrangementView.cs:3452).
+    #[allow(clippy::too_many_arguments)]
+    fn master_levels(
+        &self,
+        ui: &mut Ui,
+        header: Rect,
+        (line, bounds): (Rect, Option<Rect>),
+        session: &ProjectSession,
+        mixer: compact::Readout<'_>,
+        playing: bool,
+        output: &mut ArrangementInput,
+    ) {
+        const LEAST: f32 = 28.;
+        let mut ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("arrangement-master-levels")
+                .max_rect(header),
+        );
+        ui.set_clip_rect(ui.clip_rect().intersect(header));
+        let right = header.right() - header_mix::METER_ROOM;
+        let span = |left: f32, y: f32| {
+            Rect::from_min_max(
+                pos2(left, y - compact::BAR_HEIGHT / 2.),
+                pos2(right, y + compact::BAR_HEIGHT / 2.),
+            )
+        };
+        let bar = if header.height() < 50. {
+            let mut bar = span(line.right() + 6., line.center().y);
+            bar.min.x = bar.left().max(right - 96.);
+            bar
+        } else {
+            let beside = bounds.map(|bounds| span(bounds.right() + 6., bounds.center().y));
+            beside
+                .filter(|bar| bar.width() >= LEAST)
+                .unwrap_or_else(|| {
+                    let above = bounds.map_or(line.bottom(), |bounds| bounds.bottom());
+                    span(header.left() + 12., above + compact::BAR_HEIGHT / 2. + 3.)
+                })
+        };
+        // Touching the volume turns the lane to it, which takes the tempo bounds away. The bar
+        // stays under the pointer until it is let go.
+        let place = ui.id().with("volume-place");
+        let origin = ui.input(|input| input.pointer.press_origin());
+        let bar = ui
+            .data(|data| data.get_temp::<Rect>(place))
+            .filter(|held| origin.is_some_and(|at| held.contains(at)))
+            .unwrap_or(bar);
+        ui.data_mut(|data| data.insert_temp(place, bar));
+        if bar.width() >= LEAST && bar.bottom() <= header.bottom() {
+            let volume = mixer.master_volume.unwrap_or_else(|| {
+                session.document().manifest()["transport"]["masterVolume"]
+                    .as_f64()
+                    .unwrap_or(1.)
+            });
+            compact::show(
+                &mut ui,
+                bar,
+                session,
+                compact::Level::MasterVolume,
+                "Arrangement volume Master",
+                volume,
+                &mut output.commands,
+            );
+        }
+        let inset = ((header.height() - 12.) / 2.).clamp(3., 6.);
+        let edge = header.right() - 4.;
+        let meter = Rect::from_min_max(
+            pos2(edge - compact::METER_WIDTH, header.top() + inset),
+            pos2(edge, header.bottom() - inset),
+        );
+        compact::meter(
+            &mut ui,
+            meter,
+            session,
+            None,
+            "Arrangement Master",
+            mixer.master,
+            playing,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn edit_tempo_lane(
         &mut self,
@@ -427,6 +522,9 @@ impl Arrangement {
             }
         };
         let origin_beat = origin.map(|origin| snap(origin.x, false));
+        let press = origin
+            .or(pointer)
+            .map(|press| (press, snap(press.x, modifiers.alt)));
         let destination = pointer.map(|pointer| snap(pointer.x, modifiers.alt));
         let selection_end = pointer.map(|pointer| snap(pointer.x, false));
         let paste_beat = self.snap_beat(song, self.playhead);
@@ -442,6 +540,7 @@ impl Arrangement {
         }
         if !escape
             && !modifiers.ctrl
+            && !state.pressed_twice
             && response.drag_started_by(egui::PointerButton::Primary)
             && let (Some(origin), Some(beat)) = (origin, origin_beat)
         {
@@ -456,6 +555,36 @@ impl Arrangement {
             };
             state.drag = gesture.map(|gesture| (stamp, gesture));
             response.request_focus();
+        }
+        if ui.input(|input| input.pointer.primary_pressed()) {
+            state.pressed_twice = false;
+            let held = response.is_pointer_button_down_on();
+            if (held || response.clicked())
+                && let Some((origin, beat)) = press
+                && crate::workspace_ui::pointer_double_press(response, origin)
+                && held
+                && !modifiers.ctrl
+                && !modifiers.shift
+            {
+                state.pressed_twice = true;
+                state.selection = None;
+                if let Some(index) = lane.point_at(&points, origin) {
+                    preview.remove(index);
+                    commit = true;
+                } else if points
+                    .iter()
+                    .filter(|point| (point.beat - beat).abs() < EPSILON)
+                    .count()
+                    < 2
+                {
+                    let point = Point {
+                        beat: if beat < EPSILON { 0.0 } else { beat },
+                        value: lane.bpm(origin.y),
+                        curve: 0.0,
+                    };
+                    state.drag = Some((stamp, Gesture::Add(point, origin)));
+                }
+            }
         }
         if let Some((_, gesture)) = state.drag
             && let (Some(pointer), Some(beat)) = (pointer, destination)
@@ -489,6 +618,31 @@ impl Arrangement {
                         };
                     }
                 }
+                Gesture::Add(mut point, origin) => {
+                    if pointer != origin {
+                        let low = points
+                            .iter()
+                            .rfind(|other| other.beat <= point.beat)
+                            .map_or(0.0, |other| other.beat);
+                        let high = points
+                            .iter()
+                            .find(|other| other.beat > point.beat)
+                            .map_or(f64::INFINITY, |other| other.beat);
+                        let candidate = beat.clamp(low, high);
+                        let neighbors = points
+                            .iter()
+                            .filter(|other| (other.beat - candidate).abs() < EPSILON)
+                            .count();
+                        let delta = lane.bpm(pointer.y) - lane.bpm(origin.y);
+                        let bpm = point.value + delta * if modifiers.shift { 0.25 } else { 1.0 };
+                        point.value = bpm.clamp(lane.range[0], lane.range[1]);
+                        if neighbors < 2 {
+                            point.beat = if candidate < EPSILON { 0.0 } else { candidate };
+                        }
+                    }
+                    preview.push(point);
+                    preview.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+                }
                 Gesture::Bend(index) => {
                     preview[index].curve = bend(
                         points[index].value,
@@ -497,7 +651,9 @@ impl Arrangement {
                     );
                 }
             }
-            if response.drag_stopped_by(egui::PointerButton::Primary) {
+            if response.drag_stopped_by(egui::PointerButton::Primary)
+                || response.clicked() && matches!(gesture, Gesture::Add(..))
+            {
                 state.drag = None;
                 commit = true;
             }
@@ -507,7 +663,7 @@ impl Arrangement {
             state.selection = None;
         }
         if !modifiers.ctrl
-            && (response.clicked() || response.secondary_clicked())
+            && (response.clicked() && !state.pressed_twice || response.secondary_clicked())
             && let (Some(pointer), Some(beat)) = (pointer, destination)
         {
             let double = crate::workspace_ui::pointer_double_click(response);

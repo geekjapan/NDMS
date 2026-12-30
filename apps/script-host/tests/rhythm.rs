@@ -9,6 +9,10 @@
     )
 ))]
 
+mod common;
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -214,13 +218,7 @@ fn invalid_or_unauthorized_edits_poison_the_batch_even_when_caught() {
             }}}});
         "#
         );
-        assert!(
-            matches!(
-                execute(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{call}"
-        );
+        refused(&source, |source| execute(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), start);
         assert!(!session.can_undo());
     }
@@ -406,20 +404,25 @@ fn listener_reads_but_cannot_stage_rhythm_edits() {
     let mut listener = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let beat = listener
-        .prepare_event(&host, &session, "beat", json!({"beat":1}))
-        .unwrap()
-        .unwrap();
-    let output = host.execute(beat, listener.cancellation()).unwrap();
+    let output = common::in_time(|| {
+        let beat = listener
+            .prepare_event(&host, &session, "beat", json!({"beat":1}))
+            .unwrap()
+            .unwrap();
+        host.execute(beat, listener.cancellation())
+    })
+    .unwrap();
     let result = listener.apply_event(&host, &mut session, output).unwrap();
     assert_eq!(result.log, ["0"]);
 
-    let bar = listener
-        .prepare_event(&host, &session, "bar", json!({"bar":1}))
-        .unwrap()
-        .unwrap();
     assert!(matches!(
-        host.execute(bar, listener.cancellation()),
+        common::in_time(|| {
+            let bar = listener
+                .prepare_event(&host, &session, "bar", json!({"bar":1}))
+                .unwrap()
+                .unwrap();
+            host.execute(bar, listener.cancellation())
+        }),
         Err(ScriptError::Rejected(_))
     ));
     assert_eq!(session.rhythm_state(track).unwrap().current_bank, 0);

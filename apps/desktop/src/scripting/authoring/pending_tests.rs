@@ -276,3 +276,137 @@ fn f2331_revoking_mcp_restores_the_draft_that_the_project_holds() {
     assert_eq!(scripts.proposal(&id).unwrap().0, patch("Saved draft"));
     assert!(!test.app.dirty());
 }
+
+fn put(session: &mut ProjectSession, name: &str, source: &str) -> usize {
+    let asset = ndms_session::ScriptAsset {
+        id: new_script_id(),
+        kind: ndms_session::ScriptAssetKind::Script,
+        name: name.into(),
+        source: source.into(),
+        version: 1,
+        enabled: true,
+        author: None,
+        description: None,
+    };
+    session
+        .apply(session.stamp(), &[Command::PutScript { asset }])
+        .unwrap();
+    entries(session.document()).len() - 1
+}
+
+/// MainWindow.Files.cs 361 calls SaveIfEdited before it writes the project.
+#[test]
+fn f2310_saving_the_project_stores_typed_text_and_keeps_the_editor() {
+    let mut test = Saved::new();
+    let (scripts, session) = test.session();
+    scripts.sync_project(session);
+    let index = put(session, "Mine", "// first");
+    let id = entries(session.document())[index]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    test.save();
+    let (scripts, session) = test.session();
+    scripts.author(Intent::Edit(index), session).unwrap();
+    assert!(!test.app.dirty());
+    test.app.scripts.draft.as_mut().unwrap().asset.source = "// typed 日本語".into();
+    assert!(test.app.dirty());
+    let recovery = {
+        let (scripts, session) = test.session();
+        scripts.document_with_drafts(session).into_owned()
+    };
+    let recovered = ProjectSession::new(recovery);
+    assert_eq!(source(&recovered, &id), "// typed 日本語");
+
+    test.save_next();
+    assert!(!test.app.dirty());
+    let (scripts, session) = test.session();
+    assert_eq!(source(session, &id), "// typed 日本語");
+    // The same editor goes on, bound to the file that was just written.
+    scripts.draft.as_mut().unwrap().asset.source = "// typed again".into();
+    scripts.author(Intent::ContinueDraft, session).unwrap();
+    assert_eq!(source(session, &id), "// typed again");
+    // Storing the text approves nothing.
+    assert!(scripts.review.as_ref().unwrap().approval.is_none());
+    test.save_next();
+    test.reopen();
+    let (_, session) = test.session();
+    assert_eq!(source(session, &id), "// typed again");
+}
+
+#[test]
+fn f2310_a_new_script_and_an_unfinished_patch_are_saved_with_the_project() {
+    let mut test = Saved::new();
+    let (scripts, session) = test.session();
+    scripts.sync_project(session);
+    scripts.author(Intent::New, session).unwrap();
+    assert!(!test.app.dirty(), "an empty editor is not work");
+    test.app.scripts.draft.as_mut().unwrap().asset.source = "log(1)".into();
+    test.save();
+    let (scripts, session) = test.session();
+    assert_eq!(entries(session.document())[0]["name"], "New script");
+    let first = scripts.draft.as_ref().unwrap().asset.id.clone();
+    assert_eq!(source(session, &first), "log(1)");
+    scripts.author(Intent::DiscardDraft, session).unwrap();
+
+    // A wire to a missing box does not compile, but it is the owner's work.
+    let unfinished = serde_json::json!({
+        "format":"nota.patch", "formatVersion":1, "kind":"tool", "meta":{"name":"Half"},
+        "blocks":[{"id":"run","type":"event.run"},{"id":"x","type":"no.such.box"}], "wires":[]
+    })
+    .to_string();
+    scripts.author(Intent::NewPatch, session).unwrap();
+    let draft = scripts.draft.as_mut().unwrap();
+    draft.asset.source = unfinished.clone();
+    draft.patch_graph.edited = true;
+    let patch = draft.asset.id.clone();
+    assert!(scripts.author(Intent::SaveDraft, session).is_err());
+    test.save_next();
+    let (_, session) = test.session();
+    assert_eq!(source(session, &patch), unfinished);
+}
+
+#[test]
+fn f2310_text_that_cannot_be_saved_stays_open_and_stops_leaving() {
+    let mut test = Saved::new();
+    let (scripts, session) = test.session();
+    scripts.sync_project(session);
+    scripts.author(Intent::NewPatch, session).unwrap();
+    test.app.scripts.draft.as_mut().unwrap().asset.source = "{ not JSON".into();
+    let path = test.path.clone();
+    let quit = crate::Transition::Quit;
+    assert!(
+        !test
+            .app
+            .write_copy(&test.ctx, &path, false, Some(&quit), None)
+    );
+    assert!(!path.exists());
+    // A plain save still writes the song and says what it left out.
+    assert!(test.app.write_copy(&test.ctx, &path, false, None, None));
+    let notice = test.app.notice.as_ref().unwrap();
+    assert!(notice.error && notice.message.contains("script editor"));
+    assert!(test.app.dirty());
+    assert_eq!(
+        test.app.scripts.draft.as_ref().unwrap().asset.source,
+        "{ not JSON"
+    );
+}
+
+/// MainWindow.Scripts.cs 79 saves the text when the panel closes.
+#[test]
+fn f2310_closing_the_scripts_dock_stores_typed_text() {
+    let mut test = Saved::new();
+    let (scripts, session) = test.session();
+    scripts.sync_project(session);
+    let index = put(session, "Mine", "// first");
+    scripts.author(Intent::Edit(index), session).unwrap();
+    let id = scripts.draft.as_ref().unwrap().asset.id.clone();
+    scripts.draft.as_mut().unwrap().asset.source = "// typed".into();
+    test.app.scripts_visible = true;
+    let ctx = test.ctx.clone();
+    test.app.toggle_scripts_dock(&ctx);
+    assert!(!test.app.scripts_visible);
+    let (scripts, session) = test.session();
+    assert_eq!(source(session, &id), "// typed");
+    assert!(scripts.draft.is_some());
+}

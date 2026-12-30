@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Library and exchange conventions adapted from Nota DAW Team and contributors (2026).
 
+use crate::settings::loc;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,27 @@ pub(super) struct Entry {
     directory: LibraryDirectoryIdentity,
     format: Format,
     legacy_has_split: bool,
+}
+
+impl Entry {
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(super) fn state(&self) -> &'static str {
+        match (self.enabled, self.format) {
+            (false, _) => "Disabled",
+            (true, Format::Legacy) => "Legacy file",
+            (true, Format::Split) => "",
+        }
+    }
+
+    pub(super) fn open(self) -> Intent {
+        match self.format {
+            Format::Split => Intent::ReviewLibrary(self),
+            Format::Legacy => Intent::OpenLibrary(self),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,6 +115,19 @@ impl Library {
     }
 
     pub(super) fn refresh(&mut self) -> Result<(), String> {
+        self.listing = Some(self.read()?);
+        Ok(())
+    }
+
+    /// What the library holds now, without opening its list in the panel.
+    pub(super) fn names(&self) -> Result<Vec<Entry>, String> {
+        if !self.available() {
+            return Ok(Vec::new());
+        }
+        self.read().map(|listing| listing.entries)
+    }
+
+    fn read(&self) -> Result<Listing, String> {
         let mut listing = Listing {
             entries: Vec::new(),
             export: None,
@@ -144,8 +179,7 @@ impl Library {
         listing
             .entries
             .sort_by_cached_key(|entry| entry.name.to_lowercase());
-        self.listing = Some(listing);
-        Ok(())
+        Ok(listing)
     }
 
     pub(super) fn show(
@@ -161,7 +195,7 @@ impl Library {
         }
         if self.listing.is_none() {
             if ui
-                .add_enabled(!busy, theme::quiet_button("Open script library"))
+                .add_enabled(!busy, theme::quiet_button(loc("Open script library")))
                 .clicked()
             {
                 *intent = Some(Intent::RefreshLibrary);
@@ -170,14 +204,14 @@ impl Library {
         }
         let listing = self.listing.as_mut().expect("open library");
         ui.horizontal_wrapped(|ui| {
-            ui.label("Script library");
+            ui.label(loc("Script library"));
             if ui
-                .add_enabled(!busy, theme::quiet_button("Refresh library"))
+                .add_enabled(!busy, theme::quiet_button(loc("Refresh library")))
                 .clicked()
             {
                 *intent = Some(Intent::RefreshLibrary);
             }
-            if ui.add(theme::quiet_button("Close library")).clicked() {
+            if ui.add(theme::quiet_button(loc("Close library"))).clicked() {
                 *intent = Some(Intent::CloseLibrary);
             }
         });
@@ -187,9 +221,9 @@ impl Library {
             .filter(|entry| entry.name.to_lowercase().contains(query))
             .collect();
         if listing.entries.is_empty() {
-            ui.label("No scripts or patches in the library.");
+            ui.label(loc("No scripts or patches in the library."));
         } else if filtered.is_empty() {
-            ui.label("No matching library scripts.");
+            ui.label(loc("No matching library scripts."));
         }
         if listing.unreadable != 0 {
             ui.label(format!(
@@ -244,7 +278,10 @@ impl Library {
                         ui.horizontal_wrapped(|ui| {
                             if entry.format == Format::Split
                                 && ui
-                                    .add_enabled(!busy, theme::quiet_button("Review library tool"))
+                                    .add_enabled(
+                                        !busy,
+                                        theme::quiet_button(loc("Review library tool")),
+                                    )
                                     .clicked()
                             {
                                 *intent = Some(Intent::ReviewLibrary(entry.clone()));
@@ -253,7 +290,7 @@ impl Library {
                                 *intent = Some(Intent::OpenLibrary(entry.clone()));
                             }
                             if ui
-                                .add_enabled(!busy, theme::quiet_button("Export…"))
+                                .add_enabled(!busy, theme::quiet_button(loc("Export…")))
                                 .clicked()
                                 && let Some(path) = choose_export(&entry.id)
                                 && let Some((path, entry)) =
