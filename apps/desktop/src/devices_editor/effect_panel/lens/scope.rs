@@ -3,19 +3,18 @@
 
 use std::collections::VecDeque;
 
-use eframe::egui::{self, Color32, Id, Painter, Pos2, Rect, Shape, Stroke, Ui};
+use eframe::egui::{self, Id, Painter, Pos2, Rect, Shape, Stroke, Ui};
 
 use super::{
     CURVE, Controls, Linear, Log, PERCENT, Panel, choices, mark, message, note, on, read, sample,
     text, x_at, x_fraction,
 };
 use crate::devices_editor::sidechain;
-use crate::theme::{GRID, INK, LINE, MUTED, TRACKS};
+use crate::theme::role;
 
 const RAW_MAX: usize = 16_384;
 const SYNC_HEADER: usize = 8;
 const SYNC_COLUMNS: usize = 1024;
-const KEY: Color32 = TRACKS[0];
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, controls: &Controls) {
     let synced = on(panel, 37);
@@ -185,19 +184,17 @@ impl Capture {
         let count = read(panel, 3, &mut raw);
         raw.truncate(count);
         let rate = *panel.scope.get(18)?;
-        let mut trace = [0.0; CURVE];
         (panel.scope.len() >= 22
             && raw.len() >= 2
             && rate.is_finite()
             && rate >= 1.0
             && rate < u32::MAX as f32
-            && raw.iter().all(|sample| sample.is_finite())
-            && read(panel, 2, &mut trace) == CURVE
-            && trace.iter().all(|sample| sample.is_finite()))
-        .then_some(Self {
+            && raw.iter().all(|sample| sample.is_finite()))
+        .then(|| Self {
+            // Another read could already show the next window, and Export writes these samples.
+            trace: ndms_effects::lens_trace(&raw),
             samples: raw,
             rate,
-            trace,
         })
     }
 }
@@ -394,11 +391,13 @@ fn draw_triggered(
         }
     }
 
+    // LensViews.cs:131-133, 396, 451-456.
+    let faint = role("GridBeat");
     for i in 1..8 {
         painter.vline(
             x_at(rect, i as f32 / 8.0),
             rect.y_range(),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, if i == 4 { role("WellGrid") } else { faint }),
         );
     }
     for band in [main, key_lane] {
@@ -406,7 +405,7 @@ fn draw_triggered(
             painter.hline(
                 band.x_range(),
                 egui::lerp(band.y_range(), i as f32 / 4.0),
-                Stroke::new(1.0, GRID),
+                Stroke::new(1.0, if i == 2 { role("GridBar") } else { faint }),
             );
         }
         if !stacked {
@@ -430,6 +429,7 @@ fn draw_triggered(
                     ..Default::default()
                 });
             state.traces.retain(|(stamp, _)| now - stamp < life);
+            let trail = role("VizInk");
             for (at, old) in &state.traces {
                 let opacity = (1.0 - (now - at) / life) as f32;
                 draw_trace(
@@ -437,7 +437,7 @@ fn draw_triggered(
                     main,
                     old,
                     volts,
-                    Stroke::new(1.0, MUTED.gamma_multiply(0.42 * opacity)),
+                    Stroke::new(1.0, trail.gamma_multiply_u8((90.0 * opacity) as u8)),
                 );
             }
             if !held
@@ -461,7 +461,7 @@ fn draw_triggered(
             main,
             &capture.trace,
             volts,
-            Stroke::new(1.0 + bright, INK),
+            Stroke::new(1.0 + bright, role("VizInk")),
         );
         if key {
             let mut trace = [0.0; CURVE];
@@ -471,7 +471,7 @@ fn draw_triggered(
                     key_lane,
                     &trace,
                     volts / key_gain,
-                    Stroke::new(1.0 + 0.8 * bright, KEY),
+                    Stroke::new(1.0 + 0.8 * bright, role("Teal")),
                 );
             }
         }
@@ -482,20 +482,25 @@ fn draw_triggered(
     painter.hline(
         rect.x_range(),
         voltage_y(main, trigger, volts),
-        Stroke::new(1.0, MUTED),
+        Stroke::new(1.0, role("TextTertiary")),
     );
-    painter.vline(x_at(rect, 0.25), rect.y_range(), Stroke::new(1.0, LINE));
+    painter.vline(
+        x_at(rect, 0.25),
+        rect.y_range(),
+        Stroke::new(1.0, role("VizInk").gamma_multiply_u8(0x80)),
+    );
     axis(&painter, rect, "0", &time(span_ms(panel)));
     if let Some(positions) = cursors {
         for (&mut at, name) in positions.iter_mut().zip(["A", "B"]) {
             let x = x_at(rect, at);
-            mark(&painter, rect, x);
+            mark(&painter, rect, x, 0xAA);
             let label_x = (x + 3.0).min(rect.right() - 8.0);
-            text(
-                &painter,
+            painter.text(
                 egui::pos2(label_x, rect.top()),
                 egui::Align2::LEFT_TOP,
                 name,
+                egui::FontId::monospace(10.0),
+                role("AccentBright"),
             );
         }
     }
@@ -552,36 +557,48 @@ fn draw_synced(ui: &mut Ui, panel: &Panel<'_>, height: f32) {
     for line in 1..lines as usize {
         let at = (first + line as f64 * step) / per_bar;
         let strong = synced && (at - at.round()).abs() < 1e-6;
+        let beat = at * per_bar;
+        // LensViews.cs:513-518.
+        let ink = if strong {
+            role("GridBar")
+        } else if !synced {
+            role("GridBeat")
+        } else if (beat - beat.round()).abs() < 1e-6 {
+            role("WellGrid")
+        } else {
+            role("GridBeat").gamma_multiply_u8(0x88)
+        };
         painter.vline(
             x_at(rect, line as f32 / lines as f32),
             rect.y_range(),
-            Stroke::new(1.0, if strong { MUTED } else { GRID }),
+            Stroke::new(1.0, ink),
         );
     }
+    let [main_ink, key_ink] = [role("VizInk"), role("Teal")];
     for (i, column) in data
         .chunks_exact(5)
         .enumerate()
         .filter(|(_, samples)| samples.iter().all(|x| x.is_finite()))
     {
         let x = x_at(rect, i as f32 / (SYNC_COLUMNS - 1) as f32);
-        let opacity = if column[4] > 0.5 { 0.4 } else { 1.0 };
+        let opacity = if column[4] > 0.5 { 0x73 } else { 0xFF };
         painter.vline(
             x,
             voltage_y(main, column[1], volts)..=voltage_y(main, column[0], volts),
-            Stroke::new(1.0, INK.gamma_multiply(opacity)),
+            Stroke::new(1.0, main_ink.gamma_multiply_u8(opacity)),
         );
         if key {
             let volts = volts / key_gain;
             painter.vline(
                 x,
                 voltage_y(key_lane, column[3], volts)..=voltage_y(key_lane, column[2], volts),
-                Stroke::new(1.0, KEY.gamma_multiply(opacity)),
+                Stroke::new(1.0, key_ink.gamma_multiply_u8(opacity)),
             );
         }
     }
     let name = span_name(beats, per_bar);
     if synced {
-        mark(&painter, rect, x_at(rect, playhead.clamp(0.0, 1.0)));
+        mark(&painter, rect, x_at(rect, playhead.clamp(0.0, 1.0)), 0xC0);
         let ends = [first, first + beats].map(|beat| bar_beat(beat, per_bar));
         axis(&painter, rect, &ends[0], &ends[1]);
     } else {

@@ -8,7 +8,7 @@ use eframe::egui::{self, Sense, Shape, Stroke, StrokeKind, Ui};
 use super::compact::{Controls, Scale};
 use super::{Panel, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::spectrum_bands;
-use crate::theme::{AMBER, GRID, INK, LINE, SOLO, WELL};
+use crate::theme::role;
 
 mod meter;
 
@@ -221,26 +221,41 @@ fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
         p.vline(
             egui::lerp(rect.x_range(), t),
             rect.y_range(),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, role("VizGrid")),
         );
         p.hline(
             rect.x_range(),
             egui::lerp(rect.y_range(), t),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, role("VizGrid")),
         );
     }
     p.line_segment(
         [rect.left_bottom(), rect.right_top()],
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, role("BorderStrong")),
     );
-    p.vline(point(threshold).x, rect.y_range(), Stroke::new(1.0, AMBER));
+    // CompViews.cs:139
+    p.vline(
+        point(threshold).x,
+        rect.y_range(),
+        Stroke::new(1.0, role("BorderDefault")),
+    );
     p.add(Shape::line(
         (0..=80).map(|i| point(i as f64 * 0.75 - 60.0)).collect(),
-        Stroke::new(1.8, SOLO),
+        Stroke::new(1.8, role("VizInk")),
     ));
-    p.circle_filled(point(threshold), 4.0, AMBER);
+    // CompViews.cs:152
+    let node = if plot.gesture.is_some() || plot.response.hovered() {
+        "Accent"
+    } else {
+        "TextSecondary"
+    };
+    p.circle_filled(point(threshold), 4.0, role(node));
     if let Some(&peak) = panel.scope.get(5).filter(|&&peak| peak > 0.001) {
-        p.circle_filled(point(20.0 * f64::from(peak.min(1.0)).log10()), 2.5, INK);
+        p.circle_filled(
+            point(20.0 * f64::from(peak.min(1.0)).log10()),
+            2.5,
+            role("TextPrimary"),
+        );
     }
     ui.label(format!(
         "{threshold:.1} dB · {ratio:.1}∶1 · knee {knee:.1} dB"
@@ -261,7 +276,13 @@ fn gain_history(ui: &mut Ui, readings: &mut meter::Readings, height: f32) {
         return;
     }
     let p = ui.painter().with_clip_rect(rect);
-    p.rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    p.rect(
+        rect,
+        3,
+        role("BgSunken"),
+        Stroke::new(1.0, role("GraphBorder")),
+        StrokeKind::Inside,
+    );
     let area = rect.shrink(4.0);
     let peak = readings.peak();
     let scale = if peak > 18. {
@@ -275,7 +296,7 @@ fn gain_history(ui: &mut Ui, readings: &mut meter::Readings, height: f32) {
         p.hline(
             area.x_range(),
             egui::lerp(area.y_range(), (peak / scale).min(1.)),
-            Stroke::new(1., LINE),
+            Stroke::new(1., role("TextTertiary")),
         );
     }
     let history = &readings.history;
@@ -289,7 +310,7 @@ fn gain_history(ui: &mut Ui, readings: &mut meter::Readings, height: f32) {
             )
         })
         .collect();
-    p.add(Shape::line(points, Stroke::new(1.5, AMBER)));
+    p.add(Shape::line(points, Stroke::new(1.5, role("VizInk"))));
     ui.label(loc("Gain reduction"));
 }
 
@@ -329,15 +350,19 @@ fn motion(ui: &mut Ui, panel: &Panel<'_>) {
             })
             .collect()
     };
-    p.add(Shape::line(points(input, -60.0), Stroke::new(1.3, SOLO)));
+    // CompViews.cs:289
+    p.add(Shape::line(
+        points(input, -60.0),
+        Stroke::new(1.3, role("TextTertiary")),
+    ));
     p.hline(
         rect.x_range(),
         egui::lerp(rect.y_range(), panel.value(0) as f32 / -60.0),
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, role("BorderStrong")),
     );
     p.add(Shape::line(
         points(reduction, scale),
-        Stroke::new(1.5, AMBER),
+        Stroke::new(1.5, role("VizInk")),
     ));
     ui.label(format!(
         "{window} ms · Attack {:.1} ms · Release {:.0} ms",
@@ -359,6 +384,11 @@ fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
     let y = |db: f64| egui::lerp(rect.y_range(), (-db / 90.0).clamp(0.0, 1.0) as f32);
     let mut cutoffs = [panel.value(13), panel.value(14)];
     let mut q = panel.value(18);
+    // CompViews.cs:481
+    let aim = plot.gesture.map(|g| g.start);
+    let hot = aim
+        .or_else(|| plot.response.hover_pos())
+        .map(|at| usize::from((at.x - x(cutoffs[1])).abs() < (at.x - x(cutoffs[0])).abs()));
     if let Some(g) = plot.drag(ui) {
         let near =
             usize::from((g.start.x - x(cutoffs[1])).abs() < (g.start.x - x(cutoffs[0])).abs());
@@ -391,7 +421,7 @@ fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
                     )
                 })
                 .collect(),
-            Stroke::new(1.3, SOLO),
+            Stroke::new(1.3, role("VizInk")),
         ));
     }
     let [hp, lp] = cutoffs;
@@ -408,14 +438,23 @@ fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
             )
         })
         .collect();
-    p.add(Shape::line(response, Stroke::new(1.5, AMBER)));
-    for cutoff in cutoffs {
-        p.vline(x(cutoff), rect.y_range(), Stroke::new(1.0, AMBER));
-        p.circle_filled(egui::pos2(x(cutoff), y(-9.0)), 4.0, AMBER);
+    // CompViews.cs:476-483
+    p.add(Shape::line(
+        response,
+        Stroke::new(1.5, role("TextSecondary")),
+    ));
+    for (i, cutoff) in cutoffs.into_iter().enumerate() {
+        let [line, node] = if hot == Some(i) {
+            ["AccentBright", "Accent"].map(role)
+        } else {
+            ["BorderStrong", "TextSecondary"].map(role)
+        };
+        p.vline(x(cutoff), rect.y_range(), Stroke::new(1.0, line));
+        p.circle_filled(egui::pos2(x(cutoff), y(-9.0)), 4.0, node);
     }
     ui.label(format!("HP {hp:.0} · LP {lp:.0} Hz · Q {q:.2}"));
     if panel.value(15) >= 0.5 {
-        ui.colored_label(SOLO, "Key audible · program muted");
+        ui.colored_label(role("AccentBright"), "Key audible · program muted");
     } else if panel.scope.len() >= KEY {
         if panel.scope[5] <= 1.122e-5 {
             ui.label("Key silent");

@@ -2,6 +2,7 @@
 
 use super::*;
 use std::fs;
+use std::time::Instant;
 
 const CASES: &[(Tab, &str, &str)] = &[
     (Tab::MidiEffects, "Ar", "Arp"),

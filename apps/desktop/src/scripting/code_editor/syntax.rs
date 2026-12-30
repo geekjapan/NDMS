@@ -46,31 +46,35 @@ enum Ink {
 }
 
 impl Ink {
-    fn color(self, dark: bool) -> Color32 {
-        match (self, dark) {
-            (Self::Plain, _) => Color32::PLACEHOLDER,
-            (Self::Comment, true) => theme::SUBTLE,
-            (Self::String, true) => Color32::from_rgb(123, 196, 186),
-            (Self::Number, true) => theme::AMBER,
-            (Self::Keyword, true) => Color32::from_rgb(222, 153, 175),
-            (Self::Nota, true) => theme::SOLO,
-            (Self::Comment, false) => Color32::from_rgb(97, 102, 110),
-            (Self::String, false) => Color32::from_rgb(40, 112, 106),
-            (Self::Number, false) => Color32::from_rgb(150, 75, 22),
-            (Self::Keyword, false) => Color32::from_rgb(153, 63, 91),
-            (Self::Nota, false) => Color32::from_rgb(54, 95, 148),
+    // CodeEditor.cs:103-110
+    fn color(self) -> Color32 {
+        match self {
+            Self::Plain => Color32::PLACEHOLDER,
+            Self::Comment => theme::role("TextTertiary"),
+            Self::String => theme::role("Teal"),
+            Self::Number => theme::role("AccentBright"),
+            Self::Keyword => theme::role("Rose"),
+            Self::Nota => theme::role("Steel"),
         }
     }
 }
 
 pub(super) fn job(
     fonts: &EditorFonts,
-    dark: bool,
     source: &str,
     range: Range<usize>,
     display: impl Fn(&str) -> Cow<'_, str>,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
+    let colors = [
+        Ink::Plain,
+        Ink::Comment,
+        Ink::String,
+        Ink::Number,
+        Ink::Keyword,
+        Ink::Nota,
+    ]
+    .map(Ink::color);
     let mut append = |start: usize, end: usize, ink: Ink| {
         let start = start.max(range.start);
         let end = end.min(range.end);
@@ -79,7 +83,7 @@ pub(super) fn job(
                 Ink::Keyword | Ink::Nota => &fonts.semibold,
                 _ => &fonts.regular,
             };
-            let format = TextFormat::simple(font.clone(), ink.color(dark));
+            let format = TextFormat::simple(font.clone(), colors[ink as usize]);
             job.append(&display(&source[start..end]), 0.0, format);
         }
     };

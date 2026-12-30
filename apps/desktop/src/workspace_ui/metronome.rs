@@ -363,7 +363,10 @@ impl Editor {
                 }
             }
             if self.sound_error {
-                ui.colored_label(theme::DANGER, tr("Could not load the click sound."));
+                ui.colored_label(
+                    theme::role("DangerBright"),
+                    tr("Could not load the click sound."),
+                );
             }
         });
         if !Popup::is_id_open(ui.ctx(), popup_id) {
@@ -466,10 +469,11 @@ impl Editor {
                     let label =
                         format!("{} {}: {}", tr("Click"), index + 1, tr(accent_name(level)));
                     let digit = format!("{}", index + 1);
+                    // ClickPatternEditor.cs:391.
                     let ink = match level {
-                        2 => theme::AMBER,
-                        1 => theme::INK,
-                        _ => theme::MUTED,
+                        2 => theme::role("TextHeading"),
+                        1 => theme::role("TextPrimary"),
+                        _ => theme::role("TextTertiary"),
                     };
                     let button = egui::Button::new(egui::RichText::new(digit).color(ink))
                         .selected(step == Some(u32::from(index)));

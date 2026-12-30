@@ -27,7 +27,7 @@ use crate::editor::{LaneKind, TempoRange};
 
 #[derive(Clone, Copy)]
 enum Gesture {
-    Move(usize, Pos2),
+    Move(usize),
     Bend(usize),
     Select(f64),
     /// Added by the second press of a double-click, saved on release.
@@ -590,7 +590,7 @@ impl Arrangement {
             let gesture = if modifiers.shift {
                 Some(Gesture::Select(beat))
             } else if let Some(index) = lane.point_at(&points, origin) {
-                Some(Gesture::Move(index, origin))
+                Some(Gesture::Move(index))
             } else if modifiers.alt {
                 lane.segment_at(&points, origin).map(Gesture::Bend)
             } else {
@@ -638,7 +638,7 @@ impl Arrangement {
                         .filter(|end| (start - end).abs() > EPSILON)
                         .map(|end| [start.min(end), start.max(end)]);
                 }
-                Gesture::Move(index, origin) => {
+                Gesture::Move(index) => {
                     let point = points[index];
                     let low = index.checked_sub(1).map_or(0.0, |i| points[i].beat);
                     let high = points.get(index + 1).map_or(f64::INFINITY, |p| p.beat);
@@ -650,8 +650,14 @@ impl Arrangement {
                             *i != index && (other.beat - candidate).abs() < EPSILON
                         })
                         .count();
-                    let delta = lane.bpm(pointer.y) - lane.bpm(origin.y);
-                    let bpm = point.value + delta * if modifiers.shift { 0.25 } else { 1.0 };
+                    // Nota ArrangementView.AutoEditor.cs:370-374: value follows pointer Y directly,
+                    // with Shift scaling at quarter sensitivity from the grabbed point value.
+                    let full = lane.bpm(pointer.y);
+                    let bpm = if modifiers.shift {
+                        point.value + (full - point.value) * 0.25
+                    } else {
+                        full
+                    };
                     preview[index].value = bpm.clamp(lane.range[0], lane.range[1]);
                     if neighbors < 2 {
                         preview[index].beat = if candidate > 0.0 && candidate < EPSILON {
@@ -676,8 +682,12 @@ impl Arrangement {
                             .iter()
                             .filter(|other| (other.beat - candidate).abs() < EPSILON)
                             .count();
-                        let delta = lane.bpm(pointer.y) - lane.bpm(origin.y);
-                        let bpm = point.value + delta * if modifiers.shift { 0.25 } else { 1.0 };
+                        let full = lane.bpm(pointer.y);
+                        let bpm = if modifiers.shift {
+                            point.value + (full - point.value) * 0.25
+                        } else {
+                            full
+                        };
                         point.value = bpm.clamp(lane.range[0], lane.range[1]);
                         if neighbors < 2 {
                             point.beat = if candidate < EPSILON { 0.0 } else { candidate };
@@ -916,11 +926,7 @@ fn tempo_range_labels(ui: &mut Ui, canvas: Rect, range: &mut [f64; 2]) -> bool {
         field.set_clip_rect(ui.clip_rect().intersect(rect));
         field.spacing_mut().interact_size = rect.size();
         field.spacing_mut().button_padding = vec2(2., 0.);
-        field.style_mut().drag_value_text_style = egui::TextStyle::Small;
-        field
-            .style_mut()
-            .text_styles
-            .insert(egui::TextStyle::Small, readable(9.));
+        number_fields(field.style_mut(), 9.0);
         let limits = if index == 1 {
             range[0] + 1.0..=300.
         } else {

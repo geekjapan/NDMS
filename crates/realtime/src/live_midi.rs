@@ -100,6 +100,8 @@ pub(crate) struct Layout {
 pub(crate) struct LiveAudio {
     pending: Consumer<Queued>,
     loss: Arc<Loss>,
+    // The seek that last ended the live voices. Input sent since then still belongs to them.
+    reset_seek: u64,
     // Allocate the full batch at connection time. Moving the endpoint to a
     // device thread must not copy a large inline MIDI array onto its stack.
     batch: Box<[LiveMidiEvent]>,
@@ -114,6 +116,10 @@ impl LiveAudio {
         self.pending.slots()
     }
 
+    pub fn reset_at(&mut self, seek_version: u64) {
+        self.reset_seek = seek_version;
+    }
+
     pub fn drain(
         &mut self,
         active: GraphStamp,
@@ -123,7 +129,10 @@ impl LiveAudio {
         renderer: &mut Renderer,
     ) {
         let desired = intent.stamp;
-        let seek = intent.seek_version;
+        let reset_seek = self.reset_seek;
+        let since_reset = |seek: u64| {
+            seek.wrapping_sub(reset_seek) <= intent.seek_version.wrapping_sub(reset_seek)
+        };
         while count != 0 {
             let Ok(message) = self.pending.peek().copied() else {
                 break;
@@ -131,7 +140,7 @@ impl LiveAudio {
             // A queued graph can wait for retirement space. Decide compatibility only
             // after its incoming MIDI state has either moved to the active graph or reset.
             let awaiting_graph = active < desired
-                && message.seek == seek
+                && since_reset(message.seek)
                 && message.stamp.generation == desired.generation
                 && message.stamp <= desired;
             if message.size > count
@@ -161,7 +170,7 @@ impl LiveAudio {
             let same_generation = active == desired
                 && message.stamp.generation == active.generation
                 && message.stamp <= active;
-            if message.seek != seek || !(current || continued || same_generation) {
+            if !since_reset(message.seek) || !(current || continued || same_generation) {
                 received.into_iter().for_each(drop);
                 self.loss.stale.fetch_add(1, Relaxed);
                 continue;
@@ -220,6 +229,7 @@ pub(crate) fn connect(renderer: &Renderer) -> (LiveControl, LiveAudio) {
         LiveAudio {
             pending: input,
             loss,
+            reset_seek: 0,
             batch: vec![empty; LIVE_MIDI_CAPACITY].into_boxed_slice(),
         },
     )

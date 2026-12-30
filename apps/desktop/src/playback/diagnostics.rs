@@ -51,11 +51,11 @@ impl Check {
 
     fn verdict(&self) -> (&'static str, egui::Color32) {
         if self.peak > 0.9 || self.dropouts > 0 {
-            ("Overloaded. Increase the buffer size.", DANGER)
+            ("Overloaded. Increase the buffer size.", role("Danger"))
         } else if self.peak > 0.7 {
-            ("Near the limit. Consider a larger buffer.", WARNING)
+            ("Near the limit. Consider a larger buffer.", role("Warning"))
         } else {
-            ("Plenty of headroom.", crate::theme::GREEN)
+            ("Plenty of headroom.", role("TextSecondary")) // PreferencesWindow.cs:617
         }
     }
 
@@ -167,7 +167,10 @@ impl Playback {
                 }
                 ui.label(secondary(loc("Main · 440 Hz · −14 dBFS")));
                 if self.diagnostics.tone_failed {
-                    ui.colored_label(DANGER, language.text("Could not start the test tone."));
+                    ui.colored_label(
+                        role("Danger"),
+                        language.text("Could not start the test tone."),
+                    );
                 }
             }
             _ => self.stop_audio_tests(),
@@ -179,10 +182,11 @@ impl Playback {
 fn f2056_cpu_check_measures_fifty_intervals_and_only_new_dropouts() {
     let start = Instant::now();
     for (peak, dropouts, expected) in [
-        (0.7, 0, crate::theme::GREEN),
-        (0.9, 0, WARNING),
-        (0.91, 0, DANGER),
-        (0.25, 1, DANGER),
+        // PreferencesWindow.cs:613-617
+        (0.7, 0, role("TextSecondary")),
+        (0.9, 0, role("Warning")),
+        (0.91, 0, role("Danger")),
+        (0.25, 1, role("Danger")),
     ] {
         let mut check = Check::start(start, 7);
         for tick in 1..=TICKS {

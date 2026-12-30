@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::mixer::number;
 use crate::song::array;
-use crate::theme::{self, PANEL, WARNING};
+use crate::theme::{self, PANEL};
 
 use super::{StudioInput, index, label, project_tracks, track_name};
 
@@ -125,7 +125,7 @@ fn show_links(
                     theme::secondary(crate::settings::loc(
                         "Routing unavailable for this endpoint.",
                     ))
-                    .color(WARNING),
+                    .color(theme::role("Warning")),
                 );
             }
         });

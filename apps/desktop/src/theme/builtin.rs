@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::{collections::BTreeMap, sync::OnceLock};
 
 use eframe::egui::{self, Color32};
+use ndms_mcp::BuiltInTheme;
 use serde::{Deserialize, Serialize};
 
 use super::accent::AccentShades;
@@ -44,6 +45,17 @@ impl Palette {
 
     pub(crate) fn is_light(self) -> bool {
         matches!(self, Self::StudioLight | Self::EmberPaper)
+    }
+
+    /// The id that theme files, MCP and scripts use.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::StudioDark => BuiltInTheme::StudioDark,
+            Self::EmberGraphite => BuiltInTheme::EmberGraphite,
+            Self::StudioLight => BuiltInTheme::StudioLight,
+            Self::EmberPaper => BuiltInTheme::EmberPaper,
+        }
+        .id()
     }
 
     pub(super) fn tokens(self, classic: bool) -> &'static [u32; 26] {
@@ -223,6 +235,17 @@ impl Appearance {
     }
 }
 
+impl From<BuiltInTheme> for Palette {
+    fn from(theme: BuiltInTheme) -> Self {
+        match theme {
+            BuiltInTheme::StudioDark => Self::StudioDark,
+            BuiltInTheme::EmberGraphite => Self::EmberGraphite,
+            BuiltInTheme::StudioLight => Self::StudioLight,
+            BuiltInTheme::EmberPaper => Self::EmberPaper,
+        }
+    }
+}
+
 thread_local! {
     static COLORS: RefCell<BTreeMap<[u8; 4], Color32>> = const { RefCell::new(BTreeMap::new()) };
     static TEXT_STEP: Cell<i8> = const { Cell::new(0) };
@@ -235,9 +258,13 @@ pub(super) fn color(stock: Color32) -> Option<Color32> {
     COLORS.with_borrow(|map| map.get(&stock.to_array()).copied())
 }
 
+pub(super) fn chosen_accent() -> (Accent, [u8; 3]) {
+    CHOSEN_ACCENT.get()
+}
+
 /// How a theme file wears the accent that the settings hold. None when it keeps its own.
 pub(super) fn accent_on(colors: &serde_json::Value) -> Option<AccentShades> {
-    let (accent, custom) = CHOSEN_ACCENT.get();
+    let (accent, custom) = chosen_accent();
     AccentShades::worn(colors, accent, custom)
 }
 

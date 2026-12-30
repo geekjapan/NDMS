@@ -15,7 +15,7 @@ use crate::{
     },
     playback::DeviceMeters,
     settings::Language,
-    theme::SOLO,
+    theme::role,
 };
 
 pub(super) struct ChildEditor {
@@ -211,7 +211,7 @@ fn rack_child_chamber_draws_a_factory_ir_with_and_without_its_graph() {
             .iter()
             .filter(|clipped| {
                 matches!(clipped.shape, Shape::LineSegment { stroke, .. }
-                    if stroke.color == SOLO.gamma_multiply(0.35))
+                    if stroke.color == role("VizInk").gamma_multiply_u8(0x22))
             })
             .count()
     };

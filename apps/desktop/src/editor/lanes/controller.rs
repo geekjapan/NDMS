@@ -16,7 +16,7 @@ use gesture::{Controls, LineShape};
 use serde::{Deserialize, Serialize};
 
 use super::super::{SelectedClip, source_cursor, source_length};
-use super::{GREEN, Graph, Lanes, MUTED, Plot, Point, SUBTLE, array, numeric, point};
+use super::{Graph, Lanes, Plot, Point, array, numeric, point, role};
 
 const MIN_HEIGHT: f32 = 48.0;
 const DEFAULT_HEIGHT: f32 = 112.0;
@@ -227,7 +227,7 @@ impl Lanes {
                 Align2::CENTER_CENTER,
                 "▴",
                 numeric(9.0),
-                crate::theme::color(SUBTLE),
+                role("TextTertiary"),
             );
             grip.on_hover_text(loc("Expand controller lanes"))
         } else {
@@ -235,10 +235,11 @@ impl Lanes {
                 "Drag to resize. Up and Down resize the focused divider.",
             ))
         };
+        // LaneGrip.cs:40
         ui.painter().hline(
             area.x_range(),
             if folded { area.top() } else { area.center().y },
-            Stroke::new(1.0, crate::theme::color(SUBTLE)),
+            Stroke::new(1.0, role("BorderDefault")),
         );
         if let Some(height) = drag_divider(
             ui,
@@ -379,7 +380,7 @@ impl Lanes {
                                     align,
                                     name,
                                     numeric(9.0),
-                                    MUTED,
+                                    role("TextTertiary"),
                                 );
                             }
                             let width = ui.available_width().max(1.0);
@@ -393,7 +394,7 @@ impl Lanes {
                                 time,
                                 range,
                                 height,
-                                tone: GREEN,
+                                tone: role("VizInk"), // PianoRollView.Expression.cs:48
                                 cursor: (target.clip.start..=target.clip.end)
                                     .contains(&position)
                                     .then(|| source_cursor(target, position)),
@@ -437,10 +438,11 @@ impl Lanes {
             .on_hover_text(loc(
                 "Drag to resize. Up and Down resize the focused divider.",
             ));
+        // LaneGrip.cs:40
         ui.painter().hline(
             area.x_range(),
             area.center().y,
-            Stroke::new(1.0, crate::theme::color(SUBTLE)),
+            Stroke::new(1.0, role("BorderDefault")),
         );
         let divider = Divider::Lane(lane);
         if let Some(height) = drag_divider(

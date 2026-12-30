@@ -424,7 +424,7 @@ mod tests {
                         let result = &done.outcome.result;
                         match op {
                             "classic" => assert_eq!(result["look"], "classic"),
-                            "new" | "revert" => assert_eq!(result["worn"], "ndms-studio"),
+                            "new" | "revert" => assert_eq!(result["worn"], "studio-dark"),
                             "wear" => assert_eq!(result["wearing"], true),
                             "save" => {
                                 assert_eq!(result["saved"], true);

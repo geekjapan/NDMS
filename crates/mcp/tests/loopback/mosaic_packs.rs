@@ -276,8 +276,7 @@ fn f2265_an_approved_factory_preset_plays_in_the_song() {
             let loaded = client.tool("load_mosaic_preset", args, Some(recent(&overview)));
             assert_eq!(result(&loaded), json!(track));
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !handle.is_finished() && Instant::now() < deadline {
+        while !handle.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),

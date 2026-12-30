@@ -456,8 +456,9 @@ fn stratas_live_muted_layer_paints_its_wave_and_exports_original_stereo() {
 
     let (first, request) = run(&song, vec![]);
     assert!(request.is_none());
+    // StrataWave.cs:34
     let muted_wave = first.shapes.iter().filter_map(|s| match &s.shape {
-        Shape::Rect(rect) if rect.fill == MUTED.gamma_multiply(0.42) => Some(rect.rect.height()),
+        Shape::Rect(rect) if rect.fill == role("BorderStrong") => Some(rect.rect.height()),
         _ => None,
     });
     assert_eq!(muted_wave.fold(0.0, f32::max), 16.5);

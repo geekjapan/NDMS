@@ -2,11 +2,14 @@
 // Routing and pan stages adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{cmp::Reverse, collections::BinaryHeap, mem};
+use std::{
+    cmp::Reverse, collections::BinaryHeap, marker::PhantomData, mem, ops::Range, ptr::NonNull,
+};
 
 use serde_json::Value;
 
 mod monitor;
+pub(crate) use monitor::TrackMonitor;
 
 use crate::{
     EffectId, Frame, InstrumentKey, MixTarget, MixerError, NodeId, Sidechain, SourceTiming,
@@ -16,11 +19,69 @@ use crate::{
     zeroed,
 };
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Step {
-    pub index: usize,
-    // Number of ready inserts to run at this step, zero within a batch.
-    pub count: usize,
+#[derive(Debug, Clone)]
+pub(crate) enum Step {
+    Stage(usize),
+    /// Strands that neither read nor write each other's stages.
+    Wave(Range<usize>),
+}
+
+struct OpenStrand {
+    // The strip, and whether it may leave the calling thread.
+    owner: (NodeId, bool),
+    level: usize,
+    stages: Vec<usize>,
+}
+
+/// Consecutive stages of one strip: its source, inserts and output delay.
+#[derive(Debug, Clone)]
+pub(crate) struct Strand {
+    pub node: NodeId,
+    pub stages: Range<usize>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Waves {
+    pub steps: Vec<Step>,
+    pub strands: Vec<Strand>,
+    // Stage indices in processing order, addressed by Strand::stages.
+    pub members: Vec<usize>,
+}
+
+/// The stages of one graph while a block renders. Strands of a wave run on
+/// several threads, each holding its own stages and reading finished ones.
+#[derive(Clone, Copy)]
+pub(crate) struct Stages<'a> {
+    first: NonNull<Stage>,
+    len: usize,
+    graph: PhantomData<&'a mut [Stage]>,
+}
+
+impl<'a> Stages<'a> {
+    pub fn new(stages: &'a mut [Stage]) -> Self {
+        Self {
+            len: stages.len(),
+            first: NonNull::new(stages.as_mut_ptr()).expect("slices are never null"),
+            graph: PhantomData,
+        }
+    }
+
+    /// # Safety
+    /// Nothing else may refer to this stage while the result is in use.
+    pub unsafe fn stage(self, index: usize) -> &'a mut Stage {
+        assert!(index < self.len);
+        // SAFETY: the index is in bounds and the caller holds the stage alone.
+        unsafe { &mut *self.first.as_ptr().add(index) }
+    }
+
+    /// # Safety
+    /// The stage must have rendered this block. Nothing may write it while
+    /// the result is in use.
+    pub unsafe fn output(self, index: usize, frames: usize) -> &'a [Frame] {
+        assert!(index < self.len);
+        // SAFETY: the index is in bounds and the finished buffer has no writer.
+        unsafe { &(&(*self.first.as_ptr().add(index)).buffer)[..frames] }
+    }
 }
 
 /// Where a stage sits in its strip. It outlives the stage order, which any routing edit changes.
@@ -60,7 +121,7 @@ pub(crate) struct Graph {
     places: Vec<(Place, usize)>,
     // Scratch for `continue_from`: the previous graph's stage for each stage.
     before: Vec<Option<usize>>,
-    pub waves: Vec<Step>,
+    pub waves: Waves,
     pub monitors: Option<Box<monitor::TrackMonitor>>,
     pub automated: bool,
     pub law: PanLaw,
@@ -371,12 +432,14 @@ pub(crate) struct Key {
 }
 
 impl Key {
-    pub fn instrument_key<'a>(
-        &'a mut self,
-        ready: &'a [Stage],
+    /// # Safety
+    /// The keying stage must have rendered this block and have no writer.
+    pub unsafe fn instrument_key(
+        &mut self,
+        ready: Stages<'_>,
         frames: usize,
         history_offset: usize,
-    ) -> InstrumentKey<'a> {
+    ) -> InstrumentKey<'_> {
         if let Some(part) = self.part() {
             return InstrumentKey::Part {
                 track: part.track,
@@ -384,7 +447,8 @@ impl Key {
                 audible: part.audible,
             };
         }
-        self.feed_frames(ready, frames, history_offset);
+        // SAFETY: the caller guarantees the finished keying stage.
+        unsafe { self.feed_frames(ready, frames, history_offset) };
         let output = &self.buffer[..frames];
         InstrumentKey::Track(output)
     }
@@ -411,13 +475,16 @@ impl Key {
         }
     }
 
-    fn feed_frames(&mut self, ready: &[Stage], frames: usize, history_offset: usize) {
+    /// # Safety
+    /// The keying stage must have rendered this block and have no writer.
+    unsafe fn feed_frames(&mut self, ready: Stages<'_>, frames: usize, history_offset: usize) {
         let Some(from) = self.from else {
             return;
         };
         let source = match &self.previous {
             Some(tap) => &tap.frames[history_offset..history_offset + frames],
-            None => &ready[from].buffer[..frames],
+            // SAFETY: the caller guarantees the finished keying stage.
+            None => unsafe { ready.output(from, frames) },
         };
         Self::feed(
             &mut self.buffer[..frames],
@@ -427,14 +494,11 @@ impl Key {
         );
     }
 
-    pub fn render(
-        &mut self,
-        ready: &[Stage],
-        frames: usize,
-        history_offset: usize,
-    ) -> Sidechain<'_> {
-        self.feed_frames(ready, frames, history_offset);
-        self.sidechain(frames)
+    /// # Safety
+    /// The keying stage must have rendered this block and have no writer.
+    pub unsafe fn render(&mut self, ready: Stages<'_>, frames: usize, history_offset: usize) {
+        // SAFETY: the caller guarantees the finished keying stage.
+        unsafe { self.feed_frames(ready, frames, history_offset) };
     }
 
     /// The instrument part to read in this block. A key that closes a loop
@@ -972,63 +1036,163 @@ impl Graph {
         Ok(graph)
     }
 
-    /// Assign an insert only after the current block's audio and detector
-    /// inputs are complete. A feedback tap reads the previous block.
-    pub fn prepare_waves(&mut self, mut eligible: impl FnMut(EffectId) -> bool) -> usize {
-        let mut depth = vec![0; self.stages.len()];
-        let mut order = Vec::with_capacity(self.stages.len());
-        // Preserve invocation order within each externally observed stream.
-        let mut previous = [0; 3];
+    /// Group each strip's source, inserts and delay into one strand, then order
+    /// the strands by key level. Keyed strips split only when some strip needs a
+    /// source before the keys of that source's own strip are ready. A feedback tap
+    /// reads the previous block. Returns the widest wave.
+    pub fn prepare_waves(
+        &mut self,
+        mut source: impl FnMut(usize) -> bool,
+        mut effect: impl FnMut(EffectId) -> bool,
+        narrowest: usize,
+    ) -> usize {
+        let owners: Vec<_> = self
+            .stages
+            .iter()
+            .map(|stage| match stage.operation {
+                Operation::Source(Some(track), node) => Some((node, source(track))),
+                Operation::Effect { id, .. } => Some((id.node, effect(id))),
+                _ => None,
+            })
+            .collect();
+        let mut floors = vec![0; self.tracks.len()];
+        // Each round settles the strips one key further down the chain.
+        let (mut strands, mut serial) = (0..self.tracks.len())
+            .find_map(|_| {
+                let before = floors.clone();
+                let levels = self.levels(&owners, &mut floors);
+                (floors == before).then_some(levels)
+            })
+            .unwrap_or_else(|| {
+                floors.fill(0);
+                self.levels(&owners, &mut floors)
+            });
+
+        self.waves = Waves::default();
+        strands.sort_by_key(|strand| (strand.level, strand.owner.1));
+        serial.sort_unstable();
+        let mut serial = serial.into_iter().peekable();
+        let mut width = 0;
+        let mut waves = Waves::default();
+        for wave in strands.chunk_by(|a, b| a.level == b.level) {
+            while let Some((_, index)) = serial.next_if(|&(level, _)| level <= wave[0].level) {
+                waves.steps.push(Step::Stage(index));
+            }
+            // The calling thread renders its own strips first. A hosted processor
+            // then works in its own process while the wave runs.
+            let (held, wave) = wave.split_at(wave.partition_point(|strand| !strand.owner.1));
+            let mut stages: Vec<_> = held.iter().flat_map(|strand| &strand.stages).collect();
+            stages.sort_unstable();
+            waves
+                .steps
+                .extend(stages.into_iter().copied().map(Step::Stage));
+            if wave.is_empty() {
+                continue;
+            }
+            let first = waves.strands.len();
+            for strand in wave {
+                let start = waves.members.len();
+                waves.members.extend_from_slice(&strand.stages);
+                waves.strands.push(Strand {
+                    node: strand.owner.0,
+                    stages: start..waves.members.len(),
+                });
+            }
+            waves.steps.push(Step::Wave(first..waves.strands.len()));
+            width = width.max(wave.len());
+        }
+        waves
+            .steps
+            .extend(serial.map(|(_, index)| Step::Stage(index)));
+        if width >= narrowest {
+            self.waves = waves;
+        }
+        width
+    }
+
+    pub fn is_independent_strip(&self, track: usize) -> bool {
+        let node = NodeId::Track(track);
+        let mut own = vec![false; self.stages.len()];
         for (index, stage) in self.stages.iter().enumerate() {
-            let mut level = stage
-                .inputs
-                .iter()
-                .map(|input| input.from)
-                .chain(
-                    stage
-                        .keys()
-                        .filter(|key| key.previous.is_none())
-                        .filter_map(|key| key.from),
-                )
+            let (mine, plain) = match &stage.operation {
+                Operation::Source(_, owner) => (*owner == node, stage.inputs.is_empty()),
+                Operation::Effect { id, lanes } => (id.node == node, lanes.is_empty()),
+                Operation::Compensation => (stage.inputs.iter().any(|input| own[input.from]), true),
+                Operation::Fader(fader) => (fader.id == Some(node), true),
+            };
+            own[index] = mine;
+            // A key without a source still reaches the insert, as silence.
+            let keyed = stage.keys().next().is_some();
+            if mine && (!plain || !stage.own_delay.is_empty() || keyed) {
+                return false;
+            }
+        }
+        !self
+            .stages
+            .iter()
+            .flat_map(Stage::keys)
+            .any(|key| key.spec.source == Some(track) || key.from.is_some_and(|from| own[from]))
+    }
+
+    /// Order the stages by dependency level. The stages of one owner form a strand.
+    /// A strip that waits for a key raises its floor for the next round.
+    fn levels(
+        &self,
+        owners: &[Option<(NodeId, bool)>],
+        floors: &mut [usize],
+    ) -> (Vec<OpenStrand>, Vec<(usize, usize)>) {
+        let mut depth = vec![0; self.stages.len()];
+        // The strand whose last stage is the given stage.
+        let mut tails = vec![None; self.stages.len()];
+        let mut strands: Vec<OpenStrand> = Vec::new();
+        let mut serial = Vec::with_capacity(self.stages.len());
+        for (index, stage) in self.stages.iter().enumerate() {
+            let input = match stage.inputs.as_slice() {
+                [input] => tails[input.from],
+                _ => None,
+            };
+            let keys = stage
+                .keys()
+                .filter(|key| key.previous.is_none())
+                .filter_map(|key| key.from)
                 .map(|from| depth[from])
                 .max()
                 .unwrap_or(0);
-            let (batch, stream) = match stage.operation {
-                Operation::Source(..) => (false, Some(0)),
-                Operation::Fader(..) => (false, Some(1)),
-                Operation::Effect { id, .. } if eligible(id) => (true, None),
-                Operation::Effect { .. } => (false, Some(2)),
-                Operation::Compensation => (false, None),
+            let inputs = stage.inputs.iter().map(|input| depth[input.from]);
+            let mut level = inputs.max().unwrap_or(0).max(keys);
+            let owner = match stage.operation {
+                Operation::Compensation => input.map(|at: usize| strands[at].owner),
+                _ => owners[index],
             };
-            if let Some(stream) = stream {
-                level = level.max(previous[stream]);
-                previous[stream] = level;
-            }
-            depth[index] = level + usize::from(batch);
-            order.push((level, batch, index));
-        }
-        order.sort_unstable();
-        self.waves.clear();
-        let mut width = 0;
-        for group in order.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            let batch = group[0].1;
-            if batch {
-                width = width.max(group.len());
-            }
-            for &(.., index) in group {
-                self.waves.push(Step {
-                    index,
-                    count: usize::from(!batch),
+            if let Some(owner) = owner {
+                let same = input.filter(|&at| {
+                    !matches!(stage.operation, Operation::Source(..)) && strands[at].owner == owner
                 });
-            }
-            if batch {
-                self.waves.last_mut().unwrap().count = group.len();
+                if let NodeId::Track(track) = owner.0 {
+                    if same.is_some_and(|at| strands[at].level < keys) {
+                        floors[track] = floors[track].max(keys);
+                    }
+                    level = level.max(floors[track]);
+                }
+                let at = same
+                    .filter(|&at| strands[at].level >= keys)
+                    .unwrap_or_else(|| {
+                        strands.push(OpenStrand {
+                            owner,
+                            level,
+                            stages: Vec::new(),
+                        });
+                        strands.len() - 1
+                    });
+                strands[at].stages.push(index);
+                depth[index] = strands[at].level + 1;
+                tails[index] = Some(at);
+            } else {
+                depth[index] = level;
+                serial.push((level, index));
             }
         }
-        if width < 2 {
-            self.waves.clear();
-        }
-        width
+        (strands, serial)
     }
 
     pub(crate) fn prepare_capture(&mut self, track: usize) -> Result<(), MixerError> {
@@ -1301,7 +1465,7 @@ impl Builder {
             before: vec![None; self.stages.len()],
             places: Vec::with_capacity(self.stages.len()),
             stages: self.stages,
-            waves: Vec::new(),
+            waves: Waves::default(),
             main: positions[main],
             main_input: positions[main_input],
             flat_main_latency: self.flat_main_latency,

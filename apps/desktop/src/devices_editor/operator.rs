@@ -69,9 +69,10 @@ fn connections(
     centers: [Pos2; OUT],
     targets: [usize; OUT],
     out_y: Option<f32>,
+    modulator: &'static str,
 ) {
-    let carrier = Stroke::new(1.2, theme::color(theme::INK));
-    let modulator = Stroke::new(1.2, theme::color(theme::MUTED));
+    let carrier = Stroke::new(1.2, theme::role("VizInk"));
+    let modulator = Stroke::new(1.2, theme::role(modulator));
     for (source, target) in targets.into_iter().enumerate() {
         let from = centers[source];
         if target < OUT {
@@ -100,19 +101,18 @@ fn algorithm_tile(
         )
     });
     let painter = ui.painter().with_clip_rect(rect);
+    // OperatorAlgoViz.cs:109-136
     let border = if selected {
         Stroke::new(1.0, theme::color(theme::AMBER))
-    } else {
+    } else if response.hovered() || response.has_focus() {
         ui.style().interact(&response).bg_stroke
+    } else {
+        Stroke::new(1.0, theme::role("BorderDefault"))
     };
     painter.rect(
         rect,
         3,
-        theme::color(if selected {
-            theme::SELECTED
-        } else {
-            theme::WELL
-        }),
+        theme::role(if selected { "AccentSubtle" } else { "BgSunken" }),
         border,
         StrokeKind::Inside,
     );
@@ -121,7 +121,11 @@ fn algorithm_tile(
         Align2::CENTER_TOP,
         index + 1,
         theme::numeric(10.0),
-        theme::color(theme::INK),
+        theme::role(if selected {
+            "AccentBright"
+        } else {
+            "TextTertiary"
+        }),
     );
 
     let targets = ALGORITHMS[index].0;
@@ -130,18 +134,28 @@ fn algorithm_tile(
         rect.max - egui::vec2(6.0, 5.0),
     );
     let centers = centers(area, targets);
-    connections(&painter, centers, targets, None);
+    let line = if selected {
+        "TextTertiary"
+    } else {
+        "BorderDefault"
+    };
+    connections(&painter, centers, targets, None, line);
     for (center, target) in centers.into_iter().zip(targets) {
         let tint = if target == OUT {
-            theme::INK
+            "VizInk"
         } else {
-            theme::MUTED
+            "TextTertiary"
+        };
+        let fill = if target == OUT && selected {
+            theme::role(tint).gamma_multiply_u8(0x30)
+        } else {
+            theme::role("BgSunken")
         };
         painter.rect(
             Rect::from_center_size(center, egui::vec2(4.0, 4.0)),
             1,
-            theme::color(theme::WELL),
-            Stroke::new(1.0, theme::color(tint)),
+            fill,
+            Stroke::new(1.0, theme::role(tint)),
             StrokeKind::Inside,
         );
     }
@@ -241,17 +255,18 @@ fn routing(ui: &mut Ui, algorithm: usize, stamp: Stamp, gesture: egui::Id) -> Op
     });
 
     let painter = ui.painter().with_clip_rect(rect);
-    let ink = theme::color(theme::INK);
-    let muted = theme::color(theme::MUTED);
+    // OperatorAlgoViz.cs:147-148
+    let ink = theme::role("VizInk");
+    let muted = theme::role("TextTertiary");
     let well = theme::color(theme::WELL);
     painter.rect(
         rect,
         3,
         well,
-        Stroke::new(1.0, theme::color(theme::LINE)),
+        Stroke::new(1.0, theme::role("GraphBorder")),
         StrokeKind::Inside,
     );
-    connections(&painter, centers, targets, Some(out));
+    connections(&painter, centers, targets, Some(out), "TextTertiary");
     painter.hline(
         rect.left() + 6.0..=rect.right() - 6.0,
         out,
@@ -283,7 +298,11 @@ fn routing(ui: &mut Ui, algorithm: usize, stamp: Stamp, gesture: egui::Id) -> Op
             Align2::CENTER_CENTER,
             NAMES[source],
             theme::readable(11.0),
-            color,
+            if targets[source] == OUT {
+                theme::role("TextPrimary")
+            } else {
+                muted
+            },
         );
     }
     picked

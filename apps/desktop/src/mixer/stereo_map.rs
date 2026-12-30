@@ -198,7 +198,7 @@ pub(super) fn show(
             .as_str()
             .filter(|name| !name.is_empty())
             .unwrap_or("Master"),
-        tone: AMBER,
+        tone: role("Accent"),
         position: Position {
             pan: master_position[0],
             volume: master_position[1],
@@ -266,8 +266,8 @@ pub(super) fn show(
     painter.rect(
         well,
         5.0,
-        WELL,
-        Stroke::new(1.0, LINE),
+        role("BgSunken"),
+        Stroke::new(1.0, role("BorderDefault")),
         egui::StrokeKind::Inside,
     );
     draw_grid(&painter, plot);
@@ -280,7 +280,7 @@ pub(super) fn show(
             let alpha = (0.10 + 0.32 * ((measure.level_db + 60.0) / 54.0).clamp(0.0, 1.0))
                 * if item.dimmed { 0.35 } else { 1.0 };
             let stroke = if measure.correlation < PHASE_ALARM {
-                DANGER
+                role("Danger")
             } else {
                 item.tone
             };
@@ -292,10 +292,7 @@ pub(super) fn show(
             painter.add(egui::Shape::ellipse_stroke(
                 pos2(plot_x(plot, measure.balance), plot_y(plot, position.volume)),
                 vec2(width * 0.5, 11.0),
-                Stroke::new(
-                    1.0,
-                    stroke.gamma_multiply(if item.dimmed { 0.35 } else { 1.0 }),
-                ),
+                Stroke::new(1.0, stroke), // StereoMapView.cs:309
             ));
         }
     }
@@ -399,7 +396,28 @@ pub(super) fn show(
                 && let Some(drag) = gesture.take_if(|drag| drag.track == track)
                 && !response.double_clicked_by(PointerButton::Primary)
             {
-                drag.current.write(drag.held(), track, input);
+                let [pan, volume] = drag.held();
+                if pan {
+                    crate::record::parameters::caught(
+                        ui.ctx(),
+                        stamp,
+                        Command::SetPan {
+                            track,
+                            value: drag.from.pan,
+                        },
+                    );
+                }
+                if volume {
+                    crate::record::parameters::caught(
+                        ui.ctx(),
+                        stamp,
+                        Command::SetVolume {
+                            track,
+                            value: drag.from.volume,
+                        },
+                    );
+                }
+                drag.current.write([pan, volume], track, input);
             }
             response.context_menu(|ui| {
                 if ui.button("Type value…").clicked() {
@@ -435,24 +453,35 @@ pub(super) fn show(
         }
         let point = position.point(plot);
         if selected {
-            painter.circle_stroke(point, 11.0, Stroke::new(2.0, AMBER));
+            painter.circle_stroke(point, 11.0, Stroke::new(2.0, role("Accent")));
         }
         let dimmed = item.muted || item.dimmed;
         let border = if !dimmed && item.audible().is_some_and(|m| m.correlation < PHASE_ALARM) {
-            DANGER
+            role("Danger")
         } else {
-            WELL
+            role("BgSunken")
         };
         painter.circle(
             point,
             HANDLE_RADIUS,
-            if dimmed { CONTROL } else { item.tone },
+            if dimmed {
+                role("SurfaceHover")
+            } else {
+                item.tone
+            },
             Stroke::new(2.0, border),
         );
+        // StereoMapView.cs:329.
         let galley = painter.layout(
             item.name.into(),
             readable(10.0),
-            if dimmed { SUBTLE } else { MUTED },
+            if dimmed {
+                role("TextDisabled")
+            } else if selected {
+                role("TextPrimary")
+            } else {
+                role("TextSecondary")
+            },
             80.0,
         );
         let x = if point.x + 12.0 + galley.size().x <= well.right() {
@@ -467,7 +496,9 @@ pub(super) fn show(
     for (rect, galley) in labels.into_iter().rev() {
         if !occupied.iter().any(|area| area.intersects(rect)) {
             occupied.push(rect);
-            painter.with_clip_rect(rect).galley(rect.min, galley, MUTED);
+            painter
+                .with_clip_rect(rect)
+                .galley(rect.min, galley, role("TextSecondary"));
         }
     }
     let down = ui.input(|input| input.pointer.primary_down());
@@ -575,6 +606,8 @@ fn typed_position(
 }
 
 fn draw_grid(painter: &Painter, plot: Rect) {
+    let strong = role("BorderDefault");
+    let weak = role("GridBeat");
     for (pan, label) in [
         (-1.0, "L100"),
         (-0.5, "L50"),
@@ -586,14 +619,14 @@ fn draw_grid(painter: &Painter, plot: Rect) {
         painter.vline(
             x,
             plot.y_range(),
-            Stroke::new(1.0, if pan == 0.0 { LINE } else { GRID }),
+            Stroke::new(1.0, if pan == 0.0 { strong } else { weak }),
         );
         painter.text(
             pos2(x, plot.bottom() + 6.0),
             Align2::CENTER_TOP,
             label,
             numeric(8.0),
-            SUBTLE,
+            role("TextTertiary"),
         );
     }
     for (db, label) in [
@@ -607,29 +640,31 @@ fn draw_grid(painter: &Painter, plot: Rect) {
         painter.hline(
             plot.x_range(),
             y,
-            Stroke::new(1.0, if db == 0.0 { LINE } else { GRID }),
+            Stroke::new(1.0, if db == 0.0 { strong } else { weak }),
         );
         painter.text(
             pos2(plot.left() - 5.0, y),
             Align2::RIGHT_CENTER,
             label,
             numeric(8.0),
-            SUBTLE,
+            role("TextTertiary"),
         );
     }
 }
 
 fn correlation(ui: &mut Ui, correlation: f32) {
     let negative = correlation < PHASE_ALARM;
-    let ink = if negative { DANGER } else { GREEN };
+    // StereoMapView.cs:365, 370.
+    let ink = role(if negative { "Danger" } else { "Success" });
+    let reading = role(if negative { "Danger" } else { "TextSecondary" });
     ui.horizontal(|ui| {
         let label = format!("Master correlation {correlation:+.2}");
-        ui.label(digits(label, 10.0).color(if negative { DANGER } else { MUTED }))
+        ui.label(digits(label, 10.0).color(reading))
             .on_hover_text(loc("Master phase correlation ranges from −1 to +1."));
         let (rail, _) =
             ui.allocate_exact_size(vec2(ui.available_width().min(180.0), 6.0), Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(rail, 2.0, WELL);
+        painter.rect_filled(rail, 2.0, role("BgSunken"));
         let mid = rail.center().x;
         let x = mid + rail.width() * 0.5 * correlation.clamp(-1.0, 1.0);
         painter.rect_filled(
@@ -637,7 +672,11 @@ fn correlation(ui: &mut Ui, correlation: f32) {
             1.0,
             ink,
         );
-        painter.vline(rail.center().x, rail.y_range(), Stroke::new(1.0, SUBTLE));
+        painter.vline(
+            rail.center().x,
+            rail.y_range(),
+            Stroke::new(1.0, role("BorderStrong")),
+        );
     });
 }
 

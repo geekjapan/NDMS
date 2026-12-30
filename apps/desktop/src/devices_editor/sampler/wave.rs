@@ -6,7 +6,7 @@ use eframe::egui::{self, Align2, FontId, PointerButton, Rect, Sense, Stroke, Ui}
 use ndms_session::Stamp;
 
 use super::source::Sample;
-use crate::theme::{AMBER, GRID, INK, MUTED, SOLO, WELL};
+use crate::theme::role;
 
 pub(super) const HEIGHT: f32 = 116.0;
 pub(super) const MARKERS: [(&str, usize); 4] =
@@ -403,16 +403,21 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
 
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let y = rect.center().y;
-    painter.rect_filled(rect, 3.0, WELL);
+    // SamplerViews.cs:215-605 and SamplerSliceWave.cs:340-466.
+    painter.rect_filled(rect, 3.0, role("BgSunken"));
     let range = |start: f64, end: f64| {
         Rect::from_x_y_ranges(x(start)..=x(end), rect.y_range()).intersect(rect)
     };
-    painter.rect_filled(range(display.0[0] as f64, display.0[1] as f64), 0.0, GRID);
+    painter.rect_filled(
+        range(display.0[0] as f64, display.0[1] as f64),
+        0.0,
+        role("VizInk").gamma_multiply_u8(if wave.slices.is_some() { 0x0C } else { 0x14 }),
+    );
     if wave.looping {
         painter.rect_filled(
             range(display.0[2] as f64, display.0[3] as f64),
             0.0,
-            AMBER.gamma_multiply(0.17),
+            role("Accent").gamma_multiply_u8(0x1C),
         );
         let fade =
             (wave.crossfade * wave.sample.rate()).min((display.0[3] - display.0[2]) as f64 * 0.5);
@@ -420,15 +425,12 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             painter.rect_filled(
                 range(display.0[3] as f64 - fade, display.0[3] as f64),
                 0.0,
-                AMBER.gamma_multiply(0.25),
+                role("Accent").gamma_multiply_u8(0x30),
             );
         }
     }
-    painter.hline(
-        rect.x_range(),
-        y,
-        Stroke::new(1.0, MUTED.gamma_multiply(0.5)),
-    );
+    painter.hline(rect.x_range(), y, Stroke::new(1.0, role("VizGrid")));
+    let ink = role("VizInk");
     let columns = rect.width().ceil().clamp(1.0, 2048.0) as usize;
     for column in 0..columns {
         let left = rect.left() + rect.width() * column as f32 / columns as f32;
@@ -440,9 +442,25 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         painter.vline(
             left,
             y - high.clamp(-1.0, 1.0) * height..=y - low.clamp(-1.0, 1.0) * height,
-            Stroke::new(1.0, INK.gamma_multiply(if active { 0.65 } else { 0.25 })),
+            Stroke::new(
+                1.0,
+                ink.gamma_multiply_u8(if active {
+                    0xA6
+                } else if wave.slices.is_some() {
+                    0x38
+                } else {
+                    0x40
+                }),
+            ),
         );
     }
+    // SamplerViews.cs:585-597 and SamplerSliceWave.cs:388-391.
+    let hot_edge = drag.map(|drag| drag.marker).or_else(|| {
+        response
+            .hover_pos()
+            .filter(|&pos| wave.slices.is_some() && !over_bar && !over_reset(pos))
+            .and_then(marker_at)
+    });
     for (i, &frame) in display
         .0
         .iter()
@@ -453,8 +471,14 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         if px < rect.left() || px > rect.right() {
             continue;
         }
-        let color = if i < 2 { INK } else { AMBER };
-        painter.vline(px, rect.y_range(), Stroke::new(1.2, color));
+        let hot = matches!(hot_edge, Some(Marker::Edge(edge)) if edge == i);
+        let color = role(if i < 2 && !hot {
+            "TextSecondary"
+        } else {
+            "AccentBright"
+        });
+        let line = color.gamma_multiply_u8(if i < 2 { 0xFF } else { 0xB0 });
+        painter.vline(px, rect.y_range(), Stroke::new(1.2, line));
         if wave.slices.is_some() {
             continue;
         }
@@ -508,11 +532,11 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         let hot = hot_cut == Some(index)
             || drag.is_some_and(|d| matches!(d.marker, Marker::Cut(i) if i == index));
         let color = if hot {
-            AMBER
+            role("AccentBright")
         } else if *cut > 0 {
-            INK
+            role("TextPrimary")
         } else {
-            MUTED
+            role("TextTertiary")
         };
         painter.vline(
             px,
@@ -522,7 +546,11 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         painter.rect_filled(
             Rect::from_center_size(egui::pos2(px, rect.top() + 6.), egui::vec2(7., 9.)),
             1.5,
-            color,
+            if hot || *cut > 0 {
+                color
+            } else {
+                role("TextSecondary")
+            },
         );
     }
     if let Some(program) = slices {
@@ -549,7 +577,11 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
                     Align2::LEFT_TOP,
                     name,
                     FontId::monospace(8.),
-                    if active { AMBER } else { INK },
+                    role(if active {
+                        "AccentBright"
+                    } else {
+                        "TextPrimary"
+                    }),
                 );
             }
         }
@@ -572,26 +604,26 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             Align2::LEFT_BOTTOM,
             info,
             FontId::monospace(9.),
-            INK,
+            role("TextSecondary"),
         );
     }
     let hot_warp = hover.and_then(|pos| closest_warp(pos.x));
+    let teal = role("Teal");
     for (index, &[frame, beat]) in warps.iter().enumerate() {
         let frame = drag
             .filter(|drag| matches!(drag.marker, Marker::Warp(i) if i == index))
             .map_or(frame, |drag| drag.frame as f64);
         let px = x(frame);
+        let hot = hot_warp == Some(index)
+            || drag.is_some_and(|d| matches!(d.marker, Marker::Warp(i) if i == index));
         painter.vline(
             px,
             rect.top() + 19.0..=rect.bottom(),
-            Stroke::new(1.0, SOLO),
+            Stroke::new(1.0, teal.gamma_multiply_u8(if hot { 0xFF } else { 0x90 })),
         );
-        painter.circle_filled(egui::pos2(px, rect.top() + 16.), 3.0, SOLO);
-        if (rect.left()..=rect.right()).contains(&px)
-            && (index % 2 == 0
-                || hot_warp == Some(index)
-                || drag.is_some_and(|d| matches!(d.marker, Marker::Warp(i) if i == index)))
-        {
+        let pin = if hot { role("AccentBright") } else { teal };
+        painter.circle_filled(egui::pos2(px, rect.top() + 16.), 3.0, pin);
+        if (rect.left()..=rect.right()).contains(&px) && (index % 2 == 0 || hot) {
             let label = format!("{:.1}", beat + 1.);
             let align = if px > rect.center().x {
                 Align2::RIGHT_TOP
@@ -603,7 +635,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
                 align,
                 label.trim_end_matches(".0"),
                 FontId::monospace(9.),
-                SOLO,
+                if hot { role("TextPrimary") } else { teal },
             );
         }
     }
@@ -611,30 +643,35 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         .playhead
         .filter(|position| (0.0..=1.0).contains(position))
     {
+        let ink = role(if wave.slices.is_some() {
+            "Accent"
+        } else {
+            "TextPrimary"
+        });
         painter.vline(
             x(f64::from(position) * n as f64),
             rect.y_range(),
-            Stroke::new(1.5, SOLO),
+            Stroke::new(1.5, ink),
         );
     }
 
     if let Some(label) = zoom_label {
-        painter.rect_filled(label, 2., WELL);
+        painter.rect_filled(label, 2., role("BgSunken"));
         painter.text(
             label.center(),
             Align2::CENTER_CENTER,
             format!("{:.1}× · Fit", view.span.recip()),
             FontId::monospace(9.),
-            AMBER,
+            role("AccentBright"),
         );
     }
     if view.span < 0.999 && rect.width() > 40. {
         let ink = if over_bar || bar_drag.is_some() {
-            AMBER
+            role("AccentBright").gamma_multiply_u8(0xCC)
         } else {
-            MUTED
+            role("TextSecondary").gamma_multiply_u8(0x80)
         };
-        painter.rect_filled(track, 2., WELL);
+        painter.rect_filled(track, 2., role("TextTertiary").gamma_multiply_u8(0x20));
         painter.rect_filled(view.thumb(track), 2., ink);
     }
     ui.horizontal_wrapped(|ui| {

@@ -12,7 +12,7 @@ use eframe::egui::{self, Ui};
 use ndms_transport::{MeterMap, MeterMarker, MeterRegion};
 use serde::{Deserialize, Serialize};
 
-use crate::{Action, theme::MUTED};
+use crate::{Action, theme::role};
 
 pub(crate) const GRID_KEYS: [Shortcut; 5] = [
     GridNarrower,
@@ -195,7 +195,12 @@ impl GridSettings {
         let tr = Translation::shared(ui.ctx());
         let mut text = egui::RichText::new(self.label(snap, &tr));
         if !self.snap || snap != draw {
-            text = text.color(MUTED);
+            // SnapChip.cs:111-113
+            text = text.color(role(if self.snap {
+                "TextSecondary"
+            } else {
+                "TextDisabled"
+            }));
         }
         ui.menu_button(text, |ui| self.menu(ui, dotted))
             .response

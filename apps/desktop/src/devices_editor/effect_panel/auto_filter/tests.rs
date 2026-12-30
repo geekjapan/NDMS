@@ -225,12 +225,13 @@ fn synthesized_effects_supply_live_graph_markers_and_readouts() {
             egui::lerp(graph.x_range(), cycles * 0.5)
         };
         let expected_y = graph.center().y - graph.height() * 0.3 * live.value;
+        // AutoFilterViews.cs:235, OrbitViews.cs:152
         assert!(
             shown
                 .shapes
                 .iter()
                 .any(|clipped| matches!(&clipped.shape, Shape::Circle(marker)
-            if marker.fill == SOLO && marker.radius == 3.0 && graph.contains(marker.center)
+            if marker.fill == role("Accent") && marker.radius == 3.0 && graph.contains(marker.center)
                 && (marker.center.x - expected_x).abs() < 0.1
                 && (kind == 9 || (marker.center.y - expected_y).abs() < 0.1))),
             "kind {kind}"

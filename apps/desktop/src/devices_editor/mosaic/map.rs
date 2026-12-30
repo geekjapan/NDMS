@@ -358,7 +358,8 @@ impl Map {
         }
         let painter = ui.painter_at(self.bounds);
         let tiles = painter.with_clip_rect(self.plot);
-        let color = theme::color;
+        // MosaicViews.cs:237-294.
+        let role = theme::role;
         self.background(&tiles);
 
         let mut sounding = std::collections::BTreeMap::new();
@@ -394,8 +395,8 @@ impl Map {
             tiles.rect(
                 tile,
                 1.0,
-                color(theme::CONTROL),
-                Stroke::new(1.0, color(theme::LINE)),
+                role("SurfaceCard"),
+                Stroke::new(1.0, role("GraphBorder")),
                 StrokeKind::Inside,
             );
             if (zone.exclusive_group != 0 || zone.off_by != 0)
@@ -405,7 +406,7 @@ impl Map {
                 tiles.rect_stroke(
                     tile.shrink(2.0),
                     1.0,
-                    Stroke::new(1.0, color(theme::MUTED)),
+                    Stroke::new(1.0, role("TextTertiary")),
                     StrokeKind::Inside,
                 );
             }
@@ -415,27 +416,24 @@ impl Map {
                 .get(*index)
                 .filter(|zone| zone.release == selection.release)
             {
-                let strength = [0.9, 0.55, 0.32]
-                    .get(usize::from(state))
-                    .copied()
-                    .unwrap_or(0.32);
-                tiles.rect_filled(
-                    self.tile(layout(zone)),
-                    1.0,
-                    color(theme::AMBER).gamma_multiply(strength),
-                );
+                let fill = match state {
+                    0 => "Accent",
+                    1 => "AccentDim",
+                    _ => "AccentMute",
+                };
+                tiles.rect_filled(self.tile(layout(zone)), 1.0, role(fill));
             }
         }
         if let Some(index) = selection.zone {
             let zone = layout(zones[index]);
             let tile = self.tile(zone);
             if !sounding.contains_key(&index) {
-                tiles.rect_filled(tile, 1.0, color(theme::AMBER_WELL));
+                tiles.rect_filled(tile, 1.0, role("AccentSubtle"));
             }
             tiles.rect_stroke(
                 tile,
                 1.0,
-                Stroke::new(1.5, color(theme::AMBER)),
+                Stroke::new(1.5, role("AccentBright")),
                 StrokeKind::Inside,
             );
             if !self.mini && tile.width() >= 20.0 && tile.height() >= 12.0 {
@@ -444,10 +442,10 @@ impl Map {
                     Align2::CENTER_CENTER,
                     note_name(zone.root),
                     FontId::monospace(9.0),
-                    color(if sounding.contains_key(&index) {
-                        theme::WELL
+                    role(if sounding.contains_key(&index) {
+                        "TextOnAccent"
                     } else {
-                        theme::AMBER
+                        "AccentBright"
                     }),
                 );
             }
@@ -462,7 +460,7 @@ impl Map {
                     "No attack zones"
                 },
                 FontId::monospace(10.0),
-                color(theme::MUTED),
+                role("TextTertiary"),
             );
         }
         self.axes(
@@ -478,7 +476,7 @@ impl Map {
             self.plot,
             3.0,
             theme::color(theme::WELL),
-            Stroke::new(1.0, theme::color(theme::LINE)),
+            Stroke::new(1.0, theme::role("GraphBorder")),
             StrokeKind::Inside,
         );
         for key in self.keys.clone().skip(1).filter(|key| key % 12 == 0) {
@@ -486,7 +484,7 @@ impl Map {
             painter.vline(
                 x,
                 self.plot.y_range(),
-                Stroke::new(1.0, theme::color(theme::GRID)),
+                Stroke::new(1.0, theme::role("VizGrid")),
             );
         }
     }
@@ -498,7 +496,8 @@ impl Map {
         activity: Option<MosaicActivity<'_>>,
         held: Option<HeldKey>,
     ) {
-        let color = theme::color;
+        // MosaicViews.cs:301-326.
+        let role = theme::role;
         if self.plot.left() > self.bounds.left() {
             for (velocity, align) in [
                 (127, Align2::RIGHT_TOP),
@@ -511,7 +510,7 @@ impl Map {
                     align,
                     velocity.to_string(),
                     FontId::monospace(8.0),
-                    color(theme::MUTED),
+                    role("TextAxis"),
                 );
             }
         }
@@ -524,13 +523,13 @@ impl Map {
             let playing = activity.is_some_and(|activity| activity.key(key))
                 || held.is_some_and(|held| held.pitch == key);
             let fill = if playing {
-                theme::AMBER
+                "Accent"
             } else if self.flagged.contains(&key) {
-                theme::DANGER
+                "Danger"
             } else if black {
-                theme::PANEL
+                "KeyBlack"
             } else {
-                theme::MUTED
+                "MiniKeyWhite"
             };
             painter.rect_filled(
                 Rect::from_min_size(
@@ -538,13 +537,13 @@ impl Map {
                     vec2(width * 0.9, if black { height * 0.62 } else { height }),
                 ),
                 0.0,
-                color(fill),
+                role(fill),
             );
             if !self.mini && roots[usize::from(key)] {
                 painter.hline(
                     x..=(x + width * 0.9),
                     top + height + 1.0,
-                    Stroke::new(1.0, color(theme::INK)),
+                    Stroke::new(1.0, role("VizInk")),
                 );
             }
             if !self.mini
@@ -557,7 +556,7 @@ impl Map {
                     Align2::LEFT_TOP,
                     note_name(key),
                     FontId::monospace(8.0),
-                    color(theme::MUTED),
+                    role("TextAxis"),
                 );
             }
         }

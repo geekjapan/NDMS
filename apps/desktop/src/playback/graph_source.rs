@@ -13,15 +13,22 @@ use super::{stamp, track_order};
 pub(super) struct LiveGraph {
     pub(super) stamp: GraphStamp,
     rows: Vec<Option<usize>>,
+    order: Vec<u64>,
 }
 
 impl LiveGraph {
     /// A graph with the tracks of the project where the project has them.
     pub(super) fn of(session: &ProjectSession) -> Self {
+        let tracks = track_order(session);
         Self {
             stamp: stamp(session),
-            rows: (0..track_order(session).len()).map(Some).collect(),
+            rows: (0..tracks.len()).map(Some).collect(),
+            order: tracks.into_iter().map(u64::from).collect(),
         }
+    }
+
+    pub(super) fn order(&self) -> &[u64] {
+        &self.order
     }
 
     /// Leaves out a track that the graph does not have yet.
@@ -122,6 +129,10 @@ impl GraphSource {
         (self.generation == previous.generation).then(|| self.graph.after(&previous.graph))
     }
 
+    pub(super) fn track_ids(&self) -> Vec<u64> {
+        self.graph.tracks.iter().map(|strip| strip.id).collect()
+    }
+
     pub(super) fn live(&self, stamp: GraphStamp, session: &ProjectSession) -> Option<LiveGraph> {
         (self.generation == session.stamp().generation).then(|| LiveGraph {
             stamp,
@@ -131,6 +142,7 @@ impl GraphSource {
                     (self.graph.tracks.iter()).position(|strip| strip.id == id)
                 })
                 .collect(),
+            order: self.track_ids(),
         })
     }
 

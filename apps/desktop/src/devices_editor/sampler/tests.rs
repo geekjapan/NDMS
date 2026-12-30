@@ -96,8 +96,10 @@ impl Harness {
         loop {
             let (shapes, _) = self.frame(vec![]);
             if let Some(rect) = shapes.iter().find_map(|shape| match &shape.shape {
+                // SamplerViews.cs:506.
                 Shape::Rect(rect)
-                    if rect.fill == crate::theme::WELL && rect.rect.height() == 116.0 =>
+                    if rect.fill == crate::theme::role("BgSunken")
+                        && rect.rect.height() == 116.0 =>
                 {
                     Some(rect.rect)
                 }
@@ -1186,7 +1188,8 @@ fn sampler_range_drag_previews_the_new_grid_before_one_undoable_edit() {
                 {
                     let x = (r.rect.center().x - wave.left()) / wave.width();
                     let frame = (x * 24000.).round() as i64;
-                    Some(if r.fill == crate::theme::INK {
+                    // SamplerSliceWave.cs:427-428.
+                    Some(if r.fill == crate::theme::role("TextPrimary") {
                         frame
                     } else {
                         -frame

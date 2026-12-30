@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 
 use ndms_mcp::{ControllerAction, HostRequestError};
 use ndms_scripts::MidiControllerAction;
-use ndms_session::ProjectSession;
+use ndms_session::{Command, LaunchMapping, LaunchSource, ProjectSession};
 use serde_json::{Value, json};
 
 use super::{
@@ -41,7 +41,7 @@ fn kind_name(kind: Kind, uppercase_cc: bool) -> &'static str {
 
 pub(crate) struct InputActivity {
     reader: crate::midi_inputs::Subscription,
-    controls: BTreeMap<Control, (u8, i32)>,
+    controls: BTreeMap<Control, (u8, i32, u64)>,
 }
 
 impl InputActivity {
@@ -75,8 +75,16 @@ impl InputActivity {
                     let Some(signal) = super::mapping::Signal::decode(packet) else {
                         continue;
                     };
+                    // MidiLearnService.cs:277: discovery records CCs and note-on presses only.
+                    if !signal.learnable() {
+                        continue;
+                    }
                     let seen = self.controls.entry(signal.control).or_default();
-                    *seen = (signal.feedback_value(), seen.1.saturating_add(1));
+                    *seen = (
+                        signal.feedback_value(),
+                        seen.1.saturating_add(1),
+                        packet.host_time,
+                    );
                     if self.controls.len() > 256 {
                         self.clear();
                     }
@@ -90,14 +98,33 @@ impl InputActivity {
         self.controls.clear();
     }
 
-    pub(crate) fn append(&self, uid: &str, rows: &mut Vec<Value>) {
-        rows.extend(self.controls.iter().map(|(control, &(value, count))| {
-            json!({
-                "uid":uid, "kind":kind_name(control.kind, true), "channel":control.channel,
-                "number":control.number, "lastValue":value, "count":count,
-            })
-        }));
+    fn merge_into(&self, merged: &mut BTreeMap<Control, (u8, i32, u64)>) {
+        merge_activity_map(merged, &self.controls);
     }
+}
+
+fn merge_activity_map(
+    merged: &mut BTreeMap<Control, (u8, i32, u64)>,
+    source: &BTreeMap<Control, (u8, i32, u64)>,
+) {
+    for (&control, &(value, count, time)) in source {
+        let aggregate = merged.entry(control).or_insert((value, 0, time));
+        if time >= aggregate.2 {
+            aggregate.0 = value;
+            aggregate.2 = time;
+        }
+        aggregate.1 = aggregate.1.saturating_add(count);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct McpScope<'a> {
+    pub(crate) approved_input: Option<&'a str>,
+    pub(crate) allow_profile_changes: bool,
+    pub(crate) extra_ports: &'a [&'a ndms_io::MidiPortInfo],
+    pub(crate) extra_activity: &'a [&'a InputActivity],
+    pub(crate) share_gamepad: bool,
+    pub(crate) include_song: bool,
 }
 
 // Input sharing alone only covers the locally assigned surface on this port.
@@ -451,6 +478,71 @@ impl Monitor {
     }
 
     #[cfg(test)]
+    pub(crate) fn remote_learn_armed_for_test(&self) -> bool {
+        self.controller.learn_armed == Some(LearnOrigin::Remote)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_local_midi_binding_for_test(
+        &mut self,
+        session: &ProjectSession,
+        port_id: i32,
+        port_name: &str,
+        cc: u8,
+        track_index: usize,
+    ) {
+        use super::mapping::Parameter;
+        self.controller.sync_project(Some(session));
+        let track = session.track_id(track_index).unwrap();
+        let source = Port {
+            id: port_id,
+            name: port_name.to_owned(),
+        };
+        let control = Control {
+            kind: Kind::Cc,
+            channel: 0,
+            number: cc,
+        };
+        self.controller
+            .preferences
+            .bind(
+                source,
+                control,
+                LearnTarget::Fixed(track, Parameter::Pan),
+                session,
+                None,
+            )
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_local_gamepad_binding_for_test(
+        &mut self,
+        session: &ProjectSession,
+        button: i32,
+        track_index: usize,
+    ) {
+        use super::gamepad::PadControl;
+        use super::mapping::Parameter;
+        self.controller.sync_project(Some(session));
+        let track = session.track_id(track_index).unwrap();
+        self.controller
+            .preferences
+            .bind_gamepad(
+                PadControl::Button(button),
+                LearnTarget::Fixed(track, Parameter::Gain),
+                session,
+                None,
+            )
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_binding_count_for_test(&self) -> usize {
+        self.controller.preferences.bindings.len()
+    }
+
+    #[cfg(test)]
     pub(crate) fn learn_simulated_pan(&mut self, port: &str) {
         use super::mapping::{LearnTarget, Parameter};
         let controller = self.simulated.get_mut(port).expect("current test port");
@@ -577,9 +669,30 @@ impl Monitor {
         approved_input: Option<&str>,
         allow_profile_changes: bool,
     ) -> Result<Value, HostRequestError> {
+        self.mcp_with_scope(
+            action,
+            session,
+            McpScope {
+                approved_input,
+                allow_profile_changes,
+                ..Default::default()
+            },
+            |_| Err(HostRequestError::Unavailable),
+        )
+    }
+
+    pub(crate) fn mcp_with_scope(
+        &mut self,
+        action: &ControllerAction,
+        session: &ProjectSession,
+        scope: McpScope<'_>,
+        apply_song: impl FnOnce(Vec<Command>) -> Result<(), HostRequestError>,
+    ) -> Result<Value, HostRequestError> {
         use ControllerAction::*;
         use HostRequestError::Unavailable;
 
+        let approved_input = scope.approved_input;
+        let allow_profile_changes = scope.allow_profile_changes;
         self.controller.sync_project(Some(session));
         let physical = physical_uid(&self.controller, session)
             .filter(|uid| Some(uid.as_str()) == approved_input);
@@ -624,6 +737,10 @@ impl Monitor {
             SessionSelection => return Err(Unavailable),
             _ => {}
         }
+        let gamepad_ready = scope.share_gamepad && self.controller.gamepad_connected();
+        let selected_source = physical
+            .as_ref()
+            .and_then(|_| self.controller.preferences.source.clone());
         let profiles = &self.profiles;
         let mut ports = Self::shared_ports(
             &mut self.controller,
@@ -634,14 +751,10 @@ impl Monitor {
             Activity => {
                 let mut merged = BTreeMap::new();
                 for (_, _, controller) in &ports {
-                    for (&control, &(value, count, time)) in &controller.activity {
-                        let aggregate = merged.entry(control).or_insert((value, 0i32, time));
-                        if time > aggregate.2 {
-                            aggregate.0 = value;
-                            aggregate.2 = time;
-                        }
-                        aggregate.1 = aggregate.1.saturating_add(count);
-                    }
+                    merge_activity_map(&mut merged, &controller.activity);
+                }
+                for activity in scope.extra_activity {
+                    activity.merge_into(&mut merged);
                 }
                 let entries = merged.into_iter().map(|(control, (value, count, _))| json!({
                     "kind": kind_name(control.kind, true), "channel": control.channel,
@@ -701,25 +814,53 @@ impl Monitor {
                 controller_info(uid, name, controller, session)
             }
             ArmLearn(armed) => {
-                if ports.is_empty() && *armed {
+                if *armed && ports.is_empty() && !gamepad_ready {
                     return Err(Unavailable);
                 }
                 for (_, _, controller) in ports {
                     controller.arm(armed.then_some(LearnOrigin::Remote));
                 }
+                if physical.is_none() && (gamepad_ready || (!*armed && scope.share_gamepad)) {
+                    self.controller.arm(armed.then_some(LearnOrigin::Remote));
+                }
                 Value::Null
             }
             Mappings | RemoveMapping(_) | SetRange { .. } | ClearMappings => {
+                let mut extra_ports = Vec::new();
+                for info in scope.extra_ports {
+                    let port = Port::from(*info);
+                    if selected_source.as_ref() != Some(&port) && !extra_ports.contains(&port) {
+                        extra_ports.push(port);
+                    }
+                }
+                if matches!(action, ClearMappings) {
+                    if scope.include_song {
+                        let commands = collect_clear_song_commands(session);
+                        if !commands.is_empty() {
+                            apply_song(commands)?;
+                        }
+                    }
+                    for (_, _, controller) in ports {
+                        let Some(source) = &controller.preferences.source else { continue };
+                        clear_mappings(&mut controller.preferences.bindings, source, session);
+                    }
+                    for port in &extra_ports {
+                        clear_mappings(&mut self.controller.preferences.bindings, port, session);
+                    }
+                    if scope.share_gamepad {
+                        self.controller
+                            .preferences
+                            .bindings
+                            .retain(|binding| binding.gamepad_control(Some(session)).is_none());
+                    }
+                    return Ok(Value::Null);
+                }
                 let mut rows = Vec::new();
-                let mut removed = false;
-                let mut index = 0;
+                let mut edited = false;
+                let mut index = 0i32;
                 for (_, _, controller) in ports {
                     let Some(source) = &controller.preferences.source else { continue };
                     let bindings = &mut controller.preferences.bindings;
-                    if matches!(action, ClearMappings) {
-                        clear_mappings(bindings, source, session);
-                        continue;
-                    }
                     let mut remove = None;
                     for (position, binding) in bindings.iter_mut().enumerate() {
                         let Some(control) = binding
@@ -729,18 +870,24 @@ impl Monitor {
                             continue;
                         };
                         match action {
-                            Mappings => rows.push(json!({
-                                "index": index, "control": binding.label(Some(session)),
-                                "sourceKind": kind_name(control.kind, false), "channel": control.channel,
-                                "number": control.number, "source": format!(
-                                    "{} {} · ch{}", kind_name(control.kind, true),
-                                    control.number, control.channel + 1,
-                                ), "rangeMin": binding.range.min, "rangeMax": binding.range.max, "invert": binding.range.invert,
-                            })),
+                            Mappings => rows.push(mapping_row(
+                                index,
+                                binding.label(Some(session)),
+                                kind_name(control.kind, false),
+                                control.channel,
+                                i32::from(control.number),
+                                format!(
+                                    "{} {} · ch{}",
+                                    kind_name(control.kind, true),
+                                    control.number,
+                                    control.channel + 1,
+                                ),
+                                binding.range,
+                            )),
                             RemoveMapping(target) if *target == index => remove = Some(position),
                             SetRange { index: target, min, max, invert } if *target == index => {
                                 binding.range = MappingRange { min: *min, max: *max, invert: *invert };
-                                removed = true;
+                                edited = true;
                             }
                             _ => {}
                         }
@@ -748,19 +895,287 @@ impl Monitor {
                     }
                     if let Some(position) = remove {
                         bindings.remove(position);
-                        removed = true;
+                        edited = true;
+                    }
+                }
+                // Extra shared performance MIDI inputs' local bindings.
+                for port in &extra_ports {
+                    let bindings = &mut self.controller.preferences.bindings;
+                    let mut remove = None;
+                    for (position, binding) in bindings.iter_mut().enumerate() {
+                        let Some(control) = binding
+                            .midi_control()
+                            .filter(|_| binding.belongs_to(port, Some(session)))
+                        else {
+                            continue;
+                        };
+                        match action {
+                            Mappings => rows.push(mapping_row(
+                                index,
+                                binding.label(Some(session)),
+                                kind_name(control.kind, false),
+                                control.channel,
+                                i32::from(control.number),
+                                format!(
+                                    "{} {} · ch{}",
+                                    kind_name(control.kind, true),
+                                    control.number,
+                                    control.channel + 1,
+                                ),
+                                binding.range,
+                            )),
+                            RemoveMapping(target) if *target == index => remove = Some(position),
+                            SetRange { index: target, min, max, invert } if *target == index => {
+                                binding.range = MappingRange { min: *min, max: *max, invert: *invert };
+                                edited = true;
+                            }
+                            _ => {}
+                        }
+                        index += 1;
+                    }
+                    if let Some(position) = remove {
+                        bindings.remove(position);
+                        edited = true;
+                    }
+                }
+                // Local gamepad bindings (only while explicitly shared by the owner).
+                if scope.share_gamepad {
+                    let bindings = &mut self.controller.preferences.bindings;
+                    let mut remove = None;
+                    for (position, binding) in bindings.iter_mut().enumerate() {
+                        let Some(control) = binding.gamepad_control(Some(session)) else {
+                            continue;
+                        };
+                        let source = control.launch_source();
+                        let (source_kind, channel, number, source_text) =
+                            launch_source_fields(source, session);
+                        match action {
+                            Mappings => rows.push(mapping_row(
+                                index,
+                                binding.label(Some(session)),
+                                source_kind,
+                                channel,
+                                number,
+                                source_text,
+                                binding.range,
+                            )),
+                            RemoveMapping(target) if *target == index => remove = Some(position),
+                            SetRange { index: target, min, max, invert } if *target == index => {
+                                binding.range = MappingRange { min: *min, max: *max, invert: *invert };
+                                edited = true;
+                            }
+                            _ => {}
+                        }
+                        index += 1;
+                    }
+                    if let Some(position) = remove {
+                        bindings.remove(position);
+                        edited = true;
+                    }
+                }
+                // Song-saved mappings (mixer/device, Session launch, rack chain mute/solo).
+                if scope.include_song {
+                    let mut song_command = None;
+                    for row in session.song_midi_mappings() {
+                        let (source_kind, channel, number, source_text) =
+                            launch_source_fields(row.mapping.source, session);
+                        match action {
+                            Mappings => rows.push(mapping_row(
+                                index,
+                                super::controller::song::mapping_label(row.target, &row.name, session),
+                                source_kind,
+                                channel,
+                                number,
+                                source_text,
+                                MappingRange {
+                                    min: row.mapping.min,
+                                    max: row.mapping.max,
+                                    invert: row.mapping.invert,
+                                },
+                            )),
+                            RemoveMapping(target) if *target == index => {
+                                song_command = Some(Command::SetSongMidiMapping {
+                                    target: row.target,
+                                    mapping: None,
+                                    name: row.name,
+                                });
+                            }
+                            SetRange { index: target, min, max, invert } if *target == index => {
+                                song_command = Some(Command::SetSongMidiMapping {
+                                    target: row.target,
+                                    mapping: Some(LaunchMapping {
+                                        source: row.mapping.source,
+                                        min: *min,
+                                        max: *max,
+                                        invert: *invert,
+                                    }),
+                                    name: row.name,
+                                });
+                            }
+                            _ => {}
+                        }
+                        index += 1;
+                    }
+                    for (target, mapping) in session.launch_mappings() {
+                        let (source_kind, channel, number, source_text) =
+                            launch_source_fields(mapping.source, session);
+                        match action {
+                            Mappings => rows.push(mapping_row(
+                                index,
+                                super::session_launch::label(session, target),
+                                source_kind,
+                                channel,
+                                number,
+                                source_text,
+                                MappingRange {
+                                    min: mapping.min,
+                                    max: mapping.max,
+                                    invert: mapping.invert,
+                                },
+                            )),
+                            RemoveMapping(wanted) if *wanted == index => {
+                                song_command = Some(Command::SetSessionLaunchMapping {
+                                    target,
+                                    mapping: None,
+                                });
+                            }
+                            SetRange { index: wanted, min, max, invert } if *wanted == index => {
+                                song_command = Some(Command::SetSessionLaunchMapping {
+                                    target,
+                                    mapping: Some(LaunchMapping {
+                                        source: mapping.source,
+                                        min: *min,
+                                        max: *max,
+                                        invert: *invert,
+                                    }),
+                                });
+                            }
+                            _ => {}
+                        }
+                        index += 1;
+                    }
+                    for (track, rack, chain, solo, binding) in session.rack_midi_mappings() {
+                        let target = super::rack_learn::Target { rack, chain, solo };
+                        let (source_kind, channel, number, source_text) =
+                            launch_source_fields(binding.source, session);
+                        match action {
+                            Mappings => rows.push(mapping_row(
+                                index,
+                                target.label(session, track),
+                                source_kind,
+                                channel,
+                                number,
+                                source_text,
+                                MappingRange {
+                                    min: binding.min,
+                                    max: binding.max,
+                                    invert: binding.invert,
+                                },
+                            )),
+                            RemoveMapping(wanted) if *wanted == index => {
+                                song_command = Some(target.mapping(None));
+                            }
+                            SetRange { index: wanted, min, max, invert } if *wanted == index => {
+                                song_command = Some(target.mapping(Some(LaunchMapping {
+                                    source: binding.source,
+                                    min: *min,
+                                    max: *max,
+                                    invert: *invert,
+                                })));
+                            }
+                            _ => {}
+                        }
+                        index += 1;
+                    }
+                    if let Some(command) = song_command {
+                        apply_song(vec![command])?;
+                        edited = true;
                     }
                 }
                 match action {
                     Mappings => json!(rows),
-                    ClearMappings => Value::Null,
-                    _ => json!(removed),
+                    _ => json!(edited),
                 }
             }
             _ => return Err(Unavailable),
         };
         Ok(result)
     }
+}
+
+fn mapping_row(
+    index: i32,
+    control: String,
+    source_kind: &str,
+    channel: u8,
+    number: i32,
+    source: String,
+    range: MappingRange,
+) -> Value {
+    json!({
+        "index": index,
+        "control": control,
+        "sourceKind": source_kind,
+        "channel": channel,
+        "number": number,
+        "source": source,
+        "rangeMin": range.min,
+        "rangeMax": range.max,
+        "invert": range.invert,
+    })
+}
+
+fn launch_source_fields(
+    source: LaunchSource,
+    session: &ProjectSession,
+) -> (&'static str, u8, i32, String) {
+    match source {
+        LaunchSource::Cc { channel, number } => (
+            "Cc",
+            channel,
+            i32::from(number),
+            format!("CC {number} · ch{}", channel + 1),
+        ),
+        LaunchSource::Note { channel, number } => (
+            "Note",
+            channel,
+            i32::from(number),
+            format!("Note {number} · ch{}", channel + 1),
+        ),
+        LaunchSource::Gamepad(number) => {
+            ("Gamepad", 0, number, super::gamepad::source_label(source))
+        }
+        LaunchSource::Phone { number, scope } => {
+            let mut label = super::gamepad::source_label(source);
+            if let Some(track) = scope
+                && let Some(idx) = session.track_index(track)
+            {
+                label.push_str(&format!(" · Track {}", idx + 1));
+            }
+            ("Phone", 0, i32::from(number), label)
+        }
+    }
+}
+
+fn collect_clear_song_commands(session: &ProjectSession) -> Vec<Command> {
+    let mut commands = Vec::new();
+    for row in session.song_midi_mappings() {
+        commands.push(Command::SetSongMidiMapping {
+            target: row.target,
+            mapping: None,
+            name: row.name,
+        });
+    }
+    for (target, _) in session.launch_mappings() {
+        commands.push(Command::SetSessionLaunchMapping {
+            target,
+            mapping: None,
+        });
+    }
+    for (_, rack, chain, solo, _) in session.rack_midi_mappings() {
+        commands.push(super::rack_learn::Target { rack, chain, solo }.mapping(None));
+    }
+    commands
 }
 
 fn clear_mappings(
