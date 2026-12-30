@@ -325,19 +325,24 @@ fn f0317_an_instrument_key_has_a_cable_that_changes_and_disconnects() {
     assert_eq!(edited(&mut session, &commands, source), 1);
 }
 
-fn racked(owner: &str) -> ProjectSession {
+/// A new document with a rack that holds one effect, and where the rack is kept.
+fn rack_around(kind: i32) -> (ProjectDocument, String) {
     let mut rack = RackState::empty(RackKind::Audio);
     rack.chains.push(Chain {
         name: "Near".into(),
         effects: vec![Child {
-            kind: 1,
+            kind,
             ..Default::default()
         }],
         ..Default::default()
     });
-    let (doc, path) = ProjectDocument::new()
+    ProjectDocument::new()
         .with_plugin_state(&rack.encode().unwrap())
-        .unwrap();
+        .unwrap()
+}
+
+fn racked(owner: &str) -> ProjectSession {
+    let (doc, path) = rack_around(1);
     let mut manifest = doc.manifest().clone();
     manifest["tracks"] = json!([
         {"type":0, "name":"Kick"}, {"type":0, "name":"Voice"}, {"type":0, "name":"Bus"}
@@ -388,6 +393,33 @@ fn f0317_a_key_inside_a_rack_changes_and_disconnects_on_tracks_and_master() {
         let commands = graph.patch(&session, "Voice · Output · Sidechain out", to);
         assert_eq!(edited(&mut session, &commands, source), 1, "{owner}");
     }
+}
+
+// A device that reads notes listens to a whole track (EngineRouting.cpp 279-288).
+#[test]
+fn f0317_a_midi_key_inside_a_rack_offers_no_part_and_no_tap() {
+    let (doc, path) = rack_around(30);
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1, "name":"Keys", "instrument":{"kind":0, "name":"Voice"}},
+        {"type":1, "name":"Drums", "instrument":{"kind":12, "name":"Kit"}},
+        {"type":0, "name":"Vocal", "devices":[{"builtinKind":5, "name":"Split", "state":path}],
+         "nestedSidechains":[{"host":0, "chain":0, "slot":0, "source":0, "part":-1}]}
+    ]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let (from, to) = ("Keys · Input · MIDI out", "Shifter · MIDI key in");
+
+    let mut graph = Surface::open(&session, from, to);
+    assert!(!graph.shows("Post FX") && !graph.shows("Pre FX"));
+    let offered = graph.offered(&session, "Sidechain source");
+    assert!(offered.contains_key("Drums"), "{offered:?}");
+    assert!(!offered.contains_key("2 Snare"), "{offered:?}");
+
+    let mut graph = Surface::open(&session, from, to);
+    graph.choose(&session, "Sidechain source", "Drums");
+    let commands = graph.apply(&session);
+    let source = "/tracks/2/nestedSidechains/0/source";
+    assert_eq!(edited(&mut session, &commands, source), 1);
 }
 
 // The track view edits mode and depth and removes the route, and only the global view
