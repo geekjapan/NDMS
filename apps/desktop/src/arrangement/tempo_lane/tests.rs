@@ -788,6 +788,62 @@ fn mcp_bulk_edits_paint_the_tempo_jump_and_play_at_the_saved_time() {
     }
 }
 
+/// Dragging a tempo point sets its BPM to the pointer's Y value (not a delta from the grab
+/// offset), and Shift scales from the grabbed point value at quarter sensitivity
+/// (Nota ArrangementView.AutoEditor.cs:370-374).
+#[test]
+fn f1014_tempo_point_drag_moves_to_pointer_value_and_shift_fine_tunes() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["master"] = json!({"automation":[{"target":6,"points":[{"beat":2.0,"value":120.0}]}]});
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    let canvas = ui.canvas();
+    let center = position(&ui, canvas, 2.0, 120.0);
+    // Grab 5 px below the center (still inside the 7 px hit radius) and drag to 140 BPM.
+    let grab = center + vec2(0.0, 5.0);
+    let target = position(&ui, canvas, 2.0, 140.0);
+    ui.drag(grab, target, Modifiers::NONE);
+    let value = ui.tempo_points()[0]["value"].as_f64().unwrap();
+    assert!(
+        (value - 140.0).abs() < 0.2,
+        "expected pointer BPM 140.0, got {value}"
+    );
+
+    // Shift fine-drag from 140.0 BPM toward 100.0 BPM (grabbed 4 px above center):
+    // start the drag without Shift (Shift+press starts a range selection), then hold Shift
+    // during the drag for quarter sensitivity from the grabbed point value:
+    // 140 + (100 - 140) * 0.25 = 130.0 BPM.
+    // Wait past the double-click window before starting the second drag.
+    ui.time += 1.0;
+    let start = position(&ui, canvas, 2.0, value as f32);
+    let grab = start - vec2(0.0, 4.0);
+    let fine_target = position(&ui, canvas, 2.0, 100.0);
+    ui.frame(
+        vec![
+            Event::PointerMoved(grab),
+            pointer(grab, PointerButton::Primary, true, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+    );
+    ui.frame(vec![Event::PointerMoved(grab + vec2(0.0, 10.0))], Modifiers::NONE);
+    ui.frame(vec![Event::PointerMoved(fine_target)], Modifiers::SHIFT);
+    ui.frame(
+        vec![pointer(
+            fine_target,
+            PointerButton::Primary,
+            false,
+            Modifiers::SHIFT,
+        )],
+        Modifiers::SHIFT,
+    );
+    let fine = ui.tempo_points()[0]["value"].as_f64().unwrap();
+    let expected_fine = value + (100.0 - value) * 0.25;
+    assert!(
+        (fine - expected_fine).abs() < 0.2,
+        "expected fine BPM {expected_fine}, got {fine}"
+    );
+}
+
 mod automation;
 mod device_preview;
 mod hosted;

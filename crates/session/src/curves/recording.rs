@@ -52,6 +52,19 @@ fn change(command: &Command) -> Option<(AutomationTarget, f64)> {
             },
             value,
         ),
+        Command::RecordHostedParameter {
+            device,
+            plugin,
+            parameter,
+            value,
+        } => (
+            HostedDevice {
+                device,
+                plugin,
+                parameter,
+            },
+            value,
+        ),
         _ => return None,
     })
 }
@@ -177,6 +190,14 @@ enum CheckpointTarget {
     RhythmParameter {
         track: usize,
         parameter: usize,
+    },
+    HostedDevice {
+        /// None is the Master.
+        track: Option<usize>,
+        kind: DeviceKind,
+        index: usize,
+        plugin: crate::PluginId,
+        parameter: u32,
     },
 }
 
@@ -325,6 +346,29 @@ impl CheckpointTarget {
                         parameter: param,
                     }
                 }
+                AutomationTarget::HostedDevice {
+                    device,
+                    plugin,
+                    parameter,
+                } => {
+                    let (track, slot, _) = crate::hosted::automation_at(
+                        snapshot.document.manifest(),
+                        &snapshot.ids,
+                        device,
+                        plugin,
+                    )?;
+                    let (kind, index) = match slot {
+                        Some(index) => (DeviceKind::Audio, index),
+                        None => (DeviceKind::Instrument, 0),
+                    };
+                    Self::HostedDevice {
+                        track,
+                        kind,
+                        index,
+                        plugin,
+                        parameter,
+                    }
+                }
                 _ => return None,
             },
         })
@@ -414,6 +458,21 @@ impl CheckpointTarget {
             Self::RhythmParameter { track, parameter } => Command::EditRhythm {
                 track: session.track_id(track)?,
                 edit: device::rhythm::automation_edit(parameter, value as f32),
+            },
+            Self::HostedDevice {
+                track,
+                kind,
+                index,
+                plugin,
+                parameter,
+            } => Command::RecordHostedParameter {
+                device: match track {
+                    Some(track) => session.device_id_at_track_index(track, kind, index)?,
+                    None => session.master_audio_device_id(index)?,
+                },
+                plugin,
+                parameter,
+                value,
             },
         })
     }
@@ -527,7 +586,7 @@ impl Snapshot {
             .then(|| LaneAddress::read(&edit, target))
             .transpose()
             .ok()?;
-        saved_value(&edit, target, address.as_ref()).ok()
+        saved_value(&edit, command, target, address.as_ref()).ok()
     }
 
     fn recordable_parameter(&self, command: &Command) -> Option<(AutomationTarget, f64)> {
@@ -594,6 +653,13 @@ impl Snapshot {
             }
             _ => change(command)?,
         };
+        if let AutomationTarget::HostedDevice { device, plugin, .. } = target {
+            let (_, _, node) =
+                crate::hosted::automation_at(self.document.manifest(), &self.ids, device, plugin)?;
+            if node["bypassed"] == true || !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return None;
+            }
+        }
         if let AutomationTarget::Device { device, param } = target {
             let location = device::Location::resolve(&self.ids, device).ok()?;
             let node = location.node(self.document.manifest());
@@ -685,6 +751,7 @@ impl Snapshot {
 /// What a parameter is set to without its lane.
 fn saved_value(
     edit: &Candidate<'_>,
+    command: &Command,
     target: AutomationTarget,
     address: Option<&LaneAddress>,
 ) -> Result<f64, SessionError> {
@@ -718,6 +785,14 @@ fn saved_value(
         MasterDevice { index, param } => {
             device::parameter_before_recording(edit, device::Location::Master(index), param)?
         }
+        HostedDevice { .. } => match *command {
+            Command::RecordHostedParameter { value, .. } => value,
+            _ => {
+                return Err(SessionError::InvalidEdit(
+                    "unsupported automation recording target",
+                ));
+            }
+        },
         _ => {
             return Err(SessionError::InvalidEdit(
                 "unsupported automation recording target",
@@ -745,7 +820,7 @@ fn record(
         crate::edit::validate_position(beat)?;
         validate_point(Some(AutomationPoint { value, curve }), min, max)?;
     }
-    let before = saved_value(edit, target, address.as_ref())?;
+    let before = saved_value(edit, command, target, address.as_ref())?;
     let simplified = if let Some(address) = address {
         let owner = automation_owner(&edit.manifest, address.track);
         let index = address.matching(owner)?;

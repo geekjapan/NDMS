@@ -75,6 +75,7 @@ impl Command {
             | Self::SetMasterPan { pan: value }
             | Self::SetDeviceParameter { value, .. }
             | Self::SetRackDeviceParameter { value, .. }
+            | Self::RecordHostedParameter { value, .. }
             | Self::EditRack {
                 edit:
                     RackEdit::SetMacro {

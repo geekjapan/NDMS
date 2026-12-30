@@ -1596,6 +1596,13 @@ pub enum Command {
         plugin: crate::PluginId,
         bytes: Vec<u8>,
     },
+    #[serde(skip)]
+    RecordHostedParameter {
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
+        value: f64,
+    },
 }
 
 impl Command {

@@ -1208,6 +1208,24 @@ impl<'a> Candidate<'a> {
                 plugin,
                 bytes,
             } => crate::hosted::set_preview(self, *device, *plugin, bytes)?,
+            RecordHostedParameter {
+                device,
+                plugin,
+                value,
+                ..
+            } => {
+                if !value.is_finite() || !(0.0..=1.0).contains(value) {
+                    return Err(SessionError::InvalidEdit(
+                        "hosted parameter value out of range",
+                    ));
+                }
+                let (_, _, node) =
+                    crate::hosted::automation_at(&self.manifest, &self.ids, *device, *plugin)
+                        .ok_or(SessionError::InvalidEdit("hosted device identity changed"))?;
+                if node["bypassed"] == true {
+                    return Err(SessionError::InvalidEdit("hosted device is bypassed"));
+                }
+            }
             GenerateNoteVibrato {
                 clip,
                 notes,

@@ -951,3 +951,53 @@ fn f1028_pressing_a_rack_macro_keeps_the_value_it_caught() {
     // An unmoved press keeps the caught value without creating an undo step.
     assert!(!session(&app).can_undo());
 }
+
+#[test]
+fn f1028_escape_on_a_rack_bar_cancels_without_committing_on_release() {
+    use crate::devices_editor::tests::frame_with_events_at_height;
+    use egui::Event;
+
+    let ctx = test_context();
+    let (session, track, rack, ..) = graph_rack(DeviceKind::Audio, 5);
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let (output, _) = frame_with_events_at_height(&ctx, &mut editor, &session, track, vec![], 900.);
+    let at = axis_position(graph_axis(&output.shapes, "Macro level"), 0.75);
+    let (_, edits_press) = frame_with_events_at_height(
+        &ctx,
+        &mut editor,
+        &session,
+        track,
+        vec![Event::PointerMoved(at), pointer_button(at, true)],
+        900.,
+    );
+    assert!(edits_press.is_empty());
+    let escape = Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let (_, edits_escape) =
+        frame_with_events_at_height(&ctx, &mut editor, &session, track, vec![escape], 900.);
+    assert!(edits_escape.is_empty());
+    let (_, edits_release) = frame_with_events_at_height(
+        &ctx,
+        &mut editor,
+        &session,
+        track,
+        vec![pointer_button(at, false)],
+        900.,
+    );
+    assert!(
+        edits_release.is_empty(),
+        "releasing after Escape must not commit a click value: {edits_release:?}"
+    );
+}

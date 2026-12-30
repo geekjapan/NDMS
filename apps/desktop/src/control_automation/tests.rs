@@ -469,3 +469,77 @@ fn f1028_an_unmoved_press_records_the_value_it_holds() {
         assert!((value(&cards, beat) - 4.).abs() < 1e-5, "{beat}");
     }
 }
+
+/// Clicking a number field opens it for typing. An unrelated edit before it closes must not drop
+/// the pending manual takeover, while typing a new value still supersedes it.
+#[test]
+fn f1028_editing_elsewhere_while_a_number_is_open_keeps_its_takeover() {
+    let (_, track, saved, caught) = automated_cards()[1].clone();
+    let mut cards = Cards::new(track.clone());
+    let field = cards.automated()[1];
+    cards.time += 1.;
+    cards.app.playback.beat = 2.;
+    cards.button(field, true);
+    cards.button(field, false);
+    assert!(!cards.session().has_automation_overrides());
+    // An unrelated edit advances the session revision while the number field is still open.
+    let ctx = cards.ctx.clone();
+    let stamp = cards.session().stamp();
+    cards.app.dispatch(
+        Action::PanelCommands(stamp, vec![Command::SetTempo { bpm: 132.0 }]),
+        &ctx,
+    );
+    cards.app.playback.beat = 4.;
+    cards.time += 1.;
+    cards.button(pos2(1300., 8.), true);
+    cards.button(pos2(1300., 8.), false);
+    assert!(cards.session().has_automation_overrides());
+    assert!((cards.heard(saved).unwrap() - caught).abs() < 1e-5);
+
+    // And typing a new value still supersedes the pending caught takeover cleanly.
+    let mut cards = Cards::new(track);
+    let field = cards.automated()[1];
+    cards.time += 1.;
+    cards.app.playback.beat = 2.;
+    cards.button(field, true);
+    cards.button(field, false);
+    cards.frame(vec![Event::Text("-12".into())]);
+    cards.key(Key::Enter);
+    cards.frame(vec![]);
+    assert!(cards.session().has_automation_overrides());
+    assert_eq!(cards.heard(saved), Some(-12.));
+}
+
+/// Pressing an automated Instrument or MIDI effect control auditions its caught value while held
+/// (Nota EngineAutomationWrite.cpp:174-200).
+#[test]
+fn f1028_pressing_an_instrument_or_midi_control_auditions_its_caught_value() {
+    use ndms_engine::EffectTarget;
+    for (card, track, _, caught) in &automated_cards()[2..] {
+        let mut cards = Cards::new(track.clone());
+        let at = cards.automated()[0];
+        cards.time += 1.;
+        cards.app.playback.beat = 2.;
+        cards.button(at, true);
+        cards.app.playback.beat = 4.;
+        cards.frame(vec![]);
+        let expected_kind = if *card == "Velocity" {
+            EffectTarget::Midi { track: 0, slot: 0 }
+        } else {
+            EffectTarget::Instrument { track: 0 }
+        };
+        assert!(
+            cards
+                .touches
+                .iter()
+                .any(|&(target, _, value)| target == expected_kind
+                    && (f64::from(value) - caught).abs() < 1e-5),
+            "{card}: {:?}",
+            cards.touches
+        );
+        cards.key(Key::Escape);
+        assert!(cards.touches.is_empty(), "{card}");
+        cards.button(at, false);
+        assert!(!cards.session().has_automation_overrides(), "{card}");
+    }
+}

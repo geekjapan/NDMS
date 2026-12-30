@@ -68,6 +68,12 @@ impl ManualTarget {
                     },
             } => Some(Self::Parameter(rack, index)),
             Command::SetTempo { .. } => Some(Self::Tempo),
+            Command::RecordHostedParameter {
+                device,
+                plugin,
+                parameter,
+                ..
+            } => Some(Self::HostedParameter(device, plugin, parameter)),
             _ => None,
         }
     }

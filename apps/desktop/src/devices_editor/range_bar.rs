@@ -178,6 +178,7 @@ struct Drag {
     edge: usize,
     values: [f32; 2],
     moved: bool,
+    canceled: bool,
 }
 
 pub(super) struct BarResponse {
@@ -227,7 +228,21 @@ pub(super) fn bar(
     });
     let canceled = ui.input(|i| !i.focused || i.key_pressed(Key::Escape));
     let mut drag =
-        previous.filter(|d| !canceled && d.stamp == stamp && frame.saturating_sub(d.frame) <= 1);
+        previous.filter(|d| d.stamp == stamp && frame.saturating_sub(d.frame) <= 1);
+    if canceled {
+        if let Some(active) = &mut drag {
+            active.canceled = true;
+        } else if response.is_pointer_button_down_on() {
+            drag = Some(Drag {
+                stamp,
+                frame,
+                edge: 0,
+                values: original,
+                moved: false,
+                canceled: true,
+            });
+        }
+    }
     let choose = |raw: f32| {
         if point {
             0
@@ -238,6 +253,7 @@ pub(super) fn bar(
         }
     };
     if !canceled
+        && drag.is_none()
         && response.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
     {
@@ -247,6 +263,7 @@ pub(super) fn bar(
             edge: choose(at(axis, origin.x)),
             values: original,
             moved: false,
+            canceled: false,
         });
     }
     let update = |values: &mut [f32; 2], edge, raw: f32| {
@@ -265,20 +282,25 @@ pub(super) fn bar(
     let mut values = original;
     let mut committed = None;
     let mut released = None;
-    if let Some(mut drag) = drag
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        update(&mut drag.values, drag.edge, at(axis, pos.x));
-        values = drag.values;
-        if response.dragged_by(egui::PointerButton::Primary) {
-            drag.frame = frame;
-            // A long press on the saved value has not moved it.
-            drag.moved |= values != original;
-            released = drag.moved.then_some(false);
-            ui.data_mut(|data| data.insert_temp(key, drag));
-        } else if response.drag_stopped_by(egui::PointerButton::Primary) {
-            released = drag.moved.then_some(true);
-            committed = (values != original).then_some(values);
+    if let Some(mut drag) = drag {
+        if drag.canceled {
+            if response.is_pointer_button_down_on() || response.dragged_by(egui::PointerButton::Primary) {
+                drag.frame = frame;
+                ui.data_mut(|data| data.insert_temp(key, drag));
+            }
+        } else if let Some(pos) = response.interact_pointer_pos() {
+            update(&mut drag.values, drag.edge, at(axis, pos.x));
+            values = drag.values;
+            if response.dragged_by(egui::PointerButton::Primary) {
+                drag.frame = frame;
+                // A long press on the saved value has not moved it.
+                drag.moved |= values != original;
+                released = drag.moved.then_some(false);
+                ui.data_mut(|data| data.insert_temp(key, drag));
+            } else if response.drag_stopped_by(egui::PointerButton::Primary) {
+                released = drag.moved.then_some(true);
+                committed = (values != original).then_some(values);
+            }
         }
     } else if !canceled
         && response.clicked_by(egui::PointerButton::Primary)

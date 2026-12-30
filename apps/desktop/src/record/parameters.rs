@@ -630,10 +630,14 @@ impl Desktop {
             .parameter_recording
             .held
             .iter()
-            .filter(|(stamp, ..)| *stamp == session.stamp())
+            .filter(|(stamp, ..)| stamp.generation == session.stamp().generation)
             .filter_map(|(.., held)| match held {
-                Held::Value { touch, .. } => *touch,
-                Held::Hosted(_) => None,
+                Held::Value { command, touch, .. }
+                    if session.playing_lane(command).is_some() =>
+                {
+                    *touch
+                }
+                _ => None,
             })
             .collect();
         touches.extend(crate::devices_editor::take_effect_previews(ctx, session));
@@ -669,19 +673,42 @@ impl Desktop {
             let lane = session.playing_lane(command)?;
             ndms_engine::automation_value_at(lane, recorded.unwrap_or(self.playback.beat))
         };
+        let hosted_command = |focus: &crate::devices_editor::HostedFocus| {
+            Command::RecordHostedParameter {
+                device: focus.device,
+                plugin: focus.plugin,
+                parameter: focus.parameter,
+                value: focus.normalized,
+            }
+        };
         // An armed take writes the lane instead of leaving it.
         if recorded.is_some() {
-            if let Press::Value(mut command, _) = press
-                && let Some(value) =
-                    heard(&command).or_else(|| Some(session.saved_parameter(&command)? as f32))
-            {
-                set_value(&mut command, value);
-                self.parameter_recording.pressed = Some((stamp, *command));
+            match press {
+                Press::Value(mut command, _) => {
+                    if let Some(value) = heard(&command)
+                        .or_else(|| Some(session.saved_parameter(&command)? as f32))
+                    {
+                        set_value(&mut command, value);
+                        self.parameter_recording.pressed = Some((stamp, *command));
+                    }
+                }
+                Press::Hosted(focus) => {
+                    let mut command = hosted_command(&focus);
+                    if let Some(value) = heard(&command) {
+                        set_value(&mut command, value);
+                    }
+                    if session.recordable_parameter(&command).is_some() {
+                        self.parameter_recording.pressed = Some((stamp, command));
+                    }
+                }
             }
             return;
         }
         let held = match press {
-            Press::Hosted(focus) => Some(Held::Hosted(focus)),
+            Press::Hosted(focus) => session
+                .playing_lane(&hosted_command(&focus))
+                .is_some()
+                .then_some(Held::Hosted(focus)),
             Press::Value(mut command, target) => heard(&command).map(|heard| {
                 set_value(&mut command, heard);
                 let touch = target.map(|(target, index)| (target, index, heard));
@@ -713,7 +740,7 @@ impl Desktop {
                 continue;
             };
             if let Some((owner, moved)) = moved
-                && owner == *stamp
+                && owner.generation == stamp.generation
                 && let Some(touch) = touch
                 && (moved.0, moved.1) == (touch.0, touch.1)
             {
@@ -721,7 +748,7 @@ impl Desktop {
                 set_value(command, moved.2);
             }
             for (owner, touched, _) in &*touches {
-                if owner == stamp
+                if owner.generation == stamp.generation
                     && let Some(held) = target(command)
                     && let Some((target, value)) = workspace.session.recordable_parameter(touched)
                     && held == target
@@ -752,10 +779,25 @@ impl Desktop {
     /// A press that ended without an edit of its own leaves the value it caught.
     fn release_pressed_controls(&mut self, ctx: &Context) {
         self.parameter_recording.pressed = None;
-        let current = self.workspace.as_ref().map(|w| w.session.stamp());
-        self.parameter_recording
-            .held
-            .retain(|(stamp, ..)| Some(*stamp) == current);
+        let still_playing = |session: &ndms_session::ProjectSession, held: &Held| match held {
+            Held::Value { command, .. } => session.playing_lane(command).is_some(),
+            Held::Hosted(focus) => session
+                .playing_lane(&Command::RecordHostedParameter {
+                    device: focus.device,
+                    plugin: focus.plugin,
+                    parameter: focus.parameter,
+                    value: focus.normalized,
+                })
+                .is_some(),
+        };
+        if let Some(session) = self.workspace.as_ref().map(|w| &w.session) {
+            let generation = session.stamp().generation;
+            self.parameter_recording
+                .held
+                .retain(|(stamp, _, held)| stamp.generation == generation && still_playing(session, held));
+        } else {
+            self.parameter_recording.held.clear();
+        }
         // A click on a number opens it for typing, so that press ends with the entry.
         let typing = |id: Id| {
             ctx.memory(|memory| memory.has_focus(id))
@@ -768,6 +810,9 @@ impl Desktop {
         for (_, _, held) in ended {
             self.edit(ctx, |session| {
                 let stamp = session.stamp();
+                if !still_playing(session, &held) {
+                    return Ok(stamp);
+                }
                 match held {
                     Held::Value {
                         command, caught, ..
@@ -806,13 +851,17 @@ impl Desktop {
             .parameter_recording
             .held
             .iter()
-            .filter_map(|(owner, _, held)| match held {
-                Held::Value { caught, .. } => Some((*owner, &**caught)),
+            .filter(|(owner, ..)| owner.generation == stamp.generation)
+            .filter_map(|(_, _, held)| match held {
+                Held::Value { caught, .. } => Some(&**caught),
                 Held::Hosted(_) => None,
             })
-            .chain(mixer.iter().map(|(owner, command)| (*owner, command)))
-            .filter(|(owner, _)| *owner == stamp)
-            .map(|(_, command)| command)
+            .chain(
+                mixer
+                    .iter()
+                    .filter(|(owner, _)| *owner == stamp)
+                    .map(|(_, command)| command),
+            )
             .collect();
         session.catch_curves(commands, |command, lane| {
             let pressed = pressed
