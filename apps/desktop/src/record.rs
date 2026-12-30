@@ -3,6 +3,7 @@
 mod arming;
 pub(crate) mod automation_loop;
 mod capture;
+mod default_input;
 mod history;
 pub(crate) mod input_setup;
 pub(crate) mod live_midi;
@@ -37,7 +38,7 @@ use ndms_recording::{Recording, RecordingError};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
 use self::capture::{AudioSource, Capture, CaptureReport, Settings};
-use self::input_setup::{InputLayout, device_picker, devices, physical_label};
+use self::input_setup::{InputLayout, physical_label};
 use crate::playback::{AsioInput, GraphReadiness, Playback};
 use crate::settings::input_setup::InputSetup;
 use crate::settings::{Language, Preferences, Settings as AppSettings, Shortcut};
@@ -60,6 +61,7 @@ pub(crate) struct RecordingState {
     open: bool,
     devices: Option<Vec<AudioDeviceInfo>>,
     pending_input: Option<String>,
+    default_input: default_input::DefaultInput,
     settings: Settings,
     monitor: monitor::Monitoring,
     phase: Phase,
@@ -216,6 +218,7 @@ pub(crate) enum RecordingAction {
 
 impl RecordingState {
     pub(crate) fn sync_asio_input(&mut self, active: Option<AsioInput<'_>>) {
+        self.default_input.keep_running_driver(active);
         if self.settings.audio_device.as_deref().is_some_and(|id| {
             id.starts_with("asio:") && active.is_none_or(|active| active.config.device_id != id)
         }) {
@@ -240,6 +243,14 @@ impl RecordingState {
             recovery_root: root.map(|root| root.join(crate::settings::storage::RECORDINGS)),
             ..Self::default()
         }
+    }
+
+    /// An armed gamepad input starts a MIDI take without a hardware port.
+    #[cfg(test)]
+    pub(crate) fn with_test_gamepad(root: &Path) -> Self {
+        let mut state = Self::with_recovery_root(Some(root));
+        state.settings.gamepad = true;
+        state
     }
 
     pub(crate) fn reveal(&mut self) {
@@ -292,13 +303,12 @@ impl RecordingState {
 
     fn input_settings(&self, preferences: &Preferences) -> Settings {
         Settings {
+            audio_device: self.audio_device().map(str::to_owned),
             input_port: self.monitor.port(),
             // Headless recording tests can feed synthetic notes without a platform gamepad driver.
             gamepad: preferences.gamepad_input_enabled() || (cfg!(test) && self.settings.gamepad),
             disabled_inputs: self
-                .settings
-                .audio_device
-                .as_deref()
+                .audio_device()
                 .and_then(|device| preferences.audio_input_setups.get(InputSetup::key(device)))
                 .map(|setup| setup.disabled.clone())
                 .unwrap_or_default(),
@@ -643,7 +653,7 @@ impl RecordingState {
         };
         let row = &tracks[index];
         if row["type"] != 1
-            && self.settings.audio_device.is_none()
+            && !self.may_have_input()
             && (row["recordInput"].is_null() || row["recordInput"] == 0)
         {
             return RecordTarget::Automation;
@@ -673,6 +683,7 @@ impl Desktop {
     }
 
     pub(crate) fn recording_action(&mut self, action: RecordingAction, ctx: &Context) {
+        self.find_default_input_for(&action);
         let action = match action {
             RecordingAction::Toggle => {
                 if self.tempo_recording.transport_armed {
@@ -892,6 +903,10 @@ impl Desktop {
             self.scripts.pause_listeners(&workspace.session);
         }
         let receive = if hardware {
+            if self.recording.default_input_unknown() {
+                self.recording
+                    .find_default_input(self.playback.asio_input());
+            }
             self.request_recording_permission(ctx)?
         } else if self.playback.listener_restore_pending() {
             // No input permission is required. Wait only for the original playback clock.
@@ -1733,7 +1748,7 @@ impl RecordingState {
                 loc("Allow physical inputs and one internal bus in the same take, with more than one destination. By default, the first armed audio track chooses the input mode."),
             );
         let available = self.input_layout(asio, preferences);
-        let has_input_device = available.is_some();
+        let has_input_device = available.is_some() || self.default_input_unknown();
 
         let manifest = workspace.session.document().manifest();
         let selection = capture::AudioSelection::arrangement(
@@ -1887,7 +1902,7 @@ impl RecordingState {
                 "Arm an audio or MIDI track."
             })
         } else if physical_armed && !has_input_device {
-            Some("Select an audio input device.")
+            Some("No audio input was found. Connect one or select it in Recording.")
         } else if midi_armed
             && !cfg!(any(
                 target_os = "macos",
@@ -1936,26 +1951,18 @@ impl RecordingState {
         settings: &AppSettings,
         actions: &mut Vec<Action>,
     ) {
-        let inventory = self.devices.as_deref();
+        let listed = self.devices.is_some();
         let preferences = &settings.current;
         let language = preferences.ui_language();
         let tr = |label| language.text(label);
-        if inventory.is_none() {
+        if !listed {
             ui.label(secondary(loc(
                 "Refresh devices to list system inputs and MIDI sources.",
             )));
         }
         ui.horizontal_wrapped(|ui| {
-            let mut devices = devices(inventory, asio);
-            device_picker(
-                ui,
-                devices.clone(),
-                &mut self.settings.audio_device,
-                language,
-            );
-            if let Some(device) =
-                devices.find(|device| Some(device.id) == self.settings.audio_device.as_deref())
-            {
+            self.show_device_picker(ui, asio, language);
+            if let Some(device) = self.selected_device(asio) {
                 let layout = device.layout;
                 if layout.active.is_some() {
                     let channels = (0..layout.channels)

@@ -2168,6 +2168,15 @@ fn mixer_telemetry_requires_publication_and_monitor_has_its_own_gate() {
         )
         .unwrap();
     let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Renamed input".into(),
+            }],
+        )
+        .unwrap();
     let stamp = session.stamp();
     let meter = MeterLevels {
         peak_l: 0.25,
@@ -2261,10 +2270,14 @@ fn mixer_telemetry_requires_publication_and_monitor_has_its_own_gate() {
             client.tool("get_master_meter", json!({}), None)["result"]["isError"],
             false
         );
+        // Monitoring is not an undo step (EngineRecordingInputs.cpp:231). Undo takes back
+        // the new name and leaves the monitor on.
         assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        let song = result(&client.tool("get_overview", json!({}), None));
+        assert_eq!(song["tracks"][0]["name"], "Synthetic input", "{song}");
         assert_eq!(
             result(&client.tool("get_track_monitor", json!({"trackId":track}), None)),
-            false
+            true
         );
     });
     server.enable_monitor_control(false);
@@ -2604,6 +2617,117 @@ fn rack_authoring_commits_macros_and_mixer_fields_atomically() {
             1
         );
     });
+}
+
+/// EffectRackTools.cs:34-135 and EngineRackControls.cpp:256-284 change nothing then.
+#[test]
+fn f2256_effect_rack_tools_answer_without_a_rack_chain_or_mapping() {
+    let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Audio);
+    rack.chains = vec![Default::default()];
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"name":"Rack","devices":[
+        {"builtinKind":5,"state":state}, {"builtinKind":0}]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let before = session.stamp();
+    let id = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, device: i32, extra: Value| {
+            let mut args = json!({"trackId":id,"deviceIndex":device});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            result(&client.tool(name, args, None))
+        };
+        // No device, and a device that is no rack.
+        for device in [99, 1, -2] {
+            assert_eq!(
+                call("get_effect_rack", device, json!({})),
+                json!({"mode":0,"modeName":"parallel","dryWet":1.0,"volume":1.0,"chainSelect":0.0,"chains":[]})
+            );
+            let macros = call("get_effect_rack_macros", device, json!({}));
+            assert_eq!(macros.as_array().unwrap().len(), 8);
+            assert_eq!(
+                macros[7],
+                json!({"index":7,"name":"","value":0.0,"curve":"none","targets":0})
+            );
+            assert_eq!(
+                call("list_effect_rack_mappings", device, json!({})),
+                json!([])
+            );
+            for (name, args, expected) in [
+                ("set_effect_rack_mode", json!({"mode":2}), Value::Null),
+                ("set_effect_rack_drywet", json!({"value":0.5}), Value::Null),
+                ("set_effect_rack_volume", json!({"value":0.5}), Value::Null),
+                (
+                    "set_effect_rack_chain_select",
+                    json!({"value":0.5}),
+                    Value::Null,
+                ),
+                (
+                    "set_effect_rack_macro",
+                    json!({"macro":0,"value":0.5}),
+                    Value::Null,
+                ),
+                ("add_effect_rack_chain", json!({}), json!(-1)),
+                ("duplicate_effect_rack_chain", json!({"chain":0}), json!(-1)),
+                ("remove_effect_rack_chain", json!({"chain":0}), json!(false)),
+                (
+                    "remove_effect_rack_mapping",
+                    json!({"index":0}),
+                    json!(false),
+                ),
+            ] {
+                assert_eq!(call(name, device, args), expected, "{name} at {device}");
+            }
+        }
+        for index in [99, -1] {
+            for (name, args, expected) in [
+                (
+                    "set_effect_rack_chain_mix",
+                    json!({"chain":index,"field":"pan","value":0.5}),
+                    Value::Null,
+                ),
+                (
+                    "set_effect_rack_chain_instrument",
+                    json!({"chain":index,"instrumentKind":0}),
+                    json!(false),
+                ),
+                (
+                    "set_effect_rack_macro",
+                    json!({"macro":index,"value":0.5}),
+                    Value::Null,
+                ),
+                (
+                    "add_effect_rack_mapping",
+                    json!({"macro":0,"chain":index,"targetDevice":0,"paramIndex":0}),
+                    json!(-1),
+                ),
+                (
+                    "duplicate_effect_rack_chain",
+                    json!({"chain":index}),
+                    json!(-1),
+                ),
+                (
+                    "remove_effect_rack_chain",
+                    json!({"chain":index}),
+                    json!(false),
+                ),
+                (
+                    "remove_effect_rack_mapping",
+                    json!({"index":index}),
+                    json!(false),
+                ),
+            ] {
+                assert_eq!(call(name, 0, args), expected, "{name} {index}");
+            }
+        }
+        assert_eq!(result(&client.tool("undo", json!({}), None)), false);
+    });
+    assert_eq!(session.stamp(), before);
 }
 
 #[test]
@@ -4919,9 +5043,32 @@ fn track_send_clamps_at_the_mcp_boundary_and_keeps_track_history() {
             );
             assert_eq!(read(), expected);
         }
+        // A live level is not an undo step (TrackTools.cs:77-78), so Undo takes back the bus.
+        let tracks = || {
+            call("get_overview", json!({}))["tracks"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        let with_bus = tracks();
         assert_eq!(call("undo", json!({})), true);
-        assert_eq!(read(), 0.);
+        assert_eq!(tracks(), with_bus - 1);
+        for (name, args) in [
+            ("set_track_mute", json!({"trackId":track,"mute":true})),
+            ("set_track_solo", json!({"trackId":track,"solo":true})),
+            ("set_track_solo", json!({"trackId":track,"solo":false})),
+            ("set_track_mute", json!({"trackId":track,"mute":false})),
+            ("set_metronome", json!({"enabled":true})),
+            (
+                "set_loop",
+                json!({"enabled":true,"startBeat":4.0,"endBeat":8.0}),
+            ),
+            ("set_launch_quant", json!({"beats":1.0})),
+        ] {
+            assert_eq!(call(name, args), Value::Null, "{name}");
+        }
         assert_eq!(call("redo", json!({})), true);
+        assert_eq!((tracks(), read()), (with_bus, json!(0.25)));
         for invalid in [
             json!({"returnBus":7,"level":0.5}),
             json!({"returnBus":0,"level":"1"}),

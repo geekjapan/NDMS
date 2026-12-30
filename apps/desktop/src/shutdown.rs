@@ -53,6 +53,7 @@ impl Failures {
         }
         let entry = format!("{} {name}: {reason}", chrono::Utc::now().to_rfc3339());
         eprintln!("NDMS shutdown: {entry}");
+        crate::daily_log::error(format_args!("Shutdown · {name}: {reason}"));
         if let Some(root) = &self.root
             && let Err(error) = Self::append(root, &mut self.file, &entry)
         {
@@ -62,11 +63,10 @@ impl Failures {
 
     fn append(root: &Path, file: &mut Option<File>, entry: &str) -> io::Result<()> {
         if file.is_none() {
-            let logs = crate::activity_log::folder(root)?;
             let log = tempfile::Builder::new()
                 .prefix("shutdown-")
                 .suffix(".log")
-                .tempfile_in(logs)?;
+                .tempfile_in(crate::daily_log::folder(root)?)?;
             *file = Some(log.keep()?.0);
         }
         let log = file.as_mut().expect("opened log");

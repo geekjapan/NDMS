@@ -618,16 +618,11 @@ pub(super) fn waveform(
     let played_start = window.played_start();
     let length = window.end - window.start;
     let material = audio_tools::Material::new(target, length, retained);
-    let frame = audio_view::AdsrFrame {
-        rect: Rect::from_min_max(
-            pos2(
-                screen_x(played_start) + 5.0,
-                rect.top() + super::WAVE_TOP + 5.0,
-            ),
-            pos2(screen_x(played_start + length) - 5.0, rect.bottom() - 5.0),
-        ),
-        length: material.shape_length,
-    };
+    let frame = super::played_frame(
+        rect,
+        [screen_x(played_start), screen_x(played_start + length)],
+        material.shape_length,
+    );
     let edit = edit_waveform_adsr(
         &response,
         adsr_drag,
@@ -654,13 +649,9 @@ pub(super) fn waveform(
         nearest(&mapping.markers, px).filter(|i| (1..mapping.markers.len() - 1).contains(i))
     };
     let song_at = |at| material.song_beat(at - played_start);
-    let envelope_rect = Rect::from_min_max(
-        pos2(screen_x(played_start), frame.rect.top()),
-        pos2(screen_x(played_start + length), frame.rect.bottom()),
-    );
     let edit_frame = audio_tools::Frame {
-        rect: envelope_rect,
-        visible: envelope_rect,
+        rect: frame.rect,
+        visible: frame.rect,
         grid_start: 0.0,
         material,
         grid,
@@ -1488,7 +1479,7 @@ mod tests {
         let (_, waveform) = named(&nodes, "Warp waveform");
         let start = pos2(
             center(&waveform).x,
-            waveform.bounds().unwrap().y0 as f32 + crate::editor::WAVE_TOP + 5.0,
+            waveform.bounds().unwrap().y0 as f32 + crate::editor::WAVE_TOP + 6.0,
         );
         let destination = start + vec2(40.0, -10.0);
         assert!(

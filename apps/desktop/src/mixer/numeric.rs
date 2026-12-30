@@ -115,7 +115,7 @@ fn parse_note(text: &str) -> Option<f64> {
 }
 
 /// NotaNum.cs 80-81.
-pub(crate) fn time_text(seconds: f64) -> String {
+fn time_text(seconds: f64) -> String {
     if seconds < 0.9995 {
         format!("{:.0} ms", seconds * 1000.0)
     } else {

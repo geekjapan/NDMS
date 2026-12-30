@@ -713,10 +713,30 @@ impl Playback {
         &self,
         session: &ProjectSession,
     ) -> impl Iterator<Item = ((u64, DeviceId, PluginId), Option<ApprovedBinary>)> {
-        self.hosted_permissions.iter().filter_map(|consent| {
-            let HostedOwner::Track { device, .. } = consent.owner else {
-                return None;
-            };
+        self.hosted_approvals(session, |owner| match owner {
+            HostedOwner::Track { device, .. } => Some(device),
+            HostedOwner::Master(_) | HostedOwner::Rack { .. } => None,
+        })
+    }
+
+    /// Approved plug-ins outside racks, on tracks and on Master.
+    pub(crate) fn insert_hosted_approvals(
+        &self,
+        session: &ProjectSession,
+    ) -> impl Iterator<Item = ((u64, DeviceId, PluginId), Option<ApprovedBinary>)> {
+        self.hosted_approvals(session, |owner| match owner {
+            HostedOwner::Track { device, .. } | HostedOwner::Master(device) => Some(device),
+            HostedOwner::Rack { .. } => None,
+        })
+    }
+
+    fn hosted_approvals(
+        &self,
+        session: &ProjectSession,
+        device: impl Fn(HostedOwner) -> Option<DeviceId>,
+    ) -> impl Iterator<Item = ((u64, DeviceId, PluginId), Option<ApprovedBinary>)> {
+        self.hosted_permissions.iter().filter_map(move |consent| {
+            let device = device(consent.owner)?;
             resolve_consent(session, consent)?;
             Some((
                 (consent.generation, device, consent.id),

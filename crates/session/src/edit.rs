@@ -986,6 +986,7 @@ impl<'a> Candidate<'a> {
             | ReplaceBuiltinInstrument { .. }
             | InsertDevice { .. }
             | AppendMasterBuiltinEffect { .. }
+            | PlaceMasterEffect { .. }
             | MoveDevice { .. }
             | MoveMasterDeviceCard { .. }
             | MoveDeviceToTrack { .. }
@@ -1207,6 +1208,10 @@ impl<'a> Candidate<'a> {
             } => {
                 if existing.is_none() {
                     match index {
+                        Some(index) if *track == TrackId::MASTER => {
+                            crate::hosted::append_master(self, *plugin_id, plugin_name)?;
+                            crate::device::apply(self, &PlaceMasterEffect { index: *index })?;
+                        }
                         Some(index) => crate::hosted::insert(
                             self,
                             *track,
@@ -1239,6 +1244,11 @@ impl<'a> Candidate<'a> {
             } => {
                 crate::hosted::set_state(self, *device, Some(expected_state.as_deref()), bytes)?;
             }
+            RecordHostedParameter { .. } => {
+                return Err(SessionError::InvalidEdit(
+                    "a recorded plug-in move needs an automation lane",
+                ));
+            }
             SetHostedPluginPreview {
                 device,
                 plugin,
@@ -1265,6 +1275,22 @@ impl<'a> Candidate<'a> {
                     fade: *fade_ms / 1000.0,
                 },
                 *replace_bend,
+            )?,
+            GenerateNoteVibratoController {
+                clip,
+                notes,
+                controller,
+                depth_percent,
+                delay_ms,
+                fade_ms,
+            } => pitch_expression::generate_controller(
+                self,
+                *clip,
+                notes,
+                *controller,
+                *depth_percent,
+                *delay_ms / 1000.0,
+                *fade_ms / 1000.0,
             )?,
             StoreNoteLilt { clip, takes } => lilt::store(self, *clip, takes)?,
             SetNoteLiltBypass {
@@ -1462,6 +1488,7 @@ impl<'a> Candidate<'a> {
                     | PasteNotes { .. }
                     | ReplaceClipControllerCurve { .. }
                     | GenerateNoteVibrato { .. }
+                    | GenerateNoteVibratoController { .. }
                     | StoreNoteLilt { .. }
                     | SetNoteLiltBypass { .. }
                     | RemoveNoteLilt { .. }

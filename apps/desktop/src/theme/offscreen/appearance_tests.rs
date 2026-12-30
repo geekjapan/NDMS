@@ -250,7 +250,7 @@ fn mcp_mixer_preview_fits_every_strip_and_label_and_wears_the_theme() {
 }
 
 #[test]
-fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels() {
+fn settings_wears_new_and_classic_across_desktop_viewports_and_keeps_the_choice() {
     let ctx = Context::default();
     theme::install_offscreen(&ctx, false);
     ctx.enable_accesskit();
@@ -385,12 +385,13 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
     frame(&mut app, vec![widget(&current, "Classic", Action::Click)]);
     let classic = frame(&mut app, vec![]);
     assert!(app.settings.preview().classic);
-    assert!(!app.settings.current.classic);
+    // Kept as it is made (PreferencesWindow.cs:1161-1170).
+    assert!(app.settings.current.classic);
     expect_viewports(&classic, true, true);
 
-    let focus = widget(&classic, "Current", Action::Focus);
+    let focus = widget(&classic, "New", Action::Focus);
     let focused = frame(&mut app, vec![focus]);
-    let (current_id, current) = node(&focused, "Current");
+    let (current_id, current) = node(&focused, "New");
     assert_eq!(current.toggled(), Some(Toggled::False));
     assert_eq!(node(&focused, "Classic").1.toggled(), Some(Toggled::True));
     assert_eq!(
@@ -417,28 +418,28 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
             "{label}"
         );
     };
-    control_paint("Current", selection, accent);
+    control_paint("New", selection, accent);
     control_paint("Classic", selection, Color32::from_rgb(0x45, 0x48, 0x4E));
 
-    frame(&mut app, vec![widget(&focused, "Current", Action::Click)]);
+    frame(&mut app, vec![widget(&focused, "New", Action::Click)]);
     let current = frame(&mut app, vec![]);
     assert!(!app.settings.preview().classic);
     expect_viewports(&current, false, true);
     frame(&mut app, vec![widget(&current, "Classic", Action::Click)]);
     let classic = frame(&mut app, vec![]);
     frame(&mut app, vec![widget(&classic, "Cancel", Action::Click)]);
-    let restored = frame(&mut app, vec![]);
+    let kept = frame(&mut app, vec![]);
     assert!(!app.settings.is_open());
-    assert!(!app.settings.preview().classic);
+    assert!(app.settings.preview().classic);
     assert_eq!(
         ctx.style().visuals.panel_fill,
         Color32::from_rgb(0x1E, 0x1F, 0x22)
     );
-    expect_viewports(&restored, false, false);
+    expect_viewports(&kept, true, false);
 }
 
 #[test]
-fn built_in_appearance_paints_arrangement_and_cancels_or_reloads_preferences() {
+fn built_in_appearance_paints_arrangement_and_keeps_or_reloads_preferences() {
     use eframe::egui::{TextStyle, Theme};
 
     use crate::settings::Preferences;
@@ -492,6 +493,7 @@ fn built_in_appearance_paints_arrangement_and_cancels_or_reloads_preferences() {
     let ember_panel = color(0xEA, 0xE5, 0xD7);
     let ember_track = color(0x32, 0x81, 0x40);
 
+    let initial = app.settings.current.clone();
     app.settings.open();
     let page = frame(&mut app, None, Theme::Light);
     let page = pick(&mut app, &page, "Ember Paper", Theme::Light);
@@ -505,13 +507,24 @@ fn built_in_appearance_paints_arrangement_and_cancels_or_reloads_preferences() {
     assert_eq!(ctx.zoom_factor(), 1.25);
     let page = pick(&mut app, &page, "Larger", Theme::Light);
     assert_eq!(ctx.style().text_styles[&TextStyle::Body].size, 14.0);
+    // Each choice is kept as it is made (PreferencesWindow.cs:1008-1298).
     let page = pick(&mut app, &page, "Cancel", Theme::Light);
-    assert_eq!(ctx.theme(), Theme::Dark);
-    assert_eq!(ctx.zoom_factor(), 1.0);
-    assert_eq!(ctx.style().text_styles[&TextStyle::Body].size, 13.0);
-    assert_eq!(ctx.style().visuals.window_fill, color(0x26, 0x28, 0x2C));
-    assert!(!contains_fill(&page, ember_track));
+    assert_eq!(ctx.theme(), Theme::Light);
+    assert_eq!(ctx.zoom_factor(), 1.25);
+    assert_eq!(ctx.style().text_styles[&TextStyle::Body].size, 14.0);
+    assert_eq!(ctx.style().visuals.window_fill, ember_panel);
+    assert!(contains_fill(&page, ember_track));
+    let mut storage = Storage::default();
+    eframe::set_value(&mut storage, "preferences", &app.settings.current);
+    let reloaded = Preferences::load(Some(&storage));
+    assert_eq!(reloaded.appearance, app.settings.current.appearance);
 
+    app.settings.current = initial;
+    theme::apply_appearance(
+        &ctx,
+        app.settings.current.classic,
+        app.settings.current.appearance,
+    );
     app.settings.open();
     let page = frame(&mut app, None, Theme::Dark);
     let page = pick(&mut app, &page, "Follow system", Theme::Dark);

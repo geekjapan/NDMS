@@ -12,7 +12,7 @@ use ndms_transport::TempoMap;
 use rayon_core::ThreadPool;
 use serde_json::json;
 
-use crate::audio::AudioChild;
+use crate::audio::{AudioChild, Compensation};
 use crate::midi::prepare_chain;
 use crate::preview::{Level, Write};
 use crate::{
@@ -75,6 +75,10 @@ struct Branch {
     pan: Level,
     pad: Option<Pad>,
     part: Option<Part>,
+    /// Waits for the slowest worker of the other chains. See [`RackHosts::align_workers`].
+    delay: Compensation,
+    /// The same for the tap before the inserts.
+    tap_delay: Compensation,
 }
 
 #[derive(Clone, Copy)]
@@ -106,7 +110,7 @@ fn macro_target(
             Source::Hosted(host) => {
                 let parameter = parameter as u32;
                 host.bind_macro_parameter(parameter).then_some(())?;
-                host.set_macro_parameter(parameter, mapping.value(initial));
+                host.start_macro_parameter(parameter, mapping.value(initial));
                 Some(MacroTarget::Hosted(chain, parameter))
             }
             Source::Instrument(_) => Some(MacroTarget::Leaf(chain, parameter as usize)),
@@ -135,7 +139,7 @@ fn macro_target(
             let effect = branch.effects.get_mut(slot)?;
             if let AudioChild::Hosted(host) = effect {
                 host.bind_macro_parameter(parameter).then_some(())?;
-                host.set_macro_parameter(parameter, mapping.value(initial));
+                host.start_macro_parameter(parameter, mapping.value(initial));
             } else if let AudioChild::Custom(custom) = effect {
                 custom.set_parameter(parameter, mapping.value(initial));
             } else if !effect.supports_parameter(parameter) {
@@ -195,6 +199,8 @@ pub struct InstrumentRack {
     loading_pad_groups: [u128; 128],
     volume: Level,
     macros: [Option<Vec<(MacroMapping, MacroTarget)>>; 8],
+    /// Macros with a saved link, also while the linked plug-in still loads.
+    linked: [bool; 8],
     knobs: [Level; 8],
     rate: f64,
     track: usize,
@@ -674,6 +680,7 @@ impl InstrumentRack {
         let mut tail = 0;
         let mut latent = 0;
         let mut reported = 0;
+        let mut workers = Vec::with_capacity(state.chains.len());
         for (index, chain) in state.chains.iter().enumerate() {
             if ![chain.gain, chain.pan, chain.decay]
                 .into_iter()
@@ -785,17 +792,23 @@ impl InstrumentRack {
             let insert_tail = effects
                 .iter()
                 .fold(source_tail, |sum, effect| sum.saturating_add(effect.tail()));
-            latent = latent.max(effects.iter().fold(source_latency, |latency, effect| {
+            let chain_latency = effects.iter().fold(source_latency, |latency, effect| {
                 latency.saturating_add(effect.latency())
-            }));
+            });
+            latent = latent.max(chain_latency);
             let source_reported = match &source {
                 Some(Source::Drum(nested)) => nested.reported_latency(),
                 Some(Source::Hosted(host)) => source_latency - host.pipeline_frames(),
                 _ => source_latency,
             };
-            reported = reported.max(effects.iter().fold(source_reported, |latency, effect| {
+            let chain_reported = effects.iter().fold(source_reported, |latency, effect| {
                 latency.saturating_add(effect.reported_latency())
-            }));
+            });
+            reported = reported.max(chain_reported);
+            workers.push([
+                chain_latency.saturating_sub(chain_reported),
+                source_latency.saturating_sub(source_reported),
+            ]);
             tail = tail.max(insert_tail);
             let tails = vec![EffectTail::Idle; effects.len()];
             branches.push(Branch {
@@ -814,7 +827,17 @@ impl InstrumentRack {
                 pan: Level::new(pan),
                 pad,
                 part: None,
+                delay: Compensation::default(),
+                tap_delay: Compensation::default(),
             });
+        }
+        if hosts.align_workers {
+            let slowest = workers.iter().map(|[chain, _]| *chain).max().unwrap_or(0);
+            for (branch, [chain, source]) in branches.iter_mut().zip(workers) {
+                branch.delay = Compensation::new(slowest - chain);
+                branch.tap_delay = Compensation::new(slowest - source);
+            }
+            latent = reported.saturating_add(slowest);
         }
         let routing_capacity = EVENT_CAPACITY
             + if branches.iter().any(|branch| {
@@ -843,6 +866,9 @@ impl InstrumentRack {
             loading_pad_groups,
             volume: Level::new(state.volume.clamp(0.0, 4.0)),
             macros,
+            linked: std::array::from_fn(|index| {
+                (state.mappings.iter()).any(|mapping| mapping.macro_index == index as i32)
+            }),
             knobs: state.macro_values.map(Level::new),
             rate: sample_rate,
             track: rack_location.map_or(0, |(track, _)| track),
@@ -897,6 +923,8 @@ impl InstrumentRack {
             if let Some(pad) = &mut branch.pad {
                 pad.gain = 0.0;
             }
+            branch.delay.invalidate();
+            branch.tap_delay.invalidate();
             if let Some(midi) = &mut branch.midi {
                 branch.routed_pitches = 0;
                 midi.reset();
@@ -1660,7 +1688,9 @@ impl Branch {
             readback.output(index, ChainDevice::Instrument, scratch);
         }
         if let Some(part) = &mut self.part {
-            part.pre[..scratch.len()].copy_from_slice(scratch);
+            let pre = &mut part.pre[..scratch.len()];
+            pre.copy_from_slice(scratch);
+            self.tap_delay.process(pre);
         }
         if !self.processes_inserts() {
             return;
@@ -1689,6 +1719,7 @@ impl Branch {
         if let Some(pad) = &mut self.pad {
             apply_decay(pad, events, scratch);
         }
+        self.delay.process(scratch);
         if let Some(part) = &mut self.part {
             for (out, input) in part.post.iter_mut().zip(scratch.iter()) {
                 *out = [input[0] * self.gains[0], input[1] * self.gains[1]];

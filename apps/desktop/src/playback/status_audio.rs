@@ -63,6 +63,7 @@ impl DropoutCounter {
             return false;
         }
         self.reported = total;
+        crate::daily_log::warn(format_args!("Audio dropout #{total}"));
         let _ = writeln!(
             std::io::stderr(),
             "[xrun] audio dropout #{total} at {:?}",

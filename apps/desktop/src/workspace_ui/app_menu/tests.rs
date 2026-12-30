@@ -410,10 +410,13 @@ fn f1946_collapsed_and_full_menus_run_mixer_and_transport_and_reflect_the_state(
             Some(egui::accesskit::Toggled::True)
         );
         ui.press(Key::Escape);
+        // The click is no step to undo (EngineTransport.cpp:203-208).
+        assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
         ui.app.dispatch(Action::Undo, &ui.ctx);
-        assert!(!manifest(&ui.app));
-        ui.app.dispatch(Action::Redo, &ui.ctx);
         assert!(manifest(&ui.app));
+        let transport = submenu(&mut ui, "Transport");
+        ui.click(&transport, &click);
+        assert!(!manifest(&ui.app));
     }
 }
 

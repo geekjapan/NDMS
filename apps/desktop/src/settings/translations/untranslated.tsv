@@ -480,7 +480,6 @@ open	One channel per note (2–16)
 open	Only checked ports share a name and ID with MCP. Reconnects require sharing again.
 open	Only shared presets, plug-ins, downloads, fonts and model status. No installation or state access.
 open	Only the result IDs and count are sent to the local MCP client.
-open	Open MPE & CC to edit this loop’s source controllers.
 open	Open a project to preview an edit.
 open	Open a script
 open	Open clip editor in a separate window
@@ -990,6 +989,7 @@ raw	Approval applies to this exact compiled program for this device in the open 
 raw	Approval remembered on this computer
 raw	Approval saves this draft and switches during playback with a 10 ms crossfade.
 raw	Approval saves this draft and switches during playback. Held voices fade out over 10 ms. New notes use the approved draft.
+raw	Approval saves this draft and switches during playback. Notes of the old version end. New notes use the approved draft.
 raw	Approve and apply
 raw	Approve and remember on this computer
 raw	Approve and scan
@@ -1089,7 +1089,7 @@ raw	Choose a preset to replace this sound.
 raw	Choose a target track, or offer tools to create one.
 raw	Choose an empty instrument track first.
 raw	Choose controller profile files
-raw	Choose or drop audio here. Uses the first 10 minutes as mono, up to 128 MiB per instrument.
+raw	Choose or drop audio here. Uses the first 10 minutes as mono.
 raw	Choose project clip
 raw	Choose project sample
 raw	Choose samples, an SF2, or an SFZ together with its samples.
@@ -1198,7 +1198,6 @@ raw	Delete point at beat {beat:.3}
 raw	Delete with content
 raw	Deletes the source track “{}”.
 raw	Delta · input minus output
-raw	Depth (cents)
 raw	Depth {:.0}% · Floor {floor} dB
 raw	Depth ×  ·  {} {:.2}…{:.2}
 raw	Description
@@ -1230,7 +1229,6 @@ raw	Double-click to add a note. Drag either edge to resize.
 raw	Download {name}{requirements} ({size:.2} MB)?
 raw	Download {}…
 raw	Draft validated. Review and apply it now, or save without approval.
-raw	Draft validated. Save it to the project, then review it for playback.
 raw	Drag X/Y, hold for Z. Double-click or Home to center.
 raw	Drag a handle to move it. Double-click to reset a handle or add or remove a marker. Middle-drag to zoom and pan. Scroll to zoom, Shift-scroll to pan.
 raw	Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.
@@ -1518,7 +1516,7 @@ raw	Load files…
 raw	Load parameters to see the count and latency.
 raw	Load plug-in parameters
 raw	Load plug-in parameters first or wait for the current edit to finish.
-raw	Load plug-in parameters to use MIDI Learn mappings for this device.
+raw	Load plug-in parameters to learn MIDI controls. Learned controls also work while the plug-in plays without its editor.
 raw	Load preset
 raw	Load {name}
 raw	Loading plug-in…
@@ -1583,7 +1581,6 @@ raw	Master bias %
 raw	Master offsets
 raw	Master tone %
 raw	Master width %
-raw	Master · Audio Effects
 raw	Match
 raw	Match input · Target {target:.1} {unit}
 raw	Matrix
@@ -1652,7 +1649,6 @@ raw	New subfolder
 raw	Next page
 raw	Next {next}
 raw	No approved effect plug-ins available.
-raw	No audio effects
 raw	No available controls.
 raw	No built-in parameters
 raw	No cables · normalled connections are active
@@ -2032,9 +2028,10 @@ raw	SHA-256
 raw	SHA-256  {}
 raw	SHA-256 {}
 raw	Sample PCM unavailable. Check the bound WAV files.
-raw	Sample PCM · {:.2} / {} MiB
+raw	Sample PCM · {:.2} MiB
 raw	Sample is too short for range editing
 raw	Sample region
+raw	Sample slot {} is silent. Its WAV is missing or damaged.
 raw	Sample slots
 raw	Sample {} will be cleared.
 raw	Sample {}: {}
@@ -2066,7 +2063,6 @@ raw	Sections
 raw	Segment BPM. Drag up or down to adjust, or click to enter BPM.
 raw	Segment shape toward the next point. Zero is linear.
 raw	Select
-raw	Select a device
 raw	Select a launch button in the Session grid.
 raw	Select a step. Drag vertically for velocity or drag the bottom bar for gate. Drag past the right edge to tie.
 raw	Select a track to edit its devices.
@@ -2216,6 +2212,7 @@ raw	To save a card picture on X11, close the editor and enable capture before re
 raw	Toggle 90° stereo phase · Right-click to advance 45°
 raw	Toggle repeat
 raw	Tool patch
+raw	Total of all slots. Each occupied slot counts, even if it uses the same sample.
 raw	Track {} · device {}. This replaces its saved settings. You can undo the change.
 raw	Transcribe to MIDI
 raw	Transfer curve
@@ -2263,6 +2260,7 @@ raw	User presets
 raw	User profiles folder: {}
 raw	Validate draft
 raw	Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved.
+raw	Validate the draft, then review its source before approving it for this project.
 raw	Validated {:?} DSP · {} parameters
 raw	Vector pad
 raw	Vel → Volume
@@ -2500,7 +2498,6 @@ raw	{} is writing
 raw	{} kHz · {source}
 raw	{} kbps
 raw	{} key · detector {}
-raw	{} mono frames available. Each occupied slot counts, even if it uses the same sample. Replacing a slot frees its current frames.
 raw	{} notes · Pitch {low}–{high} · Velocity {quiet}–{loud}
 raw	{} of {count} · {}
 raw	{} of {} steps complete · expires in {}:{:02}

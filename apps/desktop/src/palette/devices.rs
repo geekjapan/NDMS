@@ -1244,12 +1244,14 @@ impl Desktop {
         let (track, index, commands, new_track) = insert
             .commands(workspace, &self.browser, sound)
             .map_err(|error| error.to_string())?;
+        let commands = self.fill_custom_starters(&commands).into_owned();
         let mut result = Ok(());
         self.edit(ctx, |session| {
             let edit = session.apply(insert.stamp, &commands);
             result = edit.as_ref().map(|_| ()).map_err(ToString::to_string);
             edit
         });
+        self.playback.custom_approvals().forget_expected();
         result?;
         let workspace = self.workspace.as_mut().expect("palette needs a workspace");
         let stamp = workspace.session.stamp();

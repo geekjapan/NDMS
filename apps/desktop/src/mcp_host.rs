@@ -453,6 +453,9 @@ fn export_draft(spec: &ExportRequest, rate: Option<u32>) -> ExportDraft {
 
 impl Desktop {
     pub(super) fn stop_mcp(&mut self) {
+        if self.mcp.server.is_some() {
+            crate::daily_log::info("MCP server stopped");
+        }
         {
             self.scripts.clear_host_tools();
             self.scripts.clear_mcp_publication();

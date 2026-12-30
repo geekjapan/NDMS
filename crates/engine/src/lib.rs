@@ -296,6 +296,7 @@ pub struct Renderer {
     audio_units: Vec<ndms_plugins::AudioUnitTarget>,
     bypass_fade_track: Option<usize>,
     duration: u64,
+    insert_tail: u64,
     external_midi_clock: Option<(Arc<ExternalMidiClock>, bool)>,
     tracks: Vec<TrackSource>,
     silent_monitor_inputs: Vec<usize>,
@@ -2307,6 +2308,11 @@ impl Renderer {
 
     pub fn duration_frames(&self) -> u64 {
         self.duration
+    }
+
+    /// How long the inserts and their delay compensation ring after the last source.
+    pub fn insert_tail_frames(&self) -> u64 {
+        self.insert_tail
     }
 
     fn arrangement_audio_clips(&self) -> impl Iterator<Item = &Clip> {

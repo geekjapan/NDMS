@@ -29,6 +29,8 @@ pub(super) enum LiveMix {
     Meter,
     Loop,
     Metronome,
+    Monitor(TrackId),
+    LaunchQuant,
     Input(TrackId),
     MasterVolume,
     Device(TrackId, DeviceKind, usize, DeviceValue),
@@ -130,6 +132,12 @@ impl LiveMix {
             Command::SetMute { track, .. } | Command::SetSolo { track, .. } => {
                 Some(Self::Mute(track))
             }
+            // Nota keeps these outside the edited graph (EngineTransport.cpp:191-208,
+            // EngineSession.cpp:183-184, EngineRecordingInputs.cpp:231).
+            Command::SetMetronome { .. } => Some(Self::Metronome),
+            Command::SetLoop { .. } => Some(Self::Loop),
+            Command::SetSessionLaunchQuant { .. } => Some(Self::LaunchQuant),
+            Command::SetInputMonitor { track, .. } => Some(Self::Monitor(track)),
             Command::SetArmed { track, .. } => Some(Self::Armed(track)),
             Command::SetCue { track, .. } => Some(Self::Cue(track)),
             Command::SetCueVolume { .. } => Some(Self::CueVolume),
@@ -142,7 +150,7 @@ impl LiveMix {
 
     /// A control the original keeps on the transport or the live track, outside its undo
     /// history (EngineTransport.cpp:191-208, TrackLifecycle.cpp:48-53 and 96-115,
-    /// EngineRecordingInputs.cpp:95-124).
+    /// EngineSession.cpp:183-184, EngineRecordingInputs.cpp:95-124 and 231).
     fn outside_history(command: &Command) -> Option<Self> {
         match *command {
             Command::SetMute { .. }
@@ -150,6 +158,11 @@ impl LiveMix {
             | Command::SetSend { .. }
             | Command::SetLoop { .. } => Self::listener(command),
             Command::SetMetronome { .. } => Some(Self::Metronome),
+            Command::SetSessionLaunchQuant { .. } => Some(Self::LaunchQuant),
+            Command::SetInputMonitor { track, .. } => Some(Self::Monitor(track)),
+            Command::SetArmed { track, .. } => Some(Self::Armed(track)),
+            Command::SetCue { track, .. } => Some(Self::Cue(track)),
+            Command::SetCueVolume { .. } => Some(Self::CueVolume),
             Command::SetTrackRecordInput { track, .. } => Some(Self::Input(track)),
             _ => None,
         }
@@ -202,6 +215,8 @@ impl LiveMix {
             Self::Meter => &["timeSigNumerator", "timeSigDenominator"],
             Self::Loop => &["loopOn", "loopStart", "loopEnd"],
             Self::Metronome => &["metronomeOn"],
+            Self::Monitor(_) => &["monitor"],
+            Self::LaunchQuant => &["launchQuant"],
             // The source is a manifest position, so [RecordSource] follows the track instead.
             Self::Input(_) => &["inputChannels", "inputFirst", "inputWidth"],
             Self::MasterVolume => &["masterVolume"],
@@ -219,13 +234,15 @@ impl LiveMix {
             | Self::Pan(track)
             | Self::Name(track)
             | Self::Color(track)
+            | Self::Monitor(track)
             | Self::Input(track)
             | Self::Device(track, ..) => track,
             Self::Tempo
             | Self::Meter
             | Self::Loop
-            | Self::CueVolume
             | Self::Metronome
+            | Self::LaunchQuant
+            | Self::CueVolume
             | Self::MasterVolume
             | Self::Played(_) => return Ok(None),
         };
@@ -247,6 +264,7 @@ impl LiveMix {
     /// The project section of a control no track owns.
     fn section(self) -> &'static str {
         match self {
+            Self::LaunchQuant => "session",
             Self::CueVolume => "mixer",
             _ => "transport",
         }
@@ -661,7 +679,8 @@ impl Snapshot {
                     }
                 }
                 _ => {
-                    if control == LiveMix::CueVolume && target.is_null() {
+                    // A project without this section gets it from the first change.
+                    if index.is_none() && target.is_null() {
                         *target = json!({});
                     }
                     let target = crate::edit::object(target, "live control owner")?;

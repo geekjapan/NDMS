@@ -999,6 +999,16 @@ pub enum Command {
         fade_ms: f64,
         replace_bend: bool,
     },
+    /// Write a manual vibrato depth envelope to an unused continuous MIDI CC lane on `clip`
+    /// (Nota PianoRollView.Vibrato.cs:63-99).
+    GenerateNoteVibratoController {
+        clip: ClipId,
+        notes: Vec<NoteId>,
+        controller: u8,
+        depth_percent: f64,
+        delay_ms: f64,
+        fade_ms: f64,
+    },
     #[serde(skip)]
     StoreNoteLilt {
         clip: ClipId,
@@ -1222,6 +1232,11 @@ pub enum Command {
     AppendMasterBuiltinEffect {
         kind: i32,
         preset: Option<(crate::preset::PresetPatch, (String, String))>,
+    },
+    /// Put the effect that was just appended to the Master at this position.
+    #[serde(skip)]
+    PlaceMasterEffect {
+        index: usize,
     },
     MoveDevice {
         device: DeviceId,
@@ -1599,6 +1614,16 @@ pub enum Command {
         device: DeviceId,
         expected_state: Option<String>,
         bytes: Vec<u8>,
+    },
+    /// One mapped move that automation recording writes to a lane. The plug-in plays it already.
+    #[serde(skip)]
+    RecordHostedParameter {
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
+        value: f64,
+        /// The value a new lane starts from. The plug-in reports it shortly after the move.
+        before: Option<f64>,
     },
     #[serde(skip)]
     SetHostedPluginPreview {

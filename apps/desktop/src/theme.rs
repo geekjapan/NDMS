@@ -7,7 +7,7 @@ use eframe::egui::{
 
 mod accent;
 mod builtin;
-mod glyph;
+pub(crate) mod glyph;
 #[cfg(any(test, target_os = "windows", target_os = "linux"))]
 mod japanese_fonts;
 pub(crate) mod menu;
@@ -19,8 +19,9 @@ mod typography;
 pub(crate) use typography::mock_fonts;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use typography::use_installed_fonts;
+pub(crate) use typography::{card_font, list_card_fonts};
 pub(crate) mod user;
-pub(crate) use accent::invalid_custom_accent;
+pub(crate) use accent::{Refusal, custom_accent};
 pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,
     contrast_ink, device_card_text, solid_clips, waveform_style,

@@ -34,13 +34,14 @@ impl Editor {
     pub(super) fn velocity_lane(
         &mut self,
         ui: &mut Ui,
+        height: f32,
         clips: &ClipSet<'_>,
         grid: RollGeometry<'_>,
         tool: tools::Tool,
         out: &mut Vec<Command>,
     ) {
         let (lane, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click_and_drag());
+            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
         let canvas = Rect::from_min_max(pos2(grid.canvas.left(), lane.top()), lane.max);
         let painter = ui.painter().with_clip_rect(canvas);
         painter.rect_filled(canvas, 0.0, themed(WELL));

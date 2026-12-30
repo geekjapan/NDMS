@@ -33,7 +33,7 @@ mod midi_routes;
 mod mini_fader;
 pub(crate) use mini_fader::master_fader;
 mod numeric;
-pub(crate) use numeric::{NOTES, Scale, time_text};
+pub(crate) use numeric::{NOTES, Scale};
 mod sections;
 pub(crate) use numeric::{parse_gain, parse_parameter_quantity, select_all};
 mod stereo_map;

@@ -892,7 +892,7 @@ static TOOLS: &[Tool] = &[
     tool!("get_automation_points", ["arrangement"], Read, "Read an automation lane's points.", "trackId":"integer", "laneIndex":"integer"),
     tool!("set_automation_points", ["arrangement"], Change, "Replace one automation lane in one undo step. Equal-beat points form a jump in input order. Tempo allows 4096 distinct beats including beat zero.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
     tool!("set_track_group", ["arrangement"], Change, "Move a track into a group. Use -1 for top level.", "trackId":"integer", "groupId":"integer"),
-    tool!("set_send", ["mixer"], Change, "Set a track's send level to a return bus. Levels clamp to 0..1.", "trackId":"integer", "returnBus":"integer", "level":"number"),
+    tool!("set_send", ["mixer"], Change, "Set a track's send level to a return bus. Levels clamp to 0..1. Not an undo step.", "trackId":"integer", "returnBus":"integer", "level":"number"),
     tool!("search_manual", ["ai"], Reference, "Search the bundled manual offline.", "query":"string", "limit":"integer?"),
     tool!(
         "get_overview",
@@ -1205,6 +1205,14 @@ pub(crate) fn edit(
     let apply = |session: &mut ProjectSession, commands: &[Command]| {
         session.apply(expected, commands).map_err(session_error)
     };
+    if let Some(value) = rack::without_target(name, args, session)? {
+        let current = session.stamp();
+        return if current == expected {
+            Ok(value)
+        } else {
+            Err(session_error(SessionError::Stale { expected, current }))
+        };
+    }
     match name {
         "set_mosaic_group" | "set_mosaic_zone" => kit_tools::edit(name, args, session, expected),
         "select_rhythm_bank"

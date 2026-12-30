@@ -163,7 +163,11 @@ impl PluginParameterRequest {
             .ok()?;
             let slot = address.slot.map_or(-1, |s| s as i32);
             for item in &rack.mappings {
-                if item.chain == address.chain as i32 && item.device == slot {
+                // A value written past the macro stays until the macro moves (RackCore.cpp:333).
+                if item.chain == address.chain as i32
+                    && item.device == slot
+                    && !session.keeps_direct_parameter(root, device, item.parameter as usize)
+                {
                     let knob = rack.macro_values.get(item.macro_index as usize)?;
                     mapped.push((item.parameter as usize, item.value(*knob)));
                 }
@@ -204,6 +208,7 @@ pub trait PluginParameterHost {
 pub struct PreparedPluginParameters {
     response: Value,
     bytes: Option<Vec<u8>>,
+    written: Vec<usize>,
     count: usize,
 }
 
@@ -267,6 +272,7 @@ impl PluginParameterRequest {
             profile?.category(row["id"].as_str().unwrap(), row["name"].as_str().unwrap())
         };
         let mut bytes = None;
+        let mut written = Vec::new();
         let selected: Vec<usize> = match &self.operation {
             Operation::Map { parameter, .. } => {
                 if *parameter >= count {
@@ -275,6 +281,7 @@ impl PluginParameterRequest {
                 return Ok(PreparedPluginParameters {
                     response: Value::Null,
                     bytes: None,
+                    written,
                     count,
                 });
             }
@@ -299,14 +306,9 @@ impl PluginParameterRequest {
             Operation::Read { raw } => (0..if *raw { count } else { 0 }).collect(),
             Operation::Write(raw) => {
                 let changes = raw::parse(&with_named_controls(raw, &rows, profile)?, &rows)?;
-                if changes
-                    .iter()
-                    .any(|(i, _)| self.mapped.iter().any(|(mapped, _)| mapped == i))
-                {
-                    return Err("Edit the mapped macro or remove its mapping first".into());
-                }
                 for (index, value) in changes {
                     host.set(ids[index], value as f32).map_err(failed)?;
+                    written.push(index);
                 }
                 bytes = Some(host.save().map_err(failed)?);
                 (0..count).collect()
@@ -314,7 +316,7 @@ impl PluginParameterRequest {
         };
         // Apply mappings after taking the snapshot. They belong to the rack, not the opaque state.
         for &(index, value) in &self.mapped {
-            if selected.contains(&index) {
+            if selected.contains(&index) && !written.contains(&index) {
                 let min = rows[index]["min"].as_f64().unwrap() as f32;
                 let max = rows[index]["max"].as_f64().unwrap() as f32;
                 host.set(ids[index], value.clamp(min, max))
@@ -373,6 +375,7 @@ impl PluginParameterRequest {
         Ok(PreparedPluginParameters {
             response,
             bytes,
+            written,
             count,
         })
     }
@@ -445,6 +448,11 @@ impl PluginParameterRequest {
                 }
             };
             session.apply(stamp, &[command]).map_err(session_error)?;
+            if let Some(rack) = self.rack {
+                session
+                    .keep_direct_parameters(rack, self.device, prepared.written)
+                    .map_err(session_error)?;
+            }
         }
         Ok(prepared.response)
     }

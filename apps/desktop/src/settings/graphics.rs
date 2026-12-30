@@ -342,24 +342,17 @@ impl Startup {
         }
     }
 
-    /// GraphicsStartup.cs 120-130.
-    fn log(&self) {
-        use crate::activity_log::{info, warn};
+    /// The settings in use, for the log (GraphicsStartup.cs:123-129).
+    fn choice(&self) -> String {
+        let used = self.effective();
         match self.mode {
-            Mode::Safe => info("Graphics · CPU drawing (safe graphics mode)"),
-            Mode::Saved if self.saved == Options::default() => info("Graphics · Automatic"),
-            Mode::Saved => info(&format!(
-                "Graphics · rendering {:?}, card {:?}, presentation {:?}",
-                self.saved.rendering, self.saved.card, self.saved.presentation
-            )),
-            Mode::Interrupted => {
-                warn("Graphics · Automatic: the previous start never drew a frame")
-            }
-            Mode::Recovered => warn("Graphics · Automatic: the saved method could not start"),
-            Mode::Deferred => warn("Graphics · Automatic: the start could not be tracked"),
-            Mode::SoftwareFallback => {
-                warn("Graphics · CPU drawing: the default method could not start")
-            }
+            Mode::Safe => "CPU drawing (safe graphics mode)".into(),
+            Mode::Interrupted => "Automatic: the previous start never drew a frame".into(),
+            _ if used == Options::default() => "Automatic".into(),
+            _ => format!(
+                "rendering {:?}, card {:?}, presentation {:?}",
+                used.rendering, used.card, used.presentation
+            ),
         }
     }
 
@@ -463,6 +456,7 @@ impl Startup {
                 && is_graphics_error(error)
             {
                 eprintln!("Could not initialize default graphics: {error}");
+                crate::daily_log::error("Could not initialize default graphics");
                 self.mode = Mode::SoftwareFallback;
                 return attempt(self, &mut app_started);
             }
@@ -481,6 +475,7 @@ impl Startup {
         }
 
         eprintln!("Could not initialize the saved graphics settings: {error}");
+        crate::daily_log::error("Could not initialize the saved graphics settings");
         if app_started || self.uses_cpu() {
             // No frame was drawn. The marker stays, so the next start goes back to Automatic
             // (GraphicsStartup.cs 62-72).
@@ -728,7 +723,7 @@ impl Graphics {
                 driver.renderer, driver.vendor, driver.version
             );
         }
-        startup.log();
+        crate::daily_log::info(format_args!("Graphics · {}", startup.choice()));
         let saved = startup.saved;
         self.startup = startup;
         saved

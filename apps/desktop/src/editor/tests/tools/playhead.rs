@@ -23,7 +23,7 @@ impl Roll {
         let song = Song::read(&self.session, &self.assets);
         let frame = self.ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                 time: Some(f64::from(self.tick) / 60.),
                 events,
                 modifiers,
@@ -430,7 +430,7 @@ fn f0495_session_ruler_has_only_a_loop_end_and_never_seeks() {
         let mut edits = Vec::new();
         let output = roll.ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                 time: Some(f64::from(roll.tick) / 60.),
                 events,
                 ..Default::default()

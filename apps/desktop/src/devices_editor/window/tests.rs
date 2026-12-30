@@ -20,6 +20,7 @@ mod held;
 mod keys;
 mod live;
 mod rack_meters;
+mod recorded;
 mod sampler;
 mod space;
 mod strata;

@@ -20,7 +20,7 @@ use crate::browser::{
 };
 use crate::devices_editor::factory_kits::KitDrop;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
-use crate::editor::{audio_tools, audio_view, warp};
+use crate::editor::{adsr_panel, audio_tools, audio_view, warp};
 use crate::mixer::{CueOutput, cue_key, group_link::GroupLinks, midi_source_picker};
 use crate::record::live_midi::MidiTake;
 use crate::settings::{Shortcut, shown_key};
@@ -35,7 +35,6 @@ mod audio_waveform;
 use audio_waveform::AudioWaveform;
 mod automation;
 pub(crate) use automation::automation_notice;
-mod clip_adsr;
 mod clip_edits;
 pub(crate) use clip_edits::ClipEdit;
 mod clip_fades;
@@ -177,8 +176,6 @@ pub struct Arrangement {
     drag: Option<ClipDrag>,
     sample_hover: Option<(TrackId, Option<f64>)>,
     adsr_drag: Option<audio_view::AdsrDrag>,
-    adsr_entry: Option<clip_adsr::Entry>,
-    adsr_menu: Option<(ClipId, audio_view::Handle)>,
     waveform_details: std::collections::HashMap<(ClipId, bool), (u64, audio_tools::Detail)>,
     drag_edges: Vec<f64>,
     picked_alone: bool,
@@ -253,8 +250,6 @@ impl Default for Arrangement {
             drag: None,
             sample_hover: None,
             adsr_drag: None,
-            adsr_entry: None,
-            adsr_menu: None,
             waveform_details: Default::default(),
             drag_edges: Vec::new(),
             picked_alone: false,
@@ -3265,11 +3260,6 @@ impl Arrangement {
             )
         });
         let shaping = adsr_edit.as_ref().is_some_and(|edit| edit.owns_pointer);
-        let shape = (id, session.stamp());
-        let on_handle = adsr_edit.is_some() && {
-            let adsr = audio_view::read_adsr(authored);
-            self.press_adsr(ui, &response, shape, adsr_frame, adsr)
-        };
         let partner = selected_partners.contains(&id);
         if !shaping
             && response.is_pointer_button_down_on()
@@ -3304,8 +3294,7 @@ impl Arrangement {
             self.begin_selection(&response, session.stamp(), modifiers);
         }
         let start_drag = start_drag && !band;
-        let selecting =
-            !on_handle && (response.clicked() || response.secondary_clicked() || start_drag);
+        let selecting = response.clicked() || response.secondary_clicked() || start_drag;
         if selecting && let Some(pointer) = response.interact_pointer_pos() {
             self.paste_cursor = scale.beat(pointer.x).max(0.0);
         }
@@ -3389,11 +3378,31 @@ impl Arrangement {
                 input.selection_detail = detail;
             }
         }
-        if let Some(adsr) = adsr_edit.as_ref().and_then(|edit| edit.commit) {
-            let alone = self.picked_alone;
-            commands.extend(clip_adsr::commands(
-                session, song, track, index, alone, adsr,
-            ));
+        let entry = matches!(clip.content, ClipContent::Audio { .. }).then(|| {
+            adsr_panel::handle_entry(
+                ui,
+                &response,
+                (id, session.stamp()),
+                adsr_frame,
+                audio_view::read_adsr(authored),
+                song.tempo.clock_bpm(self.playhead),
+            )
+        });
+        let handle_menu = entry.as_ref().is_some_and(|entry| entry.menu);
+        if let Some(adsr) = adsr_edit
+            .as_ref()
+            .and_then(|edit| edit.commit)
+            .or(entry.and_then(|entry| entry.commit))
+        {
+            commands.extend(
+                linked_targets(session, song, track, index, self.picked_alone)
+                    .into_iter()
+                    .filter(|target| matches!(target.clip.content, ClipContent::Audio { .. }))
+                    .map(|target| Command::SetAudioClipAdsr {
+                        clip: target.id,
+                        adsr,
+                    }),
+            );
         }
         let audio_trim = matches!(clip.content, ClipContent::Audio { .. })
             && arrangement_trim_supported(authored);
@@ -3426,15 +3435,8 @@ impl Arrangement {
                 .on_hover_text_at_pointer(&clip.title)
         };
         self.clip_keys(ui, &response, session, song, commands);
-        response.context_menu(|ui| {
-            let adsr = adsr_frame.fit(audio_view::read_adsr(authored));
-            if let Some(reset) = self.adsr_menu(ui, shape, adsr, language) {
-                let alone = self.picked_alone;
-                commands.extend(reset.into_iter().flat_map(|adsr| {
-                    clip_adsr::commands(session, song, track, index, alone, adsr)
-                }));
-                return;
-            }
+        // A handle of the envelope has its own menu.
+        clip_menu(&response, !handle_menu, |ui| {
             let picked = self.selected_scope(session, song);
             if picked.len() > 1 && picked.iter().any(|target| target.id == id) {
                 let count = language
@@ -3836,20 +3838,6 @@ impl Arrangement {
                 adsr_edit: adsr_edit.map(|edit| (edit, retained)),
             },
         );
-        let typed = self.show_adsr_entry(
-            ui.ctx(),
-            painter.clip_rect(),
-            shape,
-            adsr_frame,
-            audio_view::read_adsr(authored),
-            song.tempo.clock_bpm(self.playhead),
-        );
-        if let Some(adsr) = typed {
-            let alone = self.picked_alone;
-            commands.extend(clip_adsr::commands(
-                session, song, track, index, alone, adsr,
-            ));
-        }
     }
 
     fn waveform_detail(
@@ -4204,6 +4192,12 @@ pub(crate) fn link_root(tracks: &[Value], index: usize) -> Option<usize> {
         ancestor = group["groupId"].as_u64();
     }
     root
+}
+
+fn clip_menu(response: &egui::Response, shown: bool, body: impl FnOnce(&mut Ui)) {
+    if shown {
+        response.context_menu(body);
+    }
 }
 
 fn linked_targets<'a>(
@@ -4903,6 +4897,14 @@ impl<'a> Scale<'a> {
 struct Grid<'a>(GridLines, &'a MeterMap);
 
 impl Grid<'_> {
+    /// A step above the bar line (ArrangementView.cs:3642-3643).
+    fn phrase_stroke() -> Stroke {
+        Stroke::new(
+            1.0,
+            mix(role_color("GridBar", themed(GRID)), themed(SUBTLE), 0.35),
+        )
+    }
+
     fn ruler(&self, painter: &Painter, rect: Rect, scale: Scale) {
         for beat in &self.0.subdivisions {
             painter.vline(
@@ -4912,20 +4914,19 @@ impl Grid<'_> {
             );
         }
         for beat in &self.0.phrases {
-            painter.vline(
-                scale.x(*beat),
-                rect.y_range(),
-                Stroke::new(2.0, themed(SUBTLE)),
-            );
+            painter.vline(scale.x(*beat), rect.y_range(), Self::phrase_stroke());
         }
         let mut last_label = f32::NEG_INFINITY;
         for (bar, beat) in &self.0.bars {
             let x = scale.x(*beat);
-            painter.vline(
-                x,
-                egui::Rangef::new(rect.bottom() - 11.0, rect.bottom()),
-                Stroke::new(1.0, themed(SUBTLE)),
-            );
+            // The phrase line stands for the bar tick (ArrangementView.Controls.cs:201-202).
+            if !self.0.phrases.contains(beat) {
+                painter.vline(
+                    x,
+                    egui::Rangef::new(rect.bottom() - 11.0, rect.bottom()),
+                    Stroke::new(1.0, themed(SUBTLE)),
+                );
+            }
             if x > last_label + 29.0 && x >= rect.left() {
                 painter.text(
                     pos2(x + 5.0, rect.center().y - 2.0),
@@ -4961,17 +4962,15 @@ impl Grid<'_> {
             painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(1.0, color));
         }
         for (_, beat) in &self.0.bars {
-            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(1.0, bar_ink));
+            if !self.0.phrases.contains(beat) {
+                painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(1.0, bar_ink));
+            }
         }
         for beat in &self.0.accents {
             painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(2.0, bar_ink));
         }
         for beat in &self.0.phrases {
-            painter.vline(
-                scale.x(*beat),
-                rect.y_range(),
-                Stroke::new(2.0, themed(SUBTLE)),
-            );
+            painter.vline(scale.x(*beat), rect.y_range(), Self::phrase_stroke());
         }
     }
 }
@@ -5702,13 +5701,23 @@ mod tests {
                 scale,
             );
         });
-        for yrange in [[0.0, 20.0], [20.0, 100.0]] {
-            assert!(output.shapes.iter().any(|shape| {
-                matches!(&shape.shape, Shape::LineSegment { points, stroke }
-                    if *stroke == Stroke::new(2.0, SUBTLE)
-                    && *points == [pos2(126.0, yrange[0]), pos2(126.0, yrange[1])])
-            }));
-        }
+        // ArrangementView.cs:3642-3643, 3872-3876 and ArrangementView.Controls.cs:201-202: one
+        // pixel of the bar colour moved towards the third text colour, in place of the bar line.
+        let at_phrase: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::LineSegment { points, stroke } if points[0].x == 126.0 => {
+                    Some((points[0].y, points[1].y, stroke.width, stroke.color))
+                }
+                _ => None,
+            })
+            .collect();
+        let line = mix(GRID, SUBTLE, 0.35);
+        assert_eq!(
+            at_phrase,
+            [(0.0, 20.0, 1.0, line), (20.0, 100.0, 1.0, line)]
+        );
     }
 
     #[test]

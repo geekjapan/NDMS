@@ -95,11 +95,12 @@ fn simulate(
         .get_or_insert_with(TestPort::default)
         .queued
         .extend(packets);
+    let surfaces = surface.and_then(|surface| hosted::Surfaces::new([*surface]));
     let (commands, edits, _, _) = controller.poll_with_hosted(
         &Context::default(),
         (Some(session), session.track_id(1)),
         (true, false),
-        (surface, intent),
+        (surfaces.as_ref(), intent),
         &mut |_, _, _, _| {},
         None,
     );
@@ -321,6 +322,63 @@ fn hosted_learn_does_not_persist_a_locator_shared_by_two_identical_instances() {
             .bindings
             .is_empty()
     );
+}
+
+#[test]
+fn f1728_master_mapping_works_until_the_project_closes_like_nota() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("master.nota");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(
+        path.join("project.json"),
+        json!({
+            "formatVersion": 39,
+            "uid": "56f38767-5208-40da-b711-9864a2e70483",
+            "tracks": [{"type": 1, "name": "Source"}, {"type": 1, "name": "Other"}],
+            "master": {"devices": [{"pluginId": PLUGIN, "builtinKind": -1, "params": []}]},
+            "transport": {"bpm": 120},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let session = reopen(&path);
+    let info = info();
+    let readings = HashMap::new();
+    let surface = hosted::Surface {
+        device: hosted::Device {
+            track: TrackId::MASTER,
+            generation: session.stamp().generation,
+            id: session
+                .device_id(TrackId::MASTER, DeviceKind::Audio, 0)
+                .unwrap(),
+            plugin: PLUGIN,
+        },
+        info: &info,
+        readings: &readings,
+    };
+    let mut controller = Controller::default();
+    learn(&mut controller, &session, &surface);
+    let writes = simulate(&mut controller, &session, Some(&surface), None, &[MOVE]);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].address.device, surface.device);
+    assert_eq!(writes[0].normalized, 1.0);
+    let label = controller.preferences.bindings[0].label(Some(&session));
+    assert!(label.contains("Master"), "{label}");
+    assert!(
+        label.contains("target cannot be uniquely restored"),
+        "{label}"
+    );
+
+    let mut storage = Storage::default();
+    controller.save(&mut storage);
+    assert!(
+        Controller::load(Some(&storage))
+            .preferences
+            .bindings
+            .is_empty()
+    );
+    controller.sync_project(Some(&reopen(&path)));
+    assert!(controller.preferences.bindings.is_empty());
 }
 
 #[test]
