@@ -22,6 +22,9 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["time"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation", "Win32_Security", "Win32_Security_Isolation",

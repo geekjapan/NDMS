@@ -6285,7 +6285,8 @@ mod performance {
             .collect();
         assert_eq!(painted.len(), NOTES);
         let chosen = painted[NOTES / 2];
-        let anchor = pos2(chosen.left() + 0.35, chosen.center().y);
+        // The outer thirds of a narrow note resize it.
+        let anchor = chosen.center();
         let moved = anchor + vec2(36.0, -PITCH_ROW);
         let button = |pos, pressed| Event::PointerButton {
             pos,

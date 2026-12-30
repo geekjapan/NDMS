@@ -143,6 +143,16 @@ fn includes_sample_pack(plan: &Plan) -> bool {
             .any(|item| item.key.kind == Kind::SamplePack)
 }
 
+#[cfg(test)]
+impl Downloads {
+    /// Block until the running download, install or review has an answer for the next frame.
+    fn wait_for_worker(&mut self) {
+        if let Some(worker) = &mut self.active {
+            crate::record::stepped::wait_for_result(&mut worker.result);
+        }
+    }
+}
+
 struct Worker {
     tracks_sample_folder: bool,
     result: mpsc::Receiver<Result<Outcome, Error>>,
@@ -1537,8 +1547,7 @@ mod tests {
             )
         };
         let wait = |app: &mut Desktop, label: &str| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
+            for _ in 0..20 {
                 if let Some((id, _)) = frame(app, vec![])
                     .platform_output
                     .accesskit_update
@@ -1549,13 +1558,9 @@ mod tests {
                 {
                     return id;
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "Missing {label} / {:?}",
-                    app.downloads.notice
-                );
-                std::thread::sleep(Duration::from_millis(2));
+                app.downloads.wait_for_worker();
             }
+            panic!("Missing {label} / {:?}", app.downloads.notice);
         };
         let click = |app: &mut Desktop, label| {
             let target = wait(app, label);

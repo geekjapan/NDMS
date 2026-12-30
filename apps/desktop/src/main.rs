@@ -845,7 +845,7 @@ impl Desktop {
             self.finish_open_project(project, ctx);
         } else {
             self.replace(project_template::new(), ctx);
-            self.show_welcome = true;
+            self.show_welcome = self.settings.current.show_welcome_on_startup;
         }
         #[cfg(all(target_os = "linux", not(test)))]
         self.playback.probe_startup_output(ctx);
@@ -1042,6 +1042,7 @@ impl Desktop {
             self.modal = None;
         }
         self.show_welcome = false;
+        self.recent.cancel_opening();
         if !document.root().as_os_str().is_empty() {
             self.remember(document.root().to_path_buf());
         }
@@ -2062,7 +2063,9 @@ impl Desktop {
                 workspace.arrangement.select(track);
                 Some((track, scene))
             }
-            Target::Rack { track, .. } if track != TrackId::MASTER => {
+            Target::RhythmVoice { track, .. } | Target::Rack { track, .. }
+                if track != TrackId::MASTER =>
+            {
                 workspace.arrangement.select(track);
                 Some((track, 0))
             }
@@ -2072,7 +2075,7 @@ impl Desktop {
                     (track, 0)
                 })
             }
-            Target::Master | Target::Rack { .. } => {
+            Target::Master | Target::Rack { .. } | Target::RhythmVoice { .. } => {
                 workspace.arrangement.select_master();
                 None
             }
@@ -3460,6 +3463,7 @@ impl Desktop {
         }
         match action {
             Action::Transition(transition) => self.request_transition(transition, ctx),
+            Action::DismissWelcome if self.recent.opening().is_some() => {}
             Action::DismissWelcome => {
                 self.show_welcome = false;
                 ctx.request_repaint();
@@ -5705,6 +5709,12 @@ impl Desktop {
                         .midi_event(ctx, selected, note, channel, number, value)
                 },
             );
+            if self.midi_monitor.take_reveal_mappings() {
+                self.browser.reveal_manual_tab("ui:browser.tab.midi-map");
+                self.browser_visible = true;
+                self.clip_maximized = false;
+                ctx.request_repaint();
+            }
             let profile_action = self.midi_monitor.take_profile_action();
             for launch in launches {
                 self.controller_launch(ctx, launch);
@@ -7091,7 +7101,17 @@ mod tests {
                 assert_eq!(endpoint.port(), port);
             }
 
-            // Wait for the server to accept the request while withholding its body.
+            eframe::App::save(&mut app, &mut storage);
+            let restored = reopen();
+            assert!(restored.mcp.server.is_none());
+            assert!(!restored.mcp.allow_transport);
+            assert_eq!(
+                (restored.mcp.port, restored.mcp.toolsets.as_str()),
+                (port, toolsets)
+            );
+
+            // Wait for the server to accept the request while withholding its body. The server
+            // answers a body that is three seconds late, so stop it at once.
             let timeout = Duration::from_secs(3);
             let mut connection = TcpStream::connect_timeout(&endpoint, timeout)?;
             connection.set_read_timeout(Some(timeout))?;
@@ -7102,15 +7122,6 @@ mod tests {
             let mut continued = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
             connection.read_exact(&mut continued)?;
             assert_eq!(&continued, b"HTTP/1.1 100 Continue\r\n\r\n");
-
-            eframe::App::save(&mut app, &mut storage);
-            let restored = reopen();
-            assert!(restored.mcp.server.is_none());
-            assert!(!restored.mcp.allow_transport);
-            assert_eq!(
-                (restored.mcp.port, restored.mcp.toolsets.as_str()),
-                (port, toolsets)
-            );
 
             app.dispatch(Action::StopMcp, &ctx);
             assert!(app.mcp.server.is_none());

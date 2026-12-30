@@ -14,7 +14,7 @@ use serde_json::json;
 use super::*;
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn local_sample_script_uses_scoped_mcp_metadata_and_restores_edits() {
     let profiles = [
         ("private-anchor.wav", 1.1, 0.50),

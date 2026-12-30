@@ -813,6 +813,7 @@ fn strip(
                         format!("Mute {}", track.title),
                     )
                 });
+                crate::midi_monitor::marks::mute(ui, &mute, track.id, false);
                 if project_focus(ui, mute).clicked() {
                     input.commands.push(Command::SetMute {
                         track: track.id,
@@ -830,6 +831,7 @@ fn strip(
                         format!("Solo {}", track.title),
                     )
                 });
+                crate::midi_monitor::marks::mute(ui, &solo, track.id, true);
                 if project_focus(ui, solo).clicked() {
                     input.commands.push(Command::SetSolo {
                         track: track.id,

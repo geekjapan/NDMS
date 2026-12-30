@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use ndms_effects::{TruePeakCoeffs, TruePeakMeter, true_peak_coeffs};
@@ -36,20 +36,22 @@ struct Shared {
     channels: Vec<Pcm>,
 }
 
+/// The newest frames of one channel. The writer never waits: a slow reader loses the oldest ones.
 struct Pcm {
     frames: Box<[AtomicU64]>,
     written: AtomicUsize,
-    consumed: AtomicUsize,
-    overflowed: AtomicBool,
+    /// The visible span being written, and where it began.
+    epoch: AtomicU32,
+    started: AtomicUsize,
 }
 
 #[derive(Default)]
 struct ChannelReader {
     epoch: u32,
+    started: usize,
+    consumed: usize,
     history: [TruePeakMeter; 2],
 }
-
-const EPOCH_MARKER: u32 = f32::NAN.to_bits();
 
 impl Renderer {
     /// Capture bounded post-fader PCM. True peak is computed by the reader.
@@ -71,8 +73,8 @@ impl Renderer {
             channels.push(Pcm {
                 frames: frames.into_boxed_slice(),
                 written: AtomicUsize::new(0),
-                consumed: AtomicUsize::new(0),
-                overflowed: AtomicBool::new(false),
+                epoch: AtomicU32::new(0),
+                started: AtomicUsize::new(0),
             });
         }
         let shared = Arc::new(Shared {
@@ -133,38 +135,18 @@ impl MixerMeterTap {
     }
 
     fn push(&mut self, channel: usize, frames: &[Frame], epoch: u32) {
-        let pcm = &self.shared.channels[channel];
-        let previous_epoch = &mut self.epochs[channel];
-        let marker = *previous_epoch != epoch;
-        if pcm.push(frames, marker.then_some(epoch)) {
-            *previous_epoch = epoch;
-        } else {
-            *previous_epoch = 0;
-        }
+        let restarted = std::mem::replace(&mut self.epochs[channel], epoch) != epoch;
+        self.shared.channels[channel].push(frames, restarted.then_some(epoch));
     }
 }
 
 impl Pcm {
-    fn push(&self, frames: &[Frame], epoch: Option<u32>) -> bool {
-        if self.overflowed.load(Ordering::Acquire) {
-            return false;
-        }
-        let written = self.written.load(Ordering::Relaxed);
-        let used = written.wrapping_sub(self.consumed.load(Ordering::Acquire));
-        let count = frames.len() + usize::from(epoch.is_some());
-        if count > self.frames.len() - used {
-            self.overflowed.store(true, Ordering::Release);
-            return false;
-        }
+    fn push(&self, frames: &[Frame], restart: Option<u32>) {
         let mask = self.frames.len() - 1;
-        let mut cursor = written;
-        // PCM sanitization reserves the NaN word for a restart marker.
-        if let Some(epoch) = epoch {
-            self.frames[cursor & mask].store(
-                u64::from(epoch) << 32 | u64::from(EPOCH_MARKER),
-                Ordering::Relaxed,
-            );
-            cursor = cursor.wrapping_add(1);
+        let mut cursor = self.written.load(Ordering::Relaxed);
+        if let Some(epoch) = restart {
+            self.started.store(cursor, Ordering::Relaxed);
+            self.epoch.store(epoch, Ordering::Release);
         }
         for frame in frames {
             let [left, right] = frame.map(|sample| {
@@ -179,7 +161,6 @@ impl Pcm {
             cursor = cursor.wrapping_add(1);
         }
         self.written.store(cursor, Ordering::Release);
-        true
     }
 
     fn drain(
@@ -188,48 +169,49 @@ impl Pcm {
         epoch: u32,
         coefficients: &TruePeakCoeffs,
     ) -> Option<MixerLevel> {
-        let overflowed = self.overflowed.load(Ordering::Acquire);
         let written = self.written.load(Ordering::Acquire);
-        let mut cursor = self.consumed.load(Ordering::Relaxed);
-        if overflowed || epoch & 1 == 0 {
-            self.consumed.store(written, Ordering::Release);
-            if overflowed {
-                self.overflowed.store(false, Ordering::Release);
-            }
-            *reader = ChannelReader::default();
+        if epoch & 1 == 0 || self.epoch.load(Ordering::Acquire) != epoch {
             return None;
         }
+        let started = self.started.load(Ordering::Relaxed);
+        if (reader.epoch, reader.started) != (epoch, started) {
+            *reader = ChannelReader {
+                epoch,
+                started,
+                consumed: started,
+                ..ChannelReader::default()
+            };
+        }
+        // The span can have begun after `written` was read.
+        let behind = usize::try_from(written.wrapping_sub(reader.consumed) as isize).unwrap_or(0);
+        if behind == 0 {
+            return None;
+        }
+        // Keep clear of the frames that the next blocks overwrite. A slow interface then reads
+        // the newest frames, as Nota's meters hold the last block, Track.cpp lines 98 to 103.
+        let count = behind.min(self.frames.len() / 4 * 3);
+        if count < behind {
+            reader.history = Default::default();
+        }
+        reader.consumed = written;
         let mut level = MixerLevel::default();
         let mut squares = [0.0_f64; 2];
-        let mut count = 0;
+        let mut cursor = written.wrapping_sub(count);
         while cursor != written {
             let bits = self.frames[cursor & (self.frames.len() - 1)].load(Ordering::Relaxed);
             cursor = cursor.wrapping_add(1);
-            if bits as u32 == EPOCH_MARKER {
-                let restart = (bits >> 32) as u32;
-                *reader = ChannelReader {
-                    epoch: restart,
-                    ..ChannelReader::default()
-                };
-            } else if reader.epoch == epoch {
-                let samples = [
-                    f32::from_bits(bits as u32),
-                    f32::from_bits((bits >> 32) as u32),
-                ];
-                for (i, sample) in samples.into_iter().enumerate() {
-                    level.peak[i] = level.peak[i].max(sample.abs());
-                    squares[i] += f64::from(sample).powi(2);
-                    level.true_peak[i] =
-                        level.true_peak[i].max(reader.history[i].detect(sample, coefficients));
-                }
-                count += 1;
+            let samples = [
+                f32::from_bits(bits as u32),
+                f32::from_bits((bits >> 32) as u32),
+            ];
+            for (i, sample) in samples.into_iter().enumerate() {
+                level.peak[i] = level.peak[i].max(sample.abs());
+                squares[i] += f64::from(sample).powi(2);
+                level.true_peak[i] =
+                    level.true_peak[i].max(reader.history[i].detect(sample, coefficients));
             }
         }
-        self.consumed.store(written, Ordering::Release);
-        if count == 0 {
-            return None;
-        }
-        level.rms = squares.map(|square| (square / f64::from(count)).sqrt() as f32);
+        level.rms = squares.map(|square| (square / count as f64).sqrt() as f32);
         Some(level)
     }
 }
@@ -246,7 +228,8 @@ impl MixerMeterReader {
     }
 
     /// Returns the master reading and populates track readings in graph order.
-    /// A quiet measured span reads as zero. An empty or dropped span reads as absent.
+    /// A quiet measured span reads as zero, and an empty one as absent. After a long gap the
+    /// reading covers the newest frames.
     pub fn poll(&mut self, tracks: &mut Vec<Option<MixerLevel>>) -> Option<MixerLevel> {
         let epoch = self.shared.visibility.load(Ordering::Relaxed);
         if epoch & 1 != 0 {

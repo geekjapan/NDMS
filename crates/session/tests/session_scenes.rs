@@ -3,7 +3,7 @@
 use ndms_project::ProjectDocument;
 use ndms_session::{
     Command, DeviceKind, ProjectSession, SessionLandingRule, SessionScenePatch, SessionSlotPatch,
-    SessionTakeLength, SessionTimeSignature,
+    SessionTakeLength, SessionTakePlan, SessionTimeSignature,
 };
 use serde_json::{Value, json};
 
@@ -513,4 +513,45 @@ fn ambiguous_rule_edits_and_saves_fail_without_losing_the_source() {
         ProjectDocument::open(source.root()).unwrap().manifest(),
         source.manifest()
     );
+}
+
+#[test]
+fn a_take_moves_to_the_launch_frame_with_its_length_and_landing_rule() {
+    const RATE: u32 = 48_000;
+    const BEAT: u64 = 24_000;
+    let mut session = fixture(
+        json!([{
+            "type":1, "armed":true,
+            "sessionTakeLengths":[{"scene":0,"mode":2,"bars":1,"beats":0}],
+            "sessionLandingRules":[{"scene":0,"action":1}],
+        }]),
+        json!({"launchQuant":4}),
+        2,
+    );
+    let track = session.track_id(0).unwrap();
+    let plan = SessionTakePlan::new(&session, track, 0, RATE, 100).unwrap();
+    assert_eq!((plan.start_beat, plan.start_frame), (4.0, 4 * BEAT));
+
+    // The next quantum, and a launch between two quanta.
+    for (frame, beat) in [(8 * BEAT, 8.0), (9 * BEAT, 9.0)] {
+        let moved = plan.launched_at(&session, frame).unwrap();
+        assert_eq!((moved.start_beat, moved.start_frame), (beat, frame));
+        assert_eq!(moved.stop_frame, Some(frame + 4 * BEAT));
+        assert_eq!(moved.count_in_frames, 0);
+        assert_eq!(moved.follow, plan.follow);
+        assert_eq!((moved.track, moved.scene), (track, 0));
+        assert_eq!(moved.capture_frame, 100);
+    }
+
+    // The revision that the user started the take on still guards its commit.
+    apply(
+        &mut session,
+        Command::RenameTrack {
+            track,
+            name: "Other".into(),
+        },
+    );
+    let moved = plan.launched_at(&session, 8 * BEAT).unwrap();
+    assert_ne!(session.stamp(), plan.stamp);
+    assert_eq!(moved.stamp, plan.stamp);
 }
