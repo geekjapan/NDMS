@@ -573,6 +573,12 @@ fn apply_preset(
             )?;
             edit.sync_track_sidecars()?;
             clear_chain_mappings(edit.document.to_mut(), track, host, rack_kind)?;
+            crate::controller_overrides::remap_chains(
+                edit.document.to_mut(),
+                track,
+                host,
+                &removed,
+            )?;
             position.into()
         }
         _ => return Err(UNSUPPORTED),

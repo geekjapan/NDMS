@@ -774,20 +774,22 @@ impl State {
         }
         if options.category_chips {
             let has_other = offers_other(&rows, target.plugin_visibility);
-            ui.horizontal_wrapped(|ui| {
-                for category in categories
-                    .iter()
-                    .map(|(name, _)| *name)
-                    .chain(has_other.then_some(OTHER))
-                {
-                    let chip = ui.selectable_label(
-                        page.category == Some(category),
-                        category_text(tr, category),
-                    );
-                    if project_focus(ui, chip).clicked() {
-                        page.category = (page.category != Some(category)).then_some(category);
+            ui.push_id("device-category-chips", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for category in categories
+                        .iter()
+                        .map(|(name, _)| *name)
+                        .chain(has_other.then_some(OTHER))
+                    {
+                        let chip = ui.selectable_label(
+                            page.category == Some(category),
+                            category_text(tr, category),
+                        );
+                        if project_focus(ui, chip).clicked() {
+                            page.category = (page.category != Some(category)).then_some(category);
+                        }
                     }
-                }
+                });
             });
         } else {
             page.category = None;

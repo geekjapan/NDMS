@@ -167,8 +167,6 @@ pub struct Synth {
     expression_coeff: f32,
     voices: [Voice; VOICES],
     held: Held,
-    pending: [Option<Key>; VOICES],
-    pedal: u16,
     global: [f32; 3],
 }
 
@@ -280,8 +278,6 @@ impl Synth {
             expression_coeff: expression_coeff(sample_rate),
             voices: [Voice::default(); VOICES],
             held: Held::default(),
-            pending: [None; VOICES],
-            pedal: 0,
             global: [0.0; 3],
         })
     }
@@ -289,12 +285,6 @@ impl Synth {
 
 impl Synth {
     fn note_on(&mut self, key: Key, vel: f32) {
-        for index in 0..self.pending.len() {
-            if self.pending[index].is_some_and(|pending| pending.pitch == key.pitch) {
-                let pending = self.pending[index].take().unwrap();
-                self.note_off(pending);
-            }
-        }
         let target = 440.0 * pitch_ratio(f64::from(key.pitch) - 69.0);
         let had_held = self.held.last().is_some();
         self.held.push(key, false);
@@ -304,15 +294,6 @@ impl Synth {
             0
         };
         let voice = &mut self.voices[index];
-        if self.mode == 0
-            && voice.env.stage != Stage::Off
-            && let Some(slot) = self
-                .pending
-                .iter_mut()
-                .find(|slot| **slot == Some(voice.key))
-        {
-            *slot = None;
-        }
         let fresh = self.mode == 0 || !voice.env.playing();
         if fresh {
             *voice = Voice {
@@ -403,16 +384,6 @@ impl Synth {
         }
         voice.phase[0] = phase;
     }
-
-    fn key_up(&mut self, key: Key) {
-        if self.pedal != 0
-            && let Some(slot) = self.pending.iter_mut().find(|slot| slot.is_none())
-        {
-            *slot = Some(key);
-        } else {
-            self.note_off(key);
-        }
-    }
 }
 
 impl crate::VoiceEngine for Synth {
@@ -452,8 +423,6 @@ impl crate::VoiceEngine for Synth {
     fn reset(&mut self) {
         self.voices.fill(Voice::default());
         self.held = Held::default();
-        self.pending.fill(None);
-        self.pedal = 0;
         self.global = [0.0; 3];
     }
 
@@ -462,20 +431,16 @@ impl crate::VoiceEngine for Synth {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        let channel = event.channel.min(15);
-        let key = |id, pitch| Key { id, pitch, channel };
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: 0.0,
+                ..
             }
-            | MidiEventKind::NoteOff { note_id, pitch, .. } => self.key_up(key(note_id, pitch)),
+            | MidiEventKind::NoteOff { pitch, .. } => self.note_off(Key { pitch }),
             MidiEventKind::NoteOn {
-                note_id,
-                pitch,
-                velocity,
-            } => self.note_on(key(note_id, pitch), velocity),
+                pitch, velocity, ..
+            } => self.note_on(Key { pitch }, velocity),
             MidiEventKind::Controller {
                 controller: 128,
                 value,
@@ -492,36 +457,13 @@ impl crate::VoiceEngine for Synth {
                 ..
             } => self.global[2] = value - 0.5,
             MidiEventKind::Controller {
-                controller: 64,
-                value,
-                ..
-            } => {
-                let channel = 1_u16 << channel;
-                if value >= 0.5 {
-                    self.pedal |= channel;
-                } else {
-                    self.pedal &= !channel;
-                    if self.pedal == 0 {
-                        for pending in std::mem::replace(&mut self.pending, [None; VOICES])
-                            .into_iter()
-                            .flatten()
-                        {
-                            self.note_off(pending);
-                        }
-                    }
-                }
-            }
-            MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             }
             | MidiEventKind::AllNotesOff => self.reset(),
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
-                    if voice.key.channel == channel
-                        && voice.key.pitch == pitch
-                        && voice.env.playing()
-                    {
+                    if voice.key.pitch == pitch && voice.env.playing() {
                         voice.expression.set(
                             ExpressionDimension::Pressure,
                             velocity(value),
@@ -531,13 +473,13 @@ impl crate::VoiceEngine for Synth {
                 }
             }
             MidiEventKind::Expression {
-                note_id,
                 pitch,
                 dimension,
                 value,
+                ..
             } => {
                 for voice in &mut self.voices {
-                    if voice.key == key(note_id, pitch) && voice.env.playing() {
+                    if voice.key.pitch == pitch && voice.env.playing() {
                         voice.expression.set(dimension, value, self.global);
                     }
                 }

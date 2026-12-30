@@ -19,10 +19,17 @@ use crate::{ListenerSpec, ScriptError, SourceDiagnostic, StopMode, ToolDeclarati
 pub(crate) const MAX_SOURCE: usize = 256 * 1024;
 pub(crate) const MAX_ARGUMENTS: usize = 16 * 1024;
 pub(crate) const MAX_TRACKS: usize = 1024;
-pub(crate) const MAX_EDITS: usize = 256;
+/// Nota's ScriptLimits.cs 10-22 counts time, work and memory, never edits. This only bounds the
+/// staging area.
+pub(crate) const MAX_EDITS: usize = 16 * 1024;
+/// Rows of one bulk edit: sections, grouped tracks and device parameters.
+pub(crate) const MAX_BATCH_ITEMS: usize = 1024;
 pub(crate) const MAX_USER_TOOLS: usize = 16;
 pub(crate) const MAX_REQUEST: usize = 3 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE: usize = 512 * 1024;
+/// JSON of every edit in one run, and the worker's reply that carries them.
+pub(crate) const MAX_EDIT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_OUTPUT: usize = 2 * MAX_EDIT_BYTES;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,7 +78,7 @@ pub(crate) struct Request {
     pub user_tools: Vec<UserTool>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UserTool {
     pub id: [u8; 16],
@@ -103,6 +110,14 @@ impl From<&str> for Failure {
 }
 
 impl Failure {
+    #[cfg(feature = "worker")]
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Rejected(message) => message,
+            Self::Source(diagnostic) => &diagnostic.message,
+        }
+    }
+
     pub(crate) fn into_error(self, max_line: usize) -> ScriptError {
         match self {
             Self::Rejected(message) => ScriptError::Rejected(message),
@@ -141,12 +156,15 @@ pub(crate) struct Output {
     pub used_user_tools: Option<Vec<[u8; 16]>>,
     pub result: Value,
     pub log: Vec<String>,
+    /// The lines of the log that `warn` wrote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<usize>,
     pub declaration: Option<ToolDeclaration>,
     pub listeners: Vec<ListenerSpec>,
     pub stop_mode: Option<StopMode>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GrantedEdit {
     pub index: usize,
@@ -179,7 +197,7 @@ fn default_midi_channel() -> String {
     "1".into()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(
     tag = "operation",
     rename_all = "snake_case",
@@ -319,6 +337,11 @@ pub(crate) enum Edit {
     Mosaic {
         track_id: u32,
         edit: ndms_session::MosaicEdit,
+    },
+    AddMosaicZone {
+        track_id: u32,
+        path: String,
+        changes: ndms_session::MosaicZoneEdit,
     },
     Rhythm {
         track_id: u32,
@@ -1034,7 +1057,7 @@ pub(crate) enum Edit {
     },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SessionClipEdit {
     pub track_id: u32,
@@ -1105,7 +1128,7 @@ impl SessionClipEdit {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SessionSceneEdit {
     pub scene: usize,
@@ -1274,6 +1297,7 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
             "gainDb",
             "pan",
             "loop",
+            "crossfadeMs",
             "group",
             "step",
             "release",
@@ -1886,6 +1910,9 @@ impl Edit {
         })
     }
 
+    /// What an event may change. Nota keeps these values in a journal and puts them back when the
+    /// listener stops (EditJournal.cs 34-45). Arming, monitoring and the transport stay with the
+    /// owner here.
     pub(crate) fn listener_edit(&self) -> bool {
         matches!(
             self,
@@ -1898,6 +1925,10 @@ impl Edit {
                 | Self::SetLoop { .. }
                 | Self::SetTrackColor { .. }
                 | Self::RenameTrack { .. }
+                | Self::SetMasterVolume { .. }
+                | Self::SetDeviceParams { .. }
+                | Self::SetDeviceBypass { .. }
+                | Self::SetMacro { .. }
         )
     }
 
@@ -1918,6 +1949,7 @@ impl Edit {
                 | Self::LoadDeviceFile { .. }
                 | Self::LoadChainSample { .. }
                 | Self::LoadRhythmVoiceSample { .. }
+                | Self::AddMosaicZone { .. }
                 | Self::AddDrumKitTrack { .. }
                 | Self::AddRhythmKitTrack { .. }
                 | Self::LoadDrumKit { .. }
@@ -2194,6 +2226,7 @@ impl Edit {
             | Self::LoadDeviceFile { .. }
             | Self::LoadChainSample { .. }
             | Self::LoadRhythmVoiceSample { .. }
+            | Self::AddMosaicZone { .. }
             | Self::AddSessionAudioFile { .. } => unreachable!("handled sample assignment"),
             Self::AddDrumKitTrack { .. }
             | Self::AddRhythmKitTrack { .. }

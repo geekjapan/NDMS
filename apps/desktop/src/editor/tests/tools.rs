@@ -3,6 +3,7 @@
 use super::*;
 use eframe::egui::accesskit::{Action, ActionRequest, TreeUpdate};
 
+mod drawing;
 mod generate;
 mod multi_clip;
 mod multi_roll;
@@ -61,7 +62,7 @@ impl Roll {
             session,
             ctx,
             assets,
-            editor: Editor::default(),
+            editor: Editor::folded(),
             selection: Selection {
                 track,
                 clip: Some(0),
@@ -335,10 +336,11 @@ fn draw_chords_secondary_and_shortcut_focus_commit_on_release() {
     roll.apply(&edits);
     let notes = roll.notes(0);
     assert_eq!(notes.len(), 7);
+    // The drag moves the end of the first note's grid step (PianoRollView.cs:262-266, 3284-3300).
     for (note, pitch) in notes[3..].iter().zip([59, 63, 66, 70]) {
         assert_eq!(note["pitch"], pitch);
         close(&note["start"], 1.75);
-        close(&note["length"], 0.5);
+        close(&note["length"], 0.625);
     }
     assert_eq!(&roll.notes(1)[3..], &notes[3..]);
     assert_eq!(roll.editor.selected_notes.len(), 4);
@@ -404,6 +406,42 @@ fn paint_patterns_and_line_fill_sparse_pointer_moves() {
         assert_eq!(note["pitch"], 56 + index);
     }
     roll.undo();
+}
+
+// PianoRollView.Tools.Strokes.cs:28 and 114: Up, Down and Random walk the clip's scale. Only
+// Repeat asks "Keep drawn notes in the scale".
+#[test]
+fn paint_patterns_walk_the_scale_without_keeping_drawn_notes_in_it() {
+    let mut roll = Roll::new();
+    roll.editor.scale.enabled = true;
+    roll.focus();
+    roll.choose(Key::Num3);
+    for (pattern, expected) in [
+        ("Repeat", Some([56; 5])),
+        ("Up", Some([55, 57, 59, 60, 62])),
+        ("Down", Some([55, 53, 52, 50, 48])),
+        ("Random", None),
+    ] {
+        if pattern != "Repeat" {
+            roll.options(&[pattern]);
+            roll.focus_grid();
+        }
+        let edits = roll.stroke(&[roll.at(1.04, 56), roll.at(2.04, 56)]);
+        roll.apply(&edits);
+        let pitches: Vec<_> = roll.notes(0)[3..]
+            .iter()
+            .map(|note| note["pitch"].as_i64().unwrap())
+            .collect();
+        match expected {
+            Some(expected) => assert_eq!(pitches, expected, "{pattern}"),
+            None => assert!(
+                pitches
+                    .iter()
+                    .all(|&pitch| roll.editor.scale.contains(pitch as i32))
+            ),
+        }
+        roll.undo();
+    }
 }
 
 fn scheduled_pitches(session: &ProjectSession) -> Vec<u8> {
@@ -1081,7 +1119,7 @@ fn f0495_velocity_stems_adjust_a_chord_reset_and_cancel() {
     roll.click(stems[1], Modifiers::SHIFT);
     assert_eq!(roll.editor.selected_notes.len(), 2);
     let start = stems[0];
-    let end = start + vec2(0., 10.);
+    let end = start + vec2(0., 25.);
     roll.button(start, PointerButton::Primary, true, Modifiers::NONE);
     roll.frame(vec![Event::PointerMoved(end)]);
     assert!(roll.editor.piano_preview(roll.session.stamp()).is_some());
@@ -1150,7 +1188,7 @@ fn f0495_double_click_hold_shapes_one_note_with_live_modifier_changes_and_escape
         roll.tick += 1;
         let _ = roll.ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                 time: Some(f64::from(roll.tick) / 60.),
                 modifiers,
                 events: vec![Event::PointerMoved(pos)],

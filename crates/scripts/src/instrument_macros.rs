@@ -15,7 +15,7 @@ pub(crate) const MAX_MACRO_SNAPSHOT_BYTES: usize = 512 * 1024;
 const MAX_MAPPINGS: usize = 8192;
 const MIDI_BASE: i32 = -1000;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct InstrumentMacros {
     names: [String; 8],
     values: [f32; 8],

@@ -8,8 +8,8 @@ use ndms_project::ProjectDocument;
 use serde_json::Value;
 
 use crate::dsp::{
-    Adsr, Envelope, FilterCoefficients, FilterState, Held, Key, Stage, Sustain, VOICES, exp_map,
-    exp2_fast, glide, note_frequency, phase_wrap, pitch_ratio, poly_blep, sin_phase_fast, steps,
+    Adsr, Envelope, FilterCoefficients, FilterState, Held, Key, Stage, VOICES, exp_map, exp2_fast,
+    glide, note_frequency, phase_wrap, pitch_ratio, poly_blep, sin_phase_fast, steps,
     subtractive_env, tanh_precise, voice_slot, xorshift32,
 };
 use crate::scope::IDLE_ENVELOPE_PAIR;
@@ -93,6 +93,7 @@ struct Voice {
     coeffs: FilterCoefficients,
     states: [FilterState; 2],
     control_count: u8,
+    order: u64,
 }
 
 impl Voice {
@@ -112,13 +113,15 @@ pub(crate) struct Bass {
     last_voice: Option<usize>,
     envelope_trace: [f32; 4],
     held: Held<32>,
-    sustain: Sustain,
+    order: u64,
     bend: f32,
     pitch_preview: Option<f32>,
     mod_wheel: f32,
     lfo_phase: f64,
     lfo_hold: f32,
     rng: u32,
+    /// The LFO stands still between phrases, from the first silent block on.
+    asleep: bool,
 }
 
 impl Bass {
@@ -171,24 +174,22 @@ impl Bass {
             last_voice: None,
             envelope_trace: IDLE_ENVELOPE_PAIR,
             held: Held::default(),
-            sustain: crate::dsp::Sustain::default(),
+            order: 0,
             last_pitch: 0.0,
             lfo_phase: 0.0,
             lfo_hold: 0.0,
             rng: RNG_SEED,
+            asleep: false,
         })
     }
 
     fn note_on(&mut self, key: Key, vel: f32) {
-        while let Some(previous) = self.sustain.take_for_pitch(key.pitch) {
-            self.note_off(previous);
-        }
         let glide_on = self.parameters[Param::Glide as usize] > 0.001;
         let target = note_frequency(key.pitch);
         let mono = self.parameters[Param::Mono as usize] >= 0.5;
         let had_held = self.held.last().is_some();
         if mono {
-            self.held.push(key, true);
+            self.held.push_repeat(key, true);
         }
         let index = if mono {
             0
@@ -198,9 +199,6 @@ impl Bass {
         let voice = &mut self.voices[index];
         let fresh = !mono || voice.amp.stage == Stage::Off;
         if fresh {
-            if !mono {
-                self.sustain.forget(voice.note);
-            }
             *voice = Voice {
                 phase: [0.0, 0.25, 0.0],
                 pitch: if mono && glide_on && self.last_pitch > 0.0 {
@@ -218,6 +216,8 @@ impl Bass {
             && had_held
             && voice.amp.playing();
         voice.note = key;
+        self.order += 1;
+        voice.order = self.order;
         voice.target = target;
         voice.key_octave = (f64::from(key.pitch) - 60.0) / 12.0;
         if !legato {
@@ -246,7 +246,8 @@ impl Bass {
         } else if let Some(voice) = self
             .voices
             .iter_mut()
-            .find(|voice| voice.amp.playing() && voice.note == key)
+            .filter(|voice| voice.amp.playing() && voice.note == key)
+            .min_by_key(|voice| voice.order)
         {
             voice.release();
         }
@@ -316,61 +317,29 @@ impl VoiceEngine for Bass {
         ]))
     }
 
+    fn wake_from_idle(&mut self) {
+        self.asleep = false;
+    }
+
     fn event(&mut self, event: &MidiEvent) {
-        let key = |id, pitch| Key {
-            id,
-            pitch,
-            channel: event.channel,
-        };
+        self.asleep = false;
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: 0.0,
+                ..
             }
-            | MidiEventKind::NoteOff { note_id, pitch, .. } => {
-                let key = key(note_id, pitch);
-                // The mode can change between note-on and note-off.
-                let sounding = self.held.contains(key)
-                    || self
-                        .voices
-                        .iter()
-                        .any(|voice| voice.note == key && voice.amp.playing());
-                if sounding && !self.sustain.defer(key) {
-                    self.note_off(key);
-                }
-            }
+            | MidiEventKind::NoteOff { pitch, .. } => self.note_off(Key { pitch }),
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: vel,
-            } => self.note_on(key(note_id, pitch), vel),
-            MidiEventKind::Controller {
-                controller: 128,
-                value,
                 ..
-            } => {
-                self.bend = if value == 0.0 {
-                    self.parameters[Param::Bend as usize]
-                } else {
-                    0.5 + value * 0.5
-                };
-            }
+            } => self.note_on(Key { pitch }, vel),
             MidiEventKind::Controller {
                 controller: 1,
                 value,
                 ..
             } => self.mod_wheel = value,
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
-                ..
-            } => {
-                self.sustain.pedal(event.channel, value);
-                while let Some(key) = self.sustain.release_next() {
-                    self.note_off(key);
-                }
-            }
             MidiEventKind::AllNotesOff
             | MidiEventKind::Controller {
                 controller: 120 | 123,
@@ -385,7 +354,6 @@ impl VoiceEngine for Bass {
         self.last_voice = None;
         self.envelope_trace = IDLE_ENVELOPE_PAIR;
         self.held = Held::default();
-        self.sustain = Sustain::default();
     }
 
     fn reset(&mut self) {
@@ -403,6 +371,9 @@ impl VoiceEngine for Bass {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        if self.asleep {
+            return;
+        }
         use Param::*;
         let parameters = &self.parameters;
         let get = |param| parameters[param as usize];
@@ -544,6 +515,7 @@ impl VoiceEngine for Bass {
             frame[0] += signal * pan[0];
             frame[1] += signal * pan[1];
         }
+        self.asleep = (self.voices.iter()).all(|voice| voice.amp.stage == Stage::Off);
         self.envelope_trace = self
             .last_voice
             .map(|index| &mut self.voices[index])

@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -210,13 +213,7 @@ fn invalid_role_edits_reject_the_whole_run_even_when_caught() {
             }}}});
         "#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{source}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
     }
     let source = r#"
         tool({can:'read', run() {
@@ -296,7 +293,7 @@ fn replacing_an_external_midi_instrument_releases_its_saved_role_in_the_same_run
 #[test]
 fn failure_in_a_later_command_rolls_back_creation_on_an_empty_project() {
     let host = host();
-    let mut session = ProjectSession::new(ProjectDocument::new());
+    let session = ProjectSession::new(ProjectDocument::new());
     let before = session.document().manifest().clone();
     let stamp = session.stamp();
     let cancel = Cancellation::default();
@@ -308,10 +305,10 @@ fn failure_in_a_later_command_rolls_back_creation_on_an_empty_project() {
             nota.set_loop({enabled:true, startBeat:5, endBeat:4});
         }});
     "#;
-    let staged = stage(&host, &session, source, &cancel).unwrap();
+    // The script can handle this error (CatalogBridge.cs 176-186).
     assert!(matches!(
-        host.commit(&mut session, staged, &cancel),
-        Err(ScriptError::Session(_))
+        stage(&host, &session, source, &cancel),
+        Err(ScriptError::Rejected(_))
     ));
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &before);
@@ -568,10 +565,7 @@ fn script_rejects_bound_roles_invalid_arguments_and_playing_transport() {
             }}}});
         "#
         );
-        assert!(matches!(
-            stage(&host, &session, &source, &cancel),
-            Err(ScriptError::Rejected(_))
-        ));
+        refused(&source, |source| stage(&host, &session, source, &cancel));
     }
     let source = r#"
         tool({can:'change',run() {
@@ -787,7 +781,7 @@ fn create_role_can_bind_only_the_selected_output_in_one_stopped_edit() {
     assert!(selected_output(&host, &session, source, &cancel, false, || true).is_err());
     let over_budget = source.replace(
         "const role =",
-        "for(let i=0;i<255;i++) nota.set_tempo({bpm:130}); const role =",
+        "for(let i=0;i<16*1024;i++) nota.set_tempo({bpm:130}); const role =",
     );
     assert!(selected_output(&host, &session, &over_budget, &cancel, true, || true).is_err());
     let bad = source.replace("nota.list_midi_outputs()[0].uid", "'other-output'");
@@ -829,6 +823,121 @@ fn create_role_can_bind_only_the_selected_output_in_one_stopped_edit() {
     assert!(!session.can_undo());
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &saved);
+}
+
+// MidiTools.cs 178-225: within the owner's MIDI sharing grant, get_midi_routes and
+// get_external_midi report shared port handles, names, and availability without leaking raw UIDs.
+#[test]
+fn f2315_midi_routes_report_shared_port_names_and_availability_only() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["midiOutputRoles"] = json!([
+        {"id":"stage", "name":"Stage synth", "outputUid":"private-out-1", "outputName":"Raw Out"},
+        {"id":"unshared", "name":"Private", "outputUid":"private-out-2", "outputName":"Secret Out"}
+    ]);
+    manifest["tracks"] = json!([
+        {"type":1,"name":"Direct","midiInputs":[
+            {"uid":"private-in-1","channels":1},
+            {"uid":"private-in-2","channels":2}
+        ],"instrument":{"kind":19,"externalMidi":{
+            "outputUid":"private-out-1","channel":3
+        }}},
+        {"type":1,"name":"Follower","instrument":{"kind":19,"externalMidi":{
+            "roleId":"stage","outputUid":"private-out-1","channel":4
+        }}},
+        {"type":1,"name":"Hidden","instrument":{"kind":19,"externalMidi":{
+            "outputUid":"private-out-2","channel":5
+        }}}
+    ]);
+    let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let host = host();
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:'read', run() {
+            const tracks = nota.get_overview().tracks;
+            return {
+                routes: nota.get_midi_routes(),
+                byInput: nota.get_midi_routes({source:'midi-input-11'}).map(r => r.trackName),
+                byOutput: nota.get_midi_routes({destination:'midi-output-22'}).map(r => r.trackName),
+                direct: nota.get_external_midi({trackId:tracks[0].id}),
+                follower: nota.get_external_midi({trackId:tracks[1].id}),
+                hidden: nota.get_external_midi({trackId:tracks[2].id}),
+                roles: nota.list_midi_output_roles(),
+            };
+        }});
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let run = host
+        .prepare(&session, source, json!({}))
+        .unwrap()
+        .with_shared_midi_routes(
+            &session,
+            &[ndms_scripts::SharedMidiInput {
+                project_uid: "private-in-1".into(),
+                handle: "midi-input-11".into(),
+                name: "Keystep".into(),
+                availability: "available".into(),
+            }],
+            &[ndms_scripts::SharedMidiOutput {
+                project_uid: "private-out-1".into(),
+                handle: "midi-output-22".into(),
+                name: "Prophet".into(),
+            }],
+        )
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let mut session = session;
+    let data = host.commit(&mut session, staged, &cancel).unwrap().result;
+    let text = data.to_string();
+    for secret in [
+        "private-in-1",
+        "private-in-2",
+        "private-out-1",
+        "private-out-2",
+        "Secret Out",
+    ] {
+        assert!(!text.contains(secret), "leaked {secret} in {text}");
+    }
+    assert_eq!(
+        data["routes"][0]["inputs"],
+        json!([
+            {"key":"midi-input-11","name":"Keystep","detail":"1","availability":"available"},
+            {"key":null,"name":null,"detail":"2","availability":"configured"}
+        ])
+    );
+    assert_eq!(
+        data["routes"][0]["destination"],
+        json!({"key":"midi-output-22","name":"Prophet","detail":"3","availability":"available"})
+    );
+    assert_eq!(
+        data["routes"][1]["destination"],
+        json!({"key":"role:stage","name":"Stage synth","detail":"4","availability":"available"})
+    );
+    assert_eq!(
+        data["routes"][2]["destination"],
+        json!({"key":null,"name":null,"detail":"5","availability":"configured"})
+    );
+    assert_eq!(data["byInput"], json!(["Direct"]));
+    assert_eq!(data["byOutput"], json!(["Direct", "Follower"]));
+    assert_eq!(
+        data["direct"],
+        json!({"outputUid":"midi-output-22","outputName":"Prophet","role":null,"channel":"3","availability":"available","dropped":null})
+    );
+    assert_eq!(
+        data["follower"],
+        json!({"outputUid":null,"outputName":"Prophet","role":"Stage synth","channel":"4","availability":"available","dropped":null})
+    );
+    assert_eq!(
+        data["hidden"],
+        json!({"outputUid":null,"outputName":null,"role":null,"channel":"5","availability":"configured","dropped":null})
+    );
+    assert_eq!(
+        data["roles"],
+        json!([
+            {"id":"stage","name":"Stage synth","outputUid":"midi-output-22","outputName":"Prophet","availability":"available","usedBy":["Follower"]},
+            {"id":"unshared","name":"Private","availability":"configured","usedBy":[]}
+        ])
+    );
 }
 
 #[test]

@@ -32,6 +32,7 @@ pub fn map_mosaic_files<E: From<InstrumentError>>(
     let (_, references) = Program::parse(text)?;
     let mut references = references.into_iter();
     let mut mapped = String::with_capacity(text.len());
+    let mut notes = Vec::new();
     for line in text.lines() {
         // A `file` line without a path is no record (MosaicProgram.cpp:59-63).
         let mut fields = line.split_ascii_whitespace();
@@ -40,11 +41,12 @@ pub fn map_mosaic_files<E: From<InstrumentError>>(
             .flatten();
         let target = match record {
             Some(source) => {
+                let note = named::note(&source.reference);
                 let slot = match source.copy {
                     Some(slot) => Some(slot),
                     None => bundle_sample_index(&source.reference)?,
                 };
-                map(&MosaicFile {
+                let target = map(&MosaicFile {
                     font: u64::try_from(source.index)
                         .ok()
                         .map(|sample| MosaicFontRange {
@@ -54,7 +56,11 @@ pub fn map_mosaic_files<E: From<InstrumentError>>(
                         }),
                     reference: source.reference,
                     slot,
-                })?
+                })?;
+                // A bundled sample no longer tells its name.
+                let bundled = |target: &String| target.starts_with(MOSAIC_SAMPLE_PREFIX);
+                notes.push(note.filter(|_| target.as_ref().is_some_and(bundled)));
+                target
             }
             None => None,
         };
@@ -66,6 +72,9 @@ pub fn map_mosaic_files<E: From<InstrumentError>>(
             None => mapped.push_str(line),
         }
         mapped.push('\n');
+    }
+    if notes.iter().any(Option::is_some) {
+        mapped = named::with_notes(&mapped, &notes);
     }
     Ok(mapped)
 }

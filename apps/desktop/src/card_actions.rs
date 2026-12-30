@@ -22,6 +22,7 @@ use crate::{
     files,
 };
 
+mod auto_shift;
 pub(crate) mod rack_sample;
 pub(crate) mod rhythm;
 mod strata;
@@ -571,7 +572,7 @@ impl Desktop {
                 let root = path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .and_then(crate::analysis::detect_root)
+                    .and_then(ndms_instruments::detect_root)
                     .unwrap_or(60);
                 // The approved display label keeps local filenames out of shareable projects.
                 let assignment = session

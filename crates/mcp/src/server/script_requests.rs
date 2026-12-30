@@ -91,7 +91,7 @@ impl McpServer {
             crate::PluginAddress::parse(arguments)?;
             let base64 = arguments["base64State"].as_str().unwrap_or_default();
             if base64.is_empty()
-                || base64.len() > crate::plugin_tools::MAX_STATE.div_ceil(3) * 4
+                || base64.len() > crate::plugin_tools::MAX_SCRIPT_STATE.div_ceil(3) * 4
                 || !base64.len().is_multiple_of(4)
                 || !base64
                     .bytes()
@@ -350,6 +350,7 @@ mod tests {
             runtime: Verified,
             basic_pitch: Verified,
             ht_demucs: Missing,
+            manual_search: Missing,
         };
         server.set_model_inventory(Some(models)).unwrap();
         assert!(server.script_host_tools(stamp).1.is_empty());

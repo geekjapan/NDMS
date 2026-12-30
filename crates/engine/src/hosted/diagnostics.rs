@@ -48,6 +48,7 @@ fn processor(rate: u32) -> Result<(HostedProcessor, TraceSink), HostedInsertErro
             budget: super::budget::WorkerBudget::new(),
             stopped_at: u64::MAX.into(),
             sample_phase: 0.into(),
+            scene_meter: 0.into(),
         }),
         automation::AutomationLanes::empty(rate),
     )?;
@@ -1690,11 +1691,14 @@ mod tests {
         ];
         saturated.push(event(
             10,
-            MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
-                note_id: 6,
-                pitch: 24,
-                velocity: 100,
-            }),
+            MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOn {
+                    note_id: 6,
+                    pitch: 24,
+                    velocity: 100,
+                },
+                addressed: false,
+            },
         ));
         saturated.push(event(
             12,
@@ -1712,10 +1716,13 @@ mod tests {
             &[
                 event(
                     0,
-                    MidiEventKind::ArticulationAction(ArticulationAction::KeyOff {
-                        note_id: 6,
-                        pitch: 24,
-                    }),
+                    MidiEventKind::ArticulationAction {
+                        action: ArticulationAction::KeyOff {
+                            note_id: 6,
+                            pitch: 24,
+                        },
+                        addressed: false,
+                    },
                 ),
                 event(
                     0,

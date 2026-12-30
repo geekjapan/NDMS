@@ -90,7 +90,24 @@ impl<'a> Candidate<'a> {
     }
 
     pub(crate) fn stage_tracked_state(&mut self, bytes: &[u8]) -> Result<String, SessionError> {
-        let (document, reference, introduced) = self.document.with_retained_plugin_state(bytes)?;
+        self.stage_tracked_state_within(bytes, ndms_project::MAX_STATE_BYTES)
+    }
+
+    pub(crate) fn stage_rack_state(
+        &mut self,
+        rack: &ndms_racks::RackState,
+    ) -> Result<String, SessionError> {
+        self.stage_tracked_state_within(&rack.encode()?, ndms_project::MAX_RACK_STATE_BYTES)
+    }
+
+    pub(crate) fn stage_tracked_state_within(
+        &mut self,
+        bytes: &[u8],
+        maximum: usize,
+    ) -> Result<String, SessionError> {
+        let (document, reference, introduced) = self
+            .document
+            .with_retained_plugin_state_within(bytes, maximum)?;
         if introduced {
             self.state_prune_candidates.insert(reference.clone());
         }
@@ -127,6 +144,11 @@ impl<'a> Candidate<'a> {
                 .prune_prepared_audio(&self.manifest, self.sample_prune_candidates);
         }
         Ok((self.document, self.manifest, self.ids.shared))
+    }
+
+    /// Whether any controller assignment has to follow the devices and chains it addresses.
+    pub(crate) fn has_controller_rows(&self) -> bool {
+        !self.document.midi_map_rows().is_empty() || self.document.controller_overrides().is_some()
     }
 
     pub(crate) fn sync_track_sidecars(&mut self) -> Result<(), SessionError> {
@@ -322,7 +344,7 @@ impl<'a> Candidate<'a> {
             SetMute { track, value } => set_mute(self.track_mut(*track)?, *value)?,
             SetSolo { track, value } => set_solo(self.track_mut(*track)?, *value)?,
             SetTempo { bpm } => {
-                validate_number(*bpm, 20., 300., "tempo must be between 20 and 300 BPM")?;
+                validate_number(*bpm, 20., 999., "tempo must be between 20 and 999 BPM")?;
                 self.set_base_tempo(*bpm)?;
             }
             MapTempoBoundary {
@@ -467,6 +489,17 @@ impl<'a> Candidate<'a> {
                 PreparedSampleTarget::RhythmVoice {
                     track: *track,
                     voice: *voice,
+                },
+            )?,
+            AddMosaicZone {
+                track,
+                changes,
+                sample,
+            } => sample.install(
+                self,
+                PreparedSampleTarget::MosaicZone {
+                    track: *track,
+                    changes: *changes,
                 },
             )?,
             AddPreparedSessionAudio {
@@ -1203,29 +1236,16 @@ impl<'a> Candidate<'a> {
             } => {
                 crate::hosted::set_state(self, *device, Some(expected_state.as_deref()), bytes)?;
             }
+            RecordHostedParameter { .. } => {
+                return Err(SessionError::InvalidEdit(
+                    "a recorded plug-in move needs an automation lane",
+                ));
+            }
             SetHostedPluginPreview {
                 device,
                 plugin,
                 bytes,
             } => crate::hosted::set_preview(self, *device, *plugin, bytes)?,
-            RecordHostedParameter {
-                device,
-                plugin,
-                value,
-                ..
-            } => {
-                if !value.is_finite() || !(0.0..=1.0).contains(value) {
-                    return Err(SessionError::InvalidEdit(
-                        "hosted parameter value out of range",
-                    ));
-                }
-                let (_, _, node) =
-                    crate::hosted::automation_at(&self.manifest, &self.ids, *device, *plugin)
-                        .ok_or(SessionError::InvalidEdit("hosted device identity changed"))?;
-                if node["bypassed"] == true {
-                    return Err(SessionError::InvalidEdit("hosted device is bypassed"));
-                }
-            }
             GenerateNoteVibrato {
                 clip,
                 notes,
@@ -1247,6 +1267,22 @@ impl<'a> Candidate<'a> {
                     fade: *fade_ms / 1000.0,
                 },
                 *replace_bend,
+            )?,
+            GenerateNoteVibratoController {
+                clip,
+                notes,
+                controller,
+                depth_percent,
+                delay_ms,
+                fade_ms,
+            } => pitch_expression::generate_controller(
+                self,
+                *clip,
+                notes,
+                *controller,
+                *depth_percent,
+                *delay_ms / 1000.0,
+                *fade_ms / 1000.0,
             )?,
             StoreNoteLilt { clip, takes } => lilt::store(self, *clip, takes)?,
             SetNoteLiltBypass {
@@ -1444,6 +1480,7 @@ impl<'a> Candidate<'a> {
                     | PasteNotes { .. }
                     | ReplaceClipControllerCurve { .. }
                     | GenerateNoteVibrato { .. }
+                    | GenerateNoteVibratoController { .. }
                     | StoreNoteLilt { .. }
                     | SetNoteLiltBypass { .. }
                     | RemoveNoteLilt { .. }

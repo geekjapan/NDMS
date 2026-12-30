@@ -2,6 +2,7 @@
 // Adapted from Nota's EnvelopeCommands and CommandCatalog.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use eframe::egui;
 use ndms_session::{ClipEnvelopeLane, ClipId, Stamp};
 use serde::{Deserialize, Serialize};
 
@@ -19,9 +20,16 @@ pub(crate) enum EnvelopeCommand {
     Reset,
     ResetRange,
     ResetAll,
+    /// The Edit commands of the window, while the envelope has the keyboard (EnvelopeKeys.Run).
+    Cut,
+    Copy,
+    Paste,
+    Duplicate,
+    Delete,
 }
 
 impl EnvelopeCommand {
+    /// The commands of envelopes alone.
     pub(crate) const ALL: [(Self, &str, &str); 11] = [
         (
             Self::SelectAll,
@@ -87,6 +95,8 @@ pub(crate) struct EnvelopeTarget {
 #[derive(Clone, Copy)]
 pub(crate) struct EnvelopeContext {
     pub(crate) target: EnvelopeTarget,
+    /// The widget that gives the envelope the keyboard.
+    pub(crate) widget: egui::Id,
     pub(super) points: usize,
     pub(super) selected: usize,
     pub(super) range: bool,
@@ -104,6 +114,8 @@ impl EnvelopeContext {
             InsertShape | ResetAll => true,
             CleanUp => self.points >= 3,
             ResetRange => self.range && self.points > 0,
+            // They stop here even with nothing to act on, so none reaches the clip behind.
+            Cut | Copy | Paste | Duplicate | Delete => true,
         }
     }
 }

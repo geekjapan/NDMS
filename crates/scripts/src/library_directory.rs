@@ -29,7 +29,7 @@ impl LibraryDirectory {
         let handle = open_directory(path, create)?;
         #[cfg(windows)]
         let (handle, ancestors) = {
-            let mut handles = ndms_project::windows_files::lock_directory(path, create)?;
+            let mut handles = ndms_project::windows_files::lock_publish_directory(path, create)?;
             (handles.pop().expect("checked drive handle"), handles)
         };
         #[cfg(not(any(unix, windows)))]
@@ -325,33 +325,11 @@ impl LibraryDirectory {
         destination: &OsStr,
         replace: bool,
     ) -> io::Result<()> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-
-        let source: Vec<_> = self
-            .path
-            .join(source)
-            .as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect();
-        let destination: Vec<_> = destination_directory
-            .path
-            .join(destination)
-            .as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect();
-        let flags = if replace {
-            MOVEFILE_REPLACE_EXISTING
-        } else {
-            0
-        };
-        // SAFETY: both strings are NUL-terminated and live through the call.
-        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        ndms_project::windows_files::move_file(
+            &self.path.join(source),
+            &destination_directory.path.join(destination),
+            replace,
+        )
     }
 }
 

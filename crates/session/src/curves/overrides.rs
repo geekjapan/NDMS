@@ -530,6 +530,18 @@ impl ProjectSession {
             .map(|target| self.manual_automation.contains(&target))
     }
 
+    /// Whether a lane with points addresses this plug-in parameter.
+    pub fn hosted_parameter_automated(
+        &self,
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
+    ) -> bool {
+        ManualTarget::HostedParameter(device, plugin, parameter)
+            .locate(&self.current)
+            .is_some()
+    }
+
     pub fn has_automation_overrides(&self) -> bool {
         self.automation_override_count() != 0
     }
@@ -577,7 +589,7 @@ impl ProjectSession {
 
     pub fn playback_document(&self) -> Result<Cow<'_, ProjectDocument>, SessionError> {
         let document = self.document();
-        if self.manual_automation.is_empty() {
+        if self.manual_automation.is_empty() && self.direct_parameters.is_empty() {
             return Ok(Cow::Borrowed(document));
         }
         let mut manifest = document.manifest().clone();
@@ -595,11 +607,13 @@ impl ProjectSession {
         if self.tempo_overridden() {
             super::mapping::place_starts(&mut manifest, None)?;
         }
+        self.mark_direct_parameters(&mut manifest);
         Ok(Cow::Owned(document.with_manifest(manifest)?))
     }
 
     pub(crate) fn prune_manual_automation(&mut self) {
         self.manual_automation
             .retain(|target| target.locate(&self.current).is_some());
+        self.prune_direct_parameters();
     }
 }

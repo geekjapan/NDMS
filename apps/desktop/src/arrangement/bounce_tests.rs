@@ -166,6 +166,43 @@ fn f1858_edit_and_lane_and_clip_menus_use_the_correct_insert_position() {
 }
 
 #[test]
+fn f1858_the_lane_menu_says_why_bounced_audio_cannot_be_pasted() {
+    let mut ui = selected();
+    ui.ctx.style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let stamp = ui.workspace().session.stamp();
+    let track = ui.workspace().session.track_id(0).unwrap();
+    for (recording, expected) in [
+        (false, "Stop playback before rendering tracks."),
+        (true, crate::FINISH_RECORDING),
+    ] {
+        let _pending = recording.then(|| ui.app.recording.test_pending_slot(stamp, track, 0));
+        ui.app.playback.playing = !recording;
+        let frame = ui.frame(vec![]);
+        let lane = row(&frame, "Print arrangement lane");
+        let menu = right_click(&mut ui, pos2(lane.left() + 7. * 64., lane.center().y));
+        let entry = row(&menu, "Paste bounced audio").center();
+        // egui shows no tooltip in the first 0.1 seconds after a click.
+        for _ in 0..8 {
+            ui.frame(vec![]);
+        }
+        ui.frame(vec![Event::PointerMoved(entry)]);
+        let shown = ui.frame(vec![]);
+        let nodes = shown.platform_output.accesskit_update.unwrap().nodes;
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, node)| [node.label(), node.value()].contains(&Some(expected))),
+            "{expected}"
+        );
+        ui.frame(vec![key(egui::Key::Escape, Modifiers::NONE, false)]);
+        assert!(ui.app.freeze.is_none());
+    }
+}
+
+#[test]
 fn f1858_native_paste_release_cancel_and_changed_project_discard_the_result() {
     let mut ui = selected();
     let before = manifest(&ui).clone();

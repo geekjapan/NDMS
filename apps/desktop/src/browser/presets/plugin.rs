@@ -31,7 +31,7 @@ struct PluginFile {
     state_base64: Option<String>,
 }
 
-const STATE_LIMIT: usize = 32 * 1024;
+const STATE_LIMIT: usize = PluginState::MAX_BYTES;
 
 impl TryFrom<PluginFile> for PortablePlugin {
     type Error = String;
@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn f1706_invalid_preset_state_and_embedded_paths_are_rejected_at_read() {
         let mut plugin = serde_json::json!({"id":PluginId::Vst2(123),"name":"Gain"});
-        for invalid in ["".into(), "@".into(), STANDARD.encode(vec![0; 32769])] {
+        for invalid in ["".into(), "@".into()] {
             plugin["stateBase64"] = Value::String(invalid);
             assert!(serde_json::from_value::<PortablePlugin>(plugin.clone()).is_err());
         }

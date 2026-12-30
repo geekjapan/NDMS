@@ -19,6 +19,8 @@ pub mod private;
 #[cfg(windows)]
 pub use filesystem::publish_new_bundle_on_windows;
 use filesystem::{Destination, Stage};
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+pub use filesystem::{lacks_rename_flags, rename_new};
 
 #[derive(Debug, Error)]
 pub enum SaveError {

@@ -6,7 +6,9 @@ use crate::core_audio::{
     buffer_frames, channels, device_ids, id, is_alive, latency_frames, sample_rate, string_property,
 };
 use crate::{IoError, backend_error};
-use coreaudio::audio_unit::{AudioUnit, Element, IOType, Scope};
+use coreaudio::audio_unit::{
+    AudioUnit, Element, IOType, Scope, macos_helpers::get_default_device_id,
+};
 use objc2_audio_toolbox::{
     AURenderCallbackStruct, AudioUnit as NativeAudioUnit, AudioUnitRender,
     AudioUnitRenderActionFlags, kAudioComponentErr_NotPermitted,
@@ -29,6 +31,10 @@ use std::{
 };
 
 pub(super) type Device = u32;
+
+pub(super) fn default_id() -> Option<String> {
+    get_default_device_id(true).and_then(id)
+}
 
 pub(super) fn select(device_id: &str) -> Result<InputDevice, IoError> {
     if device_id

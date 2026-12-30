@@ -495,3 +495,45 @@ fn f1760_a_created_multisample_reads_only_the_approved_folders() {
         far.is_some_and(|far| far.prepare(&|| false).is_ok())
     });
 }
+
+#[test]
+fn f1760_presets_in_another_mosaic_packs_folder_appear_in_packs_and_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let samples = base.join("Samples");
+    let state = base.join("State");
+    let other_packs = base.join("CustomMosaicPacks");
+    fs::create_dir(&samples).unwrap();
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&other_packs).unwrap();
+    tone(&samples.join("Bell_C4.wav"), 261.63);
+    // Write a preset into an alternate Mosaic Packs folder (not under state/Mosaic Packs).
+    let folder = other_packs.join("ExternalPack");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("Brass.notapreset"),
+        json!({
+            "FormatVersion": 1,
+            "DisplayName": "Brass",
+            "Type": "builtin-instrument",
+            "BuiltinKind": 17,
+            "MosaicProgram": "mosaic 1\nfile samples:Bell_C4.wav\ngroup\nzone f=0 root=60 klo=0 khi=127\n",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut studio = Studio::new(&samples);
+    studio.browser.state_root = Some(state);
+    studio
+        .browser
+        .set_extra_mosaic_packs_folder(Some(other_packs));
+    studio.open();
+    studio.click("Packs");
+    studio.wait("alternate Mosaic Packs preset", |studio, _| {
+        studio.browser.devices.packs.find("Brass").is_some()
+    });
+    let preset = studio.browser.devices.packs.find("Brass").unwrap();
+    assert_eq!(preset.label(), "ExternalPack / Brass");
+    assert!(preset.prepare(&|| false).is_ok());
+}

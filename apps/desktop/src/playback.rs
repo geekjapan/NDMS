@@ -14,12 +14,28 @@ pub(crate) mod external_midi;
 #[cfg(not(test))]
 mod host;
 #[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+mod hosted_live;
+#[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub(crate) mod hosted_loading;
 #[cfg(test)]
 use asio::startup_tests::host;
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(crate) use hosted_live::PlayingDevice;
 mod listener;
 pub(crate) use listener::ListenerGraph;
 mod mapped_session;
@@ -30,6 +46,7 @@ pub(crate) use output_routing::{ClickOutput, CueMonitor, MainOutput, OutputPairs
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
 pub(crate) mod piano_preview;
+mod played_parameters;
 pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
@@ -231,6 +248,8 @@ pub(crate) enum GraphChange {
     MidiNotes,
     Tempo,
     ListenerTempo,
+    /// A listener tempo that the running take continues through.
+    TakeTempo,
     StrataTempo {
         source: GraphStamp,
         effect: ndms_engine::EffectId,
@@ -248,7 +267,7 @@ impl GraphChange {
     fn changes_tempo(self) -> bool {
         matches!(
             self,
-            Self::Tempo | Self::ListenerTempo | Self::StrataTempo { .. }
+            Self::Tempo | Self::ListenerTempo | Self::TakeTempo | Self::StrataTempo { .. }
         )
     }
 }
@@ -346,6 +365,8 @@ struct HostedWorker {
     facts: hosted_loading::CardFacts,
     parameters: Arc<[ndms_plugins::ParameterInfo]>,
     automation: Option<HostedAutomation>,
+    info: Arc<PluginInfo>,
+    touches: ndms_plugins::ParameterTouches,
     cv_ports: Arc<[crate::studio::CvPort]>,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
@@ -514,11 +535,7 @@ impl DeviceMeters {
             return None;
         }
         let id = ndms_engine::EffectId {
-            node: if track == TrackId::MASTER {
-                ndms_engine::NodeId::Master
-            } else {
-                ndms_engine::NodeId::Track(session.track_index(track)?)
-            },
+            node: crate::devices_editor::node_id(session, track)?,
             slot: Some(slot),
         };
         Some((self.rate, self.effects.get(&id)?))
@@ -583,6 +600,15 @@ impl DeviceMeters {
     ) -> Option<&ndms_effects::ActionSender> {
         let (index, reader) = self.instrument_reader(session, track)?;
         reader.instrument_actions(index)
+    }
+
+    pub(crate) fn pitch_wheel(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<&ndms_instruments::PitchWheel> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        reader.pitch_wheel(index)
     }
 
     pub(crate) fn pendulum(
@@ -677,11 +703,7 @@ impl DeviceMeters {
         if self.graph != stamp(session) {
             return None;
         }
-        let node = if track == TrackId::MASTER {
-            ndms_engine::NodeId::Master
-        } else {
-            ndms_engine::NodeId::Track(session.track_index(track)?)
-        };
+        let node = crate::devices_editor::node_id(session, track)?;
         self.racks
             .iter()
             .find(|rack| rack.node == node && rack.address == address)
@@ -1031,6 +1053,14 @@ pub struct Playback {
     pub playing: bool,
     arrangement_bus_recording: bool,
     arrangement_play_anchor: f64,
+    /// A manual tempo leads over the Tempo lane in the current revision.
+    tempo_held: bool,
+    /// The lane took over from a manual tempo that the callback still plays.
+    tempo_released: bool,
+    /// The project tempo that the playhead already follows and the callback has not reached.
+    arriving_tempo: Option<TempoMap>,
+    /// The tempo that the playhead follows while the song still shows the one before it.
+    followed_tempo: Option<TempoMap>,
     pub(crate) transport_epoch: u64,
     // Unlike callback state, explicit commands do not advance as an owned stop settles.
     pub(crate) transport_command_epoch: u64,
@@ -1269,9 +1299,15 @@ impl HostedPlan {
                 }
                 .map_err(|error| error.to_string())?;
                 let info = wait_ready(&mut control, binding.id, cancelled)?;
+                if let Some(current) = current {
+                    control
+                        .continue_touches(&current.touches)
+                        .map_err(|_| "The plug-in did not accept its live controls.".to_owned())?;
+                }
                 (control, effect, info)
             };
             let automation = automation::approved_parameters(&binding, &info);
+            let touches = control.touches().clone();
             let cv_ports = hosted_loading::cv_ports(&info.parameters, control.starting_values());
             let control = Arc::new(Mutex::new(control));
             let node = binding.track.map_or(HostedNode::Master, HostedNode::Track);
@@ -1311,8 +1347,10 @@ impl HostedPlan {
             workers.push(HostedWorker {
                 binding,
                 facts: hosted_loading::CardFacts::from(&info),
-                parameters: info.parameters.into(),
+                parameters: info.parameters.clone().into(),
                 automation,
+                info: Arc::new(info),
+                touches,
                 cv_ports,
                 control,
                 continuation: insert.continuation().expect("prepared hosted binding"),
@@ -1963,6 +2001,14 @@ impl Playback {
         }
     }
 
+    /// Lets go of the project files that disk streaming keeps open. This closes the output, and
+    /// the next Play opens it again.
+    pub(crate) fn close_streamed_files(&mut self) {
+        if self.streaming == StreamingPolicy::Disk && self.has_graph() {
+            self.disconnect_output();
+        }
+    }
+
     pub fn hosted_plan(&self, session: &ProjectSession) -> Result<HostedPlan, String> {
         let mut plan = self.hosted_insert_plan(session)?;
         plan.custom = self.custom_permissions.plan(session)?;
@@ -2437,6 +2483,12 @@ impl Playback {
         let route = self.output_opened(route);
         self.transport_changed();
         self.dropouts = Default::default();
+        if let Some(output) = &self.output {
+            crate::daily_log::info(format_args!(
+                "Engine started · {:.0}\u{2009}Hz",
+                output.sample_rate()
+            ));
+        }
         self.stop_audio_tests();
         self.dsp_monitor.stream_changed();
         self.piano_preview = Default::default();
@@ -2571,7 +2623,8 @@ impl Playback {
             && self.external_midi.graph_dirty
             && (exclusive || asio_id(&self.route.settings).is_some())
         {
-            self.update_graph(ctx, session);
+            self.external_midi.graph_dirty = false;
+            self.reconnect_for_external_midi(ctx, session);
             return Err("The updated playback graph is still loading.".into());
         }
         if !needs_reconnect
@@ -2626,7 +2679,9 @@ impl Playback {
         if let Some(snapshot) = self.output.as_ref().map(Output::snapshot)
             && snapshot.playing
         {
-            self.beat = if !self.listener_graph.transport.is_empty()
+            self.beat = if let Some(tempo) = &self.arriving_tempo {
+                tempo.frame_to_beat(snapshot.position, snapshot.sample_rate)
+            } else if !self.listener_graph.transport.is_empty()
                 || self.session_transport_active(&snapshot)
                 || self.graph_target != Some(snapshot.stamp)
             {
@@ -2635,9 +2690,7 @@ impl Playback {
                 tempo.frame_to_beat(snapshot.position, snapshot.sample_rate)
             };
         }
-        if let Some(output) = &mut self.output {
-            output.control().stop_at_beat(self.beat);
-        }
+        self.stop_output_at(self.beat);
         self.arrangement_play_anchor = self.beat;
         self.playing = false;
         self.peak = [0.0; 2];
@@ -2722,9 +2775,7 @@ impl Playback {
             self.preparing = false;
             self.selecting_mapped_output = false;
         }
-        if let Some(output) = &mut self.output {
-            output.control().stop_at_beat(beat);
-        }
+        self.stop_output_at(beat);
         self.playing = false;
         self.peak = [0.0; 2];
         self.beat = beat;
@@ -2737,13 +2788,21 @@ impl Playback {
         self.routing_release = None;
         self.beat = beat.clamp(0.0, 1.0e9);
         self.arrangement_play_anchor = self.beat;
+        let frame = self.arriving_frame(self.beat);
         if let Some(output) = &mut self.output {
-            output.control().seek_beat(self.beat);
+            match frame {
+                Some(frame) => output.control().seek(frame),
+                None => output.control().seek_beat(self.beat),
+            }
         }
     }
 
     pub fn replace_project(&mut self) {
         self.stop();
+        self.tempo_held = false;
+        self.tempo_released = false;
+        self.arriving_tempo = None;
+        self.followed_tempo = None;
         let mapped_output = self.mapped_output.take();
         self.disconnect_output();
         self.mapped_output = mapped_output;
@@ -2913,6 +2972,86 @@ impl Playback {
         true
     }
 
+    /// The beat where playback was last started.
+    pub(crate) fn arrangement_play_anchor(&self) -> f64 {
+        self.arrangement_play_anchor
+    }
+
+    /// Follow a tempo edit with the playhead and the place that Stop returns to.
+    pub(crate) fn follow_tempo(&mut self, session: &ProjectSession, before: &TempoMap) {
+        let held = session.tempo_overridden();
+        let was_held = std::mem::replace(&mut self.tempo_held, held);
+        self.tempo_released |= was_held && !held;
+        let followed = self.followed_tempo.take();
+        let before = followed.as_ref().unwrap_or(before);
+        let Ok(after) = session.playback_tempo() else {
+            return;
+        };
+        let (before, was_held) = self
+            .listener_graph
+            .tempo(session)
+            .unwrap_or_else(|| (before.clone(), was_held));
+        if self.move_playhead(&before, &after, held || was_held) {
+            self.arriving_tempo = (!held && !was_held).then_some(after);
+        }
+    }
+
+    /// Follow a tempo edit at once, for a transport command that comes before the song's refresh.
+    pub(crate) fn follow_unrefreshed_tempo(
+        &mut self,
+        session: &ProjectSession,
+        before: &TempoMap,
+    ) -> Option<TempoMap> {
+        self.follow_tempo(session, before);
+        self.followed_tempo = session.playback_tempo().ok();
+        self.followed_tempo.clone()
+    }
+
+    /// A tempo written into the lane was held by hand while it was recorded.
+    pub(crate) fn release_recorded_tempo(&mut self) {
+        self.tempo_held = true;
+    }
+
+    /// The playhead keeps its time across a tempo change, so its beat moves. A tempo held over the
+    /// Tempo lane changes only the speed.
+    fn move_playhead(&mut self, before: &TempoMap, after: &TempoMap, held: bool) -> bool {
+        if before == after {
+            return false;
+        }
+        if !held {
+            let connecting = match &mut self.pending {
+                Some(GraphRequest {
+                    destination: GraphDestination::Open { start_at, .. },
+                    ..
+                }) => start_at.as_mut(),
+                _ => None,
+            };
+            for beat in [&mut self.beat, &mut self.arrangement_play_anchor]
+                .into_iter()
+                .chain(connecting)
+            {
+                *beat = after.beat_at_seconds(before.seconds_at(*beat)).max(0.0);
+            }
+        }
+        true
+    }
+
+    /// The graph that the callback still plays reads a beat at its own tempo.
+    fn arriving_frame(&self, beat: f64) -> Option<u64> {
+        let rate = self.output.as_ref()?.sample_rate();
+        Some(self.arriving_tempo.as_ref()?.beat_to_frame(beat, rate))
+    }
+
+    fn stop_output_at(&mut self, beat: f64) {
+        let frame = self.arriving_frame(beat);
+        if let Some(output) = &mut self.output {
+            match frame {
+                Some(frame) => output.control().stop_at(frame),
+                None => output.control().stop_at_beat(beat),
+            }
+        }
+    }
+
     pub(crate) fn update_graph_for_change(
         &mut self,
         ctx: &Context,
@@ -2929,6 +3068,19 @@ impl Playback {
                 return true;
             }
             change = GraphChange::Replace;
+        }
+        let target = stamp(session);
+        if self.pending.is_none()
+            && self.hosted_install.is_none()
+            && self.unpublished_non_routing_edit.is_none()
+            && self.listener_graph.transport.is_empty()
+            && !self.external_midi.graph_dirty
+            && self
+                .output
+                .as_mut()
+                .is_some_and(|output| output.control().requested_stamp() >= target)
+        {
+            return true;
         }
         if matches!(
             change,
@@ -3023,10 +3175,17 @@ impl Playback {
                 )
         {
             // A second edit may replace a tempo job before the callback sees it.
-            change = if self.unpublished_non_routing_edit == Some(GraphChange::ListenerTempo)
-                && matches!(change, GraphChange::ListenerTempo | GraphChange::Routing)
-            {
-                GraphChange::ListenerTempo
+            change = if matches!(
+                self.unpublished_non_routing_edit,
+                Some(GraphChange::ListenerTempo | GraphChange::TakeTempo)
+            ) && matches!(
+                change,
+                GraphChange::ListenerTempo | GraphChange::TakeTempo | GraphChange::Routing
+            ) {
+                match change {
+                    GraphChange::TakeTempo => change,
+                    _ => GraphChange::ListenerTempo,
+                }
             } else if change.changes_tempo()
                 || self
                     .unpublished_non_routing_edit
@@ -3086,6 +3245,7 @@ impl Playback {
                     change,
                     GraphChange::Routing
                         | GraphChange::ListenerTempo
+                        | GraphChange::TakeTempo
                         | GraphChange::SessionSlotLength(_)
                 );
                 if hold_continues {
@@ -3138,6 +3298,30 @@ impl Playback {
         if self.output.is_none() {
             self.hosted_workers.clear();
             self.hosted_loads.disconnect();
+        }
+    }
+
+    fn reconnect_for_external_midi(&mut self, ctx: &Context, session: &ProjectSession) {
+        let start_at = self.playing.then_some(self.beat);
+        #[cfg(test)]
+        if self.test_silent_route {
+            if let Err(error) = self.prepare_test_output(ctx, session, start_at) {
+                self.setup_failed(error);
+            }
+            return;
+        }
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+        let result = if self.route.mode.is_exclusive() {
+            self.resume_wasapi_exclusive(ctx, session, start_at)
+        } else if asio_id(&self.route.settings).is_some() {
+            self.resume_asio(ctx, session, start_at)
+        } else {
+            self.open_shared_output(ctx, session, self.route.clone(), start_at)
+        };
+        #[cfg(not(any(all(windows, target_pointer_width = "64"), test)))]
+        let result = self.open_shared_output(ctx, session, self.route.clone(), start_at);
+        if let Err(error) = result {
+            self.setup_failed(error);
         }
     }
 
@@ -3327,6 +3511,9 @@ impl Playback {
             mut renderer,
             workers,
         } = graph;
+        if self.tempo_released && !self.tempo_held {
+            renderer.release_tempo();
+        }
         // A hosted attach inherits the live MIDI route at the callback boundary.
         if hosted_attach.is_some() {
             self.external_midi.inherit_clock(&mut renderer);
@@ -3482,10 +3669,11 @@ impl Playback {
                             }
                             GraphChange::MidiNotes => control.publish_midi_notes(target, renderer),
                             GraphChange::Replace => control.publish(target, renderer),
-                            GraphChange::Tempo => control.publish_preserving_beat(target, renderer),
+                            GraphChange::Tempo => control.publish_tempo(target, renderer),
                             GraphChange::ListenerTempo => {
                                 control.publish_listener_tempo(target, renderer)
                             }
+                            GraphChange::TakeTempo => control.publish_take_tempo(target, renderer),
                             GraphChange::StrataTempo { source, effect } => {
                                 control
                                     .publish_strata_tempo(prepared, renderer, source, effect)
@@ -3505,10 +3693,14 @@ impl Playback {
                     };
                     match result {
                         Ok(None) => {
-                            self.listener_graph = match destination {
-                                GraphDestination::Listener { preview, .. } => preview,
+                            let next = match destination {
+                                GraphDestination::Listener { preview, .. } => {
+                                    self.follow_listener_tempo(session, &preview);
+                                    preview
+                                }
                                 _ => ListenerGraph::default(),
                             };
+                            self.listener_graph = next;
                             self.install_bindings(bindings);
                         }
                         Ok(Some(receipt)) => {
@@ -3653,7 +3845,7 @@ impl Playback {
             && self.hosted_install.is_none()
         {
             self.external_midi.graph_dirty = false;
-            self.update_graph(ctx, session);
+            self.reconnect_for_external_midi(ctx, session);
         }
         self.poll_custom_replacement(ctx, session, hold_hosted_attach);
         // The panel rechecks the listener's grants and transport before publishing its result.
@@ -3686,6 +3878,10 @@ impl Playback {
         output.control().reclaim();
         let status = host::status(output);
         let snapshot = output.control().snapshot();
+        if snapshot.stamp == stamp(session) {
+            self.arriving_tempo = None;
+            self.tempo_released = false;
+        }
         let unavailable = status.needs_reconnect
             || snapshot.faulted
             || snapshot.closed
@@ -3873,7 +4069,9 @@ impl Playback {
             self.external_midi.monitor_stopped();
         } else if self.playing && playing {
             let session_active = self.session_transport_active(&snapshot);
-            self.beat = if session_active
+            self.beat = if let Some(tempo) = &self.arriving_tempo {
+                tempo.frame_to_beat(position, sample_rate)
+            } else if session_active
                 || !self.listener_graph.transport.is_empty()
                 || self.graph_target != Some(snapshot.stamp)
             {
@@ -4225,6 +4423,12 @@ impl Playback {
             })
     }
 
+    /// The keys held on the computer keyboard, game controllers and phones, whatever track they
+    /// play (EngineRecordingMidi.cpp:66-82, 335-350).
+    pub(crate) fn input_pitches(&self) -> u128 {
+        self.keyboard_pitches() | self.remote_input.pitches()
+    }
+
     pub(crate) fn pressed_pitches(
         &mut self,
         session: &ProjectSession,
@@ -4416,8 +4620,16 @@ impl Playback {
     pub(crate) fn recording_session_clock(
         &mut self,
         request: SessionRequestId,
+        edited: Option<(u64, GraphStamp)>,
     ) -> Option<(u32, Option<u64>)> {
-        self.input_snapshot().map(|(rate, snapshot)| {
+        let clock = match edited {
+            Some((first, expected)) => {
+                let rate = self.output.as_ref()?.sample_rate();
+                self.take_clock(first, expected).map(|clock| (rate, clock))
+            }
+            None => self.input_snapshot(),
+        };
+        clock.map(|(rate, snapshot)| {
             (
                 rate,
                 snapshot
@@ -4702,6 +4914,9 @@ fn prepare_graph_document(
     destination: GraphDestination,
 ) -> Result<GraphRequest, String> {
     let plan = plan.into();
+    let tempo_held = session.tempo_overridden()
+        || matches!(&destination, GraphDestination::Listener { preview, .. }
+            if preview.tempo(session).is_some_and(|(_, held)| held));
     let silent_inputs = Playback::master_monitor_inputs(session);
     let hardware_routes = Playback::hardware_monitor_routes(session);
     let target = stamp(session);
@@ -4741,6 +4956,7 @@ fn prepare_graph_document(
                 plan.plan
                     .prepare_live(&document, rate, callback_frames, previous, &loader);
             let result = prepared.and_then(|mut graph| {
+                graph.renderer.hold_tempo(tempo_held);
                 graph.renderer.silence_master_monitor_inputs(silent_inputs);
                 graph.renderer.set_hardware_monitor_routes(hardware_routes);
                 if worker_cancel.load(Ordering::Acquire) {
@@ -5363,6 +5579,59 @@ fn lookahead_follows_saved_edits_and_stops_at_the_same_tempo_mapped_frame()
         if let Some((_, observer)) = playback.hybrid_observer {
             assert!(observer.stats(false).cache_hits > 0);
             assert_eq!(observer.failed_workers(), 0);
+        }
+    }
+    Ok(())
+}
+
+/// Windows refuses to rename a project folder while a file in it is open.
+#[cfg(target_os = "linux")]
+#[test]
+fn streamed_project_files_close_before_a_save_moves_the_folder()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let bundle = dir.path().canonicalize()?.join("Streamed.nota");
+    std::fs::create_dir(&bundle)?;
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 480_000],
+    }
+    .write_wav(&bundle.join("long.wav"))?;
+    std::fs::write(
+        bundle.join("project.json"),
+        serde_json::json!({
+            "formatVersion":39,"transport":{"bpm":120},
+            "tracks":[{"type":0,"audioClips":[{"sample":"long.wav"}]}]
+        })
+        .to_string(),
+    )?;
+    let open = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|path| path.starts_with(&bundle))
+            .count()
+    };
+    let ctx = Context::default();
+    let mut session = ProjectSession::new(ProjectDocument::open(&bundle)?);
+    let tempo = session.playback_tempo()?;
+    for (streaming, held) in [(false, false), (true, true)] {
+        let mut playback = Playback::default();
+        playback.set_streaming(streaming);
+        playback.prepare_test_output(&ctx, &session, Some(0.0))?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while playback.output.is_none() {
+            assert!(Instant::now() < deadline, "the silent output did not open");
+            playback.tick(&ctx, &mut session, &tempo, 99.0, Default::default(), |_| {});
+            assert_eq!(playback.error, None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(open() > 0, held);
+        playback.close_streamed_files();
+        assert_eq!(playback.output.is_some(), !held);
+        while open() > 0 {
+            assert!(Instant::now() < deadline, "a project file stayed open");
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
     Ok(())
@@ -6878,12 +7147,15 @@ mod tempo_recording_tests {
         let committed = await_clock(&mut app, &ctx, |snapshot| snapshot.stamp == target);
         assert_eq!(committed.session_bpm, 150.0);
         assert_eq!(committed.session_beat, 10.0);
+        // A seek reads the new tempo (reference RenderBlockLoop.cpp 396-407), so the outgoing
+        // graph already stands on the sample of beat 10 at 150 BPM.
         assert_eq!(old_clock.session_bpm, 120.0);
-        assert_eq!(old_clock.session_beat, 10.0);
+        assert_eq!(old_clock.session_beat, 8.0);
+        assert_eq!(old_clock.position, committed.position);
     }
 
     #[test]
-    fn f0120_pause_during_tempo_preparation_stops_at_the_same_beat_in_both_graphs() {
+    fn f0120_pause_during_tempo_preparation_stops_at_the_same_sample_in_both_graphs() {
         let ctx = Context::default();
         let mut app = Desktop::empty(None, Vec::new());
         app.replace(ProjectDocument::new(), &ctx);
@@ -6904,15 +7176,16 @@ mod tempo_recording_tests {
         let target = stamp(&workspace.session);
         app.revision_changed_for_graph(&ctx, GraphChange::Tempo);
         app.dispatch(Action::PlayPause, &ctx);
+        // Beat 10 at 120 BPM is beat 12.5 at 150 BPM: reference Transport.h 47-59.
         let paused = app.playback.beat;
-        assert!(paused >= 10.0);
+        assert!(paused >= 12.5);
         // The old clock must consume Pause before the UI publishes the prepared graph.
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let snapshot = app.playback.output.as_mut().unwrap().control().snapshot();
             assert_eq!(snapshot.stamp, original);
             if !snapshot.playing {
-                assert!((snapshot.session_beat - paused).abs() < 0.0001);
+                assert!((snapshot.session_beat * 1.25 - paused).abs() < 0.0001);
                 break;
             }
             assert!(Instant::now() < deadline, "software clock did not pause");
@@ -7012,5 +7285,39 @@ mod tempo_recording_tests {
         assert_eq!(committed.session_bpm, 60.0);
         assert!(committed.session_beat >= still_playing.session_beat);
         assert!(committed.position > still_playing.position);
+    }
+
+    #[test]
+    fn unchanged_stamp_graph_update_does_not_publish_a_stale_graph() {
+        let ctx = Context::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let tempo = session.playback_tempo().unwrap();
+        let mut playback = Playback::default();
+        playback
+            .prepare_test_output(&ctx, &session, Some(0.0))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !playback.studio_ready(&session) {
+            playback.tick(&ctx, &mut session, &tempo, 16.0, Default::default(), |_| {});
+            assert_eq!(playback.error, None);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // A no-op edit leaves the session stamp unchanged; requesting a graph update for the
+        // already-published stamp must not leave a stale publish job in flight.
+        playback.update_graph_for_change(&ctx, &session, GraphChange::SessionGates);
+        playback.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            playback.tick(&ctx, &mut session, &tempo, 16.0, Default::default(), |_| {});
+            assert_eq!(playback.error, None);
+            if !playback.preparing {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(playback.studio_ready(&session));
     }
 }

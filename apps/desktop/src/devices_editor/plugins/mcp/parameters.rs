@@ -146,6 +146,7 @@ impl PluginInspector {
                 .pending_open
                 .as_ref()
                 .is_none_or(|(t, _)| t.device != target.device)
+            && !self.live.moved(target.device)
             && target.matches(session, &self.binaries, &self.rack_approved)
     }
 

@@ -737,6 +737,7 @@ pub(super) fn renderer(
         metronome,
         click_sounds: Default::default(),
         tempo,
+        tempo_lead: super::TempoLead::Project,
         midi,
         midi_preview: false,
         faulted: false,
@@ -1097,7 +1098,7 @@ fn midi_sources(
         .collect()
 }
 
-fn prepare_midi_clip_volume(
+pub(crate) fn prepare_midi_clip_volume(
     track: &Value,
     tempo: &TempoMap,
     rate: f64,

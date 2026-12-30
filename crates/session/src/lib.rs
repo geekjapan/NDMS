@@ -14,8 +14,8 @@ mod controller_overrides;
 pub use controller_overrides::{ControllerOverride, ControllerTarget};
 mod curves;
 pub use curves::builtin::{
-    AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS,
-    automation_tempo_at, builtin_instrument_parameter_index,
+    AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_AUTOMATION_EDIT_POINTS,
+    MAX_BUILTIN_AUTOMATION_POINTS, automation_tempo_at, builtin_instrument_parameter_index,
 };
 use curves::overrides::ManualTarget;
 pub use curves::{ParameterCheckpoint, RecordedParameters};
@@ -64,6 +64,8 @@ pub use mosaic_authoring::{
 mod note_journal;
 mod prepared_sample;
 pub use prepared_sample::{PreparedSampleInfo, PreparedSampleTarget};
+mod played;
+pub use played::{MidiEffectAddress, RackMidiEffect};
 mod program_authoring;
 mod properties;
 mod rack_edit;
@@ -94,7 +96,10 @@ pub use track_authoring::TrackSnapshot;
 pub mod twin;
 
 pub use audio_clock::whole_frames;
-pub use audio_region::{AudioRegion, AudioSource, end_moved_timing};
+pub use audio_region::{
+    AudioRegion, AudioSource, end_moved_timing, forget_marked_region, keep_marked_region,
+    warp_markers_fit,
+};
 pub use clip_edit::audio_warp_editable;
 pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;
@@ -124,11 +129,11 @@ pub use ndms_racks::MacroMapping as RackMacroMapping;
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
 pub use rack_edit::hosted::{RackEffectPosition, RackHostedAddress, RackHostedPosition};
-pub use rack_edit::parse_rack_midi_note;
+pub use rack_edit::{NOT_A_RACK, parse_rack_midi_note};
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
 };
-pub use script_drafts::{ScriptDraft, script_drafts};
+pub use script_drafts::{ScriptDraft, document_with_script_drafts, script_drafts};
 pub use session_scenes::{
     SessionLandingRule, SessionScenePatch, SessionSlotPatch, SessionTakeLength,
     SessionTimeSignature,
@@ -304,10 +309,12 @@ pub struct ProjectSession {
     preview_group: Option<UndoGroup>,
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<ManualTarget>,
+    direct_parameters: Vec<rack_edit::direct::DirectParameter>,
     last_controller_edit: Option<Stamp>,
     kept_device_automation_at: Option<Stamp>,
     device_transfer_at: Option<(Stamp, DeviceTransferResult)>,
     velocity_wheel: Option<(Stamp, Stamp)>,
+    played: played::Played,
 }
 
 /// Owned by one request, including while it waits for approval between edits.
@@ -424,6 +431,8 @@ impl History {
 #[derive(Debug)]
 pub struct EditPreview {
     stamp: Stamp,
+    /// The state the edit was made on.
+    base: Snapshot,
     snapshot: Snapshot,
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
@@ -602,7 +611,7 @@ impl EditPreview {
             .ids
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
-        prepared_sample::info(self.document(), index, kind)
+        prepared_sample::info(self.document(), index, kind, None)
     }
 
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
@@ -650,10 +659,38 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
+            direct_parameters: Vec::new(),
             last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
             velocity_wheel: None,
+            played: Default::default(),
+        }
+    }
+
+    /// Read the project as an uncommitted preview leaves it. The view keeps this session's stamp
+    /// and identities and has no history. A preview that sets the tempo suspends the Tempo lane.
+    pub fn view_preview(&self, preview: &EditPreview, sets_tempo: bool) -> Self {
+        let mut manual_automation = self.manual_automation.clone();
+        if sets_tempo {
+            manual_automation.insert(ManualTarget::Tempo);
+        }
+        Self {
+            current: preview.snapshot.clone(),
+            stamp: self.stamp,
+            saved: note_journal::Saved::Unsaved,
+            saved_identity: None,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            preview_group: None,
+            piano_folds: self.piano_folds.clone(),
+            manual_automation,
+            direct_parameters: self.direct_parameters.clone(),
+            last_controller_edit: None,
+            kept_device_automation_at: None,
+            device_transfer_at: None,
+            velocity_wheel: None,
+            played: Default::default(),
         }
     }
 
@@ -725,6 +762,14 @@ impl ProjectSession {
             }
         }
         None
+    }
+
+    /// The track that plays an active MIDI clip of the arrangement.
+    pub fn active_midi_clip_track(&self, id: ClipId) -> Option<usize> {
+        let pos = self.current.ids.clip_position(id)?;
+        let clips = &self.document().manifest()["tracks"][pos.track][pos.kind.field()];
+        (pos.kind == ClipKind::Midi && clips[pos.index]["active"].as_bool() != Some(false))
+            .then_some(pos.track)
     }
 
     pub fn session_clip_id(&self, track: TrackId, scene: usize) -> Option<ClipId> {
@@ -848,7 +893,21 @@ impl ProjectSession {
         let index = self
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
-        prepared_sample::info(self.document(), index, kind)
+        prepared_sample::info(self.document(), index, kind, None)
+    }
+
+    /// Like `sample_instrument_info`, for `audio` that the caller read from the song's own sample.
+    /// The sample needs no receipt, so songs from Nota work too.
+    pub fn read_sample_info(
+        &self,
+        track: TrackId,
+        kind: SampleInstrumentKind,
+        audio: &PreparedAudio,
+    ) -> Result<Option<PreparedSampleInfo>, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        prepared_sample::info(self.document(), index, kind, Some(audio))
     }
 
     /// Capture the current revision for an off-thread sample assignment.
@@ -959,7 +1018,8 @@ impl ProjectSession {
     /// Whether content and runtime identities match the current save point.
     pub fn is_saved_revision(&self) -> bool {
         self.saved_identity.as_ref().is_some_and(|(revision, ids)| {
-            self.stamp.revision == *revision || (ids == &self.current.ids && !self.is_dirty())
+            (self.stamp.revision == *revision && !self.played.unsaved())
+                || (ids == &self.current.ids && !self.is_dirty())
         })
     }
 
@@ -967,11 +1027,13 @@ impl ProjectSession {
     pub fn mark_recovered(&mut self) {
         self.saved = note_journal::Saved::Unsaved;
         self.saved_identity = None;
+        self.played.mark_saved();
     }
 
     pub fn mark_saved(&mut self) {
         self.saved = note_journal::Saved::current();
         self.saved_identity = Some((self.stamp.revision, self.current.ids.clone()));
+        self.played.mark_saved();
     }
 
     /// Rebase retained revisions after a successful Save As of the current project.
@@ -1387,6 +1449,7 @@ impl ProjectSession {
         continuing: bool,
     ) -> Result<Stamp, SessionError> {
         self.check_stamp(preview.stamp)?;
+        let preview = self.follow_played(preview)?;
         for asset in &preview.prepared_samples {
             asset.check_backing()?;
         }
@@ -1535,6 +1598,7 @@ impl ProjectSession {
             self.redo.clear();
         }
         self.redo.push(entry);
+        self.drop_reloaded_parameters();
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
@@ -1552,6 +1616,7 @@ impl ProjectSession {
             return Err(error);
         }
         self.undo.push_back(entry);
+        self.drop_reloaded_parameters();
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
@@ -1734,6 +1799,7 @@ impl Snapshot {
         };
         Ok(EditPreview {
             stamp: expected,
+            base: self.clone(),
             snapshot,
             piano_folds: HashMap::new(),
             record_history: true,

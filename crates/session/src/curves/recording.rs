@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AutomationBreakpoint, AutomationPoint, AutomationTarget, Command, CommandSnapshot, DeviceKind,
-    EditPreview, ProjectSession, SessionError, Snapshot, Stamp, device,
+    EditPreview, PluginId, ProjectSession, SessionError, Snapshot, Stamp, device,
     edit::Candidate,
     section_edit::{check_automation_overdub_start, overdub_automation},
 };
@@ -36,6 +36,20 @@ fn change(command: &Command) -> Option<(AutomationTarget, f64)> {
             },
             value,
         ),
+        Command::RecordHostedParameter {
+            device,
+            plugin,
+            parameter,
+            value,
+            ..
+        } => (
+            HostedDevice {
+                device,
+                plugin,
+                parameter,
+            },
+            value,
+        ),
         // RackCard.Macros.cs:87-91 writes a turned macro. The other rack controls only learn MIDI.
         Command::EditRack {
             rack: device,
@@ -49,19 +63,6 @@ fn change(command: &Command) -> Option<(AutomationTarget, f64)> {
             Device {
                 device,
                 param: index,
-            },
-            value,
-        ),
-        Command::RecordHostedParameter {
-            device,
-            plugin,
-            parameter,
-            value,
-        } => (
-            HostedDevice {
-                device,
-                plugin,
-                parameter,
             },
             value,
         ),
@@ -133,6 +134,9 @@ pub struct ParameterCheckpoint {
 struct CheckpointWrite {
     target: CheckpointTarget,
     samples: Vec<AutomationBreakpoint>,
+    /// Outside the tagged target, where serde_json cannot read a float back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<f64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -191,12 +195,11 @@ enum CheckpointTarget {
         track: usize,
         parameter: usize,
     },
-    HostedDevice {
-        /// None is the Master.
+    /// Master has no track. An instrument has no insert slot.
+    Hosted {
         track: Option<usize>,
-        kind: DeviceKind,
-        index: usize,
-        plugin: crate::PluginId,
+        slot: Option<usize>,
+        plugin: PluginId,
         parameter: u32,
     },
 }
@@ -234,13 +237,9 @@ impl ParameterCheckpoint {
                         "invalid recovered automation samples",
                     ))?
                     .value;
-                let command =
-                    write
-                        .target
-                        .command(session, value)
-                        .ok_or(SessionError::InvalidEdit(
-                            "invalid recovered automation target",
-                        ))?;
+                let command = write.target.command(session, value, write.before).ok_or(
+                    SessionError::InvalidEdit("invalid recovered automation target"),
+                )?;
                 Ok((command, write.samples.clone()))
             })
             .collect::<Result<Vec<_>, SessionError>>()?;
@@ -303,6 +302,25 @@ impl CheckpointTarget {
                     parameter: param,
                 }
             }
+            Command::RecordHostedParameter {
+                device,
+                plugin,
+                parameter,
+                ..
+            } => {
+                let (track, slot, _) = crate::hosted::automation_at(
+                    snapshot.document.manifest(),
+                    &snapshot.ids,
+                    *device,
+                    *plugin,
+                )?;
+                Self::Hosted {
+                    track,
+                    slot,
+                    plugin: *plugin,
+                    parameter: *parameter,
+                }
+            }
             _ => match target {
                 AutomationTarget::Volume { track } => Self::Volume { track: row(track)? },
                 AutomationTarget::Pan { track } => Self::Pan { track: row(track)? },
@@ -346,35 +364,17 @@ impl CheckpointTarget {
                         parameter: param,
                     }
                 }
-                AutomationTarget::HostedDevice {
-                    device,
-                    plugin,
-                    parameter,
-                } => {
-                    let (track, slot, _) = crate::hosted::automation_at(
-                        snapshot.document.manifest(),
-                        &snapshot.ids,
-                        device,
-                        plugin,
-                    )?;
-                    let (kind, index) = match slot {
-                        Some(index) => (DeviceKind::Audio, index),
-                        None => (DeviceKind::Instrument, 0),
-                    };
-                    Self::HostedDevice {
-                        track,
-                        kind,
-                        index,
-                        plugin,
-                        parameter,
-                    }
-                }
                 _ => return None,
             },
         })
     }
 
-    fn command(&self, session: &ProjectSession, value: f64) -> Option<Command> {
+    fn command(
+        &self,
+        session: &ProjectSession,
+        value: f64,
+        before: Option<f64>,
+    ) -> Option<Command> {
         Some(match *self {
             Self::Volume { track } => Command::SetVolume {
                 track: session.track_id(track)?,
@@ -459,20 +459,25 @@ impl CheckpointTarget {
                 track: session.track_id(track)?,
                 edit: device::rhythm::automation_edit(parameter, value as f32),
             },
-            Self::HostedDevice {
+            Self::Hosted {
                 track,
-                kind,
-                index,
+                slot,
                 plugin,
                 parameter,
             } => Command::RecordHostedParameter {
-                device: match track {
-                    Some(track) => session.device_id_at_track_index(track, kind, index)?,
-                    None => session.master_audio_device_id(index)?,
+                device: match (track, slot) {
+                    (None, slot) => session.master_audio_device_id(slot?)?,
+                    (Some(track), Some(slot)) => {
+                        session.device_id_at_track_index(track, DeviceKind::Audio, slot)?
+                    }
+                    (Some(track), None) => {
+                        session.device_id_at_track_index(track, DeviceKind::Instrument, 0)?
+                    }
                 },
                 plugin,
                 parameter,
                 value,
+                before,
             },
         })
     }
@@ -546,6 +551,10 @@ impl CommandSnapshot {
                         Ok(CheckpointWrite {
                             target,
                             samples: samples.clone(),
+                            before: match command {
+                                Command::RecordHostedParameter { before, .. } => *before,
+                                _ => None,
+                            },
                         })
                     })
                     .collect::<Result<Vec<_>, SessionError>>()?;
@@ -654,9 +663,9 @@ impl Snapshot {
             _ => change(command)?,
         };
         if let AutomationTarget::HostedDevice { device, plugin, .. } = target {
-            let (_, _, node) =
-                crate::hosted::automation_at(self.document.manifest(), &self.ids, device, plugin)?;
-            if node["bypassed"] == true || !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            crate::hosted::automation_at(self.document.manifest(), &self.ids, device, plugin)
+                .filter(|(_, _, node)| node["bypassed"] != true)?;
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
                 return None;
             }
         }
@@ -706,12 +715,17 @@ impl Snapshot {
     ) -> impl Iterator<Item = ManualTarget> + 'a {
         writes.iter().filter_map(|(command, _)| {
             ManualTarget::from_command(command).or_else(|| {
-                let (AutomationTarget::Device { device, param }, _) =
-                    self.recordable_parameter(command)?
-                else {
-                    return None;
-                };
-                Some(ManualTarget::Parameter(device, param))
+                match self.recordable_parameter(command)?.0 {
+                    AutomationTarget::Device { device, param } => {
+                        Some(ManualTarget::Parameter(device, param))
+                    }
+                    AutomationTarget::HostedDevice {
+                        device,
+                        plugin,
+                        parameter,
+                    } => Some(ManualTarget::HostedParameter(device, plugin, parameter)),
+                    _ => None,
+                }
             })
         })
     }
@@ -820,7 +834,19 @@ fn record(
         crate::edit::validate_position(beat)?;
         validate_point(Some(AutomationPoint { value, curve }), min, max)?;
     }
-    let before = saved_value(edit, command, target, address.as_ref())?;
+    let before = if matches!(target, HostedDevice { .. }) {
+        // The value plays in the plug-in and not in the project, so the recorder reports it.
+        match *command {
+            Command::RecordHostedParameter { before, .. } => before.unwrap_or(captured[0].value),
+            _ => {
+                return Err(SessionError::InvalidEdit(
+                    "unsupported automation recording target",
+                ));
+            }
+        }
+    } else {
+        saved_value(edit, command, target, address.as_ref())?
+    };
     let simplified = if let Some(address) = address {
         let owner = automation_owner(&edit.manifest, address.track);
         let index = address.matching(owner)?;
@@ -841,6 +867,8 @@ fn record(
             before,
         )?
     };
-    edit.apply_all(std::slice::from_ref(command))?;
+    if !matches!(target, HostedDevice { .. }) {
+        edit.apply_all(std::slice::from_ref(command))?;
+    }
     Ok(simplified)
 }

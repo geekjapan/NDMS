@@ -11,7 +11,9 @@
 ))]
 
 mod common;
+mod refused;
 
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -168,6 +170,72 @@ fn mosaic_factory_loads_top_level_and_rack_targets_in_one_undo_step() {
     assert!(private_assets.iter().all(|path| path.is_file()));
 }
 
+// The ids follow FactoryPresetCatalog.cs:1063-1080 of Nota at ea4778c2.
+#[test]
+fn factory_preset_ids_apply_mosaic_sounds_with_their_samples() {
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:'change', run() {
+            const sounds = nota.list_factory_presets().filter(row => row.id.startsWith('mosaic/'));
+            const replies = [nota.apply_factory_preset({id:'mosaic/Music Box'})];
+            const trackId = nota.get_overview().tracks.at(-1).id;
+            const device = {track:trackId, chain:'instrument'};
+            const release = () => Math.round(100 * nota.get_device_state({device, raw:true})
+                .parameters.find(row => row.id === 'release').value);
+            const tag = () => nota.read_preset_state({trackId, deviceIndex:-1});
+            const added = [release(), tag().id];
+            replies.push(nota.apply_factory_preset_in_place(
+                {id:'mosaic/Warm Pad', trackId, deviceIndex:-1}));
+            const other = nota.add_instrument_track({kind:2});
+            replies.push(nota.apply_factory_preset_in_place(
+                {id:'mosaic/Warm Pad', trackId:other, deviceIndex:-1}));
+            replies.push(nota.apply_factory_preset({id:'mosaic/Missing'}));
+            const summary = nota.set_mosaic_group({trackId, group:0, name:'Pad'});
+            return {sounds:sounds.length, replies, added, replaced:release(), tag:tag(), summary};
+        }});
+    "#;
+    let run = stage(&host, &session, source, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let result = host.commit(&mut session, run, &cancel).unwrap();
+    let value = &result.result;
+    assert_eq!(value["sounds"], 11);
+    assert_eq!(
+        value["replies"],
+        json!([
+            "",
+            "",
+            "Preset needs a matching built-in device.",
+            "Unknown factory preset."
+        ])
+    );
+    assert_eq!(value["added"], json!([78, ""]));
+    assert_ne!(value["replaced"], 78);
+    assert_eq!(
+        value["tag"],
+        json!({"id":"mosaic/Warm Pad","name":"Warm Pad","modified":false})
+    );
+    let track = &session.document().manifest()["tracks"][0];
+    assert_eq!(track["name"], "mosaic");
+    assert_eq!(track["instrument"]["kind"], 17);
+    let samples = track["instrument"]["mosaicSamples"].as_array().unwrap();
+    assert_eq!(samples.len(), 5);
+    for sample in samples {
+        let path = session
+            .document()
+            .resolve_sample(sample["sample"].as_str().unwrap())
+            .unwrap();
+        assert!(path.is_file());
+    }
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+
+    let direct = "nota.apply_factory_preset({id:'mosaic/Warm Pad'});";
+    assert!(stage(&host, &session, direct, &cancel).is_err());
+}
+
 #[test]
 fn mosaic_factory_errors_cancellation_and_stale_runs_leave_no_partial_edit() {
     let host = host();
@@ -192,6 +260,10 @@ fn mosaic_factory_errors_cancellation_and_stale_runs_leave_no_partial_edit() {
             for (let i = 0; i < 3; i++) nota.load_mosaic_preset({name:'Warm Pad'});
         }});"#,
     ] {
+        if source.contains("try") {
+            refused(source, |source| stage(&host, &session, source, &cancel));
+            continue;
+        }
         assert!(matches!(
             stage(&host, &session, source, &cancel),
             Err(ScriptError::Rejected(_))
@@ -201,9 +273,10 @@ fn mosaic_factory_errors_cancellation_and_stale_runs_leave_no_partial_edit() {
         nota.load_mosaic_preset({name:'Warm Pad'});
         nota.set_loop({enabled:true,startBeat:5,endBeat:4});
     }});"#;
+    // The script can handle this error (CatalogBridge.cs 176-186).
     assert!(matches!(
         stage(&host, &session, mixed, &cancel),
-        Err(ScriptError::Session(_))
+        Err(ScriptError::Rejected(_))
     ));
 
     const LOAD: &str =
@@ -457,4 +530,45 @@ fn selected_instrument_also_supports_owner_run_plain_scripts_but_not_read_tools(
     assert_eq!(session.track_id(0), Some(target));
     session.undo(result.stamp).unwrap();
     assert!(session.track_id(0).is_none());
+}
+
+#[test]
+fn f1273_scripts_cannot_pass_an_outside_preset_path_to_preset_loaders() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside_wav = dir.path().join("secret.wav");
+    std::fs::write(&outside_wav, b"RIFF").unwrap();
+    let preset_path = dir.path().join("outside.notapreset");
+    std::fs::write(
+        &preset_path,
+        serde_json::json!({
+            "FormatVersion": 1,
+            "DisplayName": "Outside",
+            "Type": "builtin-instrument",
+            "BuiltinKind": 17,
+            "MosaicProgram": format!(
+                "mosaic 1\nfile {}\ngroup\nzone f=0 root=60 klo=0 khi=127\n",
+                outside_wav.display()
+            ),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let path_json = serde_json::to_string(&preset_path.to_string_lossy()).unwrap();
+
+    let host = host();
+    let session = ProjectSession::new(ProjectDocument::new());
+    let cancel = Cancellation::default();
+    let before = session.document().manifest().clone();
+
+    for source in [
+        format!("nota.apply_user_preset({{path:{path_json},targetTrackId:0}});"),
+        format!("nota.load_mosaic_preset({{name:{path_json}}});"),
+        format!("nota.load_mosaic_preset({{name:'Outside',folder:{path_json}}});"),
+    ] {
+        assert!(
+            stage(&host, &session, &source, &cancel).is_err(),
+            "script should not load outside preset: {source}"
+        );
+    }
+    assert_eq!(session.document().manifest(), &before);
 }

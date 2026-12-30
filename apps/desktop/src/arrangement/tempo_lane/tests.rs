@@ -30,6 +30,12 @@ impl Harness {
         }
     }
 
+    /// Points are placed by the pixel, so give the lanes more room than the defaults.
+    fn rows_of_72(&mut self) {
+        let ws = self.app.workspace.as_mut().unwrap();
+        ws.arrangement.sizing.set_all_heights(&ws.song, 72.0);
+    }
+
     fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) -> FullOutput {
         self.time += 0.01;
         self.ctx.run(
@@ -120,12 +126,14 @@ fn rect(output: &FullOutput, label: &str) -> Rect {
         .nodes
         .iter()
         .filter(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
-        .filter_map(|(_, node)| Some((node.role(), node.bounds()?)))
-        .max_by_key(|(role, _)| {
-            matches!(
-                role,
+        .filter_map(|(_, node)| Some((node, node.bounds()?)))
+        .max_by_key(|(node, _)| {
+            let control = matches!(
+                node.role(),
                 egui::accesskit::Role::Button | egui::accesskit::Role::ComboBox
-            )
+            );
+            // A menu item comes before a lane whose target has the same name.
+            (control, node.label() == Some(label))
         })
         .map(|(_, bounds)| bounds)
         .unwrap_or_else(|| panic!("missing {label}"));
@@ -232,6 +240,11 @@ fn tempo_range_reads_the_original_track_view_and_ignores_invalid_bounds() {
 #[test]
 fn desktop_tempo_lane_adds_snapped_points_bends_moves_and_removes_with_undo() {
     let mut ui = Harness::new(ProjectDocument::new());
+    ui.rows_of_72();
+    // The target is on the lane, so the lane opens first (ArrangementView.Controls.cs:506).
+    let initial = ui.frame(vec![], Modifiers::NONE);
+    let switch = rect(&initial, "Master automation lane").center();
+    ui.click(switch, PointerButton::Primary);
     let initial = ui.frame(vec![], Modifiers::NONE);
     ui.click(rect(&initial, "Volume").center(), PointerButton::Primary);
     let expanded = ui.frame(vec![], Modifiers::NONE);
@@ -364,6 +377,7 @@ fn desktop_tempo_step_and_range_paste_survive_save_and_reopen() {
     manifest["master"] =
         json!({"automation":[{"target":6,"points":[{"beat":0.0,"value":120.0,"curve":0.0}]}]});
     let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    ui.rows_of_72();
     ui.frame(vec![], Modifiers::NONE);
     let canvas = ui.canvas();
 

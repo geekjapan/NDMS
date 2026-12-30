@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -155,6 +158,10 @@ fn guarded_scene_operations_and_invalid_updates_leave_no_partial_edits() {
             nota.set_scene({scene:1,followNextAfterBeats:100000001});
         }})",
     ] {
+        if source.contains("nota.insert_scene({at:1})") {
+            refused(source, |source| stage(&host, &session, source, &cancel));
+            continue;
+        }
         let result = stage(&host, &session, source, &cancel)
             .and_then(|run| host.commit(&mut session, run, &cancel));
         assert!(result.is_err(), "{source}");

@@ -800,8 +800,8 @@ pub extern "C" fn nota_clip_trim(
                 let first = (boundary - frames).max(0.0).min(boundary - 1.0);
                 (first, (boundary - first).round())
             } else {
-                // The length may reach past the file: only what is there plays.
-                ((offset + change).clamp(0.0, total - 1.0), frames)
+                // Both may reach past the file: only what is there plays.
+                ((offset + change).max(0.0), frames)
             };
             result["sourceOffsetFrames"] = json!(offset);
             result["lengthFrames"] = json!(frames as i64);
