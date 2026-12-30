@@ -778,6 +778,18 @@ impl Processor for DynamicEq {
             .fold(0.0, f32::min)
     }
 
+    fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
+        if id != 0 {
+            return false;
+        }
+        let latency = self.latency_frames();
+        if let Some(meter) = &mut self.meter {
+            meter.reset();
+            meter.publish(&self.bands, latency, false);
+        }
+        true
+    }
+
     fn reset(&mut self) {
         self.natural_on = self.params[134].round() >= 1.0;
         self.natural = Natural::default();

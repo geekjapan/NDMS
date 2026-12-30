@@ -464,6 +464,13 @@ impl TrackInstrument {
         }
     }
 
+    pub(crate) fn reset_voices_for_stop(&mut self) {
+        match self {
+            Self::Rack(rack, _) => rack.reset_voices_for_stop(),
+            _ => self.reset(),
+        }
+    }
+
     pub(crate) fn process(
         &mut self,
         (frames, keys): (&mut [Frame], InstrumentKeys<'_>),

@@ -730,6 +730,53 @@ impl Page {
                         RackEdit::EditAuroraWavetable { chain, osc, edit },
                     ));
                 }
+                Command::SetTrackSidechain {
+                    source,
+                    part,
+                    tap_pre,
+                    ..
+                } => {
+                    if let ChildAddress::Rack {
+                        outer_chain,
+                        chain,
+                        stage: DeviceKind::Audio,
+                        slot,
+                    } = address
+                    {
+                        commands.push(rack_command(
+                            parent.id,
+                            outer_chain,
+                            RackEdit::SetSidechain {
+                                chain,
+                                slot,
+                                source,
+                                part,
+                                tap_pre,
+                            },
+                        ));
+                    }
+                }
+                Command::SetDeviceSidechain { device, source } if device == id => {
+                    if let ChildAddress::Rack {
+                        outer_chain,
+                        chain,
+                        stage: DeviceKind::Audio,
+                        slot,
+                    } = address
+                    {
+                        commands.push(rack_command(
+                            parent.id,
+                            outer_chain,
+                            RackEdit::SetSidechain {
+                                chain,
+                                slot,
+                                source,
+                                part: None,
+                                tap_pre: None,
+                            },
+                        ));
+                    }
+                }
                 Command::SetSampleRoot { root: note, .. } => root = Some(note),
                 Command::SetSamplerProgram { program: edit, .. } => program = Some(edit),
                 _ => {}

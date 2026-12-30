@@ -49,11 +49,22 @@ struct Part {
     post: Vec<Frame>,
 }
 
+const MAX_SETTLE_SECONDS: f64 = 30.0;
+
+#[derive(Clone, Copy)]
+enum EffectTail {
+    Idle,
+    Fed,
+    Ringing(u64),
+    Settling(u64),
+}
+
 struct Branch {
     sampler: bool,
     source: Option<Source>,
     loading: Option<Box<LoadingMidi>>,
     effects: Vec<AudioChild>,
+    tails: Vec<EffectTail>,
     midi: Option<MidiChain>,
     routed_pitches: u128,
     active: bool,
@@ -355,6 +366,9 @@ impl InstrumentRack {
                 next.routed_pitches = old.routed_pitches;
                 next_midi.continue_midi_routing_from(old_midi);
             }
+            if next.tails.len() == old.tails.len() {
+                std::mem::swap(&mut next.tails, &mut old.tails);
+            }
             for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
                 match (next, old) {
                     (AudioChild::Effect(next), AudioChild::Effect(old)) => {
@@ -384,6 +398,9 @@ impl InstrumentRack {
     pub fn continue_strata_from(&mut self, previous: &mut Self) {
         for (next, old) in self.branches.iter_mut().zip(&mut previous.branches) {
             if self.readback.is_some() {
+                if next.tails.len() == old.tails.len() {
+                    std::mem::swap(&mut next.tails, &mut old.tails);
+                }
                 for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
                     if let (AudioChild::Effect(next), AudioChild::Effect(old)) = (next, old)
                         && next.id() == Some("strata")
@@ -458,10 +475,26 @@ impl InstrumentRack {
             };
             source
                 || (branch.processes_inserts()
-                    && branch
+                    && (branch
                         .effects
                         .iter()
-                        .any(AudioChild::needs_stopped_idle_render))
+                        .any(AudioChild::needs_stopped_idle_render)
+                        || branch
+                            .tails
+                            .iter()
+                            .any(|tail| matches!(tail, EffectTail::Settling(_)))))
+        })
+    }
+
+    /// Whether a chain insert is still ringing after a transport stop.
+    pub fn has_ringing_effects(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            matches!(&branch.source, Some(Source::Drum(rack)) if rack.has_ringing_effects())
+                || (branch.processes_inserts()
+                    && branch
+                        .tails
+                        .iter()
+                        .any(|tail| matches!(tail, EffectTail::Fed | EffectTail::Ringing(_))))
         })
     }
 
@@ -764,11 +797,13 @@ impl InstrumentRack {
                 latency.saturating_add(effect.reported_latency())
             }));
             tail = tail.max(insert_tail);
+            let tails = vec![EffectTail::Idle; effects.len()];
             branches.push(Branch {
                 sampler: chain.instrument.kind == 1,
                 source,
                 loading,
                 effects,
+                tails,
                 midi,
                 routed_pitches: 0,
                 active: !chain.mute && (!solo || chain.solo),
@@ -868,6 +903,35 @@ impl InstrumentRack {
             }
             for effect in &mut branch.effects {
                 effect.reset();
+            }
+            branch.tails.fill(EffectTail::Idle);
+        }
+    }
+
+    /// Release voices and MIDI state on transport stop while letting chain effects ring out
+    /// (Nota RenderBlockLoop.cpp:427-445, RackInstrument.cpp:377-390, DrumRack.cpp:60-65).
+    pub fn reset_voices_for_stop(&mut self) {
+        if let Some(mono) = &mut self.mono {
+            mono.pressed.clear();
+            mono.remaining = 0;
+        }
+        if let Some(drum) = &mut self.drum_time {
+            drum.rng = SEED;
+        }
+        self.part_frames = 0;
+        for branch in &mut self.branches {
+            if let Some(loading) = &mut branch.loading {
+                loading.clear();
+            }
+            match &mut branch.source {
+                Some(Source::Instrument(leaf)) => leaf.reset(),
+                Some(Source::Drum(nested)) => nested.reset_voices_for_stop(),
+                Some(Source::Hosted(host)) => host.reset(),
+                None => {}
+            }
+            if let Some(midi) = &mut branch.midi {
+                branch.routed_pitches = 0;
+                midi.reset();
             }
         }
     }
@@ -1358,6 +1422,7 @@ impl InstrumentRack {
         let dsp = BlockDsp {
             context,
             timeline: timeline.expression,
+            rate: self.rate,
             samples_per_beat: spb,
             ramp_frames,
             readback: self.readback.as_ref(),
@@ -1511,6 +1576,7 @@ impl BlockRouting<'_> {
 struct BlockDsp<'audio, 'rack> {
     context: ProcessContext<'audio>,
     timeline: Option<&'rack MidiTimeline>,
+    rate: f64,
     samples_per_beat: f64,
     ramp_frames: usize,
     readback: Option<&'rack RackReadback>,
@@ -1600,6 +1666,9 @@ impl Branch {
             return;
         }
         for (slot, effect) in self.effects.iter_mut().enumerate() {
+            if let Some(tail) = self.tails.get_mut(slot) {
+                update_effect_tail(tail, effect, scratch, !context.playing, dsp.rate);
+            }
             effect.set_ramp_frames(dsp.ramp_frames);
             let sidechain = sidechain(&[(index, slot)]);
             effect.process(
@@ -1640,6 +1709,45 @@ impl Branch {
                 out[1] += input[1] * gains[1];
             }
         }
+    }
+}
+
+fn update_effect_tail(
+    tail: &mut EffectTail,
+    effect: &AudioChild,
+    frames: &[Frame],
+    preview: bool,
+    sample_rate: f64,
+) {
+    if matches!(effect, AudioChild::Bypassed | AudioChild::UnavailableHosted) {
+        *tail = EffectTail::Idle;
+        return;
+    }
+    if effect.sounds_without_input() || frames.iter().any(|frame| *frame != [0.0; 2]) {
+        *tail = EffectTail::Fed;
+    } else if preview {
+        let elapsed = frames.len() as u64;
+        let remaining = match *tail {
+            EffectTail::Fed => effect.tail().saturating_add(effect.latency() as u64),
+            EffectTail::Ringing(remaining) => remaining,
+            EffectTail::Idle | EffectTail::Settling(_) => 0,
+        };
+        let settling = match *tail {
+            EffectTail::Idle => 0,
+            EffectTail::Settling(remaining) => remaining.saturating_sub(elapsed),
+            _ => (MAX_SETTLE_SECONDS * sample_rate) as u64,
+        };
+        *tail = if remaining == u64::MAX {
+            EffectTail::Ringing(u64::MAX)
+        } else if effect.is_settled() == Some(true) {
+            EffectTail::Idle
+        } else if remaining > elapsed {
+            EffectTail::Ringing(remaining - elapsed)
+        } else if settling != 0 && effect.is_settled() == Some(false) {
+            EffectTail::Settling(settling)
+        } else {
+            EffectTail::Idle
+        };
     }
 }
 

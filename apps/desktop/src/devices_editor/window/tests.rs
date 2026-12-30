@@ -3632,7 +3632,7 @@ fn f1547_rack_vocoder_keeps_its_internal_carrier_across_size_changes() {
         test.open_control("Test voice");
         test.open_control("Vocoder: Dedicated device editor");
         let (tree, _) = test.until_visible("Dock device editor");
-        assert!(control(&tree, "Carrier track").is_none());
+        assert!(control(&tree, "Carrier track").is_some());
         let before = test.session().rack_state(id).unwrap();
         for (button, carrier, view) in [("Noise", 0.5, 0.), ("S", 0.5, 1.), ("Saw", 0., 1.)] {
             let edits = test.click_text(button);

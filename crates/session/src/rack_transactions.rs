@@ -496,9 +496,7 @@ pub(crate) fn apply(
                 .and_then(|chain| chain.effects.get(*slot))
                 .ok_or(SessionError::InvalidEdit("unknown rack sidechain effect"))?;
             let accepts = if leaf.plugin_id.is_empty() {
-                DeviceKind::builtin_sidechain_part(leaf.kind, |index| {
-                    leaf.params.get(index).copied()
-                })
+                DeviceKind::builtin_sidechain(leaf.kind)
             } else {
                 use ndms_plugins::PluginId;
                 leaf.is_hosted_effect()
@@ -519,6 +517,15 @@ pub(crate) fn apply(
                 ));
             }
             if let Some(part) = part {
+                if leaf.plugin_id.is_empty()
+                    && !DeviceKind::builtin_sidechain_part(leaf.kind, |index| {
+                        leaf.params.get(index).copied()
+                    })
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "MIDI sidechain keys require a whole track",
+                    ));
+                }
                 device::validate_sidechain_part(batch, source, *part)?;
             }
             let bus = device::bus_mut(&mut batch.manifest, owner);
