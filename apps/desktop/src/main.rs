@@ -829,6 +829,7 @@ impl Desktop {
         );
         app.playback.load_audio_settings(storage, &mut app.devices);
         app.recording.load_input_device(storage);
+        app.recording.restore_count_in(&app.settings.current);
         app
     }
 
@@ -6295,13 +6296,23 @@ impl Desktop {
                     && !browser_focused
                     && input.focused
                 {
-                    if track_headers_focused {
-                        if input.consume_key(egui::Modifiers::COMMAND, egui::Key::A) {
+                    let track_keys = [
+                        EditSelectAll,
+                        EditCopy,
+                        EditCut,
+                        EditPaste,
+                        EditDuplicate,
+                        EditDelete,
+                    ];
+                    if track_headers_focused
+                        && let Some(key) = shortcuts.cell_key(input, &track_keys)
+                    {
+                        if key == EditSelectAll {
                             workspace
                                 .arrangement
                                 .select_all_headers(&workspace.session, &workspace.song);
                         }
-                        if let Some(edit) = arrangement::TrackEdit::shortcut(input) {
+                        if let Some(edit) = arrangement::TrackEdit::of(key) {
                             let tracks = workspace.arrangement.track_edit_targets(
                                 &workspace.session,
                                 &workspace.song,

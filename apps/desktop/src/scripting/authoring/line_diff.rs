@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::sync::Arc;
 
 use eframe::egui::{self, RichText, Ui};
@@ -164,7 +165,7 @@ pub(in crate::scripting) fn show_changes(ui: &mut Ui, title: &str, original: &st
         .default_open(true)
         .show(ui, |ui| {
             if original == draft {
-                ui.label("Source is unchanged.");
+                ui.label(loc("Source is unchanged."));
                 return;
             }
             // Compare once per edit, not once per frame.

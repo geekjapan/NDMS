@@ -122,9 +122,9 @@ pub(super) fn readout(
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let response = response
         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-        .on_hover_text(
+        .on_hover_text(crate::settings::loc(
             "Drag vertically. Double-click or Alt-click to type. Enter confirms. Esc cancels.",
-        );
+        ));
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name));
     let mut input = None;
     let mut label = value.to_owned();

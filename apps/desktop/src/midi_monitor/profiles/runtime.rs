@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Mixer and pickup behavior adapted from Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -379,9 +380,9 @@ impl Runtime {
                 }
             })
             .response
-            .on_hover_text(
+            .on_hover_text(loc(
                 "Map knobs to device parameters, volume, pan or a send with a return track.",
-            );
+            ));
     }
 
     pub fn set_mode(&mut self, mode: Mode) {

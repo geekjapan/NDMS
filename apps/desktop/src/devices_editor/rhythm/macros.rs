@@ -2,6 +2,7 @@
 // RhythmInstrumentCard and MacroPanel, Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{self, Ui};
 use ndms_effects::ParameterInfo;
 use ndms_session::{
@@ -113,7 +114,7 @@ pub(super) fn show(
         });
         ui.horizontal_wrapped(|ui| {
             rename(ui, stamp, slot, edit);
-            if !slot.targets.is_empty() && ui.button("Clear mappings").clicked() {
+            if !slot.targets.is_empty() && ui.button(loc("Clear mappings")).clicked() {
                 edit(RhythmEdit::ClearMacroMappings { index: slot.index });
             }
         });
@@ -165,7 +166,7 @@ pub(super) fn show(
 fn rename(ui: &mut Ui, stamp: Stamp, slot: &RhythmMacro, edit: &mut impl FnMut(RhythmEdit)) {
     let id = ui.id().with(("rename", stamp.revision));
     let Some(mut name) = ui.data(|data| data.get_temp::<String>(id)) else {
-        if ui.button("Rename").clicked() {
+        if ui.button(loc("Rename")).clicked() {
             ui.data_mut(|data| data.insert_temp(id, slot.name.clone()));
         }
         return;
@@ -180,8 +181,8 @@ fn rename(ui: &mut Ui, stamp: Stamp, slot: &RhythmMacro, edit: &mut impl FnMut(R
         || ui
             .add_enabled(valid, egui::Button::new("Apply name"))
             .clicked();
-    let cancel =
-        ui.button("Cancel").clicked() || ui.input(|input| input.key_pressed(egui::Key::Escape));
+    let cancel = ui.button(loc("Cancel")).clicked()
+        || ui.input(|input| input.key_pressed(egui::Key::Escape));
     if !valid {
         ui.label(theme::secondary("Use at most 32 UTF-8 bytes"));
     }

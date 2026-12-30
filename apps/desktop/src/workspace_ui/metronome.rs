@@ -327,6 +327,15 @@ impl Editor {
                 }
                 Tab::Options => {
                     Self::set_preview(&mut self.panel, playback, None);
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Count-in"));
+                        for (bars, label) in
+                            [(0, "Off"), (1, "1 bar"), (2, "2 bars"), (4, "4 bars")]
+                        {
+                            let bars_now = &mut preferences.count_in_bars;
+                            ui.selectable_value(bars_now, bars, tr(label));
+                        }
+                    });
                     if let Some(edited) = crate::edit_grid::meter_accent_editor(ui, marker) {
                         actions.push(Action::PanelCommands(
                             stamp,
