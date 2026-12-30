@@ -431,6 +431,7 @@ fn run(
                 let view = ndms_mcp::ProjectHistoryView {
                     stamp: session.stamp(),
                     saved: false,
+                    saves_in_place: false,
                     history_enabled: true,
                     allow_requests: true,
                     allow_annotation: false,

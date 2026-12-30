@@ -516,7 +516,7 @@ impl InstrumentRack {
                         let nested_macro = |param: usize| {
                             macros.iter().enumerate().any(|(m, bindings)| {
                                 macro_driven(m)
-                                    && bindings.iter().flatten().any(|&(_, target)| {
+                                    && bindings.iter().any(|&(_, target)| {
                                         matches!(target, crate::instrument::MacroTarget::Drum(c, p) if (c, p) == (index, param))
                                     })
                             })
@@ -555,7 +555,7 @@ impl InstrumentRack {
                 effect_driven(address, param)
                     || macros.iter().enumerate().any(|(m, bindings)| {
                         macro_driven(m)
-                            && bindings.iter().flatten().any(|&(_, target)| {
+                            && bindings.iter().any(|&(_, target)| {
                                 matches!(target, crate::instrument::MacroTarget::Audio(c, s, p) if (c, s, p) == (index, slot, param))
                             })
                     })

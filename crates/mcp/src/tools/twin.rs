@@ -264,15 +264,21 @@ pub(super) fn readouts(
         ["Poly", "Mono", "Legato", "Unison"][pick(get(&format!("{prefix}.voicemode"))?, 3)];
     let voices = 4 + pick(get("voices")?, 8);
     let layout = pick(get("mode")?, 2);
-    let layout_name = ["Single", "Layer", "Split"][layout];
     let lower = if layout == 0 {
         voices
     } else {
         (2 + 2 * pick(get("share")?, 4)).clamp(2, voices - 2)
     };
+    let upper = voices - lower;
     let split_key = (layout == 2)
         .then(|| get("splitkey").map(|value| note_name(pick(value, 127) as u8)))
         .transpose()?;
+    let layout_name = ["Single", "Layer", "Split"][layout];
+    let layout_text = match &split_key {
+        Some(key) => format!("Split at {key} {lower} + {upper}"),
+        None if layout == 1 => format!("Layer {lower} + {upper}"),
+        None => layout_name.to_owned(),
+    };
     let sequencer_plays = if layout == 0 {
         "Lower"
     } else {
@@ -285,9 +291,10 @@ pub(super) fn readouts(
         let b = get(&format!("{prefix}.b.{id}"))?;
         let differs = (a - b).abs() > 1e-4;
         differing += usize::from(differs);
-        sound.push(
-            json!({"id":id,"name":label,"a":a.to_string(),"b":b.to_string(),"differs":differs}),
-        );
+        let text = |side, value| twin_side_value_text(part, side, id, value);
+        sound.push(json!({
+            "id":id, "name":label, "a":text(TwinSide::A, a), "b":text(TwinSide::B, b), "differs":differs
+        }));
     }
     let percent = |value: f32| (f64::from(value) * 1000.).round_ties_even() / 10.;
     let routes = routes
@@ -301,14 +308,14 @@ pub(super) fn readouts(
         })
         .collect::<Vec<_>>();
     let summary = format!(
-        "Nota Twin · {layout_name} · {part_name}: {voice_mode} · morph {morph:.0}% · {differing} of {} main controls differ between A and B · {} routes",
+        "Nota Twin · {layout_text} · {part_name}: {voice_mode} · morph {morph:.0}% · {differing} of {} main controls differ between A and B · {} routes",
         sound.len(),
         routes.len()
     );
     Ok(
         json!({"summary":summary,"morphPercent":(morph * 10.).round_ties_even() / 10.,
         "voiceMode":voice_mode,"voices":voices,"activeVoices":active_voices.unwrap_or_default(),
-        "parts":{"layout":layout_name,"splitKey":split_key,"lowerVoices":lower,"upperVoices":voices-lower,"sequencerPlays":sequencer_plays},
+        "parts":{"layout":layout_name,"splitKey":split_key,"lowerVoices":lower,"upperVoices":upper,"sequencerPlays":sequencer_plays},
         "sound":sound,"routes":routes,
         "guide":GUIDE}),
     )
@@ -348,35 +355,54 @@ fn count_params(prefix: &str, swapped: bool) -> Result<usize, String> {
     Ok(if swapped { count * 2 } else { count })
 }
 
-fn morph_values(text: &str) -> Result<Vec<(String, f32)>, String> {
+/// The values that `text` sets on a side, and the reply that names them and what it could not
+/// read. Nota keeps the values it understood (TwinTools.cs:109).
+fn morph_values(
+    part: TwinPart,
+    side: TwinSide,
+    text: &str,
+) -> Result<(Vec<(String, f32)>, String), String> {
     if text.len() > 8192 {
         return Err("Twin morph values exceed 8192 bytes".into());
     }
-    let mut values = Vec::new();
+    let mut values: Vec<(String, f32)> = Vec::new();
+    let mut set = Vec::new();
+    let mut unknown = Vec::new();
     for input in text
         .split([',', ';'])
         .map(str::trim)
         .filter(|input| !input.is_empty())
     {
-        let (id, raw) = input
-            .split_once('=')
-            .ok_or("Twin morph values must use id=value")?;
-        let id = id.trim();
-        if id.is_empty() || values.iter().any(|(existing, _)| existing == id) {
-            return Err("Each Twin morph parameter must have one nonempty ID".into());
+        let number = input.split_once('=').and_then(|(id, raw)| {
+            let value = raw.trim().parse::<f32>().ok()?;
+            (!value.is_nan()).then_some((id.trim(), value.clamp(0., 1.)))
+        });
+        let Some((id, value)) = number else {
+            unknown.push(input);
+            continue;
+        };
+        let Some(text) = twin_side_value_text(part, side, id, value) else {
+            unknown.push(id);
+            continue;
+        };
+        set.push(format!("{id}={text}"));
+        match values.iter_mut().find(|(earlier, _)| earlier == id) {
+            Some((_, earlier)) => *earlier = value,
+            None => values.push((id.to_owned(), value)),
         }
-        let value = raw
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|value| value.is_finite())
-            .ok_or_else(|| format!("Twin morph parameter '{id}' needs a finite number"))?;
-        values.push((id.to_owned(), value.clamp(0., 1.)));
     }
-    if values.is_empty() {
-        return Err("Supply at least one Twin morph parameter".into());
-    }
-    Ok(values)
+    let set = set.join(", ");
+    let reply = if unknown.is_empty() {
+        let side = if side == TwinSide::A { "A" } else { "B" };
+        format!("side {side}: {set}")
+    } else {
+        let mut reply = format!("error: unknown or malformed: {}", unknown.join(", "));
+        if !set.is_empty() {
+            reply += &format!(" (set {set})");
+        }
+        reply
+    };
+    Ok((values, reply))
 }
 
 fn route_id(args: &Value, key: &str, choices: &[&str]) -> Result<u8, String> {
@@ -426,27 +452,20 @@ fn parse_edit(name: &str, args: &Value) -> Result<(TwinEdit, Value), String> {
         }
         "set_twin_morph_side" => {
             let part = part(args)?;
-            let (side, label) = match args["side"]
+            let side = match args["side"]
                 .as_str()
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase()
                 .as_str()
             {
-                "a" => (TwinSide::A, "A"),
-                "b" => (TwinSide::B, "B"),
+                "a" => TwinSide::A,
+                "b" => TwinSide::B,
                 _ => return Err("Twin side must be a or b".into()),
             };
-            let values = morph_values(args["values"].as_str().unwrap_or_default())?;
-            let summary = values
-                .iter()
-                .map(|(key, value)| format!("{key}={value}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            (
-                TwinEdit::SetMorphSide { part, side, values },
-                json!(format!("side {label}: {summary}")),
-            )
+            let text = args["values"].as_str().unwrap_or_default();
+            let (values, reply) = morph_values(part, side, text)?;
+            (TwinEdit::SetMorphSide { part, side, values }, json!(reply))
         }
         "copy_twin_side" | "copy_twin_part" => {
             let text = args["edit"].as_str().unwrap_or_default();
@@ -536,19 +555,7 @@ pub fn parse_script_twin_edit(
     if name == "twin_pattern_to_clip" && pattern_number(&args).is_err() {
         return Ok(None);
     }
-    let (edit, mut result) = parse_edit(name, &args)?;
-    if let TwinEdit::SetMorphSide { part, side, values } = &edit {
-        let summary = values
-            .iter()
-            .map(|(id, value)| {
-                let text = twin_side_value_text(*part, *side, id, *value)
-                    .ok_or_else(|| format!("Unknown Twin side parameter '{id}'"))?;
-                Ok(format!("{id}={text}"))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let label = if *side == TwinSide::A { "A" } else { "B" };
-        result = json!(format!("side {label}: {}", summary.join(", ")));
-    }
+    let (edit, result) = parse_edit(name, &args)?;
     Ok(Some((id, edit, result)))
 }
 
@@ -583,12 +590,27 @@ pub fn route_response(edit: &TwinEdit, slot: u8) -> Option<Value> {
     )))
 }
 
+/// Whether the track has a Twin and its pattern would sound the same from a clip.
+fn converts(args: &Value, session: &ProjectSession) -> Result<bool, String> {
+    let (Ok((track, node)), Ok(pattern)) = (track_at(session, args), pattern_number(args)) else {
+        return Ok(false);
+    };
+    Ok(node["instrument"]["kind"] == 18
+        && session
+            .twin_converts_pattern(track, pattern - 1)
+            .map_err(session_error)?)
+}
+
 pub(super) fn edit(
     name: &str,
     args: &Value,
     session: &mut ProjectSession,
     expected: Stamp,
 ) -> Result<Value, String> {
+    // A clip cannot follow this pattern: TwinTools.cs:186 answers -1 whatever the reason is.
+    if name == "twin_pattern_to_clip" && !converts(args, session)? {
+        return Ok(json!(-1));
+    }
     let (track, node) = track_at(session, args)?;
     let (edit, result) = parse_edit(name, args)?;
     let command = Command::EditTwin { track, edit };

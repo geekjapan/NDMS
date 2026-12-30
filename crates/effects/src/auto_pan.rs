@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use crate::idle::DeviceCall;
+use crate::song_clock::{SongClock, rolls};
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 
 const DEFAULTS: [f32; 9] = [0.6, 0.7, 0.0, 0.0, 0.5, 1.0, 0.0, 10.0 / 15.0, 0.0];
@@ -42,7 +43,7 @@ pub(crate) fn prepare(
         rate,
         slew: 1.0 - (-1.0 / (0.001 * rate as f32)).exp(),
         position: Position::default(),
-        next_frame: None,
+        clock: SongClock::default(),
         gains: None,
         restart_pending: false,
         call: DeviceCall::default(),
@@ -56,7 +57,7 @@ struct AutoPan {
     rate: f64,
     slew: f32,
     position: Position,
-    next_frame: Option<u64>,
+    clock: SongClock,
     gains: Option<Frame>,
     restart_pending: bool,
     call: DeviceCall,
@@ -110,10 +111,12 @@ impl Lfo {
         let now = if self.locked {
             let spans = (beat / self.span).floor();
             let local = Position::at((beat - spans * self.span) / self.division);
-            Position {
+            // The LFO runs on from here when the song stops.
+            *position = Position {
                 cycle: (spans as i64).wrapping_mul(4096).wrapping_add(local.cycle),
                 ..local
-            }
+            };
+            *position
         } else {
             let now = *position;
             *position = now.advanced(self.increment);
@@ -377,7 +380,7 @@ impl Processor for AutoPan {
 
     fn reset(&mut self) {
         self.position = Position::default();
-        self.next_frame = None;
+        self.clock = SongClock::default();
         self.gains = None;
         self.restart_pending = false;
         self.call = DeviceCall::default();
@@ -430,7 +433,15 @@ impl Processor for AutoPan {
         let division = DIVISIONS[(division * 15.0).round() as usize];
         let bar = context.beats_per_bar.clamp(0.5, 64.0);
         let sharpness = 1.0 + shape * 12.0;
-        let locked = sync >= 0.5;
+        let sync = sync >= 0.5;
+        let (samples_per_beat, jump) = self.clock.update(context, self.rate, frames.len());
+        let locked = sync && samples_per_beat > 0.0 && rolls(context);
+        // 120 BPM until the song says otherwise.
+        let samples_per_beat = if samples_per_beat > 0.0 {
+            samples_per_beat
+        } else {
+            self.rate * 0.5
+        };
         let lfo = Lfo {
             waveform: (waveform * 4.0).round() as usize,
             shape,
@@ -441,25 +452,24 @@ impl Processor for AutoPan {
             locked,
             span: bar * (division / bar - 1e-9).ceil().max(1.0),
             division,
-            increment: 0.01 * 4000.0_f64.powf(f64::from(rate)) / self.rate,
-            beat_increment: context.bpm / (60.0 * self.rate),
+            increment: if sync {
+                self.rate / (samples_per_beat * division)
+            } else {
+                0.01 * 4000.0_f64.powf(f64::from(rate))
+            } / self.rate,
+            beat_increment: 1.0 / samples_per_beat,
         };
         if std::mem::take(&mut self.restart_pending) {
             self.position = Position::default();
-        } else if self.next_frame != Some(context.start_frame) {
-            self.position = Position::at(context.start_frame as f64 * lfo.increment);
+        } else if let Some(samples) = jump.filter(|_| !locked) {
+            self.position = Position::at(samples * lfo.increment);
         }
-        self.next_frame = Some(context.start_frame.saturating_add(frames.len() as u64));
         if let Some(meter) = &mut self.meter {
             meter.timing = [
-                (if locked {
-                    context.bpm / (60.0 * division)
-                } else {
-                    lfo.increment * self.rate
-                }) as f32,
+                (lfo.increment * self.rate) as f32,
                 context.bpm as f32,
-                f32::from(u8::from(context.beat.is_finite())),
-                f32::from(u8::from(locked && context.beat.is_finite())),
+                f32::from(u8::from(context.playing)),
+                f32::from(u8::from(locked)),
                 bar as f32,
             ];
         }

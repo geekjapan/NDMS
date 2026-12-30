@@ -89,14 +89,6 @@ pub(super) fn apply(
         return Ok(());
     };
     for (track, identity) in tracks.iter_mut().zip(&mut edit.ids.0) {
-        if track["frozenState"]
-            .as_str()
-            .is_some_and(|state| !state.is_empty())
-        {
-            return Err(SessionError::InvalidEdit(
-                "section content cannot remap frozen track audio",
-            ));
-        }
         let mut copied = Vec::new();
         for kind in [ClipKind::Midi, ClipKind::Audio] {
             let field = kind.field();

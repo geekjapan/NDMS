@@ -90,7 +90,7 @@ impl InstrumentRack {
     }
 
     pub(super) fn write_macro(&mut self, index: usize, write: Write) {
-        let Some(Some(bindings)) = self.macros.get_mut(index).map(Option::take) else {
+        let Some(bindings) = self.macros.get_mut(index).map(std::mem::take) else {
             return;
         };
         self.knobs[index].write(write);
@@ -103,7 +103,7 @@ impl InstrumentRack {
                 mapping.value(heard),
             );
         }
-        self.macros[index] = Some(bindings);
+        self.macros[index] = bindings;
     }
 
     fn write_target(&mut self, target: MacroTarget, write: Write, heard: f32) {

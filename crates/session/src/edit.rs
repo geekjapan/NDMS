@@ -133,6 +133,7 @@ impl<'a> Candidate<'a> {
             self.sync_track_sidecars()?;
         }
         crate::rack_edit::hosted::prune(&mut self);
+        crate::rack_edit::children::prune(&mut self);
         if !self.state_prune_candidates.is_empty() {
             self.document
                 .to_mut()
@@ -401,7 +402,11 @@ impl<'a> Candidate<'a> {
             }
             RenameTrack { track, name } => {
                 validate_name(name)?;
-                object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));
+                if *track == TrackId::MASTER {
+                    self.manifest["master"]["name"] = json!(name);
+                } else {
+                    object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));
+                }
             }
             ResetTrackName { track } => {
                 let row = object(self.track_mut(*track)?, "track")?;
@@ -633,7 +638,10 @@ impl<'a> Candidate<'a> {
             | SetSessionSlotLength { .. }
             | ArrangementClipToSession { .. }
             | ArrangementClipToSessionAt { .. }
-            | SessionSlotToArrangement { .. } => crate::session_slots::apply(self, command)?,
+            | SessionSlotToArrangement { .. }
+            | PasteClipsToSession { .. }
+            | PasteClipBlock { .. }
+            | PasteSessionSlots { .. } => crate::session_slots::apply(self, command)?,
             SetSessionLaunchQuant { .. }
             | SetSessionFollowEnabled { .. }
             | SetSessionRecordLength { .. }

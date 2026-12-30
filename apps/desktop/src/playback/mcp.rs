@@ -18,9 +18,8 @@ impl Playback {
     ) {
         let current = self.output.as_ref().and_then(|output| {
             let snapshot = output.snapshot();
-            (self.playing
-                && snapshot.playing
-                && snapshot.stamp == stamp(session)
+            // The meters keep their last reading while the song is stopped.
+            (snapshot.stamp == stamp(session)
                 && !snapshot.closed
                 && !snapshot.faulted
                 && !snapshot.render_faulted
@@ -35,14 +34,14 @@ impl Playback {
         }
         let observers = current.into_iter().flat_map(|meters| {
             meters.effects.iter().filter_map(move |(id, observer)| {
-                let ndms_engine::NodeId::Track(track) = id.node else {
-                    return None;
-                };
-                let device = session.device_id_at_track_index(
-                    track,
-                    ndms_session::DeviceKind::Audio,
-                    id.slot?,
-                )?;
+                let device = match id.node {
+                    ndms_engine::NodeId::Track(track) => session.device_id_at_track_index(
+                        track,
+                        ndms_session::DeviceKind::Audio,
+                        id.slot?,
+                    ),
+                    ndms_engine::NodeId::Master => session.master_audio_device_id(id.slot?),
+                }?;
                 Some((device, meters.rate, observer.clone()))
             })
         });

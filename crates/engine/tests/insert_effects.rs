@@ -308,6 +308,101 @@ fn stopped_chamber_finishes_at_the_parked_position_on_audio_tracks_and_master() 
     }
 }
 
+/// Nota runs the devices of a stopped song on (RenderGraphExecutor.cpp:151), so their meters fall.
+#[test]
+fn the_meters_of_a_stopped_song_fall_to_rest_and_then_the_graph_ends() {
+    // The envelope of Auto Filter, the peaks of Dynamic EQ, the momentary and short-term loudness
+    // of Ceiling, and the gain and the state of Shutter.
+    let rest = [
+        (7, [(3, 0.0), (6, 0.0)]),
+        (13, [(19, -120.0), (20, -120.0)]),
+        (14, [(3, -120.0), (4, -120.0)]),
+        (19, [(1, 0.0), (4, 0.0)]),
+    ];
+    for (kind, slots) in rest {
+        let track = json!({"type":1,"devices":[{"builtinKind":kind}]});
+        let (_dir, doc) = bundle(json!({"bpm":120,"tracks":[track]}), &[]);
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let effects = renderer.observe_effects();
+        let observer = effects[0].observer.as_ref().unwrap();
+        let noise = noise();
+        let mut input = |_: usize, _: u64, frames: &mut [Frame]| {
+            frames.copy_from_slice(&noise[..frames.len()]);
+            true
+        };
+        let mut block = [[0.0; 2]; 256];
+        for _ in 0..94 {
+            renderer.process_live_preview_with_track_monitor(&mut block, None, Some(&mut input));
+        }
+        let mut scope = [0.0; 32];
+        assert_eq!(observer.read_scope(&mut scope), 32, "{kind}");
+        for (slot, value) in slots {
+            assert!(scope[slot] - value > 0.05, "{kind} {slot}: {scope:?}");
+        }
+        let mut frames = 0;
+        while renderer.has_live_preview() {
+            HEAP_OPS.set(Some(0));
+            renderer.process_live_preview(&mut block, None);
+            assert_eq!(HEAP_OPS.replace(None), Some(0));
+            frames += block.len();
+            assert!(frames < 8 * RATE as usize, "{kind} keeps the graph running");
+        }
+        observer.read_scope(&mut scope);
+        for (slot, value) in slots {
+            assert!(
+                (scope[slot] - value).abs() < 1e-3,
+                "{kind} {slot}: {scope:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_stopped_song_holds_a_synced_filter_at_the_playhead() {
+    // Auto Filter reads the song's beat even while the song is stopped (AutoFilter.cpp:291, 383),
+    // and Nota passes the playhead then (RenderGraphExecutor.cpp:151).
+    let mut params: Vec<f64> = ndms_effects::builtin_parameters(7)
+        .unwrap()
+        .iter()
+        .map(|parameter| f64::from(parameter.default))
+        .collect();
+    for (index, value) in [(1, 0.6), (9, 0.8), (16, 1.0), (19, 1.0)] {
+        params[index] = value;
+    }
+    let filter = json!({"builtinKind":7,"params":params});
+    for on_master in [false, true] {
+        let strips = if on_master {
+            [json!([]), json!([filter])]
+        } else {
+            [json!([filter]), json!([])]
+        };
+        let [track, master] = strips.map(|devices| json!({"devices":devices}));
+        let mut track = track;
+        track["type"] = json!(1);
+        let (_dir, doc) = bundle(json!({"bpm":120,"tracks":[track],"master":master}), &[]);
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        renderer.process(&mut [[0.0; 2]; 6_144]);
+        renderer.stop_with_session_changes(6_144, |_| {});
+        let noise = noise();
+        let mut input = |_: usize, _: u64, frames: &mut [Frame]| {
+            frames.copy_from_slice(&noise[..frames.len()]);
+            true
+        };
+        let mut callback = || {
+            let mut block = [[0.0; 2]; 256];
+            renderer.process_live_preview_with_track_monitor(&mut block, None, Some(&mut input));
+            block
+        };
+        let first = (0..94).map(|_| callback()).last().unwrap();
+        // A quarter of a second later a moving LFO is half a cycle away.
+        let later = (0..47).map(|_| callback()).last().unwrap();
+        assert!(first.iter().flatten().any(|sample| sample.abs() > 0.05));
+        let moved = first.iter().flatten().zip(later.iter().flatten());
+        let moved = moved.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(moved < 1.0e-5, "on Master: {on_master}, moved by {moved}");
+    }
+}
+
 #[test]
 fn silent_volt_with_inserts_advances_and_renders_a_scheduled_note() {
     let note_frame = 2_400;
@@ -590,34 +685,26 @@ fn a_missing_plugin_id_plays_the_default_synth_without_loading_foreign_state() {
 }
 
 #[test]
-fn prepare_rejects_missing_state_unknown_devices_and_structural_automation() {
-    for (device, extra, expected) in [
-        (json!({"builtinKind":99}), json!([]), "effect kind 99"),
+fn prepare_rejects_missing_state_and_unknown_devices() {
+    for (device, expected) in [
+        (json!({"builtinKind":99}), "effect kind 99"),
         (
             json!({"builtinKind":-1,"pluginId":"synthetic.unsupported.fx"}),
-            json!([]),
             "synthetic.unsupported.fx",
         ),
         (
             json!({"builtinKind":13,"state":"plugin-states/missing.bin"}),
-            json!([]),
             "missing.bin",
         ),
         (
             json!({"builtinKind":4,"sidechainSource":1}),
-            json!([]),
             "utility sidechain",
-        ),
-        (
-            json!({"builtinKind":1}),
-            json!([{"target":2,"deviceIndex":0,"paramIndex":7,"points":[{"beat":0,"value":3}]}]),
-            "parameter 7 automation",
         ),
     ] {
         let doc = ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion":39,
-                "tracks":[{"devices":[device],"automation":extra}, {}]
+                "tracks":[{"devices":[device]}, {}]
             }))
             .unwrap();
         let error = Renderer::prepare(&doc, RATE).unwrap_err();

@@ -81,7 +81,7 @@ pub fn inspect_sample(
         sample_rate: rate,
         frames: Vec::new(),
     };
-    let frames = blocks.read(|block| {
+    let frames = blocks.read_measured(|_, block| {
         if cancelled() {
             return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
         }

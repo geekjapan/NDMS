@@ -5,13 +5,13 @@ use ndms_effects::EqAnnotations;
 use ndms_session::read_eq_annotation_state;
 
 use super::{
-    Command, DeviceKind, ProjectDocument, ProjectSession, Resolved, Value, json, raw,
+    Command, DeviceKind, ProjectDocument, ProjectSession, Resolved, Value, dynamic_eq, json, raw,
     session_error, sidechain_source,
 };
 
 pub(super) const SLUG: &str = "nota-eq-8";
-const CHANNELS: &[&str] = &["Stereo", "Mid", "Side", "Left", "Right"];
-const TYPES: &[&str] = &[
+pub(super) const CHANNELS: &[&str] = &["Stereo", "Mid", "Side", "Left", "Right"];
+pub(super) const TYPES: &[&str] = &[
     "Low cut",
     "Low shelf",
     "Bell",
@@ -26,15 +26,16 @@ const TYPES: &[&str] = &[
 const PHASE: &[&str] = &["Zero", "Natural", "Linear"];
 const QUALITY: &[&str] = &["Low", "Med", "High", "Max"];
 const CHARACTER: &[&str] = &["Clean", "Warm"];
-const ANALYZER: &[&str] = &["Pre", "Post", "Off"];
-const RANGE: [i64; 3] = [60, 90, 120];
-const SLOPES: [i64; 8] = [12, 24, 48, 6, 18, 36, 72, 96];
+pub(super) const SPEEDS: &[&str] = &["Slow", "Medium", "Fast"];
+pub(super) const ANALYZER: &[&str] = &["Pre", "Post", "Off"];
+pub(super) const RANGE: [i64; 3] = [60, 90, 120];
+pub(super) const SLOPES: [i64; 8] = [12, 24, 48, 6, 18, 36, 72, 96];
 
 pub(super) fn supports(device: &Resolved<'_>) -> bool {
     device.address.rack.is_none() && device.address.chain == DeviceKind::Audio && device.kind == 0
 }
 
-enum Field {
+pub(super) enum Field {
     Number,
     Integer,
     Toggle,
@@ -45,12 +46,14 @@ enum Field {
     Brickwall,
     Range,
     Tilt,
+    /// Whether a Dynamic EQ-8 band listens to itself or to the key track.
+    BandKey,
 }
 use Field::*;
 
-fn band_fields(b: usize) -> [(&'static str, usize, Field); 10] {
+fn band_fields(b: usize) -> Vec<(&'static str, usize, Field)> {
     let offset = b * 5;
-    [
+    vec![
         ("on", offset, Toggle),
         ("type", offset + 1, Choice(TYPES)),
         ("freqHz", offset + 2, Number),
@@ -78,13 +81,13 @@ const GLOBALS: &[(&str, usize, Field)] = &[
     ("soloBand", 72, Integer),
     ("collision", 70, Toggle),
     ("analyzerTiltDb", 67, Tilt),
-    ("analyzerSpeed", 68, Choice(&["Slow", "Medium", "Fast"])),
+    ("analyzerSpeed", 68, Choice(SPEEDS)),
     ("analyzerFreeze", 69, Toggle),
     ("pianoRuler", 71, Toggle),
     ("labels", 62, Toggle),
 ];
 
-fn specs(fields: &[(&str, usize, Field)]) -> Vec<Value> {
+pub(super) fn specs(fields: &[(&str, usize, Field)]) -> Vec<Value> {
     fields
         .iter()
         .map(|(name, _, field)| {
@@ -99,6 +102,7 @@ fn specs(fields: &[(&str, usize, Field)]) -> Vec<Value> {
                 Slope => Some("6, 12, 18, 24, 36, 48, 72 or 96 dB/oct".into()),
                 Range => Some("60, 90 or 120 dB".into()),
                 Tilt => Some("0, 1.5, 3, 4.5 or 6 dB".into()),
+                BandKey => Some("Self | Ext".into()),
                 Label => Some("One line, up to 24 characters".into()),
                 Note => Some("Up to 2000 characters".into()),
                 _ => None,
@@ -162,8 +166,17 @@ pub(super) fn changes(
         }
         _ => return Err("Expected part 'band' and partIndex 1..8".into()),
     };
-    let fields = band.map(band_fields);
-    let fields = fields.as_ref().map_or(GLOBALS, |fields| fields.as_slice());
+    let dynamic = dynamic_eq::supports(target);
+    let (bands, globals) = if dynamic {
+        (
+            dynamic_eq::band_fields as fn(usize) -> _,
+            dynamic_eq::GLOBALS,
+        )
+    } else {
+        (band_fields as fn(usize) -> _, GLOBALS)
+    };
+    let fields: Option<Vec<_>> = band.map(bands);
+    let fields = fields.as_deref().unwrap_or(globals);
     let device = target.id;
     let mut commands = Vec::new();
     let set = |index, value| Command::SetDeviceParameter {
@@ -178,11 +191,11 @@ pub(super) fn changes(
             let &(_, index, ref field) = fields
                 .iter()
                 .find(|(name, _, _)| key == name)
-                .ok_or_else(|| format!("values.{key}: unknown EQ-8 field"))?;
+                .ok_or_else(|| format!("values.{key}: unknown EQ field"))?;
             if value.is_null() {
                 continue;
             }
-            let invalid = || format!("values.{key}: invalid EQ-8 value");
+            let invalid = || format!("values.{key}: invalid EQ value");
             let number = match field {
                 Number => value.as_f64().ok_or_else(invalid)?,
                 Integer => value.as_i64().ok_or_else(invalid)? as f64,
@@ -231,6 +244,25 @@ pub(super) fn changes(
                         .find(|i| (f64::from(*i) * 1.5 - tilt).abs() < 0.05)
                         .ok_or_else(invalid)? as f64
                 }
+                BandKey => {
+                    let text = value.as_str().ok_or_else(invalid)?.trim();
+                    let external = text.eq_ignore_ascii_case("ext");
+                    if !external && !text.eq_ignore_ascii_case("self") {
+                        return Err(format!("values.{key}: expected Self, Ext"));
+                    }
+                    // One switch keys every band. A band can only leave it when the others keep
+                    // the key on their own.
+                    if !external && parameters[dynamic_eq::ALL_KEYS]["value"].as_f64() >= Some(0.5)
+                    {
+                        commands.push(set(dynamic_eq::ALL_KEYS, 0.));
+                        commands.extend(
+                            (dynamic_eq::BAND_KEYS..dynamic_eq::BAND_KEYS + 8)
+                                .filter(|other| *other != index)
+                                .map(|other| set(other, 1.)),
+                        );
+                    }
+                    u8::from(external) as f64
+                }
                 Label | Note => {
                     value.as_str().ok_or_else(invalid)?;
                     continue;
@@ -276,7 +308,7 @@ pub(super) fn state(
     let p = |index: usize| f64::from(parameters[index]["value"].as_f64().unwrap() as f32);
     let choice = |index, max| (p(index).round_ties_even() as usize).min(max);
     let tenth = |v: f64| (v * 10.).round_ties_even() / 10.;
-    let scale = p(56).clamp(0., 200.) / 100.;
+    let scale = f64::from((p(56) as f32).clamp(0., 200.) / 100.);
     let bands: Vec<_> = text
         .iter()
         .enumerate()

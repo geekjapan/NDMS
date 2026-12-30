@@ -17,7 +17,7 @@ mod observation;
 mod preview;
 mod state;
 
-pub use audio::{AudioRack, MACRO_IDS, continue_builtin_effect};
+pub use audio::{AudioRack, MACRO_IDS, SkippedMacro, continue_builtin_effect, control_name};
 pub use continuity::{RackMap, RackSite, match_rows};
 pub use grain::grain_row;
 pub use hosted::{

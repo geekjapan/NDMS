@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, accesskit};
 use ndms_project::ProjectDocument;
+use ndms_session::{SessionLandingRule, SessionTakeLength};
 use serde_json::json;
 
 use super::*;
@@ -870,6 +871,62 @@ fn session_scene_authoring_works_disconnected_and_undoes_each_action() {
         session.document().manifest()["session"]["scenes"][0]["name"],
         "Intro"
     );
+}
+
+#[test]
+fn f1933_an_empty_slots_panel_sets_beats_and_a_quantum_of_its_own() {
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let at = |length, rule| {
+        [
+            Command::SetSessionSlotTakeLength {
+                track,
+                scene: 3,
+                length,
+            },
+            Command::SetSessionSlotLandingRule {
+                track,
+                scene: 3,
+                rule,
+            },
+        ]
+    };
+    let bars = SessionTakeLength::Fixed { bars: 2, beats: 0 };
+    let next = SessionLandingRule::NextScene { quant_beats: -1. };
+    session.apply(session.stamp(), &at(bars, next)).unwrap();
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let runtime = edit_runtime();
+    let open = "Edit slot on Bass in scene 4";
+    click_session(&ctx, &mut panel, &session, &runtime, open);
+    // New clip length, New MIDI clip, Take length, Bars, Beats, When the take lands, its beats.
+    for text in ["", "", "", "2", "3", "", "0.5"] {
+        if !text.is_empty() {
+            for input in [
+                keyboard(egui::Key::A, egui::Modifiers::COMMAND),
+                vec![egui::Event::Text(text.into())],
+            ] {
+                frame(&ctx, input, |ui| {
+                    panel.show_session(ui, &session, &runtime, TRACK_MENU)
+                });
+            }
+        }
+        frame(
+            &ctx,
+            keyboard(egui::Key::Tab, egui::Modifiers::NONE),
+            |ui| panel.show_session(ui, &session, &runtime, TRACK_MENU),
+        );
+    }
+    let save = "Save take settings";
+    let result = click_session(&ctx, &mut panel, &session, &runtime, save);
+    let bars = SessionTakeLength::Fixed { bars: 2, beats: 3 };
+    let next = SessionLandingRule::NextScene { quant_beats: 0.5 };
+    assert_eq!(result.commands, at(bars, next));
+    let before = session.stamp();
+    session.apply(before, &result.commands).unwrap();
+    panel.keep_selection_after_edit(before, &session, &result.commands);
+    let kept = SessionSelection::Slot { track, scene: 3 };
+    assert_eq!(panel.session_selection(&session), Some(kept));
 }
 
 #[test]

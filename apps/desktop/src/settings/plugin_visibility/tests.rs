@@ -225,3 +225,75 @@ fn f1666_au_visibility_and_slot_follow_the_complete_component_id() {
     assert!(!loaded.plugin_visibility.enabled(effect));
     assert!(loaded.plugin_visibility.enabled(synth));
 }
+
+/// Nota lists plug-ins in a `VirtualizingStackPanel` (PreferencesWindow.PluginManagement.cs:187).
+#[test]
+fn f1684_a_long_list_lays_out_only_the_rows_in_view_and_keeps_every_row_in_reach() {
+    use egui::accesskit::{Action, ActionRequest, TreeUpdate};
+    let catalog: Vec<_> = (0..400)
+        .map(|n| descriptor(PluginId::Vst2(n + 1), &format!("Row {n:03}"), "Wave", false))
+        .collect();
+    let mut settings = Settings::default();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    settings.open();
+    click(&ctx, &mut settings, &catalog, "Plug-ins");
+
+    let drawn = |output: &egui::FullOutput| {
+        let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        });
+        texts
+            .filter(|text| text.starts_with("Row "))
+            .collect::<Vec<_>>()
+    };
+    let row = |tree: &TreeUpdate, n: usize| {
+        let label = format!("Row {n:03} · VST2 · Wave · Effect");
+        let find =
+            |(id, node): &(_, egui::accesskit::Node)| (node.label() == Some(&label)).then_some(*id);
+        tree.nodes.iter().find_map(find)
+    };
+    let output = frame(&ctx, &mut settings, &catalog, None);
+    let shown = drawn(&output);
+    assert!((1..30).contains(&shown.len()), "{}", shown.len());
+    assert!(shown[0].starts_with("Row 000"));
+    let tree = output.platform_output.accesskit_update.unwrap();
+    assert!((0..400).all(|n| row(&tree, n).is_some()));
+
+    // A screen reader can press a row that is not in view.
+    click(
+        &ctx,
+        &mut settings,
+        &catalog,
+        "Row 399 · VST2 · Wave · Effect",
+    );
+    let visibility = &settings.preview().plugin_visibility;
+    assert!(!visibility.enabled(PluginId::Vst2(400)));
+    assert!(visibility.enabled(PluginId::Vst2(399)));
+
+    // The focus brings its row into the view and stays there.
+    let target = row(&tree, 200).unwrap();
+    frame(
+        &ctx,
+        &mut settings,
+        &catalog,
+        Some(egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus,
+            target,
+            data: None,
+        })),
+    );
+    let mut output = frame(&ctx, &mut settings, &catalog, None);
+    for _ in 0..60 {
+        output = frame(&ctx, &mut settings, &catalog, None);
+    }
+    let shown = drawn(&output);
+    assert!(
+        shown.iter().any(|text| text.starts_with("Row 200")),
+        "{shown:?}"
+    );
+    let tree = output.platform_output.accesskit_update.unwrap();
+    assert_eq!((tree.focus, row(&tree, 200)), (target, Some(target)));
+}

@@ -70,6 +70,7 @@ pub use routing_activity::{
 mod continuity;
 mod session_playback;
 pub use continuity::{GraphIdentity, GraphMap, GraphSource, StripIds};
+mod skipped;
 mod track_map;
 pub use track_map::TrackMap;
 mod stereo_measure;
@@ -334,6 +335,7 @@ pub struct Renderer {
     track_peaks: Option<Arc<MixerPeaks>>,
     mixer_meter: Option<mixer_meter::MixerMeterTap>,
     routing_activity: Option<routing_activity::RoutingRenderActivity>,
+    skipped: Vec<String>,
 }
 
 impl fmt::Debug for Renderer {
@@ -984,7 +986,8 @@ impl Renderer {
             self.mixer.hold_automation_at(None);
         }
         self.custom_fault = false;
-        self.effects.set_render_mode(preview_position, offline);
+        self.effects
+            .set_render_mode(self.position, preview_position, offline);
         if !output.is_empty() && std::mem::take(&mut self.bypass_fade_pending) {
             for track in &mut self.tracks {
                 if let TrackSource::Instrument(source) = track {
@@ -2333,6 +2336,11 @@ impl Renderer {
     /// Independent cancellation handle for the graph's WAV worker.
     pub fn stream_cancellation(&self) -> Option<StreamingCancellation> {
         self.streams.as_ref().map(streaming::Streams::cancellation)
+    }
+
+    /// Saved lanes and links that playback leaves out, one readable sentence each.
+    pub fn skipped_controls(&self) -> &[String] {
+        &self.skipped
     }
 
     pub fn is_sample_streaming(&self, resolved_path: &Path) -> bool {

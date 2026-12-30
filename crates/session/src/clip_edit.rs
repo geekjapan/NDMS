@@ -4,6 +4,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::fs::File;
+use std::path::Path;
 
 use ndms_media::WavReader;
 use ndms_project::ProjectDocument;
@@ -500,21 +501,30 @@ fn trim_audio(
             let [first, last] = warp_bounds(clip, total)?;
             let minimum = total.min(1e-4);
             let rounding = 8. * f64::EPSILON * previous_start.max(start).max(total).max(1.);
-            if begin < first - rounding
-                || end > last + rounding
-                || end - begin < minimum - rounding
-                || last - first < minimum
-            {
+            if begin < -rounding || end > total + rounding || end - begin < minimum - rounding {
                 return Err(SessionError::InvalidEdit(
                     "trim must stay within the warp span",
                 ));
             }
-            let begin = begin.clamp(first, (last - minimum).max(first));
-            let end = end.clamp((begin + minimum).min(last), last);
+            // Dragging back to the cut returns to it exactly.
+            let settle = |beat: f64, cut: f64| {
+                if (beat - cut).abs() <= rounding {
+                    cut
+                } else {
+                    beat
+                }
+            };
+            let (begin, end) = (settle(begin, first), settle(end, last));
+            let begin = begin.clamp(0., total - minimum);
+            let end = end.clamp((begin + minimum).min(total), total);
             validate_span(begin, end - begin)?;
             let clip = edit.clip_mut(pos)?;
             set_number(clip, "warpPlayStart", begin, 0.)?;
             set_number(clip, "warpPlayEnd", end, 0.)?;
+            // A half that reaches past the clip it was cut from stretches its source anew.
+            if !plays_split_window(clip, total)? {
+                object(clip, "audio clip")?.remove("warpSourceWindow");
+            }
         } else {
             ensure_simple(clip, &["warpSourceWindow"])?;
             let source = AudioSource {
@@ -650,21 +660,38 @@ pub(crate) fn audio_geometry(
         .ok_or(SessionError::MalformedField("sample"))?;
     let path = document.resolve_sample(sample)?;
     // Reuse an exact playback grant, otherwise validate the WAV without retaining its PCM.
-    let (frames, sample_rate) = if let Some((audio, _)) = document.resident_sample(&path) {
-        (audio.frames.len(), audio.sample_rate)
-    } else if let Some(audio) = document.streamed_sample(&path) {
-        (audio.frames, audio.sample_rate)
-    } else {
-        let mut reader = WavReader::open(File::open(path)?)?;
-        reader.validate_samples()?;
-        (reader.len(), reader.sample_rate())
+    let (frames, sample_rate) = match retained_extent(document, &path) {
+        Some(extent) => extent,
+        None => {
+            let mut reader = WavReader::open(File::open(path)?)?;
+            reader.validate_samples()?;
+            (reader.len() as u64, reader.sample_rate())
+        }
     };
     if frames == 0 {
         return Err(SessionError::InvalidEdit("audio file contains no frames"));
     }
     Ok(AudioGeometry {
-        frames: frames as u64,
+        frames,
         sample_rate,
+    })
+}
+
+/// The length and rate of a sample that the document holds for playback.
+pub(crate) fn retained_extent(document: &ProjectDocument, path: &Path) -> Option<(u64, u32)> {
+    if let Some((audio, _)) = document.resident_sample(path) {
+        return Some((audio.frames.len() as u64, audio.sample_rate));
+    }
+    let audio = document.streamed_sample(path)?;
+    Some((audio.frames as u64, audio.sample_rate))
+}
+
+/// The length and rate of a sample in the project, without checking its data.
+pub fn sample_extent(document: &ProjectDocument, sample: &str) -> Option<(u64, u32)> {
+    let path = document.resolve_sample(sample).ok()?;
+    retained_extent(document, &path).or_else(|| {
+        let reader = WavReader::open(File::open(path).ok()?).ok()?;
+        Some((reader.len() as u64, reader.sample_rate()))
     })
 }
 
@@ -1118,11 +1145,18 @@ fn warp_bounds(clip: &Value, total: f64) -> Result<[f64; 2], SessionError> {
 }
 
 impl ClipWarp {
-    /// Bounds in the full warp. A split keeps the pre-cut stretch grid.
-    pub fn edit_bounds(clip: &Value, total: f64) -> Option<[f64; 2]> {
-        ensure_material_editable(clip).ok()?;
-        warp_bounds(clip, total).ok()
+    /// Whether the warp of `total` beats takes edits. A split half does, over its whole source.
+    pub fn editable(clip: &Value, total: f64) -> bool {
+        ensure_material_editable(clip).is_ok() && warp_bounds(clip, total).is_ok()
     }
+}
+
+fn plays_split_window(clip: &Value, total: f64) -> Result<bool, SessionError> {
+    let [first, last] = warp_bounds(clip, total)?;
+    let begin = beat(clip, "warpPlayStart", 0.)?;
+    let end = beat(clip, "warpPlayEnd", 0.)?;
+    let end = if end == 0. { total } else { end };
+    Ok(first <= begin && end <= last)
 }
 
 impl ClipWarpMode {
@@ -1173,26 +1207,15 @@ pub(super) fn set_warp(
     let enabled = clip["warpEnabled"].as_i64().unwrap_or(0) != 0;
     let mode = ClipWarpMode::from_clip(clip)? as u8;
     let Some(warp) = warp else {
-        ensure_simple(clip, &["warpSourceWindow"])?;
         if enabled {
             let data = object(clip, "audio clip")?;
             data.insert("warpEnabled".into(), json!(0));
             data.insert("warpMode".into(), json!(mode));
+            data.remove("warpSourceWindow");
         }
         return Ok(());
     };
     validate_span(0., warp.beats)?;
-    if !clip["warpSourceWindow"].is_null() {
-        let [first, last] = warp_bounds(clip, warp.beats)?;
-        let begin = beat(clip, "warpPlayStart", 0.)?;
-        let end = beat(clip, "warpPlayEnd", 0.)?;
-        let end = if end == 0. { warp.beats } else { end };
-        if !enabled || begin < first || end > last || begin >= end {
-            return Err(SessionError::InvalidEdit(
-                "trim must stay within the warp span",
-            ));
-        }
-    }
     let maximum = source_frames.expect("enabled warp validates the sample") as f64;
     let valid_pair = |pair: &[crate::WarpMarker]| {
         pair[0].beat < pair[1].beat && pair[0].source_frame < pair[1].source_frame
@@ -1241,6 +1264,11 @@ pub(super) fn set_warp(
         return Err(SessionError::InvalidEdit(
             "warp length would invalidate its retained trim",
         ));
+    }
+    // A split half shares the stretch made before the cut, as in Nota's reuseWarpCache, until
+    // its markers change or it plays more than the uncut clip did.
+    if !(enabled && same_markers && plays_split_window(clip, warp.beats)?) {
+        object(clip, "audio clip")?.remove("warpSourceWindow");
     }
     if enabled && same_markers {
         return Ok(());

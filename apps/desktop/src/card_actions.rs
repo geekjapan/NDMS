@@ -440,7 +440,7 @@ impl Desktop {
         let Some(path) = path.or_else(|| {
             crate::chooser::FileDialog::new()
                 .set_title("Load a Chamber impulse response")
-                .add_filter("Audio", &["wav", "aif", "aiff", "flac", "mp3"])
+                .add_filter("Audio", crate::browser::AUDIO_EXTENSIONS)
                 .pick_file()
         }) else {
             return Ok(());
@@ -726,9 +726,6 @@ impl Desktop {
                     (false, Some(_)) => crate::GraphChange::PreserveRender,
                     (false, None) => crate::GraphChange::Edit,
                 };
-                // These edits leave the chain around an open rack device as it is.
-                let previous = (storing_loop || rack_sample.is_some())
-                    .then(|| workspace.session.document_identity());
                 if let Some(device) = custom_sample {
                     self.playback.custom_approvals().cover_own_edit(
                         &workspace.session,
@@ -739,10 +736,6 @@ impl Desktop {
                 }
                 match workspace.session.commit_preview(*edit) {
                     Ok(after) => {
-                        if let Some(previous) = previous {
-                            self.device_editor
-                                .finish_rack_sample_assignment(&workspace.session, &previous);
-                        }
                         if after != expected {
                             self.revision_changed_for_graph(ctx, change);
                         }

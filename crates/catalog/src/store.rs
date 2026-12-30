@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod packs;
+pub(crate) mod space;
 
 use std::{
     borrow::Cow,
@@ -183,6 +184,10 @@ impl Store {
             root,
             sample_folder: None,
         }
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Only an explicitly selected, registered sample folder is a desktop install target.
@@ -548,6 +553,9 @@ impl Store {
                     } else {
                         &self.root
                     };
+                    if package.key.kind == Kind::SamplePack {
+                        space::check(&package, stage_root)?;
+                    }
                     let directory = builder.tempdir_in(stage_root)?;
                     let mut status = Progress {
                         package: package.name.clone(),
