@@ -2158,9 +2158,14 @@ impl Desktop {
                             &workspace.song,
                             &workspace.assets,
                             (track, scene, clip, row),
-                            self.playback
-                                .pattern_slot_position(&workspace.session, track, scene),
-                            session_recording,
+                            (
+                                self.playback.pattern_slot_position(
+                                    &workspace.session,
+                                    track,
+                                    scene,
+                                ),
+                                session_recording,
+                            ),
                         )
                     })
                     .inner

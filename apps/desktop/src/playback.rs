@@ -5051,6 +5051,7 @@ fn disconnect_script_requests(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn poll_studio(
     control: &mut ndms_realtime::Control,
     session: &mut ProjectSession,

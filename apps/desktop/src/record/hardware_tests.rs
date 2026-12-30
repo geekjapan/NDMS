@@ -161,7 +161,10 @@ fn f0872_input_lost_during_a_take_is_silent_in_the_song_and_named_on_the_screen(
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.document().manifest(), &before);
     let recovered = ndms_recording::recover(&journal).unwrap();
-    assert_eq!(recovered.takes()[0].audio[0].gaps, [480..720]);
+    assert_eq!(
+        recovered.takes()[0].audio[0].gaps.as_slice(),
+        std::slice::from_ref(&(480..720))
+    );
 }
 
 #[test]

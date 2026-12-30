@@ -718,7 +718,7 @@ fn audio_that_no_input_reached_leaves_its_track_alone() {
     let mut plan = config();
     plan.audio.push(AudioRoute {
         track: 2,
-        ..plan.audio[0].clone()
+        ..plan.audio[0]
     });
     let (mut stream, recorder) = open(scratch.path(), plan.clone()).unwrap();
     assert_eq!(stream.audio[0].push(7, 0, &[[0.25; 2]; 480]), 480);

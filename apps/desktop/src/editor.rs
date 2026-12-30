@@ -544,8 +544,7 @@ impl Editor {
             song,
             assets,
             slot,
-            pattern_position,
-            None,
+            (pattern_position, None),
         )
     }
 
@@ -556,8 +555,7 @@ impl Editor {
         song: &Song,
         assets: &Assets,
         (track, scene, clip, row): (ndms_session::TrackId, usize, &Clip, &Value),
-        pattern_position: Option<f64>,
-        recording: Option<&crate::record::live_midi::MidiTake>,
+        (pattern_position, recording): (Option<f64>, Option<&crate::record::live_midi::MidiTake>),
     ) -> Vec<Command> {
         let Some(id) = session.session_clip_id(track, scene) else {
             return Vec::new();

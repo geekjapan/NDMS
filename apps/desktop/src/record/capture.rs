@@ -1016,9 +1016,7 @@ impl Capture {
             }
             match track["type"].as_i64().unwrap_or_default() {
                 0 => {
-                    let source = if slot.is_some() {
-                        audio_source(track, index, tracks.len())?
-                    } else if selection.includes(index, track) {
+                    let source = if slot.is_some() || selection.includes(index, track) {
                         audio_source(track, index, tracks.len())?
                     } else {
                         skipped_audio_tracks += 1;
@@ -4365,7 +4363,10 @@ mod tests {
             panic!("expected one take");
         };
         assert_eq!((take.start_frame, take.frame_count), (0, 384));
-        assert_eq!(take.audio[0].gaps, [128..256]);
+        assert_eq!(
+            take.audio[0].gaps.as_slice(),
+            std::slice::from_ref(&(128..256))
+        );
         let (audio, channels) =
             Audio::read_wav_file(&std::fs::File::open(&take.audio[0].path).unwrap()).unwrap();
         assert_eq!((audio.sample_rate, channels), (rate, 2));
