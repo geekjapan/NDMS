@@ -51,7 +51,6 @@ pub fn accepts_live_action(kind: u32, action: DeviceAction) -> bool {
         },
         4 if action.id == 0 => false,
         18 if action.id == 1 => false,
-        10 if action.id == 1 && !matches!(action.index, 1 | 2) => false,
         19 => matches!((action.id, action.index), (0, 0) | (1, 0..=2)) && action.value == 0.0,
         22 => action.id <= 2 && action.index == 0 && action.value == 0.0,
         _ => accepts_builtin_action(kind, action),

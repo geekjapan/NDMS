@@ -695,8 +695,7 @@ fn auto_shift_learn_sets_the_key_as_one_undo_once_it_has_heard_enough() {
     assert_eq!(session.document().manifest(), &original);
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &changed);
-    // A script has no way to hand the key to the song.
-    assert!(!ndms_session::DeviceKind::accepts_processor_command(
+    assert!(ndms_session::DeviceKind::accepts_processor_command(
         10, 1, 0, 0.0
     ));
     assert!(ndms_session::DeviceKind::accepts_processor_command(

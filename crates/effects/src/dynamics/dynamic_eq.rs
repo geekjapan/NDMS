@@ -794,7 +794,7 @@ impl Processor for DynamicEq {
         }
         let latency = self.latency_frames();
         if let Some(meter) = &mut self.meter {
-            meter.reset();
+            meter.clear();
             meter.publish(&self.bands, latency, false);
         }
         true
