@@ -702,3 +702,241 @@ fn one_button_holds_all_learned_targets_until_the_last_pad_releases() {
     assert_eq!(project.document().manifest()["tracks"][0]["pan"], -1.0);
     assert!(muted(&project));
 }
+
+/// MainWindow.Gamepad.cs:107, 139: a gamepad button or axis mapped to a rack chain/pad mute or
+/// solo drives only that target and reports "→ <target>" in gamepad activity.
+#[test]
+fn f2073_gamepad_rack_mute_solo_reports_activity_and_suppresses_default_layout() {
+    use crate::midi_monitor::rack_learn::Target;
+    use crate::record::stepped::{SteppedClock, host_time};
+    use crate::{Desktop, Workspace};
+    use eframe::egui::{CentralPanel, RawInput};
+    use ndms_session::{DeviceKind, LaunchMapping, LaunchSource, RackEdit};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut project = session(&temp.path().join("f2073-rack.nota"), "Drums");
+    let (track, rack) = super::rack_learn::rack(&mut project, DeviceKind::Instrument, 4);
+    project
+        .apply_manual(
+            project.stamp(),
+            &[
+                Command::SetArmed { track, value: true },
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::AddChain {
+                        instrument_kind: None,
+                    },
+                },
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetChainMidiMapping {
+                        chain: 0,
+                        solo: false,
+                        mapping: Some(LaunchMapping::new(LaunchSource::Gamepad(-2004))),
+                    },
+                },
+            ],
+        )
+        .unwrap();
+
+    // Verify an axis mapped to rack chain mute reports activity when leaving rest.
+    let mut controller = Controller::default();
+    let mut input = Input::new();
+    let trigger = |value| [pad(1, &[], [0.0, 0.0, 0.0, 0.0, value, 0.0])];
+    input.drive(&mut controller, &mut project, 1, &trigger(0.0));
+    input.drive(&mut controller, &mut project, 16, &trigger(0.0));
+    let axis_activity = input.drive(&mut controller, &mut project, 16, &trigger(0.8));
+    assert!(project.rack_state(rack).unwrap().chains[0].mute);
+    let expected_mute = Target {
+        rack,
+        chain: 0,
+        solo: false,
+    }
+    .label(&project, track);
+    assert_eq!(
+        axis_activity.axes.values().collect::<Vec<_>>(),
+        [&expected_mute]
+    );
+
+    // Rebind button 1 (normally C4) to mute and D-pad Up (normally Octave +1) to solo.
+    project
+        .apply_manual(
+            project.stamp(),
+            &[
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetChainMix {
+                        chain: 0,
+                        volume: None,
+                        pan: None,
+                        mute: Some(false),
+                        solo: Some(false),
+                        transpose: None,
+                    },
+                },
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetChainMidiMapping {
+                        chain: 0,
+                        solo: false,
+                        mapping: Some(LaunchMapping::new(LaunchSource::Gamepad(1))),
+                    },
+                },
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetChainMidiMapping {
+                        chain: 0,
+                        solo: true,
+                        mapping: Some(LaunchMapping::new(LaunchSource::Gamepad(
+                            ndms_io::gamepad::DPAD_UP,
+                        ))),
+                    },
+                },
+            ],
+        )
+        .unwrap();
+
+    // Full Desktop path: button 1 and D-pad Up are mapped to rack mute/solo. Neither plays a
+    // note or shifts octave, and the readout shows "→ <target>".
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let mut app = Desktop::empty(None, vec![]);
+    app.show_welcome = false;
+    app.settings.current.synthetic_gamepads = true;
+    app.settings.current.gamepad_enabled = true;
+    app.workspace = Some(Workspace::new(project.document().clone(), &ctx, false));
+    let (track, rack) = {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(1).unwrap();
+        let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        (track, rack)
+    };
+    let expected_mute = Target {
+        rack,
+        chain: 0,
+        solo: false,
+    }
+    .label(&app.workspace.as_ref().unwrap().session, track);
+    let expected_solo = Target {
+        rack,
+        chain: 0,
+        solo: true,
+    }
+    .label(&app.workspace.as_ref().unwrap().session, track);
+    let mut clock = SteppedClock::connect(&mut app);
+
+    let mut tick = |app: &mut Desktop, buttons: &[usize]| {
+        clock.step();
+        app.playback
+            .sample_gamepads(&[pad(1, buttons, [0.0; AXES])], host_time());
+        let output = ctx.run(RawInput::default(), |ctx| {
+            app.tick(ctx);
+            app.typing_input(ctx);
+            CentralPanel::default().show(ctx, |ui| {
+                app.playback
+                    .show_gamepads(ui, app.settings.preview().language);
+            });
+        });
+        output
+            .platform_output
+            .accesskit_update
+            .into_iter()
+            .flat_map(|update| update.nodes)
+            .filter_map(|(_, node)| node.value().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+
+    tick(&mut app, &[]);
+    tick(&mut app, &[]);
+    let labels = tick(&mut app, &[0]);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(session.rack_state(rack).unwrap().chains[0].mute);
+    assert_eq!(app.playback.keyboard_pitches(), 0);
+    assert!(
+        labels
+            .iter()
+            .any(|text| text == &format!("→ {expected_mute}")),
+        "expected '→ {expected_mute}' in {labels:?}"
+    );
+
+    tick(&mut app, &[]);
+    // D-pad Up is button index 8 (button id DPAD_UP = 9).
+    let labels = tick(&mut app, &[8]);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(session.rack_state(rack).unwrap().chains[0].solo);
+    assert_eq!(app.settings.current.gamepad_octave, 0);
+    assert!(
+        labels
+            .iter()
+            .any(|text| text == &format!("→ {expected_solo}")),
+        "expected '→ {expected_solo}' in {labels:?}"
+    );
+}
+
+/// MainWindow.Gamepad.cs:77 and F2327-4: gamepad play/mapping and controller launch stay active
+/// while Settings is open on another page.
+#[test]
+fn f2073_and_f2327_gamepad_and_controller_launch_work_while_other_settings_page_is_open() {
+    use crate::midi_monitor::gamepad::PadControl;
+    use crate::record::stepped::{SteppedClock, host_time};
+    use crate::{Desktop, Workspace};
+    use eframe::egui::RawInput;
+
+    let document = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120},
+            "tracks": [{"type": 1, "name": "Lead", "armed": true, "instrument": {"kind": 0}}]
+        }))
+        .unwrap();
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, vec![]);
+    app.show_welcome = false;
+    app.settings.current.synthetic_gamepads = true;
+    app.settings.current.gamepad_enabled = true;
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    let mut clock = SteppedClock::connect(&mut app);
+
+    // Open Settings on a page other than Gamepads.
+    app.settings.open();
+    assert!(app.settings.is_open());
+    assert!(!app.settings.showing_gamepads());
+    assert!(app.controller_launch_available());
+
+    let mut tick = |app: &mut Desktop, buttons: &[usize]| {
+        clock.step();
+        app.playback
+            .sample_gamepads(&[pad(1, buttons, [0.0; AXES])], host_time());
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            app.tick(ctx);
+            app.typing_input(ctx);
+        });
+    };
+
+    tick(&mut app, &[]);
+    tick(&mut app, &[]);
+    {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        app.midi_monitor
+            .controller
+            .preferences
+            .bind_gamepad(
+                PadControl::Button(2),
+                LearnTarget::Fixed(track, Parameter::Mute),
+                session,
+                None,
+            )
+            .unwrap();
+    }
+    // Unmapped face button 1 plays C4 while Settings is open on another page.
+    tick(&mut app, &[0]);
+    assert_ne!(app.playback.keyboard_pitches() & (1 << 60), 0);
+    tick(&mut app, &[]);
+    // Mapped button 2 toggles track mute while Settings is open on another page.
+    tick(&mut app, &[1]);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest()["tracks"][0]["mute"], true);
+}

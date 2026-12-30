@@ -389,7 +389,9 @@ impl Desktop {
             && self.pending_project_save.is_none()
             && self.after_export.is_none();
         let available = project_available && !self.settings.is_open();
-        let gamepad_project = available || (project_available && self.settings.showing_gamepads());
+        // MainWindow.Gamepad.cs:77: Settings is its own window, so gamepad play and mappings
+        // stay active while any settings page is open.
+        let gamepad_project = project_available;
         let editing = available && !self.recording.busy();
         let taking_keys =
             available && (self.recording.preparing() || self.recording.accepts_live_input());
@@ -406,7 +408,10 @@ impl Desktop {
                     input.focused && !input.events.contains(&Event::WindowFocused(false))
                 }));
         let gamepad_available = gamepad_mapping_available
-            && (keyboard_available || take.is_some() || !self.recording.busy());
+            && (!self.recording.busy()
+                || self.recording.preparing()
+                || self.recording.accepts_live_input()
+                || take.is_some());
         let ready = self.workspace.as_ref().filter(|w| {
             (keyboard_available || gamepad_available) && self.playback.studio_ready(&w.session)
         });
