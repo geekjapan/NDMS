@@ -702,7 +702,15 @@ fn build_preview(
     let mut input = Vec::new();
     let mut keep = Vec::new();
     let mut replacements = BTreeMap::new();
+    // A tool fills the clip (MidiToolsView.Resync). A loop can hold notes past the clip's end,
+    // where the tool does not reach. They stay as they are.
+    let unreached = context.len - 1e-9..source_length(target) - 1e-9;
+    let mut spared = 0;
     for ((note, &id), data) in roll.iter().zip(ids).zip(data) {
+        if unreached.contains(&note.start) {
+            spared += 1;
+            continue;
+        }
         let values = SessionNote {
             pitch: note.pitch as u8,
             start: note.start,
@@ -762,7 +770,7 @@ fn build_preview(
         visible: Vec::new(),
         command: None,
         before: roll.len(),
-        after: merged.len(),
+        after: merged.len() + spared,
     };
     let mut additions = Vec::new();
     for note in merged {
@@ -1004,7 +1012,7 @@ impl Editor {
             .map(|open| ToolTarget {
                 clip: open.target,
                 context: ToolContext {
-                    len: source_length(open.target),
+                    len: (open.target.clip.end - open.target.clip.start).max(MIN_LENGTH),
                     grid,
                     scale: self.scale,
                     bpm,

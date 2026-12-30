@@ -8,12 +8,10 @@ mod jobs;
 mod mcp;
 mod models;
 mod sharing;
+pub(crate) use ndms_instruments::detect_root;
 pub(crate) use {
-    clip::ClipAnalysis,
-    clip_drums::DrumMidiMode,
-    clip_midi::MidiMode,
-    jobs::LiltModels,
-    sharing::{SampleCandidate, detect_root},
+    clip::ClipAnalysis, clip_drums::DrumMidiMode, clip_midi::MidiMode, jobs::LiltModels,
+    sharing::SampleCandidate,
 };
 
 use crate::settings::loc;

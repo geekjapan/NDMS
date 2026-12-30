@@ -87,17 +87,8 @@ impl Twin {
                 key => self.sequence.set_parameter(key, value),
             }
         }
-        self.set_layout(layout);
-        for part in 0..2 {
-            let mode = steps(
-                self.parts[part].patch.fixed[PartParam::VoiceMode as usize],
-                3.,
-            );
-            if mode != self.parts[part].controls.mode {
-                self.release_part(part);
-                self.parts[part].controls.mode = mode;
-            }
-        }
+        // New notes are placed by the new layout at once; `settle_layout` releases the old ones.
+        self.layout = layout;
     }
 
     pub(super) fn apply_control(&mut self, index: usize, value: f32, automated: bool) {
@@ -115,7 +106,6 @@ impl Twin {
                 self.pending.dirty = true;
             }
             Some(Control::Part(part, offset)) => {
-                self.pending.dirty |= offset == PartParam::VoiceMode as usize;
                 let patch = &mut self.parts[part].patch;
                 patch.routes_dirty |= offset >= ROUTE_START && patch.fixed[offset] != value;
                 patch.fixed[offset] = value;

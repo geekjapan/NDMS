@@ -2263,13 +2263,14 @@ impl Arrangement {
         language: crate::settings::Language,
         paste: &mut Option<(TrackId, f64)>,
     ) {
-        let able = self
+        let blocked = self
             .freeze_availability
-            .blocked(crate::freeze::Edit::Freeze)
-            .is_none();
+            .paste_blocked()
+            .map(|reason| language.text(reason));
         let label = language.text("Paste bounced audio");
         let key = shown_key(ui.ctx(), Shortcut::PasteBounced);
-        if self.can_paste_bounced(session, track) && menu::item(ui, Glyph::Paste, label, able, &key)
+        if self.can_paste_bounced(session, track)
+            && menu::item_unless(ui, Glyph::Paste, label, blocked, &key)
         {
             *paste = Some((track, self.paste_cursor));
         }
@@ -2627,6 +2628,13 @@ impl Arrangement {
                     );
                 }
                 if track.kind == "MIDI" {
+                    crate::midi_monitor::ports::menu::show(
+                        ui,
+                        session,
+                        track.id,
+                        route,
+                        &mut result.commands,
+                    );
                     midi_source_picker(ui, track, route, session, song, &mut result.commands);
                 }
             }

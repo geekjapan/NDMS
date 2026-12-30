@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -156,9 +159,7 @@ fn invalid_session_metadata_does_not_commit_any_prior_edit() {
                 try {{ {edit}; }} catch (e) {{}}
             }}}})"
         );
-        let result = stage(&host, &session, &source, &cancel)
-            .and_then(|staged| host.commit(&mut session, staged, &cancel));
-        assert!(result.is_err(), "{edit}");
+        refused(&source, |source| stage(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp, "{edit}");
         assert_eq!(session.document().manifest(), &before, "{edit}");
         assert!(session.can_redo(), "{edit}");

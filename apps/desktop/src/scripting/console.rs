@@ -2,7 +2,7 @@
 
 use crate::settings::loc;
 use std::collections::VecDeque;
-use std::time::SystemTime;
+use std::time::Duration;
 
 use eframe::egui::{RichText, ScrollArea, Ui};
 
@@ -12,20 +12,21 @@ use super::{OUTPUT_LIMIT, display_source, theme};
 pub(super) struct Console {
     rows: VecDeque<(String, bool)>,
     pub(super) displayed: bool,
+    /// How long the last run took.
+    pub(super) took: Option<Duration>,
 }
 
 impl Console {
+    /// How a run ended and how long it took (Nota.App/Scripting/ScriptsPanel.cs 520-556).
+    pub(super) fn record_run(&mut self, log: &[String], result: &str) {
+        match self.took.take() {
+            Some(took) => self.record(log, &format!("{result} · {} ms", took.as_millis()), false),
+            None => self.record(log, result, false),
+        }
+    }
+
     pub(super) fn record(&mut self, log: &[String], summary: &str, failed: bool) {
-        let time = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let stamp = format!(
-            "{:02}:{:02}:{:02} UTC",
-            time / 3600 % 24,
-            time / 60 % 60,
-            time % 60
-        );
+        let stamp = chrono::Local::now().format("%H:%M:%S");
         let mut remaining = OUTPUT_LIMIT;
         for (text, error) in log
             .iter()
@@ -49,6 +50,18 @@ impl Console {
             self.rows.pop_front();
         }
         self.displayed = true;
+    }
+
+    /// What an event handler logged. A quiet handler leaves no line.
+    pub(super) fn event(&mut self, name: &str, log: &[String], error: Option<&str>) {
+        let mut lines: Vec<_> = log.iter().map(|line| format!("{name}: {line}")).collect();
+        let failed = error.is_some();
+        lines.extend(error.map(|error| format!("{name}: {error}")));
+        if let Some(last) = lines.pop() {
+            let displayed = self.displayed;
+            self.record(&lines, &last, failed);
+            self.displayed = displayed;
+        }
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) {

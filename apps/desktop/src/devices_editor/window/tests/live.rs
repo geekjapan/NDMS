@@ -27,6 +27,8 @@ struct Bench {
     session: ProjectSession,
     editor: DeviceEditor,
     renderer: Renderer,
+    /// The panels redraw their levels by the clock. A test compares pictures of the same moment.
+    _clock: ndms_effects::HeldMeterClock,
 }
 
 /// A galley also names its place in the font atlas, which depends on what was drawn before.
@@ -43,6 +45,7 @@ fn describe(shape: &Shape) -> String {
 
 impl Bench {
     fn open(session: ProjectSession, stage: DeviceKind, address: ChildAddress) -> Self {
+        let clock = ndms_effects::HeldMeterClock::hold();
         let ctx = test_context();
         ctx.set_embed_viewports(true);
         ctx.enable_accesskit();
@@ -73,6 +76,7 @@ impl Bench {
             session,
             editor,
             renderer,
+            _clock: clock,
         }
     }
 
@@ -226,7 +230,7 @@ fn every_rack_effect_window_shows_its_own_processor_and_not_its_sibling() {
     const LEVEL_FREE: [i32; 8] = [10, 12, 15, 20, 23, 24, 25, 30];
     // Meters sink and histories scroll while no audio arrives (Delay, Dynamic EQ-8), so two
     // pictures compare only at the same time.
-    let _clock = ndms_effects::ManualClock::new();
+    let _clock = ndms_effects::HeldMeterClock::hold();
     let mut wrong = Vec::new();
     for kind in (0..31).filter(|&kind| has_panel(kind)) {
         let picture = |gains, meters: bool| {

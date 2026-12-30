@@ -27,11 +27,11 @@ pub(super) fn decimate(window: usize, sample: impl Fn(usize) -> f32) -> [f32; TR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Effect, ManualClock, ProcessContext};
+    use crate::{Effect, HeldMeterClock, ProcessContext};
 
     #[test]
     fn the_samples_of_a_window_give_the_trace_that_lens_draws() {
-        let _clock = ManualClock::new();
+        let _clock = HeldMeterClock::hold();
         let state = serde_json::json!({"builtinKind":22});
         let mut lens = Effect::prepare_with_state(&state, None, 48_000.0, 256).unwrap();
         let observer = lens.enable_observation().unwrap();

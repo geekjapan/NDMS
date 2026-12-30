@@ -127,7 +127,7 @@ thread_local! {
 }
 
 /// The file of the theme in use. Without a palette that is the look's own.
-pub(super) fn theme_colors(palette: Option<Palette>, classic: bool) -> &'static Value {
+pub(crate) fn theme_colors(palette: Option<Palette>, classic: bool) -> &'static Value {
     static LOOKS: OnceLock<Arc<ThemeTemplates>> = OnceLock::new();
     let data = palette.map_or_else(
         || {

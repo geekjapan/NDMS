@@ -201,7 +201,7 @@ pub(super) fn controls(
             .changed()
         {
             warp_toggled = true;
-            if warp && array(&target.data["warpMarkers"]).len() < 2 {
+            if warp && !ndms_session::warp_markers_fit(target.data) {
                 detector.start(ui.ctx(), target, wave, source.clone(), Goal::Enable);
             } else {
                 out.push(Command::SetAudioClipWarp {
@@ -413,7 +413,10 @@ pub(crate) fn read_mapping(
         })
         .collect::<Option<Vec<_>>>()?;
     let mut beats = number(&data["warpBeats"], 0.0);
-    if !enabled && markers.is_empty() && beats <= 0.0 {
+    let waiting = markers.len() >= 2 && !ndms_session::warp_markers_fit(data);
+    if !enabled && (waiting || markers.is_empty() && beats <= 0.0) {
+        // The markers of a region that a trim has left wait for that region.
+        markers.clear();
         beats = default_beats;
     }
     if markers.len() < 2 {
@@ -618,7 +621,7 @@ pub(super) fn waveform(
         rect: Rect::from_min_max(
             pos2(
                 screen_x(played_start) + 5.0,
-                rect.top() + super::TIME_HEADER + 5.0,
+                rect.top() + super::WAVE_TOP + 5.0,
             ),
             pos2(screen_x(played_start + length) - 5.0, rect.bottom() - 5.0),
         ),
@@ -650,11 +653,14 @@ pub(super) fn waveform(
         nearest(&mapping.markers, px).filter(|i| (1..mapping.markers.len() - 1).contains(i))
     };
     let song_at = |at| material.song_beat(at - played_start);
+    let envelope_rect = Rect::from_min_max(
+        pos2(screen_x(played_start), frame.rect.top()),
+        pos2(screen_x(played_start + length), frame.rect.bottom()),
+    );
     let edit_frame = audio_tools::Frame {
-        rect: Rect::from_min_max(
-            pos2(screen_x(played_start), frame.rect.top()),
-            pos2(screen_x(played_start + length), frame.rect.bottom()),
-        ),
+        rect: envelope_rect,
+        visible: envelope_rect,
+        grid_start: 0.0,
         material,
         grid,
         clock: None,
@@ -822,8 +828,8 @@ pub(super) fn waveform(
             painter.vline(x(beat), rect.y_range(), Stroke::new(1.0, ink));
         }
     }
-    let wave_area =
-        Rect::from_min_max(pos2(rect.left(), rect.top() + super::TIME_HEADER), rect.max);
+    let wave_area = super::wave_area(&painter, rect);
+    let strip = rect.top() + super::TIME_HEADER;
     let shown = tools.envelopes(&response, target, edit_frame, position, out);
     let source = |x| source_at(&mapping.markers, mirror(played_at(x)));
     let (detail, base) = tools
@@ -886,7 +892,7 @@ pub(super) fn waveform(
             painter.vline(at, wave_area.y_range(), Stroke::new(1.0, role("AccentDim")));
         }
         let hot = picked || hovered.is_some_and(|px| (x(mark.beat) - px).abs() <= 7.0);
-        let top = wave_area.top() + 6.0;
+        let top = strip + 6.0;
         painter.add(egui::Shape::convex_polygon(
             vec![
                 pos2(at - 5.0, top),
@@ -920,13 +926,8 @@ pub(super) fn waveform(
                 continue;
             }
             let size = vec2(68.0, ui.spacing().interact_size.y);
-            let bounds = Rect::from_center_size(
-                pos2(
-                    (a + b) / 2.0,
-                    rect.top() + super::TIME_HEADER + 2.0 + size.y / 2.0,
-                ),
-                size,
-            );
+            let bounds =
+                Rect::from_center_size(pos2((a + b) / 2.0, strip + 2.0 + size.y / 2.0), size);
             let builder = UiBuilder::new()
                 .id_salt((
                     "segment-bpm",
@@ -994,7 +995,8 @@ pub(super) fn waveform(
         && rect.expand(6.).x_range().contains(x(mark.beat))
     {
         let beat = song_at(mirror(mark.beat)).max(0.0);
-        paint_marker_position(&painter, wave_area, x(mark.beat), &target.song.bars, beat);
+        let at = pos2(x(mark.beat), strip + 3.0);
+        paint_marker_position(&painter, rect.right(), at, &target.song.bars, beat);
     }
     tools.paint(&response, edit_frame, &shown);
     if commit {
@@ -1010,8 +1012,8 @@ pub(super) fn waveform(
 /// (AudioClipEditorView.cs:1943 and 2131, WaveChip.cs).
 fn paint_marker_position(
     painter: &egui::Painter,
-    wave: Rect,
-    x: f32,
+    right: f32,
+    at: egui::Pos2,
     meters: &ndms_transport::MeterMap,
     beat: f64,
 ) {
@@ -1023,12 +1025,12 @@ fn paint_marker_position(
         role("AccentBright"),
     );
     let width = text.size().x + 12.0;
-    let left = if x + 9.0 + width > wave.right() {
-        x - 9.0 - width
+    let left = if at.x + 9.0 + width > right {
+        at.x - 9.0 - width
     } else {
-        x + 9.0
+        at.x + 9.0
     };
-    let chip = Rect::from_min_size(pos2(left, wave.top() + 3.0), vec2(width, 16.0));
+    let chip = Rect::from_min_size(pos2(left, at.y), vec2(width, 16.0));
     let accent = themed(AMBER);
     painter.rect(
         chip.shrink(0.5),
@@ -1481,7 +1483,7 @@ mod tests {
         let (_, waveform) = named(&nodes, "Warp waveform");
         let start = pos2(
             center(&waveform).x,
-            waveform.bounds().unwrap().y0 as f32 + crate::editor::TIME_HEADER + 5.0,
+            waveform.bounds().unwrap().y0 as f32 + crate::editor::WAVE_TOP + 5.0,
         );
         let destination = start + vec2(40.0, -10.0);
         assert!(

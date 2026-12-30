@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 const MAX_LINKS: usize = 4096;
 
 /// `None` when the project has more links than a snapshot holds.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Links(Option<Vec<Link>>);
 
 #[derive(Clone, Copy, Deserialize, Serialize)]

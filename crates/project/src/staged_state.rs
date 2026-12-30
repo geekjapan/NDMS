@@ -12,6 +12,10 @@ use sha2::{Digest, Sha256};
 use crate::ProjectError;
 
 pub const MAX_STATE_BYTES: usize = 128 * 1024 * 1024;
+/// Eight 16 second stereo layers at 384 kHz with their header, the largest loop Strata can hold.
+pub const MAX_STRATA_STATE_BYTES: usize = 20 + 8 * (12 + 384_000 * 16 * 8);
+/// A rack may hold one full Strata loop on top of the usual state limit.
+pub const MAX_RACK_STATE_BYTES: usize = MAX_STATE_BYTES + MAX_STRATA_STATE_BYTES;
 
 #[derive(Debug, Clone)]
 pub(crate) struct StagedState {
@@ -22,11 +26,11 @@ pub(crate) struct StagedState {
 }
 
 impl StagedState {
-    pub(crate) fn reference(bytes: &[u8]) -> Result<String, ProjectError> {
-        if !(1..=MAX_STATE_BYTES).contains(&bytes.len()) {
+    pub(crate) fn reference(bytes: &[u8], maximum: usize) -> Result<String, ProjectError> {
+        if !(1..=maximum).contains(&bytes.len()) {
             return Err(ProjectError::PluginStateSize {
                 size: bytes.len(),
-                maximum: MAX_STATE_BYTES,
+                maximum,
             });
         }
         Ok(crate::plugin_state_reference(&Sha256::digest(bytes).into()))
@@ -258,7 +262,7 @@ mod tests {
     #[test]
     fn retained_plugin_state_retries_materialization_after_io_failure() {
         let (document, reference) = crate::ProjectDocument::new()
-            .stage_plugin_state(b"synthetic state", true)
+            .stage_plugin_state(b"synthetic state", true, MAX_STATE_BYTES)
             .unwrap();
         let directory = document.state_directory.as_ref().unwrap();
         fs::remove_dir(directory.path()).unwrap();

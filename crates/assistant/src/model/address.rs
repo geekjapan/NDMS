@@ -4,9 +4,9 @@
 
 use std::borrow::Cow;
 use std::fmt::Write;
-use std::net::IpAddr;
 
 use idna::{AsciiDenyList, domain_to_ascii_cow};
+use ndms_network::{Network, Proxy};
 use ureq::http::Uri;
 
 use super::ModelProtocol;
@@ -74,13 +74,12 @@ impl ModelAddress {
     /// Whether the host can only mean this computer. Other names count as remote without a lookup,
     /// so nothing leaves the computer before the user allows the server.
     pub fn on_this_computer(&self) -> bool {
-        self.host == "localhost"
-            || self.host.ends_with(".localhost")
-            || self
-                .host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
+        ndms_network::on_this_computer(&self.host)
+    }
+
+    /// The proxy that requests to this server go through.
+    pub fn proxy(&self, network: &Network) -> Option<Proxy> {
+        network.proxy(self.secure, &self.host)
     }
 
     pub(super) fn secure(&self) -> bool {

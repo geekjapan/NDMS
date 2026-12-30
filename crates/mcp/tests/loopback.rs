@@ -97,11 +97,21 @@ impl Client {
     }
 
     fn tool(self, name: &str, arguments: Value, stamp: Option<&Value>) -> Value {
+        self.tool_within(REVIEW_TIMEOUT, name, arguments, stamp)
+    }
+
+    fn tool_within(
+        self,
+        reply: Duration,
+        name: &str,
+        arguments: Value,
+        stamp: Option<&Value>,
+    ) -> Value {
         let mut params = json!({"name": name, "arguments": arguments});
         if let Some(stamp) = stamp {
             params["_meta"] = json!({"ndms.dev/expectedStamp": stamp});
         }
-        self.request_within(REVIEW_TIMEOUT, "tools/call", params)
+        self.request_within(reply, "tools/call", params)
     }
 }
 
@@ -128,19 +138,28 @@ fn owner_at<R: Send>(
     playing: bool,
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
+    owner_within(REVIEW_TIMEOUT, server, session, playing, scenario)
+}
+
+fn owner_within<R: Send>(
+    limit: Duration,
+    server: &mut McpServer,
+    session: &mut ProjectSession,
+    playing: bool,
+    scenario: impl FnOnce(Client) -> R + Send,
+) -> R {
     let client = Client(server.local_addr());
-    // An edit that arrives before the owner's first tick has no project to apply to.
-    server.poll(session);
+    let transport = TransportView {
+        playing,
+        position_beats: 2.5,
+    };
+    // A client that is faster than the first poll finds no project yet.
+    server.poll_with_transport(session, transport);
     thread::scope(|scope| {
         let handle = scope.spawn(move || scenario(client));
-        while !handle.is_finished() {
-            server.poll_with_transport(
-                session,
-                TransportView {
-                    playing,
-                    position_beats: 2.5,
-                },
-            );
+        let deadline = Instant::now() + limit;
+        while !handle.is_finished() && Instant::now() < deadline {
+            server.poll_with_transport(session, transport);
             thread::sleep(Duration::from_millis(1));
         }
         handle.join().unwrap()
@@ -2091,12 +2110,17 @@ fn model_inventory_is_hidden_until_local_owner_publishes_status() {
             runtime: AssetStatus::Missing,
             basic_pitch: AssetStatus::Missing,
             ht_demucs: AssetStatus::Missing,
+            manual_search: AssetStatus::Missing,
         }))
         .unwrap();
     let inventory = result(&client.tool("list_ai_models", json!({}), None));
     assert_eq!(inventory[0]["id"], "htdemucs");
     assert_eq!(inventory[1]["id"], "basic-pitch");
     assert_eq!(inventory[1]["installed"], false);
+    // ModelCatalog.cs:72.
+    assert_eq!(inventory[2]["id"], "multilingual-e5-small");
+    assert_eq!(inventory.as_array().unwrap().len(), 3);
+    assert!(inventory[2]["downloadMb"].as_f64().unwrap() > 129.1);
     assert!(
         inventory[0]["downloadMb"].as_f64().unwrap() > inventory[1]["downloadMb"].as_f64().unwrap()
     );
@@ -2817,8 +2841,8 @@ fn midi_and_instrument_rack_edits_use_their_own_canonical_addresses() {
 fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() {
     use ndms_mcp::{
         DownloadCatalog, DownloadEntry, DownloadOperation, DownloadResult, DownloadSource,
-        DownloadStatus, ExportKind, HostAction, HostOutcome, HostRequestError, SessionAction,
-        SessionActionKind,
+        DownloadStatus, ExportDepth, ExportFormat, ExportKind, HostAction, HostOutcome,
+        HostRequestError, SessionAction, SessionActionKind,
     };
 
     let mut session = ProjectSession::new(ProjectDocument::new());
@@ -2870,6 +2894,12 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
     server.set_download_requests_enabled(true);
     let client = Client(server.local_addr());
     let mut actions = Vec::new();
+    let mut expected_exports = [
+        (4.0, ExportFormat::Wav, ExportDepth::Float32),
+        (6000.0, ExportFormat::Wav, ExportDepth::Float32),
+        (0.25, ExportFormat::Flac, ExportDepth::Pcm24),
+    ]
+    .into_iter();
     server.poll(&mut session);
     thread::scope(|scope| {
         let request = scope.spawn(|| {
@@ -2898,14 +2928,17 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
                     client.tool("export_master", json!({"path":path,"totalBeats":4}), None);
                 assert_eq!(invalid["result"]["isError"], true);
             }
-            assert_eq!(
-                result(&client.tool(
-                    "export_master",
-                    json!({"path":"Mix.wav","totalBeats":4}),
-                    None
-                )),
-                "synthetic-mix"
-            );
+            for args in [
+                json!({"path":"Mix.wav","totalBeats":4}),
+                json!({"path":"Mix.wav","totalBeats":6000,"startBeat":-1,"format":"aiff",
+                       "bitDepth":"pcm32","bitrateKbps":999}),
+                json!({"path":"Mix.wav","totalBeats":0,"format":"FLAC","bitDepth":"other"}),
+            ] {
+                assert_eq!(
+                    result(&client.tool("export_master", args, None)),
+                    "synthetic-mix"
+                );
+            }
             let denied = client.tool(
                 "export_stems",
                 json!({"folder":"Stems","totalBeats":4}),
@@ -2966,6 +2999,12 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
                         }
                         HostAction::Export(export) if export.kind == ExportKind::Master => {
                             assert_eq!(export.suggested_name, "Mix.wav");
+                            // ExportTools.cs:23-57: unknown values fall back to the defaults.
+                            let (total_beats, format, depth) = expected_exports.next().unwrap();
+                            assert_eq!(export.start_beat, 0.0);
+                            assert_eq!(export.total_beats, total_beats);
+                            assert_eq!((export.format, export.depth), (format, depth));
+                            assert_eq!(export.bitrate_kbps, 320);
                             Ok(HostOutcome::ExportedMaster {
                                 receipt: "synthetic-mix".into(),
                             })
@@ -2990,7 +3029,7 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
         }
         request.join().unwrap();
     });
-    assert_eq!(actions.len(), 5);
+    assert_eq!(actions.len(), 7);
 }
 
 #[test]

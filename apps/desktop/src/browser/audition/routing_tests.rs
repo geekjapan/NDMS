@@ -26,7 +26,8 @@ fn instrument_input_uses_both_category_and_name_in_priority_order() {
 }
 
 #[test]
-fn midi_effects_receive_a_chord_a_single_root_or_controlled_test_pulses() {
+fn midi_effects_receive_the_phrase_that_shows_what_they_do() {
+    // PresetAudition.cs 323-337.
     use ndms_midi_effects::MidiEffectKind::*;
 
     let notes = |kind| {
@@ -42,33 +43,37 @@ fn midi_effects_receive_a_chord_a_single_root_or_controlled_test_pulses() {
             .clone()
     };
     let held = notes(Arpeggiator);
-    assert!(held.len() >= 3 && held.iter().all(|note| note["start"] == 0.0));
-    assert_eq!(notes(Chord).len(), 1);
+    assert!(
+        held.len() == 8
+            && held[..4].iter().all(|note| note["start"] == 0.0)
+            && held[4..].iter().all(|note| note["start"] == 4.0)
+    );
+    assert_eq!(notes(Chord).len(), 8);
     let scale = notes(Scale);
     assert!(
-        scale.len() >= 2
-            && scale
+        scale.len() == 16
+            && scale[..13]
                 .windows(2)
                 .all(|pair| pair[1]["pitch"].as_i64().unwrap()
                     - pair[0]["pitch"].as_i64().unwrap()
                     == 1)
     );
     let lengths = notes(NoteLength);
-    assert!(lengths.len() >= 2 && lengths[0]["length"] != lengths[1]["length"]);
+    assert!(lengths.len() == 10 && lengths[1]["length"] != lengths[2]["length"]);
     let ramp = notes(Velocity);
     assert!(
-        ramp.len() >= 3
-            && ramp
+        ramp.len() == 16
+            && ramp[..8]
                 .windows(2)
                 .all(|pair| pair[0]["velocity"].as_f64() < pair[1]["velocity"].as_f64())
     );
     let repeat = notes(Random);
     assert!(
-        repeat.len() >= 3
+        repeat.len() == 16
+            && repeat[0]["pitch"] == repeat[6]["pitch"]
             && repeat
                 .windows(2)
-                .all(|pair| pair[0]["pitch"] == pair[1]["pitch"]
-                    && pair[0]["start"].as_f64() < pair[1]["start"].as_f64())
+                .all(|pair| pair[0]["start"].as_f64() < pair[1]["start"].as_f64())
     );
 }
 

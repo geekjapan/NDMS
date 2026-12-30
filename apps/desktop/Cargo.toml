@@ -24,6 +24,7 @@ ndms-mcp = { path = "../../crates/mcp" }
 ndms-media = { path = "../../crates/media" }
 ndms-midi = { path = "../../crates/midi" }
 ndms-midi-effects = { path = "../../crates/midi-effects" }
+ndms-network = { path = "../../crates/network" }
 ndms-plugins = { path = "../../crates/plugins" }
 ndms-project = { path = "../../crates/project" }
 ndms-racks = { path = "../../crates/racks" }
@@ -47,14 +48,11 @@ tempfile = "3"
 unicode-normalization = "0.1"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
-[dev-dependencies]
-ndms-effects = { path = "../../crates/effects", features = ["manual-clock"] }
-
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "=27.0.1", default-features = false, features = ["metal"] }
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSScreen", "NSBitmapImageRep", "NSImageRep", "NSGraphics", "objc2-core-graphics"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSCell", "NSMenu", "NSMenuItem", "NSScreen", "NSBitmapImageRep", "NSImageRep", "NSGraphics", "objc2-core-graphics"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

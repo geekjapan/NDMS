@@ -13,7 +13,7 @@ use ndms_media::Audio;
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_session::preset::{PresetPatch, PresetTarget};
 use ndms_session::{
-    AutomationPoint, AutomationTarget, ClipKind, Command, DeviceKind, PreparedFactoryMosaicPreset,
+    AutomationPoint, AutomationTarget, Command, DeviceKind, PreparedFactoryMosaicPreset,
     PreparedSampleTarget, ProjectSession, RhythmEdit, SampleInstrumentKind, TrackId, TrackKind,
     factory_mosaic_presets,
 };
@@ -27,7 +27,7 @@ mod demo;
 mod input;
 pub(super) mod rows;
 
-use input::Input;
+use input::{Input, Phrase};
 
 pub(super) use demo::{Demo, SampleInput};
 
@@ -130,7 +130,7 @@ impl Plan {
                 render_audio_effect(patch, input, cancelled)
             }
             Subject::Notes(patch, input, mosaic) => {
-                render_excerpt(patch, input, mosaic.as_ref(), cancelled)
+                render_phrase(patch, input.phrase(), mosaic.as_ref(), cancelled)
             }
             Subject::Kit { id, rhythm } => render(kit_excerpt(&id, rhythm, cancelled)?, cancelled),
         }
@@ -270,9 +270,14 @@ impl DevicePreview {
     }
 }
 
+/// A song to hear and when to stop hearing it, in frames.
 struct Excerpt {
     document: ProjectDocument,
-    duration: Duration,
+    phrase: u64,
+    /// The longest the sound may ring once the phrase is over.
+    tail: u64,
+    /// Whether instruments hear a running transport.
+    rolling: bool,
 }
 
 pub(super) struct Audition {
@@ -511,39 +516,23 @@ impl Audition {
     }
 }
 
-fn render_excerpt(
+fn render_phrase(
     patch: PresetPatch,
-    input: Input,
+    phrase: Phrase,
     mosaic: Option<&Multisample>,
     cancelled: &AtomicBool,
 ) -> Result<Audio, String> {
-    let arp = ndms_midi_effects::MidiEffectKind::Arpeggiator;
-    let holds = patch.kind == DeviceKind::Midi
-        && patch.builtin_kind == arp as i32
-        && patch
-            .values
-            .iter()
-            .enumerate()
-            .find(|(index, _)| arp.param(*index).is_some_and(|param| param.name == "Hold"))
-            .and_then(|(_, value)| *value)
-            .is_some_and(|value| value > 0.5);
-    let mut audio = render(
-        preset_notes(patch, input.notes(), 120.0, mosaic, cancelled)?,
+    render(
+        preset_notes(patch, phrase, 120.0, mosaic, cancelled)?,
         cancelled,
-    )?;
-    if holds {
-        // A latched arpeggio can still be playing when its preview reaches the time limit.
-        let fade_frames = (audio.sample_rate as usize * 3 / 10).min(audio.frames.len());
-        for (offset, [left, right]) in audio.frames.iter_mut().rev().take(fade_frames).enumerate() {
-            let gain = offset as f32 / fade_frames as f32;
-            *left *= gain;
-            *right *= gain;
-        }
-    }
-    Ok(audio)
+    )
 }
 
 const SAMPLE_RATE: u32 = 48_000;
+/// Nota's rig has no mixer to clip in. Play the track this much softer and raise the result.
+const HEADROOM: f32 = 16.0;
+/// The fader also undoes the 3 dB a centered track loses in the pan law.
+const FADER: f64 = std::f64::consts::SQRT_2 / HEADROOM as f64;
 
 pub(super) fn render_mosaic(
     path: &std::path::Path,
@@ -627,21 +616,71 @@ fn render(excerpt: Excerpt, cancelled: &AtomicBool) -> Result<Audio, String> {
     Ok(audio)
 }
 
+/// Plays the phrase, then the tail until it dies away or runs out, as Nota's audition rig does
+/// (io/Audition.cpp 241-390).
 fn render_document(excerpt: Excerpt, cancelled: &AtomicBool) -> Result<Audio, String> {
+    const BLOCK: usize = 256;
+    const AUDIBLE: f32 = 1e-4;
+    const QUIET: usize = SAMPLE_RATE as usize / 4;
+    const AFTER_LAST_SOUND: usize = SAMPLE_RATE as usize / 20;
+    const FADE: usize = SAMPLE_RATE as usize * 3 / 10;
+    const CEILING: f32 = 0.977;
+
     if cancelled.load(Relaxed) {
         return Err("Audition cancelled.".into());
     }
-    let frame_count = (excerpt.duration.as_secs_f64() * f64::from(SAMPLE_RATE)) as usize;
-    let mut frames = vec![[0.0; 2]; frame_count];
-    let finished =
-        ndms_engine::Renderer::render_audition(&excerpt.document, SAMPLE_RATE, &mut frames, || {
-            cancelled.load(Relaxed)
-        })
-        .map_err(|error| error.to_string())?;
-    if !finished {
-        return Err("Audition cancelled.".into());
+    let mut renderer =
+        ndms_engine::Renderer::prepare_audition(&excerpt.document, SAMPLE_RATE, excerpt.rolling)
+            .map_err(|error| error.to_string())?;
+    let phrase = excerpt.phrase as usize;
+    let limit = phrase + excerpt.tail as usize;
+    let mut frames: Vec<[f32; 2]> = Vec::with_capacity(limit);
+    let (mut sounded, mut rests) = (0, false);
+    while frames.len() < limit && !rests {
+        if cancelled.load(Relaxed) {
+            return Err("Audition cancelled.".into());
+        }
+        let start = frames.len();
+        frames.resize(limit.min(start + BLOCK), [0.0; 2]);
+        let block = &mut frames[start..];
+        renderer
+            .process_offline(block)
+            .map_err(|error| error.to_string())?;
+        let mut audible = false;
+        for sample in block.iter_mut().flatten() {
+            *sample = if sample.is_finite() {
+                *sample * HEADROOM
+            } else {
+                0.0
+            };
+            audible |= sample.abs() > AUDIBLE;
+        }
+        if audible {
+            sounded = frames.len();
+        }
+        rests = frames.len() >= phrase && frames.len() - sounded >= QUIET;
     }
-    checked_preview_frames(frames)
+    if rests {
+        frames.truncate(sounded + AFTER_LAST_SOUND);
+    } else {
+        let fade = FADE.min(frames.len());
+        for (offset, frame) in frames.iter_mut().rev().take(fade).enumerate() {
+            *frame = frame.map(|sample| sample * offset as f32 / fade as f32);
+        }
+    }
+    let peak = frames
+        .iter()
+        .flatten()
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    if peak > CEILING {
+        for sample in frames.iter_mut().flatten() {
+            *sample *= CEILING / peak;
+        }
+    }
+    Ok(Audio {
+        sample_rate: SAMPLE_RATE,
+        frames,
+    })
 }
 
 fn render_pcm(
@@ -661,10 +700,6 @@ fn render_pcm(
             .process_offline(block)
             .map_err(|error| error.to_string())?;
     }
-    checked_preview_frames(frames)
-}
-
-fn checked_preview_frames(frames: Vec<[f32; 2]>) -> Result<Audio, String> {
     if !frames.iter().flatten().all(|sample| sample.is_finite()) {
         return Err("Preview audio contains invalid samples.".into());
     }
@@ -677,20 +712,11 @@ fn checked_preview_frames(frames: Vec<[f32; 2]>) -> Result<Audio, String> {
 #[cfg(test)]
 fn preset_excerpt(patch: PresetPatch) -> Result<Excerpt, String> {
     let input = Input::select(&patch, "", "");
-    preset_notes(patch, input.notes(), 120.0, None, &AtomicBool::new(false))
+    preset_notes(patch, input.phrase(), 120.0, None, &AtomicBool::new(false))
 }
 
-fn preset_phrase(
-    patch: PresetPatch,
-    phrase: &[(u8, f64, f64)],
-    bpm: f64,
-    cancelled: &AtomicBool,
-) -> Result<Excerpt, String> {
-    let notes = phrase
-        .iter()
-        .map(|&(pitch, start, length)| input::note(pitch, start, length, 0.7))
-        .collect();
-    preset_notes(patch, notes, bpm, None, cancelled)
+fn phrase_frames(beats: f64, bpm: f64) -> u64 {
+    (beats * f64::from(SAMPLE_RATE) * 60.0 / bpm).ceil() as u64
 }
 
 // Control values from Nota PresetAudition.MidiHostPatch at ea4778c2.
@@ -716,7 +742,7 @@ fn midi_host_patch() -> Option<PresetPatch> {
 
 fn preset_notes(
     patch: PresetPatch,
-    notes: Vec<ndms_session::SessionNote>,
+    phrase: Phrase,
     bpm: f64,
     mosaic: Option<&Multisample>,
     cancelled: &AtomicBool,
@@ -777,22 +803,27 @@ fn preset_notes(
                     patch,
                     tag: None,
                 },
-                Command::SetVolume { track, value: 0.4 },
+                Command::SetVolume {
+                    track,
+                    value: FADER,
+                },
                 Command::CreateMidiClip {
                     track,
                     start_beat: 0.0,
-                    length_beats: 4.0,
+                    length_beats: phrase.beats,
                 },
                 Command::AppendMidiNotes {
                     track,
                     index: 0,
-                    notes,
+                    notes: phrase.notes,
                 },
             ],
         )?;
         Ok(Excerpt {
             document: session.document().clone(),
-            duration: Duration::from_secs_f64(240.0 / bpm),
+            phrase: phrase_frames(phrase.beats, bpm),
+            tail: (phrase.tail * f64::from(SAMPLE_RATE)) as u64,
+            rolling: phrase.rolling,
         })
     };
     result().map_err(|error| error.to_string())
@@ -810,13 +841,20 @@ fn prepare_instrument_source(
     }
     match builtin_kind {
         1 => {
-            let frames = (0..SAMPLE_RATE)
+            // keysTone in io/Audition.cpp 47-68: brighter partials of a struck C4 die faster.
+            let frames = (0..SAMPLE_RATE * 11 / 5)
                 .map(|index| {
-                    let seconds = index as f32 / SAMPLE_RATE as f32;
-                    let phase = std::f32::consts::TAU * 261.625_6 * seconds;
-                    let envelope = (seconds * 300.0).min(1.0) * (1.0 - seconds).powi(3);
-                    let sample = 0.65 * envelope * (phase.sin() + 0.18 * (2.0 * phase).sin());
-                    [sample; 2]
+                    let seconds = f64::from(index) / f64::from(SAMPLE_RATE);
+                    let tone: f64 = (1..=8)
+                        .map(f64::from)
+                        .map(|partial| {
+                            let stretch = partial * (1.0 + 0.0004 * partial * partial);
+                            (std::f64::consts::TAU * 261.625_565_3 * stretch * seconds).sin()
+                                * (-seconds * (1.2 + 0.9 * partial)).exp()
+                                / partial
+                        })
+                        .sum();
+                    [(tone * 0.42 * (seconds / 0.004).min(1.0)) as f32; 2]
                 })
                 .collect();
             let audio = Audio {
@@ -865,14 +903,16 @@ fn prepare_instrument_source(
 
 fn render_audio_effect(
     patch: PresetPatch,
-    input: Audio,
+    input: impl Into<Arc<Audio>>,
     cancelled: &AtomicBool,
 ) -> Result<Audio, String> {
     if cancelled.load(Relaxed) {
         return Err("Audition cancelled.".into());
     }
+    let input = input.into();
     let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
         const BPM: f64 = 120.0;
+        const TAIL_SECONDS: u64 = 4;
         let source_seconds = input.frames.len() as f64 / f64::from(input.sample_rate);
         let freeze = ndms_effects::builtin_parameters(patch.builtin_kind as u32)
             .filter(|_| matches!(patch.builtin_kind, 2 | 3))
@@ -902,7 +942,6 @@ fn render_audio_effect(
             });
         let hold_time = Duration::from_secs_f64(source_seconds)
             + freeze.map_or(Duration::ZERO, |(_, _, drain)| drain);
-        let duration = hold_time + Duration::from_millis(500);
         let mut session = ProjectSession::new(ProjectDocument::new());
         session.apply(
             session.stamp(),
@@ -917,11 +956,17 @@ fn render_audio_effect(
         let track = session.track_id(0).expect("audition audio track");
         session.apply(
             session.stamp(),
-            &[Command::ApplyDevicePreset {
-                target: PresetTarget::Append(track),
-                patch,
-                tag: None,
-            }],
+            &[
+                Command::ApplyDevicePreset {
+                    target: PresetTarget::Append(track),
+                    patch,
+                    tag: None,
+                },
+                Command::SetVolume {
+                    track,
+                    value: FADER,
+                },
+            ],
         )?;
         if let Some((param, value, _)) = freeze {
             let device = session
@@ -941,23 +986,17 @@ fn render_audio_effect(
                 }),
             )?;
         }
-        let asset = PreparedAudio::stage(Arc::new(input), 2)?;
+        let asset = PreparedAudio::stage(input, 2)?;
         let (document, _) = session.document().with_prepared_audio_clip(0, asset, 0.0)?;
-        Ok(Excerpt { document, duration })
+        Ok(Excerpt {
+            document,
+            phrase: (hold_time.as_secs_f64() * f64::from(SAMPLE_RATE)).round() as u64,
+            tail: TAIL_SECONDS * u64::from(SAMPLE_RATE),
+            rolling: true,
+        })
     };
     // Effects such as Utility Mute can intentionally produce exact silence.
-    let mut audio = render_document(result().map_err(|error| error.to_string())?, cancelled)?;
-    let peak = audio
-        .frames
-        .iter()
-        .flatten()
-        .fold(1.0_f32, |peak, sample| peak.max(sample.abs()));
-    if peak > 1.0 {
-        for sample in audio.frames.iter_mut().flatten() {
-            *sample /= peak;
-        }
-    }
-    Ok(audio)
+    render_document(result().map_err(|error| error.to_string())?, cancelled)
 }
 
 fn kit_by_id(id: &str) -> Option<&'static ndms_instruments::factory_kits::Kit> {
@@ -967,13 +1006,29 @@ fn kit_by_id(id: &str) -> Option<&'static ndms_instruments::factory_kits::Kit> {
 }
 
 fn kit_excerpt(id: &str, rhythm: bool, cancelled: &AtomicBool) -> Result<Excerpt, String> {
+    let kit = kit_by_id(id).ok_or("Unknown factory drum kit.")?;
+    let phrase = Phrase {
+        notes: input::kit_groove(f64::from(kit.swing)),
+        beats: 8.0,
+        tail: 2.5,
+        rolling: false,
+    };
+    kit_notes(id, rhythm, phrase, demo::kit_tempo(&kit.blurb), cancelled)
+}
+
+fn kit_notes(
+    id: &str,
+    rhythm: bool,
+    phrase: Phrase,
+    bpm: f64,
+    cancelled: &AtomicBool,
+) -> Result<Excerpt, String> {
     let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
-        let kit = kit_by_id(id).ok_or("Unknown factory drum kit.")?;
         let recipe = ndms_session::FactoryKitRecipe::find(id).ok_or("Unknown factory drum kit.")?;
         let prepared = recipe.prepare(|| cancelled.load(Relaxed))?;
-        let bpm = demo::kit_tempo(&kit.blurb);
         let mut session = ProjectSession::new(ProjectDocument::new());
         let reservation = session.reserve_track();
+        let track = reservation.id();
         session.apply(
             session.stamp(),
             &[
@@ -984,62 +1039,33 @@ fn kit_excerpt(id: &str, rhythm: bool, cancelled: &AtomicBool) -> Result<Excerpt
                     kit: prepared,
                 },
                 Command::SetVolume {
-                    track: reservation.id(),
-                    value: 0.5,
+                    track,
+                    value: FADER,
                 },
                 Command::CreateMidiClip {
-                    track: reservation.id(),
+                    track,
                     start_beat: 0.0,
-                    length_beats: 8.0,
+                    length_beats: phrase.beats,
+                },
+                Command::AppendMidiNotes {
+                    track,
+                    index: 0,
+                    notes: phrase.notes,
                 },
             ],
         )?;
-        let clip = session
-            .clip_id(reservation.id(), ClipKind::Midi, 0)
-            .expect("audition kit clip");
-        let mut notes = Vec::new();
-        for beat in 0..8 {
-            let beat = f64::from(beat);
-            notes.extend([
-                Command::CreateNote {
-                    clip,
-                    pitch: if beat % 2.0 == 0.0 { 36 } else { 38 },
-                    start: beat,
-                    length: 0.25,
-                    velocity: 0.8,
-                },
-                Command::CreateNote {
-                    clip,
-                    pitch: 42,
-                    start: beat + 0.25 + f64::from(kit.swing) * 0.125,
-                    length: 0.125,
-                    velocity: 0.45,
-                },
-                Command::CreateNote {
-                    clip,
-                    pitch: if beat == 3.0 { 46 } else { 42 },
-                    start: beat + 0.5,
-                    length: 0.125,
-                    velocity: 0.55,
-                },
-            ]);
-        }
-        notes.push(Command::CreateNote {
-            clip,
-            pitch: 41,
-            start: 7.75,
-            length: 0.25,
-            velocity: 0.7,
-        });
-        session.apply(session.stamp(), &notes)?;
         Ok(Excerpt {
             document: session.document().clone(),
-            duration: Duration::from_secs_f64(8.0 * 60.0 / bpm + 0.75),
+            phrase: phrase_frames(phrase.beats, bpm),
+            tail: (phrase.tail * f64::from(SAMPLE_RATE)) as u64,
+            rolling: phrase.rolling,
         })
     };
     result().map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
+mod phrase_tests;
 #[cfg(test)]
 mod routing_tests;
 
@@ -1276,7 +1302,8 @@ mod tests {
             let held = render_audio_effect(frozen.clone(), tone(0.5), &cancelled).unwrap();
             let decaying = render_audio_effect(unfrozen, tone(0.5), &cancelled).unwrap();
 
-            assert_eq!(held.frames.len(), end * 3 / 2 + end * drain_ms / 1000);
+            // A frozen tail never dies, so it takes all four seconds (PresetAudition.cs 184).
+            assert_eq!(held.frames.len(), end * 5 + end * drain_ms / 1000);
             assert!(
                 held.frames[end..]
                     .iter()
@@ -1335,7 +1362,9 @@ mod tests {
             .unwrap();
             for (id, drain_ms) in [("reverb/Stone Hold", 27), ("delay/Tape Hold", 0)] {
                 let pcm = audition(id, &path);
-                assert_eq!(pcm.frames.len(), frames + 24_000 + 48 * drain_ms, "{id}");
+                if gain > 0.0 {
+                    assert_eq!(pcm.frames.len(), frames + 192_000 + 48 * drain_ms, "{id}");
+                }
                 assert!(
                     pcm.frames
                         .iter()
@@ -1346,7 +1375,8 @@ mod tests {
                 if gain == 0.0 {
                     assert!(pcm.frames.iter().all(|frame| *frame == [0.0; 2]), "{id}");
                 } else {
-                    let held_tail = &pcm.frames[pcm.frames.len() - 12_000..];
+                    // The tail limit fades the last 300 ms.
+                    let held_tail = &pcm.frames[pcm.frames.len() - 26_400..][..12_000];
                     assert!(
                         held_tail
                             .iter()
@@ -1390,28 +1420,47 @@ mod tests {
 
     #[test]
     fn browser_play_defaults_produce_audio_for_each_offered_device() {
-        let mut silent = Vec::new();
-        for stage in [DeviceKind::Instrument, DeviceKind::Audio, DeviceKind::Midi] {
-            for (kind, slug) in crate::devices_editor::available_devices(stage) {
-                if !DevicePreview::supports(stage, kind) {
-                    continue;
-                }
-                let preview = DevicePreview::builtin(slug, stage, kind)
-                    .unwrap_or_else(|| panic!("no preview for {slug}"));
-                let rendered = Plan::new(preview, Demo::Auto, None)
-                    .render(&AtomicBool::new(false))
-                    .unwrap_or_else(|error| panic!("preview {slug}: {error}"));
-                if !rendered
-                    .frames
-                    .iter()
-                    .take(SAMPLE_RATE as usize)
-                    .flatten()
-                    .any(|sample| sample.abs() > 0.001)
-                {
-                    silent.push(slug);
-                }
-            }
-        }
+        let devices: Vec<_> = [DeviceKind::Instrument, DeviceKind::Audio, DeviceKind::Midi]
+            .into_iter()
+            .flat_map(|stage| {
+                crate::devices_editor::available_devices(stage)
+                    .into_iter()
+                    .map(move |(kind, slug)| (stage, kind, slug))
+            })
+            .filter(|&(stage, kind, _)| DevicePreview::supports(stage, kind))
+            .collect();
+        let silent = |(stage, kind, slug): (DeviceKind, i32, _)| {
+            let preview = DevicePreview::builtin(slug, stage, kind)
+                .unwrap_or_else(|| panic!("no preview for {slug}"));
+            let rendered = Plan::new(preview, Demo::Auto, None)
+                .render(&AtomicBool::new(false))
+                .unwrap_or_else(|error| panic!("preview {slug}: {error}"));
+            !rendered
+                .frames
+                .iter()
+                .take(SAMPLE_RATE as usize)
+                .flatten()
+                .any(|sample| sample.abs() > 0.001)
+        };
+        // Each preview lasts several seconds, so render a few at a time.
+        let silent: Vec<_> = std::thread::scope(|scope| {
+            let parts: Vec<_> = (0..4)
+                .map(|part| {
+                    let (devices, silent) = (&devices, &silent);
+                    scope.spawn(move || {
+                        let devices = devices.iter().copied().skip(part).step_by(4);
+                        devices
+                            .filter(|&device| silent(device))
+                            .map(|(_, _, slug)| slug)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            parts
+                .into_iter()
+                .flat_map(|part| part.join().unwrap())
+                .collect()
+        });
         assert!(silent.is_empty(), "silent built-in previews: {silent:?}");
     }
 
@@ -1424,8 +1473,13 @@ mod tests {
                 .find(|row| row.id == id)
                 .unwrap();
             let preview = rows::Item::Factory(row).preview(&[]).unwrap();
-            let excerpt =
-                preset_phrase(patch(preview), &[(60, 0.0, 1.0)], 120.0, &cancelled).unwrap();
+            let phrase = Phrase {
+                notes: vec![input::note(60, 0.0, 1.0, 0.7)],
+                beats: 4.0,
+                tail: 0.0,
+                rolling: false,
+            };
+            let excerpt = preset_notes(patch(preview), phrase, 120.0, None, &cancelled).unwrap();
             let sampler = &excerpt.document.manifest()["tracks"][0]["instrument"]["sampler"];
             assert_eq!(
                 ndms_session::preset::GrainSource::from_sampler(sampler),
@@ -1522,23 +1576,29 @@ mod tests {
                         chain: None,
                         preset,
                     },
-                    Command::SetVolume { track, value: 0.4 },
+                    // Two bars at unity gain (PresetAudition.cs 246-248).
+                    Command::SetVolume {
+                        track,
+                        value: FADER,
+                    },
                     Command::CreateMidiClip {
                         track,
                         start_beat: 0.0,
-                        length_beats: 4.0,
+                        length_beats: 8.0,
                     },
                     Command::AppendMidiNotes {
                         track,
                         index: 0,
-                        notes: Input::Pad.notes(),
+                        notes: Input::Pad.phrase().notes,
                     },
                 ],
             )
             .unwrap();
         let loaded = Excerpt {
             document: session.document().clone(),
-            duration: Duration::from_secs(2),
+            phrase: 4 * u64::from(SAMPLE_RATE),
+            tail: 4 * u64::from(SAMPLE_RATE) + u64::from(SAMPLE_RATE) / 2,
+            rolling: false,
         };
         assert!(preview.frames == render(loaded, &cancelled).unwrap().frames);
     }
@@ -1546,8 +1606,15 @@ mod tests {
     #[test]
     fn arpeggiator_renders_a_bounded_audible_excerpt() {
         let patch = patch(DevicePreview::builtin("Arp", DeviceKind::Midi, 0).unwrap());
-        let pcm = render_excerpt(patch, Input::Held, None, &AtomicBool::new(false)).unwrap();
-        assert_eq!(pcm.frames.len() as f64 / f64::from(pcm.sample_rate), 2.0);
+        let pcm = render_phrase(
+            patch,
+            Input::Arpeggiate.phrase(),
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        // Two bars and up to two seconds of tail (PresetAudition.cs 325).
+        assert!((192_000..=288_000).contains(&pcm.frames.len()));
         assert!(
             pcm.frames
                 .iter()
@@ -1585,11 +1652,17 @@ mod tests {
         let held = held.render(&cancelled).unwrap();
         let released = plan(0.0).render(&cancelled).unwrap();
         assert_eq!(held.sample_rate, released.sample_rate);
-        assert_eq!(held.frames.len(), released.frames.len());
+        // The latched run fills its two-second tail and fades. The released one stops early
+        // (PresetAudition.cs 325, io/Audition.cpp 344-371).
+        assert_eq!(held.frames.len(), 192_000 + 96_000);
+        assert!(released.frames.len() < held.frames.len());
         assert_eq!(held.frames.last(), Some(&[0.0; 2]));
         let late_peak = |audio: Audio| {
-            audio.frames[76_800..81_600]
+            audio
+                .frames
                 .iter()
+                .take(264_000)
+                .skip(240_000)
                 .flatten()
                 .map(|sample| sample.abs())
                 .fold(0.0, f32::max)
@@ -1603,7 +1676,7 @@ mod tests {
     }
 
     #[test]
-    fn instrument_preset_audition_builds_one_isolated_note() {
+    fn instrument_preset_audition_builds_one_isolated_track_with_the_keys_phrase() {
         let params = ndms_instruments::parameter_values(0, None).unwrap();
         let preset: Preset = serde_json::from_value(serde_json::json!({
             "name": "Preview", "family": "Instrument", "kind": 0, "params": params
@@ -1614,8 +1687,9 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         let clips = tracks[0]["midiClips"].as_array().unwrap();
         let notes = clips[0]["notes"].as_array().unwrap();
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0]["pitch"], 60);
+        // PresetAudition.cs 268-272.
+        assert_eq!(notes.len(), 20);
+        assert_eq!(notes[0]["pitch"], 48);
         let mut renderer = ndms_engine::Renderer::prepare(&excerpt.document, 48_000).unwrap();
         let rendered = renderer.render(2_048, 128).unwrap();
         assert!(rendered.frames.iter().any(|frame| frame[0].abs() > 0.001));
@@ -1779,6 +1853,13 @@ impl Panel {
             });
         if let Some(plan) = candidate {
             self.warm = self.prepare(ctx, plan.clone(), generation).ok();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_for_warm(&mut self) {
+        if let Some(warm) = &mut self.warm {
+            warm.wait_until_prepared();
         }
     }
 

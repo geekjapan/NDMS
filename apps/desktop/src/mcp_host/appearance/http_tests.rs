@@ -115,7 +115,7 @@ fn no_review(app: &mut Desktop) {
     assert!(app.mcp.host.appearance.pending.is_none());
 }
 
-pub(in crate::mcp_host) fn click_review(app: &mut Desktop, ctx: &Context, button: &str) {
+pub(crate) fn click_review(app: &mut Desktop, ctx: &Context, button: &str) {
     use egui::accesskit::{Action, ActionRequest};
     ctx.enable_accesskit();
     let mut frame = |events| {

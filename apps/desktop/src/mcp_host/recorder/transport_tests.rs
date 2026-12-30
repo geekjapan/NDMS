@@ -267,7 +267,7 @@ fn f2195_every_stop_surface_lands_the_same_take_and_keeps_earlier_history() {
                 std::mem::swap(&mut app.midi_monitor, &mut surface.midi_monitor);
                 poll_hardware_for_test(&mut app, &ctx, &[[0x90, 93, 127], [0x90, 93, 0]], false);
             }
-            "remote" => app.remote_event(&ctx, ndms_remote::HostAction::Stop),
+            "remote" => app.remote_event(&ctx, 1, ndms_remote::HostAction::Stop),
             _ => {
                 let reply = reviewed(&mut app, &ctx, "stop", "Approve stop");
                 assert!(result(&reply).is_null());
@@ -795,12 +795,14 @@ fn f2195_stop_reports_a_lost_midi_take_after_its_count_in() {
     let (mut app, mut clock) = roll_midi(&ctx, tmp.path());
     play_note(&mut app, &ctx, &mut clock, 64);
     let before = stamp(&app);
-    std::fs::remove_dir_all(journal(&app).unwrap()).unwrap();
     let reply = reviewed_with(
         &mut app,
         &ctx,
         "stop",
-        |app| choose(app, &ctx, "Approve stop"),
+        |app| {
+            std::fs::remove_dir_all(journal(app).unwrap()).unwrap();
+            choose(app, &ctx, "Approve stop");
+        },
         |app| frame(app, &ctx, &mut clock),
     );
     assert_eq!(reply["result"]["isError"], true, "{reply}");
@@ -837,16 +839,20 @@ fn f2195_stop_reports_a_slot_that_was_lost_beside_one_that_landed() {
         for lost in 0..3 {
             let tmp = tempfile::tempdir().unwrap();
             let (mut app, _, mut clock) = roll_slots(&ctx, tmp.path());
-            let journal = app.recording.active_take_journals().nth(lost).unwrap();
-            // The take still writes to its journal, and can add a file while the others go.
-            while let Err(error) = std::fs::remove_dir_all(journal) {
-                assert_eq!(error.kind(), std::io::ErrorKind::DirectoryNotEmpty);
-            }
+            // A take that notices the loss before the stop has already ended, and the stop
+            // answers for the others alone. Lose the journal while the approval is given.
             let reply = reviewed_with(
                 &mut app,
                 &ctx,
                 tool,
-                |app| choose(app, &ctx, "Approve stop"),
+                |app| {
+                    let journal = app.recording.active_take_journals().nth(lost).unwrap();
+                    // The take can still add a file while the others go.
+                    while let Err(error) = std::fs::remove_dir_all(journal) {
+                        assert_eq!(error.kind(), std::io::ErrorKind::DirectoryNotEmpty);
+                    }
+                    choose(app, &ctx, "Approve stop");
+                },
                 |app| frame(app, &ctx, &mut clock),
             );
             assert_eq!(reply["result"]["isError"], true, "{tool} {lost}: {reply}");

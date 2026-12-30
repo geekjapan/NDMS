@@ -99,7 +99,7 @@ fn worn(theme: usize, bench: &mut Bench) -> (BTreeSet<[u8; 4]>, Vec<[u8; 4]>) {
 fn f1898_every_device_card_paints_the_colours_of_the_worn_theme() {
     // The display of Color mixes its own shades from the accent (NotaPalette.cs:472-499).
     const COLOR: i32 = 27;
-    let _clock = ndms_effects::ManualClock::new();
+    let _clock = ndms_effects::HeldMeterClock::hold();
     let effects = (0..31).filter(|&kind| has_panel(kind));
     let effects = effects.map(|kind| ("effect", kind));
     let instruments = [1, 2, 5, 6, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18];

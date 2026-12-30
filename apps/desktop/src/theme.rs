@@ -26,7 +26,9 @@ pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,
     contrast_ink, device_card_text, solid_clips, waveform_style,
 };
-pub(crate) use preview::{CardPreview, RadiusStep, SkinPreview, radius, role_color, templates};
+pub(crate) use preview::{
+    CardPreview, RadiusStep, SkinPreview, radius, role_color, templates, theme_colors,
+};
 pub(crate) use tokens::{ink, role};
 
 pub const BASE: Color32 = Color32::from_rgb(20, 22, 25);
@@ -286,6 +288,16 @@ pub(crate) fn worn_surface(fill: Color32, classic: bool) -> Color32 {
     preview::color_override(fill)
         .or_else(|| builtin::color(fill))
         .unwrap_or_else(|| surface(fill, classic))
+}
+
+/// The accent and its quiet fill as a theme with these colors wears the choice. None when the theme
+/// keeps its own.
+pub(crate) fn worn_accent(
+    colors: &serde_json::Value,
+    (accent, custom): (Accent, [u8; 3]),
+) -> Option<[Color32; 2]> {
+    let worn = accent::AccentShades::worn(colors, accent, custom)?;
+    Some([worn.accent, worn.soft])
 }
 
 pub(crate) fn corner_radii(classic: bool) -> (u8, u8) {
