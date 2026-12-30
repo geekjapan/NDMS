@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::{self, Context};
 use ndms_mcp::{HostAction, HostRequest, HostRequestError, McpServer};
 use ndms_session::{ProjectSession, TrackId};
@@ -17,14 +18,14 @@ pub(super) struct PresetGrants {
 
 impl PresetGrants {
     pub(super) fn controls(&mut self, ui: &mut egui::Ui, script_catalogs: Option<bool>) {
-        ui.checkbox(&mut self.share, "Share saved Browser presets with MCP");
+        ui.checkbox(&mut self.share, loc("Share saved Browser presets with MCP"));
         if self.share {
             ui.checkbox(
                 &mut self.include_data,
-                "Include racks, samples, scripts, band notes and plug-ins",
+                loc("Include racks, samples, scripts, band notes and plug-ins"),
             )
             .on_hover_text(
-                "This also shares tables, patterns and device state. External plug-ins and Custom scripts still need your approval before a preset can run them.",
+                loc("This also shares tables, patterns and device state. External plug-ins and Custom scripts still need your approval before a preset can run them."),
             );
         } else {
             self.include_data = false;
@@ -40,7 +41,7 @@ impl PresetGrants {
         }
         ui.checkbox(
             &mut self.review,
-            "Review MCP requests to save Browser presets",
+            loc("Review MCP requests to save Browser presets"),
         );
     }
 
@@ -120,16 +121,16 @@ impl PresetGrants {
                 .and_then(|index| session.document().manifest()["tracks"][index]["name"].as_str())
         };
         let response = egui::Modal::new("mcp-preset-approval".into()).show(ctx, |ui| {
-            ui.heading("Save this Browser preset?");
+            ui.heading(loc("Save this Browser preset?"));
             ui.label(&save.display_name);
             ui.label(format!("{scope} on {}", track.unwrap_or("unknown track")));
             if let Some(data) = BrowserState::mcp_preset_data(session, save) {
                 ui.label(data);
             }
             ui.horizontal(|ui| {
-                if ui.button("Save preset").clicked() {
+                if ui.button(loc("Save preset")).clicked() {
                     Some(true)
-                } else if ui.button("Deny").clicked() {
+                } else if ui.button(loc("Deny")).clicked() {
                     Some(false)
                 } else {
                     None

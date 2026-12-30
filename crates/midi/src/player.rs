@@ -104,13 +104,6 @@ struct SceneBoundary {
     apply_clock: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecordingBoundary {
-    Immediate,
-    Next,
-    Reserved(u64),
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LaunchOrigin {
     Scene,
@@ -786,21 +779,6 @@ impl MidiPlayer {
         self.queue_slot_request(timeline, track, scene, 1.0, false, true)
     }
 
-    pub fn queue_empty_recording(
-        &mut self,
-        timeline: &MidiTimeline,
-        track: usize,
-        scene: usize,
-        immediate: bool,
-    ) -> Result<u64, MidiError> {
-        let boundary = if immediate {
-            RecordingBoundary::Immediate
-        } else {
-            RecordingBoundary::Next
-        };
-        self.queue_recording(timeline, track, scene, boundary)
-    }
-
     /// The MIDI clip that a take records over. It plays while the take adds to it, and it
     /// launches on its own quantum (EngineSession.cpp:584).
     fn overdubbed_slot(
@@ -822,34 +800,22 @@ impl MidiPlayer {
             .unwrap_or(self.quant)
     }
 
-    /// Where a take that follows the launch quantum starts in a song that runs on.
-    pub fn recording_quantum(&self, timeline: &MidiTimeline, track: usize, scene: usize) -> u64 {
-        let quant = self.recording_quant(timeline, track, scene);
-        let beat = self.launch_beat(self.beat(), quant);
-        self.clock().frame(beat, 0.0).max(self.position)
-    }
-
-    pub fn queue_recording(
+    pub fn queue_empty_recording(
         &mut self,
         timeline: &MidiTimeline,
         track: usize,
         scene: usize,
-        boundary: RecordingBoundary,
+        immediate: bool,
     ) -> Result<u64, MidiError> {
         self.launchable_track(timeline, track)?;
         if scene >= self.scene_count {
             return Err(MidiError::Scene(scene));
         }
-        let quantum = if boundary == RecordingBoundary::Immediate {
+        let quantum = if immediate {
             0.0
         } else {
             self.recording_quant(timeline, track, scene)
         };
-        if let RecordingBoundary::Reserved(frame) = boundary
-            && self.recording_quantum(timeline, track, scene) != frame
-        {
-            return Err(MidiError::RecordingBoundaryMissed);
-        }
         let slot = self.overdubbed_slot(timeline, track, scene);
         Ok(self.schedule_slot(track, scene, quantum, LaunchOrigin::Recording, slot))
     }

@@ -561,6 +561,19 @@ impl Call {
             {
                 Err("Monitoring requires a currently shared physical input".into())
             }
+            Access::Change
+                if tools::mixer::opens_private_input(
+                    tool.name,
+                    session,
+                    &self.arguments,
+                    published,
+                ) =>
+            {
+                Err(
+                    "This track is monitoring. Turn its monitor off, or ask the owner to share this physical input."
+                        .into(),
+                )
+            }
             Access::Change | Access::Destroy | Access::MonitorControl => {
                 match self.expected.or(observed) {
                     Some(stamp)

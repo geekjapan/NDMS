@@ -7,7 +7,7 @@ use ndms_session::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{at_least, clip_at, items, number, session_error, track_at};
+use super::{at_least, clip_at, items, number, session_error, track_at, track_id};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -145,6 +145,16 @@ pub(super) fn query(name: &str, args: &Value, session: &ProjectSession) -> Resul
             json!({"startBeat":section["start"],"lengthBeats":section["length"],"name":name,"automatic":custom.is_none()})
         }).collect::<Vec<_>>()));
     }
+    let known = session.track_index(track_id(args)?).is_some();
+    match name {
+        // What a track that is not there reads as (TrackTools.cs, MixerTools.cs).
+        "get_piano_fold" | "get_group_link" | "get_track_monitor" if !known => {
+            return Ok(json!(false));
+        }
+        "get_record_input" if !known => return Ok(json!(0)),
+        "get_input_channels" if !known => return Ok(json!(-1)),
+        _ => {}
+    }
     let (_, node) = track_at(session, args)?;
     match name {
         "get_piano_fold" => Ok(json!(node["pianoFold"] == true)),
@@ -275,12 +285,14 @@ pub(super) fn edit(
     if name == "ungroup" {
         let group: TrackId =
             serde_json::from_value(args["groupId"].clone()).map_err(|_| "Invalid group id")?;
-        let group_index = session.track_index(group).ok_or("Unknown group id")?;
         let tracks = items(&session.document().manifest()["tracks"]);
+        let Some(group_index) = session
+            .track_index(group)
+            .filter(|&index| tracks[index]["type"] == 3)
+        else {
+            return Ok(Value::Null);
+        };
         let node = &tracks[group_index];
-        if node["type"] != 3 {
-            return Err("The selected track is not a group".into());
-        }
         let parent = node["groupId"]
             .as_u64()
             .and_then(|index| usize::try_from(index).ok())
@@ -298,6 +310,16 @@ pub(super) fn edit(
         commands.push(Command::DeleteTrack { track: group });
         session.apply(stamp, &commands).map_err(session_error)?;
         return Ok(Value::Null);
+    }
+    if matches!(name, "set_record_input" | "set_input_channels") {
+        // Only an audio track has an input to choose.
+        let tracks = &session.document().manifest()["tracks"];
+        let audio = session
+            .track_index(track_id(args)?)
+            .is_some_and(|index| tracks[index]["type"].as_u64().unwrap_or(0) == 0);
+        if !audio {
+            return Ok(Value::Null);
+        }
     }
     let (track, node) = track_at(session, args)?;
     let command = if name == "set_clip_controller" {
@@ -327,17 +349,12 @@ pub(super) fn edit(
                 },
             },
             "set_input_channels" | "set_track_input" => {
-                if node["recordInput"].as_i64().unwrap_or(0) != 0 {
-                    return Err(
-                        "Select hardware recording input before editing its channel pair".into(),
-                    );
-                }
                 let (first, width) = if name == "set_input_channels" {
-                    match args["channels"].as_u64() {
-                        Some(0) => (1, 2),
+                    // Track.h setInputChannels: any other option is the stereo pair 1/2.
+                    match args["channels"].as_i64() {
                         Some(1) => (1, 1),
                         Some(2) => (2, 1),
-                        _ => return Err("Channel option must be 0, 1 or 2".into()),
+                        _ => (1, 2),
                     }
                 } else {
                     let first = args["first"]
@@ -362,12 +379,18 @@ pub(super) fn edit(
                     }
                     (first, width)
                 };
-                RecordInput::Hardware { first, width }
+                if node["recordInput"].as_i64().unwrap_or(0) == 0 {
+                    RecordInput::Hardware { first, width }
+                } else {
+                    RecordInput::SavedChannels { first, width }
+                }
             }
             _ => return Err("Unsupported arrangement edit".into()),
         };
         Command::SetTrackRecordInput { track, input }
     };
-    session.apply(stamp, &[command]).map_err(session_error)?;
+    session
+        .apply_outside_history(stamp, command)
+        .map_err(session_error)?;
     Ok(Value::Null)
 }

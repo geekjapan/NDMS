@@ -42,7 +42,7 @@ fn projection(fields: Value) -> Option<ProjectSession> {
 impl Arrangement {
     fn tempo(&self) -> Option<TempoMap> {
         let lanes = self.tempo_lanes.as_ref()?;
-        projection(json!({"transport":{"bpm":self.bpm?},"master":{"automation":lanes}}))?
+        projection(json!({"transport":{"bpm":self.project_bpm?},"master":{"automation":lanes}}))?
             .playback_tempo()
             .ok()
     }

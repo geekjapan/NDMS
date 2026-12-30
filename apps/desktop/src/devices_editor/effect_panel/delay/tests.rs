@@ -379,32 +379,28 @@ fn an_edit_during_held_input_is_not_a_new_onset() {
             .map(|i| [0.8 * (i as f32 * std::f32::consts::TAU / 20.0).cos(); 2])
             .collect()
     };
-    // The rings join on the wall clock, so repeat an attempt that the machine delayed.
-    let points = (0..100).find_map(|_| {
-        let ctx = test_context();
-        let (mut before, observer) = fresh(&song);
-        let (mut after, live) = fresh(&song);
-        let draw = |live| render_graph(&ctx, &song, Some(live), None, 280.0, vec![]);
-        let started = std::time::Instant::now();
-        for block in tone(8_000).chunks_mut(128) {
-            process(&mut before, block);
+    let ctx = test_context();
+    let (mut before, observer) = fresh(&song);
+    let (mut after, live) = fresh(&song);
+    let draw = |live| render_graph(&ctx, &song, Some(live), None, 280.0, vec![]);
+    // Rings scroll on the wall clock while they wait. Rendered offline, they have no age, so a
+    // busy machine cannot put a gap between them.
+    let sound = |effect: &mut Effect, frames| {
+        for block in tone(frames).chunks_mut(128) {
+            effect.prepare_offline_span(&mut block.len());
+            process(effect, block);
         }
-        draw(&observer);
-        for block in tone(1_024).chunks_mut(128) {
-            process(&mut after, block);
-        }
-        let output = draw(&live);
-        let on_time = started.elapsed() < std::time::Duration::from_millis(50);
-        on_time.then(|| {
-            let wash = |shape: &Shape| match shape {
-                Shape::Mesh(mesh) => mesh.vertices.len() / 2,
-                _ => 0,
-            };
-            output.shapes.iter().map(|s| wash(&s.shape)).max().unwrap()
-        })
-    });
+    };
+    sound(&mut before, 8_000);
+    draw(&observer);
+    sound(&mut after, 1_024);
+    let output = draw(&live);
+    let wash = |shape: &Shape| match shape {
+        Shape::Mesh(mesh) => mesh.vertices.len() / 2,
+        _ => 0,
+    };
+    let points = output.shapes.iter().map(|s| wash(&s.shape)).max().unwrap();
     // Two 4 ms columns make one point: 0.5 s before the edit and 64 ms after it.
-    let points = points.expect("no attempt ran in time");
     assert!((55..=80).contains(&points), "{points}");
 }
 

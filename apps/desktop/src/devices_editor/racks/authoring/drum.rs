@@ -34,6 +34,8 @@ struct Selection {
     pad: Option<(i32, usize)>,
     fold: bool,
     rename: bool,
+    /// The name field has just been opened.
+    rename_starts: bool,
 }
 
 impl Default for Selection {
@@ -44,6 +46,7 @@ impl Default for Selection {
             pad: None,
             fold: false,
             rename: false,
+            rename_starts: false,
         }
     }
 }
@@ -161,7 +164,7 @@ pub(in crate::devices_editor::racks) fn show(
                 }
             }
             if selection.view == View::Pads && selection.bank.is_some() {
-                ui.checkbox(&mut selection.fold, "Fold");
+                ui.checkbox(&mut selection.fold, crate::settings::loc("Fold"));
             }
         });
     }
@@ -303,13 +306,16 @@ pub(in crate::devices_editor::racks) fn show(
             let chain = &rack.chains[index];
             ui.push_id(("pad-detail", key), |ui| {
                 if selection.rename {
-                    if let Some(name) = edit_name(ui, "Pad name", &chain.controls.name, edit.stamp)
-                    {
-                        edit.apply(RackEdit::SetChainName { chain: index, name });
+                    let start = std::mem::take(&mut selection.rename_starts);
+                    let name = edit_name(ui, "Pad name", &chain.controls.name, edit.stamp, start);
+                    let done = ui.input(|input| {
+                        input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Escape)
+                    });
+                    if ui.button("Cancel rename").clicked() || done || name.is_some() {
                         selection.rename = false;
                     }
-                    if ui.button("Cancel rename").clicked() {
-                        selection.rename = false;
+                    if let Some(name) = name {
+                        edit.apply(RackEdit::SetChainName { chain: index, name });
                     }
                 }
                 if selection.view == View::Pads {
@@ -320,7 +326,7 @@ pub(in crate::devices_editor::racks) fn show(
                     }
                     chain.controls.mix(ui, rack.controls.kind, index, edit);
                     chain.controls.pad_controls(ui, index, edit);
-                    if ui.button("Open chain").clicked() {
+                    if ui.button(crate::settings::loc("Open chain")).clicked() {
                         selection.view = View::Chain;
                     }
                 } else {
@@ -369,7 +375,7 @@ fn pad_picker(
         |&(_, index)| rack.chains[index].name.clone(),
     );
     ui.horizontal(|ui| {
-        let label = ui.label("Pad");
+        let label = ui.label(crate::settings::loc("Pad"));
         let width = (ui.available_width() - 2.0 * ui.spacing().button_padding.x).clamp(1.0, 220.0);
         egui::ComboBox::from_id_salt("drum-chain-pad")
             .selected_text(selected_text)
@@ -511,9 +517,10 @@ fn pad_menu(
                 selection.view = View::Pads;
             }
             selection.rename = true;
+            selection.rename_starts = true;
             ui.close();
         }
-        ui.menu_button("Choke group", |ui| {
+        ui.menu_button(crate::settings::loc("Choke group"), |ui| {
             for group in 0..=8_u8 {
                 if ui
                     .selectable_label(
@@ -536,12 +543,12 @@ fn pad_menu(
                 }
             }
         });
-        if ui.button("Open chain").clicked() {
+        if ui.button(crate::settings::loc("Open chain")).clicked() {
             select(selection, key);
             selection.view = View::Chain;
             ui.close();
         }
-        if ui.button("Remove pad").clicked() {
+        if ui.button(crate::settings::loc("Remove pad")).clicked() {
             edit.remove(chain.name.clone(), RackEdit::RemoveChain { chain: index });
             ui.close();
         }

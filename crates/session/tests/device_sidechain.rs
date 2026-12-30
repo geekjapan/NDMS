@@ -970,3 +970,99 @@ fn f2249_a_part_of_a_frozen_or_bypassed_instrument_can_be_a_key_and_reads_silenc
         }
     }
 }
+
+/// A key whose track is not in the song. Nota leaves such a key out of the routes and keeps
+/// the others editable (EngineRouting.cpp:140, ProjectService.cs:1315-1333).
+#[test]
+fn f0442_a_key_without_its_track_leaves_the_song_playable_and_editable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("lost-key.nota");
+    fs::create_dir_all(root.join("samples")).unwrap();
+    for (name, amplitude) in [("program", 0.05), ("key", 0.8)] {
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[amplitude; 2]; 4096],
+        }
+        .write_wav(&root.join(format!("samples/{name}.wav")))
+        .unwrap();
+    }
+    let compressor = |source| {
+        json!({"builtinKind":1,"params":[-35,8,0.1,20,0,0,100,1],
+            "sidechainSource":source,"sidechainTapPre":true})
+    };
+    let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Audio);
+    rack.chains.push(ndms_racks::Chain {
+        effects: vec![ndms_racks::Child {
+            kind: 1,
+            params: vec![-35., 8., 0.1, 20., 0., 0., 100., 1.],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let song = |lost: i64| {
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"audioClips":[{"sample":"samples/program.wav","startBeat":0}],
+                    "devices":[compressor(lost), compressor(-1), {"builtinKind":5}],
+                    "nestedSidechains":[{"host":2,"chain":0,"slot":0,"source":lost}]},
+                {"mainOutput":-1,"audioClips":[{"sample":"samples/key.wav","startBeat":0}]},
+                {"mainOutput":-1}
+            ],
+            "master":{"devices":[compressor(lost)]}
+        })
+    };
+    let open = |lost| {
+        fs::write(root.join("project.json"), song(lost).to_string()).unwrap();
+        let doc = ProjectDocument::open(&root).unwrap();
+        let (doc, state, _) = doc
+            .with_retained_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["devices"][2]["state"] = json!(state);
+        ProjectSession::new(doc.with_manifest(manifest).unwrap())
+    };
+    let render = |doc: &ProjectDocument| {
+        Renderer::prepare(doc, 48_000)
+            .unwrap()
+            .render(4096, 256)
+            .unwrap()
+            .frames
+    };
+    let unkeyed = open(-1);
+    for lost in [3, 40] {
+        let mut session = open(lost);
+        assert_eq!(render(session.document()), render(unkeyed.document()));
+
+        let track = session.track_id(0).unwrap();
+        let edit = Command::SetTrackSidechain {
+            track,
+            device_index: Some(1),
+            source: session.track_id(1),
+            part: None,
+            tap_pre: None,
+            gain_db: None,
+        };
+        session.apply(session.stamp(), &[edit]).unwrap();
+        let devices = &session.document().manifest()["tracks"][0]["devices"];
+        assert_eq!(devices[1]["sidechainSource"], 1);
+        assert_eq!(devices[0]["sidechainSource"], lost);
+        assert_ne!(render(session.document()), render(unkeyed.document()));
+
+        // Tracks added or removed later never bring the lost key back to life.
+        let spare = session.track_id(2).unwrap();
+        session
+            .apply(session.stamp(), &[Command::DeleteTrack { track: spare }])
+            .unwrap();
+        for bus in [
+            &session.document().manifest()["tracks"][0],
+            &session.document().manifest()["master"],
+        ] {
+            assert_eq!(bus["devices"][0]["sidechainSource"], -1);
+        }
+        let nested = &session.document().manifest()["tracks"][0]["nestedSidechains"][0];
+        assert_eq!(nested["source"], -1);
+        let devices = &session.document().manifest()["tracks"][0]["devices"];
+        assert_eq!(devices[1]["sidechainSource"], 1);
+    }
+}

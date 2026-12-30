@@ -150,10 +150,9 @@ impl DeviceEditor {
     ) {
         let (restore, restore_mode) = match self.location {
             EditorLocation::Opening(_) | EditorLocation::Detached { .. } => {
-                ui.label(theme::secondary(match language {
-                    Language::English => "Device editor is open in a separate window.",
-                    Language::Japanese => "デバイスエディターを別ウィンドウで表示中です。",
-                }));
+                ui.label(theme::secondary(
+                    language.text("Device editor is open in a separate window."),
+                ));
                 return;
             }
             EditorLocation::Returning(target, mode) => {
@@ -485,19 +484,11 @@ impl DeviceEditor {
                     self.racks.has_confirmation() || self.instrument_transfer.is_some();
                 let mut content = |ui: &mut Ui| {
                     if blocked {
-                        ui.label(match language {
-                            Language::English => "Finish the active operation to edit devices.",
-                            Language::Japanese => {
-                                "デバイスを編集するには、進行中の操作を完了してください。"
-                            }
-                        });
+                        ui.label(language.text("Finish the active operation to edit devices."));
                         return;
                     }
                     ui.horizontal_wrapped(|ui| {
-                        let button = ui.button(match language {
-                            Language::English => "Dock device editor",
-                            Language::Japanese => "デバイスエディターをドックに戻す",
-                        });
+                        let button = ui.button(language.text("Dock device editor"));
                         if focus_dock {
                             button.request_focus();
                         }
@@ -556,52 +547,56 @@ impl DeviceEditor {
                             self.bypass_checkbox(ui, card, chain, name, edits);
                         }
                     });
-                    if target.child.is_none() {
+                    let mosaic = (stage == DeviceKind::Instrument && builtin == mosaic::KIND)
+                        .then_some(match target.child {
+                            None => Some(mosaic::Target::Track {
+                                track: chain.track,
+                                device: card.id,
+                            }),
+                            Some(ChildAddress::Rack {
+                                outer_chain, chain, ..
+                            }) => Some(mosaic::Target::Rack {
+                                rack: card.id,
+                                outer_chain,
+                                chain,
+                            }),
+                            Some(ChildAddress::Rhythm { .. }) => None,
+                        })
+                        .flatten();
+                    if let Some(target) = mosaic {
+                        self.mosaic
+                            .sounds(ui, session, target, (language, false), edits);
+                    } else if target.child.is_none() {
                         edits.extend(controls::track_preset(ui, card, chain));
                     } else if let Some(address) = target.child
                         && let Some(preset) =
                             controls::child_preset(ui, language, stage, builtin, preset_id)
                         && let Some(patch) = preset.patch(true)
                     {
-                        if preset.id == "mosaic/Init" {
-                            if let ChildAddress::Rack {
-                                outer_chain, chain, ..
-                            } = address
-                            {
-                                let mosaic = mosaic::Target::Rack {
-                                    rack: card.id,
-                                    outer_chain,
-                                    chain,
-                                };
-                                edits.push(mosaic.command(ndms_session::MosaicEdit::ResetCard));
-                                preset_id = None;
-                            }
+                        let values = patch
+                            .values
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(index, value)| Some((index, value?)))
+                            .filter(|(index, _)| address.supports_parameter(builtin, *index))
+                            .collect();
+                        if stage == DeviceKind::Instrument && builtin == super::sampler::KIND {
+                            address.write_sampler(card, None, None, values, edits);
                         } else {
-                            let values = patch
-                                .values
-                                .into_iter()
-                                .enumerate()
-                                .filter_map(|(index, value)| Some((index, value?)))
-                                .filter(|(index, _)| address.supports_parameter(builtin, *index))
-                                .collect();
-                            if stage == DeviceKind::Instrument && builtin == super::sampler::KIND {
-                                address.write_sampler(card, None, None, values, edits);
-                            } else {
-                                address.write(card, chain, values, None, edits);
-                                if let Some(source) = patch.grain_source
-                                    && let ChildAddress::Rack {
-                                        outer_chain, chain, ..
-                                    } = address
-                                {
-                                    edits.push(rack_command(
-                                        card.id,
-                                        outer_chain,
-                                        RackEdit::LoadGrainSource { chain, source },
-                                    ));
-                                }
+                            address.write(card, chain, values, None, edits);
+                            if let Some(source) = patch.grain_source
+                                && let ChildAddress::Rack {
+                                    outer_chain, chain, ..
+                                } = address
+                            {
+                                edits.push(rack_command(
+                                    card.id,
+                                    outer_chain,
+                                    RackEdit::LoadGrainSource { chain, source },
+                                ));
                             }
-                            preset_id = Some(&preset.id);
                         }
+                        preset_id = Some(&preset.id);
                     }
                     egui::TopBottomPanel::bottom(ui.id().with("device-window-status")).show_inside(
                         ui,

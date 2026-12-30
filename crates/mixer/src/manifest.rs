@@ -209,11 +209,8 @@ impl Strip {
         if kind == Kind::Instrument
             && instrument["kind"].as_i64() == Some(11)
             && !setting(instrument, "bypassed", false)?
-            && let Some(source) = track_index(
-                setting(instrument, "sidechainSource", -1)?,
-                track_count,
-                "sidechainSource",
-            )?
+            && let Some(source) =
+                key_source(setting(instrument, "sidechainSource", -1)?, track_count)
         {
             let part = setting::<i64>(instrument, "sidechainPart", -1)?;
             if part < -2 {
@@ -247,12 +244,7 @@ impl Strip {
             }
         }
         for route in list(node, "nestedSidechains")? {
-            let Some(source) = track_index(
-                setting(route, "source", -1)?,
-                track_count,
-                "nested sidechain source",
-            )?
-            else {
+            let Some(source) = key_source(setting(route, "source", -1)?, track_count) else {
                 continue;
             };
             let host = setting(route, "host", -1)?;
@@ -438,12 +430,7 @@ impl Strip {
 }
 
 fn read_key(device: &Value, tracks: usize) -> Result<Option<KeySpec>, MixerError> {
-    let Some(source) = track_index(
-        setting(device, "sidechainSource", -1)?,
-        tracks,
-        "sidechainSource",
-    )?
-    else {
+    let Some(source) = key_source(setting(device, "sidechainSource", -1)?, tracks) else {
         return Ok(None);
     };
     let part = setting::<i64>(device, "sidechainPart", -1)?;
@@ -537,6 +524,11 @@ fn index_field(index: i64, len: usize, field: &str) -> Result<usize, MixerError>
         .ok()
         .filter(|&i| i < len)
         .ok_or_else(|| MixerError::InvalidSetting(format!("{field} index {index}")))
+}
+
+/// A key whose track is not in the song counts as no key (Nota ProjectService.cs:1315-1333).
+fn key_source(index: i64, tracks: usize) -> Option<usize> {
+    usize::try_from(index).ok().filter(|&index| index < tracks)
 }
 
 fn track_index(index: i64, len: usize, field: &str) -> Result<Option<usize>, MixerError> {

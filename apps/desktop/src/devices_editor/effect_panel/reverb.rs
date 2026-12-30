@@ -2,6 +2,7 @@
 // Reverb's decay and tone plots follow Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, Rect, Shape, Stroke, StrokeKind, Ui};
 
 use super::compact::{Controls, PERCENT, Scale};
@@ -463,7 +464,7 @@ fn tone(ui: &mut Ui, panel: &mut Panel<'_>) {
             ));
         }
         if has_spectrum {
-            ui.weak("Tail spectrum");
+            ui.weak(loc("Tail spectrum"));
         }
     });
     let fields = [(5, point(low.1)), (6, point(high.1))];

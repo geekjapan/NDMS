@@ -44,8 +44,8 @@ struct ControllerLane {
 pub(crate) struct Arrangement {
     tracks: BTreeMap<u32, ClipTrack>,
     scene_count: Option<usize>,
-    /// The saved BPM. With the lanes it times audio, as the owner's edits do.
-    bpm: Option<f64>,
+    /// The project tempo. Moved audio is cut on it unless `tempo_lanes` plays another one.
+    project_bpm: Option<f64>,
     /// The tempo lanes that audio plays on. None when they exceed the snapshot limit.
     tempo_lanes: Option<Value>,
     launcher: Option<Value>,
@@ -217,7 +217,7 @@ impl Arrangement {
         Self {
             tracks,
             scene_count,
-            bpm: if manifest["transport"]["bpm"].is_null() {
+            project_bpm: if manifest["transport"]["bpm"].is_null() {
                 Some(120.)
             } else {
                 manifest["transport"]["bpm"].as_f64()
@@ -437,7 +437,7 @@ impl Arrangement {
         match edit {
             Edit::SetScene(_) => Ok(EditResult::Value(Value::Null)),
             Edit::SetTempo { bpm } => {
-                self.bpm = Some(*bpm);
+                self.project_bpm = Some(*bpm);
                 Ok(EditResult::Void)
             }
             Edit::ArrangementClipToSession {

@@ -6,8 +6,8 @@ use ndms_media::Audio;
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
 use ndms_session::{
-    Command, DeviceKind, PadName, PadSample, PreparedSampleTarget, ProjectSession, RackEdit,
-    RhythmEdit, SampleInstrumentKind,
+    ClipKind, Command, DeviceKind, PadName, PadSample, PreparedSampleTarget, ProjectSession,
+    RackEdit, RhythmEdit, SampleInstrumentKind,
 };
 use serde_json::json;
 
@@ -84,6 +84,82 @@ fn sampler_takes_the_unwarped_source_frames_without_rendering_clip_pitch_or_fade
         session.redo(session.stamp()).unwrap();
         check(session.document());
     }
+}
+
+// EngineDevices.cpp:474 reads the whole file. NDMS once stopped at 16,000,000 frames.
+#[test]
+fn f1149_grain_keeps_a_long_sample_through_save_and_reopening() {
+    let doc = ProjectDocument::new();
+    let mut raw = doc.manifest().clone();
+    raw["tracks"] = json!([{"type":1,"instrument":{"kind":10}}]);
+    let mut session = ProjectSession::new(doc.with_manifest(raw).unwrap());
+    let (track, kind) = (session.track_id(0).unwrap(), SampleInstrumentKind::Grain);
+    let mut frames = vec![[0.; 2]; 16_000_001];
+    frames[16_000_000] = [0.5; 2];
+    let sample_rate = 48_000;
+    let source = Audio {
+        sample_rate,
+        frames,
+    };
+    let source = PreparedAudio::stage(Arc::new(source), 1).unwrap();
+    let target = PreparedSampleTarget::Instrument { track, kind };
+    let (preview, _) = session
+        .preview_assign_prepared_sample(session.stamp(), target, source, 60, "Sample 1")
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("long.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let track = reopened.track_id(0).unwrap();
+    let info = reopened.sample_instrument_info(track, kind).unwrap();
+    assert_eq!(info.unwrap().frames, 16_000_001);
+}
+
+// ClipAudioExport.cs:27-60
+#[test]
+fn f0897_a_dragged_clip_hands_over_the_source_under_its_play_window() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("drag.nota");
+    std::fs::create_dir_all(root.join("samples")).unwrap();
+    let source = Audio {
+        sample_rate: 24_000,
+        frames: (0..2048)
+            .map(|i| [(i % 128) as f32 / 128., -(i as f32) / 2048.])
+            .collect(),
+    };
+    source.write_wav(&root.join("samples/drag.wav")).unwrap();
+    let manifest = json!({"formatVersion":39,"tracks":[
+        {"type":0,"audioClips":[
+            {"sample":"samples/drag.wav","startBeat":0,"sourceOffsetFrames":17,
+             "lengthFrames":1600,"reversed":true,"pitchSemitones":7,"gain":0.25},
+            {"sample":"samples/drag.wav","startBeat":8,"sourceOffsetFrames":48,
+             "lengthFrames":2000,"warpEnabled":1,"warpMode":3,"warpBeats":4,
+             "warpPlayStart":1,"warpPlayEnd":3}
+        ]},
+        {"type":1,"midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[]}]}
+    ]});
+    std::fs::write(root.join("project.json"), manifest.to_string()).unwrap();
+    let session = ProjectSession::new(ProjectDocument::open(&root).unwrap());
+    let clip = |track, kind, index| {
+        let track = session.track_id(track).unwrap();
+        session.clip_id(track, kind, index).unwrap()
+    };
+    let mut reversed = source.frames[17..1617].to_vec();
+    reversed.reverse();
+    let windows = [reversed, source.frames[548..1548].to_vec()];
+    for (index, expected) in windows.into_iter().enumerate() {
+        let read = session
+            .prepare_clip_audio(session.stamp(), clip(0, ClipKind::Audio, index))
+            .unwrap();
+        let sample = read().unwrap();
+        assert_eq!(sample.channels(), 2);
+        assert_eq!(sample.audio().sample_rate, 24_000);
+        assert!(sample.audio().frames == expected, "clip {index}");
+        assert!(Audio::read(sample.path()).unwrap().frames == expected);
+    }
+    let notes = clip(1, ClipKind::Midi, 0);
+    assert!(session.prepare_clip_audio(session.stamp(), notes).is_err());
 }
 
 #[test]

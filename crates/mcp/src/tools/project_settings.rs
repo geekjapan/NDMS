@@ -137,6 +137,9 @@ pub(super) fn edit(
         "set_master_pan" => Command::SetMasterPan {
             pan: number(&args["pan"], f64::NAN).clamp(-1.0, 1.0),
         },
+        "set_track_color" | "set_piano_fold" if session.track_index(track_id(args)?).is_none() => {
+            return Ok(Value::Null);
+        }
         "set_track_color" => Command::SetTrackColor {
             track: track_id(args)?,
             color_index: args["colorIndex"]
@@ -149,14 +152,24 @@ pub(super) fn edit(
             track: track_id(args)?,
             on: args["on"] == true,
         },
-        "set_group_link" => Command::SetGroupLink {
-            track: track_id(args)?,
-            on: args["on"] == true,
-        },
+        "set_group_link" => {
+            let track = track_id(args)?;
+            let tracks = &session.document().manifest()["tracks"];
+            if session
+                .track_index(track)
+                .is_none_or(|index| tracks[index]["type"] != 3)
+            {
+                return Ok(json!(false));
+            }
+            Command::SetGroupLink {
+                track,
+                on: args["on"] == true,
+            }
+        }
         _ => return Err("Unsupported project setting".into()),
     };
     session
-        .apply(stamp, &[command])
+        .apply_outside_history(stamp, command)
         .map_err(|error| match error {
             SessionError::InvalidEdit(_) => {
                 section_refusal(name, args, session).unwrap_or_else(|| session_error(error))

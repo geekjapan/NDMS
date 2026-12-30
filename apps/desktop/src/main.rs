@@ -27,6 +27,7 @@ mod midi_drop;
 mod midi_inputs;
 mod midi_monitor;
 mod mixer;
+mod multisample;
 mod operation_progress;
 mod palette;
 mod playback;
@@ -684,6 +685,7 @@ struct Desktop {
     after_export: Option<Transition>,
     mcp: McpSettings,
     mosaic_import: mcp_host::mosaic_import::Imports,
+    multisample: multisample::Creator,
     remote: connections::RemotePanel,
     remote_visible: bool,
     remote_clock: Option<(ndms_session::Stamp, u32, ndms_transport::Transport)>,
@@ -831,6 +833,7 @@ impl Desktop {
         );
         app.playback.load_audio_settings(storage, &mut app.devices);
         app.recording.load_input_device(storage);
+        app.recording.restore_count_in(&app.settings.current);
         app
     }
 
@@ -846,10 +849,8 @@ impl Desktop {
             self.finish_open_project(project, ctx);
         } else {
             self.replace(project_template::new(), ctx);
-            self.show_welcome = true;
+            self.show_welcome = self.settings.current.show_welcome_on_startup;
         }
-        #[cfg(all(target_os = "linux", not(test)))]
-        self.playback.probe_startup_output(ctx);
         if let Some(root) = state_root {
             #[cfg(any(all(windows, target_pointer_width = "64"), test))]
             if let Some([old, new]) = self.playback.restore_asio(&root, &mut self.devices) {
@@ -921,6 +922,7 @@ impl Desktop {
             after_export: None,
             mcp: McpSettings::default(),
             mosaic_import: Default::default(),
+            multisample: Default::default(),
             remote: connections::RemotePanel::new(state_root),
             remote_visible: false,
             remote_clock: None,
@@ -1043,6 +1045,7 @@ impl Desktop {
             self.modal = None;
         }
         self.show_welcome = false;
+        self.recent.cancel_opening();
         if !document.root().as_os_str().is_empty() {
             self.remember(document.root().to_path_buf());
         }
@@ -1082,7 +1085,6 @@ impl Desktop {
         let workspace = Workspace::new(document, ctx, self.settings.current.stream_wav);
         self.studio.load_routing_layout(&workspace.session);
         self.workspace = Some(workspace);
-        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         self.playback.schedule_output_resume(ctx);
         self.inspector = Inspector::Selection;
         self.dirty_since = None;
@@ -2008,7 +2010,7 @@ impl Desktop {
         }
     }
 
-    fn browser_device_drop(
+    pub(crate) fn browser_device_drop(
         &mut self,
         ctx: &Context,
         request: browser::device_drop::Request,
@@ -2084,7 +2086,9 @@ impl Desktop {
                 workspace.arrangement.select(track);
                 Some((track, scene))
             }
-            Target::Rack { track, .. } if track != TrackId::MASTER => {
+            Target::RhythmVoice { track, .. } | Target::Rack { track, .. }
+                if track != TrackId::MASTER =>
+            {
                 workspace.arrangement.select(track);
                 Some((track, 0))
             }
@@ -2094,7 +2098,7 @@ impl Desktop {
                     (track, 0)
                 })
             }
-            Target::Master | Target::Rack { .. } => {
+            Target::Master | Target::Rack { .. } | Target::RhythmVoice { .. } => {
                 workspace.arrangement.select_master();
                 None
             }
@@ -3487,6 +3491,7 @@ impl Desktop {
         }
         match action {
             Action::Transition(transition) => self.request_transition(transition, ctx),
+            Action::DismissWelcome if self.recent.opening().is_some() => {}
             Action::DismissWelcome => {
                 self.show_welcome = false;
                 ctx.request_repaint();
@@ -4009,8 +4014,17 @@ impl Desktop {
                     studio::StudioPlayback::StopSlot(track) => self.stop_slot_capture(Some(track)),
                     _ => (),
                 }
+                let ready = self.export.is_none()
+                    && self.freeze.is_none()
+                    && (self.play_ready()
+                        || self
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|workspace| workspace.assets.validation.is_none()));
                 if let Some(workspace) = &self.workspace
-                    && let Err(error) = self.playback.studio_action(&workspace.session, action)
+                    && let Err(error) =
+                        self.playback
+                            .launch_session(ctx, &workspace.session, action, ready)
                 {
                     self.error("Session playback request failed", error);
                 }
@@ -5611,7 +5625,6 @@ impl Desktop {
         if was_playing && !self.playback.playing {
             self.finish_transport_automation(ctx);
         }
-        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         if let Some((message, error)) = self.playback.take_output_notice() {
             self.notice = Some(match self.notice.take() {
                 // At startup this follows a notice about plug-ins or recovery. Keep both.
@@ -5732,6 +5745,12 @@ impl Desktop {
                         .midi_event(ctx, selected, note, channel, number, value)
                 },
             );
+            if self.midi_monitor.take_reveal_mappings() {
+                self.browser.reveal_manual_tab("ui:browser.tab.midi-map");
+                self.browser_visible = true;
+                self.clip_maximized = false;
+                ctx.request_repaint();
+            }
             let profile_action = self.midi_monitor.take_profile_action();
             for launch in launches {
                 self.controller_launch(ctx, launch);
@@ -6323,13 +6342,23 @@ impl Desktop {
                     && !browser_focused
                     && input.focused
                 {
-                    if track_headers_focused {
-                        if input.consume_key(egui::Modifiers::COMMAND, egui::Key::A) {
+                    let track_keys = [
+                        EditSelectAll,
+                        EditCopy,
+                        EditCut,
+                        EditPaste,
+                        EditDuplicate,
+                        EditDelete,
+                    ];
+                    if track_headers_focused
+                        && let Some(key) = shortcuts.cell_key(input, &track_keys)
+                    {
+                        if key == EditSelectAll {
                             workspace
                                 .arrangement
                                 .select_all_headers(&workspace.session, &workspace.song);
                         }
-                        if let Some(edit) = arrangement::TrackEdit::shortcut(input) {
+                        if let Some(edit) = arrangement::TrackEdit::of(key) {
                             let tracks = workspace.arrangement.track_edit_targets(
                                 &workspace.session,
                                 &workspace.song,
@@ -7108,7 +7137,17 @@ mod tests {
                 assert_eq!(endpoint.port(), port);
             }
 
-            // Wait for the server to accept the request while withholding its body.
+            eframe::App::save(&mut app, &mut storage);
+            let restored = reopen();
+            assert!(restored.mcp.server.is_none());
+            assert!(!restored.mcp.allow_transport);
+            assert_eq!(
+                (restored.mcp.port, restored.mcp.toolsets.as_str()),
+                (port, toolsets)
+            );
+
+            // Wait for the server to accept the request while withholding its body. The server
+            // answers a body that is three seconds late, so stop it at once.
             let timeout = Duration::from_secs(3);
             let mut connection = TcpStream::connect_timeout(&endpoint, timeout)?;
             connection.set_read_timeout(Some(timeout))?;
@@ -7119,15 +7158,6 @@ mod tests {
             let mut continued = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
             connection.read_exact(&mut continued)?;
             assert_eq!(&continued, b"HTTP/1.1 100 Continue\r\n\r\n");
-
-            eframe::App::save(&mut app, &mut storage);
-            let restored = reopen();
-            assert!(restored.mcp.server.is_none());
-            assert!(!restored.mcp.allow_transport);
-            assert_eq!(
-                (restored.mcp.port, restored.mcp.toolsets.as_str()),
-                (port, toolsets)
-            );
 
             app.dispatch(Action::StopMcp, &ctx);
             assert!(app.mcp.server.is_none());
