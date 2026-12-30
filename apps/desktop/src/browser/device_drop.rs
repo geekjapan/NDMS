@@ -1152,15 +1152,19 @@ pub(crate) fn timeline_drop(
     beat: f64,
     place_after: bool,
 ) -> bool {
+    // An instrument has no home on a Return of the Arrangement (ArrangementView.cs:1644-1645).
+    // The Session starts a track after it (SessionView.Grid.cs:306-307).
+    let bus = !place_after && track_node(session, track).is_some_and(|node| node["type"] == 2);
     let on_track = Target::Track {
         track,
         scene,
         placement: Placement::End,
     };
-    let instrument = if track_node(session, track).is_some_and(|node| {
-        node["type"] != 1
-            || (!place_after && matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4)))
-    }) {
+    let instrument = if !bus
+        && track_node(session, track).is_some_and(|node| {
+            node["type"] != 1
+                || (!place_after && matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4)))
+        }) {
         Target::NewTrack {
             beat,
             after: place_after.then_some(track),
