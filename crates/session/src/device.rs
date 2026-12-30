@@ -137,7 +137,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             if let Location::Track(pos) = location
                 && kind == DeviceKind::Instrument
             {
-                require_unused_sidechain_part(&edit.manifest, pos.track)?;
+                instrument::retire_parts(&mut edit.manifest, pos.track);
                 remap(edit, pos.track, kind, &[None])?;
                 object(bus_mut(&mut edit.manifest, owner), "track")?
                     .insert("instrument".into(), json!({"kind":-2}));
@@ -265,12 +265,6 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         }
         SetDeviceBypass { device, bypassed } => {
             let location = Location::resolve(&edit.ids, *device)?;
-            if let Location::Track(pos) = location
-                && pos.kind == DeviceKind::Instrument
-                && *bypassed
-            {
-                require_unused_sidechain_part(&edit.manifest, pos.track)?;
-            }
             let node = location.get_mut(edit)?;
             let validate = location.kind() == DeviceKind::Instrument
                 && node["kind"].as_i64() == Some(11)
@@ -1607,42 +1601,13 @@ pub(super) fn validate_sidechain_part(
     Ok(())
 }
 
-fn require_unused_sidechain_part(manifest: &Value, source: usize) -> Result<(), SessionError> {
-    let tracks = crate::identity::items(&manifest["tracks"]);
-    let uses_part = |listener: &Value| {
-        listener["sidechainSource"].as_u64() == Some(source as u64)
-            && listener["sidechainPart"].as_u64().is_some()
-    };
-    if tracks
-        .iter()
-        .map(|track| &track["instrument"])
-        .any(|instrument| instrument["kind"] == 11 && uses_part(instrument))
-    {
-        return Err(SessionError::InvalidEdit(
-            "instrument is a Flux sidechain part source",
-        ));
-    }
-    if tracks.iter().chain([&manifest["master"]]).any(|listener| {
-        crate::identity::items(&listener["devices"])
-            .iter()
-            .any(uses_part)
-            || crate::identity::items(&listener["nestedSidechains"])
-                .iter()
-                .any(|route| {
-                    route["source"].as_u64() == Some(source as u64)
-                        && route["part"].as_u64().is_some()
-                })
-    }) {
-        return Err(SessionError::InvalidEdit(
-            "instrument is an effect sidechain part source",
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn sidechain_keys(manifest: &Value) -> std::collections::BTreeSet<(usize, i64)> {
     let mut keys = std::collections::BTreeSet::new();
     let tracks = crate::identity::items(&manifest["tracks"]);
+    let present = |source: &Value| {
+        let source = usize::try_from(source.as_u64()?).ok()?;
+        (source < tracks.len()).then_some(source)
+    };
     for track in tracks {
         if track["type"] == 0
             && (track["monitor"] == true || track["armed"] == true)
@@ -1660,18 +1625,18 @@ pub(crate) fn sidechain_keys(manifest: &Value) -> std::collections::BTreeSet<(us
             .iter()
             .chain(std::iter::once(&track["instrument"]))
         {
-            if let Some(source) = listener["sidechainSource"].as_u64() {
+            if let Some(source) = present(&listener["sidechainSource"]) {
                 let part = listener["sidechainPart"].as_i64().unwrap_or(-1);
                 if part >= -1 {
-                    keys.insert((source as usize, part));
+                    keys.insert((source, part));
                 }
             }
         }
         for listener in crate::identity::items(&track["nestedSidechains"]) {
-            if let Some(source) = listener["source"].as_u64() {
+            if let Some(source) = present(&listener["source"]) {
                 let part = listener["part"].as_i64().unwrap_or(-1);
                 if part >= -1 {
-                    keys.insert((source as usize, part));
+                    keys.insert((source, part));
                 }
             }
         }

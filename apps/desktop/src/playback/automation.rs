@@ -874,7 +874,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        let cancel = AtomicBool::new(false);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let render = |session: &ProjectSession| {
             let plan = playback.hosted_plan(session).unwrap();
             let mut offline = plan
@@ -913,10 +913,12 @@ mod tests {
         let mut graph = plan
             .prepare_live(session.document(), 48_000, Some(64), Vec::new(), &cancel)
             .unwrap();
+        graph
+            .renderer
+            .wait_for_hosted_replies(Duration::from_secs(5));
         let mut live = [[0.; 2]; 512];
         for block in live.chunks_mut(64) {
             graph.renderer.process(block);
-            std::thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(graph.renderer.hosted_telemetry().underruns, 0);
         for (frame, (actual, expected)) in live.iter().zip(main).enumerate() {

@@ -121,7 +121,7 @@ impl ClipTarget<'_> {
             track: self.track.id,
             index: self.track.clips.iter().filter(is_midi).count() + self.index,
             start_beat,
-            length_beats: Some(length_beats),
+            length_beats,
         }
     }
 }
@@ -2831,7 +2831,7 @@ impl Arrangement {
                 if active { ice } else { themed(MUTED) },
             );
         }
-        let linked = link_root(tracks, track.number - 1).is_some();
+        let linked = links.linked(track.id);
         if linked && title_right - name_x > 20. {
             let rect =
                 Rect::from_center_size(pos2(name_x + 8., rect.top() + title_y), vec2(16., 18.));

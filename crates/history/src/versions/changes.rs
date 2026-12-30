@@ -36,20 +36,22 @@ pub enum VersionSidecar {
     Freeze,
 }
 
+/// What a version changed against its parent, by track name.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VersionChanges {
     pub first: bool,
     pub track_count: usize,
-    pub tracks_added: usize,
-    pub tracks_removed: usize,
-    pub tracks_renamed: usize,
+    pub tracks_added: Vec<String>,
+    pub tracks_removed: Vec<String>,
+    /// The name before and after.
+    pub tracks_renamed: Vec<(String, String)>,
     pub tempo_from: Option<f64>,
     pub tempo_to: Option<f64>,
     pub meter_from: Option<(u32, u32)>,
     pub meter_to: Option<(u32, u32)>,
-    pub edited: usize,
-    pub sound: usize,
-    pub mix: usize,
+    pub edited: Vec<String>,
+    pub sound: Vec<String>,
+    pub mix: Vec<String>,
     pub new_audio: usize,
     pub other: Vec<VersionSidecar>,
 }
@@ -168,6 +170,22 @@ struct Track<'a> {
     kind: i64,
     name: &'a str,
     fields: &'a Map<String, Value>,
+}
+
+impl Track<'_> {
+    /// Nota calls a track without a name by its kind and position.
+    fn title(&self, position: usize) -> String {
+        if !self.name.is_empty() {
+            return self.name.to_owned();
+        }
+        let kind = match self.kind {
+            0 => "Audio",
+            2 => "Return",
+            3 => "Group",
+            _ => "MIDI",
+        };
+        format!("{kind} {}", position + 1)
+    }
 }
 
 fn tracks(manifest: &Value) -> Option<Vec<Track<'_>>> {
@@ -289,19 +307,38 @@ fn compare(
             .get(i)
             .is_some_and(|track| !used[i] && track.kind == new[i].kind)
         {
-            changes.tracks_renamed += 1;
+            changes
+                .tracks_renamed
+                .push((old[i].title(i), new[i].title(i)));
             used[i] = true;
             pairs.push((i, i));
         } else {
-            changes.tracks_added += 1;
+            changes.tracks_added.push(new[i].title(i));
         }
     }
-    changes.tracks_removed = used.iter().filter(|&&used| !used).count();
+    changes.tracks_removed = old
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| !used[i])
+        .map(|(i, track)| track.title(i))
+        .collect();
     for (o, n) in pairs {
-        changes.edited += usize::from(differs(&old[o], &new[n], EDIT));
-        changes.sound += usize::from(differs(&old[o], &new[n], SOUND));
-        changes.mix += usize::from(differs(&old[o], &new[n], MIX));
+        for (names, keys) in [
+            (&mut changes.edited, EDIT),
+            (&mut changes.sound, SOUND),
+            (&mut changes.mix, MIX),
+        ] {
+            if differs(&old[o], &new[n], keys) {
+                names.push(new[n].title(n));
+            }
+        }
     }
+    let mut note =
+        |names: fn(&mut VersionChanges) -> &mut Vec<String>, differs: bool, name: &str| {
+            if differs {
+                names(&mut changes).push(name.into());
+            }
+        };
     let (t0, t1) = (
         optional_object(before, "transport")?,
         optional_object(after, "transport")?,
@@ -310,20 +347,31 @@ fn compare(
         optional_object(before, "master")?,
         optional_object(after, "master")?,
     );
-    changes.sound += usize::from(!equal(&m0["devices"], &m1["devices"]));
-    changes.mix += usize::from(!equal(
-        normal(&t0["masterVolume"]),
-        normal(&t1["masterVolume"]),
-    ));
-    changes.edited += usize::from(!equal(
-        &before["masterVolumeAutomation"],
-        &after["masterVolumeAutomation"],
-    ));
+    note(
+        |changes| &mut changes.sound,
+        !equal(&m0["devices"], &m1["devices"]),
+        "Master",
+    );
+    note(
+        |changes| &mut changes.mix,
+        !equal(normal(&t0["masterVolume"]), normal(&t1["masterVolume"])),
+        "Master",
+    );
+    note(
+        |changes| &mut changes.edited,
+        !equal(
+            &before["masterVolumeAutomation"],
+            &after["masterVolumeAutomation"],
+        ),
+        "Master",
+    );
     fn law(mixer: &Value) -> Option<&str> {
         optional(mixer.get("panLaw")).map_or(Some("balance"), Value::as_str)
     }
-    changes.sound += usize::from(
+    note(
+        |changes| &mut changes.sound,
         law(optional_object(before, "mixer")?)? != law(optional_object(after, "mixer")?)?,
+        "Pan law",
     );
     let bpm = |t: &Value| {
         optional(t.get("bpm")).map_or(Some(None), |value| {

@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Pos2, Rect, Ui};
 
-use super::super::Plot;
+use super::super::{Plot, compact::Controls};
 use super::{Panel, crossover_norm, fraction};
 pub(super) use crate::devices_editor::parameters::graph_entry::option_clicked;
 use crate::devices_editor::parameters::graph_entry::{self, Edit, Field};
@@ -111,13 +111,15 @@ impl GraphFields {
             },
         });
         let stamp = panel.stamp;
-        let changed = graph_entry::show(
+        let controls = Controls::new(panel);
+        let lanes = ORDER.map(|handle| controls.lane(panel, handle.index()));
+        let changed = graph_entry::show_automated(
             ui,
             &plot.response,
             (panel.card.id, stamp),
             self.rect,
             &fields,
-            hit,
+            (hit, &lanes),
             |slot, edit| {
                 let handle = ORDER[slot];
                 let count = panel.commands.len();

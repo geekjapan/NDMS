@@ -711,6 +711,7 @@ impl Pattern {
                                                 row,
                                                 hits.get(&pitch).map_or(&[][..], Vec::as_slice),
                                                 (length, *resolution),
+                                                &mut self.solo_restore,
                                                 out,
                                             );
                                         });

@@ -16,16 +16,7 @@ fn render(document: &ProjectDocument) -> Vec<[f32; 2]> {
 
 pub(super) fn stop_take(app: &mut Desktop, ctx: &Context) {
     app.dispatch(Action::Recording(RecordingAction::Stop), ctx);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while app.recording.capturing() {
-        app.recording_tick(ctx);
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{:?}",
-            app.recording.message
-        );
-        std::thread::yield_now();
-    }
+    app.finish_take(ctx);
 }
 
 #[test]

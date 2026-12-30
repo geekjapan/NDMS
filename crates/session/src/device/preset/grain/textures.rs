@@ -2,6 +2,8 @@
 // Adapted from GrainSources.cs and KitDsp.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use ndms_instruments::factory_kits::factory_kits;
+
 use super::*;
 
 pub(super) fn metal(frames: &mut [Frame], rng: &mut Rng) {
@@ -161,42 +163,94 @@ pub(super) fn radio(frames: &mut [Frame], rng: &mut Rng) {
     edges(frames, 0.1, 0.2);
 }
 
-// Independent non-melodic transients for the two sequence-shaped source slots.
-pub(super) fn drums(frames: &mut [Frame], rng: &mut Rng) {
-    let mut start = 0;
-    while start < frames.len() {
-        let pan = rng.signed() * 0.45;
-        let mut mode = Modal::new(60.0 + 145.0 * rng.unit(), 0.12 + 0.34 * rng.unit());
-        let mut noise = Svf::default();
-        let cut = 1100.0 + 5300.0 * rng.unit();
-        for (j, frame) in frames[start..].iter_mut().take(samples(0.4)).enumerate() {
-            let x = mode.tick(if j == 0 { 0.4 } else { 0.0 })
-                + noise.run(rng.signed(), cut, 1.4).bp * (-time(j) / 0.035).exp();
-            frame[0] += x * (1.0 - pan);
-            frame[1] += x * (1.0 + pan);
+// Sixteenth notes at 120 BPM.
+const STEP: f64 = 0.125;
+
+/// A two-bar break on the Kompakt kit.
+pub(super) fn drums(frames: &mut [Frame], _: &mut Rng) {
+    let kick = [
+        (0, 1.0),
+        (3, 0.6),
+        (10, 0.9),
+        (16, 1.0),
+        (19, 0.55),
+        (24, 0.8),
+        (26, 0.9),
+    ];
+    let snare = [
+        (4, 1.0),
+        (7, 0.35),
+        (12, 1.0),
+        (15, 0.4),
+        (20, 1.0),
+        (23, 0.35),
+        (28, 1.0),
+        (30, 0.5),
+        (31, 0.4),
+    ];
+    let open_hat = [(14, 0.6), (30, 0.5)];
+    // Closed hats on every eighth that the open hat leaves free.
+    let closed_hat: Vec<_> = (0..32)
+        .step_by(2)
+        .filter(|step| ![14, 30].contains(step))
+        .map(|step| (step, if step % 4 == 0 { 0.7 } else { 0.45 }))
+        .collect();
+    let kit = factory_kits()
+        .iter()
+        .find(|kit| kit.id == "kompakt")
+        .expect("catalog kit");
+    for (note, pan, hits) in [
+        (36, 0.0, &kick[..]),
+        (38, 0.0, &snare),
+        (46, 0.25, &open_hat),
+        (42, 0.25, &closed_hat),
+    ] {
+        let index = kit.pads.iter().position(|pad| pad.note == note);
+        let (hit, _) = index
+            .and_then(|index| kit.render_pad_with_seed(index, 0x51 + u32::from(note)))
+            .expect("catalog pad");
+        for &(step, velocity) in hits {
+            let start = samples(f64::from(step) * STEP);
+            for (frame, [l, r]) in frames[start..].iter_mut().zip(&hit.frames) {
+                let x = f64::from(l + r) * 0.5 * velocity;
+                frame[0] += x * (1.0 - pan) * 0.5;
+                frame[1] += x * (1.0 + pan) * 0.5;
+            }
         }
-        start += samples(0.05 + 0.32 * rng.unit());
     }
-    space(frames, 0.13, 0.3, 0.2, 0.5);
-    edges(frames, 0.0, 0.12);
+    space(frames, 0.15, 0.35, 0.25, 0.5);
 }
 
-pub(super) fn arp(frames: &mut [Frame], rng: &mut Rng) {
+pub(super) fn arp(frames: &mut [Frame], _: &mut Rng) {
+    let notes = [
+        48, 51, 55, 60, 63, 60, 55, 51, 48, 51, 55, 60, 63, 67, 63, 60, 44, 48, 51, 56, 60, 56, 51,
+        48, 46, 50, 53, 58, 62, 58, 53, 50,
+    ];
     let mut phase = 0.0;
     let mut filter = Svf::default();
-    for burst in frames.chunks_mut(RATE / 8) {
-        let pan = rng.signed() * 0.8;
-        let width = 0.2 + 0.6 * rng.unit();
-        let cut = 1000.0 + 4200.0 * rng.unit();
-        for (j, frame) in burst.iter_mut().enumerate() {
-            let env = (-time(j) / 0.027).exp();
-            let x = filter
-                .run(pulse(&mut phase, hz(48.0), width), 250.0 + cut * env, 1.5)
-                .lp;
-            let y = x * env * smooth(time(j), 0.002);
-            *frame = [y * (1.0 - pan), y * (1.0 + pan)];
+    for (step, midi) in frames.chunks_mut(samples(STEP)).zip(notes) {
+        let f = hz(f64::from(midi));
+        for (i, frame) in step.iter_mut().enumerate() {
+            let t = time(i);
+            let x = pulse(&mut phase, f, 0.32);
+            let lp = filter.run(x, 400.0 + 3200.0 * (-t / 0.06).exp(), 2.2).lp;
+            let env = (-t / 0.09).exp() * smooth(t, 0.002);
+            *frame = [lp * env * 0.3; 2];
         }
     }
-    space(frames, 0.18, 0.45, 0.3, 0.5);
-    edges(frames, 0.0, 0.04);
+    ping_pong(frames, STEP * 3.0, 0.45, 0.45);
+    edges(frames, 0.0, 0.05);
+}
+
+/// Delay a mono sum that enters on the left and crosses sides on every repeat.
+fn ping_pong(frames: &mut [Frame], seconds: f64, feedback: f64, mix: f64) {
+    let mut line = vec![[0.0; 2]; samples(seconds)];
+    let len = line.len();
+    for (i, [l, r]) in frames.iter_mut().enumerate() {
+        let slot = &mut line[i % len];
+        let [wet_l, wet_r] = *slot;
+        *slot = [(*l + *r) * 0.5 + wet_r * feedback, wet_l * feedback];
+        *l += wet_l * mix;
+        *r += wet_r * mix;
+    }
 }

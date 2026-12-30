@@ -758,20 +758,18 @@ impl<'a> Candidate<'a> {
                 start_beat,
                 length_beats,
             } => {
-                let position = self.track_index(*track)?;
-                let ids = &self.ids.0[position];
-                let clip = ids
-                    .clips(ClipKind::Midi)
-                    .iter()
-                    .chain(ids.clips(ClipKind::Audio))
-                    .nth(*index)
-                    .ok_or(SessionError::InvalidEdit("unknown clip index"))?;
-                let clip = clip.id;
-                if let Some(length_beats) = length_beats {
-                    crate::clip_edit::trim_arrangement(self, clip, *start_beat, *length_beats)?;
-                } else {
-                    self.move_clip(clip, *track, *start_beat)?;
-                }
+                let clip = self.arrangement_clip(*track, *index)?;
+                crate::clip_edit::trim_arrangement(self, clip, *start_beat, *length_beats)?;
+            }
+            MoveArrangementClip {
+                track,
+                index,
+                start_beat,
+            } => {
+                let clip = self.arrangement_clip(*track, *index)?;
+                let start = if *start_beat < 0. { 0. } else { *start_beat };
+                crate::clipboard::move_on_track(self, clip, *track, start)?;
+                self.raise_clip(clip)?;
             }
             TransformMidiNotes {
                 clip,
@@ -900,6 +898,7 @@ impl<'a> Candidate<'a> {
             FlattenAudioTakes { track } => takes::flatten(self, *track)?,
             SetClipGain { .. }
             | SetClipReversed { .. }
+            | SetClipPitch { .. }
             | SetClipActive { .. }
             | SetClipLoop { .. }
             | ResizeMidiClip { .. }
@@ -1295,8 +1294,8 @@ impl<'a> Candidate<'a> {
         name: &str,
         id: Option<TrackId>,
     ) -> Result<(), SessionError> {
-        // Nota starts a new audio track unnamed. Explicit renames still require text.
-        if kind != TrackKind::Audio || !name.is_empty() {
+        // Nota starts a new track unnamed. Explicit renames still require text.
+        if !name.is_empty() {
             validate_name(name)?;
         }
         let return_index = if kind == TrackKind::Return {
@@ -1428,6 +1427,7 @@ impl<'a> Candidate<'a> {
                     | SetControllerPoint { .. }
                     | SetClipGain { .. }
                     | SetClipReversed { .. }
+                    | SetClipPitch { .. }
                     | SetAudioClipTrim { .. }
                     | SetClipEnvelope { .. }
                     | SetAudioClipAdsr { .. }
@@ -1541,6 +1541,32 @@ impl<'a> Candidate<'a> {
             .clips_mut(position.kind)
             .remove(position.index);
         Ok((clip, identity))
+    }
+
+    /// A clip by its index on the track, which counts the MIDI clips first.
+    fn arrangement_clip(&self, track: TrackId, index: usize) -> Result<ClipId, SessionError> {
+        let ids = &self.ids.0[self.track_index(track)?];
+        ids.clips(ClipKind::Midi)
+            .iter()
+            .chain(ids.clips(ClipKind::Audio))
+            .nth(index)
+            .map(|clip| clip.id)
+            .ok_or(SessionError::InvalidEdit("unknown clip index"))
+    }
+
+    /// Put a clip after the others of its kind on the track.
+    fn raise_clip(&mut self, id: ClipId) -> Result<(), SessionError> {
+        let position = self.clip_position(id)?;
+        let (clip, identity) = self.remove_clip(position)?;
+        list(
+            &mut self.tracks_mut()?[position.track],
+            position.kind.field(),
+        )?
+        .push(clip);
+        self.ids.0[position.track]
+            .clips_mut(position.kind)
+            .push(identity);
+        Ok(())
     }
 
     fn validate_placement(

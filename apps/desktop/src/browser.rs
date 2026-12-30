@@ -16,7 +16,7 @@ pub(crate) mod kit_samples;
 mod library;
 mod modular;
 pub(crate) mod mosaic;
-mod mosaic_packs;
+pub(crate) mod mosaic_packs;
 mod navigation;
 mod presets;
 mod projects;
@@ -54,8 +54,8 @@ use eframe::egui::{self, AtomExt, Context, Sense, Stroke, Ui, vec2};
 use eframe::egui::{Rect, pos2};
 use import_progress::ImportPreview;
 use ndms_session::{
-    AudioImportTarget, ClipId, Command, DeviceKind, PreparedSampleTarget, ProjectSession, Stamp,
-    TrackId,
+    AudioImportTarget, ClipId, Command, DeviceKind, PreparedSampleTarget, ProjectSession,
+    StagedAudio, Stamp, TrackId,
 };
 
 use crate::midi_drop::{BrowserMidi, is_midi};
@@ -148,6 +148,13 @@ pub(crate) enum AudioDrop {
 
 pub(crate) fn take_audio_drop(ui: &Ui, rect: egui::Rect) -> Option<(AudioDrop, egui::Pos2)> {
     take_audio_drop_at(ui, rect, None)
+}
+
+/// Like [`take_audio_drop`], but a clip dragged out of the song counts as a sample as well.
+pub(crate) fn take_sample_drop(ui: &Ui, rect: egui::Rect) -> Option<AudioDrop> {
+    ClipSample::take(ui, rect)
+        .map(AudioDrop::Clip)
+        .or_else(|| take_audio_drop(ui, rect).map(|(drop, _)| drop))
 }
 
 pub(crate) fn take_arrangement_audio_drop(
@@ -262,12 +269,28 @@ enum Request {
 }
 
 struct Pending {
-    job: std::thread::JoinHandle<Result<(ndms_session::EditPreview, TrackId), String>>,
+    job: std::thread::JoinHandle<Result<(StagedAudio, ndms_import::SampleFacts), String>>,
     source: PathBuf,
     original_source: Option<PathBuf>,
     destination: Destination,
     progress: Arc<Mutex<ImportPreview>>,
     remaining: std::vec::IntoIter<PathBuf>,
+}
+
+impl Pending {
+    /// Edits do not stop an import. Another song, or the loss of its track, does
+    /// (ImportSession.cs:60).
+    fn can_land(&self, session: &ProjectSession) -> bool {
+        self.destination.stamp.generation == session.stamp().generation
+            && target_exists(session, self.destination.target)
+    }
+
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        self.source
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+    }
 }
 
 pub(crate) struct PendingAudioTrack<'a> {
@@ -855,13 +878,8 @@ impl BrowserState {
     pub(crate) fn cancel_audio_import(&mut self, ctx: &Context) {
         // Dropping the only UI handle also interrupts the decoder at its next block.
         if let Some(pending) = self.pending.take() {
-            let name = pending
-                .source
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
             self.notice = Some(Ok(
-                Translation::shared(ctx).format("Cancelled import of {0}.", &[&name])
+                Translation::shared(ctx).format("Cancelled import of {0}.", &[&pending.name()])
             ));
         }
     }
@@ -870,11 +888,8 @@ impl BrowserState {
         self.pending.as_ref()?.progress.lock().ok()?.fraction
     }
 
-    fn pending_audio_track(&self, stamp: Stamp) -> Option<PendingAudioTrack<'_>> {
-        let pending = self.pending.as_ref()?;
-        if pending.destination.stamp != stamp {
-            return None;
-        }
+    fn pending_audio_track(&self, session: &ProjectSession) -> Option<PendingAudioTrack<'_>> {
+        let pending = (self.pending.as_ref()).filter(|pending| pending.can_land(session))?;
         let (track, beat) = match pending.destination.target {
             AudioImportTarget::NewArrangementTrack { beat } => (None, beat),
             AudioImportTarget::Arrangement { track, beat } => (Some(track), beat),
@@ -892,7 +907,7 @@ impl BrowserState {
         &self,
         session: &ProjectSession,
     ) -> ArrangementAudioImports<'_> {
-        let placeholder = self.pending_audio_track(session.stamp());
+        let placeholder = self.pending_audio_track(session);
         let mut queued = Vec::new();
         if let (Some(first), Some(pending)) = (&placeholder, &self.pending) {
             queued.extend(pending.remaining.as_slice().iter().filter_map(|path| {
@@ -1057,6 +1072,12 @@ impl BrowserState {
         };
         self.select_tab(tab);
         true
+    }
+
+    /// Show Audio Effects with the keyboard in its search.
+    pub(crate) fn find_audio_effect(&mut self) {
+        self.select_tab(Tab::AudioEffects);
+        self.devices.focus_search = true;
     }
 
     pub(crate) fn set_modular_context(&mut self, in_modular: bool) {
@@ -1266,13 +1287,9 @@ impl BrowserState {
                     if let Some(pending) = self
                         .pending
                         .as_ref()
-                        .filter(|pending| pending.destination.stamp == session.stamp())
+                        .filter(|pending| pending.can_land(session))
                     {
-                        let name = pending
-                            .source
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy();
+                        let name = pending.name();
                         ui.label(theme::secondary(tr.format("Preparing {0}…", &[&name])));
                     }
                     if let Some(name) = self.processing_audio_import(session) {
@@ -1343,8 +1360,7 @@ impl BrowserState {
                                 _ => DeviceKind::Midi,
                             };
                             if stage == DeviceKind::Instrument {
-                                let folder = self.sample_pack_folder().cloned();
-                                self.devices.packs.update(ui.ctx(), folder.as_deref());
+                                self.update_packs(ui.ctx());
                             }
                             let (changed, edits, saved) = self.devices.show(
                                 ui,
@@ -2008,7 +2024,7 @@ impl BrowserState {
                         }
                         let sense = if !row.selectable() {
                             Sense::hover()
-                        } else if row.file.is_some() {
+                        } else if row.file.is_some() || self.maps_folder(row.path) {
                             Sense::click_and_drag() - Sense::focusable_noninteractive()
                         } else {
                             Sense::click() - Sense::focusable_noninteractive()
@@ -2128,6 +2144,22 @@ impl BrowserState {
                                     Some(folders::Action::AddShown(row.path.to_owned()));
                                 ui.close();
                             }
+                            if row.file.is_none()
+                                && self.maps_folder(row.path)
+                                && ui
+                                    .button("Create multisample…")
+                                    .on_hover_text("Map the samples of this folder by their names")
+                                    .clicked()
+                            {
+                                crate::multisample::Request {
+                                    stamp: session.stamp(),
+                                    inputs: vec![row.path.to_owned()],
+                                    card: None,
+                                    from_library: true,
+                                }
+                                .queue(ui.ctx());
+                                ui.close();
+                            }
                             if self.preferences.roots.iter().any(|root| root == row.path)
                                 && let Some(action) = self.folder_buttons(ui, row.path)
                             {
@@ -2192,6 +2224,9 @@ impl BrowserState {
                                 file_path.unwrap_or(&entry.path).display()
                             ));
                         } else {
+                            if self.maps_folder(row.path) {
+                                response.dnd_set_drag_payload(mosaic::Folder(row.path.to_owned()));
+                            }
                             if self.files.mode == Mode::Tree && response.double_clicked() {
                                 toggle = Some(row.path.to_owned());
                             }
@@ -2290,7 +2325,9 @@ impl BrowserState {
         }
         if let Some(path) = insert {
             if mosaic::supported(&path) {
-                mosaic::Instrument::new(&path, session.stamp()).queue(ui.ctx());
+                let alt = ui.input(|input| input.modifiers.alt);
+                let target = device_drop::Target::activation(session, selected_track, alt);
+                mosaic::Instrument::new(&path, session.stamp()).place(ui.ctx(), target);
             } else if is_midi(&path) {
                 self.midi_open = Some(path);
             } else {
@@ -2520,16 +2557,7 @@ impl BrowserState {
                     .id_salt("browser-path"),
             );
             if std::mem::take(&mut self.files.focus_path) {
-                response.request_focus();
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
-                    state
-                        .cursor
-                        .set_char_range(Some(egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(0),
-                            egui::text::CCursor::new(text.chars().count()),
-                        )));
-                    state.store(ui.ctx(), response.id);
-                }
+                results::focus_all(ui, &response, text);
             } else if response.lost_focus() {
                 if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                     let edited = text.clone();
@@ -3182,6 +3210,39 @@ impl BrowserState {
         self.factory_kits.take_revealed_track()
     }
 
+    /// Names of the files indexed in the user's folders and packs, without the synthesized kits.
+    #[cfg(test)]
+    pub fn library_names(&self) -> Vec<String> {
+        self.library
+            .iter()
+            .map(|entry| {
+                entry
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    /// Block until the requested factory kit is prepared. The next pump loads it.
+    #[cfg(test)]
+    pub(crate) fn wait_for_kit(&mut self) {
+        self.factory_kits.wait_for_worker();
+    }
+
+    /// Add every requested file, however long its worker takes.
+    #[cfg(test)]
+    fn finish_import(&mut self, ctx: &Context, session: &mut ProjectSession, track: TrackId) {
+        while !self.pump(ctx, session, Some(track), 0.).unwrap() {
+            let running = &self.pending.as_ref().expect("a running audio import").job;
+            while !running.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     pub(crate) fn pump(
         &mut self,
         ctx: &Context,
@@ -3222,11 +3283,12 @@ impl BrowserState {
         if changed {
             self.dismiss_device_audition();
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|job| job.destination.stamp != session.stamp())
-        {
+        let lost = (self.pending.as_ref()).filter(|pending| !pending.can_land(session));
+        if lost.is_some_and(|pending| {
+            pending.destination.stamp.generation == session.stamp().generation
+        }) {
+            self.cancel_audio_import(ctx);
+        } else if lost.is_some() {
             self.pending = None;
             let message = "The project changed during audio import. Choose the destination again.";
             self.notice = Some(Err(message.into()));
@@ -3516,20 +3578,38 @@ impl BrowserState {
                 .join()
                 .map_err(|_| "Audio import worker stopped.".to_owned())
                 .and_then(|result| result)
-                .and_then(|(preview, track)| {
-                    session
-                        .commit_preview(preview)
+                .and_then(|(staged, facts)| {
+                    let project_key = session
+                        .document()
+                        .project_key()
+                        .filter(|_| self.preferences.match_key)
+                        .map(|key| (key.tonic(), key.is_minor()));
+                    let (tempo, transpose) =
+                        facts.adjustments(self.preferences.warp_loops != Some(false), project_key);
+                    let clip_name = pending
+                        .source
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    let (_, track) = session
+                        .place_staged_audio(
+                            session.stamp(),
+                            pending.destination.target,
+                            &staged,
+                            pending.original_source.as_deref(),
+                            ndms_session::AudioImportOptions {
+                                name: Some(&clip_name),
+                                warp_bpm: (tempo > 0.).then_some(tempo),
+                                transpose,
+                            },
+                        )
                         .map_err(|error| format!("Could not insert audio: {error}"))?;
                     let created_track = matches!(
                         pending.destination.target,
                         AudioImportTarget::NewArrangementTrack { .. }
                     )
                     .then_some(track);
-                    let name = pending
-                        .source
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy();
+                    let name = clip_name;
                     changed = true;
                     let recent = pending.original_source.as_ref().unwrap_or(&pending.source);
                     if let Some(path) = recent.to_str() {
@@ -3568,7 +3648,7 @@ impl BrowserState {
                     Ok(())
                 });
             let next = if pending.remaining.len() > 0
-                && (result.is_ok() || pending.destination.stamp == session.stamp())
+                && pending.destination.stamp.generation == session.stamp().generation
             {
                 let destination =
                     Self::destination(session, None, pending.destination.target.beat());
@@ -3714,12 +3794,7 @@ impl BrowserState {
             return Err("The project changed before import. Choose the destination again.".into());
         }
         let beat = destination.target.beat();
-        let track_exists = match destination.target {
-            AudioImportTarget::Arrangement { track, .. }
-            | AudioImportTarget::Session { track, .. } => audio_track(session, track),
-            AudioImportTarget::NewArrangementTrack { .. } => true,
-        };
-        if !track_exists || !beat.is_finite() || beat < 0.0 {
+        if !target_exists(session, destination.target) || !beat.is_finite() || beat < 0.0 {
             return Err("Choose an audio track and a valid position.".into());
         }
         if self.pending.is_some() {
@@ -3729,21 +3804,8 @@ impl BrowserState {
         let original_source =
             is_original_source(&canonical, Some(&root), self.state_root.as_deref())
                 .then(|| canonical.clone());
-        let snapshot = session.command_snapshot();
-        let name = source
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let project_key = session
-            .document()
-            .project_key()
-            .filter(|_| self.preferences.match_key)
-            .map(|key| (key.tonic(), key.is_minor()));
-        let warp_loops = self.preferences.warp_loops != Some(false);
         let progress = Arc::new(Mutex::new(ImportPreview::default()));
         let worker_progress = Arc::downgrade(&progress);
-        let worker_source = original_source.clone();
         let library_root = self
             .roots()
             .find(|root| canonical.starts_with(root))
@@ -3758,20 +3820,9 @@ impl BrowserState {
                     worker_progress,
                 )
                 .map_err(|error| format!("Audio import failed: {error}"))?;
-                let (tempo, transpose) = staged.facts.adjustments(warp_loops, project_key);
-                snapshot
-                    .preview_local_audio(
-                        destination.target,
-                        &root,
-                        &staged.wav_path,
-                        worker_source.as_deref(),
-                        ndms_session::AudioImportOptions {
-                            name: Some(&name),
-                            warp_bpm: (tempo > 0.).then_some(tempo),
-                            transpose,
-                        },
-                    )
-                    .map_err(|error| format!("Could not insert audio: {error}"))
+                let audio = StagedAudio::read(&root, &staged.wav_path)
+                    .map_err(|error| format!("Could not insert audio: {error}"))?;
+                Ok((audio, staged.facts))
             })
             .map_err(|error| format!("Could not prepare audio: {error}"))?;
         self.import_graph_notice = None;
@@ -3994,6 +4045,19 @@ fn file_location_menu(
     false
 }
 
+/// Bytes in NotaNum.cs:84-90, with a plain space.
+pub(crate) fn format_size(bytes: u64) -> String {
+    const K: f64 = 1024.0;
+    let size = bytes as f64;
+    if size < K * K {
+        format!("{} KB", (size / K).round_ties_even().max(1.0))
+    } else if size < K * K * K {
+        format!("{:.1} MB", size / (K * K))
+    } else {
+        format!("{:.2} GB", size / (K * K * K))
+    }
+}
+
 /// FileSize in BrowserView.cs:981-989.
 fn file_size(tr: &Translation, bytes: u64) -> String {
     const K: f64 = 1024.0;
@@ -4064,6 +4128,15 @@ fn next_row(
                 .map(|_| index + 1)
         }
         _ => None,
+    }
+}
+
+fn target_exists(session: &ProjectSession, target: AudioImportTarget) -> bool {
+    match target {
+        AudioImportTarget::Arrangement { track, .. } | AudioImportTarget::Session { track, .. } => {
+            audio_track(session, track)
+        }
+        AudioImportTarget::NewArrangementTrack { .. } => true,
     }
 }
 
@@ -4526,6 +4599,54 @@ mod tests {
         )
     }
 
+    /// Nota's DeviceChainView.cs:427-459 and BrowserView.cs:426-432 at ea4778c2.
+    #[test]
+    fn f0463_the_key_after_the_last_device_opens_the_effect_search() {
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = serde_json::json!([{"type":0,"devices":[{"builtinKind":4}]}]);
+        let document = ProjectDocument::new().with_manifest(manifest).unwrap();
+        let mut desktop = crate::Desktop::empty(None, Vec::new());
+        let mut workspace = crate::Workspace::new(document, &ctx, false);
+        let track = workspace.session.track_id(0).unwrap();
+        workspace.arrangement.select(track);
+        desktop.workspace = Some(workspace);
+        desktop.devices_detail_visible = true;
+        desktop.browser.devices.query = "filter".into();
+        desktop_frame(&ctx, &mut desktop, vec![]);
+        let output = desktop_frame(&ctx, &mut desktop, vec![]);
+        let add = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.label() == Some("Add an audio effect"))
+            .expect("the key after the last device")
+            .0;
+        assert!(!desktop.browser_visible);
+        let click = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target: add,
+            data: None,
+        };
+        desktop_frame(
+            &ctx,
+            &mut desktop,
+            vec![egui::Event::AccessKitActionRequest(click)],
+        );
+        for _ in 0..3 {
+            desktop_frame(&ctx, &mut desktop, vec![]);
+        }
+        assert!(desktop.browser_visible);
+        assert_eq!(desktop.browser.tab, Tab::AudioEffects);
+        // The old search is selected, so typing replaces it.
+        desktop_frame(&ctx, &mut desktop, vec![egui::Event::Text("comp".into())]);
+        assert_eq!(desktop.browser.devices.query, "comp");
+    }
+
     fn label_position(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
         output.shapes.iter().find_map(|paint| match &paint.shape {
             egui::Shape::Text(text) if text.galley.text() == label => {
@@ -4928,6 +5049,7 @@ mod tests {
     }
 
     include!("browser/mosaic_tests.rs");
+    include!("browser/multisample_tests.rs");
 
     #[test]
     fn factory_sound_drag_publishes_one_pad_as_audio_and_sampler_input() {
@@ -5350,11 +5472,7 @@ mod tests {
             session.stamp(),
             AudioImportTarget::Arrangement { track, beat: 0. },
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
-            assert!(Instant::now() < deadline, "sample import timed out");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        browser.finish_import(&ctx, &mut session, track);
         let project = root.join("Song.nota");
         ndms_storage::save_as(session.document(), &project).unwrap();
         let reopened = ProjectDocument::open(&project).unwrap();
@@ -5422,10 +5540,7 @@ mod tests {
                     beat: 4. + i as f64 * 4.,
                 },
             );
-            while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
-                assert!(Instant::now() < deadline, "sample import timed out");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            browser.finish_import(&ctx, &mut session, track);
         }
         let mut app = crate::Desktop::empty(None, Vec::new());
         app.browser.configure(Some(state));
@@ -5548,11 +5663,7 @@ mod tests {
                 before,
                 AudioImportTarget::Arrangement { track, beat: 0. },
             );
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
-                assert!(Instant::now() < deadline, "sample import timed out");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            browser.finish_import(&ctx, &mut session, track);
             assert_eq!(session.stamp().revision, before.revision + 1);
             let path = temp.path().join(format!("song-{case}.nota"));
             ndms_storage::save_as(session.document(), &path).unwrap();
@@ -5623,12 +5734,50 @@ mod tests {
 
     #[test]
     fn a_local_drop_uses_the_arrangement_lane_and_beat_under_the_pointer() {
-        check_local_drop(|audio, path| audio.write_wav(path).unwrap());
+        check_local_drop("wav", |path| {
+            let audio = drop_audio();
+            audio.write_wav(path).unwrap();
+            audio
+        });
+    }
+
+    // AudioFile.cpp:28 and AudioImport.cpp:53
+    #[test]
+    fn f0903_aiff_flac_and_mp3_files_drop_on_the_lane_and_beat_like_wav() {
+        check_local_drop("aiff", |path| {
+            let mut aiff = b"FORM\0\0\0\x3aAIFFCOMM\0\0\0\x12\0\x02\0\0\0\x03\0\x10".to_vec();
+            aiff.extend([0x40, 0x0e, 0xbb, 0x80, 0, 0, 0, 0, 0, 0]);
+            aiff.extend(b"SSND\0\0\0\x14\0\0\0\0\0\0\0\0");
+            let audio = drop_audio();
+            for sample in audio.frames.iter().flatten() {
+                aiff.extend(((sample * 32_768.) as i16).to_be_bytes());
+            }
+            fs::write(path, aiff).unwrap();
+            audio
+        });
+        for (kind, bytes) in [
+            (
+                "flac",
+                &include_bytes!("../../../crates/import/tests/fixtures/impulses.flac")[..],
+            ),
+            (
+                "mp3",
+                include_bytes!("../../../crates/import/tests/fixtures/impulses.mp3"),
+            ),
+        ] {
+            check_local_drop(kind, |path| {
+                fs::write(path, bytes).unwrap();
+                let (audio, channels) = ndms_import::decode(path).unwrap();
+                assert_eq!((audio.frames.len(), channels), (5_000, 1));
+                audio
+            });
+        }
     }
 
     #[test]
     fn a_local_drop_keeps_pcm8_and_float64_samples_through_history_and_save() {
-        check_local_drop(|audio, path| {
+        check_local_drop("wav", |path| {
+            let audio = drop_audio();
             write_test_wav(
                 path,
                 audio.sample_rate,
@@ -5637,8 +5786,10 @@ mod tests {
                 8,
                 &[160, 96, 112, 144, 136, 120],
             );
+            audio
         });
-        check_local_drop(|audio, path| {
+        check_local_drop("wav", |path| {
+            let audio = drop_audio();
             let bytes: Vec<_> = audio
                 .frames
                 .iter()
@@ -5646,20 +5797,25 @@ mod tests {
                 .flat_map(|&sample| f64::from(sample).to_le_bytes())
                 .collect();
             write_test_wav(path, audio.sample_rate, 2, 3, 64, &bytes);
+            audio
         });
     }
 
-    fn check_local_drop(write: impl FnOnce(&Audio, &Path)) {
+    fn drop_audio() -> Audio {
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25, -0.25], [-0.125, 0.125], [0.0625, -0.0625]],
+        }
+    }
+
+    fn check_local_drop(kind: &str, write: impl FnOnce(&Path) -> Audio) {
         let temp = tempfile::tempdir().unwrap();
         let library = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = library.path().canonicalize().unwrap();
         fs::write(root.join("Other.wav"), []).unwrap();
-        let source = root.join("パルス.wav");
-        let audio = Audio {
-            sample_rate: 48_000,
-            frames: vec![[0.25, -0.25], [-0.125, 0.125], [0.0625, -0.0625]],
-        };
-        write(&audio, &source);
+        let file = format!("パルス.{kind}");
+        let source = root.join(&file);
+        let audio = write(&source);
         let original = fs::read(&source).unwrap();
         let ctx = Context::default();
         theme::install_offscreen(&ctx, false);
@@ -5704,7 +5860,7 @@ mod tests {
         click_label(&ctx, &mut desktop, "Search files and tags");
         let output = desktop_frame(&ctx, &mut desktop, vec![egui::Event::Text("ﾊﾟﾙｽ".into())]);
         assert!(label_position(&output, "Other.wav").is_none());
-        let row = label_position(&output, "パルス.wav").expect("Unicode search result");
+        let row = label_position(&output, &file).expect("Unicode search result");
         let lane = label_position(&output, "Drop lane").expect("destination lane");
         // The playhead is at beat zero and the default zoom is 28 points per beat.
         let origin = output
@@ -5802,7 +5958,7 @@ mod tests {
         assert_eq!(restarted.preferences.recent.len(), 1);
         assert_eq!(
             restarted.preferences.recent[0].file_name().unwrap(),
-            "パルス.wav"
+            file.as_str()
         );
         let imported = session.document().manifest().clone();
         session.undo(current).unwrap();
@@ -5955,27 +6111,22 @@ mod tests {
             click_label(&ctx, &mut desktop, "Audition preset");
             let session = &mut desktop.workspace.as_mut().unwrap().session;
             let mut block = None;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while block.is_none() {
-                let changed = desktop
-                    .browser
-                    .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
-                        block = audition.render_prepared()?;
-                        Ok(block.is_none())
-                    })
-                    .unwrap();
-                assert!(!changed);
-                assert_eq!(session.stamp(), stamp);
-                assert_eq!(*session.document().manifest(), expected);
-                assert!(!session.is_dirty());
-                assert!(session.can_undo() && session.can_redo());
-                assert!(
-                    Instant::now() < deadline,
-                    "preset \"{label}\" did not reach the synthetic endpoint"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let pcm = block.unwrap();
+            let changed = desktop
+                .browser
+                .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
+                    audition.wait_until_prepared();
+                    block = audition.render_prepared()?;
+                    Ok(block.is_none())
+                })
+                .unwrap();
+            assert!(!changed);
+            assert_eq!(session.stamp(), stamp);
+            assert_eq!(*session.document().manifest(), expected);
+            assert!(!session.is_dirty());
+            assert!(session.can_undo() && session.can_redo());
+            let pcm = block.unwrap_or_else(|| {
+                panic!("preset \"{label}\" did not reach the synthetic endpoint")
+            });
             assert!(pcm.frames.iter().flatten().all(|sample| sample.is_finite()));
             assert!(
                 pcm.frames

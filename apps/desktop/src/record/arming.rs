@@ -123,7 +123,7 @@ impl Desktop {
             .into_iter()
             .map(|(track, value)| Command::SetArmed { track, value })
             .collect::<Vec<_>>();
-        self.edit(ctx, |session| session.apply(stamp, &commands));
+        self.edit(ctx, |session| session.apply_manual(stamp, &commands));
         // Prepare the take against the armed project so that Undo removes only the take.
         let origin = stopped.or_else(|| match &mut self.recording.phase {
             Phase::Review(review) if review.applied.is_none() => Some(&mut review.origin),

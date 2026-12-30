@@ -818,7 +818,7 @@ impl Desktop {
                 Intent::Existing
             };
             let stamp = session
-                .apply(session.stamp(), &[Command::SetArmed { track, value: true }])
+                .apply_manual(session.stamp(), &[Command::SetArmed { track, value: true }])
                 .map_err(|error| error.to_string())?;
             self.revision_changed(ctx);
             if connected {
@@ -1144,6 +1144,7 @@ impl Desktop {
         self.tick_slot_landing();
         self.check_mcp_recording_authorization();
         self.poll_slot_join_authorization();
+        self.place_launched_slots();
         self.tick_joined_slots(ctx, &mut finalize);
         if let Phase::Preparing(expected, intent) = self.recording.phase {
             let readiness = self
@@ -1202,7 +1203,7 @@ impl Desktop {
             }
         }
         self.poll_session_capture();
-        self.poll_slot_recording(open_slot);
+        self.poll_slot_recording();
         let awaiting_slot_retry = self.recording.awaiting_slot_retry();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
             capture.poll_arrangement_count_in(&mut self.playback);
