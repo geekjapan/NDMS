@@ -34,9 +34,17 @@ impl Input {
         }
     }
 
-    /// A press after learning starts is stamped after it, however long the frames before it took.
-    pub(super) fn catch_up(&mut self) {
-        self.now = self.now.max(midi_host_time());
+    /// Learn from this input's clock. The host clock runs on while a test draws or saves, and
+    /// would then put the next movement before the click on Learn.
+    pub(super) fn learn(&self, controller: &mut Controller, target: LearnTarget) {
+        controller.learn_target(target);
+        controller.learn_since = self.now;
+    }
+
+    /// Learning starts at the real time of `learn_target`, which passes this clock on a busy
+    /// machine. Input from before that start is not learned.
+    pub(super) fn follow_learning(&mut self, controller: &Controller) {
+        self.now = self.now.max(controller.learn_since);
     }
 
     pub(super) fn sample(&mut self, elapsed_ms: u64, samples: &[Sample<'_>]) {
@@ -76,6 +84,7 @@ impl Input {
         ms: u64,
         samples: &[Sample<'_>],
     ) -> GamepadActivity {
+        self.follow_learning(controller);
         self.sample(ms, samples);
         self.apply(controller, session, (true, true))
     }
@@ -107,7 +116,7 @@ fn f0824_all_six_axes_learn_on_motion_while_held_and_use_full_travel() {
             [pad(1, &[], axes)]
         };
         input.drive(&mut controller, &mut session, 1000, &sample(0.65));
-        controller.learn_target(LearnTarget::Fixed(track, Parameter::Gain));
+        input.learn(&mut controller, LearnTarget::Fixed(track, Parameter::Gain));
         input.drive(&mut controller, &mut session, 1, &sample(0.65));
         assert!(
             controller.pending.is_some(),
@@ -153,7 +162,7 @@ fn f0824_axis_learn_uses_the_first_changed_control_24_steps_from_rest() {
             [pad(1, &[], axes)]
         };
         input.drive(&mut controller, &mut session, 1000, &sample(0., 0.));
-        controller.learn_target(LearnTarget::Fixed(track, Parameter::Gain));
+        input.learn(&mut controller, LearnTarget::Fixed(track, Parameter::Gain));
         input.drive(&mut controller, &mut session, 1, &sample(near, 0.));
         assert!(controller.pending.is_some());
         input.drive(&mut controller, &mut session, 1, &sample(threshold, 1.));
@@ -175,7 +184,7 @@ fn mapped_axis_toggles_on_half_travel_and_rearms_without_a_reconnect_spike() {
     let trigger = |token, right| [pad(token, &[], [0., 0., 0., 0., 0., right])];
     input.drive(&mut controller, &mut session, 1, &trigger(1, 0.0));
     input.drive(&mut controller, &mut session, 50, &trigger(1, 0.0));
-    controller.learn_target(LearnTarget::Fixed(track, Parameter::Mute));
+    input.learn(&mut controller, LearnTarget::Fixed(track, Parameter::Mute));
     input.drive(&mut controller, &mut session, 16, &trigger(1, 0.25));
 
     for position in [0.40, 0.49] {
@@ -206,7 +215,9 @@ fn gamepad_learn_ignores_old_and_connecting_buttons_and_releases_only_the_last_h
     let sample = |token, pressed| pad(token, if pressed { &[0] } else { &[] }, [0.; AXES]);
 
     input.drive(&mut controller, &mut session, 1, &[sample(1, false)]);
-    controller.learn_target(LearnTarget::Fixed(track, Parameter::Gain));
+    // Two milliseconds later, so that the press below is old and still follows the last one.
+    input.now += 2 * input.ticks_per_ms;
+    input.learn(&mut controller, LearnTarget::Fixed(track, Parameter::Gain));
     input
         .source
         .sample(&[sample(1, true)], controller.learn_since - 1);
@@ -293,13 +304,13 @@ fn gamepad_overrun_releases_the_mapping_without_learning_from_dropped_edges() {
     let sample = |pressed| [pad(1, if pressed { &[0] } else { &[] }, [0.; AXES])];
 
     input.drive(&mut controller, &mut session, 1, &sample(false));
-    controller.learn_target(LearnTarget::Fixed(track, Parameter::Gain));
+    input.learn(&mut controller, LearnTarget::Fixed(track, Parameter::Gain));
     input.drive(&mut controller, &mut session, 16, &sample(true));
     input.drive(&mut controller, &mut session, 16, &sample(false));
     input.drive(&mut controller, &mut session, 16, &sample(true));
     assert_eq!(gain(&session), 1.5);
 
-    controller.learn_target(LearnTarget::Fixed(track, Parameter::Pan));
+    input.learn(&mut controller, LearnTarget::Fixed(track, Parameter::Pan));
     for step in 0..300 {
         input.sample(4, &sample(step % 2 == 1));
     }
@@ -341,7 +352,10 @@ fn gamepad_and_legacy_midi_mappings_round_trip_without_sharing_port_identity() {
     let mut input = Input::new();
     let sample = |token, pressed| [pad(token, if pressed { &[8] } else { &[] }, [0.; AXES])];
     input.drive(&mut controller, &mut project, 1, &sample(1, false));
-    controller.learn_target(LearnTarget::Fixed(old_track, Parameter::Gain));
+    input.learn(
+        &mut controller,
+        LearnTarget::Fixed(old_track, Parameter::Gain),
+    );
     input.drive(&mut controller, &mut project, 16, &sample(1, true));
     controller.save(&mut storage);
 
@@ -664,7 +678,7 @@ fn one_button_holds_all_learned_targets_until_the_last_pad_releases() {
         &[sample(1, false), sample(2, false)],
     );
     for param in [Parameter::Gain, Parameter::Mute, Parameter::Pan] {
-        c.learn_target(LearnTarget::Fixed(track, param));
+        input.learn(&mut c, LearnTarget::Fixed(track, param));
         input.drive(
             &mut c,
             &mut project,

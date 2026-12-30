@@ -474,8 +474,8 @@ impl Parameter {
             }
         }
         if !bound {
-            ui.weak("Not bound");
-        } else if ui.button("Unbind").clicked() {
+            ui.weak(crate::settings::loc("Not bound"));
+        } else if ui.button(crate::settings::loc("Unbind")).clicked() {
             edit = Some(self.place(None));
         }
         ui.menu_button("Bind to", |ui| {
@@ -491,7 +491,7 @@ impl Parameter {
                 }
             }
         });
-        if self.edited && ui.button("Reset pages").clicked() {
+        if self.edited && ui.button(crate::settings::loc("Reset pages")).clicked() {
             edit = Some(Edit {
                 key: self.key.clone(),
                 pages: None,

@@ -347,7 +347,8 @@ fn f1009_transport_and_mixer_buttons_show_and_change_their_hardware_control() {
 
     let transport: fn(&mut egui::Ui, &ProjectSession) = |ui, _| {
         for button in cue_learn::Transport::ALL {
-            cue_learn::transport_menu(&ui.button(button.label()), button);
+            let response = ui.button(button.label());
+            cue_learn::transport_menu(ui, &response, button);
         }
     };
     let mixer: fn(&mut egui::Ui, &ProjectSession) = |ui, session| mixer(ui, session);

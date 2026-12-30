@@ -173,7 +173,7 @@ mod tests {
             stage.edit("Lead");
             for value in [20, 64, 101] {
                 stage.turn(value);
-                stage.clock.step(&mut stage.app);
+                stage.clock.step();
             }
             let expected = 101.0 / 127.0;
             let close = |saved: f64| (saved - expected).abs() < 1e-6;

@@ -2,6 +2,7 @@
 // Detached chain device controls follow Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::{
     collections::VecDeque,
     hash::{Hash, Hasher},
@@ -326,7 +327,7 @@ impl Page {
         editors: Editors<'_>,
     ) {
         if self.bypass.is_some_and(|(bypassed, _)| bypassed) {
-            ui.label(theme::secondary("Bypassed"));
+            ui.label(theme::secondary(loc("Bypassed")));
         }
         match &self.params {
             Ok(params) if mode == PageMode::Gui && self.has_gui() => {

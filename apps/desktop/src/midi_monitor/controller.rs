@@ -93,6 +93,8 @@ pub(super) struct Controller {
     pub(super) test: Option<TestPort>,
     pub(super) listening_paused: bool,
     pub(super) learn_armed: Option<LearnOrigin>,
+    /// MIDI Learn has just started here, so the list of mappings comes into view.
+    pub(super) reveal_mappings: bool,
     pub(super) script_learn: Option<ScriptLearn>,
     pub(super) profile_revision: u64,
     pub(super) connection_revision: u64,
@@ -350,7 +352,9 @@ impl Controller {
         if self.profile_editor.is_none() {
             if let Some(profile) = &self.profile.active {
                 if profile.has_editable_assignments()
-                    && ui.button("Edit controller assignments…").clicked()
+                    && ui
+                        .button(crate::settings::loc("Edit controller assignments…"))
+                        .clicked()
                 {
                     self.profile_editor =
                         Editor::new(profile, overrides).map(ProfileEditor::Assignments);
@@ -359,8 +363,13 @@ impl Controller {
                 && self.profile.choice.is_none()
                 && self.verified_profile_port.as_ref() == Some(source)
                 && ui
-                    .add_enabled(setup_available, egui::Button::new("Set up controller…"))
-                    .on_disabled_hover_text("Finish recording before setting up a controller.")
+                    .add_enabled(
+                        setup_available,
+                        egui::Button::new(crate::settings::loc("Set up controller…")),
+                    )
+                    .on_disabled_hover_text(crate::settings::loc(
+                        "Finish recording before setting up a controller.",
+                    ))
                     .clicked()
             {
                 self.profile_editor = Some(ProfileEditor::Setup(Wizard::new(source.clone())));
@@ -379,11 +388,11 @@ impl Controller {
                         relearn = ui
                             .add_enabled(
                                 setup_available,
-                                egui::Button::new("Learn everything again…"),
+                                egui::Button::new(crate::settings::loc("Learn everything again…")),
                             )
-                            .on_disabled_hover_text(
+                            .on_disabled_hover_text(crate::settings::loc(
                                 "Finish recording and verify this MIDI input to start setup.",
-                            )
+                            ))
                             .clicked();
                     }
                     editor.show(ui, overrides)
@@ -516,6 +525,27 @@ impl Controller {
                 } else {
                     BTreeMap::new()
                 },
+                picked: self
+                    .pending
+                    .as_ref()
+                    .and_then(|target| target.control(session)),
+                assigned: if self.learn_armed.is_some() {
+                    self.preferences
+                        .bindings
+                        .iter()
+                        .filter(|binding| {
+                            binding.visible(self.preferences.source.as_ref(), Some(session))
+                        })
+                        .filter_map(|binding| binding.control(session))
+                        .chain(
+                            self.song
+                                .targets()
+                                .filter_map(|target| target.control(session)),
+                        )
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 error: self.learn_error,
             });
         card_learn::prepare(ctx, state);
@@ -540,13 +570,20 @@ impl Controller {
                     self.pending = None;
                     self.learn_error = None;
                     self.arm(Some(LearnOrigin::Local));
+                    self.reveal_mappings = true;
                 }
                 card_learn::Intent::Cancel if state.armed => {
-                    if let Some(LearnTarget::Device(target)) = &self.pending
-                        && state.pending.is_some()
-                        && state.pending == target.card_parameter()
-                    {
+                    let pending = self
+                        .pending
+                        .as_ref()
+                        .and_then(|target| target.control(session));
+                    if pending.is_some() && pending == state.picked {
                         self.pending = None;
+                    }
+                }
+                card_learn::Intent::PickControl(target) if state.armed => {
+                    if let Some(target) = LearnTarget::from_control(target, session) {
+                        self.learn_target(target);
                     }
                 }
                 card_learn::Intent::Pick(track, device, index) if state.armed => {
@@ -911,16 +948,26 @@ impl Controller {
             }
             let available = available(&self.preferences.source, &devices.inputs);
             if self.input.is_some() {
-                if self.listening_paused && ui.button("Resume monitoring").clicked() {
+                if self.listening_paused
+                    && ui
+                        .button(crate::settings::loc("Resume monitoring"))
+                        .clicked()
+                {
                     self.listening_paused = false;
                     self.remember_profile();
                     self.sync_surface_claim();
                 }
-                if ui.add(quiet_button("Disconnect input")).clicked() {
+                if ui
+                    .add(quiet_button(crate::settings::loc("Disconnect input")))
+                    .clicked()
+                {
                     self.disconnect();
                 }
             } else if ui
-                .add_enabled(available, quiet_button("Connect MIDI input"))
+                .add_enabled(
+                    available,
+                    quiet_button(crate::settings::loc("Connect MIDI input")),
+                )
                 .clicked()
                 && let Some(port) = &self.preferences.source
             {
@@ -948,7 +995,7 @@ impl Controller {
             ));
             ui.label(secondary(format!("Host time {}", last.host_time)));
         } else if self.input.is_some() {
-            ui.label(secondary("Waiting for MIDI input."));
+            ui.label(secondary(crate::settings::loc("Waiting for MIDI input.")));
         }
         self.mapping_ui(ui, session, selected);
         if !self.companion_input {
@@ -966,13 +1013,16 @@ impl Controller {
             }
             let available = available(&self.preferences.destination, &devices.outputs);
             if self.feedback.is_some() {
-                if ui.add(quiet_button("Disable feedback")).clicked() {
+                if ui
+                    .add(quiet_button(crate::settings::loc("Disable feedback")))
+                    .clicked()
+                {
                     self.stop_feedback();
                 }
             } else if ui
                 .add_enabled(
                     available && self.input.is_some(),
-                    quiet_button("Enable feedback"),
+                    quiet_button(crate::settings::loc("Enable feedback")),
                 )
                 .clicked()
                 && let Some(port) = &self.preferences.destination
@@ -986,9 +1036,9 @@ impl Controller {
             }
         });
         if self.feedback.is_some() {
-            ui.label(secondary(
+            ui.label(secondary(crate::settings::loc(
                 "Feedback sends mapped MIDI values to the selected output.",
-            ));
+            )));
         }
         if self.input.is_some()
             && let Some(profile) = &self.profile.active
@@ -1005,15 +1055,17 @@ impl Controller {
                     .prefix("Ch ")
                     .range(1..=16),
             )
-            .on_hover_text("MIDI channel for the test packet");
+            .on_hover_text(crate::settings::loc("MIDI channel for the test packet"));
             if ui
                 .add_enabled(
                     self.pending.is_none()
                         && self.script_rack_pick(u64::MAX).is_none()
                         && available(&self.preferences.destination, &devices.outputs),
-                    quiet_button("Send test CC"),
+                    quiet_button(crate::settings::loc("Send test CC")),
                 )
-                .on_hover_text("Send MIDI controller 119 to the selected port")
+                .on_hover_text(crate::settings::loc(
+                    "Send MIDI controller 119 to the selected port",
+                ))
                 .clicked()
                 && let Some(id) = self.preferences.destination.as_ref().map(|port| port.id)
             {
@@ -1073,7 +1125,9 @@ impl Controller {
                     self.profile.choice.is_none() && self.profile.active.is_none(),
                     egui::Checkbox::new(&mut self.preferences.auto_mixer, "Auto-map gain and pan"),
                 )
-                .on_hover_text("MIDI channel 1 · CC 7 gain and CC 10 pan on the selected track")
+                .on_hover_text(crate::settings::loc(
+                    "MIDI channel 1 · CC 7 gain and CC 10 pan on the selected track",
+                ))
                 .changed()
             {
                 self.profile_configuration_changed();
@@ -1112,7 +1166,11 @@ impl Controller {
                         );
                     }
                     if self.song.learn {
-                        ui.selectable_value(&mut self.picker, LearnPicker::Master, "Master volume");
+                        ui.selectable_value(
+                            &mut self.picker,
+                            LearnPicker::Master,
+                            crate::settings::loc("Master volume"),
+                        );
                     }
                     ui.selectable_value(&mut self.picker, LearnPicker::Cue, Parameter::Cue.label());
                     ui.selectable_value(
@@ -1171,7 +1229,10 @@ impl Controller {
                 ui.label(secondary(label));
             }
             if self.pending.is_some() {
-                if ui.add(quiet_button("Cancel learning")).clicked() {
+                if ui
+                    .add(quiet_button(crate::settings::loc("Cancel learning")))
+                    .clicked()
+                {
                     self.pending = None;
                 }
                 ui.label(secondary(if self.song.learn && self.song.phone_connected {
@@ -1180,18 +1241,22 @@ impl Controller {
                     "Move a control or press a button."
                 }));
             } else if self.script_rack_pick(u64::MAX).is_some() {
-                if ui.add(quiet_button("Cancel learning")).clicked()
+                if ui
+                    .add(quiet_button(crate::settings::loc("Cancel learning")))
+                    .clicked()
                     && let Some(learn) = &mut self.script_learn
                 {
                     learn.pending = None;
                 }
-                ui.label(secondary("Move a control on the selected MIDI input."));
+                ui.label(secondary(crate::settings::loc(
+                    "Move a control on the selected MIDI input.",
+                )));
             } else if ui
                 .add_enabled(
                     (self.learn_input_available()
                         || (self.song.learn && self.song.phone_connected))
                         && target.is_some(),
-                    quiet_button("Learn"),
+                    quiet_button(crate::settings::loc("Learn")),
                 )
                 .clicked()
                 && let Some((target, _)) = target
@@ -1213,7 +1278,9 @@ impl Controller {
                 self.pending = None;
             }
             if self.learn_rack && !matches!(self.pending, Some(LearnTarget::Rack(_))) {
-                ui.label("Select a chain or pad mute or solo button.");
+                ui.label(crate::settings::loc(
+                    "Select a chain or pad mute or solo button.",
+                ));
             }
             for &rack_learn::Mapping {
                 track,
@@ -1229,9 +1296,10 @@ impl Controller {
                             "{} → {label}",
                             gamepad::source_label(mapping.source)
                         )));
-                        let invert = ui.checkbox(&mut mapping.invert, "Invert");
+                        let invert =
+                            ui.checkbox(&mut mapping.invert, crate::settings::loc("Invert"));
                         let remove = ui
-                            .add(quiet_button("Remove"))
+                            .add(quiet_button(crate::settings::loc("Remove")))
                             .on_hover_text(format!("Remove mapping to {label}"))
                             .clicked();
                         if remove || invert.changed() {
@@ -1274,9 +1342,12 @@ impl Controller {
                                             .speed(0.01)
                                             .prefix("Max "),
                                     );
-                                    ui.checkbox(&mut binding.range.invert, "Invert");
+                                    ui.checkbox(
+                                        &mut binding.range.invert,
+                                        crate::settings::loc("Invert"),
+                                    );
                                     if ui
-                                        .add(quiet_button("Remove"))
+                                        .add(quiet_button(crate::settings::loc("Remove")))
                                         .on_hover_text(format!("Remove mapping to {label}"))
                                         .clicked()
                                     {
@@ -1326,9 +1397,9 @@ impl Controller {
                         .range(0.0..=1.0)
                         .prefix("Max "),
                 );
-                let invert = ui.checkbox(&mut mapping.invert, "Invert");
+                let invert = ui.checkbox(&mut mapping.invert, crate::settings::loc("Invert"));
                 let remove = ui
-                    .add(quiet_button("Remove"))
+                    .add(quiet_button(crate::settings::loc("Remove")))
                     .on_hover_text(format!("Remove mapping to {label}"))
                     .clicked();
                 if remove || min.changed() || max.changed() || invert.changed() {
@@ -2732,7 +2803,7 @@ fn port(ui: &mut Ui, label: &str, selection: &mut Option<Port>, devices: &[MidiP
         .selected_text(name)
         .width(174.0)
         .show_ui(ui, |ui| {
-            ui.selectable_value(selection, None, "No port");
+            ui.selectable_value(selection, None, crate::settings::loc("No port"));
             for port in devices {
                 ui.selectable_value(selection, Some(Port::from(port)), &port.name);
             }
@@ -3253,10 +3324,12 @@ mod tests {
     fn check_recorded_controls(use_gamepad: bool) {
         use crate::{
             Action, Desktop, Workspace,
-            record::{RecordingAction, RecordingState},
+            record::{
+                RecordingAction, RecordingState,
+                stepped::{SteppedClock, host_time},
+            },
         };
         use ndms_io::gamepad::{AXES, STICK_AXES, Sample};
-        use std::time::{Duration, Instant};
 
         let temp = tempfile::tempdir().unwrap();
         let ctx = Context::default();
@@ -3318,15 +3391,13 @@ mod tests {
                 )
                 .unwrap();
         }
-        app.playback.connect_recording_test_clock(session);
+        let mut clock = SteppedClock::connect(&mut app);
         app.poll_midi_controller(&ctx);
         app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while app.recording.arrangement_parameter_position().is_none() {
+        clock.run_until(&mut app, "a recorded parameter position", |app| {
             app.recording_tick(&ctx);
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+            app.recording.arrangement_parameter_position().is_some()
+        });
         let journal = app.recording.active_take_journal().unwrap().to_owned();
         app.midi_monitor
             .controller
@@ -3358,7 +3429,7 @@ mod tests {
                         buttons: [false; 12],
                         axes,
                     }],
-                    midi_host_time() + frame,
+                    host_time() + frame,
                 );
                 let _ = ctx.run(Default::default(), |ctx| app.typing_input(ctx));
             }
@@ -3372,17 +3443,15 @@ mod tests {
                 .push_back([0xb2, 10, 127]);
             app.poll_midi_controller(&ctx);
         }
-        while app.recording.arrangement_parameter_position().unwrap().1 < 0.04 {
+        clock.run_until(&mut app, "beat 0.04", |app| {
             app.recording_tick(&ctx);
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+            app.recording.arrangement_parameter_position().unwrap().1 >= 0.04
+        });
         app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
-        while app.recording.capturing() {
+        clock.run_until(&mut app, "the finished take", |app| {
             app.recording_tick(&ctx);
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+            !app.recording.capturing()
+        });
         let session = &app.workspace.as_ref().unwrap().session;
         let recording = ndms_recording::recover(&journal).unwrap();
         let (candidate, _) = recording

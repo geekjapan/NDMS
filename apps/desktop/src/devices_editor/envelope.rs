@@ -714,8 +714,7 @@ fn draw(
         preview,
         scope,
         drag.map_or(pps, |drag| drag.pps),
-        active,
-        drag.map(|drag| drag.handle),
+        (active, drag.map(|drag| drag.handle)),
     );
     let fields = [0, 1, 2, 3].map(|slot| Field {
         label: ["Attack", "Decay", "Sustain", "Release"][slot],
@@ -778,8 +777,7 @@ fn paint(
     envelope: Envelope,
     scope: &[f32],
     pps: f64,
-    active: Option<usize>,
-    held: Option<Handle>,
+    (active, held): (Option<usize>, Option<Handle>),
 ) {
     if !ui.is_rect_visible(rect) {
         return;

@@ -439,14 +439,19 @@ impl RackDetails {
                 id,
                 false,
             );
-            let mut clicked = false;
+            let (mut clicked, mut rename) = (false, false);
             let mut header = state.show_header(ui, |ui| {
                 let title = chain.row(ui, index, level, edit);
                 clicked = title.clicked();
+                rename = crate::workspace_ui::pointer_double_click(&title);
                 title
             });
             if clicked {
                 header.toggle();
+            }
+            rename &= edit.mapping.is_none();
+            if rename {
+                header.set_open(true);
             }
             let (toggle, row, _) = header.body(|ui| {
                 if edit.mapping.is_some() {
@@ -465,6 +470,10 @@ impl RackDetails {
             });
             let title = row.inner.union(toggle).with_new_rect(row.response.rect);
             child_interaction::chain_row(ui, &title, self.controls.kind, chain, index, edit);
+            if rename {
+                // The row takes the keyboard focus above, so the name asks for it afterwards.
+                authoring::ask_rename(ui.ctx(), authoring::chain_row_id(edit.device(), index));
+            }
             edit.browser_drop(
                 ui,
                 title.rect,
@@ -674,7 +683,7 @@ fn child_actions(
                 index: count,
             });
         }
-        if ui.button("Remove device").clicked() {
+        if ui.button(crate::settings::loc("Remove device")).clicked() {
             edit.remove(
                 child.name.clone(),
                 RackEdit::RemoveChild { chain, kind, slot },

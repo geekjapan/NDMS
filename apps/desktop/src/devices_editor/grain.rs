@@ -2,6 +2,7 @@
 // Adapted from Nota's GrainInstrumentCard.cs and GrainWaveViz.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align, Layout, Ui};
@@ -277,7 +278,7 @@ fn root_key(ui: &mut Ui, fields: &mut Fields<'_>, root: u8, name: &str, in_rack:
 
 fn rail(ui: &mut Ui, fields: &mut Fields<'_>) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(theme::strong("Read", 12.0));
+        ui.label(theme::strong(loc("Read"), 12.0));
         fields.chips(ui, "scanmode", "", MODES);
     })
     .response
@@ -291,7 +292,7 @@ fn rail(ui: &mut Ui, fields: &mut Fields<'_>) {
         });
         fields.number(ui, "spray", "Spray", PERCENT);
     });
-    ui.label(theme::strong("Output", 12.0));
+    ui.label(theme::strong(loc("Output"), 12.0));
     row(ui, |ui| {
         fields.number(ui, "volume", "Volume", PERCENT);
         fields.number(ui, "drywet", "Dry/Wet", PERCENT);

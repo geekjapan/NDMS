@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Step-grid and resolution rules follow Nota's Pattern tab at ea4778c2.
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{
@@ -377,14 +378,16 @@ impl Pattern {
         }
         let Ok(mut meta) = target.session.pattern_rows(target.track.id) else {
             self.cancel();
-            ui.label(secondary("Pattern rows are unavailable for this track."));
+            ui.label(secondary(loc(
+                "Pattern rows are unavailable for this track.",
+            )));
             return;
         };
         let solo = soloed_pitch(&hits);
         let layout = Rows::new(target.track.id, &mut meta, pads, &hits, &mut self.seeds);
         if pads.is_some() && layout.all.is_empty() {
             self.cancel();
-            ui.label(secondary("Load a Drum Rack pad to add Pattern steps."));
+            ui.label(secondary(loc("Load a Drum Rack pad to add Pattern steps.")));
             return;
         }
         let last = target
@@ -489,8 +492,10 @@ impl Pattern {
             layout.header(ui, &hits, &mut self.last_scale, out);
             let can_clear = rows.iter().any(|row| hits.contains_key(&row.pitch));
             if ui
-                .add_enabled(can_clear, Button::new("Clear pattern"))
-                .on_hover_text("Clear notes on all visible rows, including off-grid notes")
+                .add_enabled(can_clear, Button::new(loc("Clear pattern")))
+                .on_hover_text(loc(
+                    "Clear notes on all visible rows, including off-grid notes",
+                ))
                 .clicked()
             {
                 out.extend(
@@ -500,7 +505,7 @@ impl Pattern {
                         .map(|hit| Command::DeleteNote { note: hit.id }),
                 );
             }
-            if ui.checkbox(&mut compact, "Compact").changed() {
+            if ui.checkbox(&mut compact, loc("Compact")).changed() {
                 ui.data_mut(|d| d.insert_persisted(height_id, compact));
             }
             let pitch = self
@@ -520,7 +525,7 @@ impl Pattern {
                 }
                 scroll_to_pitch = Some(pitch);
             }
-            ui.label(secondary("All rows"));
+            ui.label(secondary(loc("All rows")));
             let common = rows
                 .first()
                 .map(|row| self.rows[&row.pitch].1)
@@ -547,11 +552,14 @@ impl Pattern {
             let pages = ((length / page_beats - EPS).ceil() as usize).max(1);
             let mut page =
                 ((self.page_beat.unwrap_or(anchor) / page_beats + EPS) as usize).min(pages - 1);
-            if ui.add_enabled(page > 0, Button::new("Previous")).clicked() {
+            if ui
+                .add_enabled(page > 0, Button::new(loc("Previous")))
+                .clicked()
+            {
                 page -= 1;
             }
             if ui
-                .add_enabled(page + 1 < pages, Button::new("Next"))
+                .add_enabled(page + 1 < pages, Button::new(loc("Next")))
                 .clicked()
             {
                 page += 1;
@@ -604,7 +612,9 @@ impl Pattern {
 
         if rows.is_empty() {
             self.cancel();
-            ui.label(secondary("No visible rows. Add a row or turn off Scale."));
+            ui.label(secondary(loc(
+                "No visible rows. Add a row or turn off Scale.",
+            )));
             return;
         }
         let (ruler, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.), Sense::hover());

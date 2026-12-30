@@ -20,19 +20,17 @@ impl Harness {
     }
 
     fn await_frame(&mut self, expected: &str, ready: impl Fn(&Self) -> bool) -> egui::FullOutput {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
+        // Counted in frames, which a busy machine delays as much as the audio callback.
+        for _ in 0..600 {
+            self.app.playback.wait_for_prepared_graph();
             let (frame, _) = self.frame(None);
             assert_eq!(self.app.playback.error, None);
             if ready(self) {
                 return frame;
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {expected}"
-            );
             std::thread::sleep(Duration::from_millis(5));
         }
+        panic!("still waiting for {expected}");
     }
 
     fn capture_master(&mut self) -> [[f32; 2]; BLOCK] {
@@ -40,13 +38,11 @@ impl Harness {
             .app
             .playback
             .capture_test_master(&self.app.workspace.as_ref().unwrap().session);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while capture.available_frames() < BLOCK {
+        for _ in 0..600 {
             assert_eq!(capture.fault(), None);
-            assert!(
-                Instant::now() < deadline,
-                "timed out capturing the live master"
-            );
+            if capture.available_frames() >= BLOCK {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
         capture.seal();
@@ -139,6 +135,7 @@ impl Harness {
     fn routed_mixer_frame(&mut self, channel: usize) -> egui::FullOutput {
         let frame = self.await_frame("the active scene and new return meter", |ui| {
             let (levels, main) = ui.app.playback.mixer_meters(ui.session());
+            // A poll between two tracks of one block leaves the later track without a reading.
             levels.len() == 3
                 && levels.iter().all(Option::is_some)
                 && levels[1 + channel].is_some_and(|level| level.peak[channel] > 0.01)

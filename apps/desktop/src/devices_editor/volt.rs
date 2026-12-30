@@ -2,6 +2,7 @@
 // Volt editor behavior follows VoltInstrumentCard.cs at Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{self, Ui};
 use ndms_session::Command;
 
@@ -444,7 +445,7 @@ fn macro_slot(ui: &mut Ui, fields: &mut Fields<'_>, slot: usize) {
 
 fn rail(ui: &mut Ui, fields: &mut Fields<'_>) {
     ui.push_id("rail", |ui| {
-        if tabs(ui, &["Global", "Voice"]) == 0 {
+        if tabs(ui, &[loc("Global"), loc("Voice")]) == 0 {
             global(ui, fields);
         } else {
             voice(ui, fields);

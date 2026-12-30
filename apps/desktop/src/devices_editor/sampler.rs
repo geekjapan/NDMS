@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Sampler card behavior follows Nota at ea4778c2.
 
+use crate::settings::loc;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -341,7 +342,7 @@ fn sound(
                     if tab == 0 {
                         sample_page(ui, sample, program, fields, target, next);
                     } else if sample.pending.is_some() {
-                        ui.small("Analyzing…");
+                        ui.small(loc("Analyzing…"));
                     }
                 });
             }
@@ -726,8 +727,8 @@ fn explained(response: egui::Response, label: &str) -> egui::Response {
 }
 
 /// A button that tells on hover what it does.
-fn action(ui: &mut Ui, label: &str) -> bool {
-    explained(ui.button(label), label).clicked()
+fn action(ui: &mut Ui, label: &'static str) -> bool {
+    explained(ui.button(loc(label)), label).clicked()
 }
 
 fn choose(ui: &mut Ui, label: &str, selected: &mut usize, choices: &[&str]) -> bool {
@@ -852,7 +853,7 @@ fn sample_page(
             }
         }
         let trim = "Trim silence";
-        let button = ui.add_enabled(sample.trim.is_some(), egui::Button::new(trim));
+        let button = ui.add_enabled(sample.trim.is_some(), egui::Button::new(loc(trim)));
         if explained(button, trim).clicked()
             && let Some([a, b]) = sample.trim
         {

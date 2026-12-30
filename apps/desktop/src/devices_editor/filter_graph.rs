@@ -2,6 +2,7 @@
 // Filter graph behavior follows Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{
     self, Align2, Color32, FontId, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
 };
@@ -124,7 +125,7 @@ fn show_inner(
                 }
             });
         } else {
-            ui.label("Filter");
+            ui.label(loc("Filter"));
         }
         if target.is_none() {
             ui.data_mut(|data| data.insert_temp(selection, selected));

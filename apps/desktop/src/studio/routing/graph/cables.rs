@@ -5,9 +5,11 @@
 use eframe::egui::{
     self, Color32, Pos2, Rect, Response, Sense, Stroke, Ui, epaint::CubicBezierShape,
 };
-use ndms_session::ProjectSession;
+use ndms_session::{Command, ProjectSession};
 
-use super::model::{Graph, Port, Wire};
+use super::super::{move_send, send_automated, send_gain};
+use super::keys;
+use super::model::{Graph, Jack, NodeId, Port, Wire, returns};
 use super::{Language, Strip, StudioInput};
 use crate::settings::{Preferences, Shortcut};
 
@@ -139,7 +141,12 @@ impl Selection {
             } else {
                 response.surrender_focus();
             }
-        } else if !response.has_focus() {
+        } else if !response.has_focus()
+            && self
+                .selected
+                .is_none_or(|key| !egui::Popup::is_id_open(ui.ctx(), response.id.with(key)))
+        {
+            // The popup keeps its cable while one of its fields has the focus.
             self.selected = None;
         }
         let selected = find(self.selected);
@@ -161,6 +168,7 @@ impl Selection {
             selected,
             opened,
             delete: selected.is_some()
+                && response.has_focus()
                 && !clicked
                 && ui.is_enabled()
                 && keys.is_some_and(|keys| {
@@ -183,7 +191,12 @@ impl<'a> Shown<'a> {
             .open_memory(self.opened.then_some(egui::SetOpenCommand::Bool(true)))
             .at_pointer_fixed()
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| inspect(ui, wire));
+            .show(|ui| {
+                if self.opened {
+                    crate::devices_editor::sidechain::forget_draft(ui);
+                }
+                inspect(ui, wire);
+            });
     }
 
     pub(super) fn selected(&self) -> Option<&'a Wire> {
@@ -213,18 +226,93 @@ pub(super) fn inspect(
 ) {
     ui.strong(title(graph, wire));
     let Some(command) = graph.command(session, strips, wire.from, wire.to, false) else {
-        ui.label(match language {
-            Language::English => "The device order fixes this connection.",
-            Language::Japanese => "この接続はデバイスの並び順で決まります。",
-        });
+        ui.label(language.text("The device order fixes this connection."));
         return;
     };
-    let disconnect = match language {
-        Language::English => "Disconnect",
-        Language::Japanese => "切断",
-    };
-    if ui.button(disconnect).clicked() {
+    match (wire.to.1, wire.to.0) {
+        (Jack::Audio, NodeId::Input(to)) if wire.from.1 == Jack::Send => {
+            if let Some(from) = strips
+                .iter()
+                .find(|strip| NodeId::Output(strip.id) == wire.from.0)
+            {
+                send(ui, from, to, strips, language, input);
+            }
+        }
+        (Jack::Sidechain | Jack::MidiKey, id) => {
+            let node = graph.nodes.iter().find(|node| node.id == id);
+            if let Some(key) = node.and_then(|node| keys::Key::find(graph, session, node)) {
+                input.commands.extend(key.inspect(ui, session, language));
+            }
+        }
+        _ => (),
+    }
+    if ui.button(language.text("Disconnect")).clicked() {
         input.commands.push(command);
         ui.close();
+    }
+}
+
+/// The return and the level of a send, after Nota ModularView.GlobalRouting.cs 203-268.
+fn send(
+    ui: &mut Ui,
+    from: &Strip<'_>,
+    to: ndms_session::TrackId,
+    strips: &[Strip<'_>],
+    language: Language,
+    input: &mut StudioInput,
+) {
+    let mut buses: Vec<_> = returns(strips)
+        .filter(|(id, _)| *id != from.id)
+        .filter_map(|(id, bus)| Some((strips.iter().find(|strip| strip.id == id)?, bus)))
+        .collect();
+    buses.sort_by_key(|(_, bus)| *bus);
+    let name = |strip: &Strip<'_>, bus: u8| format!("{} · {}", (b'A' + bus) as char, strip.name);
+    let Some(&(target, bus)) = buses.iter().find(|(strip, _)| strip.id == to) else {
+        return;
+    };
+    let gain = send_gain(from, bus.into());
+    let caption = ui.label(language.text("Destination"));
+    if send_automated(from, bus.into()) {
+        // The lane belongs to this return and would stay behind.
+        ui.label(format!(
+            "{} · {}",
+            name(target, bus),
+            language.text("Automated")
+        ));
+    } else {
+        let current = name(target, bus);
+        crate::theme::menu::choices(ui, "send-destination", &current, 185.0, |ui| {
+            for &(strip, other) in &buses {
+                let taken = other != bus
+                    && (send_gain(from, other.into()) != 0.0 || send_automated(from, other.into()));
+                let choice = ui
+                    .add_enabled(
+                        !taken,
+                        egui::Button::selectable(other == bus, name(strip, other)),
+                    )
+                    .on_disabled_hover_text(
+                        language.text("The track already sends to this return."),
+                    );
+                if choice.clicked() && other != bus {
+                    let pre = from.data["sendPre"][usize::from(bus)]
+                        .as_bool()
+                        .unwrap_or(false);
+                    input
+                        .commands
+                        .extend(move_send(from.id, bus, other, gain, pre));
+                    ui.close();
+                }
+            }
+        })
+        .labelled_by(caption.id);
+    }
+    let level = language.text("Send level %");
+    ui.label(level);
+    if let Some(level) = crate::mixer::number(ui, gain * 100.0, 0.0..=100.0, 1.0, 0, level) {
+        input.commands.push(Command::SetSend {
+            track: from.id,
+            bus,
+            value: level.clamp(0.0, 100.0) / 100.0,
+        });
     }
 }

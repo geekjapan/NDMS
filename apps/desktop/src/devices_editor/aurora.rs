@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 // Aurora card and table interaction follow Nota at ea4778c2.
 
+use crate::settings::loc;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
@@ -309,7 +310,7 @@ impl Editor {
         let text = if self.dropping[osc] {
             format!("Drop to load into Osc {}", osc + 1)
         } else if self.importing(controls.card.id, osc) {
-            "Importing…".into()
+            loc("Importing…").into()
         } else if preview.frames == 0 && !preview.name.is_empty() {
             format!("Missing table · {}", preview.name)
         } else {
@@ -357,7 +358,7 @@ impl Editor {
                         }
                         ui.close();
                     }
-                    if ui.button("Remove imported table").clicked() {
+                    if ui.button(loc("Remove imported table")).clicked() {
                         controls
                             .commands
                             .push(table_command(device, osc, TableEdit::Clear));
@@ -366,7 +367,10 @@ impl Editor {
                 }
                 ui.separator();
                 import = ui
-                    .add_enabled(!self.importing(device, osc), egui::Button::new("Import…"))
+                    .add_enabled(
+                        !self.importing(device, osc),
+                        egui::Button::new(loc("Import…")),
+                    )
                     .clicked();
                 if import {
                     ui.close();

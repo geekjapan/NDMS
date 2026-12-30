@@ -9,8 +9,10 @@ use ndms_racks::{
 use ndms_session::CvDevice;
 use serde_json::Value;
 
+use crate::song::array;
+
 use super::{
-    DeviceId, DeviceKind, Graph, Jack, Node, NodeId, ProjectSession, TrackId, device_name,
+    DeviceId, DeviceKind, Graph, Jack, Node, NodeId, Port, ProjectSession, TrackId, device_name,
     registered_slug,
 };
 
@@ -389,6 +391,14 @@ impl Row {
             };
             graph.cv_devices.insert(id, device);
         }
+        if stage == DeviceKind::Audio {
+            graph.rack_effects.insert(id, child.kind);
+            if child.plugin_id.is_empty() {
+                let key = super::builtin_key_input(child.kind, |i| child.params.get(i).copied());
+                let node = graph.nodes.last_mut().expect("the child just added");
+                node.inputs.extend(key);
+            }
+        }
         if child.bypassed {
             graph.rack_details.insert(id, "Bypass".into());
         }
@@ -434,6 +444,106 @@ impl Row {
     }
 }
 
+/// What a detector listens to. The part is -1 for the whole track and -2 for a part that is gone.
+pub(super) struct KeySource {
+    pub(super) track: Option<TrackId>,
+    pub(super) part: i64,
+    pub(super) pre: bool,
+}
+
+fn is_key(jack: Jack) -> bool {
+    matches!(jack, Jack::Sidechain | Jack::MidiKey)
+}
+
+/// Draws the cable of a key. A source that is gone keeps a node, so that the cable can still be
+/// changed and removed. Follows Nota ModularGlobalGraph.cs 395-428 and 550-554.
+pub(super) fn link_key(
+    graph: &mut Graph,
+    session: &ProjectSession,
+    to: Port,
+    source: &KeySource,
+    position: impl Fn(&[Node], NodeId) -> Option<usize>,
+    editable: bool,
+) {
+    let notes = to.1 == Jack::MidiKey;
+    let from = source.track.and_then(|track| {
+        if notes {
+            graph.midi_outputs.get(&track).copied()
+        } else if source.part == -2 {
+            None
+        } else {
+            let part = usize::try_from(source.part).ok();
+            Some(key_source(session, track, part, source.pre, |id| {
+                position(&graph.nodes, *id).is_some()
+            }))
+        }
+    });
+    let output = if notes { Jack::Midi } else { Jack::Sidechain };
+    let from = from.unwrap_or_else(|| {
+        let detector = position(&graph.nodes, to.0).map(|index| graph.nodes[index].key.as_str());
+        let id = match to.0 {
+            NodeId::Rack(host, drum, part) => NodeId::MissingKey(host, Some((drum, part))),
+            NodeId::MasterDevice(slot) => NodeId::MissingKey(RackHost::Master(slot), None),
+            NodeId::Device(id) => NodeId::MissingKey(RackHost::Device(id), None),
+            id => unreachable!("{id:?} has no key"),
+        };
+        let node = Node {
+            id,
+            key: format!("missing-key/{}", detector.unwrap_or_default()),
+            title: "Missing source".into(),
+            row: graph
+                .nodes
+                .iter()
+                .map(|node| node.row + 1)
+                .max()
+                .unwrap_or(0),
+            column: 0,
+            owner: None,
+            scope: None,
+            inputs: vec![],
+            outputs: vec![output],
+        };
+        graph.nodes.push(node);
+        id
+    });
+    if let Some(index) = position(&graph.nodes, from) {
+        let outputs = &mut graph.nodes[index].outputs;
+        if !outputs.contains(&output) {
+            outputs.push(output);
+        }
+    }
+    graph.link((from, output), to, editable);
+}
+
+/// The node a key leaves: the track's output, or the listened part before or after its effects.
+/// Follows Nota ModularGlobalGraph.cs 417-425.
+pub(super) fn key_source(
+    session: &ProjectSession,
+    source: TrackId,
+    part: Option<usize>,
+    tap_pre: bool,
+    shown: impl Fn(&NodeId) -> bool,
+) -> NodeId {
+    let output = NodeId::Output(source);
+    let Some(part) = part else { return output };
+    let Some(id) = session.device_id(source, DeviceKind::Instrument, 0) else {
+        return output;
+    };
+    let host = RackHost::Device(id);
+    let part = if tap_pre {
+        [
+            NodeId::Rack(host, Some(part), RackPart::Output),
+            NodeId::Rack(host, None, RackPart::Instrument(part)),
+        ]
+    } else {
+        [NodeId::Rack(host, None, RackPart::End(part)); 2]
+    };
+    part.into_iter()
+        .chain([NodeId::Device(id)])
+        .find(shown)
+        .unwrap_or(output)
+}
+
 pub(super) fn detectors(
     graph: &mut Graph,
     session: &ProjectSession,
@@ -450,8 +560,8 @@ pub(super) fn detectors(
         let Ok(routes) = ndms_racks::links::nested_sidechains(bus) else {
             continue;
         };
-        for route in routes {
-            let Some(source) = route.source.and_then(|i| session.track_id(i)) else {
+        for (route, row) in routes.into_iter().zip(array(&bus["nestedSidechains"])) {
+            let Some(source) = route.source else {
                 continue;
             };
             let (stage, slot, drum) = match route.host {
@@ -489,33 +599,20 @@ pub(super) fn detectors(
             let Some(&target) = nodes.get(&to) else {
                 continue;
             };
-            let mut from = NodeId::Output(source);
-            if let Some(part) = route.part {
-                let Some(id) = session.device_id(source, DeviceKind::Instrument, 0) else {
-                    continue;
-                };
-                let host = RackHost::Device(id);
-                let nested = NodeId::Rack(host, Some(part), RackPart::Output);
-                from = if !route.tap_pre {
-                    NodeId::Rack(host, None, RackPart::End(part))
-                } else if nodes.contains_key(&nested) {
-                    nested
-                } else {
-                    NodeId::Rack(host, None, RackPart::Instrument(part))
-                };
-                let Some(&position) = nodes.get(&from) else {
-                    continue;
-                };
-                let outputs = &mut graph.nodes[position].outputs;
-                if !outputs.contains(&Jack::Sidechain) {
-                    outputs.push(Jack::Sidechain);
-                }
-            }
+            let source = KeySource {
+                track: session.track_id(source),
+                part: row["part"].as_i64().unwrap_or(-1),
+                pre: route.tap_pre,
+            };
             let inputs = &mut graph.nodes[target].inputs;
-            if !inputs.contains(&Jack::Sidechain) {
+            if !inputs.iter().any(|jack| is_key(*jack)) {
                 inputs.push(Jack::Sidechain);
             }
-            graph.link((from, Jack::Sidechain), (to, Jack::Sidechain), false);
+            let key = inputs.iter().copied().find(|jack| is_key(*jack));
+            let position = |_: &[Node], id| nodes.get(&id).copied();
+            let editable = matches!(child, RackPart::Audio(..));
+            let to = (to, key.unwrap_or(Jack::Sidechain));
+            link_key(graph, session, to, &source, position, editable);
         }
     }
 }

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Vector and React behavior follows Nota at ea4778c2.
 
+use crate::settings::loc;
 use std::time::Duration;
 
 use eframe::egui::{ComboBox, Ui};
@@ -84,7 +85,6 @@ pub(super) fn show(
     let Some(mut fields) = Fields::new(card, chain, params, commands) else {
         return;
     };
-
     // FluxInstrumentCard.cs:183-199,327-333
     let assigned = card.value["sidechainSource"].as_u64().is_some();
     let target = (fields.value("target") * 3.0).round() as usize;
@@ -113,7 +113,7 @@ pub(super) fn show(
         }));
     });
 
-    ui.strong("Macros");
+    ui.strong(loc("Macros"));
     fields::row(ui, |ui| {
         fields.number(ui, "age", "Age", AGE);
         fields.number(ui, "motion", "Motion", PERCENT);

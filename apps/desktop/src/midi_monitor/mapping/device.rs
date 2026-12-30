@@ -19,7 +19,7 @@ use super::{TrackLocation, tracks};
 use crate::devices_editor::{
     device_name, learnable_effect_parameters, learnable_parameters, stage_values,
 };
-use crate::midi_monitor::hosted;
+use crate::midi_monitor::{hosted, profiles::Target as Control};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::midi_monitor) struct Target {
@@ -49,8 +49,8 @@ enum ChildPath {
     Custom(custom::Path),
     Rack(rack::Path),
     Gain(rack::Gain),
-    /// The rack's own macro at the target's index.
-    Macro,
+    /// The macro knobs of a rack, by their index.
+    Macros,
     Rhythm(rhythm::Path),
     /// A plug-in inside this rack. The target's ID is that of the plug-in.
     Plugin(DeviceId),
@@ -63,7 +63,7 @@ impl ChildPath {
             Self::Plugin(_) => "Rack · Plug-in".into(),
             Self::Rack(path) => format!("Rack · {}", path.label()),
             Self::Gain(path) => path.label(),
-            Self::Macro => "Rack".into(),
+            Self::Macros => "Rack".into(),
             Self::Rhythm(path) => path.label(),
         }
     }
@@ -78,10 +78,7 @@ impl ChildPath {
             Self::Custom(path) => path.read(session, track, id),
             Self::Rack(path) => path.read(session, id),
             Self::Gain(path) => path.read(session, id).map(|parameter| vec![parameter]),
-            Self::Macro => {
-                let rack = session.rack_state(id).ok()?;
-                Some(rack::macros(id, &rack).collect())
-            }
+            Self::Macros => Some(rack::macros(&session.rack_state(id).ok()?, id)),
             Self::Rhythm(path) => path.read(session, track, id),
             Self::Plugin(_) => None,
         }
@@ -93,7 +90,7 @@ impl Target {
         let inner = match self.child {
             Some(ChildPath::Rack(path)) => Some(path.song(self.stage, self.index)?),
             Some(ChildPath::Gain(path)) => Some(path.song()),
-            Some(ChildPath::Macro) => Some(ChildMidiTarget::Macro { index: self.index }),
+            Some(ChildPath::Macros) => Some(ChildMidiTarget::Macro { index: self.index }),
             Some(ChildPath::Rhythm(path)) => Some(path.song(self.index)),
             Some(ChildPath::Custom(path)) => match path.song(self.index) {
                 Some(target) => {
@@ -288,7 +285,7 @@ impl Target {
             ChildMidiTarget::ChainGain { chain } => {
                 (ChildPath::Gain(rack::Gain::at(rack?, Some(chain))?), 0)
             }
-            ChildMidiTarget::Macro { index } => rack.map(|_| (ChildPath::Macro, index))?,
+            ChildMidiTarget::Macro { index } => rack.map(|_| (ChildPath::Macros, index))?,
             ChildMidiTarget::Effect {
                 outer,
                 chain,
@@ -396,6 +393,38 @@ impl Target {
 
     pub fn card_parameter(self) -> Option<(DeviceId, usize)> {
         self.on_card().then_some((self.id, self.index))
+    }
+
+    /// A parameter that a card draws for a device outside any rack.
+    pub fn for_control(session: &ProjectSession, id: DeviceId, index: usize) -> Option<Self> {
+        let target = Self::from_song(session, id, index, None, None)?;
+        target.parameter(session)?;
+        Some(target)
+    }
+
+    /// A macro knob of a rack outside any rack. MacroPanel.cs 168.
+    pub fn for_macro(session: &ProjectSession, rack: DeviceId, index: usize) -> Option<Self> {
+        let target = Self {
+            child: Some(ChildPath::Macros),
+            ..Self::from_song(session, rack, index, None, None)?
+        };
+        target.parameter(session)?;
+        Some(target)
+    }
+
+    pub fn control(self, session: &ProjectSession) -> Option<Control> {
+        match self.child {
+            None if self.is_hosted() => self.hosted(session).map(Control::Hosted),
+            None => Some(Control::Device {
+                id: self.id,
+                index: self.index,
+            }),
+            Some(ChildPath::Macros) => Some(Control::Macro {
+                rack: self.id,
+                index: self.index,
+            }),
+            Some(_) => None,
+        }
     }
 
     pub fn for_hosted(session: &ProjectSession, address: hosted::Address) -> Option<Self> {
@@ -509,7 +538,7 @@ impl Target {
             ChildPath::Custom(path) => path.command(self.id, self.index, value)?,
             ChildPath::Rack(path) => path.command(self.id, self.index, value),
             ChildPath::Gain(path) => path.command(self.id, value),
-            ChildPath::Macro => ndms_session::Command::EditRack {
+            ChildPath::Macros => ndms_session::Command::EditRack {
                 rack: self.id,
                 edit: ndms_session::RackEdit::SetMacro {
                     index: self.index,
@@ -691,7 +720,7 @@ impl Location {
         self.child
             .map(ChildPath::Rack)
             .or_else(|| self.rack_gain.map(ChildPath::Gain))
-            .or_else(|| self.rack_macro.then_some(ChildPath::Macro))
+            .or_else(|| self.rack_macro.then_some(ChildPath::Macros))
             .or_else(|| self.rhythm_fx.map(ChildPath::Rhythm))
             .or_else(|| self.custom.map(ChildPath::Custom))
     }
@@ -722,7 +751,7 @@ impl Location {
                 Some(ChildPath::Gain(path)) => Some(path),
                 _ => None,
             },
-            rack_macro: target.child == Some(ChildPath::Macro),
+            rack_macro: target.child == Some(ChildPath::Macros),
             custom: match target.child {
                 Some(ChildPath::Custom(path)) => Some(path),
                 _ => None,

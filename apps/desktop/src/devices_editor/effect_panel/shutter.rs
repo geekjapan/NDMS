@@ -323,7 +323,7 @@ impl Controls {
 
     fn key(&self, ui: &mut Ui, panel: &mut Panel<'_>) {
         let Some(track) = self.track else { return };
-        let label = ui.label("Sidechain source");
+        let label = ui.label(crate::settings::loc("Sidechain source"));
         let device = panel.card.id;
         if let Some(edit) = super::super::sidechain::effect(
             ui,
@@ -580,18 +580,21 @@ fn pattern_controls(
         if let Some(pick) = controls.choice(ui, panel, LEVELS, "Levels", &["4", "8", "16"]) {
             write = Some((base.to_vec(), [4.0, 8.0, 16.0][pick]));
         }
-        if ui.button("Copy").clicked() {
+        if ui.button(crate::settings::loc("Copy")).clicked() {
             ui.data_mut(|d| d.insert_temp(clipboard_id, base.to_vec()));
         }
         let clipboard = ui.data(|d| d.get_temp::<Vec<f32>>(clipboard_id));
         if ui
-            .add_enabled(clipboard.is_some(), egui::Button::new("Paste"))
+            .add_enabled(
+                clipboard.is_some(),
+                egui::Button::new(crate::settings::loc("Paste")),
+            )
             .clicked()
             && let Some(clipboard) = clipboard
         {
             write = Some((resample(&clipboard, count), levels));
         }
-        if ui.button("Clear").clicked() {
+        if ui.button(crate::settings::loc("Clear")).clicked() {
             write = Some((vec![0.0; count], levels));
         }
     });

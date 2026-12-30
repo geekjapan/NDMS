@@ -2,6 +2,7 @@
 // Readouts follow NotaNum.cs and the instrument cards at Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{self, ComboBox, Label, Response, Sense, Shape, Slider, Stroke, Ui, vec2};
 use ndms_session::{Command, Stamp};
 
@@ -606,7 +607,7 @@ impl<'a> Fields<'a> {
         ui.spacing_mut().slider_width = 54.;
         let slider = Slider::new(&mut value, 0.0..=1.0);
         let wheel = ui.add(slider.vertical().show_value(false));
-        let title = ui.label(theme::secondary("Mod wheel"));
+        let title = ui.label(theme::secondary(loc("Mod wheel")));
         let wheel = wheel.labelled_by(title.id).on_hover_text(modulates);
         self.control(ui, &wheel, "modwheel");
         let focused = ui.input(|input| input.focused && !input.key_pressed(egui::Key::Escape));

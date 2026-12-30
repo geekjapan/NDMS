@@ -10,7 +10,7 @@ use std::sync::{
 };
 
 use eframe::egui::Context;
-use ndms_engine::{Renderer, StreamingPolicy};
+use ndms_engine::{LiveSources, Renderer, StreamingPolicy, WarpStore};
 use ndms_instruments::{MosaicAddress, MosaicLoader, MosaicProgress};
 use ndms_media::{Audio, WavReader};
 use ndms_plugins::PluginId;
@@ -717,7 +717,10 @@ impl Assets {
                         Vec::new(),
                         &Default::default(),
                         policy,
-                        Some(&mosaic),
+                        LiveSources {
+                            mosaic: Some(&mosaic),
+                            warps: Some(&WarpStore::unheard()),
+                        },
                     );
                     renderer.map_err(|error| error.to_string())
                 })

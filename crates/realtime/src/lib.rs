@@ -18,6 +18,7 @@ pub use live_midi::{LiveMidiStats, LiveMidiSubmitError};
 
 use std::any::Any;
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
@@ -786,7 +787,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             count_in: count_in_control,
             click: click_control,
             device_action_request: None,
-            recording_boundary: None,
+            recording_boundaries: VecDeque::with_capacity(MAX_RECORDING_SLOTS),
             live: live_control,
             midi_preview: preview_control,
             mix,
@@ -840,7 +841,8 @@ pub struct Control {
     count_in: count_in::Control,
     click: click::Control,
     device_action_request: Option<SessionRequestId>,
-    recording_boundary: Option<(SessionRequestId, Option<SessionOutcome>)>,
+    /// The latest recording launches. Lanes that join a take can wait at the same time.
+    recording_boundaries: VecDeque<(SessionRequestId, Option<SessionOutcome>)>,
     live: live_midi::LiveControl,
     midi_preview: midi_preview::Control,
     mix: mix::Writer,
@@ -1266,8 +1268,9 @@ impl Control {
         self.bus.has_active_capture()
             || self.session.has_active_pass()
             || self
-                .recording_boundary
-                .is_some_and(|(_, outcome)| outcome.is_none())
+                .recording_boundaries
+                .iter()
+                .any(|(_, outcome)| outcome.is_none())
     }
 
     fn check_current_graph(&self, stamp: GraphStamp) -> Result<(), PublishError> {
@@ -1678,32 +1681,37 @@ impl Control {
         self.submit_session(stamp, SessionCommand::QueueSlotImmediate { track, scene })
     }
 
-    /// Queue the empty recording slot at the reserved frame, or at the next callback
-    /// when launching is unquantized. The callback rejects a missed reservation.
+    /// Queue the empty recording slot at the next launch quantum, or at the next callback.
+    /// The callback picks the frame and reports it in the outcome. The frame counts on
+    /// through song loops, like `position + looped_frames`.
     pub fn queue_recording_boundary(
         &mut self,
         stamp: GraphStamp,
         track: usize,
         scene: usize,
-        frame: Option<u64>,
+        quantized: bool,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.queue_recording_boundaries(stamp, &[(track, scene)], frame)
+        self.queue_recording_boundaries(stamp, &[(track, scene)], quantized)
     }
 
     pub fn queue_recording_boundaries(
         &mut self,
         stamp: GraphStamp,
         slots: &[(usize, usize)],
-        frame: Option<u64>,
+        quantized: bool,
     ) -> Result<SessionRequestId, SessionSubmitError> {
         let id = self.submit_session(
             stamp,
             SessionCommand::QueueRecordingBoundary {
                 slots: session::RecordingSlots::new(slots)?,
-                frame,
+                quantized,
             },
         )?;
-        self.recording_boundary = Some((id, None));
+        if self.recording_boundaries.len() == MAX_RECORDING_SLOTS {
+            // The request queue is shorter, so the oldest entry has its outcome.
+            self.recording_boundaries.pop_front();
+        }
+        self.recording_boundaries.push_back((id, None));
         Ok(id)
     }
 
@@ -1722,8 +1730,11 @@ impl Control {
     }
 
     pub fn recording_boundary_outcome(&self, id: SessionRequestId) -> Option<SessionOutcome> {
-        let (request, outcome) = self.recording_boundary?;
-        (id == request).then_some(outcome).flatten()
+        let (_, outcome) = self
+            .recording_boundaries
+            .iter()
+            .find(|(request, _)| *request == id)?;
+        *outcome
     }
 
     pub fn cancel_scene(
@@ -1954,6 +1965,19 @@ impl Control {
         self.submit_session(stamp, SessionCommand::ReadSlot(track))
     }
 
+    /// Read a slot for display. When the callback is late, frames of the interface would fill the
+    /// queue, so half of it stays free for the musician's requests.
+    pub fn observe_slot(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        if self.session.half_full() {
+            return Err(SessionSubmitError::Full);
+        }
+        self.read_slot(stamp, track)
+    }
+
     /// Run one built-in action at the next graph boundary. Poll its Session receipt for the result.
     pub fn submit_device_action(
         &mut self,
@@ -2011,8 +2035,10 @@ impl Control {
         if self.device_action_request == Some(receipt.id) {
             self.device_action_request = None;
         }
-        if let Some((id, outcome)) = &mut self.recording_boundary
-            && *id == receipt.id
+        if let Some((_, outcome)) = self
+            .recording_boundaries
+            .iter_mut()
+            .find(|(id, _)| *id == receipt.id)
         {
             *outcome = Some(receipt.outcome);
         }
