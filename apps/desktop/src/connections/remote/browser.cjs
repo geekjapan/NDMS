@@ -249,28 +249,10 @@ async function exercise(browser) {
   await step('grant');
   await page.locator('[aria-label="Next track"]:enabled').waitFor();
 
-  await step('suspend');
-  const nav = ws.waitForEvent('framesent', {
-    predicate: ({ payload }) => JSON.parse(payload).t === 'nav', timeout: 5000,
-  });
-  await next.click();
-  await nav;
-  // Wait for a reply to a ping sent after the attempted navigation.
-  let ping;
-  ws.on('framesent', ({ payload }) => {
-    const frame = JSON.parse(payload);
-    if (frame.t === 'ping') ping = frame.c;
-  });
-  await ws.waitForEvent('framereceived', {
-    predicate: ({ payload }) => {
-      const frame = JSON.parse(payload);
-      return frame.t === 'pong' && frame.c === ping;
-    },
-    timeout: 5000,
-  });
-  await step('resume');
+  await step('take');
   await next.click();
   await focus(/Synthetic B/);
+  await step('moved');
   assert.ok(await next.isDisabled());
   await button('Next device').click();
   await focus(/Synthetic B.*Auto Filter.*1 \/ /);

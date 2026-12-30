@@ -10,10 +10,13 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
-use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost, validate_tool_patch};
+use ndms_scripts::{Cancellation, Fingerprint, ScriptHost, validate_tool_patch};
 use ndms_session::{
     Command, DeviceId, DeviceKind, ProjectSession, RackEdit, RackMappingTarget, TrackId,
 };
@@ -262,17 +265,17 @@ fn rejects_invalid_macro_edits_even_if_the_script_catches_the_error() {
             json!({"trackId":track,"deviceIndex":0,"index":0}),
         ),
     ] {
-        let run = host
-            .prepare(
-                &session,
-                source,
-                json!({"trackId":track,"operation":operation,"args":args}),
-            )
-            .unwrap();
-        assert!(
-            matches!(host.execute(run, &cancel), Err(ScriptError::Rejected(_))),
-            "{operation}: {args}"
-        );
+        refused(source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host
+                .prepare(
+                    &session,
+                    source,
+                    json!({"trackId":track,"operation":operation,"args":args}),
+                )
+                .unwrap();
+            host.execute(run, &cancel)
+        });
     }
     assert!(!session.can_undo());
 }
@@ -333,13 +336,13 @@ fn nonfinite_optional_values_cannot_become_omitted_arguments() {
     for number in ["NaN", "Infinity"] {
         let source = template.replace("NaN", number);
         let host = host(&source);
-        let run = host
-            .prepare(&session, &source, json!({"trackId":track}))
-            .unwrap();
-        assert!(matches!(
-            host.execute(run, &Cancellation::default()),
-            Err(ScriptError::Rejected(_))
-        ));
+        refused(&source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host
+                .prepare(&session, source, json!({"trackId":track}))
+                .unwrap();
+            host.execute(run, &Cancellation::default())
+        });
         assert!(!session.can_undo());
     }
 }

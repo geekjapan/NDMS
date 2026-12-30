@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Sample and model wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::{collections::BTreeMap, io, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    sync::Arc,
+};
 
 use ndms_analysis::{
     Cancellation, Candidate, Job, Model, ONNX_ENABLED, RuntimePin, rank_similar, runtime_pin,
@@ -106,6 +110,28 @@ impl ApprovedSampleCatalog {
             .and_then(|reference| reference.strip_prefix(SAMPLE_PREFIX))
             .and_then(|id| self.samples.get(id))
             .ok_or_else(|| "Unknown approved sample reference".into())
+    }
+
+    pub(crate) fn has_folders(&self) -> bool {
+        self.folders.is_some()
+    }
+
+    /// Resolve a client's reference, or the path of a file in a shared folder, to the reference
+    /// and the name of a sample whose file did not change since it was indexed.
+    pub(crate) fn folder_sample(&self, path: &str) -> Option<(String, String)> {
+        self.folders.as_ref()?.sample(path, true)
+    }
+
+    /// The shared name of a sample that was loaded earlier.
+    pub(crate) fn folder_sample_name(&self, reference: &str) -> Option<String> {
+        Some(self.folders.as_ref()?.sample(reference, false)?.1)
+    }
+
+    pub(crate) fn folder_members(&self, path: &str) -> Result<Vec<String>, String> {
+        self.folders
+            .as_ref()
+            .ok_or("No sample folder is shared")?
+            .folder(path)
     }
 
     /// Query this in-memory catalog without starting an MCP server or resolving a file path.
@@ -214,14 +240,6 @@ fn sample_value(sample: &ApprovedSample) -> Value {
         "key":sample.key,"durationSec":duration,"bpmSource":bpm_source})
 }
 
-fn bound(args: &Value, key: &str) -> Result<f64, String> {
-    let value = args[key].as_f64().unwrap_or(0.0);
-    (0.0..=1000.0)
-        .contains(&value)
-        .then_some(value)
-        .ok_or_else(|| format!("Invalid {key}"))
-}
-
 fn limit(args: &Value, key: &str, default: usize, max: usize) -> Result<usize, String> {
     if args[key].is_null() {
         return Ok(default);
@@ -255,11 +273,10 @@ impl Filter {
             "one-shot" | "oneshot" | "one-shots" | "hit" => Some(SampleKind::OneShot),
             _ => return Err("kind must be loop or one-shot".into()),
         };
-        let min = bound(args, "bpmMin")?;
-        let max = bound(args, "bpmMax")?;
-        if max > 0.0 && min > max {
-            return Err("bpmMin must not exceed bpmMax".into());
-        }
+        // A bound of 0 or less is no bound, and a reversed range matches nothing
+        // (SampleFilter.cs:14-30).
+        let bound = |key: &str| args[key].as_f64().unwrap_or(0.0).max(0.0);
+        let (min, max) = (bound("bpmMin"), bound("bpmMax"));
         let key = args["key"]
             .as_str()
             .filter(|key| !key.trim().is_empty())
@@ -316,6 +333,7 @@ pub struct ApprovedModelInventory {
     pub runtime: AssetStatus,
     pub basic_pitch: AssetStatus,
     pub ht_demucs: AssetStatus,
+    pub manual_search: AssetStatus,
 }
 
 #[derive(Clone, Default)]
@@ -332,6 +350,8 @@ pub(crate) struct LocalCatalogs {
     pub meters: Option<Arc<crate::MeterView>>,
     pub audio_inputs: Option<Arc<crate::AudioInputView>>,
     pub midi_routes: Option<Arc<crate::MidiRouteView>>,
+    /// Events that the shared outputs lost, by External MIDI track.
+    pub midi_dropped: Arc<BTreeMap<ndms_session::TrackId, u64>>,
     pub diagnostics: Option<crate::EngineDiagnosticsView>,
     pub monitor_control: bool,
 }
@@ -363,7 +383,7 @@ impl LocalCatalogs {
             let runtime = runtime_pin().ok_or("No local model runtime on this platform")?;
             return Ok(json!([
                 model_row(
-                    Model::HtDemucs,
+                    Model::HtDemucs.pin().bytes,
                     "htdemucs",
                     "HTDemucs",
                     "Separate stems",
@@ -372,11 +392,20 @@ impl LocalCatalogs {
                     runtime
                 ),
                 model_row(
-                    Model::BasicPitch,
+                    Model::BasicPitch.pin().bytes,
                     "basic-pitch",
                     "Basic Pitch",
                     "Convert audio to MIDI",
                     inventory.basic_pitch,
+                    inventory.runtime,
+                    runtime
+                ),
+                model_row(
+                    MANUAL_SEARCH_BYTES,
+                    "multilingual-e5-small",
+                    "multilingual-e5-small",
+                    "Manual search",
+                    inventory.manual_search,
                     inventory.runtime,
                     runtime
                 )
@@ -394,8 +423,11 @@ impl LocalCatalogs {
     }
 }
 
+/// The model and its tokenizer (ModelCatalog.cs:68-79).
+const MANUAL_SEARCH_BYTES: u64 = 118_308_185 + 17_082_730;
+
 fn model_row(
-    model: Model,
+    bytes: u64,
     id: &str,
     name: &str,
     feature: &str,
@@ -406,7 +438,7 @@ fn model_row(
     let missing = (if status == AssetStatus::Verified {
         0
     } else {
-        model.pin().bytes
+        bytes
     }) + (if runtime_status == AssetStatus::Verified {
         0
     } else {
@@ -460,9 +492,20 @@ mod tests {
                 .collect();
             assert_eq!(names, ["Warm high Loop", "Warm low Loop"], "{key}");
         }
-        let results = catalog
-            .query_metadata("search_samples", json!({"bpmMax":127.95,"text":"low"}))
-            .unwrap();
-        assert_eq!(results["samples"].as_array().unwrap().len(), 1);
+        for (args, count) in [
+            (json!({"bpmMax":127.95,"text":"low"}), 1),
+            (json!({"bpmMin":-5,"bpmMax":0}), 5),
+            (json!({"bpmMin":-5,"bpmMax":5000}), 4),
+            (json!({"bpmMin":130,"bpmMax":120}), 0),
+        ] {
+            let results = catalog
+                .query_metadata("search_samples", args.clone())
+                .unwrap();
+            assert_eq!(
+                results["samples"].as_array().unwrap().len(),
+                count,
+                "{args}"
+            );
+        }
     }
 }

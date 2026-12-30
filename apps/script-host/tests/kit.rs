@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -223,12 +226,15 @@ fn invalid_incompatible_and_stale_edits_leave_the_committed_project_intact() {
         ),
     ] {
         let input = json!({"trackId":track, "operation":operation, "args":args});
-        let result = host.execute(
-            host.prepare(&session, invalid, input.clone()).unwrap(),
-            &cancel,
-        );
-        match result {
-            Err(ScriptError::Rejected(_)) => (),
+        let stage = |source: &str| {
+            host.approve(Fingerprint::of(source).unwrap());
+            host.execute(
+                host.prepare(&session, source, input.clone()).unwrap(),
+                &cancel,
+            )
+        };
+        match stage(&refused::unhandled(invalid)) {
+            Err(ScriptError::Rejected(_)) => drop(refused(invalid, stage)),
             Ok(staged) => assert!(
                 matches!(
                     host.commit(&mut session, staged, &cancel),

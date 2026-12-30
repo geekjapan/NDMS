@@ -359,8 +359,10 @@ pub(super) fn show(
             } else if response.clicked_by(PointerButton::Primary) {
                 type_value = ui.input(|input| input.modifiers.alt);
             }
+            // Nota opens the gesture on the press and an Option press types (StereoMapView.cs:467-494).
             if !cancel_drag
-                && response.drag_started_by(PointerButton::Primary)
+                && (track_faders::pressed(ui, &response)
+                    || gesture.is_none() && response.drag_started_by(PointerButton::Primary))
                 && let Some(origin) = ui.input(|input| input.pointer.press_origin())
             {
                 gesture = Some(Gesture {
@@ -391,10 +393,13 @@ pub(super) fn show(
                         .moved(plot, (pointer - drag.origin) * scale, shift);
                 }
                 position = drag.current;
-                if response.drag_stopped_by(PointerButton::Primary) {
-                    drag.current.write(drag.held(), track, input);
-                    gesture = None;
-                }
+            }
+            if (response.drag_stopped_by(PointerButton::Primary)
+                || response.clicked_by(PointerButton::Primary))
+                && let Some(drag) = gesture.take_if(|drag| drag.track == track)
+                && !response.double_clicked_by(PointerButton::Primary)
+            {
+                drag.current.write(drag.held(), track, input);
             }
             response.context_menu(|ui| {
                 if ui.button(loc("Type value…")).clicked() {

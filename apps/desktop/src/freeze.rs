@@ -194,9 +194,18 @@ pub(crate) struct Availability {
     pub(crate) edit_block: Option<&'static str>,
     pub(crate) capture_block: Option<&'static str>,
     changing_playback: bool,
+    pub(crate) recording: bool,
 }
 
 impl Availability {
+    /// Pasting bounced audio renders like a freeze, but it changes no freeze state.
+    pub(crate) fn paste_blocked(self) -> Option<&'static str> {
+        if self.recording {
+            return Some(crate::FINISH_RECORDING);
+        }
+        self.blocked(Edit::Freeze)
+    }
+
     pub(crate) fn blocked(self, edit: Edit) -> Option<&'static str> {
         match edit {
             Edit::Freeze | Edit::LiveFreeze | Edit::Done => self.edit_block.or(self.capture_block),
@@ -567,6 +576,7 @@ impl Desktop {
             edit_block,
             capture_block,
             changing_playback,
+            recording: self.recording.busy(),
         }
     }
 

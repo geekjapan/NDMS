@@ -24,8 +24,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, GetDriveTypeW,
-        GetFileInformationByHandle, SYNCHRONIZE,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, GetDriveTypeW,
+        GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING, MoveFileExW, SYNCHRONIZE,
     },
     System::{
         IO::IO_STATUS_BLOCK,
@@ -82,6 +82,10 @@ fn validate_name(name: &OsStr) -> io::Result<&str> {
 }
 
 fn child(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
+    child_sharing(parent, name, directory, FILE_SHARE_READ)
+}
+
+fn child_sharing(parent: &File, name: &OsStr, directory: bool, share: u32) -> io::Result<File> {
     let mut wide: Vec<_> = validate_name(name)?.encode_utf16().collect();
     let length = u16::try_from(wide.len() * size_of::<u16>()).map_err(|_| invalid())?;
     let name = UNICODE_STRING {
@@ -110,7 +114,7 @@ fn child(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
             access,
             &attributes,
             &mut status,
-            FILE_SHARE_READ,
+            share,
             kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
         )
     };
@@ -129,7 +133,7 @@ fn child(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn open_drive(path: &Path) -> io::Result<(PathBuf, File, std::path::Components<'_>)> {
+fn open_drive(path: &Path, share: u32) -> io::Result<(PathBuf, File, std::path::Components<'_>)> {
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
         return Err(invalid());
@@ -151,7 +155,7 @@ fn open_drive(path: &Path) -> io::Result<(PathBuf, File, std::path::Components<'
     }
     let root = File::options()
         .access_mode(DIRECTORY_ACCESS)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(share)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&drive)?;
     check_handle(&root, true)?;
@@ -160,7 +164,18 @@ fn open_drive(path: &Path) -> io::Result<(PathBuf, File, std::path::Components<'
 
 /// Retain the local drive and every checked ancestor without delete or write sharing.
 pub fn lock_directory(path: &Path, create: bool) -> io::Result<Vec<File>> {
-    let (mut absolute, drive, parts) = open_drive(path)?;
+    lock_directory_sharing(path, create, FILE_SHARE_READ)
+}
+
+/// Like `lock_directory`, for a folder that files are renamed into. Windows opens the folder of
+/// the new name for writing, which a handle without write sharing refuses. Nobody can rename or
+/// delete a held folder either way.
+pub fn lock_publish_directory(path: &Path, create: bool) -> io::Result<Vec<File>> {
+    lock_directory_sharing(path, create, FILE_SHARE_READ | FILE_SHARE_WRITE)
+}
+
+fn lock_directory_sharing(path: &Path, create: bool, share: u32) -> io::Result<Vec<File>> {
+    let (mut absolute, drive, parts) = open_drive(path, share)?;
     for part in parts.clone() {
         let Component::Normal(name) = part else {
             return Err(invalid());
@@ -172,15 +187,15 @@ pub fn lock_directory(path: &Path, create: bool) -> io::Result<Vec<File>> {
         let name = part.as_os_str();
         let parent = handles.last().expect("drive handle");
         absolute.push(name);
-        let file = match child(parent, name, true) {
+        let file = match child_sharing(parent, name, true, share) {
             Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-                // Every path component above this one is held without delete or write sharing.
+                // Every path component above this one is held without delete sharing.
                 match std::fs::create_dir(&absolute) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => return Err(error),
                 }
-                child(parent, name, true)?
+                child_sharing(parent, name, true, share)?
             }
             result => result?,
         };
@@ -189,10 +204,28 @@ pub fn lock_directory(path: &Path, create: bool) -> io::Result<Vec<File>> {
     Ok(handles)
 }
 
+/// Rename a file or folder on its volume. Without `replace`, an existing destination is an error.
+pub fn move_file(source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
+    let [source, destination] = [source, destination].map(|path| {
+        let wide = path.as_os_str().encode_wide().chain([0]);
+        wide.collect::<Vec<_>>()
+    });
+    let flags = if replace {
+        MOVEFILE_REPLACE_EXISTING
+    } else {
+        0
+    };
+    // SAFETY: both strings are NUL-terminated and live through the call.
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Opens an absolute local file and retains the directory for relative dependencies.
 pub fn open_source(path: &Path) -> io::Result<(File, File)> {
     let parent = path.parent().ok_or_else(invalid)?;
-    let (_, mut root, parts) = open_drive(parent)?;
+    let (_, mut root, parts) = open_drive(parent, FILE_SHARE_READ)?;
     for part in parts {
         let Component::Normal(name) = part else {
             return Err(invalid());

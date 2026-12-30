@@ -485,11 +485,9 @@ midi.transforms.vel_decay	Vel Decay
 midi.transforms.vel_slope	Vel Slope
 midi.transforms.velocity_shaper	Velocity Shaper
 midi.transforms.warp_lengths	Warp Lengths
-midi_input.all_channels	All channels
 midi_input.channel	Channel
 midi_input.channel_n	Channel {0}
 midi_input.no_input	No input
-midi_input.ports.menu	Ports and channels…
 midi_map.invert	Invert
 midi_map.launch_clip	Launch · {0} · {1}
 midi_map.launch_scene	Launch · {0}
@@ -863,3 +861,14 @@ session.bars_n	{0}.{1} bars
 session.beats	{0} beats
 session.mixer.monitor	Input monitoring
 session.one_beat	1 beat
+scripts.in_this_project	In this project
+scripts.inspector.no_description	No description
+scripts.inspector.no_parameters	No parameters
+scripts.inspector.run_from	Run from
+scripts.none_yet	No scripts yet
+scripts.nothing_found	Nothing found
+scripts.param.number	Number
+scripts.param.yes_no	Yes/no
+scripts.status.caret	Ln {0}, Col {1}
+scripts.status.lines	{0} lines	plural
+scripts.status.version	Version {0}

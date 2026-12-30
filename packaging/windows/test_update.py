@@ -43,7 +43,7 @@ def compile_fixture(output):
             "-L", f"dependency={libs['serde_json'].parent}"]
     for directory in sorted(host_deps):
         args.extend(["-L", f"dependency={directory}"])
-    for name in ("windows_sys", "ndms_catalog", "serde_json", "serde", "semver", "tempfile", "ureq"):
+    for name in ("windows_sys", "ndms_catalog", "ndms_network", "serde_json", "serde", "semver", "tempfile", "ureq"):
         args.extend(["--extern", f"{name}={libs[name]}"])
     subprocess.run([*args, test_setup.HERE / "fixture.rs", "-o", output], check=True,
                    env={**os.environ, "CARGO_PKG_VERSION": "1.0.0"})
