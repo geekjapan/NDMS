@@ -640,7 +640,7 @@ mod tests {
         });
         let mut c = Controller::default();
         let opened = |c: &Controller| {
-            let request = editor::Request::new("Plug-in".into(), knobs.to_vec());
+            let request = editor::Request::new("Plug-in".into(), knobs.to_vec(), None);
             editor::Editor::open(&request, &session, &c.pages.layout).unwrap()
         };
         let mut edit = opened(&c);

@@ -247,7 +247,33 @@ impl DeviceEditor {
         let hosted: Option<hosted::Surface<'_>> = None;
         let knobs = card_knobs(session, card, hosted.as_ref());
         let label = language.text("Edit controller pages…");
-        crate::midi_monitor::page_menu(ui, label, || card_name(card), knobs);
+        crate::midi_monitor::page_menu(ui, label, || card_name(card), knobs, card_type_key(card));
+    }
+}
+
+fn card_type_key(card: Card<'_>) -> Option<String> {
+    let prefix = |stage| match stage {
+        DeviceKind::Midi => "builtin:midi:",
+        DeviceKind::Instrument => "builtin:inst:",
+        DeviceKind::Audio => "builtin:fx:",
+    };
+    if let Some(rack) = rack_kind(card) {
+        let kind = match rack {
+            ndms_racks::RackKind::Audio => "audio",
+            ndms_racks::RackKind::Instrument => "inst",
+            ndms_racks::RackKind::Midi => "midi",
+            ndms_racks::RackKind::Drum => "drum",
+        };
+        Some(format!("rack:{kind}"))
+    } else if let Some(kind) = builtin_kind(card.stage, card.value)
+        && let Some(slug) = registered_slug(card.stage, kind)
+    {
+        Some(format!("{}{slug}", prefix(card.stage)))
+    } else {
+        card.value["pluginId"]
+            .as_str()
+            .filter(|plugin| !plugin.is_empty())
+            .map(|plugin| format!("plugin:{plugin}"))
     }
 }
 

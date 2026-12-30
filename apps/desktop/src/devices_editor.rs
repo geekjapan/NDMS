@@ -2352,9 +2352,7 @@ impl DeviceEditor {
                     let automation = automation_support
                         .and_then(|support| support.parameters.as_ref().ok())
                         .map(|eligible| (card, chain, eligible.as_slice()))
-                        .or_else(|| {
-                            (card.stage != DeviceKind::Midi).then_some((card, chain, &[][..]))
-                        });
+                        .or(Some((card, chain, &[][..])));
                     let audition = (card.stage == DeviceKind::Audio)
                         .then(|| Audition::insert(chain.session, card.id));
                     parameter_groups(ui, &params, automation, audition, |index, value| {
