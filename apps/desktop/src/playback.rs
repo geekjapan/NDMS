@@ -11,7 +11,7 @@ mod device_settings;
 mod diagnostics;
 mod dsp_monitor;
 pub(crate) mod external_midi;
-#[cfg(all(windows, target_pointer_width = "64", not(test)))]
+#[cfg(not(test))]
 mod host;
 #[cfg(any(
     unix,
@@ -25,6 +25,7 @@ pub(crate) use listener::ListenerGraph;
 mod mapped_session;
 mod mcp;
 mod output_routing;
+mod quiet;
 pub(crate) use output_routing::{ClickOutput, CueMonitor, MainOutput, OutputPairs, channel_label};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
@@ -41,6 +42,7 @@ mod routing_edit;
 mod sample_rate_tests;
 mod scene_capture;
 mod scene_clock;
+mod shared_output;
 mod status_audio;
 pub(crate) use scene_capture::{LaunchSnapshot, SceneSnapshotOwner};
 mod typing;
@@ -48,6 +50,7 @@ pub(crate) use typing::TypingInput;
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
 mod wasapi;
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, HashMap};
 #[cfg(any(
     unix,
@@ -73,8 +76,8 @@ use ndms_engine::{
     PreparedOfflineHostedInsert, PreparedOfflineRackEffect, PreparedOfflineRackInstrument,
 };
 use ndms_engine::{
-    HybridCounters, HybridObserver, MixerLevel, MixerMeterReader, Renderer, StereoMaster,
-    StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy,
+    HybridCounters, HybridObserver, LiveSources, MixerLevel, MixerMeterReader, Renderer,
+    StereoMaster, StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy, WarpStore,
 };
 use ndms_io::{
     AudioDeviceInfo, ChannelPair, DeviceInventory, Output, OutputNegotiation, OutputSettings,
@@ -171,6 +174,7 @@ struct GraphBindings {
     change: GraphChange,
     duration: u64,
     insert_tail: u64,
+    silent_clips: Vec<String>,
     workers: Vec<HostedWorker>,
     disk_observer: Option<StreamingObserver>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
@@ -295,6 +299,7 @@ pub struct HostedPlan {
     inserts: Vec<HostedBinding>,
     custom: custom_devices::Plan,
     policy: StreamingPolicy,
+    warps: WarpStore,
     lookahead: Option<HybridCounters>,
     render_workers: Option<usize>,
 }
@@ -361,6 +366,8 @@ struct RoutingRelease {
 pub(crate) struct OutputRoute {
     settings: OutputSettings,
     mode: OutputMode,
+    /// The output being opened, or the one in use when the settings above could not open.
+    attempt: Option<shared_output::Attempt>,
 }
 
 impl From<OutputSettings> for OutputRoute {
@@ -375,7 +382,6 @@ impl From<OutputSettings> for OutputRoute {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NativeConnection {
     Select,
-    Resume,
     ChangeBuffer,
 }
 
@@ -951,10 +957,10 @@ pub struct Playback {
     dsp_monitor: dsp_monitor::Monitor,
     click_sounds: ndms_engine::ClickSounds,
     click_sounds_dirty: bool,
-    #[cfg(target_os = "linux")]
-    startup_output_missing: Option<Arc<AtomicBool>>,
     external_midi: external_midi::Output,
     streaming: StreamingPolicy,
+    warps: WarpStore,
+    silent_clips: Vec<String>,
     disk_observer: Option<StreamingObserver>,
     lookahead: Option<HybridCounters>,
     render_workers: Option<usize>,
@@ -965,6 +971,7 @@ pub struct Playback {
     cv_monitors: Option<cv_monitors::CvMonitors>,
     mixer_reader: Option<(GraphStamp, MixerMeterReader)>,
     mixer_visible: bool,
+    rest: Option<quiet::Rest>,
     mcp_meters: bool,
     stereo_gate: StereoMeasureGate,
     stereo_master: Option<StereoMaster>,
@@ -982,15 +989,18 @@ pub struct Playback {
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_start: asio::StartGuard,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-    asio_resets: asio::Resets,
+    asio_resets: shared_output::Resets,
     /// The driver opened again after a reset, and the main window has not said so.
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_was_reset: bool,
-    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     output_resume: bool,
-    /// Why the exclusive device is not in use, until the main window shows it.
-    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-    exclusive_notice: Option<String>,
+    /// The shared output failed during a take. An output opens again when the take ends.
+    output_lost: bool,
+    output_resets: shared_output::Resets,
+    /// Why the chosen output is not in use, until the main window shows it.
+    output_notice: Option<String>,
+    /// The last such reason, so that a new project does not repeat it.
+    output_fallback: Option<String>,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_fallback: Option<asio::Fallback>,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
@@ -1024,7 +1034,7 @@ pub struct Playback {
     pub(crate) transport_epoch: u64,
     // Unlike callback state, explicit commands do not advance as an owned stop settles.
     pub(crate) transport_command_epoch: u64,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     test_silent_route: bool,
     slot_recording_started_transport: bool,
     pub peak: [f32; 2],
@@ -1055,6 +1065,8 @@ enum StudioRequest {
 
 struct SlotState {
     position_millibeats: Option<u64>,
+    /// The renderer frame that position was read at.
+    frame: u64,
     active: Option<usize>,
     pending: Option<usize>,
 }
@@ -1191,7 +1203,10 @@ impl HostedPlan {
                 Vec::new(),
                 self.custom.programs(),
                 self.policy,
-                mosaic,
+                LiveSources {
+                    mosaic,
+                    warps: Some(&self.warps),
+                },
             )
             .map(|renderer| PreparedGraph {
                 renderer,
@@ -1310,7 +1325,10 @@ impl HostedPlan {
             inserts,
             self.custom.programs(),
             self.policy,
-            mosaic,
+            LiveSources {
+                mosaic,
+                warps: Some(&self.warps),
+            },
         )
         .map(|renderer| {
             // Continuations also need the new strip's latency after a sibling attaches.
@@ -1347,7 +1365,10 @@ impl HostedPlan {
             rate,
             self.custom.programs(),
             self.policy,
-            Some(mosaic),
+            LiveSources {
+                mosaic: Some(mosaic),
+                warps: Some(&self.warps),
+            },
         )
         .map(|renderer| PreparedGraph {
             renderer,
@@ -2009,6 +2030,7 @@ impl Playback {
             inserts: inserts?,
             custom: custom_devices::Plan::default(),
             policy: self.streaming,
+            warps: self.warps.clone(),
             lookahead: self.lookahead.clone(),
             render_workers: self.render_workers,
         })
@@ -2048,6 +2070,8 @@ impl Playback {
     ) -> Result<(), String> {
         let preference = device_settings::Preference::native(&route);
         let resume = self.playing.then_some(self.beat);
+        self.output_notice = None;
+        self.output_fallback = None;
         self.cancel_mapped_session();
         self.mapped_output = None;
         self.selecting_mapped_output = false;
@@ -2058,7 +2082,6 @@ impl Playback {
         }
         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         {
-            self.exclusive_notice = None;
             // Exclusive negotiation reserves the endpoint before building the graph.
             if route.mode.is_exclusive() || self.route.mode.is_exclusive() {
                 self.release_output_to_reopen();
@@ -2098,7 +2121,7 @@ impl Playback {
             return Err("Connect the ASIO driver again in Audio and MIDI devices.".into());
         }
         let pairs_device = self.restore_output_pairs(&mut route);
-        let settings = &route.settings;
+        let settings = route.in_use();
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
         let negotiation = match reason {
@@ -2107,13 +2130,15 @@ impl Playback {
             NativeConnection::Select if settings.buffer_frames.is_some() => {
                 Output::negotiate_buffer_change(settings)
             }
+            // Linux can connect to no device at all. An explicit device or rate must not replace
+            // a working route with a fallback clock.
             #[cfg(target_os = "linux")]
-            NativeConnection::Resume => Output::negotiate_resume(settings),
-            // An explicit rate must not replace a working route with a fallback clock.
-            NativeConnection::Select if settings.sample_rate.is_some() => {
-                Output::negotiate(settings)
+            NativeConnection::Select
+                if settings.device_id.is_none() && settings.sample_rate.is_none() =>
+            {
+                Output::negotiate_playback(settings)
             }
-            _ => Output::negotiate_playback(settings),
+            NativeConnection::Select => Output::negotiate(settings),
         };
         if let Ok(next) = &negotiation {
             Self::verify_pairs_device(pairs_device.as_deref(), next)?;
@@ -2147,23 +2172,22 @@ impl Playback {
         let document = Playback::live_recording_document(session)?;
         let master = StereoMaster::with_gate(self.stereo_gate.clone());
         let prepared = negotiation.and_then(|negotiation| {
-            #[cfg(any(
-                unix,
-                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-            ))]
-            let mut renderer = Renderer::prepare_with_loading_hosted_sources(
+            let mut renderer = Renderer::prepare_with_mosaic_loading(
                 document.as_ref(),
                 negotiation.config().sample_rate,
+                #[cfg(any(
+                    unix,
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                ))]
                 Vec::new(),
                 &Default::default(),
                 plan.policy,
+                LiveSources {
+                    mosaic: None,
+                    warps: Some(&plan.warps),
+                },
             )?;
-            #[cfg(not(any(
-                unix,
-                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-            )))]
-            let mut renderer =
-                Renderer::prepare(document.as_ref(), negotiation.config().sample_rate)?;
+            let silent_clips = renderer.silent_clips().to_vec();
             renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
             renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
             let observer =
@@ -2183,10 +2207,21 @@ impl Playback {
                 device_meters,
                 cv,
                 observer,
+                silent_clips,
             ))
         });
         let connected = prepared.and_then(
-            |(negotiation, renderer, peaks, meters, stereo, device_meters, cv, observer)| {
+            |(
+                negotiation,
+                renderer,
+                peaks,
+                meters,
+                stereo,
+                device_meters,
+                cv,
+                observer,
+                silent_clips,
+            )| {
                 if let Some(output) = &mut self.output {
                     output.reconnect_prepared_with_stereo(
                         negotiation,
@@ -2201,10 +2236,18 @@ impl Playback {
                         master.clone(),
                     )?);
                 }
-                Ok((peaks, meters, stereo, device_meters, cv, observer))
+                Ok((
+                    peaks,
+                    meters,
+                    stereo,
+                    device_meters,
+                    cv,
+                    observer,
+                    silent_clips,
+                ))
             },
         );
-        let (peaks, meters, stereo, device_meters, cv, observer) = match connected {
+        let (peaks, meters, stereo, device_meters, cv, observer, silent_clips) = match connected {
             Ok(readback) => readback,
             Err(error) => {
                 if self
@@ -2221,6 +2264,7 @@ impl Playback {
             }
         };
         self.install_stream_state(target, route, Vec::new());
+        self.silent_clips = silent_clips;
         self.hybrid_observer = observer.map(|observer| (target, observer));
         self.track_peaks = Some((target, peaks));
         self.mixer_reader = Some((target, meters));
@@ -2288,12 +2332,14 @@ impl Playback {
         } else {
             self.hosted_workers.clone()
         };
+        // ALSA chooses its default period only when it opens. A queue that is too long adds no delay.
+        let frames = config.buffer_frames.or(Some(4096));
         let plan = self.stage_live_hosted(
             ctx,
             session,
             plan,
             &previous,
-            (config.sample_rate, config.buffer_frames),
+            (config.sample_rate, frames),
             true,
         )?;
         let request = prepare_graph(
@@ -2301,7 +2347,7 @@ impl Playback {
             session,
             plan,
             config.sample_rate,
-            config.buffer_frames,
+            frames,
             previous,
             GraphDestination::Open {
                 negotiation: Box::new(negotiation),
@@ -2331,10 +2377,7 @@ impl Playback {
         session: &ProjectSession,
         start_at: Option<f64>,
     ) -> Result<(), String> {
-        #[cfg(target_os = "linux")]
-        {
-            self.test_silent_route = true;
-        }
+        self.test_silent_route = true;
         self.prepare_open(
             ctx,
             session,
@@ -2371,14 +2414,7 @@ impl Playback {
         route: OutputRoute,
         workers: Vec<HostedWorker>,
     ) {
-        #[cfg(target_os = "linux")]
-        if self
-            .output
-            .as_ref()
-            .is_some_and(|out| !out.config().is_silent())
-        {
-            self.startup_output_missing = None;
-        }
+        let route = self.output_opened(route);
         self.transport_changed();
         self.dropouts = Default::default();
         self.stop_audio_tests();
@@ -2518,33 +2554,22 @@ impl Playback {
             self.update_graph(ctx, session);
             return Err("The updated playback graph is still loading.".into());
         }
-        #[cfg(target_os = "linux")]
         if !needs_reconnect
             && !self.external_midi.graph_dirty
             && self
                 .output
                 .as_ref()
                 .is_some_and(|out| out.config().is_silent())
-            && let Ok((route, native)) = self.negotiate_profiled_native_route(self.route.clone())
+            && self.leave_silent_output(ctx, session)?
         {
-            let plan = self.hosted_plan(session)?;
-            return self.prepare_open(ctx, session, plan, native, route, Some(self.beat));
+            return Ok(());
         }
         if needs_reconnect || self.external_midi.graph_dirty {
             #[cfg(any(all(windows, target_pointer_width = "64"), test))]
             if asio_id(&self.route.settings).is_some() {
                 return self.resume_asio(ctx, session, Some(self.beat));
             }
-            self.connect_at(
-                ctx,
-                session,
-                self.route.clone(),
-                Some(self.beat),
-                NativeConnection::Resume,
-            )?;
-            if self.preparing {
-                return Ok(());
-            }
+            return self.open_shared_output(ctx, session, self.route.clone(), Some(self.beat));
         }
         let output = self.output.as_mut().expect("output connected");
         if output.control().snapshot().stamp != stamp(session) {
@@ -2671,7 +2696,7 @@ impl Playback {
         self.cancel_mapped_session();
         self.routing_release = None;
         self.external_midi.playing(false);
-        if self.connecting_output() {
+        if !self.keep_opening_output() && self.connecting_output() {
             self.pending = None;
             self.retire_unconnected_loads();
             self.preparing = false;
@@ -2723,7 +2748,6 @@ impl Playback {
 
     /// Close a device that cannot stay open beside its replacement. Healthy plug-ins keep
     /// running until the next graph takes over their live settings.
-    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     fn release_output_to_reopen(&mut self) {
         let healthy = self
             .output
@@ -2751,11 +2775,10 @@ impl Playback {
         }
         self.dsp_monitor.stream_changed();
         self.remote_input = remote::Input::default();
-        if !self.route.mode.is_exclusive() {
-            self.route.mode = OutputMode::Default;
-        }
+        self.route.attempt = None;
         self.playing = false;
         self.peak = [0.0; 2];
+        self.silent_clips.clear();
         self.disk_observer = None;
         self.hybrid_observer = None;
         self.track_peaks = None;
@@ -2768,6 +2791,7 @@ impl Playback {
         self.stereo_gate.set_enabled(false);
         self.mixer_levels.clear();
         self.mixer_master_level = None;
+        self.rest = None;
         self.unpublished_non_routing_edit = None;
         self.held_mix.clear();
         self.hosted_install = None;
@@ -3117,6 +3141,7 @@ impl Playback {
         self.hosted_workers = bindings.workers;
         self.render_extent = Some((target, bindings.duration));
         self.insert_tail = bindings.insert_tail;
+        self.silent_clips = bindings.silent_clips;
         self.disk_observer = bindings.disk_observer;
         if self.hybrid_observer.is_some()
             && let Some(counters) = &self.lookahead
@@ -3207,7 +3232,7 @@ impl Playback {
             }
         }
         if self.external_midi.enabled() {
-            self.cancel_mapped_session();
+            self.keep_screen_session_launches();
         }
         let Some(job) = &self.pending else { return };
         if job.hosted_attach.is_some()
@@ -3331,6 +3356,7 @@ impl Playback {
         let cv_monitors = cv_monitors::CvMonitors::observe(&renderer, session);
         let duration = renderer.duration_frames();
         let insert_tail = renderer.insert_tail_frames();
+        let silent_clips = renderer.silent_clips().to_vec();
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
         match destination {
@@ -3390,6 +3416,7 @@ impl Playback {
                         change,
                         duration,
                         insert_tail,
+                        silent_clips,
                         workers,
                         disk_observer,
                         hybrid_observer,
@@ -3510,6 +3537,7 @@ impl Playback {
                         self.install_stream_state(target, route, workers);
                         self.render_extent = Some((target, duration));
                         self.insert_tail = insert_tail;
+                        self.silent_clips = silent_clips;
                         self.disk_observer = disk_observer;
                         self.hybrid_observer = hybrid_observer;
                         self.track_peaks = track_peaks;
@@ -3532,6 +3560,14 @@ impl Playback {
                         {
                             self.playing = false;
                             self.peak = [0.0; 2];
+                        }
+                        match self.open_after_failed_start(ctx, session, &route, &error, start_at) {
+                            Ok(true) => return,
+                            Ok(false) => {}
+                            Err(error) => {
+                                self.setup_failed(route.mode.open_error(error));
+                                return;
+                            }
                         }
                         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
                         if let Some(fallback) = route.wasapi_fallback(&error) {
@@ -3607,7 +3643,6 @@ impl Playback {
         ) {
             self.poll_graph(ctx, session, tempo, hold_hosted_attach);
         }
-        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         self.poll_output_start(ctx, session, recording.transport);
         if self.hosted_install.is_none()
             && let Some((_, change)) = self.edit_after_custom_audio_attach.take()
@@ -3624,11 +3659,12 @@ impl Playback {
         }
         self.slot_recording_started_transport &= recording.transport;
 
+        let shared_output = self.uses_shared_output();
         let Some(output) = &mut self.output else {
             return;
         };
         output.control().reclaim();
-        let status = output.status();
+        let status = host::status(output);
         let snapshot = output.control().snapshot();
         let unavailable = status.needs_reconnect
             || snapshot.faulted
@@ -3654,6 +3690,10 @@ impl Playback {
         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         if let Some(failure) = asio::Failure::detect(output, status, snapshot) {
             self.handle_asio_failure(ctx, session, tempo, failure, snapshot, recording.transport);
+            return;
+        }
+        if shared_output && shared_output::is_lost(&status) {
+            self.recover_shared_output(ctx, session, tempo, snapshot, recording.transport);
             return;
         }
         if update_transport_snapshot(&mut self.snapshot, snapshot) {
@@ -3682,7 +3722,8 @@ impl Playback {
             .as_ref()
             .filter(|(graph, _)| *graph == snapshot.stamp && *graph == stamp(session))
             .map_or_else(Vec::new, |(_, meters)| meters.peaks.take());
-        self.mixer_master_level = None;
+        let previous = self.mixer_master_level.take();
+        let rest = self.rest.take();
         if let Some((graph, meters)) = &mut self.mixer_reader {
             let current = *graph == snapshot.stamp
                 && *graph == stamp(session)
@@ -3692,12 +3733,29 @@ impl Playback {
                 && !snapshot.render_faulted;
             let observing = current && (self.mixer_visible || self.mcp_meters);
             meters.set_visible(observing);
-            if observing {
+            let still = !self.playing
+                && !snapshot.playing
+                && !snapshot.session_slots_active
+                && quiet::is_silent(std::iter::once(&snapshot.peak).chain(&self.remote_levels));
+            let rest = rest.filter(|rest| rest.graph == *graph && rest.metered == observing);
+            if !observing {
+                self.mixer_levels.clear();
+            } else if still && rest.as_ref().is_some_and(quiet::Rest::is_resting) {
+                self.mixer_master_level = previous;
+            } else {
                 self.mixer_master_level = meters
                     .poll(&mut self.mixer_levels)
                     .map(|level| (*graph, level));
-            } else {
-                self.mixer_levels.clear();
+            }
+            let master = self.mixer_master_level.as_ref().map(|(_, level)| level);
+            let levels = self.mixer_levels.iter().flatten().chain(master);
+            if let Some((_, tracks)) = &self.track_peaks
+                && current
+                && still
+                && quiet::is_silent(levels.map(|level| &level.peak))
+            {
+                let rest = rest.unwrap_or_else(|| quiet::Rest::new(*graph, observing));
+                self.rest = Some(rest.settle(ctx, &tracks.peaks));
             }
         }
         device_actions::Pending::poll_permission(
@@ -3832,12 +3890,17 @@ impl Playback {
                 self.seek(tempo.frame_to_beat(end_frame, sample_rate));
             }
         }
-        let refresh_ms = if self.playing || self.mixer_visible || !self.studio_requests.is_empty() {
-            32
+        let resting = self.rest.as_ref().is_some_and(quiet::Rest::is_resting);
+        let meters_moving = self.mixer_visible && !unavailable && !resting;
+        let refresh = if self.playing || meters_moving || !self.studio_requests.is_empty() {
+            Duration::from_millis(32)
+        } else if resting && self.hosted_workers.is_empty() {
+            quiet::CHECK
         } else {
-            400
+            // A plug-in's own window can change its settings.
+            Duration::from_millis(400)
         };
-        ctx.request_repaint_after(Duration::from_millis(refresh_ms));
+        ctx.request_repaint_after(refresh);
     }
 
     pub(crate) fn tempo_write_available(&self, session: &ProjectSession) -> bool {
@@ -3894,6 +3957,9 @@ impl Playback {
         session: &ProjectSession,
         session_recording: bool,
     ) -> StudioRuntime {
+        let opening = self
+            .opening_session(session)
+            .filter(|_| !self.studio_ready(session));
         let launch = match self.snapshot.filter(|snap| {
             self.output.is_some() && !snap.faulted && !snap.closed && !snap.render_faulted
         }) {
@@ -3922,6 +3988,22 @@ impl Playback {
                             Some((session.track_id(*track)?, slot.pending?))
                         })
                         .collect(),
+                    positions: self
+                        .slots
+                        .iter()
+                        .filter_map(|(track, slot)| {
+                            slot.active?;
+                            let beat = slot.position_millibeats? as f64 / 1000.;
+                            // One track is read per frame, so carry the others forward.
+                            let since = snapshot.position.saturating_sub(slot.frame) as f64
+                                / snapshot.sample_rate;
+                            let since = if snapshot.playing { since.min(1.) } else { 0. };
+                            Some((
+                                session.track_id(*track)?,
+                                beat + since * snapshot.session_bpm / 60.,
+                            ))
+                        })
+                        .collect(),
                 }),
                 frame: snapshot.position,
                 sample_rate: snapshot.sample_rate,
@@ -3936,7 +4018,7 @@ impl Playback {
             }),
         };
         StudioRuntime {
-            launch,
+            launch: opening.map_or(launch, Ok),
             session_recording,
             connectable: self.output.is_none() && !self.preparing,
         }
@@ -4097,6 +4179,11 @@ impl Playback {
         })
     }
 
+    /// Clips that the playing graph leaves out, with the reason.
+    pub fn silent_clips(&self) -> Option<String> {
+        (!self.silent_clips.is_empty()).then(|| self.silent_clips.join(" · "))
+    }
+
     pub fn hosted_graph_ready(&self, session: &ProjectSession) -> bool {
         #[cfg(any(
             unix,
@@ -4223,31 +4310,38 @@ impl Playback {
             return Err("Wait for a current audio graph before sending Session actions.".into());
         }
         let is_group = |index: usize| session.document().manifest()["tracks"][index]["type"] == 3;
-        let mut start_on_submit = matches!(action, StudioPlayback::LaunchScene(_));
+        // The original rolls the clock for every launch, even one that only stops its tracks
+        // (EngineSession.cpp:191-201). A group launches each of its tracks (SessionView.cs:468).
+        let start_on_submit = matches!(
+            action,
+            StudioPlayback::LaunchScene(_)
+                | StudioPlayback::LaunchSlot { .. }
+                | StudioPlayback::LaunchSlotWithVelocity { .. }
+                | StudioPlayback::ToggleSlot { .. }
+        );
         let request = match action {
             StudioPlayback::LaunchScene(scene) => control.queue_scene(expected, scene),
             StudioPlayback::LaunchSlot { track, scene }
-            | StudioPlayback::LaunchSlotWithVelocity { track, scene, .. } => {
+            | StudioPlayback::LaunchSlotWithVelocity { track, scene, .. }
+            | StudioPlayback::ToggleSlot { track, scene } => {
                 let index = map_track(track)?;
                 if is_group(index) {
                     control.queue_slot_group(expected, index, scene)
                 } else {
-                    start_on_submit = true;
-                    if let StudioPlayback::LaunchSlotWithVelocity { velocity, .. } = action {
-                        control.queue_slot_with_velocity(
-                            expected,
-                            index,
-                            scene,
-                            f32::from(velocity) / f32::from(u16::MAX),
-                        )
-                    } else {
-                        control.queue_slot(expected, index, scene)
+                    match action {
+                        StudioPlayback::LaunchSlotWithVelocity { velocity, .. } => control
+                            .queue_slot_with_velocity(
+                                expected,
+                                index,
+                                scene,
+                                f32::from(velocity) / f32::from(u16::MAX),
+                            ),
+                        StudioPlayback::ToggleSlot { .. } => {
+                            control.toggle_slot(expected, index, scene)
+                        }
+                        _ => control.queue_slot(expected, index, scene),
                     }
                 }
-            }
-            StudioPlayback::ToggleSlot { track, scene } => {
-                start_on_submit = true;
-                control.toggle_slot(expected, map_track(track)?, scene)
             }
             StudioPlayback::CancelScene(scene) => control.cancel_scene_if_pending(expected, scene),
             StudioPlayback::CancelSlot { track, scene } => {
@@ -4264,6 +4358,9 @@ impl Playback {
                 } else {
                     control.stop_slot(expected, index)
                 }
+            }
+            StudioPlayback::ReturnTrack(track) => {
+                control.return_track_to_arrangement(expected, map_track(track)?)
             }
             StudioPlayback::ReturnToArrangement => control.return_to_arrangement(expected),
         }
@@ -4359,35 +4456,10 @@ impl Playback {
             .map_err(|error| error.to_string())
     }
 
-    #[cfg(all(target_os = "linux", not(test)))]
-    pub(crate) fn probe_startup_output(&mut self, ctx: &Context) {
-        let missing = Arc::new(AtomicBool::new(false));
-        self.startup_output_missing = Some(missing.clone());
-        let settings = self.route.settings.clone();
-        let ctx = ctx.clone();
-        let _ = std::thread::Builder::new()
-            .name("ndms-output-discovery".into())
-            .spawn(move || {
-                // ALSA advertises virtual plugins even when there is no default PCM.
-                if Output::negotiate_resume(&settings).is_ok_and(|plan| plan.config().is_silent()) {
-                    missing.store(true, Ordering::Relaxed);
-                    ctx.request_repaint();
-                }
-            });
-    }
-
     pub(crate) fn silent_output_message(&self) -> Option<&'static str> {
         if let Some(output) = &self.output {
             return (output.config().is_silent() && !output.status().needs_reconnect)
                 .then_some("Playback is silent. Connect an audio output to hear it.");
-        }
-        #[cfg(target_os = "linux")]
-        if self
-            .startup_output_missing
-            .as_ref()
-            .is_some_and(|missing| missing.load(Ordering::Relaxed))
-        {
-            return Some("No audio output detected. Connect an audio output to hear playback.");
         }
         None
     }
@@ -4428,7 +4500,7 @@ impl Playback {
     pub(crate) fn configured_cue_pair(&self) -> Option<ChannelPair> {
         self.output_device_id()
             .and_then(|id| self.output_pairs.get(id))
-            .map_or(self.route.settings.cue_pair, |pairs| pairs.cue)
+            .map_or(self.route.in_use().cue_pair, |pairs| pairs.cue)
     }
 
     pub fn cue_output(&self) -> Option<String> {
@@ -4441,27 +4513,31 @@ impl Playback {
 
     pub fn device_details(&self, ui: &mut Ui) {
         if let Some(message) = self.silent_output_message() {
+            let message = self
+                .route
+                .fallback_notice()
+                .unwrap_or_else(|| message.into());
             ui.label(RichText::new(message).color(WARNING));
             return;
         }
         let Some(output) = &self.output else {
-            ui.label(secondary(
+            ui.label(secondary(loc(
                 "Connect an output to see the negotiated stream settings.",
-            ));
+            )));
             return;
         };
         let cfg = output.config();
         let status = output.status();
         if status.needs_reconnect {
-            ui.label(secondary("Audio output needs reconnect."));
+            ui.label(secondary(loc("Audio output needs reconnect.")));
             return;
         }
         #[cfg(all(windows, target_pointer_width = "64"))]
         if output.asio().is_none() {
             ui.label(secondary(self.route.mode.wasapi_label()));
-            if let OutputMode::WasapiSharedFallback(reason) = &self.route.mode {
-                ui.label(RichText::new(reason).color(WARNING));
-            }
+        }
+        if let Some(reason) = self.route.fallback_notice() {
+            ui.label(RichText::new(reason).color(WARNING));
         }
         let buffer = status.callback_frames.or(cfg.buffer_frames);
         let latency = status.latency_frames.or(cfg.latency_frames);
@@ -4503,9 +4579,9 @@ impl Playback {
                     stats.invalidations, stats.drop_ticks
                 ));
             } else {
-                ui.label(secondary(
+                ui.label(secondary(loc(
                     "Lookahead set to Auto · no buffered tracks in the current mix.",
-                ));
+                )));
             }
         }
         egui::Grid::new("output-settings-live")
@@ -4536,7 +4612,7 @@ impl Playback {
                     && let Some(total) =
                         round_trip_frames(input.config.latency_frames, latency, buffer)
                 {
-                    ui.label(secondary("ASIO round trip"));
+                    ui.label(secondary(loc("ASIO round trip")));
                     ui.label(digits(frame_duration(Some(total), cfg.sample_rate), 11.0));
                     ui.end_row();
                 }
@@ -4770,7 +4846,7 @@ fn poll_studio(
                 active,
                 pending,
                 position_millibeats,
-                ..
+                frame,
             } => {
                 slots.insert(
                     track,
@@ -4778,6 +4854,7 @@ fn poll_studio(
                         active,
                         pending,
                         position_millibeats,
+                        frame,
                     },
                 );
             }
@@ -4786,6 +4863,7 @@ fn poll_studio(
                     active: None,
                     pending: None,
                     position_millibeats: None,
+                    frame: 0,
                 });
                 slot.pending = Some(scene);
             }
@@ -4905,9 +4983,13 @@ fn request_slot_state(
     }
     for _ in 0..tracks.len() {
         let track = *cursor % tracks.len();
+        let filled = !array(&tracks[track]["sessionSlots"]).is_empty();
+        if filled && control.observe_slot(expected, track).is_err() {
+            // The same track is next once the callback has caught up.
+            break;
+        }
         *cursor = (track + 1) % tracks.len();
-        if !array(&tracks[track]["sessionSlots"]).is_empty() {
-            let _ = control.read_slot(expected, track);
+        if filled {
             break;
         }
     }
@@ -4999,7 +5081,7 @@ impl Devices {
         let has_project = session.is_some();
         let mut visible = self.visible;
         let mut action = None;
-        egui::Window::new("Audio and MIDI devices")
+        egui::Window::new(loc("Audio and MIDI devices"))
             .open(&mut visible)
             .default_width(500.0)
             .resizable(true)
@@ -5018,12 +5100,12 @@ impl Devices {
                     .as_ref()
                     .and_then(|value| value.as_ref().ok());
                 ui.separator();
-                ui.label(strong("MIDI ports", 16.0));
+                ui.label(strong(loc("MIDI ports"), 16.0));
                 if let Some(inventory) = inventory {
                     if inventory.midi.backend.is_none() {
-                        ui.label(secondary(
+                        ui.label(secondary(loc(
                             "MIDI enumeration is unavailable on this platform.",
-                        ));
+                        )));
                     } else {
                         #[cfg(any(
                             target_os = "macos",
@@ -6636,16 +6718,25 @@ mod hosted_tests {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn missing_linux_output_is_visible_before_playback_and_while_using_the_silent_clock() {
-    let mut playback = Playback {
-        startup_output_missing: Some(Arc::new(AtomicBool::new(true))),
-        ..Playback::default()
-    };
-    assert_eq!(playback.summary(), "Silent output · Select an audio device");
+    // The output opens at launch, silently if need be (MainWindowViewModel.cs:142-148).
+    let launches = asio::startup_tests::Launches::new();
+    asio::startup_tests::host::script(|script| script.shared_failures = 1);
+    let app = launches.start();
+    assert!(!app.playback.playing);
     assert_eq!(
-        playback.silent_output_message(),
-        Some("No audio output detected. Connect an audio output to hear playback.")
+        app.playback.summary(),
+        "Silent output · Select an audio device"
+    );
+    assert_eq!(
+        app.playback.silent_output_message(),
+        Some("Playback is silent. Connect an audio output to hear it.")
+    );
+    assert_eq!(
+        asio::startup_tests::notice(&app),
+        "The system default output failed: no default audio output device. Playback is silent. Connect an audio output to hear it."
     );
 
+    let mut playback = Playback::default();
     let negotiation = Output::negotiate_silent();
     let renderer =
         Renderer::prepare(&ProjectDocument::new(), negotiation.config().sample_rate).unwrap();

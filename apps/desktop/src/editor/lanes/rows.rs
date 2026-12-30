@@ -12,7 +12,7 @@ use rack_midi::{LaneKey, LaneKey::Flat as Address};
 
 use super::*;
 use crate::{
-    arrangement::{ClipClipboardAction, Scale, clipboard_shortcut, delete_pressed},
+    arrangement::Scale,
     control_automation::{self, Request},
     custom_devices::{self, Device, Review, Target},
     devices_editor::HostedFocus,
@@ -132,7 +132,7 @@ impl<'a> Owner<'a> {
         if ui
             .push_id(
                 ("reenable-lane", stamp.generation, stamp.revision, index),
-                |ui| ui.button("Re-enable automation"),
+                |ui| ui.button(crate::settings::loc("Re-enable automation")),
             )
             .inner
             .clicked()
@@ -616,7 +616,7 @@ impl<'a> Owner<'a> {
         }
         option(ui, PAN, "Pan".into(), false);
         if self.node["type"] == 1 && self.id().is_some() {
-            ui.menu_button("MIDI controllers", |ui| {
+            ui.menu_button(crate::settings::loc("MIDI controllers"), |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(260.)
                     .show(ui, |ui| {
@@ -687,7 +687,7 @@ impl<'a> Owner<'a> {
                         .show(ui, |ui| {
                             let controls = row.controls(self, kind, index);
                             if controls.is_empty() {
-                                ui.weak("No editable parameters");
+                                ui.weak(crate::settings::loc("No editable parameters"));
                             }
                             for (id, control) in controls {
                                 option(ui, *id, control.label(), false);
@@ -1759,16 +1759,15 @@ enum RangeAction {
 
 impl RangeAction {
     fn shortcut(ui: &Ui) -> Option<Self> {
-        match ui.input_mut(clipboard_shortcut) {
-            Some(ClipClipboardAction::Copy) => Some(Self::Copy),
-            Some(ClipClipboardAction::Cut) => Some(Self::Cut),
-            Some(ClipClipboardAction::Paste) => Some(Self::Paste),
-            _ if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::D)) => {
-                Some(Self::Duplicate)
-            }
-            _ if delete_pressed(ui) => Some(Self::Delete),
-            _ => None,
-        }
+        use crate::settings::Shortcut::{EditCopy, EditCut, EditDelete, EditDuplicate, EditPaste};
+        let keys = [EditCopy, EditCut, EditPaste, EditDuplicate, EditDelete];
+        Some(match crate::settings::pressed(ui.ctx(), &keys)? {
+            EditCopy => Self::Copy,
+            EditCut => Self::Cut,
+            EditPaste => Self::Paste,
+            EditDuplicate => Self::Duplicate,
+            _ => Self::Delete,
+        })
     }
 }
 
@@ -1798,21 +1797,9 @@ impl RangeClipboard {
             && self
                 .last_lane
                 .is_none_or(|id| id == response.id || ui.ctx().read_response(id).is_none())
-            && ui.input(|input| {
-                input.events.iter().any(|event| match event {
-                    egui::Event::Paste(_) => true,
-                    egui::Event::Key {
-                        key: Key::V,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } => modifiers.matches_logically(egui::Modifiers::COMMAND),
-                    _ => false,
-                })
-            })
+            && crate::settings::pressed(ui.ctx(), &[crate::settings::Shortcut::EditPaste]).is_some()
         {
-            return (ui.input_mut(clipboard_shortcut) == Some(ClipClipboardAction::Paste))
-                .then_some(RangeAction::Paste);
+            return Some(RangeAction::Paste);
         }
         None
     }

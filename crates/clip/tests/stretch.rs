@@ -432,3 +432,57 @@ fn complex_pro_matches_nota_formants_across_sample_rates() {
         }
     }
 }
+
+#[test]
+fn a_cache_on_disk_holds_the_same_audio_as_one_in_memory() {
+    // Less than one block, and several blocks with a partial last one.
+    for beats in [0.25, 1.37] {
+        for mode in [0, 3, 5] {
+            let shape = json!({
+                "warpEnabled": 1, "warpMode": mode, "pitchSemitones": 3.0,
+                "warpPlayEnd": beats,
+                "warpMarkers": [{"src": 0, "beat": 0}, {"src": 24_000, "beat": 1.5}]
+            });
+            let play = |disk: bool| {
+                let audio = Arc::new(Audio {
+                    sample_rate: 48_000,
+                    frames: (0..24_000)
+                        .map(|i| {
+                            [
+                                (i as f32 * 0.05).sin() * 0.5,
+                                (i as f32 * 0.031).sin() * 0.5,
+                            ]
+                        })
+                        .collect(),
+                });
+                let clock =
+                    ndms_clip::ClipTempo::prepare(&TempoMap::constant(60.0).unwrap()).unwrap();
+                Clip::prepare_with_warp(&shape, audio, 2, 48_000.0, &clock, true, &mut |request| {
+                    let work = if disk {
+                        request.start_on_disk()
+                    } else {
+                        request.start()
+                    };
+                    Ok(Some(ndms_clip::WarpCache::installed(work?.complete()?)))
+                })
+                .unwrap()
+            };
+            let (memory, disk) = (play(false), play(true));
+            assert!(!memory.has_disk_pages());
+            assert!(memory.warp_stream().is_none());
+            let mut expected = vec![[0.0; 2]; memory.end_frame() as usize];
+            let mut actual = expected.clone();
+            memory.mix(&mut expected, 0..memory.end_frame());
+            let (audio, _) = disk.warp_stream().expect("pages for the file");
+            assert_eq!(audio.read_frames(0, &mut actual).unwrap(), expected.len());
+            // The clip rounds its edges with a short fade.
+            let edge = 200;
+            let middle = edge..expected.len() - edge;
+            assert_eq!(
+                actual[middle.clone()],
+                expected[middle],
+                "mode {mode}, {beats} beats"
+            );
+        }
+    }
+}

@@ -3,7 +3,7 @@
 use eframe::egui::{self, Context, Response, Ui};
 use ndms_session::{Command, DeviceSnapshot, ProjectSession, Stamp};
 
-use crate::arrangement::{ClipClipboardAction, clipboard_shortcut, delete_pressed};
+use crate::settings::Shortcut::{EditCopy, EditCut, EditDelete, EditDuplicate, EditPaste};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
@@ -22,17 +22,14 @@ pub(super) fn key(ui: &Ui, response: &Response) -> Option<Action> {
     {
         return None;
     }
-    if let Some(key) = ui.input_mut(clipboard_shortcut) {
-        return Some(match key {
-            ClipClipboardAction::Copy => Action::Copy,
-            ClipClipboardAction::Cut => Action::Cut,
-            ClipClipboardAction::Paste | ClipClipboardAction::PasteLinked => Action::Paste,
-        });
-    }
-    if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::D)) {
-        return Some(Action::Duplicate);
-    }
-    delete_pressed(ui).then_some(Action::Delete)
+    let keys = [EditCopy, EditCut, EditPaste, EditDuplicate, EditDelete];
+    Some(match crate::settings::pressed(ui.ctx(), &keys)? {
+        EditCopy => Action::Copy,
+        EditCut => Action::Cut,
+        EditPaste => Action::Paste,
+        EditDuplicate => Action::Duplicate,
+        _ => Action::Delete,
+    })
 }
 
 pub(super) fn menu(

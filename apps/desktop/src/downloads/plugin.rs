@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{Downloads, Key, Kind, Store};
+use crate::settings::loc;
 use eframe::egui::{self, Context, Id};
 use ndms_catalog::Error;
 use ndms_plugins::{BinaryFormat, StagedBinary};
@@ -67,8 +68,10 @@ impl Downloads {
             return Poll::Ready(browse());
         };
         let modal = egui::Modal::new(Id::new("installed-vst3-picker")).show(ctx, |ui| {
-            ui.heading("Select a VST3 bundle");
-            ui.label("Choose a bundle for review. Nothing will run until you approve the scan.");
+            ui.heading(loc("Select a VST3 bundle"));
+            ui.label(loc(
+                "Choose a bundle for review. Nothing will run until you approve the scan.",
+            ));
             let selected = egui::ScrollArea::vertical()
                 .max_height(256.0)
                 .show(ui, |ui| {
@@ -94,9 +97,9 @@ impl Downloads {
                 .inner;
             if let Some((key, bundle)) = selected {
                 Poll::Ready(Some(PluginSource::Installed(store.clone(), key, bundle)))
-            } else if ui.button("Choose another bundle…").clicked() {
+            } else if ui.button(loc("Choose another bundle…")).clicked() {
                 Poll::Ready(browse())
-            } else if ui.button("Cancel").clicked() {
+            } else if ui.button(loc("Cancel")).clicked() {
                 Poll::Ready(None)
             } else {
                 Poll::Pending

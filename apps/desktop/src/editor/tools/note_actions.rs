@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::arrangement::{ClipClipboardAction, clipboard_shortcut};
+use crate::settings::loc;
 use ndms_session::NoteSnapshot;
 
 #[derive(Default)]
@@ -239,17 +240,17 @@ impl Editor {
     }
 
     pub(in crate::editor) fn quantize_menu(&mut self, ui: &mut Ui, clips: &ClipSet<'_>) {
-        ui.menu_button("Quantize", |ui| {
+        ui.menu_button(loc("Quantize"), |ui| {
             let prefs = &mut self.clip_panel;
-            ui.label("Note starts · Q snaps fully");
+            ui.label(loc("Note starts · Q snaps fully"));
             ui.horizontal(|ui| {
                 for (index, (_, label)) in STEPS.iter().enumerate() {
                     ui.selectable_value(&mut prefs.quantize_step, index, *label);
                 }
             });
-            ui.checkbox(&mut prefs.quantize_triplet, "Triplets");
+            ui.checkbox(&mut prefs.quantize_triplet, loc("Triplets"));
             ui.add(egui::Slider::new(&mut prefs.quantize_strength, 0..=100).text("Strength %"));
-            if ui.button("Quantize notes").clicked() {
+            if ui.button(loc("Quantize notes")).clicked() {
                 self.quantize_notes(clips, false);
                 ui.close();
             }

@@ -111,7 +111,7 @@ fn tempo(session: &ProjectSession) -> f64 {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn script_cancel_click_reaps_worker_and_preserves_history() {
     let (_directory, _, mut session) = fixture(SOURCE);
     let mut panel = ScriptPanel::default();

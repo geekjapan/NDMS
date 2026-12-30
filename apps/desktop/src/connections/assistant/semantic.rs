@@ -2,6 +2,7 @@
 // Local manual search follows Nota ManualMeaning.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use std::{
     path::PathBuf,
     sync::{Arc, mpsc},
@@ -274,12 +275,12 @@ impl AssistantPanel {
         }
         let folder = if let Some(installed) = &self.installed_search
             && ui
-                .add(theme::quiet_button("Use installed search model"))
+                .add(theme::quiet_button(loc("Use installed search model")))
                 .clicked()
         {
             Some(installed.clone())
         } else if ui
-            .add(theme::quiet_button("Load local search model…"))
+            .add(theme::quiet_button(loc("Load local search model…")))
             .on_hover_text(format!(
                 "Choose a folder with model_quantized.onnx, tokenizer.json and {}. Runs offline.",
                 runtime.library.name

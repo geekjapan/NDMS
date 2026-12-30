@@ -2,6 +2,7 @@
 // Melody selection and clip timing adapted from Nota Transcription at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::{fs::File, ops::Range, path::Path, time::Duration};
 
 use eframe::egui::{self, Context};
@@ -103,9 +104,11 @@ impl AnalysisPanel {
                 AnalysisKind::Stems => "Add four stem tracks and switch off the original clip.",
                 _ => "Add a Volt track with the detected notes.",
             });
-            ui.small("Only the result IDs and count are sent to the local MCP client.");
+            ui.small(loc(
+                "Only the result IDs and count are sent to the local MCP client.",
+            ));
             ui.horizontal(|ui| {
-                if ui.button("Decline").clicked() {
+                if ui.button(loc("Decline")).clicked() {
                     Some(false)
                 } else {
                     ui.button(label).clicked().then_some(true)

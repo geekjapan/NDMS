@@ -5,7 +5,7 @@ use ndms_realtime::GraphStamp;
 use ndms_recording::{MidiInput, RecordingSpan};
 use serde_json::{Value, json};
 
-use super::super::*;
+use super::super::{stepped::SteppedClock, *};
 
 struct Take {
     app: Desktop,
@@ -135,21 +135,12 @@ impl Take {
 
     /// Stop, save over the open project, and return the notes that landed.
     fn land(&mut self) -> Vec<(u64, f64, f64)> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         self.dispatch(Action::Recording(RecordingAction::Stop));
-        while self.app.recording.capturing() {
-            self.app.recording_tick(&self.ctx);
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        self.app.finish_take(&self.ctx);
         let path = self.folder.path().join("Landed.nota");
         files::TEST_DESTINATION.set(Some(path.clone()));
         self.dispatch(Action::Recording(RecordingAction::Save));
-        while self.app.recording.capturing() {
-            self.app.recording_tick(&self.ctx);
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        self.app.finish_take(&self.ctx);
         assert_eq!(
             self.app.recording.message.as_deref(),
             Some(format!("Saved recording to {}", path.display()).as_str())
@@ -444,9 +435,10 @@ fn f2418_solo_during_automation_recording_stays_when_undo_drops_the_pass() {
     assert!(session(&app).can_redo());
 }
 
-/// A recording of the Master over a steady tone, timed by the silent output like a real device.
+/// A recording of the Master over a steady tone, on a transport that the test moves.
 struct LiveTake {
     app: Desktop,
+    clock: SteppedClock,
     ctx: Context,
     _folder: tempfile::TempDir,
 }
@@ -489,13 +481,13 @@ impl LiveTake {
         for action in actions(track) {
             app.dispatch(action, &ctx);
         }
-        let session = &app.workspace.as_ref().unwrap().session;
-        app.playback.connect_recording_test_clock(session);
+        let clock = SteppedClock::connect(&mut app);
         if playing {
             app.playback.play_recording_test_clock();
         }
         let mut take = Self {
             app,
+            clock,
             ctx,
             _folder: folder,
         };
@@ -519,9 +511,8 @@ impl LiveTake {
 
     /// Run the parts of a window frame that drive audio until `ready`.
     fn run(&mut self, waiting_for: &str, ready: impl Fn(&mut Desktop) -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
-        loop {
-            let app = &mut self.app;
+        let ctx = &self.ctx;
+        self.clock.run_until(&mut self.app, waiting_for, |app| {
             let activity = crate::playback::RecordingActivity {
                 transport: app.recording.holds_transport(),
                 strata: false,
@@ -530,21 +521,12 @@ impl LiveTake {
             let tempo = &workspace.song.tempo;
             let session = &mut workspace.session;
             app.playback
-                .tick(&self.ctx, session, tempo, 40., activity, |_| {});
-            app.recording_tick(&self.ctx);
+                .tick(ctx, session, tempo, 40., activity, |_| {});
+            app.recording_tick(ctx);
             let session = &app.workspace.as_ref().unwrap().session;
             app.playback.apply_mix_previews(session, &[], None);
-            if ready(app) {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "waiting for {waiting_for}: {:?} {:?}",
-                app.recording.message,
-                app.playback.error
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            ready(app)
+        });
     }
 
     fn elapsed(app: &Desktop) -> f64 {
@@ -579,7 +561,7 @@ impl LiveTake {
     /// Stop and return the take, which must have no fault or gap.
     fn stop(&mut self) -> Vec<[f32; 2]> {
         self.app.recording_action(RecordingAction::Stop, &self.ctx);
-        self.run("the review", |app| !app.recording.capturing());
+        self.app.finish_take(&self.ctx);
         let Phase::Review(review) = &self.app.recording.phase else {
             panic!("no take: {:?}", self.app.recording.message);
         };
