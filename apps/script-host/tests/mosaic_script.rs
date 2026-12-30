@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{io::Write, path::Path};
 
 use ndms_project::{ProjectDocument, StreamedAudio};
@@ -260,7 +263,7 @@ fn invalid_requests_discard_the_batch_even_when_caught() {
         ),
         (
             "nota.set_mosaic_group({trackId,group:0,name:'x'.repeat(513)})",
-            "size or count limit",
+            "invalid Mosaic edit",
         ),
         (
             "nota.group_devices({trackId,withInstrument:true}); nota.set_mosaic_group({trackId,group:-1})",
@@ -290,14 +293,8 @@ fn invalid_requests_discard_the_batch_even_when_caught() {
             }}}});
         "#
         );
-        let outcome = execute(&host, &session, &source, &cancel);
-        assert!(
-            matches!(outcome, Err(ScriptError::Rejected(ref reason)) if reason.contains(expected)),
-            "{request}: {}",
-            outcome
-                .err()
-                .map_or_else(|| "accepted".into(), |err| err.to_string())
-        );
+        let reason = refused(&source, |source| execute(&host, &session, source, &cancel));
+        assert!(reason.contains(expected), "{request}: {reason}");
     }
     let readonly = "tool({can:'read',run(){nota.set_mosaic_group({trackId:1,group:-1});}});";
     assert!(

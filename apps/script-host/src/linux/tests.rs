@@ -19,7 +19,9 @@ fn denied(number: libc::c_long, args: [usize; 6]) {
 #[test]
 fn native_policy_closes_inheritance_and_denies_io() {
     const FIXTURE: &str = "NDMS_LINUX_SANDBOX_TEST_FIXTURE";
+    const LISTENER: &str = "NDMS_LINUX_SANDBOX_TEST_LISTENER";
     if let Some(path) = std::env::var_os(FIXTURE) {
+        let listener = std::env::var_os(LISTENER).is_some();
         let inherited = File::open(path).unwrap().into_raw_fd();
         assert!(inherited > 2);
         super::close_descriptors().unwrap();
@@ -28,7 +30,18 @@ fn native_policy_closes_inheritance_and_denies_io() {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EBADF)
         );
-        super::enter_sandbox().unwrap();
+        let mut deadline = super::enter_sandbox(listener).unwrap();
+        assert_eq!(deadline.watch(true).is_ok(), listener);
+        denied(
+            libc::SYS_timer_settime,
+            [deadline.0 as usize + 1, 0, 0, 0, 0, 0],
+        );
+        denied(
+            libc::SYS_timer_settime,
+            [deadline.0 as usize, 1, 0, 0, 0, 0],
+        );
+        denied(libc::SYS_timer_create, [0; 6]);
+        denied(libc::SYS_timer_delete, [deadline.0 as usize, 0, 0, 0, 0, 0]);
         denied(
             libc::SYS_openat,
             [
@@ -108,21 +121,27 @@ fn native_policy_closes_inheritance_and_denies_io() {
         unsafe { libc::_exit(0) }
     }
     let fixture = tempfile::NamedTempFile::new().unwrap();
-    let result = Command::new(std::env::current_exe().unwrap())
-        .env(FIXTURE, fixture.path())
-        .stdin(Stdio::piped())
-        .args([
-            "--exact",
-            "linux::tests::native_policy_closes_inheritance_and_denies_io",
-            "--nocapture",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{} {} {}",
-        result.status,
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+    for listener in [false, true] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        if listener {
+            command.env(LISTENER, "1");
+        }
+        let result = command
+            .env(FIXTURE, fixture.path())
+            .stdin(Stdio::piped())
+            .args([
+                "--exact",
+                "linux::tests::native_policy_closes_inheritance_and_denies_io",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "listener {listener}: {} {} {}",
+            result.status,
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }

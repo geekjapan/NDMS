@@ -240,7 +240,6 @@ impl Desktop {
                 loop_record_replace: self.recording.loop_record_replace(),
                 session_selection: None,
             },
-            None,
             &mut self.device_editor,
         );
         if let Some(run) = &mut self.scripts.pending {

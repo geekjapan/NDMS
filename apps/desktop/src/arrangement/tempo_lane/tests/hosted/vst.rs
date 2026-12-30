@@ -20,6 +20,15 @@ fn wait_for_worker(ui: &mut Harness) {
     }
 }
 
+pub(in super::super) fn connect_silent_output(ui: &mut Harness) {
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    ui.app
+        .playback
+        .prepare_test_output(&ui.ctx, session, None)
+        .unwrap();
+    wait_for_worker(ui);
+}
+
 fn click(ui: &mut Harness, label: &str) {
     let at = rect(&ui.frame(vec![], Modifiers::NONE), label).center();
     ui.click(at, PointerButton::Primary);
@@ -57,12 +66,7 @@ fn f0988_vst3_instrument_picker_saves_and_plays_the_selected_lane() {
             .unwrap();
     };
     approve(&mut ui);
-    let session = &ui.app.workspace.as_ref().unwrap().session;
-    ui.app
-        .playback
-        .prepare_test_output(&ui.ctx, session, None)
-        .unwrap();
-    wait_for_worker(&mut ui);
+    connect_silent_output(&mut ui);
     assert!(
         ui.app
             .playback
