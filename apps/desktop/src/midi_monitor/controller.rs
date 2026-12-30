@@ -5,7 +5,7 @@ mod handshake;
 mod pages;
 pub(crate) use pages::{EditedPages, editor::menu as page_menu};
 pub(super) mod song;
-pub(super) use song::controller_menu;
+pub(super) use song::{controller_menu, target_item, target_menu};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -2206,7 +2206,10 @@ impl Controller {
                                     &mut edits.launches,
                                 )
                             });
-                        if (mapping || profile_actions) && !captured {
+                        // A pinned pad can still end the slot that is recording.
+                        let launching =
+                            launch_routing.is_some_and(|route| !route.recording.is_empty());
+                        if (mapping || profile_actions || launching) && !captured {
                             let explicit = self
                                 .preferences
                                 .binding(port, signal.control, session)
@@ -2280,9 +2283,9 @@ impl Controller {
                                         target,
                                         profile_input,
                                         &mut self.profile,
-                                        session,
-                                        &mut edits,
+                                        (session, &mut edits),
                                         mapping,
+                                        launch_routing,
                                     ) && (enabled || action.available_while_recording())
                                         && profile_actions
                                     {

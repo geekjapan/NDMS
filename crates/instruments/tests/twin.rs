@@ -476,7 +476,7 @@ fn single_layout_preserves_upper_delay_after_its_last_voice() {
 }
 
 #[test]
-fn new_layer_voice_fades_a_steal_in_the_previous_part_without_allocating() {
+fn new_layer_voice_fades_a_steal_in_its_new_part_without_allocating() {
     let state = layout_state(&[
         ("lo.pan", 0.0),
         ("up.pan", 1.0),
@@ -485,23 +485,29 @@ fn new_layer_voice_fades_a_steal_in_the_previous_part_without_allocating() {
         ("lo.a.aenvr", 0.75),
     ]);
     let layer = ndms_instruments::with_parameter_value(18, Some(&state), 0, 0.5).unwrap();
-    let mut old = new(Some(&state), 48_000).unwrap();
-    let mut new = new(Some(&layer), 48_000).unwrap();
-    let notes = std::array::from_fn::<_, 12, _>(|index| on(0, 48 + index as u8));
-    let mut first = [[0.0; 2]; 4096];
-    old.process(&mut first, &notes);
-    assert_eq!(old.active_voices(), Some(12));
-    let mut tail = [[0.0; 2]; 32];
-    let mut stolen = [[0.0; 2]; 1024];
-    allocator::assert_no_heap(|| {
-        assert!(new.continue_parameter_from(&mut old, 0, 0.5));
-        new.process(&mut tail, &[]);
-        new.process(&mut stolen, &[on(0, 72)]);
-    });
-    assert!(tail.iter().any(|frame| frame[0].abs() > 1e-3));
-    assert!(tail.iter().all(|frame| frame[1].abs() < 1e-6));
-    assert!(stolen[..100].iter().all(|frame| frame[1].abs() < 1e-6));
-    assert!(stolen[256..].iter().any(|frame| frame[1].abs() > 1e-3));
+    // A control interval is 32 frames. In the first case it has already released every voice of
+    // the old layout, so the note takes one over at once (TwinVoices.cpp:150-164). In the second
+    // case the note comes before it and steals a held voice, which belongs to Upper at once
+    // (TwinVoices.cpp:378) and takes its pan at the next interval, 16 frames later.
+    for (first, wait, pan) in [(4096, 32, 0), (4104, 8, 16)] {
+        let mut old = new(Some(&state), 48_000).unwrap();
+        let mut new = new(Some(&layer), 48_000).unwrap();
+        let notes = std::array::from_fn::<_, 12, _>(|index| on(0, 48 + index as u8));
+        old.process(&mut vec![[0.0; 2]; first], &notes);
+        assert_eq!(old.active_voices(), Some(12));
+        let mut tail = [[0.0; 2]; 32];
+        let mut next = [[0.0; 2]; 1024];
+        allocator::assert_no_heap(|| {
+            assert!(new.continue_parameter_from(&mut old, 0, 0.5));
+            new.process(&mut tail[..wait], &[]);
+            new.process(&mut next, &[on(0, 72)]);
+        });
+        assert!(tail.iter().any(|frame| frame[0].abs() > 1e-3));
+        assert!(tail.iter().all(|frame| frame[1].abs() < 1e-6));
+        assert!(next[..pan].iter().all(|frame| frame[1].abs() < 1e-6));
+        assert!(next[pan..100].iter().any(|frame| frame[1].abs() > 1e-3));
+        assert!(next[256..].iter().any(|frame| frame[1].abs() > 1e-3));
+    }
 }
 
 #[test]
@@ -774,6 +780,10 @@ fn structural_changes_release_all_old_slots_even_above_the_new_cap() {
                 "{id}"
             );
             synth.process(&mut block, &[]);
+            // Only sounding voices are released (Twin.cpp:361-365), so the note that still
+            // waited for its stolen voice plays on until its key goes up.
+            assert_eq!(synth.active_voices(), Some(1), "{id}");
+            synth.process(&mut block, &[off(0, 69)]);
             assert_eq!(synth.active_voices(), Some(0), "{id}");
             synth.process(&mut block, &[on(0, 71)]);
             let count = match id {
@@ -806,6 +816,9 @@ fn mode_change_is_local_and_voice_shares_recover_after_a_cap_increase() {
         automate(&mut synth, "mode", 1.);
         automate(&mut synth, "voices", 0.);
         automate(&mut synth, "share", 1.);
+        // The next control interval releases every voice, the new one too (Twin.cpp:357-365).
+        synth.process(&mut block, &[on(0, 48)]);
+        assert_eq!(synth.active_voices(), Some(0));
         synth.process(&mut block, &[on(0, 48)]);
         assert_eq!(synth.active_voices(), Some(2));
         automate(&mut synth, "voices", 1.);
@@ -819,6 +832,22 @@ fn mode_change_is_local_and_voice_shares_recover_after_a_cap_increase() {
         synth.process(&mut block, &[off(0, 48), off(0, 49)]);
         assert_eq!(synth.active_voices(), Some(0));
     });
+}
+
+/// The original forgets the key of a note that waits for a stolen voice while the voice mode
+/// changes, and never ends the note.
+#[test]
+fn a_note_that_waits_for_a_stolen_voice_ends_with_its_key_after_a_mode_change() {
+    let state = layout_state(&[("voices", 0.0), ("lo.a.aenvr", 0.0)]);
+    let mut synth = new(Some(&state), 48000).unwrap();
+    let mut block = [[0.; 2]; 1024];
+    synth.process(&mut block, &[on(0, 60), on(0, 62), on(0, 64), on(0, 65)]);
+    synth.process(&mut block[..32], &[on(0, 69)]);
+    automate(&mut synth, "lo.voicemode", 1.);
+    synth.process(&mut block, &[]);
+    assert_eq!(synth.active_voices(), Some(1));
+    synth.process(&mut block, &[off(0, 69)]);
+    assert_eq!(synth.active_voices(), Some(0));
 }
 
 // Last stereo frame of each 512-frame interval from Nota ea4778c2 at 48 kHz.

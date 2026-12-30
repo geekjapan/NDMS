@@ -2128,6 +2128,9 @@ impl Desktop {
                 workspace.editor.clip_panel_side =
                     self.settings.preview().dock_placement.clip_panel;
                 workspace.editor.clip_panel = self.settings.current.clip_panel;
+                workspace
+                    .editor
+                    .set_tool_options(self.settings.current.clip_tools);
                 workspace.editor.set_arrangement_references(
                     workspace
                         .arrangement
@@ -2176,6 +2179,7 @@ impl Desktop {
                 };
                 self.settings.current.clip_grid = workspace.editor.grid_settings;
                 self.settings.current.clip_panel = workspace.editor.clip_panel;
+                self.settings.current.clip_tools = workspace.editor.tool_options();
                 self.settings.current.piano_roll_label_all_notes = workspace.editor.label_all_notes;
                 self.settings
                     .current
@@ -2281,6 +2285,9 @@ impl Desktop {
             .clone_from(&self.settings.current.controller_lanes);
         workspace.editor.clip_panel_side = clip_panel_side;
         workspace.editor.clip_panel = self.settings.current.clip_panel;
+        workspace
+            .editor
+            .set_tool_options(self.settings.current.clip_tools);
         workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
         workspace
             .editor
@@ -2362,6 +2369,7 @@ impl Desktop {
         }
         self.settings.current.clip_grid = workspace.editor.grid_settings;
         self.settings.current.clip_panel = workspace.editor.clip_panel;
+        self.settings.current.clip_tools = workspace.editor.tool_options();
         self.settings.current.piano_roll_label_all_notes = workspace.editor.label_all_notes;
         self.settings
             .current

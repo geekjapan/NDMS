@@ -77,8 +77,12 @@ pub(super) fn authored_effect(
     document: &ProjectDocument,
     rate: f64,
 ) -> Option<Effect> {
-    const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
     let kind = u32::try_from(node["builtinKind"].as_u64()?).ok()?;
+    let limit = if kind == 15 {
+        ndms_project::MAX_STRATA_STATE_BYTES
+    } else {
+        ndms_project::MAX_STATE_BYTES
+    } as u64;
     if !builtin_is_supported(kind) {
         return None;
     }
@@ -93,10 +97,10 @@ pub(super) fn authored_effect(
         let mut bytes = Vec::new();
         File::open(path)
             .ok()?
-            .take(MAX_STATE_BYTES + 1)
+            .take(limit + 1)
             .read_to_end(&mut bytes)
             .ok()?;
-        if bytes.len() as u64 > MAX_STATE_BYTES {
+        if bytes.len() as u64 > limit {
             return None;
         }
         Some(bytes)

@@ -533,6 +533,9 @@ pub(crate) struct Twin {
     sequence: Sequence,
     quiet_frames: usize,
     upper_quiet_frames: Option<usize>,
+    /// The layout and voice modes that the last control interval played.
+    settled: Option<Layout>,
+    modes: [Option<usize>; 2],
     layout: Layout,
     pending: automation::Pending,
     split: u8,
@@ -589,6 +592,8 @@ impl Twin {
             sequence,
             quiet_frames: 0,
             upper_quiet_frames: None,
+            settled: None,
+            modes: [None; 2],
             layout,
             pending: automation::Pending::default(),
             split: steps(global(Global::GSplitKey), 127.0) as u8,
@@ -662,34 +667,50 @@ impl Twin {
     fn release_part(&mut self, part: usize) {
         self.parts[part].held = Held::default();
         for voice in &mut self.voices {
-            if voice.pending.is_some_and(|note| note.part == part) {
-                voice.pending = None;
-            }
             if voice.gate && voice.part == part {
                 voice.release(voice.release_velocity);
             }
         }
     }
 
-    fn set_layout(&mut self, layout: Layout) {
-        if self.layout == layout {
-            return;
-        }
-        self.layout = layout;
-        self.release_part(0);
-        self.release_part(1);
+    /// Release what a new layout, voice share, cap or voice mode no longer fits, at the control
+    /// interval after the change. A note that started in between ends with the others, and one
+    /// still waiting for its stolen voice plays on (Twin.cpp:357-384).
+    fn settle_layout(&mut self) {
         if self
-            .voices
-            .iter()
-            .any(|voice| voice.active && voice.part == 1)
+            .settled
+            .replace(self.layout)
+            .is_some_and(|settled| settled != self.layout)
         {
-            self.upper_quiet_frames = Some(0);
+            self.release_part(0);
+            self.release_part(1);
+        }
+        if self.layout.mode == 0 {
+            for voice in &mut self.voices {
+                if voice.pending.is_some_and(|note| note.part == 1) {
+                    voice.pending = None;
+                }
+                if voice.active && voice.part == 1 {
+                    self.upper_quiet_frames.get_or_insert(0);
+                }
+            }
+        }
+        for part in 0..if self.layout.mode == 0 { 1 } else { 2 } {
+            let mode = self.parts[part].controls.mode;
+            if self.modes[part]
+                .replace(mode)
+                .is_some_and(|settled| settled != mode)
+            {
+                self.release_part(part);
+            }
         }
     }
 
     fn place_note(&mut self, index: usize, note: Note, steal: bool) {
         let voice = &mut self.voices[index];
-        if steal || (voice.active && voice.part != note.part) {
+        // A stolen voice fades out in the part of its new note (TwinVoices.cpp:376-389).
+        voice.part = note.part;
+        if steal {
             voice.pending = Some(note);
             voice.fade = self.fade_length;
             voice.gate = false;
@@ -867,19 +888,23 @@ impl Twin {
             let slice = self.slice(part);
             let held = self.parts[part].held.remove(key);
             let ctl = self.parts[part].controls;
-            if ctl.mode == 0 {
-                for voice in &mut self.voices[slice] {
-                    if voice.gate && !voice.sequence && voice.note == key {
+            // A note that waited for its stolen voice outlives a change of the voice mode, which
+            // forgets the held keys. The original leaves it ringing (TwinVoices.cpp:425). Here
+            // its key still ends it.
+            if ctl.mode == 0 || !held {
+                // A changed share may have moved the slice away from a voice it still plays.
+                for voice in &mut self.voices {
+                    if voice.gate && voice.part == part && !voice.sequence && voice.note == key {
                         voice.release(velocity);
                     }
                     if voice
                         .pending
-                        .is_some_and(|note| !note.sequence && note.key == key)
+                        .is_some_and(|note| note.part == part && !note.sequence && note.key == key)
                     {
                         voice.pending = None;
                     }
                 }
-            } else if held {
+            } else {
                 let fallback = self.parts[part].held.last();
                 for voice in &mut self.voices[slice] {
                     if let Some(note) = &mut voice.pending
@@ -1055,6 +1080,7 @@ impl Twin {
                 }
             }
         }
+        self.settle_layout();
     }
 }
 
@@ -1356,11 +1382,8 @@ impl VoiceEngine for Twin {
                         self.voices[index].fade -= 1;
                         if self.voices[index].fade == 0 {
                             if let Some(note) = self.voices[index].pending.take() {
-                                let voice = &mut self.voices[index];
-                                if voice.part != note.part {
-                                    voice.active = false;
-                                }
-                                voice.envs.iter_mut().for_each(|env| env.level = 0.0);
+                                let envs = &mut self.voices[index].envs;
+                                envs.iter_mut().for_each(|env| env.level = 0.0);
                                 self.start(index, note);
                             } else {
                                 self.voices[index].active = false;

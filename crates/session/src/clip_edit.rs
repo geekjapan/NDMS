@@ -10,7 +10,10 @@ use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
 use crate::audio_clock::{split_fade_beats, whole_frames};
-use crate::audio_region::{AudioRegion, AudioSource, end_moved_timing};
+use crate::audio_region::{
+    AudioRegion, AudioSource, end_moved_timing, forget_marked_region, keep_marked_region,
+    warp_markers_fit,
+};
 use crate::edit::{Candidate, list, object, set_number, source_id, validate_number, validate_span};
 use crate::identity::{ClipIdentity, ClipPosition, items};
 use crate::section_edit::shape_beats;
@@ -149,12 +152,18 @@ fn edit_clip(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionE
             split_at_beat(edit, *clip, *beat, *fade_at_cut)?;
         }
         SetClipEnvelope { clip, lane, points } => {
-            let pos = position(edit, *clip, ClipKind::Audio)?;
-            let low = if *lane == crate::ClipEnvelopeLane::Pan {
-                -1.0
-            } else {
-                0.0
-            };
+            use crate::ClipEnvelopeLane::{Pan, Velocity, Volume};
+            let pos = edit.clip_position(*clip)?;
+            if match pos.kind {
+                ClipKind::Audio => *lane == Velocity,
+                // A Session MIDI clip has no envelopes (ClipEditorView.cs:97).
+                ClipKind::Midi => pos.session || !matches!(lane, Velocity | Volume),
+            } {
+                return Err(SessionError::InvalidEdit(
+                    "this clip does not have that envelope",
+                ));
+            }
+            let low = if *lane == Pan { -1.0 } else { 0.0 };
             for point in points {
                 if !point.beat.is_finite()
                     || !(low..=1.0).contains(&point.value)
@@ -168,7 +177,7 @@ fn edit_clip(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionE
                     "clip envelope points must be ordered",
                 ));
             }
-            let data = object(edit.clip_mut(pos)?, "audio clip")?;
+            let data = object(edit.clip_mut(pos)?, "clip")?;
             let field = lane.field();
             if points.is_empty() {
                 data.remove(field);
@@ -740,22 +749,15 @@ fn set_source_region(
     } else {
         length
     };
-    if source_region(clip, available)? == (offset, effective) {
+    let previous = source_region(clip, available)?;
+    if previous == (offset, effective) {
         return Ok(());
     }
-    clear_bypassed_warp(clip)?;
+    ensure_known_markers(clip)?;
+    keep_marked_region(clip, previous, (offset, effective));
     set_number(clip, "sourceOffsetFrames", offset, 0.)?;
     if clip["lengthFrames"].as_u64().unwrap_or(0) != length {
         object(clip, "audio clip")?.insert("lengthFrames".into(), json!(length));
-    }
-    Ok(())
-}
-
-fn clear_bypassed_warp(clip: &mut Value) -> Result<(), SessionError> {
-    ensure_known_markers(clip)?;
-    let fields = object(clip, "audio clip")?;
-    for key in ["warpMarkers", "warpBeats", "warpPlayStart", "warpPlayEnd"] {
-        fields.remove(key);
     }
     Ok(())
 }
@@ -893,7 +895,9 @@ fn split(
         };
         (fade, end)
     });
+    ensure_known_markers(original)?;
     let right_length = length - split_frame;
+    let whole = (offset, length);
     let reversed = original["reversed"].as_bool().unwrap_or(false);
     let mut right = original.clone();
     right["startBeat"] = json!(beat);
@@ -911,8 +915,9 @@ fn split(
     left["lengthFrames"] = json!(split_frame);
     left["joinedEdges"] = json!(2 | (edges & 1));
     object(left, "audio clip")?.remove("clipSourceId");
-    clear_bypassed_warp(left)?;
-    clear_bypassed_warp(&mut right)?;
+    keep_marked_region(left, whole, source_region(left, geometry.frames)?);
+    let half = source_region(&right, geometry.frames)?;
+    keep_marked_region(&mut right, whole, half);
     if let Some((fade, end)) = split_adsr {
         set_cut_adsr(left, fade, beat - start, false)?;
         set_cut_adsr(&mut right, fade, end - beat, true)?;
@@ -956,12 +961,11 @@ fn split_at_beat(
     if !(beat > span.start + 1e-6 && beat < span.end - 1e-6) {
         return Err(SessionError::InvalidEdit("split must be inside the clip"));
     }
+    if original["warpEnabled"].as_i64().unwrap_or(0) == 0 && original["loop"].is_null() {
+        ensure_known_markers(original)?;
+    }
     let (mut left, _) = media.arrangement_slice(original, &span, span.start, beat, true)?;
     let (mut right, _) = media.arrangement_slice(original, &span, beat, span.end, true)?;
-    if original["warpEnabled"].as_i64().unwrap_or(0) == 0 && original["loop"].is_null() {
-        clear_bypassed_warp(&mut left)?;
-        clear_bypassed_warp(&mut right)?;
-    }
     // Both halves of a loop keep reading the whole clip's ADSR.
     if original["loop"].is_null() {
         let length = shape_beats(&left, beat - span.start)?;
@@ -1239,6 +1243,12 @@ pub(super) fn set_warp(
                         && old["beat"].as_f64() == Some(mark.beat)
                 })
         });
+    if !enabled && !same_markers && !warp_markers_fit(clip) {
+        // The kept markers belong to a region that the clip no longer plays, with their trim.
+        let data = object(clip, "audio clip")?;
+        data.remove("warpPlayStart");
+        data.remove("warpPlayEnd");
+    }
     if clip
         .get("warpPlayEnd")
         .and_then(Value::as_f64)
@@ -1254,6 +1264,7 @@ pub(super) fn set_warp(
     if !same_markers {
         ensure_known_markers(clip)?;
     }
+    forget_marked_region(clip);
     let data = object(clip, "audio clip")?;
     data.insert("warpEnabled".into(), json!(1));
     data.insert("warpMode".into(), json!(mode));
@@ -1576,7 +1587,7 @@ fn envelope_points(envelope: &Value) -> Result<Vec<EnvelopePoint<'_>>, SessionEr
             })
         })
         .collect::<Result<Vec<_>, SessionError>>()?;
-    if !points.windows(2).all(|pair| pair[0].beat < pair[1].beat) {
+    if !points.windows(2).all(|pair| pair[0].beat <= pair[1].beat) {
         return Err(SessionError::MalformedField("volumeEnvelope"));
     }
     Ok(points)
@@ -1586,36 +1597,39 @@ fn envelope_points(envelope: &Value) -> Result<Vec<EnvelopePoint<'_>>, SessionEr
 // in source time and are therefore carried in full on each loop piece.
 fn slice_envelope(points: &[EnvelopePoint<'_>], begin: f64, end: f64) -> Vec<Value> {
     const EPSILON: f64 = 1e-9;
+    let node = |at: f64, point: Option<&EnvelopePoint<'_>>| {
+        let mut node = point.map_or_else(|| json!({}), |point| point.original.clone());
+        node["beat"] = json!(at - begin);
+        node["value"] = json!(point.map_or_else(
+            || envelope_value(points, points.partition_point(|point| point.beat <= at), at),
+            |point| point.value
+        ));
+        let next = points.partition_point(|point| point.beat <= at + EPSILON);
+        let curve = if next > 0 && next < points.len() {
+            let previous = &points[next - 1];
+            let next = &points[next];
+            let fraction =
+                (end.min(next.beat) - at.max(previous.beat)) / (next.beat - previous.beat);
+            previous.curve * fraction.clamp(0., 1.)
+        } else {
+            0.
+        };
+        node["curve"] = json!(curve);
+        node
+    };
+    // Two points on one beat make a jump. An edge on it reads the first one, and both stay
+    // inside the piece (laneSliceExact, ClipHelpers.h:133).
+    let edge = |at: f64| {
+        let first = points.partition_point(|point| point.beat < at);
+        node(at, points.get(first).filter(|point| point.beat == at))
+    };
     let interior = points
         .iter()
-        .map(|point| point.beat)
-        .filter(|beat| *beat > begin + EPSILON && *beat < end - EPSILON);
-    std::iter::once(begin)
+        .filter(|point| point.beat > begin + EPSILON && point.beat < end - EPSILON)
+        .map(|point| node(point.beat, Some(point)));
+    std::iter::once(edge(begin))
         .chain(interior)
-        .chain(std::iter::once(end))
-        .map(|at| {
-            let upper = points.partition_point(|point| point.beat <= at);
-            let previous = &points[upper.saturating_sub(1)];
-            let mut node = if previous.beat == at {
-                previous.original.clone()
-            } else {
-                json!({})
-            };
-            node["beat"] = json!(at - begin);
-            node["value"] = json!(envelope_value(points, upper, at));
-            let next = points.partition_point(|point| point.beat <= at + EPSILON);
-            let curve = if next > 0 && next < points.len() {
-                let previous = &points[next - 1];
-                let next = &points[next];
-                let fraction =
-                    (end.min(next.beat) - at.max(previous.beat)) / (next.beat - previous.beat);
-                previous.curve * fraction.clamp(0., 1.)
-            } else {
-                0.
-            };
-            node["curve"] = json!(curve);
-            node
-        })
+        .chain(std::iter::once(edge(end)))
         .collect()
 }
 

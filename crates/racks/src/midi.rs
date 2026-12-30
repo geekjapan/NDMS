@@ -332,6 +332,12 @@ impl MidiRack {
         }
     }
 
+    pub fn forget_roll(&mut self) {
+        for branch in &mut self.branches {
+            branch.effects.forget_roll();
+        }
+    }
+
     pub fn set_sample_phase(&mut self, phase: f64) {
         for branch in &mut self.branches {
             branch.effects.set_sample_phase(phase);
@@ -747,7 +753,11 @@ impl MidiRack {
                         );
                     }
                 },
-                |_| {},
+                |slot| {
+                    if let Some(readback) = &self.readback {
+                        readback.midi_output(index, slot);
+                    }
+                },
             );
             if let Some(readback) = &self.readback {
                 let activity = if active {

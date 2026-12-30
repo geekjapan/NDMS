@@ -36,6 +36,53 @@ pub fn end_moved_timing(original: &Value, edited: &mut Value) {
     }
 }
 
+/// The source region, `[offset, frames]`, that the warp markers of an unwarped clip were placed
+/// on. A clip holds it only while a trim or a cut has it play another region.
+const MARKED_REGION: &str = "warpMarkedRegion";
+
+fn unwarped_markers(clip: &Value) -> bool {
+    clip["warpEnabled"].as_i64().unwrap_or(0) == 0
+        && clip["warpMarkers"]
+            .as_array()
+            .is_some_and(|markers| markers.len() >= 2)
+}
+
+/// Whether the markers that an unwarped clip keeps come back when warp is turned on
+/// (warpMarkersRestorable, ClipWarpOps.cpp:190).
+pub fn warp_markers_fit(clip: &Value) -> bool {
+    clip["warpMarkers"]
+        .as_array()
+        .is_some_and(|markers| markers.len() >= 2)
+        && clip["warpBeats"].as_f64().unwrap_or(0.) > 0.
+        && clip[MARKED_REGION].is_null()
+}
+
+/// Remember which region the markers of an unwarped clip fit when its region changes. They fit
+/// again as soon as the clip plays that region (stampWarpOffRegion, ClipWarpOps.cpp:183).
+pub fn keep_marked_region(clip: &mut Value, from: (f64, u64), to: (f64, u64)) {
+    if !unwarped_markers(clip) {
+        return;
+    }
+    let saved = &clip[MARKED_REGION];
+    let fits = if saved.is_null() {
+        from == to
+    } else {
+        saved[0].as_f64() == Some(to.0) && saved[1].as_u64() == Some(to.1)
+    };
+    if fits {
+        forget_marked_region(clip);
+    } else if saved.is_null() {
+        clip[MARKED_REGION] = serde_json::json!([from.0, from.1]);
+    }
+}
+
+/// The markers were placed anew, or warp plays them.
+pub fn forget_marked_region(clip: &mut Value) {
+    if let Some(fields) = clip.as_object_mut() {
+        fields.remove(MARKED_REGION);
+    }
+}
+
 const MIN_BEATS: f64 = 1e-4;
 
 /// The file behind a clip that is not warped.

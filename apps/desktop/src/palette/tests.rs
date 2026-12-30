@@ -5,6 +5,7 @@ use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId};
 use serde_json::json;
 
 mod commands;
+mod envelope_edits;
 #[cfg(any(
     target_os = "macos",
     all(target_os = "linux", target_pointer_width = "64")

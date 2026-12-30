@@ -4,7 +4,7 @@ use ndms_plugins::PluginError;
 use plughost_core::{PluginInfo, PluginState};
 
 pub(super) fn decode(info: &PluginInfo, bytes: &[u8]) -> Result<PluginState, PluginError> {
-    if bytes.len() > 32 * 1024 {
+    if bytes.len() > ndms_plugins::PluginState::MAX_BYTES {
         return Err(PluginError::InvalidState);
     }
     if let Some(payload) = bytes.strip_prefix(b"VC2!") {
@@ -112,6 +112,11 @@ mod tests {
         let mono = decode(&info, &simple).unwrap();
         assert_eq!(mono.component(), [255]);
         assert!(mono.controller().is_none());
+        let large = juce(&format!(
+            "<VST3PluginState><IComponent>24576.{}</IComponent></VST3PluginState>",
+            ".".repeat(32768)
+        ));
+        assert_eq!(decode(&info, &large).unwrap().component(), [0; 24576]);
     }
 
     #[test]
@@ -164,10 +169,6 @@ mod tests {
         }
         bytes[4] += 1;
         bad(&bytes);
-        bad(&juce(&format!(
-            "<VST3PluginState><IComponent>24576.{}</IComponent></VST3PluginState>",
-            ".".repeat(32768)
-        )));
         bad(b"PHST");
     }
 }

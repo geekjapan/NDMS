@@ -962,18 +962,22 @@ fn plug_in_presets_name_their_plug_in() {
             }
         }
     }
-    let large = STANDARD.encode(vec![1; 32 * 1024 + 1]);
-    for (id, state) in [
-        (json!(""), ""),
-        (json!("vst9:1"), ""),
-        (json!("CLAP-Echo Box-5f03-4e444732"), ""),
-        (json!("VST3-Echo Box-4e444732"), ""),
-        (json!(null), ""),
-        (json!(NOTA_GAIN), &*large),
+    for id in [
+        json!(""),
+        json!("vst9:1"),
+        json!("CLAP-Echo Box-5f03-4e444732"),
+        json!("VST3-Echo Box-4e444732"),
+        json!(null),
     ] {
-        let file = json!({"Type": "plugin-effect", "PluginId": id, "StateBase64": state});
+        let file = json!({"Type": "plugin-effect", "PluginId": id, "StateBase64": ""});
         assert!(folder.read(&file).is_err(), "{id}");
     }
+    // Nota hands the state over whatever its length (PresetService.cs:508-519).
+    let large = vec![1; 32 * 1024 + 1];
+    let state = STANDARD.encode(&large);
+    let file = json!({"Type": "plugin-effect", "PluginId": "vst2:4e444732", "StateBase64": state});
+    let preset = reopen(&folder.whole(&file));
+    assert_eq!(preset.plugin_state().unwrap().as_bytes(), large);
 }
 
 #[test]
@@ -1054,10 +1058,7 @@ fn racks_keep_the_plug_ins_that_nota_named() {
         let state = base64(&state.encode().unwrap());
         with(instrument(3), json!({"StateBase64": state}))
     };
-    let mut preset = folder.part(
-        &file(&state),
-        "settings of 1 plug-in in the rack are too large",
-    );
+    let mut preset = folder.whole(&file(&state));
     let children = |state: &RackState| {
         let chain = &state.chains[0];
         let pad = &chain.instrument.payload.rack().unwrap().chains[0].instrument;
@@ -1080,7 +1081,7 @@ fn racks_keep_the_plug_ins_that_nota_named() {
         row(NOTA_GAIN, b"gain", true),
         row(vst2, b"echo", true),
         row("VST3-Absent-1-2", b"kept", true),
-        row("VST3-Absent-1-2", b"", true),
+        row("VST3-Absent-1-2", &[1; 32 * 1024 + 1], true),
     ];
     assert_eq!(read(&preset), waiting);
     let approved = [

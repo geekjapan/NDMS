@@ -27,6 +27,8 @@ pub use pitch_wheel::PitchWheel;
 pub use recovery::{recover_state, state_is_damaged};
 mod rhythm;
 pub use rhythm::{render_rhythm_voice, rhythm_voice_row};
+mod root_name;
+pub use root_name::detect_root;
 mod sampler;
 mod sampler_program;
 mod synth;

@@ -151,7 +151,8 @@ fn no_result_after_failure_or_permission_loss() {
         "while(true){}",
         "return Promise.resolve(1);",
         "nota.set_tempo({bpm:90});",
-        "return nota.export_master({path:'bad',totalBeats:0});",
+        // A length of 0 is raised to 0.25 beats (ExportTools.cs:55), but a path is never accepted.
+        "return nota.export_master({path:'../bad',totalBeats:1});",
     ] {
         let mut run = Run::new();
         let code = format!(

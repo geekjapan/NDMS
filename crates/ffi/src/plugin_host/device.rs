@@ -9,6 +9,11 @@ use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use ndms_instruments::{Instrument, REGISTRATIONS, Registration};
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+use ndms_plugins::PluginState;
 use ndms_project::ProjectDocument;
 use ndms_racks::links::{CvTarget, LinkOwner};
 use ndms_racks::{Child, Payload, RackKind, RackState};
@@ -365,7 +370,7 @@ pub(super) fn persist_effect_state(
     let row = target
         .read(document.manifest())
         .ok_or(NotaResult::InvalidArg)?;
-    if read_blob(document, row, "state", 32 * 1024).as_deref() == Some(bytes) {
+    if read_blob(document, row, "state", PluginState::MAX_BYTES).as_deref() == Some(bytes) {
         return Ok(());
     }
     let edited = put_blob(document, target, "state", bytes, None)?;
@@ -1191,7 +1196,9 @@ pub(crate) fn set_parameter(
         && let Some(device) = target.read(engine.document().manifest())
         && device["bypassed"].as_bool() != Some(true)
         && let Some(registration) = target.registration(device)
-        && ndms_instruments::supports_live_parameter(registration.kind, index)
+        // The card size is stored with the controls, and must not restart the sound.
+        && (ndms_instruments::supports_live_parameter(registration.kind, index)
+            || registration.parameters.get(index).is_some_and(|parameter| parameter.id == "view"))
     {
         return engine.edit_instrument_parameter(
             document,

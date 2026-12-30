@@ -463,8 +463,8 @@ static TOOLS: &[Tool] = &[
         Read,
         "List shipped presets for supported built-in devices."
     ),
-    tool!("apply_factory_preset", ["library"], Change, "Apply a factory preset by id. Instruments create a new track. Effects append to targetTrackId. Returns an empty string on success or a warning.", "id":"string","targetTrackId":"integer?" = 0),
-    tool!("apply_factory_preset_in_place", ["library"], Change, "Apply a factory preset to a matching existing device. Use deviceIndex -1 for the track instrument.", "id":"string","trackId":"integer","deviceIndex":"integer"),
+    tool!("apply_factory_preset", ["library"], Change, "Apply a factory preset by id. Instruments create a new track. Effects append to targetTrackId, which can be the overview's masterTrackId for an audio effect. Returns an empty string on success or a warning.", "id":"string","targetTrackId":"integer?"),
+    tool!("apply_factory_preset_in_place", ["library"], Change, "Apply a factory preset to a matching existing device. Use deviceIndex -1 for the track instrument. The overview's masterTrackId addresses the Master's audio effects.", "id":"string","trackId":"integer","deviceIndex":"integer"),
     tool!("read_preset_state", ["library"], Read, "Read the preset id, name and whether sound parameters changed. Use deviceIndex -1 for the instrument and midiEffect true for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","midiEffect":"boolean?" = false),
     tool!(
         "list_user_presets",
@@ -472,7 +472,7 @@ static TOOLS: &[Tool] = &[
         UserPresetView,
         "List owner-approved Browser presets. Use the returned opaque path value with apply_user_preset."
     ),
-    tool!("apply_user_preset", ["library"], UserPresetChange, "Apply an approved Browser preset. Instruments create a new track and effects append to targetTrackId. Returns an empty string on success or a warning.", "path":"string","targetTrackId":"integer"),
+    tool!("apply_user_preset", ["library"], UserPresetChange, "Apply an approved Browser preset. Instruments create a new track. Effects append to targetTrackId, which can be the overview's masterTrackId for an audio effect. Returns an empty string on success or a warning.", "path":"string","targetTrackId":"integer"),
     tool!("save_preset", ["library"], HostDestroy, "Ask the desktop owner to save a device, rack or hosted plug-in as a new Browser preset. Use deviceIndex -1 for the instrument or -1000 minus index for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","displayName":"string"),
     tool!("search_samples", ["library"], Samples, "Search the approved local sample index by names, kind, tempo, and key. Returns opaque sample references.", "kind":"string?", "bpmMin":"number?" = 0, "bpmMax":"number?" = 0, "key":"string?", "text":"string?", "limit":"integer?" = 50),
     tool!("get_sample_info", ["library"], Samples, "Read metadata for an approved sample reference returned by search_samples.", "path":"string"),
@@ -680,7 +680,7 @@ static TOOLS: &[Tool] = &[
         "List the approved capture device's already available inputs."
     ),
     tool!("get_track_midi_input", ["mixer"], MidiRoutes, "Read an instrument track's saved MIDI input channels and the owner-shared input handles in selectedInputs.", "trackId":"integer"),
-    tool!("set_track_midi_input", ["mixer"], MidiInputEdit, "Set a stopped instrument track's MIDI input to All inputs, one owner-shared handle and channel (0 means all channels), or inputs containing distinct owner-shared handles with channels per input. An empty inputs list means All inputs.", "trackId":"integer", "uid":"string?", "channel":"integer?" = 0, "inputs":"midi_inputs?"),
+    tool!("set_track_midi_input", ["mixer"], MidiInputEdit, "Set an instrument track's MIDI input to All inputs, one owner-shared handle and channel (0 means all channels), or inputs containing distinct owner-shared handles with channels per input. An empty inputs list means All inputs.", "trackId":"integer", "uid":"string?", "channel":"integer?" = 0, "inputs":"midi_inputs?"),
     tool!("get_midi_routes", ["arrangement"], MidiRoutes, "Read saved MIDI routes, internal MIDI sources, and availability of shared outputs. Filter source by all, an input handle, or track:<id>.", "source":"string?", "destination":"string?"),
     tool!("get_external_midi", ["arrangement"], MidiRoutes, "Read an External MIDI track's saved destination, channel and availability.", "trackId":"integer"),
     tool!(
@@ -698,7 +698,7 @@ static TOOLS: &[Tool] = &[
     tool!("rebind_midi_output_role", ["arrangement"], MidiOutputEdit, "Rebind an output role to an approved port while stopped. Preview returns the follower track names without editing.", "role":"string", "outputUid":"string", "preview":"boolean?" = false),
     tool!("set_external_midi", ["arrangement"], MidiOutputEdit, "Set an External MIDI track's destination to an approved port and its channel to 1–16 or keep for MPE.", "trackId":"integer", "outputUid":"string", "channel":"string?" = "1"),
     tool!("set_external_midi_role", ["arrangement"], MidiOutputEdit, "Set an External MIDI track to follow an output role and keep its channel.", "trackId":"integer", "role":"string"),
-    tool!("create_midi_output_role", ["arrangement"], MidiRoleEdit, "Create an unbound project MIDI output role.", "name":"string", "outputUid":"string?"),
+    tool!("create_midi_output_role", ["arrangement"], MidiRoleEdit, "Create a project MIDI output role, unbound or bound to an approved port.", "name":"string", "outputUid":"string?"),
     tool!("rename_midi_output_role", ["arrangement"], MidiRoleEdit, "Rename a saved MIDI output role by its published handle or name.", "role":"string","name":"string"),
     tool!("delete_midi_output_role", ["arrangement"], MidiRoleDelete, "Delete an unused MIDI output role by its published handle or name.", "role":"string"),
     tool!("get_track_input", ["mixer"], AudioInputs, "Read a track's saved hardware input and its availability.", "trackId":"integer"),
@@ -750,7 +750,7 @@ static TOOLS: &[Tool] = &[
         "get_cpu_load",
         ["settings"],
         CpuLoad,
-        "Read measured DSP and process CPU usage."
+        "Read CPU load. dspLoad is callback time over buffer length, from 0 to 1. processCpu is this app's use over the last few seconds in percent of one core, so it can exceed 100, and is null while still measuring."
     ),
     tool!("set_track_monitor", ["mixer"], MonitorControl, "Enable or disable monitoring of an audio track's previously approved record input.", "trackId":"integer","on":"boolean"),
     tool!("get_track_monitor", ["mixer"], Read, "Read the saved track input-monitor flag.", "trackId":"integer"),
@@ -812,7 +812,7 @@ static TOOLS: &[Tool] = &[
     tool!("add_midi_fx", ["devices"], Change, "Add a MIDI effect and return its index.", "trackId":"integer", "kind":"integer"),
     tool!("remove_midi_fx", ["devices"], Destroy, "Remove a MIDI effect.", "trackId":"integer", "index":"integer"),
     tool!("set_midi_fx_bypass", ["devices"], Change, "Bypass or enable a MIDI effect.", "trackId":"integer", "index":"integer", "bypassed":"boolean"),
-    tool!("create_multisample", ["instruments"], HostChange, "Request owner review to map the published-samples collection into a Mosaic instrument by note, layer, round robin and release. dryRun defaults to true. savePresets requires owner approval for the selected library folders.", "folder":"string","dryRun":"boolean?" = true,"instrument":"string?","trackId":"integer?" = -1,"savePresets":"boolean?" = false,"octave":"string?","edgeStretch":"integer?" = 12),
+    tool!("create_multisample", ["instruments"], HostChange, "Request owner review to map a shared folder, or the published-samples collection, into a Mosaic instrument by note, layer, round robin and release. Name the folder by its path or by any sample in it from search_samples. dryRun defaults to true. savePresets requires owner approval for the selected library folders.", "folder":"string","dryRun":"boolean?" = true,"instrument":"string?","trackId":"integer?" = -1,"savePresets":"boolean?" = false,"octave":"string?","edgeStretch":"integer?" = 12),
     tool!("import_sf2", ["instruments"], HostChange, "Request owner approval to import an approved SF2 reference into Mosaic. Preset accepts bank:program or a name. Omit trackId or use a nonpositive value to add a track.", "path":"string","trackId":"integer?" = -1,"preset":"string?"),
     tool!("import_sfz", ["instruments"], HostChange, "Request owner approval to import an approved SFZ reference and its selected dependencies into Mosaic. Controllers accepts comma-separated CC assignments such as 110=64.", "path":"string","trackId":"integer?" = -1,"controllers":"string?"),
     tool!(
@@ -1239,9 +1239,6 @@ pub(crate) fn edit(
             };
             apply(session, &[Command::SetSampleRoot { track, kind, root }])?;
             Ok(json!(true))
-        }
-        "apply_factory_preset" | "apply_factory_preset_in_place" => {
-            crate::presets::apply_factory(name, args, session, expected)
         }
         "undo" | "redo" => {
             let result = if name == "undo" {

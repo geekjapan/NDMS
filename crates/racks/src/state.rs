@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 // The NRK1 layout follows RackState.cpp at Nota ea4778c2d0b1048340542d955fdaec28642636e7.
 
-use crate::{MAX_BLOB_BYTES, RackError};
+use crate::{MAX_BLOB_BYTES, MAX_RACK_BYTES, RackError};
 
 const MAGIC: &[u8; 4] = b"NRK1";
 const CURRENT_VERSION: u32 = 11;
@@ -359,6 +359,25 @@ impl RackState {
         found
     }
 
+    /// Bytes of recorded Strata loops, which have their own size limit.
+    pub fn strata_bytes(&self) -> usize {
+        self.chains
+            .iter()
+            .map(|chain| {
+                let nested = match &chain.instrument.payload {
+                    Payload::Rack(rack) => rack.strata_bytes(),
+                    Payload::Bytes(_) => 0,
+                };
+                let loops = chain.effects.iter().filter(|effect| effect.kind == 15);
+                nested
+                    + loops
+                        .filter_map(|effect| effect.payload.bytes())
+                        .map(<[u8]>::len)
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+
     /// Emits the canonical rack layout, upgrading legacy prefixes and owned children.
     pub fn encode(&self) -> Result<Vec<u8>, RackError> {
         let bytes = encode(self, 0)?;
@@ -371,7 +390,7 @@ fn decode(kind: RackKind, bytes: &[u8], depth: usize) -> Result<RackState, RackE
     if depth > MAX_DEPTH {
         return Err(RackError::Invalid("rack nesting exceeds one level"));
     }
-    if bytes.len() > MAX_BLOB_BYTES {
+    if bytes.len() > MAX_RACK_BYTES {
         return Err(RackError::Invalid("rack state size"));
     }
     let mut input = Reader(bytes);
@@ -436,6 +455,9 @@ fn decode(kind: RackKind, bytes: &[u8], depth: usize) -> Result<RackState, RackE
     }
     if !input.0.is_empty() {
         return Err(RackError::Invalid("trailing rack bytes"));
+    }
+    if bytes.len() - rack.strata_bytes() > MAX_BLOB_BYTES {
+        return Err(RackError::Invalid("rack state size"));
     }
     Ok(rack)
 }
@@ -841,7 +863,7 @@ impl Writer {
     }
 
     fn space(&self, size: usize) -> Result<(), RackError> {
-        if self.0.len().saturating_add(size) > MAX_BLOB_BYTES {
+        if self.0.len().saturating_add(size) > MAX_RACK_BYTES {
             return Err(RackError::Invalid("rack state size"));
         }
         Ok(())
