@@ -12,13 +12,14 @@ mod journal;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use ndms_recording::{
-    AudioRoute, LoopClock, LoopRegion, MidiMode, MidiRoute, ProjectLoop, ProjectTempo, Recorder,
-    Recording, RecordingConfig, RecordingSpan, Source, open_arrangement_with_midi_previews,
-    open_with_manual_tempo,
+    AudioRoute, LaneLead, LoopClock, LoopRegion, MidiMode, MidiRoute, ProjectLoop, ProjectTempo,
+    Recorder, Recording, RecordingConfig, RecordingSpan, Source, TempoLane,
+    open_arrangement_with_midi_previews, open_with_manual_tempo,
 };
-use ndms_session::{Command, ProjectSession};
-use ndms_transport::TempoMap;
+use ndms_session::{AutomationBreakpoint, Command, ProjectSession};
+use ndms_transport::{TempoMap, TempoPoint};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const GENERATION: u64 = 7;
@@ -116,6 +117,7 @@ fn edit(frame: u64, position: u64, bpm: f64, previous: f64) -> ProjectTempo {
         held: false,
         region: Some(region),
         count_in: None,
+        lane: None,
     }
 }
 
@@ -143,9 +145,9 @@ fn take(
         for &(frame, kind) in events {
             assert_eq!(stream.midi.push(GENERATION, frame, &[midi(kind)]), 1);
         }
-        for &change in changes {
-            recorder.follow_loop(&change).unwrap();
-            assert!(stream.session.project_tempo(GENERATION, change));
+        for change in changes {
+            recorder.follow_loop(change).unwrap();
+            assert!((stream.session).project_tempo(GENERATION, change.clone()));
         }
         let directory = recorder.directory().to_owned();
         if finish {
@@ -260,7 +262,7 @@ fn a_tempo_edit_moves_the_wrap_of_the_notes_and_keeps_every_audio_lap() {
         for audio in [true, false] {
             for recording in take(
                 config(START, audio, MidiMode::Overdub),
-                &[change],
+                std::slice::from_ref(&change),
                 &notes(&played),
                 end,
                 |_| {},
@@ -323,6 +325,7 @@ fn a_tempo_held_over_the_lane_keeps_the_beat_and_the_laps_layout() {
             beat,
         )),
         count_in: None,
+        lane: None,
     };
     // Held at 150 BPM, the playhead wraps after the beats that are left, and every 76,800 frames
     // after that. The second edit comes one beat into the next lap.
@@ -386,6 +389,162 @@ fn a_tempo_held_over_the_lane_keeps_the_beat_and_the_laps_layout() {
     }
 }
 
+/// A hand writes a step into the lane in one lap, and an earlier step in the next. The lane leads
+/// every lap, so each plays at the opening tempo again until its first step.
+#[test]
+fn a_tempo_written_to_the_lane_leads_every_lap_from_its_step() {
+    let mut session = project(json!([]), fixed());
+    let mut write = |points: &[(f64, f64)]| {
+        let lane = (points.iter())
+            .map(|&(beat, value)| AutomationBreakpoint {
+                beat,
+                value,
+                curve: 0.,
+            })
+            .collect();
+        session.apply_recorded_tempo(session.stamp(), lane).unwrap();
+        let points = (points.iter())
+            .map(|&(beat, bpm)| TempoPoint {
+                beat,
+                bpm,
+                curve: 0.,
+            })
+            .collect::<Vec<_>>();
+        Arc::new(TempoMap::from_points(&points).unwrap())
+    };
+    let written = |frame, position, map: &Arc<TempoMap>, previous, before| {
+        let (beat, region) = LoopRegion::keep_time(map, LOOP, RATE, position);
+        ProjectTempo {
+            frame,
+            beat,
+            bpm: map.clock_bpm(beat),
+            previous,
+            held: false,
+            region: Some(region),
+            count_in: None,
+            lane: Some(TempoLane {
+                map: Arc::clone(map),
+                before,
+            }),
+        }
+    };
+    // Beat 6 comes a second into the lap, and the last two beats take 0.8 seconds at 150 BPM. The
+    // playhead wraps on frame 182,400. The second step is on beat 5, half a second into lap 1.
+    let first = write(&[(0., 120.), (6., 120.), (6., 150.)]);
+    let wrap = START + 86_400;
+    let at = wrap + 24_000;
+    let second = write(&[(0., 120.), (5., 120.), (5., 60.), (6., 60.), (6., 150.)]);
+    let changes = [
+        written(EDIT, EDIT, &first, Some(120.), LaneLead::Fixed(120.)),
+        written(at, START + 24_000, &second, None, LaneLead::Lane(first)),
+    ];
+    // Lap 1 goes on for a second at 60 BPM and 0.8 at 150, to frame 316,800. Lap 2 repeats it.
+    let next = at + 48_000 + 38_400;
+    assert_eq!(next, 292_800);
+    let played = notes(&[
+        // Beat 5 to beat 7 across the first step.
+        (60, START + 24_000, EDIT + 19_200),
+        // Beat 5.5 to beat 7 across the second pair of steps.
+        (61, at + 24_000, at + 48_000 + 19_200),
+        // Beat 4.5 to beat 5.5 in lap 2.
+        (62, next + 12_000, next + 48_000),
+    ]);
+    let end = next + 60_000;
+    for audio in [true, false] {
+        for recording in take(
+            config(START, audio, MidiMode::Overdub),
+            &changes,
+            &played,
+            end,
+            |_| {},
+        ) {
+            let document = recording
+                .prepare_for_adoption(&session, session.stamp())
+                .unwrap()
+                .0;
+            let manifest = document.manifest();
+            assert_eq!(manifest["master"], session.document().manifest()["master"]);
+            assert_eq!(manifest["transport"]["bpm"], 120);
+            assert_notes(&document, &[(60, 5., 2.), (61, 5.5, 1.5), (62, 4.5, 1.)]);
+            if !audio {
+                continue;
+            }
+            // Every audio lap lies from the loop start on the lane that the take ended on.
+            let clips = manifest["tracks"][0]["audioClips"].as_array().unwrap();
+            let takes = recording.takes();
+            let last = takes.last().unwrap().frame_count;
+            assert_eq!(number(&clips[0]["startBeat"]), 4.);
+            if clips.len() > 1 {
+                let beat = second.frame_to_beat(START + last, RATE);
+                assert!((number(&clips[1]["startBeat"]) - beat).abs() < 1e-9);
+            }
+            for (take, first) in takes.iter().zip([START, START + LAP, START + 2 * LAP]) {
+                assert_eq!(take.audio[0].missing_frames, 0);
+                let wav = ndms_media::Audio::read(&take.audio[0].path).unwrap();
+                for (frame, pcm) in (first..).zip(&wav.frames) {
+                    assert_eq!(*pcm, level(frame), "frame {frame}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_faster_lane_that_passes_the_loop_end_opens_another_lap() {
+    // Beat 7.9 at 120 BPM. The callback plays the 300 BPM that starts there 2,000 frames later,
+    // when the loop has been over for 1,040.
+    let step = 7.9;
+    let map = Arc::new(
+        TempoMap::from_points(
+            &[(0., 120.), (step, 120.), (step, 300.)].map(|(beat, bpm)| TempoPoint {
+                beat,
+                bpm,
+                curve: 0.,
+            }),
+        )
+        .unwrap(),
+    );
+    let at = map.beat_to_frame(step, RATE) + 2_000;
+    let (beat, region) = LoopRegion::keep_time(&map, LOOP, RATE, at);
+    assert!(region.wrapped);
+    let opening = TempoMap::constant(120.).unwrap();
+    let span = RecordingSpan {
+        start: START,
+        punch_in: None,
+        punch_out: None,
+        loop_frames: Some(LAP),
+        project_loop: Some(ProjectLoop {
+            start_frame: START,
+            audio_first_frame: START,
+        }),
+    };
+    let mut clock = LoopClock::over_project_loop(span, RATE).unwrap();
+    clock
+        .edit(&ProjectTempo {
+            frame: at,
+            beat,
+            bpm: map.clock_bpm(beat),
+            previous: Some(120.),
+            held: false,
+            region: Some(region),
+            count_in: None,
+            lane: Some(TempoLane {
+                map: Arc::clone(&map),
+                before: LaneLead::Fixed(120.),
+            }),
+        })
+        .unwrap();
+    assert_eq!((clock.lap_at(at - 1), clock.lap_at(at)), (0, 1));
+    assert!((clock.beat(&opening, at) - 4.).abs() < 1e-12);
+    let left = map.frame_to_beat(at, RATE);
+    assert!((clock.reached(&opening, at) - left).abs() < 1e-9);
+    // The lap that opens there plays at 120 BPM until the step.
+    assert!((clock.bpm(&opening, at) - 120.).abs() < 1e-12);
+    let half = at + 48_000;
+    assert!((clock.beat(&opening, half) - 6.).abs() < 1e-9);
+    assert!((clock.bpm(&opening, at + 93_700) - 300.).abs() < 1e-12);
+}
+
 #[test]
 fn a_replace_mode_waits_for_the_lap_that_the_new_tempo_opens() {
     let end = START + 210_000;
@@ -396,7 +555,7 @@ fn a_replace_mode_waits_for_the_lap_that_the_new_tempo_opens() {
         for replace in [true, false] {
             for recording in take(
                 config(START, false, MidiMode::Overdub),
-                &[change],
+                std::slice::from_ref(&change),
                 &notes(&played),
                 end,
                 |recorder| recorder.set_loop_record_mode(START + 10, replace).unwrap(),
@@ -554,6 +713,7 @@ fn the_laps_match_a_playhead_that_steps_every_frame() {
                     held,
                     region: Some(region),
                     count_in: None,
+                    lane: None,
                 };
                 clock.edit(&change).unwrap();
             }
@@ -662,7 +822,7 @@ fn a_controller_lane_takes_each_lap_up_to_its_moved_end() {
     let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
     for recording in take(
         config(START, false, MidiMode::Overdub),
-        &[change],
+        std::slice::from_ref(&change),
         &events,
         211_200,
         |_| {},
@@ -706,6 +866,7 @@ fn a_loop_take_counted_in_at_another_tempo_opens_its_laps_there() {
             held: false,
             region: Some(LoopRegion::waiting(&map, LOOP, RATE, beat)),
             count_in: Some(left),
+            lane: None,
         }
     };
     // Keys before the take as (pitch, on, off) in frames of 120 BPM that were left, then keys in it.
@@ -751,7 +912,7 @@ fn a_loop_take_counted_in_at_another_tempo_opens_its_laps_there() {
                 }
             }
             recorder.follow_loop(&change).unwrap();
-            assert!(stream.session.project_tempo(GENERATION, change));
+            assert!((stream.session).project_tempo(GENERATION, change.clone()));
             recorder.complete_count_in().unwrap();
             for (frame, kind) in notes(&played) {
                 assert_eq!(

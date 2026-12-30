@@ -70,6 +70,7 @@ fn edit(left: u64, bpm: f64, previous: f64) -> ProjectTempo {
         held: false,
         region: None,
         count_in: Some(left),
+        lane: None,
     }
 }
 
@@ -132,8 +133,8 @@ fn record(
             1
         );
     }
-    for &change in changes {
-        assert!(stream.session.project_tempo(GENERATION, change));
+    for change in changes {
+        assert!((stream.session).project_tempo(GENERATION, change.clone()));
     }
     recorder.complete_count_in().unwrap();
     if let Some((beat, bpm)) = pass {
@@ -334,6 +335,7 @@ fn an_edit_in_the_take_follows_one_in_its_count_in() {
         held: false,
         region: None,
         count_in: None,
+        lane: None,
     };
     let changes = [edit(24_000, 150., 120.), running];
     for pass in [None, Some((5., 150.))] {
@@ -365,7 +367,13 @@ fn a_journal_refuses_a_count_in_edit_inside_the_take() {
     };
     let keys = [(true, 60, After(9_600)), (false, 60, After(19_200))];
     for finish in [true, false] {
-        let result = record(root.path(), &[change], None, &keys, finish);
+        let result = record(
+            root.path(),
+            std::slice::from_ref(&change),
+            None,
+            &keys,
+            finish,
+        );
         assert!(
             matches!(result, Err(RecordingError::Data("count-in tempo timing"))),
             "{:?}",

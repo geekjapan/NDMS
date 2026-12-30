@@ -26,7 +26,7 @@ pub(crate) struct AudioFrame {
     pub samples: [f32; 2],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Event {
     CountInComplete {
         frame: u64,
@@ -70,13 +70,13 @@ pub(crate) fn valid_session_tempo(beat: f64, bpm: f64) -> bool {
 }
 
 impl Event {
-    pub(crate) fn frame(self) -> u64 {
+    pub(crate) fn frame(&self) -> u64 {
         match self {
             Self::CountInComplete { frame }
             | Self::Midi { frame, .. }
             | Self::Slot { frame, .. }
             | Self::LoopMode { frame, .. }
-            | Self::Tempo { frame, .. } => frame,
+            | Self::Tempo { frame, .. } => *frame,
             Self::ProjectTempo(change) => change.frame,
             Self::SessionWrap(wrap) => wrap.frame,
         }
@@ -421,7 +421,7 @@ struct JournalConfig {
 }
 
 fn validate_manual_bpm(bpm: Option<f64>) -> Result<(), RecordingError> {
-    if bpm.is_some_and(|bpm| !(20.0..=300.0).contains(&bpm)) {
+    if bpm.is_some_and(|bpm| !(1.0..=999.0).contains(&bpm)) {
         return Err(RecordingError::Config);
     }
     Ok(())
@@ -654,7 +654,7 @@ impl Spool {
                         && let Ok(index) =
                             previews.binary_search_by_key(&midi.track, TakePreview::track)
                     {
-                        preview_changed |= previews[index].midi(event);
+                        preview_changed |= previews[index].midi(&event);
                     }
                     self.write_event(&path, WireEvent::try_from(event)?)?;
                     events_written = true;
@@ -969,6 +969,9 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
     })
 }
 
+/// A tempo edit carries every point of the Tempo lane that it wrote.
+const MAX_EVENT_BYTES: u64 = 1 << 20;
+
 fn read_events(
     path: &Path,
     partial: bool,
@@ -980,10 +983,13 @@ fn read_events(
     let mut line = Vec::new();
     while at(
         path,
-        reader.by_ref().take(1024).read_until(b'\n', &mut line),
+        reader
+            .by_ref()
+            .take(MAX_EVENT_BYTES)
+            .read_until(b'\n', &mut line),
     )? != 0
     {
-        if events.len() == MAX_EVENTS || line.len() == 1024 {
+        if events.len() == MAX_EVENTS || line.len() as u64 == MAX_EVENT_BYTES {
             return Err(RecordingError::TakeSize);
         }
         if !line.ends_with(b"\n") {

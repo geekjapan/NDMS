@@ -147,11 +147,11 @@ impl TakePreview {
         }
     }
 
-    pub(crate) fn midi(&mut self, message: Event) -> bool {
+    pub(crate) fn midi(&mut self, message: &Event) -> bool {
         let Content::Midi(notes) = &mut self.content else {
             return false;
         };
-        let Event::Midi {
+        let &Event::Midi {
             frame,
             event,
             pickup_frames,
@@ -169,7 +169,7 @@ impl TakePreview {
             if events.len() == LOOP_EVENTS {
                 events.pop_front();
             }
-            events.push_back(message);
+            events.push_back(message.clone());
             self.end = self.end.max(frame);
         }
         let pickup = pickup_frames.unwrap_or(0);

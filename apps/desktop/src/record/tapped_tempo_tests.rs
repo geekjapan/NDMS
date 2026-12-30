@@ -71,24 +71,34 @@ fn f0140_a_tap_after_the_notes_keeps_them_on_their_beats_and_continues_past_the_
     assert!(app.notice.is_none());
     tap(&mut app, &ctx, 1..4);
     app.recording_tick(&ctx);
-    assert_eq!(bpm(&app), 150.0);
+    // Nota EngineRecordingMidi.cpp 402-407: a running Arrangement take writes the step to the
+    // master Tempo lane at the current beat (beat 2) rather than changing the flat base BPM.
+    let map = session(&app).playback_tempo().unwrap();
+    assert!(map.has_tempo_lane());
+    assert_eq!(map.clock_bpm(2.0), 150.0);
     assert!(app.recording.capturing());
     assert_eq!(app.notice.as_ref().unwrap().message, "Tap tempo · 150 BPM");
 
     stop_take(&mut app, &ctx);
-    assert_eq!(bpm(&app), 150.0);
+    assert_eq!(
+        session(&app).playback_tempo().unwrap().clock_bpm(2.0),
+        150.0
+    );
     let clip = manifest(&app)["tracks"][0]["midiClips"][0].clone();
     assert_eq!(clip["startBeat"], 0.0);
     assert_eq!(clip["notes"][0]["start"], 0.25);
     assert_eq!(clip["notes"][0]["length"], 0.5);
 
-    // The same series continues on the finished take.
+    // The same series continues on the finished take (now taking over the lane by hand).
     tap(&mut app, &ctx, 4..5);
     assert_eq!(bpm(&app), 150.0);
+    assert!(session(&app).tempo_overridden());
     app.dispatch(Action::Undo, &ctx);
-    assert_eq!(bpm(&app), 150.0);
+    assert_eq!(bpm(&app), 120.0);
+    app.dispatch(Action::Undo, &ctx);
     assert!(manifest(&app)["tracks"][0]["midiClips"].is_null());
     app.dispatch(Action::Undo, &ctx);
+    assert!(!session(&app).tempo_overridden());
     assert_eq!(manifest(&app), &original);
 }
 
