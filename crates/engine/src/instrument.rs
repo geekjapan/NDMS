@@ -110,6 +110,10 @@ struct RackPartTap {
 }
 
 impl PlayedInstrument {
+    pub(crate) fn swap_clip_volume(&mut self, volume: &mut Vec<ClipVolume>) {
+        std::mem::swap(&mut self.clip_volume, volume);
+    }
+
     pub(crate) fn new(
         instrument: TrackInstrument,
         chain: TrackMidi,

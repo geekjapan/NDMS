@@ -261,6 +261,34 @@ fn f0157_modular_and_scope_ignore_ime_focus_loss_minimize_and_settings() {
     }
 }
 
+/// The opacity of each cable drawn between two named ports.
+fn alphas<const N: usize>(
+    ui: &DesktopWindows,
+    id: ViewportId,
+    cables: [(&str, &str); N],
+) -> [u8; N] {
+    ui.inspect(id, |out| {
+        cables.map(|(a, b)| {
+            let (from, to) = (center(out, a), center(out, b));
+            out.shapes
+                .iter()
+                .find_map(|shape| {
+                    let Shape::CubicBezier(curve) = &shape.shape else {
+                        return None;
+                    };
+                    if curve.points[0] != from || curve.points[3] != to {
+                        return None;
+                    }
+                    match curve.stroke.color {
+                        egui::epaint::ColorMode::Solid(c) => Some(c.a()),
+                        _ => None,
+                    }
+                })
+                .unwrap_or_else(|| panic!("{a} to {b}"))
+        })
+    })
+}
+
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -304,7 +332,9 @@ fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
     };
     wide_frame(&mut ui, vec![]);
     let cables = |ui: &DesktopWindows| {
-        ui.inspect(id, |out| {
+        alphas(
+            ui,
+            id,
             [
                 ("Source · Input · MIDI out", "Receiver · MIDI in"),
                 ("Source · Output · Main out", "Master · Audio in"),
@@ -318,26 +348,8 @@ fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
                     "Compressor · Sidechain in",
                 ),
                 ("Silent · Out · Audio out", "Split · Out · Audio in"),
-            ]
-            .map(|(a, b)| {
-                let (from, to) = (center(out, a), center(out, b));
-                out.shapes
-                    .iter()
-                    .find_map(|shape| {
-                        let Shape::CubicBezier(curve) = &shape.shape else {
-                            return None;
-                        };
-                        if curve.points[0] != from || curve.points[3] != to {
-                            return None;
-                        }
-                        match curve.stroke.color {
-                            egui::epaint::ColorMode::Solid(c) => Some(c.a()),
-                            _ => None,
-                        }
-                    })
-                    .unwrap_or_else(|| panic!("{a} to {b}"))
-            })
-        })
+            ],
+        )
     };
     let silent = cables(&ui);
     // A level lasts for 250 ms of transport after a frame asks for it, so both move together.
@@ -382,6 +394,152 @@ fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
     }
     wide_frame(&mut ui, vec![]);
     assert_eq!(cables(&ui), silent);
+}
+
+/// ModularView.Global.cs 41-68 at ea4778c2: a cable inside a rack follows the device it leaves.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn f0317_cables_inside_racks_follow_the_device_they_leave() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    use std::time::{Duration, Instant};
+
+    let device = |kind| Child {
+        kind,
+        ..Child::default()
+    };
+    let chain = |name: &str, instrument, effects: Vec<Child>| Chain {
+        name: name.into(),
+        instrument,
+        effects,
+        ..Chain::default()
+    };
+    let mut kit = RackState::empty(RackKind::Drum);
+    kit.chains = vec![Chain {
+        trigger: 60,
+        ..chain("Pad", device(7), vec![])
+    }];
+    let nested = Child {
+        kind: 4,
+        payload: Payload::Rack(Box::new(kit)),
+        ..Child::default()
+    };
+    let mut lead = chain("Lead", device(0), vec![device(4)]);
+    lead.midi = vec![device(4)];
+    let mut hush = chain("Hush", device(2), vec![device(2)]);
+    hush.mute = true;
+    let mut keys = RackState::empty(RackKind::Instrument);
+    keys.chains = vec![lead, hush, chain("Kit", nested, vec![])];
+    let mut split = RackState::empty(RackKind::Audio);
+    split.chains = vec![
+        chain("Duck", Child::default(), vec![device(1)]),
+        chain(
+            "Off",
+            Child::default(),
+            vec![Child {
+                bypassed: true,
+                ..device(18)
+            }],
+        ),
+    ];
+    let doc = ndms_project::ProjectDocument::new();
+    let (doc, keys) = doc.with_plugin_state(&keys.encode().unwrap()).unwrap();
+    let (doc, split) = doc.with_plugin_state(&split.encode().unwrap()).unwrap();
+    let notes = |pitch| {
+        serde_json::json!([{"startBeat":0,"lengthBeats":8,"notes":[
+            {"pitch":pitch,"velocity":0.9,"start":1,"length":4}]}])
+    };
+    let doc = doc
+        .with_manifest(serde_json::json!({"formatVersion":39,"bpm":120.0,"tracks":[
+            {"name":"Keys","type":1,"midiClips":notes(60),
+             "instrument":{"kind":3,"name":"Stack","state":keys},
+             "devices":[{"name":"Split","builtinKind":5,"state":split},
+                        {"name":"Choir","builtinKind":27,"sidechainSource":1}],
+             "nestedSidechains":[
+                {"host":0,"chain":0,"slot":0,"source":1},
+                {"host":0,"chain":1,"slot":0,"source":1}]},
+            {"name":"Key","type":1,"midiClips":notes(48),
+             "instrument":{"kind":0,"name":"Voice"}}
+        ]}))
+        .unwrap();
+    let mut ui = DesktopWindows::new();
+    ui.app.replace(doc, &ui.ctx);
+    ui.app.view = View::Modular;
+    ui.idle(ROOT);
+    ui.click(ROOT, "Routing graph");
+    ui.click(ROOT, "Open Modular window");
+    let id = *ui.children.borrow().output.keys().next().unwrap();
+    let wide_frame = |ui: &mut DesktopWindows| {
+        let mut input = raw(id, true, vec![]);
+        input.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(3600., 2400.)));
+        ui.frame(input);
+    };
+    wide_frame(&mut ui);
+    let follows = |ui: &DesktopWindows| {
+        alphas(
+            ui,
+            id,
+            [
+                ("Velocity · MIDI out", "Synth · MIDI in"),
+                ("Synth · Audio out", "Utility · Audio in"),
+                ("Utility · Audio out", "Lead · Out · Audio in"),
+                ("Pad · Out · Audio out", "Drum Rack · Out · Audio in"),
+                ("Drum Rack · Out · Audio out", "Kit · Out · Audio in"),
+                ("Key · Output · Sidechain out", "Compressor · Sidechain in"),
+                ("Key · Input · MIDI out", "Choir · MIDI key in"),
+            ],
+        )
+    };
+    let stays_dark = |ui: &DesktopWindows| {
+        alphas(
+            ui,
+            id,
+            [
+                ("Reverb · Audio out", "Hush · Out · Audio in"),
+                ("Key · Output · Sidechain out", "Auto Gain · Sidechain in"),
+            ],
+        )
+    };
+    let unmeasured = |ui: &DesktopWindows| {
+        alphas(
+            ui,
+            id,
+            [
+                ("Stack · MIDI out", "Lead · MIDI in"),
+                ("Lead · MIDI out", "Velocity · MIDI in"),
+                ("Drum Rack · MIDI out", "Pad · MIDI in"),
+            ],
+        )
+    };
+    let (silent, dark) = (follows(&ui), stays_dark(&ui));
+    assert_eq!(unmeasured(&ui), [255; 3]);
+    ui.app
+        .playback
+        .prepare_test_output(
+            &ui.ctx,
+            &ui.app.workspace.as_ref().unwrap().session,
+            Some(0.),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut peak = silent;
+    let lit = |peak: &[u8; 7]| peak.iter().zip(silent).all(|(a, b)| *a > b);
+    // The notes sound from beat 1 to 5. A slow window draws few frames of them.
+    while ui.app.playback.beat < 2. || ui.app.playback.beat < 4. && !lit(&peak) {
+        wide_frame(&mut ui);
+        assert_eq!(ui.app.playback.error, None);
+        for (max, value) in peak.iter_mut().zip(follows(&ui)) {
+            *max = (*max).max(value);
+        }
+        assert_eq!(stays_dark(&ui), dark);
+        assert_eq!(unmeasured(&ui), [255; 3]);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(lit(&peak), "{silent:?} -> {peak:?}");
 }
 
 fn track_diagram() -> DesktopWindows {

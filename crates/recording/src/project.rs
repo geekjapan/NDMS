@@ -91,12 +91,8 @@ impl Recording {
                 if route.track != plan.track_index || !selected.audio.is_empty() {
                     return Err(RecordingError::Data("Session MIDI target"));
                 }
-                let frame_count = selected.frame_count.min(
-                    timeline
-                        .map
-                        .beat_to_frame(plan.start_beat + length, plan.rate)
-                        .saturating_sub(plan.start_frame),
-                );
+                // EngineRecordingMidi.cpp:245-265 rounds the slot and keeps all that was played.
+                let frame_count = selected.frame_count;
                 let span = Take {
                     start_frame: plan.start_frame,
                     frame_count,

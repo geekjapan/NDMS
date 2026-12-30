@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 mod menu;
-pub(in crate::midi_monitor) use menu::controller_menu;
+pub(in crate::midi_monitor) use menu::{controller_menu, target_item, target_menu};
 
 use ndms_session::{ControllerOverride as Change, ControllerTarget as Target};
 
@@ -12,7 +12,7 @@ use crate::midi_monitor::cue_learn::Transport;
 use crate::midi_monitor::mapping;
 use crate::midi_monitor::mapping::MappingRange;
 use crate::midi_monitor::profiles::{Address, ProfileInput, Target as Key};
-use ndms_session::{LaunchSource, SongMidiMapping, SongMidiTarget};
+use ndms_session::{DeviceId, LaunchSource, SongMidiMapping, SongMidiTarget};
 
 mod phone;
 
@@ -24,6 +24,50 @@ const TRANSPORT: [(Target, ProfileAction, &str); 6] = [
     (Target::Rewind, ProfileAction::Bar(-1), "Rewind"),
     (Target::Forward, ProfileAction::Bar(1), "Forward"),
 ];
+
+/// A rack fader (None is the rack itself) or a chain button.
+#[derive(Clone, Copy)]
+enum RackControl {
+    Gain(DeviceId, Option<usize>),
+    Switch(rack_learn::Target),
+}
+
+fn rack_control(target: Target) -> Option<RackControl> {
+    let switch = |rack, chain, solo| RackControl::Switch(rack_learn::Target { rack, chain, solo });
+    Some(match target {
+        Target::RackGain(rack) => RackControl::Gain(rack, None),
+        Target::ChainGain(rack, chain) => RackControl::Gain(rack, Some(chain)),
+        Target::ChainMute(rack, chain) => switch(rack, chain, false),
+        Target::ChainSolo(rack, chain) => switch(rack, chain, true),
+        _ => return None,
+    })
+}
+
+/// Where a rack fader stands, or 1 for a chain button that is on.
+fn rack_position(target: Target, session: &ProjectSession) -> Option<f64> {
+    Some(match rack_control(target)? {
+        RackControl::Gain(rack, chain) => {
+            let state = session.rack_state(rack).ok()?;
+            mapping::device::rack_gain_position(match chain {
+                Some(chain) => state.chains.get(chain)?.gain,
+                None => state.volume,
+            })
+        }
+        RackControl::Switch(rack_learn::Target { rack, chain, solo }) => {
+            let state = session.rack_state(rack).ok()?;
+            let chain = state.chains.get(chain)?;
+            f64::from(u8::from(if solo { chain.solo } else { chain.mute }))
+        }
+    })
+}
+
+fn launch(target: Target) -> Option<LaunchTarget> {
+    Some(match target {
+        Target::Slot(track, scene) => LaunchTarget::Slot { track, scene },
+        Target::Scene(scene) => LaunchTarget::Scene(scene),
+        _ => return None,
+    })
+}
 
 fn track_target(track: TrackId, parameter: Parameter) -> Option<Target> {
     Some(match parameter {
@@ -87,6 +131,25 @@ pub(in crate::midi_monitor) fn mapping_label(
 }
 
 fn label(target: Target, session: &ProjectSession) -> String {
+    if let Some(target) = launch(target) {
+        return session_launch::label(session, target);
+    }
+    if let Some(control) = rack_control(target) {
+        let owner = |rack| session.song_midi_device(rack).map(|(track, ..)| track);
+        return match control {
+            RackControl::Gain(rack, chain) => owner(rack).map(|track| match chain {
+                Some(chain) => rack_learn::chain_label(session, track, rack, chain, "Volume"),
+                None => format!(
+                    "{} · Rack volume",
+                    track_name(session, track).unwrap_or("Unnamed track")
+                ),
+            }),
+            RackControl::Switch(switch) => {
+                owner(switch.rack).map(|track| switch.label(session, track))
+            }
+        }
+        .unwrap_or_else(|| "Missing rack".into());
+    }
     let strip = match target {
         Target::Arm(t) => Some((t, "Arm".into())),
         Target::Select(t) => Some((t, "Select".into())),
@@ -114,7 +177,7 @@ fn label(target: Target, session: &ProjectSession) -> String {
 const DEFAULTS_KEY: &str = "midi-controller-track-free-defaults";
 
 fn track_free(target: Target) -> bool {
-    matches!(target, Target::Master | Target::CueLevel)
+    matches!(target, Target::Master | Target::CueLevel | Target::Scene(_))
         || TRANSPORT.iter().any(|entry| entry.0 == target)
 }
 
@@ -141,6 +204,8 @@ pub(in crate::midi_monitor) struct Song {
     changes: Vec<(Target, Change)>,
     defaults: Vec<(Target, Change)>,
     inherited: Vec<(Target, Change)>,
+    /// The pinned rack controls. Reading a rack takes a while, so once per revision.
+    racks: Vec<(Target, f64)>,
     using_defaults: bool,
     submitted: Option<(Target, Change)>,
     pub(super) learn: bool,
@@ -263,6 +328,13 @@ impl Song {
                 }
             }
         }
+        self.racks = session.map_or_else(Vec::new, |session| {
+            changes
+                .iter()
+                .filter(|(_, change)| matches!(change, Change::Pin { .. }))
+                .filter_map(|&(target, _)| Some((target, rack_position(target, session)?)))
+                .collect()
+        });
         if changed_project || self.changes != changes {
             self.changes = changes;
             self.revoke();
@@ -333,9 +405,9 @@ impl Song {
         target: Target,
         input: ProfileInput,
         profile: &mut Runtime,
-        session: &ProjectSession,
-        edits: &mut Edits,
+        (session, edits): (&ProjectSession, &mut Edits),
         enabled: bool,
+        launches: Option<session_launch::Routing<'_>>,
     ) -> Option<ProfileAction> {
         if let Some(&(_, action, _)) = TRANSPORT.iter().find(|row| row.0 == target) {
             return (self.allow_transport && input.pressed).then_some(action);
@@ -353,9 +425,38 @@ impl Song {
             }
             _ => {}
         }
+        if let Some(target) = launch(target) {
+            let routing = launches?;
+            if input.pressed && (routing.editing || routing.recording.contains(&target)) {
+                edits
+                    .launches
+                    .push(session_launch::Edge::pinned(routing.stamp, target));
+            }
+            return None;
+        }
         if !enabled
             || matches!(input.address, Address::Plain(Control {kind: Kind::Note, ..}) if !input.pressed)
         {
+            return None;
+        }
+        if let Some(control) = rack_control(target) {
+            let current = self.rack_position(target)?;
+            match control {
+                RackControl::Gain(rack, chain) => {
+                    let level = edits
+                        .rack_gains
+                        .entry((rack, chain))
+                        .or_insert((current, current));
+                    let key = Key::RackGain(rack, chain);
+                    level.1 = profile.knob_position(input, key, level.1)?;
+                }
+                RackControl::Switch(switch) if input.pressed => {
+                    let on = current > 0.5;
+                    let (_, value) = edits.rack_mix.entry(switch).or_insert((on, on));
+                    *value = !*value;
+                }
+                RackControl::Switch(_) => {}
+            }
             return None;
         }
         let value = match target {
@@ -396,9 +497,16 @@ impl Song {
         let target = self.pin(runtime, address)?;
         Some(if target == Target::CueLevel {
             Some(mapping::cue_level(session))
+        } else if rack_control(target).is_some() {
+            self.rack_position(target)
         } else {
             position(target, session).map(|(_, v)| v)
         })
+    }
+
+    fn rack_position(&self, target: Target) -> Option<f64> {
+        let (_, value) = self.racks.iter().find(|(pinned, _)| *pinned == target)?;
+        Some(*value)
     }
 
     pub(super) fn claims(&self, control: Control) -> bool {

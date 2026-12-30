@@ -1432,11 +1432,20 @@ impl ScriptHost {
                 {
                     return Err(ScriptError::Input("user preset edits are not approved"));
                 }
+                if request.mosaic_sound().is_some() {
+                    if !matches!(run.request.mode, RunMode::Run) {
+                        return Err(ScriptError::Input(
+                            "factory Mosaic presets require a local tool run",
+                        ));
+                    }
+                    loaded_mosaic_preset = true;
+                }
                 let mut reservation = None;
                 let staged = request
                     .stage(
                         &mut project,
                         &mut arrangement,
+                        &mut staged_mosaic_programs,
                         || {
                             let (id, reserved) = reserved.next()?;
                             reservation = Some(reserved);
@@ -1445,7 +1454,13 @@ impl ScriptHost {
                         |reference| (run.user_preset_resolver.as_deref()?)(reference),
                     )
                     .map_err(ScriptError::Input)?;
-                staged.append_commands(&mut ids, reservation, &mut commands)?;
+                staged.append_commands(&mut ids, reservation, &mut commands, |sound| {
+                    check()?;
+                    Ok(ndms_session::PreparedFactoryMosaicPreset::prepare(
+                        sound,
+                        || check().is_err(),
+                    )?)
+                })?;
             } else if let Some((track, destination)) = sample_info::import::stage_destination(
                 &mut project,
                 &mut arrangement,

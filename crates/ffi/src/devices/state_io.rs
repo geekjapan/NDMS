@@ -14,7 +14,7 @@ use super::{audio_code, device, device_mut, midi, node_index};
 use crate::state::Engine;
 use crate::{NotaEngine, NotaResult, access, change};
 
-const LIMIT: usize = 128 * 1024 * 1024;
+const LIMIT: usize = ndms_project::MAX_RACK_STATE_BYTES;
 
 pub(super) fn load_bytes(doc: &ProjectDocument, row: &Value) -> Result<Vec<u8>, NotaResult> {
     let Some(reference) = row["state"].as_str() else {
@@ -40,12 +40,16 @@ pub(super) fn load_bytes(doc: &ProjectDocument, row: &Value) -> Result<Vec<u8>, 
     Ok(data)
 }
 
-fn bind_state(doc: &ProjectDocument, bytes: &[u8]) -> Result<(ProjectDocument, Value), NotaResult> {
+fn bind_state(
+    doc: &ProjectDocument,
+    bytes: &[u8],
+    maximum: usize,
+) -> Result<(ProjectDocument, Value), NotaResult> {
     if bytes.is_empty() {
         return Ok((doc.clone(), Value::Null));
     }
     let (doc, reference) = doc
-        .with_plugin_state(bytes)
+        .with_plugin_state_within(bytes, maximum)
         .map_err(|_| NotaResult::InvalidArg)?;
     Ok((doc, Value::String(reference)))
 }
@@ -77,7 +81,12 @@ fn set_audio_state(
             ndms_effects::Effect::prepare_with_state(&spec, Some(bytes), rate, 128)
                 .map_err(|_| NotaResult::InvalidArg)?;
         }
-        let (doc, reference) = bind_state(doc, bytes)?;
+        let maximum = match audio_code(row) {
+            Some(15) => ndms_project::MAX_STRATA_STATE_BYTES,
+            Some(5) => ndms_project::MAX_RACK_STATE_BYTES,
+            _ => ndms_project::MAX_STATE_BYTES,
+        };
+        let (doc, reference) = bind_state(doc, bytes, maximum)?;
         let mut manifest = doc.manifest().clone();
         device_mut(node.get_mut(&mut manifest), index).ok_or(NotaResult::InvalidArg)?["state"] =
             reference;
@@ -203,7 +212,7 @@ pub unsafe extern "C" fn nota_midi_effect_set_state(
         crate::midi_rack::validate_midi_rack_state(bytes)?;
         let node = node_index(engine, track).ok_or(NotaResult::InvalidArg)?;
         engine.edit_document(checkpoint != 0, |doc| {
-            let (doc, reference) = bind_state(doc, bytes)?;
+            let (doc, reference) = bind_state(doc, bytes, ndms_project::MAX_STATE_BYTES)?;
             let mut manifest = doc.manifest().clone();
             node.get_mut(&mut manifest)["midiEffects"][index as usize]["state"] = reference;
             Ok((

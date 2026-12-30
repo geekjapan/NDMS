@@ -7,6 +7,7 @@ pub(super) mod assets;
 use std::{collections::BTreeSet, io, sync::Arc};
 
 use ndms_instruments::aurora_authoring::{self, KIND as AURORA};
+use ndms_project::{MAX_RACK_STATE_BYTES, MAX_STRATA_STATE_BYTES};
 use ndms_racks::{
     Child, Payload, RackKind, RackState,
     grouping::DRUM_BASE,
@@ -276,8 +277,26 @@ impl ProjectSession {
                         None => Vec::new(),
                     }
                 };
-                let state = read_native_state_with_limit(self.document(), row, budget.0)?
-                    .unwrap_or_default();
+                let strata = pos.kind == DeviceKind::Audio && builtin == 15;
+                // Recorded loops have their own ceiling and do not spend the shared budget.
+                let limit = match (strata, rack_kind) {
+                    (true, _) => MAX_STRATA_STATE_BYTES as u64,
+                    (_, Some(_)) => budget.0 + MAX_STRATA_STATE_BYTES as u64,
+                    _ => budget.0,
+                };
+                let state =
+                    read_native_state_with_limit(self.document(), row, limit)?.unwrap_or_default();
+                let root = rack_kind
+                    .map(|kind| match state.as_slice() {
+                        [] => Ok(RackState::empty(kind)),
+                        bytes => RackState::decode(kind, bytes),
+                    })
+                    .transpose()?;
+                let loops = match &root {
+                    Some(root) => root.strata_bytes(),
+                    None if strata => state.len(),
+                    None => 0,
+                };
                 let state = if pos.kind == DeviceKind::Instrument
                     && builtin == AURORA
                     && !row["wavetables"].is_null()
@@ -288,7 +307,7 @@ impl ProjectSession {
                 };
                 budget.0 = budget
                     .0
-                    .checked_sub(state.len() as u64)
+                    .checked_sub((state.len() - loops) as u64)
                     .ok_or(SessionError::InvalidEdit("device clipboard is too large"))?;
                 let preview = read_native_state_with_limit(
                     self.document(),
@@ -298,12 +317,7 @@ impl ProjectSession {
                 .unwrap_or_default();
                 budget.0 -= preview.len() as u64;
                 let mut drops_cc = false;
-                if let Some(kind) = rack_kind {
-                    let root = if state.is_empty() {
-                        RackState::empty(kind)
-                    } else {
-                        RackState::decode(kind, &state)?
-                    };
+                if let (Some(kind), Some(root)) = (rack_kind, root) {
                     let host = rack_edit::host(pos)?;
                     let bus = &manifest["tracks"][pos.track];
                     if kind != RackKind::Midi {
@@ -714,7 +728,12 @@ fn paste_track(
         if field == "state" && clip.kind == DeviceKind::Instrument && child.kind == AURORA {
             aurora_authoring::store_track_state(edit.document.to_mut(), &mut row, bytes, None)?;
         } else {
-            row[field] = json!(edit.stage_tracked_state(bytes)?);
+            let limit = match (clip.kind, child.kind) {
+                (DeviceKind::Audio, 15) => MAX_STRATA_STATE_BYTES,
+                (DeviceKind::Audio, 5) | (DeviceKind::Instrument, 3 | 4) => MAX_RACK_STATE_BYTES,
+                _ => ndms_project::MAX_STATE_BYTES,
+            };
+            row[field] = json!(edit.stage_tracked_state_within(bytes, limit)?);
         }
     }
     let mut source = row["sidechainSource"]

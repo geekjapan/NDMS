@@ -70,6 +70,21 @@ impl ChildPath {
     }
 }
 
+/// ControlApplier.cs 17: rack volume and chain gain travel from 0 to 2.
+const RACK_GAIN_MAX: f64 = 2.0;
+
+pub(in crate::midi_monitor) fn rack_gain(
+    rack: DeviceId,
+    chain: Option<usize>,
+    normalized: f64,
+) -> ndms_session::Command {
+    rack::gain(rack, chain, normalized * RACK_GAIN_MAX)
+}
+
+pub(in crate::midi_monitor) fn rack_gain_position(gain: f32) -> f64 {
+    (f64::from(gain) / RACK_GAIN_MAX).clamp(0.0, 1.0)
+}
+
 impl Target {
     pub fn song_target(
         self,
