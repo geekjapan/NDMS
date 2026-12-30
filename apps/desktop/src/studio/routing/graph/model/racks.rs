@@ -394,7 +394,9 @@ impl Row {
             graph.cv_devices.insert(id, device);
         }
         if stage == DeviceKind::Audio {
-            graph.rack_effects.insert(id, child.kind);
+            let parts = child.kind == -1
+                || DeviceKind::builtin_sidechain_part(child.kind, |i| child.params.get(i).copied());
+            graph.rack_effects.insert(id, (child.kind, parts));
             if child.plugin_id.is_empty() {
                 let key = super::builtin_key_input(child.kind, |i| child.params.get(i).copied());
                 let node = graph.nodes.last_mut().expect("the child just added");

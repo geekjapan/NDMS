@@ -588,6 +588,17 @@ pub(super) fn parameters(
     value: &Value,
     native: Option<&Result<Vec<f32>, String>>,
 ) -> Result<Vec<Parameter>, String> {
+    let hidden = ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE;
+    parameters_without(hidden, stage, value, native)
+}
+
+/// The parameters of a device, without the effect controls that carry a hidden flag.
+fn parameters_without(
+    hidden: u32,
+    stage: DeviceKind,
+    value: &Value,
+    native: Option<&Result<Vec<f32>, String>>,
+) -> Result<Vec<Parameter>, String> {
     let kind = match stage {
         DeviceKind::Instrument if native.is_some() => super::instrument_control_kind(value),
         _ => builtin_kind(stage, value),
@@ -604,8 +615,7 @@ pub(super) fn parameters(
             .iter()
             .enumerate()
             .filter(|(_, parameter)| {
-                parameter.flags & (ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE) == 0
-                    && parameter.minimum < parameter.maximum
+                parameter.flags & hidden == 0 && parameter.minimum < parameter.maximum
             })
             .map(|(index, p)| Parameter {
                 index,
@@ -976,12 +986,14 @@ fn supported_controls(
     let params = if support.is_empty() {
         Vec::new()
     } else {
-        parameters(stage, node, native.as_ref()).unwrap_or_default()
+        // A lane can also move a display control, such as the solo of a band.
+        parameters_without(ParameterInfo::EDITOR_VIEW, stage, node, native.as_ref())
+            .unwrap_or_default()
     };
     params.into_iter().filter(move |p| {
         support.contains(&p.index)
             && p.high > p.low
-            && (stage == DeviceKind::Midi || p.snapshot)
+            && (stage != DeviceKind::Instrument || p.snapshot)
             && p.value.is_finite()
     })
 }
@@ -1023,13 +1035,16 @@ fn effect_automation_support(node: &Value, bytes: Option<&[u8]>) -> Result<Vec<u
     device["bypassed"] = false.into();
     let prepared = ndms_effects::Effect::prepare_with_state(&device, bytes, 48_000, 128)
         .map_err(|error| error.to_string())?;
-    let hidden = ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE | ParameterInfo::CONFIG;
+    let hidden = ParameterInfo::EDITOR_VIEW | ParameterInfo::CONFIG;
     Ok(ndms_effects::builtin_parameters(kind)
         .unwrap_or_default()
         .iter()
         .enumerate()
         .filter(|(index, parameter)| {
-            parameter.flags & hidden == 0 && prepared.supports_parameter(*index as u32)
+            // Shutter writes Pattern Out itself, and Complexity only steers its dice.
+            parameter.flags & hidden == 0
+                && !(kind == 19 && matches!(parameter.name, "Pattern Out" | "Pattern Complexity"))
+                && prepared.supports_parameter(*index as u32)
         })
         .map(|(index, _)| index)
         .collect())

@@ -17,13 +17,14 @@ use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNIN
 use crate::workspace_ui::dock::TrackHeadersSide;
 
 use super::{
-    MAX_SCENES, SessionClipDetail, SessionLayout, SlotClipboard, StudioInput, StudioLaunch,
-    StudioPlayback, StudioRuntime, index, label, project_tracks, scene_count, track_name,
+    MAX_SCENES, SessionClipDetail, SessionLayout, StudioInput, StudioLaunch, StudioPlayback,
+    StudioRuntime, index, label, project_tracks, scene_count, track_name,
 };
 
 use super::authoring::{SlotAddress, Target};
 use preview::Preview;
 
+pub(super) mod next_take;
 mod preview;
 mod sections;
 mod slot_length;
@@ -106,6 +107,8 @@ struct TrackColumn {
     effective_color: usize,
     slots: BTreeMap<usize, ClipSlot>,
     no_stop: BTreeSet<usize>,
+    /// Empty slots that prepare their next take.
+    next_takes: BTreeMap<usize, next_take::NextTake>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -340,7 +343,7 @@ impl SessionGrid {
                     _ => TrackKind::Return,
                 };
                 let source_slots = array(&track["sessionSlots"]);
-                let slots = source_slots
+                let slots: BTreeMap<_, _> = source_slots
                     .iter()
                     .filter(|_| kind.editable())
                     .filter_map(|slot| {
@@ -390,6 +393,13 @@ impl SessionGrid {
                     edit_link: track["editLink"] == true,
                     color: track["colorIndex"].as_i64().unwrap_or(-1),
                     effective_color: track_palette_index(source, track_index),
+                    next_takes: ["sessionTakeLengths", "sessionLandingRules"]
+                        .into_iter()
+                        .flat_map(|field| array(&track[field]))
+                        .map(|row| index(&row["scene"]).unwrap_or(0))
+                        .filter(|scene| *scene < scene_count && !slots.contains_key(scene))
+                        .map(|scene| (scene, next_take::NextTake::read(track, scene)))
+                        .collect(),
                     slots,
                     no_stop: array(&track["sessionNoStop"])
                         .iter()
@@ -485,10 +495,9 @@ impl SessionGrid {
         &self,
         ui: &mut Ui,
         runtime: &StudioRuntime,
-        (session, held, clipboard, select_next, sections): (
+        (session, held, select_next, sections): (
             &ProjectSession,
             &mut Option<HeldSlot>,
-            &mut Option<SlotClipboard>,
             &mut bool,
             &mut Sections,
         ),
@@ -497,6 +506,7 @@ impl SessionGrid {
         (layout, selected, show_cue, fold_id): (SessionLayout<'_>, Option<Target>, bool, egui::Id),
     ) -> StudioInput {
         let SessionLayout {
+            clipboard,
             orientation,
             inspector,
             track_headers,
@@ -504,11 +514,6 @@ impl SessionGrid {
             mix,
         } = layout;
         let stamp = session.stamp();
-        if clipboard.is_some_and(|slot| {
-            session.session_clip_id(slot.source.track, slot.source.scene) != Some(slot.clip)
-        }) {
-            *clipboard = None;
-        }
         let language = track_menu.language;
         let tr = |s: &'static str| language.text(s);
         let shared = &Translation::shared(ui.ctx());
@@ -1348,9 +1353,9 @@ impl SessionGrid {
         let mut cancel = queued && response.clicked() && ui.input(|input| input.modifiers.alt);
         for cell in [&response, &body] {
             cell.context_menu(|ui| {
-                if queued && ui.button(loc("Cancel launch")).clicked() {
+                menu::dense(ui);
+                if queued && menu::item(ui, Glyph::Close, loc("Cancel launch"), true, "") {
                     cancel = true;
-                    ui.close();
                 }
                 let across = (
                     Glyph::Arrow,
@@ -1527,7 +1532,7 @@ struct GridControls<'a> {
     launch: Option<&'a StudioLaunch>,
     stamp: Stamp,
     held: &'a mut Option<HeldSlot>,
-    clipboard: &'a mut Option<SlotClipboard>,
+    clipboard: Option<&'a crate::clip_transfer::ClipTransfer>,
     edit: &'a mut Option<Target>,
     input: &'a mut StudioInput,
     track_menu: TrackMenu<'a>,
@@ -1718,6 +1723,15 @@ impl GridControls<'_> {
                 (self.stamp, self.held),
                 [if launch_only { EDIT_WIDTH } else { width }, self.row],
             );
+            next_take::paint(
+                ui,
+                grid,
+                grid.slot_meter(self.launch),
+                track,
+                scene,
+                launch.rect,
+                self.track_menu.language,
+            );
             let body = filled.map(|slot| {
                 let response = ui
                     .push_id((self.stamp.revision, track.id, scene), |ui| {
@@ -1803,11 +1817,8 @@ impl GridControls<'_> {
                 .as_ref()
                 .map_or(slot_rect, |edit| slot_rect.union(edit.rect));
             if track.kind == TrackKind::Audio
-                && !track.slots.contains_key(&scene)
                 && !self.runtime.session_recording
-                && let Some(drop) = crate::browser::ClipSample::take(ui, launch.rect)
-                    .map(crate::browser::AudioDrop::Clip)
-                    .or_else(|| crate::browser::take_audio_drop(ui, rect).map(|(drop, _)| drop))
+                && let Some(drop) = crate::browser::take_slot_audio_drop(ui, rect)
             {
                 self.input.audio_drop = Some((drop, track.id, scene));
             }
@@ -1848,8 +1859,11 @@ impl GridControls<'_> {
         target: Target,
         (icon, label, id): (Glyph, &'static str, Shortcut),
     ) {
-        let able =
-            super::cell_edit::commands(self.session, *self.clipboard, target, id, 0.).is_ok();
+        let able = id == Shortcut::EditPaste
+            && self
+                .clipboard
+                .is_some_and(|clipboard| clipboard.holds_block())
+            || super::cell_edit::commands(self.session, self.clipboard, target, id, 0.).is_ok();
         let label = self.track_menu.language.text(label);
         let clicked = if id == Shortcut::EditDelete {
             menu::delete(ui, menu::Object::Clip, label, able)
@@ -1873,7 +1887,7 @@ impl GridControls<'_> {
 
     fn scene_menu(&mut self, ui: &mut Ui, grid: &SessionGrid, scene: usize) {
         use Shortcut::{
-            EditCopyAcross, EditDelete, EditDuplicate, InsertScene, LaunchScene, Rename,
+            EditCopyAcross, EditDelete, EditDuplicate, EditPaste, InsertScene, LaunchScene, Rename,
         };
         let target = Target::Scene(scene);
         let language = self.track_menu.language;
@@ -1943,6 +1957,7 @@ impl GridControls<'_> {
             let across = (Glyph::Arrow, "Copy scene to Arrangement", EditCopyAcross);
             self.cell_item(ui, target, across);
             ui.separator();
+            self.cell_item(ui, target, (Glyph::Paste, "Paste", EditPaste));
             let duplicate = (Glyph::Duplicate, "Duplicate scene", EditDuplicate);
             self.cell_item(ui, target, duplicate);
             self.cell_item(ui, target, (Glyph::Trash, "Delete scene", EditDelete));
@@ -1957,7 +1972,7 @@ impl GridControls<'_> {
         let tr = |label: &'static str| language.text(label);
         let live = self.launch.and_then(|launch| launch.slots.as_ref());
         let Some(slot) = column.slots.get(&scene) else {
-            self.empty_slot_menu(ui, column, scene);
+            self.empty_slot_menu(ui, grid, column, scene);
             return;
         };
         let place = format!("{} · {} {}", column.name, tr("Scene"), scene + 1);
@@ -2040,7 +2055,7 @@ impl GridControls<'_> {
             let across = (Glyph::Arrow, "Copy to Arrangement", EditCopyAcross);
             self.cell_item(ui, target, across);
             ui.separator();
-            self.add_track_menu(ui, track);
+            self.add_track_menu(ui, Some(track));
             ui.separator();
             for item in [
                 (Glyph::Copy, "Copy", EditCopy),
@@ -2054,7 +2069,13 @@ impl GridControls<'_> {
         });
     }
 
-    fn empty_slot_menu(&mut self, ui: &mut Ui, column: &TrackColumn, scene: usize) {
+    fn empty_slot_menu(
+        &mut self,
+        ui: &mut Ui,
+        grid: &SessionGrid,
+        column: &TrackColumn,
+        scene: usize,
+    ) {
         let track = column.id;
         let target = Target::Slot { track, scene };
         let language = self.track_menu.language;
@@ -2102,19 +2123,20 @@ impl GridControls<'_> {
                 enabled,
             });
         }
-        ui.separator();
         ui.add_enabled_ui(editable, |ui| {
+            self.next_take_menu(ui, grid, column, scene);
+            ui.separator();
             self.cell_item(ui, target, (Glyph::Paste, "Paste", Shortcut::EditPaste));
             ui.separator();
-            self.add_track_menu(ui, track);
+            self.add_track_menu(ui, Some(track));
         });
     }
 
-    fn add_track_menu(&mut self, ui: &mut Ui, after: TrackId) {
+    fn add_track_menu(&mut self, ui: &mut Ui, after: Option<TrackId>) {
         let track_menu = self.track_menu;
         let label = track_menu.language.text("Add track");
         menu::submenu(ui, Glyph::Plus, label, |ui| {
-            track_menu.items(ui, Some(after), &mut self.input.add_track);
+            track_menu.items(ui, after, &mut self.input.add_track);
         });
     }
 
@@ -2292,6 +2314,11 @@ impl GridControls<'_> {
         if header.double_clicked() {
             self.input.open_mixer = true;
         }
+        header.context_menu(|ui| {
+            let master = self.track_menu.language.text("Master");
+            menu::header(ui, master, None, master);
+            self.add_track_menu(ui, None);
+        });
     }
 
     fn mixer_button(&mut self, ui: &mut Ui, track: Option<&TrackColumn>) {
@@ -3028,11 +3055,9 @@ fn show_track(
             TrackKind::Return => "Return",
             TrackKind::Group => "Group",
         });
-        TrackMenu::caption(
-            ui,
-            format!("{} · {kind} · {}", track.name, track.number),
-            Some(theme::track_color(track.effective_color)),
-        );
+        let badge = format!("{kind} · {}", track.number);
+        let chip = theme::track_color(track.effective_color);
+        menu::header(ui, &track.name, Some(chip), &badge);
         if let Some(color_index) =
             theme::track_palette::pick(ui, track_menu.language, Some(track.color))
         {
@@ -3054,8 +3079,8 @@ fn show_track(
         } else {
             "Delete tracks"
         };
-        let label = RichText::new(language.text(label)).color(theme::color(theme::DANGER));
-        if TrackMenu::command(ui, label, "", true).clicked() {
+        let danger = (Glyph::Trash, Some(theme::color(theme::DANGER)));
+        if TrackMenu::command(ui, danger, language.text(label), "", true).clicked() {
             input.delete_track = Some(track.id);
             ui.close();
         }

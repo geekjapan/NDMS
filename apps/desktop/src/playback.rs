@@ -11,6 +11,7 @@ mod device_settings;
 mod diagnostics;
 mod dsp_monitor;
 pub(crate) mod external_midi;
+mod followed_key;
 #[cfg(not(test))]
 mod host;
 #[cfg(any(
@@ -1088,6 +1089,7 @@ pub struct Playback {
     slot_recording_started_transport: bool,
     pub peak: [f32; 2],
     pub error: Option<String>,
+    skipped: SkippedControls,
     pub preparing: bool,
     snapshot: Option<Snapshot>,
     graph_target: Option<GraphStamp>,
@@ -1103,6 +1105,31 @@ pub struct Playback {
     device_action: Option<device_actions::Pending>,
     slots: BTreeMap<usize, SlotState>,
     slot_cursor: usize,
+}
+
+/// Saved links that the playing graph leaves out, and whether the window has said so.
+#[derive(Default)]
+struct SkippedControls {
+    links: Vec<String>,
+    unread: bool,
+}
+
+impl SkippedControls {
+    fn update(&mut self, links: &[String]) {
+        if self.links != links {
+            self.links = links.to_vec();
+            self.unread = !links.is_empty();
+        }
+    }
+
+    fn take_message(&mut self) -> Option<String> {
+        let first = std::mem::take(&mut self.unread).then(|| self.links.first())??;
+        Some(match self.links.len() - 1 {
+            0 => first.clone(),
+            1 => format!("{first} One more link was skipped."),
+            more => format!("{first} {more} more links were skipped."),
+        })
+    }
 }
 
 enum StudioRequest {
@@ -2772,19 +2799,12 @@ impl Playback {
             .is_some_and(|job| matches!(job.destination, GraphDestination::Open { .. }))
     }
 
+    /// Stop returns to where playback started or the last seek went (Transport.h:41).
     pub fn stop(&mut self) {
-        self.stop_at(if self.playing {
-            self.arrangement_play_anchor
-        } else {
-            0.0
-        });
-    }
-
-    pub(crate) fn stop_at_launch(&mut self) {
         self.stop_at(self.arrangement_play_anchor);
     }
 
-    fn stop_at(&mut self, beat: f64) {
+    pub(crate) fn stop_at(&mut self, beat: f64) {
         self.transport_changed();
         self.cancel_mapped_session();
         self.routing_release = None;
@@ -2818,7 +2838,7 @@ impl Playback {
     }
 
     pub fn replace_project(&mut self) {
-        self.stop();
+        self.stop_at(0.0);
         self.tempo_held = false;
         self.tempo_released = false;
         self.arriving_tempo = None;
@@ -3070,6 +3090,11 @@ impl Playback {
                 None => output.control().stop_at_beat(beat),
             }
         }
+    }
+
+    /// One sentence for the status line when a new graph leaves saved links out.
+    pub(crate) fn take_skipped_notice(&mut self) -> Option<String> {
+        self.skipped.take_message()
     }
 
     pub(crate) fn update_graph_for_change(
@@ -3534,6 +3559,7 @@ impl Playback {
         if self.tempo_released && !self.tempo_held {
             renderer.release_tempo();
         }
+        self.skipped.update(renderer.skipped_controls());
         // A hosted attach inherits the live MIDI route at the callback boundary.
         if hosted_attach.is_some() {
             self.external_midi.inherit_clock(&mut renderer);

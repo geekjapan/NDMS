@@ -6,6 +6,7 @@ mod browser;
 mod card_actions;
 #[cfg(target_os = "linux")]
 mod chooser;
+mod clip_transfer;
 #[cfg(not(target_os = "linux"))]
 use rfd as chooser;
 mod connections;
@@ -244,6 +245,12 @@ impl Workspace {
 
     fn selected_track(&self) -> Option<TrackId> {
         self.arrangement.selection.map(|selection| selection.track)
+    }
+
+    fn selected_track_or_master(&self) -> Option<TrackId> {
+        let master = self.arrangement.master_selected;
+        self.selected_track()
+            .or_else(|| master.then_some(TrackId::MASTER))
     }
 
     fn playable(&self) -> bool {
@@ -714,6 +721,7 @@ struct Desktop {
     export: Option<files::ExportJob>,
     freeze: Option<freeze::Job>,
     bounce_key_down: bool,
+    paste_key: PasteKey,
     export_form: Option<workspace_ui::ExportForm>,
     after_export: Option<Transition>,
     mcp: McpSettings,
@@ -891,6 +899,7 @@ impl Desktop {
             self.replace(project_template::new(), ctx);
             self.show_welcome = self.settings.current.show_welcome_on_startup;
         }
+        self.browser.adopt_default_folders(ctx);
         if let Some(root) = state_root {
             #[cfg(any(all(windows, target_pointer_width = "64"), test))]
             if let Some([old, new]) = self.playback.restore_asio(&root, &mut self.devices) {
@@ -960,6 +969,7 @@ impl Desktop {
             export: None,
             freeze: None,
             bounce_key_down: false,
+            paste_key: PasteKey::default(),
             export_form: None,
             after_export: None,
             mcp: McpSettings::default(),
@@ -1618,6 +1628,24 @@ impl Desktop {
         }
     }
 
+    /// Auto Shift's Auto writes the key that it follows into its own controls, so a saved song
+    /// keeps it (AutoShift.cpp:757-770).
+    fn keep_followed_keys(&mut self, ctx: &Context) {
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let session = &mut workspace.session;
+        let before = session.stamp();
+        let keys = self.playback.followed_keys(session);
+        if session
+            .keep_found_values(before, keys)
+            .is_ok_and(|stamp| stamp != before)
+        {
+            // The effects that play hold these values already.
+            self.revision_changed_for_graph(ctx, GraphChange::Presentation);
+        }
+    }
+
     fn complete_project_save(
         &mut self,
         ctx: &Context,
@@ -1650,6 +1678,7 @@ impl Desktop {
                     );
                     false
                 } else {
+                    self.keep_followed_keys(ctx);
                     match save.destination {
                         SaveDestination::WorkingCopy => self.write_working_copy(
                             ctx,
@@ -2282,10 +2311,6 @@ impl Desktop {
         };
         let mut inserted = None;
         let mut accepted = false;
-        let before = self
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.session.document_identity());
         let transfer = self.workspace.as_ref().and_then(|workspace| {
             self.device_editor
                 .begin_transfer(&workspace.session, commands)
@@ -2321,13 +2346,6 @@ impl Desktop {
             && let Some(workspace) = &self.workspace
         {
             self.scripts.manual_controls(&workspace.session, commands);
-        }
-        if accepted
-            && let Some(before) = &before
-            && let Some(workspace) = &self.workspace
-        {
-            self.device_editor
-                .keep_child_window(&workspace.session, before, commands);
         }
         if let Some((track, device, plugin)) = inserted
             && let Some(workspace) = self.workspace.as_mut()
@@ -2970,6 +2988,23 @@ impl Desktop {
             let owner = |session: &mut ProjectSession, transport: &mut TransportView, command| {
                 let command = match command {
                     ndms_mcp::ProjectOwnerCommand::Transport(command) => command,
+                    // Transport.cs:68
+                    ndms_mcp::ProjectOwnerCommand::Tempo(bpm) => {
+                        let stamp = session.stamp();
+                        let writing = tempo_recording.write_armed() && playback.playing;
+                        if writing
+                            && !(automation_clock_ready && playback.tempo_write_available(session))
+                        {
+                            return Err("The playback clock is unavailable for Auto Rec.".into());
+                        }
+                        let after = if writing {
+                            tempo_recording.write_at(session, playback.beat, bpm)
+                        } else {
+                            session.apply_with_manual_tempo(stamp, &[Command::SetTempo { bpm }])
+                        };
+                        after.map_err(|error| error.to_string())?;
+                        return Ok(());
+                    }
                     ndms_mcp::ProjectOwnerCommand::DeviceParameters(edit) => {
                         let writing = tempo_recording.write_armed() && playback.playing;
                         if writing
@@ -3690,7 +3725,7 @@ impl Desktop {
             if let (Action::PlayPause, Some(workspace)) = (&action, &self.workspace) {
                 self.playback.pause(&workspace.song.tempo);
             } else {
-                self.playback.stop_at_launch();
+                self.playback.stop();
             }
             return;
         }
@@ -4090,19 +4125,23 @@ impl Desktop {
                         self.status(self.settings.current.ui_language().text("Clip copied"))
                     }
                     Ok(commands) => self.dispatch(Action::Commands(commands), ctx),
-                    Err(error) => self.status(error),
+                    Err(error) => self.status(self.settings.current.ui_language().text(error)),
                 }
             }
             Action::SessionEdit(stamp, id) => {
-                let Some(session) = self
+                let Some(workspace) = self
                     .workspace
-                    .as_ref()
-                    .map(|workspace| &workspace.session)
-                    .filter(|session| session.stamp() == stamp)
+                    .as_mut()
+                    .filter(|workspace| workspace.session.stamp() == stamp)
                 else {
                     return;
                 };
-                match self.studio.edit_selection(session, id, self.playback.beat) {
+                match self.studio.edit_selection(
+                    &workspace.session,
+                    &mut workspace.arrangement.clipboard,
+                    id,
+                    self.playback.beat,
+                ) {
                     Ok(commands) if !commands.is_empty() => {
                         self.dispatch(Action::PanelCommands(stamp, commands), ctx)
                     }
@@ -4654,7 +4693,7 @@ impl Desktop {
                     if let (Action::PlayPause, Some(workspace)) = (&action, &self.workspace) {
                         self.playback.pause(&workspace.song.tempo);
                     } else {
-                        self.playback.stop_at_launch();
+                        self.playback.stop();
                     }
                 } else if self.play_ready()
                     && let Some(workspace) = &self.workspace
@@ -4684,7 +4723,12 @@ impl Desktop {
             }
             Action::Stop => {
                 self.finish_transport_automation(ctx);
-                self.playback.stop();
+                if self.playback.playing {
+                    self.playback.stop();
+                } else {
+                    // A second press rewinds (TransportViewModel.cs:327).
+                    self.playback.stop_at(0.0);
+                }
             }
             Action::Seek(beat) => {
                 if self.finish_parameter_recording(ctx) && self.workspace.is_some() {
@@ -4912,6 +4956,10 @@ impl Desktop {
                                 ctx.request_repaint();
                             }
                         }
+                        workspace
+                            .arrangement
+                            .clipboard
+                            .follow_moved_slot(&workspace.session, &commands);
                         if let Some(track) = self.studio.keep_selection_after_edit(
                             stamp,
                             &workspace.session,
@@ -4934,6 +4982,25 @@ impl Desktop {
                     {
                         self.status(message);
                     }
+                    let transferred = match &commands[..] {
+                        [Command::PasteClipsToSession { clips, .. }] => Some(match clips.len() {
+                            1 => (1, "Pasted 1 clip from the Arrangement"),
+                            count => (count, "Pasted {count} clips from the Arrangement"),
+                        }),
+                        [Command::PasteSessionSlots { slots, .. }]
+                            if self.view == View::Session =>
+                        {
+                            Some(match slots.len() {
+                                1 => (1, "Copied 1 clip to the Arrangement"),
+                                count => (count, "Copied {count} clips to the Arrangement"),
+                            })
+                        }
+                        _ => None,
+                    };
+                    if accepted && let Some((count, text)) = transferred {
+                        let text = self.settings.current.ui_language().text(text);
+                        self.status(text.replace("{count}", &count.to_string()));
+                    }
                     if !accepted {
                         self.reject_duplicate(&commands);
                     } else if let [Command::GroupReservedTracks { reservation, .. }] =
@@ -4947,7 +5014,6 @@ impl Desktop {
                         })
                         && let Some(workspace) = &mut self.workspace
                     {
-                        self.device_editor.close_window();
                         if *track == TrackId::MASTER {
                             workspace.arrangement.select_master();
                             self.show_devices_detail();
@@ -5162,10 +5228,15 @@ impl Desktop {
                             .selection
                             .map(|selection| selection.track)
                     })
-                    && workspace.session.track_index(id).is_some()
-                    && let Some(track) = workspace.song.track(id)
+                    && let Some(value) = if id == TrackId::MASTER {
+                        devices_editor::device_owner(&workspace.session, id).map(|(_, name)| name)
+                    } else {
+                        let track = workspace.song.track(id);
+                        track
+                            .filter(|_| workspace.session.track_index(id).is_some())
+                            .map(|track| track.title.clone())
+                    }
                 {
-                    let value = track.title.clone();
                     if target.is_some() {
                         self.dispatch(Action::SelectTrack(id), ctx);
                     }
@@ -5969,6 +6040,11 @@ impl Desktop {
                 self.device_editor.finish_custom_replacement(result);
             }
         }
+        if let Some(message) = self.playback.take_skipped_notice()
+            && !self.notice.as_ref().is_some_and(|notice| notice.error)
+        {
+            self.status(message);
+        }
         self.keep_scene_clock(ctx);
         self.keep_mod_wheels(ctx);
         self.keep_played_parameters(ctx);
@@ -6595,6 +6671,12 @@ impl Desktop {
                 actions.push(Action::ToggleFullscreen);
             }
             if self.show_welcome {
+                // The start screen's own menus show these keys.
+                for id in [SettingsOpen, Downloads, Documentation, WhatsNew, About] {
+                    if !popup_open && shortcuts.consume(input, id) {
+                        actions.push(Action::WindowCommand(id));
+                    }
+                }
                 return;
             }
             if can_toggle_clip && !popup_open && shortcuts.consume(input, MaximizeClip) {
@@ -6805,6 +6887,54 @@ const WINDOW_SHORTCUTS: [(settings::Shortcut, Action); 3] = [
     (settings::Shortcut::Undo, Action::Undo),
     (settings::Shortcut::Home, Action::Seek(0.0)),
 ];
+
+/// egui-winit swallows the press of a paste key and sends the system clipboard's text, so an
+/// empty clipboard leaves only the key's release. NDMS's own clipboards still paste then.
+#[derive(Default)]
+struct PasteKey {
+    /// The press since the last release, or the text sent for it, came through.
+    seen: bool,
+    /// The command key has been down with nothing pressed since, and Shift and Alt were not.
+    alone: Option<bool>,
+}
+
+impl PasteKey {
+    fn paste_without_text(&mut self, input: &mut egui::RawInput) {
+        let mut index = 0;
+        while let Some(event) = input.events.get(index) {
+            match event {
+                Event::Paste(_)
+                | Event::Key {
+                    key: egui::Key::V,
+                    pressed: true,
+                    ..
+                } => self.seen = true,
+                Event::Key {
+                    key: egui::Key::V,
+                    modifiers,
+                    ..
+                } => {
+                    // The command key may be let go first.
+                    let command = self.alone.take() == Some(true) || modifiers.command;
+                    if !std::mem::take(&mut self.seen) && command {
+                        input.events.insert(index, Event::Paste(String::new()));
+                        index += 1;
+                    }
+                }
+                Event::Key { pressed: true, .. }
+                | Event::Text(_)
+                | Event::Ime(_)
+                | Event::WindowFocused(_) => self.alone = None,
+                _ => {}
+            }
+            index += 1;
+        }
+        let held = input.modifiers;
+        if held.command {
+            self.alone = Some(self.alone.unwrap_or(true) && !held.shift && !held.alt);
+        }
+    }
+}
 
 /// Text input that ends without a composition is not input. X11 reports it with the next key.
 fn holds_ime_input(event: &Event) -> bool {
@@ -7167,6 +7297,7 @@ impl eframe::App for Desktop {
 
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
         settings::keys::name_shifted_keys(&mut input.events);
+        self.paste_key.paste_without_text(input);
         if input.viewport_id != egui::ViewportId::ROOT {
             return;
         }
@@ -7225,6 +7356,66 @@ mod tests {
             r#"{"formatVersion":39,"tracks":[{"type":0,"name":"Original","volume":0.5}],"transport":{"bpm":120}}"#,
         )?;
         Ok(path)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_pointer_width = "64")
+    ))]
+    #[test]
+    fn a_song_with_a_link_that_cannot_move_plays_and_says_so_once() {
+        let ctx = Context::default();
+        let lane = |parameter| {
+            serde_json::json!({"target":2,"deviceIndex":0,"paramIndex":parameter,
+                "points":[{"beat":0,"value":0},{"beat":1,"value":1}]})
+        };
+        let document = |lanes: serde_json::Value| {
+            ProjectDocument::new()
+                .with_manifest(serde_json::json!({
+                    "formatVersion":39,
+                    "tracks":[{"type":0,"devices":[{"builtinKind":0}],"automation":lanes}]
+                }))
+                .unwrap()
+        };
+        let open = |lanes: serde_json::Value| {
+            let mut app = Desktop::initialize_preferences(&ctx, None, Default::default(), None);
+            app.workspace = Some(Workspace::new(document(lanes), &ctx, false));
+            app
+        };
+        let prepare = |app: &mut Desktop| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.playback
+                .prepare_test_output(&ctx, session, None)
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            while app.playback.preparing {
+                assert!(Instant::now() < until);
+                app.tick(&ctx);
+                std::thread::yield_now();
+            }
+            app.tick(&ctx);
+            assert_eq!(app.playback.error, None);
+            app.notice
+                .take()
+                .map(|notice| (notice.error, notice.message))
+        };
+        let quality = "Track 1, insert 1: Linear Quality does not move during playback. \
+                       Its automation was skipped.";
+
+        let mut app = open(serde_json::json!([lane(65)]));
+        assert_eq!(prepare(&mut app), Some((false, quality.into())));
+        assert_eq!(prepare(&mut app), None);
+
+        let mut app = open(serde_json::json!([lane(65), lane(64), lane(500)]));
+        let message = format!("{quality} 2 more links were skipped.");
+        assert_eq!(prepare(&mut app), Some((false, message)));
+
+        assert_eq!(prepare(&mut open(serde_json::json!([lane(7)]))), None);
+        let mut app = open(serde_json::json!([lane(65)]));
+        app.error("Saving failed", "disk full");
+        let error = prepare(&mut app).unwrap();
+        assert!(error.0 && error.1.contains("disk full"));
     }
 
     #[test]
@@ -7657,9 +7848,10 @@ mod tests {
         assert_eq!(first_stop["result"]["isError"], false);
         assert_eq!(app.playback.beat, 7.5);
         assert!(!app.playback.playing);
+        // The tool stops the engine, which stays at its anchor (Transport.h:41).
         let stop = call(&mut app, "stop", serde_json::json!({}));
         assert_eq!(stop["result"]["isError"], false);
-        assert_eq!(app.playback.beat, 0.0);
+        assert_eq!(app.playback.beat, 7.5);
         let play = call(&mut app, "play", serde_json::json!({}));
         assert_eq!(play["result"]["isError"], true);
         assert!(!app.playback.playing);

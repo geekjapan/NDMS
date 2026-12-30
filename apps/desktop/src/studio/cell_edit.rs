@@ -3,14 +3,15 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use eframe::egui;
-use ndms_session::{Command, ProjectSession, TrackId};
+use ndms_session::{ClipKind, Command, ProjectSession, TrackId};
 
 use super::{
-    MAX_SCENES, SlotClipboard, StudioState,
+    MAX_SCENES, StudioState,
     authoring::{SlotAddress, Target},
     launcher::ancestors,
     project_tracks, scene_count,
 };
+use crate::clip_transfer::{ClipTransfer, PASTE_MISMATCH};
 use crate::settings::Shortcut::{self, *};
 
 const KEYS: [Shortcut; 7] = [
@@ -26,11 +27,16 @@ const KEYS: [Shortcut; 7] = [
 /// What one of [`KEYS`] changes at `target`. Renaming, copying and cutting change nothing yet.
 pub(super) fn commands(
     session: &ProjectSession,
-    clipboard: Option<SlotClipboard>,
+    clipboard: Option<&ClipTransfer>,
     target: Target,
     id: Shortcut,
     beat: f64,
 ) -> Result<Vec<Command>, &'static str> {
+    if id == EditPaste
+        && let Some(clipboard) = clipboard.filter(|clipboard| clipboard.holds_block())
+    {
+        return paste_block(session, clipboard, target, beat);
+    }
     match target {
         Target::Slot { track, scene } => {
             slot_commands(session, clipboard, (track, scene), id, beat)
@@ -40,22 +46,67 @@ pub(super) fn commands(
     }
 }
 
+/// Clips copied in the Arrangement: their top track lands on the selected slot's column, or
+/// each clip on its own track for a scene. A clip its track cannot hold stays out.
+fn paste_block(
+    session: &ProjectSession,
+    clipboard: &ClipTransfer,
+    target: Target,
+    playhead: f64,
+) -> Result<Vec<Command>, &'static str> {
+    let (column, scene) = match target {
+        Target::Slot { track, scene } => (session.track_index(track), scene),
+        Target::Scene(scene) => (None, scene),
+        Target::Settings => return Err("Select a scene or slot first."),
+    };
+    let clips: Vec<_> = clipboard
+        .block
+        .iter()
+        .filter_map(|clip| {
+            let index = match column {
+                Some(column) => column + clip.row_offset,
+                None => session.track_index(clip.snapshot.source_track())?,
+            };
+            let kind = match clip.snapshot.kind() {
+                ClipKind::Audio => 0,
+                ClipKind::Midi => 1,
+            };
+            let track = project_tracks(session).get(index)?;
+            if track["type"].as_u64().unwrap_or(0) != kind {
+                return None;
+            }
+            Some((session.track_id(index)?, clip.snapshot.clone()))
+        })
+        .collect();
+    if clips.is_empty() {
+        return Err(PASTE_MISMATCH);
+    }
+    let bpm = session
+        .playing_bpm(playhead)
+        .map_err(|_| "The project tempo is invalid.")?;
+    Ok(vec![Command::PasteClipsToSession { clips, scene, bpm }])
+}
+
 fn slot_commands(
     session: &ProjectSession,
-    clipboard: Option<SlotClipboard>,
+    clipboard: Option<&ClipTransfer>,
     (track, scene): (TrackId, usize),
     id: Shortcut,
     beat: f64,
 ) -> Result<Vec<Command>, &'static str> {
     let cell = SlotAddress { track, scene };
     if id == EditPaste {
-        let source = clipboard
-            .map(|slot| (slot.source, slot.cut))
-            .ok_or("Copy a Session clip first.")?;
-        if source.0 == cell || !accepts(session, source.0, track) {
+        let slot = clipboard
+            .and_then(|clipboard| clipboard.slot(session))
+            .ok_or("Copy a clip before pasting.")?;
+        let source = SlotAddress {
+            track: slot.track,
+            scene: slot.scene,
+        };
+        if source == cell || !accepts(session, source, track) {
             return Err("Paste onto another slot of the same kind of track.");
         }
-        return Ok(source.0.transfer(session, cell, source.1));
+        return Ok(source.transfer(session, cell, slot.cut));
     }
     if id == EditCopyAcross {
         return copy_across(session, members(session, track), scene, beat)
@@ -129,23 +180,26 @@ fn members(session: &ProjectSession, track: TrackId) -> Vec<TrackId> {
         .collect()
 }
 
-/// Every clip of a scene on these tracks, each onto its own track at `start_beat`.
+/// Every clip of a scene on these tracks, pasted onto its own track so it never covers
+/// an Arrangement clip (SessionView.cs:732-739).
 fn copy_across(
     session: &ProjectSession,
     tracks: Vec<TrackId>,
     scene: usize,
     start_beat: f64,
 ) -> Option<Vec<Command>> {
-    let clips: Vec<_> = tracks
+    let slots: Vec<_> = tracks
         .into_iter()
         .filter(|&track| session.session_clip_id(track, scene).is_some())
-        .map(|track| Command::SessionSlotToArrangement {
-            track,
-            scene,
-            start_beat,
-        })
+        .map(|track| (track, scene, track))
         .collect();
-    (!clips.is_empty()).then_some(clips)
+    (!slots.is_empty()).then(|| {
+        vec![Command::PasteSessionSlots {
+            slots,
+            start_beat,
+            move_slots: false,
+        }]
+    })
 }
 
 fn focused_cell() -> egui::Id {
@@ -187,36 +241,32 @@ impl StudioState {
     pub(crate) fn selection_edit(
         &self,
         session: &ProjectSession,
+        clipboard: &ClipTransfer,
         id: Shortcut,
         beat: f64,
     ) -> Result<Vec<Command>, &'static str> {
         let target = self
             .selected_cell(session)
             .ok_or("Select a scene or slot first.")?;
-        commands(session, self.clipboard, target, id, beat)
+        commands(session, Some(clipboard), target, id, beat)
     }
 
     /// Performs `id` on the selected cell and returns the project edits it needs.
     pub(crate) fn edit_selection(
         &mut self,
         session: &ProjectSession,
+        clipboard: &mut ClipTransfer,
         id: Shortcut,
         beat: f64,
     ) -> Result<Vec<Command>, &'static str> {
-        let commands = self.selection_edit(session, id, beat)?;
+        let commands = self.selection_edit(session, clipboard, id, beat)?;
         let Some(target) = self.selected_cell(session) else {
             return Ok(commands);
         };
         match (id, target) {
             (Rename, _) => self.authoring.open(session, target),
             (EditCopy | EditCut, Target::Slot { track, scene }) => {
-                self.clipboard = session
-                    .session_clip_id(track, scene)
-                    .map(|clip| SlotClipboard {
-                        source: SlotAddress { track, scene },
-                        clip,
-                        cut: id == EditCut,
-                    });
+                clipboard.take_slot(session, (track, scene), id == EditCut);
             }
             _ => {}
         }

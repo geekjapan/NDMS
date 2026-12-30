@@ -872,7 +872,7 @@ fn arpeggiator_cc_drives_only_the_addressed_instrument_or_drum_rack_insert() {
 }
 
 #[test]
-fn invalid_instrument_rack_cc_paths_fail_preparation() {
+fn instrument_rack_cc_paths_without_a_target_leave_the_song_playing() {
     let folder = tempfile::tempdir().unwrap();
     let mut rack = RackState::empty(RackKind::Instrument);
     rack.chains.push(Chain {
@@ -891,14 +891,24 @@ fn invalid_instrument_rack_cc_paths_fail_preparation() {
         ..Chain::default()
     });
     let bytes = rack.encode().unwrap();
-    let mut track = instrument(3, "rack.bin", json!([]));
+    let mut track = instrument(3, "rack.bin", json!([note(57, 91, 17, 273)]));
     track["nestedCcRoutes"] = json!([{
         "host":-1, "chain":0, "index":0, "destDevice":-1, "destChain":0,
         "destSlot":0, "param":7, "depth":1
     }]);
     let doc = project(folder.path(), json!([track]), &[("rack.bin", &bytes)]);
-    assert!(Renderer::prepare(&doc, RATE).is_ok());
+    let render = |doc: &ProjectDocument| {
+        let mut renderer = Renderer::prepare(doc, RATE).unwrap();
+        let notices = renderer.skipped_controls().len();
+        (renderer.render(2048, 128).unwrap().frames, notices)
+    };
+    assert_eq!(render(&doc).1, 0);
+    let mut unlinked = doc.manifest().clone();
+    unlinked["tracks"][0]["nestedCcRoutes"] = json!([]);
+    let unlinked = render(&doc.with_manifest(unlinked).unwrap()).0;
+    assert!(unlinked.iter().any(|frame| frame[0].abs() > 0.001));
 
+    // Nota finds no device for these routes and plays on (RenderLiveMidi.cpp:239).
     for (field, value) in [
         ("destDevice", json!(-100000)),
         ("destDevice", json!(-1000)),
@@ -907,25 +917,13 @@ fn invalid_instrument_rack_cc_paths_fail_preparation() {
         ("destSlot", json!(8)),
         ("destSlot", json!(-1)),
         ("index", json!(4)),
+        ("param", json!(999)),
     ] {
         let mut manifest = doc.manifest().clone();
         manifest["tracks"][0]["nestedCcRoutes"][0][field] = value;
         let malformed = doc.with_manifest(manifest).unwrap();
-        assert!(
-            matches!(
-                Renderer::prepare(&malformed, RATE),
-                Err(RenderError::InvalidSetting(_))
-            ),
-            "accepted malformed CC route at {field}",
-        );
+        assert_eq!(render(&malformed), (unlinked.clone(), 1), "{field}");
     }
-    let mut manifest = doc.manifest().clone();
-    manifest["tracks"][0]["nestedCcRoutes"][0]["param"] = json!(999);
-    let unsupported = doc.with_manifest(manifest).unwrap();
-    assert!(matches!(
-        Renderer::prepare(&unsupported, RATE),
-        Err(RenderError::Unsupported { .. })
-    ));
 }
 
 #[test]

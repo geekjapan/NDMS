@@ -2,7 +2,10 @@
 
 use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
 
-use ndms_effects::{CvOutput, ParameterInfo, builtin_is_supported, builtin_parameters};
+use ndms_effects::{
+    CvOutput, ParameterInfo, builtin_is_supported, builtin_parameter_mappable_with,
+    builtin_parameters,
+};
 use ndms_midi_effects::MidiEffectKind;
 use ndms_racks::grouping::DRUM_BASE;
 use serde::{Deserialize, Serialize};
@@ -148,47 +151,16 @@ fn audio_parameters(effect: &Value) -> Option<(u32, &'static [ParameterInfo])> {
     builtin_is_supported(kind).then_some((kind, builtin_parameters(kind)?))
 }
 
-fn audio_parameter(params: &[ParameterInfo], parameter: usize) -> Option<ParameterInfo> {
+/// EngineCvTopology.cpp:77-84: a port is any control but an editor view and a latency setting.
+fn audio_parameter(kind: u32, params: &[ParameterInfo], parameter: usize) -> Option<ParameterInfo> {
     let info = *params.get(parameter)?;
-    (info.flags
-        & (ParameterInfo::CONFIG | ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE)
-        == 0
+    (info.flags & ParameterInfo::EDITOR_VIEW == 0
+        && builtin_parameter_mappable_with(kind, parameter)
         && info.minimum < info.maximum)
         .then_some(info)
 }
 
-fn authorable_parameter(
-    kind: u32,
-    effect: &Value,
-    params: &[ParameterInfo],
-    index: usize,
-) -> Option<ParameterInfo> {
-    let info = audio_parameter(params, index)?;
-    let blocked = match ndms_effects::builtin_id(kind)? {
-        "eq" if effect["params"][64]
-            .as_f64()
-            .is_some_and(|mode| mode >= 1.5) =>
-        {
-            !matches!(index, 57 | 58 | 74)
-        }
-        "shutter" => {
-            index == 24
-                || (index == 16
-                    && effect["params"][24]
-                        .as_f64()
-                        .is_some_and(|enabled| enabled >= 0.5))
-        }
-        "utility" => index == 15,
-        "ceiling" => matches!(index, 5 | 7),
-        "compressor" => index == 7,
-        "auto-gain" => matches!(index, 4 | 7),
-        "dynamic-eq" => index == 135,
-        "color" => matches!(index, 22 | 24 | 28 | 31),
-        _ => false,
-    };
-    (!blocked).then_some(info)
-}
-
+#[derive(Clone)]
 pub(super) struct ParameterDevice<'a> {
     pub(super) track: Option<usize>,
     pub(super) kind: DeviceKind,
@@ -273,13 +245,11 @@ impl ParameterDevice<'_> {
             DeviceKind::Audio => {
                 let (kind, params) = audio_parameters(&self.row)?;
                 let info = if CvOutput::from_parameter(kind, index).is_some() {
-                    matches!(port, Port::Source).then(|| audio_parameter(params, index))?
+                    matches!(port, Port::Source).then(|| audio_parameter(kind, params, index))?
                 } else if bypassed {
                     None
-                } else if authoring {
-                    authorable_parameter(kind, &self.row, params, index)
                 } else {
-                    audio_parameter(params, index)
+                    audio_parameter(kind, params, index)
                 };
                 info.map(self::port)
             }
@@ -960,6 +930,77 @@ mod tests {
         }
     }
 
+    /// EngineCvTopology.cpp:77-84 at ea4778c2, with the flags of each device's paramFlags.
+    #[test]
+    fn every_effect_control_but_the_editor_view_and_the_latency_settings_is_a_target() {
+        let hidden: [(u32, &[&str]); 29] = [
+            (0, &["View", "Phase Mode", "Linear Quality"]),
+            (1, &["View"]),
+            (2, &["View"]),
+            (3, &["View"]),
+            (4, &["TP Limit", "View"]),
+            (6, &["View"]),
+            (7, &["View"]),
+            (8, &["View"]),
+            (9, &["View"]),
+            (10, &["View"]),
+            (11, &["View"]),
+            (12, &["View"]),
+            (13, &["View", "Lookahead"]),
+            (14, &["View"]),
+            (15, &["View"]),
+            (16, &["View"]),
+            (17, &["View"]),
+            (18, &["View"]),
+            (19, &["Pattern Out", "View"]),
+            (20, &["View"]),
+            (21, &["View"]),
+            (22, &["View"]),
+            (23, &["View"]),
+            (24, &["View"]),
+            (25, &["View"]),
+            (26, &["View"]),
+            (27, &["Gate", "", "View", "FFT size", "Pre enabled"]),
+            (29, &["Algorithm", "Resolution", "View"]),
+            (30, &["View"]),
+        ];
+        for kind in (0..=30).filter(|&kind| kind != 5 && builtin_is_supported(kind)) {
+            let controls = builtin_parameters(kind).unwrap();
+            // The other settings of the device do not matter. Pattern Out only sends.
+            for value in ["minimum", "maximum"] {
+                let params: Vec<_> = controls
+                    .iter()
+                    .map(|info| {
+                        if value == "minimum" {
+                            info.minimum
+                        } else {
+                            info.maximum
+                        }
+                    })
+                    .collect();
+                let project = ProjectDocument::new();
+                let mut manifest = project.manifest().clone();
+                manifest["tracks"] =
+                    json!([{"type":0, "devices":[{"builtinKind":kind, "params":params}]}]);
+                let session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+                let track = session.track_id(0).unwrap();
+                let device = CvDevice::Track {
+                    id: session.device_id(track, DeviceKind::Audio, 0).unwrap(),
+                };
+                let offered: Vec<_> = session.cv_parameters(device).map(|(i, _)| i).collect();
+                let left_out: Vec<_> = (0..controls.len())
+                    .filter(|index| !offered.contains(index))
+                    .map(|index| controls[index].name)
+                    .collect();
+                let expected = hidden
+                    .iter()
+                    .find(|row| row.0 == kind)
+                    .map_or(&[][..], |row| row.1);
+                assert_eq!(left_out, expected, "kind {kind} at its {value}");
+            }
+        }
+    }
+
     #[test]
     fn every_midi_effect_control_but_the_editor_view_is_a_named_target_that_undoes_and_reloads() {
         for kind in MidiEffectKind::ALL {
@@ -1396,7 +1437,6 @@ mod tests {
                 value: 0.25,
             },
             cable(gain, 0, a, 27),
-            cable(a, 24, gain, 0),
             cable(a, 60, gain, 0),
             cable(a, 27, a, 27),
             cable(a, 27, a, 28),
@@ -1418,9 +1458,22 @@ mod tests {
             assert_eq!(session.stamp(), before);
         }
         session
-            .apply(before, &[cable(a, 27, a, 0), cable(a, 27, b, 28)])
+            .apply(
+                before,
+                &[
+                    cable(a, 27, a, 0),
+                    cable(a, 27, b, 28),
+                    // MIDI Retrig is a port like any other control (EngineCvTopology.cpp:77-84).
+                    cable(a, 24, gain, 0),
+                ],
+            )
             .unwrap();
-        ndms_engine::Renderer::prepare(session.document(), 48000).unwrap();
+        assert_eq!(
+            ndms_engine::Renderer::prepare(session.document(), 48000)
+                .unwrap()
+                .skipped_controls(),
+            [""; 0]
+        );
     }
 
     #[test]

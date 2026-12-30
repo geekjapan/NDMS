@@ -129,9 +129,16 @@ fn suppressed_and_unavailable_rack_effect_lanes_leave_the_song_playable() {
     for lanes in [suppressed, gone] {
         assert_eq!(tap(&song(lanes), 0, 4800, 128), plain);
     }
-    // A Utility has no such parameter, so the saved lane is not a playable target.
+    // A Utility has no such parameter, so the saved lane is skipped and leaves playback intact.
     let doc = song(lane(-1, 4000, json!([{"beat":0,"value":0.0}])));
-    assert!(Renderer::prepare(&doc, RATE).is_err());
+    let renderer = Renderer::prepare(&doc, RATE).unwrap();
+    assert_eq!(renderer.skipped_controls().len(), 1);
+    assert!(
+        renderer.skipped_controls()[0].contains("automation was skipped"),
+        "{:?}",
+        renderer.skipped_controls()
+    );
+    assert_eq!(tap(&doc, 0, 4800, 128), plain);
 }
 
 #[test]

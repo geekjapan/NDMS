@@ -5,7 +5,7 @@ use ndms_engine::Renderer;
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_racks::{Chain, Child, RackKind, RackState};
 use ndms_session::{Command, DeviceKind, ProjectSession};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::super::{self as window, ChildAddress, ChildOpen, PageMode};
 use crate::{
@@ -18,16 +18,21 @@ use crate::{
     theme::SOLO,
 };
 
-struct ChildEditor {
+pub(super) struct ChildEditor {
     ctx: egui::Context,
     editor: DeviceEditor,
-    session: ProjectSession,
+    pub(super) session: ProjectSession,
     renderer: Renderer,
 }
 
 impl ChildEditor {
     /// Open the only effect of an audio rack whose track plays one short pulse.
     fn open(child: Child) -> Self {
+        Self::open_beside(child, json!([]))
+    }
+
+    /// The same rack on the first of several tracks.
+    pub(super) fn open_beside(child: Child, others: Value) -> Self {
         let mut rack = RackState::empty(RackKind::Audio);
         rack.chains.push(Chain {
             name: "Space".into(),
@@ -49,6 +54,8 @@ impl ChildEditor {
         let mut manifest = doc.manifest().clone();
         manifest["tracks"] = json!([{"type":0, "devices":[{"builtinKind":5,"state":state}],
             "audioClips":[{"sample":clip.path(),"startBeat":0,"lengthFrames":96_000}]}]);
+        let tracks = manifest["tracks"].as_array_mut().unwrap();
+        tracks.extend(others.as_array().unwrap().iter().cloned());
         let session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
         let ctx = test_context();
         ctx.set_embed_viewports(true);
@@ -65,7 +72,7 @@ impl ChildEditor {
                 track,
                 tracks,
                 node: &tracks[0],
-                len: 1,
+                len: tracks.len(),
                 language: Language::English,
             },
             ChildOpen {
@@ -100,7 +107,7 @@ impl ChildEditor {
         self.editor.device_meters = DeviceMeters::observe(&mut self.renderer, graph).unwrap();
     }
 
-    fn draw(&mut self, events: Vec<Event>) -> FullOutput {
+    pub(super) fn draw(&mut self, events: Vec<Event>) -> FullOutput {
         let (output, commands) = self.frame(events);
         assert!(commands.is_empty(), "{commands:?}");
         output
@@ -129,7 +136,7 @@ impl ChildEditor {
         (output, commands)
     }
 
-    fn click(&mut self, label: &str) -> Vec<Command> {
+    pub(super) fn click(&mut self, label: &str) -> Vec<Command> {
         let pos = text_position(&self.draw(vec![]).shapes, label);
         let pointer = |pressed| Event::PointerButton {
             pos,
@@ -157,10 +164,14 @@ impl ChildEditor {
     fn bypass(&mut self) {
         let edit = self.click("Bypass");
         assert_eq!(edit.len(), 1);
+        self.apply(&edit);
+    }
+
+    pub(super) fn apply(&mut self, edit: &[Command]) {
         let stamp = self.session.stamp();
-        self.session.apply(stamp, &edit).unwrap();
+        self.session.apply(stamp, edit).unwrap();
         self.editor
-            .finish_child_window_edit(&self.session, stamp, &edit);
+            .finish_child_window_edit(&self.session, stamp, edit);
         self.renderer = Renderer::prepare(self.session.document(), 48_000).unwrap();
     }
 }

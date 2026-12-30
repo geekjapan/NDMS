@@ -68,7 +68,7 @@ impl FileDrop {
         ctx.data_mut(|data| data.remove_temp::<Option<Self>>(Self::key()).flatten())
     }
 
-    fn drop_on(
+    pub(super) fn drop_on(
         ui: &Ui,
         rect: egui::Rect,
         stamp: Stamp,

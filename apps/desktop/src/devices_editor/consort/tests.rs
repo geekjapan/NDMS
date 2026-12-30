@@ -232,6 +232,43 @@ fn consort_feedback_cables_commit_once_and_survive_save_then_pull_from_jack() {
 }
 
 #[test]
+fn f1933_a_jacks_menu_opens_with_its_name_and_ends_with_its_cables() {
+    let mut harness = Harness::new(780.0);
+    let (summary, _) = harness.frame(vec![]);
+    harness.click(&summary, "Cables");
+    let (strip, _) = harness.frame(vec![]);
+    let from = position(&strip, "○ F");
+    let ext = position(&strip, "○ Ext");
+    let edits = harness.drag(ext, from);
+    harness.apply(&edits);
+    let (strip, _) = harness.frame(vec![]);
+    let at = position(&strip, "● F");
+    let mut events = vec![Event::PointerMoved(at)];
+    events.extend([true, false].map(|pressed| Event::PointerButton {
+        pos: at,
+        pressed,
+        button: PointerButton::Secondary,
+        modifiers: Modifiers::NONE,
+    }));
+    harness.frame(events);
+    let (menu, _) = harness.frame(vec![]);
+    let remove = "Remove Filt out → Ext in · +50%";
+    let rows = ["Output", "Patch to", remove].map(|row| position(&menu, row).y);
+    assert!(rows.is_sorted(), "{rows:?}");
+    let ink = menu
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == remove => {
+                Some(text.galley.job.sections[0].format.color)
+            }
+            _ => None,
+        });
+    assert_eq!(ink, Some(theme::color(theme::DANGER)));
+}
+
+#[test]
 fn consort_rejects_stale_drag_after_preset_or_project_revision() {
     let mut harness = Harness::new(780.0);
     let (summary, _) = harness.frame(vec![]);

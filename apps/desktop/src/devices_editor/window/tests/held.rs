@@ -8,7 +8,7 @@ use ndms_racks::{Chain, Child, EmbeddedSample, MacroMapping, Payload, RackKind, 
 use ndms_session::RhythmEdit;
 use serde_json::{Value, json};
 
-use super::super::child::{ChildAddress, Context as PageContext, Editors, OwnEditors, PageMode};
+use super::super::child::{ChildAddress, Context as PageContext, Editors, PageMode};
 use super::audition::{button, escape};
 use super::{
     Action, Command, DesktopTest, DeviceKind, Duration, Event, Instant, Language, Modifiers,
@@ -200,8 +200,15 @@ pub(super) fn open(place: Place, path: &[&str]) -> DesktopTest {
         let workspace = test.app.workspace.as_mut().unwrap();
         workspace.arrangement.master_selected = true;
     }
+    let mut docked = true;
     for label in path {
         test.open_control(label);
+        if docked && test.app.device_editor.detached_target().is_some() {
+            // The rack stays in the dock below its windows. Leave only the window on screen.
+            docked = false;
+            test.until_visible("Dock device editor");
+            test.dispatch(vec![Action::SelectTrack(test.other_track)]);
+        }
     }
     test
 }
@@ -794,7 +801,8 @@ struct Panel {
     address: ChildAddress,
     track: Option<Box<DeviceEditor>>,
     _samples: Option<tempfile::TempDir>,
-    own: OwnEditors,
+    aurora: crate::devices_editor::aurora::Editor,
+    grain: crate::devices_editor::grain::Editor,
     sampler: crate::devices_editor::sampler::Editor,
     mosaic: crate::devices_editor::mosaic::Editor,
 }
@@ -819,7 +827,8 @@ impl Panel {
             },
             track: None,
             _samples: None,
-            own: Default::default(),
+            aurora: Default::default(),
+            grain: Default::default(),
             sampler: Default::default(),
             mosaic: Default::default(),
         }
@@ -934,7 +943,8 @@ impl Panel {
                     },
                     &mut commands,
                     Editors {
-                        own: &mut self.own,
+                        aurora: &mut self.aurora,
+                        grain: &mut self.grain,
                         sampler: &mut self.sampler,
                         mosaic: &mut self.mosaic,
                         playhead: 0.0,
