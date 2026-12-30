@@ -669,27 +669,21 @@ fn muted(strip: &Strip) -> bool {
 }
 
 impl Graph {
-    /// Keep the audio in every delay line whose path is in both graphs. The closures find
-    /// this graph's strips and inserts in the previous one. Nota keys these lines by track ID,
-    /// target ID and send (routing/EngineRouting.cpp 663-712).
-    pub(crate) fn continue_from(
-        &mut self,
-        previous: &mut Self,
-        node_before: impl Fn(NodeId) -> Option<NodeId>,
-        insert_before: impl Fn(EffectId) -> Option<EffectId>,
-    ) {
-        let strip_before = |strip| node_before(node_of(strip)).map(strip_of);
-        for (stage, before) in self.stages.iter().zip(&mut self.before) {
+    /// Keep the audio in every delay line whose path is in both graphs. Nota keys these lines
+    /// by track ID, target ID and send (routing/EngineRouting.cpp 663-712).
+    pub(crate) fn continue_from(&mut self, previous: &mut Self, before: &impl crate::PlacesBefore) {
+        let strip_before = |strip| before.node(node_of(strip)).map(strip_of);
+        for (stage, old_index) in self.stages.iter().zip(&mut self.before) {
             let (strip, tap) = stage.place;
             let place = match tap {
-                Tap::Insert(slot) => insert_before(EffectId {
+                Tap::Insert(slot) => (before.insert(EffectId {
                     node: node_of(strip),
                     slot: Some(slot),
-                })
+                }))
                 .and_then(|id| Some((strip_of(id.node), Tap::Insert(id.slot?)))),
                 tap => strip_before(strip).map(|strip| (strip, tap)),
             };
-            *before = place.and_then(|place| {
+            *old_index = place.and_then(|place| {
                 let index = previous
                     .places
                     .binary_search_by_key(&place, |&(place, _)| place)
@@ -719,25 +713,40 @@ impl Graph {
                     input.delay.continue_from(&mut old.delay);
                 }
             }
-            let same_source =
-                |key: &Key, old: &Key| key.from.and_then(|from| self.before[from]) == old.from;
+            // A part has its own frames before and after its fader.
+            let same_source = |key: &Key, old: &Key| {
+                let part = (key.spec.source.zip(key.spec.part))
+                    .map(|(track, part)| before.part(track, part));
+                key.from.and_then(|from| self.before[from]) == old.from
+                    && part == old.spec.part.map(Some)
+                    && (part.is_none() || key.spec.pre == old.spec.pre)
+            };
             if let (Some(key), Some(old)) = (&mut stage.key, &mut old.key)
                 && same_source(key, old)
             {
                 key.continue_from(old);
             }
+            // An instrument has its keys on the first stage of its track.
+            let rack = EffectId {
+                node: node_of(stage.place.0),
+                slot: match stage.place.1 {
+                    Tap::Insert(slot) => Some(slot),
+                    _ => None,
+                },
+            };
             for (path, key) in &mut stage.rack_keys {
-                if let Some((_, old)) = old
-                    .rack_keys
-                    .iter_mut()
-                    .find(|(old_path, old)| old_path == path && same_source(key, old))
+                let Some(path) = before.rack_key(rack, *path) else {
+                    continue;
+                };
+                if let Some((_, old)) = (old.rack_keys.iter_mut())
+                    .find(|(old_path, old)| *old_path == path && same_source(key, old))
                 {
                     key.continue_from(old);
                 }
             }
         }
         if let (Some(monitors), Some(old)) = (&mut self.monitors, &mut previous.monitors) {
-            monitors.continue_from(old, |track| match node_before(NodeId::Track(track)) {
+            monitors.continue_from(old, |track| match before.node(NodeId::Track(track)) {
                 Some(NodeId::Track(track)) => Some(track),
                 _ => None,
             });

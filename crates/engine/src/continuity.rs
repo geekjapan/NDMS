@@ -8,7 +8,7 @@
 //! so the control thread matches both graphs by ID and the audio thread moves the state.
 
 use ndms_effects::EffectEdit;
-use ndms_mixer::{EffectId, NodeId};
+use ndms_mixer::{EffectId, NodeId, RackKeyPath};
 use ndms_project::ProjectDocument;
 use ndms_racks::{
     RackKind, RackMap, RackSite,
@@ -184,8 +184,12 @@ fn devices<'a>(strip: &'a Value, key: &str) -> &'a [Value] {
 impl GraphMap {
     /// The map between two versions of a project whose tracks and devices keep their places.
     pub fn in_place(previous: &ProjectDocument, next: &ProjectDocument) -> Self {
+        // A device ID is unique in the song. Master comes before the tracks.
         let strip = |id: usize, row: &Value| {
-            let slots = |key| (0..devices(row, key).len() as u64).collect();
+            let slots = |key| {
+                let slots = 0..devices(row, key).len() as u64;
+                slots.map(|slot| (id as u64) << 32 | slot).collect()
+            };
             StripIds {
                 id: id as u64,
                 instrument: id as u64,
@@ -195,7 +199,7 @@ impl GraphMap {
         };
         let strips = |document: &ProjectDocument| -> Vec<StripIds> {
             (devices(document.manifest(), "tracks").iter().enumerate())
-                .map(|(track, row)| strip(track, row))
+                .map(|(track, row)| strip(track + 1, row))
                 .collect()
         };
         let master = |document: &ProjectDocument| strip(0, &document.manifest()["master"]).effects;
@@ -377,6 +381,17 @@ impl GraphMap {
     /// Inserts that changed places with a rack.
     pub(crate) fn regrouped(&self) -> &[Regroup] {
         &self.regrouped
+    }
+
+    /// The chains of the instrument rack on a track that stays in its place in the song.
+    fn instrument_rack(&self, track: usize) -> Option<&RackMap> {
+        let link = self.instruments.get(track)?;
+        match &link.edit {
+            InstrumentEdit::Rack(map) if self.tracks.previous(track) == Some(link.track) => {
+                Some(map)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn node_before(&self, node: NodeId) -> Option<NodeId> {
@@ -807,6 +822,40 @@ fn insert_edit(
     }
 }
 
+impl ndms_mixer::PlacesBefore for GraphMap {
+    fn node(&self, node: NodeId) -> Option<NodeId> {
+        self.node_before(node)
+    }
+
+    fn insert(&self, id: EffectId) -> Option<EffectId> {
+        self.insert_before(id)
+    }
+
+    fn rack_key(&self, rack: EffectId, (drum, chain, slot): RackKeyPath) -> Option<RackKeyPath> {
+        if rack.slot.is_some() {
+            let (chain, slot) = self.insert(rack)?.rack.effect_before(chain, slot)?;
+            return Some((None, chain, slot));
+        }
+        let NodeId::Track(track) = rack.node else {
+            return None;
+        };
+        let map = self.instrument_rack(track)?;
+        let (drum, map) = match drum {
+            Some(drum) => {
+                let (drum, map) = map.drum_before(drum)?;
+                (Some(drum), map)
+            }
+            None => (None, map),
+        };
+        let (chain, slot) = map.effect_before(chain, slot)?;
+        Some((drum, chain, slot))
+    }
+
+    fn part(&self, track: usize, chain: usize) -> Option<usize> {
+        self.instrument_rack(track)?.chain_before(chain)
+    }
+}
+
 impl Renderer {
     /// Take over everything that the edit between the two graphs leaves alone: voices, MIDI
     /// effects, effect tails, compensation delays, modulators and Session slots. An edited device
@@ -861,12 +910,14 @@ impl Renderer {
                 next.continue_from(old, &previous.effects, |id| map.insert_before(id));
             }
         }
-        self.effects.continue_from(&mut previous.effects, map);
-        self.mixer.continue_from(
-            &mut previous.mixer,
-            |node| map.node_before(node),
-            |id| map.insert_before(id),
+        self.effects.continue_from(
+            &mut previous.effects,
+            map,
+            &self.mixer,
+            self.modulation.as_ref(),
+            &self.midi_cc,
         );
+        self.mixer.continue_from(&mut previous.mixer, map);
         if let (Some(next), Some(old)) = (&mut self.modulation, &mut previous.modulation) {
             next.continue_from(old, |strip| {
                 if strip == map.strips() - 1 {
@@ -900,9 +951,27 @@ impl Renderer {
                     next.fade_from(old);
                     self.bypass_fade_pending = true;
                 } else {
-                    kept = next
-                        .instrument
-                        .continue_from(&mut old.instrument, &link.edit);
+                    let automation = &next.automation;
+                    let modulation = self.modulation.as_ref();
+                    let cc = self.midi_cc.get(track).map_or(&[][..], Vec::as_slice);
+                    kept = next.instrument.continue_from(
+                        &mut old.instrument,
+                        &link.edit,
+                        |index| {
+                            automation.drives_macro(index)
+                                || modulation
+                                    .is_some_and(|m| m.drives_instrument_macro(track, index))
+                        },
+                        |address, param| {
+                            automation.drives_chain_effect(address, param)
+                                || modulation.is_some_and(|m| {
+                                    m.drives_instrument_audio(track, address, param)
+                                })
+                                || cc
+                                    .iter()
+                                    .any(|route| route.drives_rack_child(address, param))
+                        },
+                    );
                     (self.effects).regroup_with_instrument(
                         (track, &mut next.instrument),
                         (&mut previous.effects, link.track, &mut old.instrument),

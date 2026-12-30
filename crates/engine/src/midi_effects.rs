@@ -101,6 +101,28 @@ impl CcRoute {
             _ => None,
         }
     }
+
+    pub(crate) fn drives_insert(
+        &self,
+        slot: usize,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> bool {
+        self.parameter == parameter && self.insert_child(slot) == Some(child)
+    }
+
+    pub(crate) fn drives_rack_child(
+        &self,
+        address: ndms_racks::HostedEffectAddress,
+        parameter: u32,
+    ) -> bool {
+        self.parameter == parameter
+            && matches!(
+                self.destination,
+                Destination::RackChild { outer, chain, slot }
+                    if (outer, chain, slot) == (address.drum, address.chain, address.slot)
+            )
+    }
 }
 
 struct CcTarget {

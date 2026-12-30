@@ -363,6 +363,20 @@ impl Clip {
         self.loop_region
             .map(|region| [region.begin, region.end, region.offset].map(f64::to_bits))
             .hash(hash);
+        self.hash_note_body(base, hash);
+    }
+
+    /// Hash the clip's notes without its length or loop region, for Session slots edited in
+    /// their first pass before either length or loop wrap is reached.
+    pub fn hash_slot_notes(&self, base: u32, hash: &mut impl Hasher) {
+        for value in [self.start, self.shift_ms] {
+            value.to_bits().hash(hash);
+        }
+        self.active.hash(hash);
+        self.hash_note_body(base, hash);
+    }
+
+    fn hash_note_body(&self, base: u32, hash: &mut impl Hasher) {
         for point in &self.velocity_points {
             (point.beat.to_bits(), point.value.to_bits()).hash(hash);
         }

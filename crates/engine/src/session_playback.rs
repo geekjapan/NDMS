@@ -494,7 +494,8 @@ impl Renderer {
     /// Carry insert tails and compensation across a gate update with unchanged routing and inserts.
     fn continue_gate_audio(&mut self, previous: &mut Self) {
         if self.sample_rate == previous.sample_rate && self.position == previous.position {
-            self.mixer.continue_from(&mut previous.mixer, Some, Some);
+            self.mixer
+                .continue_from(&mut previous.mixer, &ndms_mixer::SamePlaces);
             self.continue_insert_audio(previous);
         }
     }

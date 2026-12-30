@@ -198,6 +198,22 @@ impl Song {
                 "compressor envelope",
                 self.document(&[audio(json!([{"builtinKind":1}]))], plain.clone()),
             ),
+            ("keyed compressors", {
+                // Each one hears the other track, so both keys carry the block before. The
+                // explicit main output puts the limiter's delay on the key (as in Nota,
+                // switching flat->routed rebuilds every delay line).
+                let keyed = |source: usize| {
+                    json!({"builtinKind":1,"sidechainSource":self.edited().len() + source,
+                        "params":[-35.0, 8.0, 0.1, 80.0, 0.0, 0.0, 100.0, 1.0]})
+                };
+                let first = with(
+                    audio(json!([{"builtinKind":14}, keyed(1)])),
+                    "mainOutput",
+                    json!(-2),
+                );
+                let second = with(held("second"), "devices", json!([keyed(0)]));
+                self.document(&[first, second], plain.clone())
+            }),
             (
                 "audio rack",
                 self.document(
@@ -471,6 +487,17 @@ fn edited(document: &ProjectDocument, edit: &Edit) -> ProjectDocument {
     let groups: Vec<_> = tracks.iter().map(|t| t["groupId"].as_i64()).collect();
     assert!(groups.iter().all(Option::is_none), "{order:?}");
     edit(tracks);
+    // A key names its source by the place in the song.
+    let moved = names(tracks);
+    let devices = tracks
+        .iter_mut()
+        .filter_map(|t| t.get_mut("devices").and_then(Value::as_array_mut));
+    for device in devices.flatten() {
+        if let Some(source) = device["sidechainSource"].as_u64() {
+            let name = &order[source as usize];
+            device["sidechainSource"] = json!(moved.iter().position(|n| n == name).unwrap());
+        }
+    }
     document.with_manifest(manifest).unwrap()
 }
 
@@ -633,6 +660,7 @@ states! {
     reverb_and_delay_ring_on: "reverb and delay",
     effect_lfos_keep_their_phase: "effect LFO phase",
     a_compressor_keeps_its_envelope: "compressor envelope",
+    compressors_that_key_each_other_play_on: "keyed compressors",
     an_audio_rack_rings_on: "audio rack",
     compensation_delays_keep_their_audio: "compensation delay",
     a_return_reverb_rings_on: "return reverb",

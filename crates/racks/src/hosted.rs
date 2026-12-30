@@ -144,6 +144,14 @@ pub type HostedInstruments = BTreeMap<HostedInstrumentAddress, Box<dyn HostedIns
 pub trait CustomEffect: ndms_effects::Processor {
     fn same_grant(&self, previous: &dyn CustomEffect) -> bool;
     fn faulted(&self) -> bool;
+    /// Restore any non-driven parameter whose running value differs from `authored`.
+    fn restore_parameters_from(
+        &mut self,
+        _authored: &dyn CustomEffect,
+        _driven: &dyn Fn(u32) -> bool,
+    ) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]

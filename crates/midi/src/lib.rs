@@ -393,6 +393,7 @@ impl SlotNotes {
 #[derive(Clone, Copy, Default)]
 struct Voices {
     hash: u64,
+    slot_notes: u64,
     switches: u64,
     /// The notes are numbered in a row from here.
     first: u32,
@@ -403,16 +404,20 @@ impl Voices {
     fn new<'a>(dest: Destination, clips: impl IntoIterator<Item = &'a clip::Clip>) -> Self {
         let mut hash = std::hash::DefaultHasher::new();
         (dest.role, dest.channel).hash(&mut hash);
+        let mut slot_notes = std::hash::DefaultHasher::new();
+        (dest.role, dest.channel).hash(&mut slot_notes);
         let mut switches = std::hash::DefaultHasher::new();
         let (mut first, mut count) = (None, 0);
         for clip in clips {
             let base = *first.get_or_insert(clip.notes.first().map_or(0, |note| note.id));
             clip.hash_voices(base, &mut hash);
+            clip.hash_slot_notes(base, &mut slot_notes);
             clip.hash_switches(&mut switches);
             count += clip.notes.len() as u32;
         }
         Self {
             hash: hash.finish(),
+            slot_notes: slot_notes.finish(),
             switches: switches.finish(),
             first: first.unwrap_or(0),
             count,
@@ -422,6 +427,12 @@ impl Voices {
     /// Whether the voices of one can play on in the other. The notes may have other numbers.
     fn same(self, other: Self) -> bool {
         (self.hash, self.count) == (other.hash, other.count)
+    }
+
+    /// Like [`Self::same`], ignoring length and loop settings when a Session slot is still in
+    /// its first pass before either boundary.
+    fn same_slot_notes(self, other: Self) -> bool {
+        (self.slot_notes, self.count) == (other.slot_notes, other.count)
     }
 }
 

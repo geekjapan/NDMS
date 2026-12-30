@@ -532,6 +532,51 @@ impl Modulation {
         }))
     }
 
+    pub(crate) fn drives_audio(
+        &self,
+        insert: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> bool {
+        let target = Address {
+            endpoint: Endpoint::Audio { insert, child },
+            parameter,
+        };
+        self.ports
+            .iter()
+            .any(|port| port.address == target || port.mapped.iter().any(|&(a, _)| a == target))
+    }
+
+    pub(crate) fn drives_instrument_macro(&self, track: usize, parameter: usize) -> bool {
+        let target = Address {
+            endpoint: Endpoint::InstrumentParameter { track, outer: None },
+            parameter: parameter as u32,
+        };
+        self.ports
+            .iter()
+            .any(|port| port.address == target || port.mapped.iter().any(|&(a, _)| a == target))
+    }
+
+    pub(crate) fn drives_instrument_audio(
+        &self,
+        track: usize,
+        address: ndms_racks::HostedEffectAddress,
+        parameter: u32,
+    ) -> bool {
+        let target = Address {
+            endpoint: Endpoint::InstrumentAudio {
+                track,
+                outer: address.drum,
+                chain: address.chain,
+                slot: address.slot,
+            },
+            parameter,
+        };
+        self.ports
+            .iter()
+            .any(|port| port.address == target || port.mapped.iter().any(|&(a, _)| a == target))
+    }
+
     /// Keep envelopes and held notes by strip and modulator ID. The closure finds a strip of
     /// this graph in the previous one, counting Master as the last.
     /// Nota copies the same values (automation/Modulation.cpp 31-60).

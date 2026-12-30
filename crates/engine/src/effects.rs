@@ -173,20 +173,31 @@ impl Insert {
 }
 
 impl Insert {
-    /// Take over the state of the same device after an edit. Returns false when it starts again.
-    fn continue_from(&mut self, previous: &mut Self, link: &crate::continuity::InsertLink) -> bool {
+    /// Take over the state of the same device after an edit. Returns `Some(changed)` when it
+    /// continues, or `None` when it starts again.
+    fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        link: &crate::continuity::InsertLink,
+        driven: impl Fn(Option<(usize, usize)>, u32) -> bool,
+    ) -> Option<bool> {
         match (self, previous) {
-            (Self::Leaf(next), Self::Leaf(old)) => next.continue_edit_from(old, &link.edit),
+            (Self::Leaf(next), Self::Leaf(old)) => {
+                next.continue_edit_with_change(old, &link.edit, |param| driven(None, param))
+            }
             (Self::Rack(next), Self::Rack(old)) => {
-                next.continue_from(old, &link.rack);
-                true
+                Some(next.continue_from_with(old, &link.rack, driven))
             }
             (Self::Custom(next), Self::Custom(old)) if next.has_same_grant(old) => {
+                let mut changed = old.restore_parameters_from(next, |param| driven(None, param));
                 std::mem::swap(next, old);
                 for &(index, value) in link.edit.controls() {
-                    next.set_parameter(index, value);
+                    if !driven(None, index) {
+                        next.set_parameter(index, value);
+                        changed = true;
+                    }
                 }
-                true
+                Some(changed)
             }
             #[cfg(any(
                 unix,
@@ -194,9 +205,9 @@ impl Insert {
             ))]
             (Self::Hosted(next), Self::Hosted(old)) if next.can_continue_live_from(old) => {
                 HostedProcessor::move_live_from(next, old);
-                true
+                Some(false)
             }
-            _ => false,
+            _ => None,
         }
     }
 }
@@ -1046,7 +1057,14 @@ impl Effects {
     }
 
     /// Move every insert that the map links, with its tail.
-    pub(crate) fn continue_from(&mut self, previous: &mut Self, map: &crate::GraphMap) {
+    pub(crate) fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        map: &crate::GraphMap,
+        mixer: &ndms_mixer::Mixer,
+        modulation: Option<&crate::modulation::Modulation>,
+        midi_cc: &[Vec<crate::midi_effects::CcRoute>],
+    ) {
         self.midi_keys.continue_from(&mut previous.midi_keys, map);
         for (index, parameter) in self.applied_rack_parameters.iter_mut().enumerate() {
             let old = &previous.applied_rack_parameters;
@@ -1088,9 +1106,29 @@ impl Effects {
                 let resumed = old.is_none();
                 let old = if resumed { old_parked } else { old };
                 if let (Some(next), Some(old)) = (next.as_mut(), old.as_mut()) {
-                    if next.continue_from(old, link) {
+                    let is_rack = matches!(next, Insert::Rack(_));
+                    let cc = match node {
+                        NodeId::Track(track) => midi_cc.get(track).map_or(&[][..], Vec::as_slice),
+                        NodeId::Master => &[],
+                    };
+                    let driven = |child: Option<(usize, usize)>, param: u32| {
+                        mixer.automates_effect(id, child, |lane| match lane {
+                            Parameter::Builtin(index) => index as u32 == param,
+                            Parameter::Plugin(name) if is_rack && child.is_none() => {
+                                name.strip_prefix("macro")
+                                    .and_then(|rest| rest.parse::<u32>().ok())
+                                    == Some(param)
+                            }
+                            Parameter::Plugin(_) => false,
+                        }) || modulation
+                            .is_some_and(|modulation| modulation.drives_audio(id, child, param))
+                            || cc
+                                .iter()
+                                .any(|route| route.drives_insert(slot, child, param))
+                    };
+                    if let Some(changed) = next.continue_from(old, link, driven) {
                         std::mem::swap(tail, old_tail);
-                        if (resumed || !link.edit.is_unchanged())
+                        if (resumed || changed || !link.edit.is_unchanged())
                             && matches!(tail, Tail::Idle | Tail::Ringing(_))
                         {
                             *tail = Tail::Fed;

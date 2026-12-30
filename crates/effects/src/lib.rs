@@ -1076,21 +1076,56 @@ impl Effect {
     /// Take over the state of the same device after an edit. Call it on the audio thread.
     /// Returns false when this device starts again.
     pub fn continue_edit_from(&mut self, previous: &mut Self, edit: &EffectEdit) -> bool {
+        self.continue_edit_with_change(previous, edit, |_| false)
+            .is_some()
+    }
+
+    /// Like [`Self::continue_edit_from`], skipping base restoration for parameters that `driven`
+    /// will write before processing, and returning `Some(changed)` when the device continued.
+    pub fn continue_edit_with_change(
+        &mut self,
+        previous: &mut Self,
+        edit: &EffectEdit,
+        driven: impl Fn(u32) -> bool,
+    ) -> Option<bool> {
         match edit {
-            EffectEdit::Morph => self.continue_morph_from(previous),
+            EffectEdit::Morph => self.continue_morph_from(previous).then_some(true),
             EffectEdit::Controls(controls) => {
                 if self.id != previous.id
                     || self.sample_rate != previous.sample_rate
                     || self.processor.is_none()
                     || previous.processor.is_none()
                 {
-                    return false;
+                    return None;
                 }
+                let mut changed = false;
                 for &(index, value) in controls {
-                    previous.set_parameter(index, value);
+                    if (index as usize) >= self.parameters.len() && !driven(index) {
+                        previous.set_parameter(index, value);
+                        changed = true;
+                    }
+                }
+                for (index, (next, old)) in self
+                    .parameters
+                    .iter_mut()
+                    .zip(&previous.parameters)
+                    .enumerate()
+                {
+                    if next.value == old.value {
+                        continue;
+                    }
+                    let index = index as u32;
+                    if driven(index) {
+                        next.value = old.value;
+                    } else if let Some(processor) = previous.processor.as_deref_mut()
+                        && processor.supports_parameter(index)
+                    {
+                        processor.set_parameter(index, next.value);
+                        changed = true;
+                    }
                 }
                 self.continue_with_prepared_observation_from(previous);
-                true
+                Some(changed)
             }
         }
     }

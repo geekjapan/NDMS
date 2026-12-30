@@ -32,7 +32,7 @@ pub struct AudioRack {
     wet: Level,
     selector: Level,
     selector_follow: bool,
-    mappings: [Vec<Binding>; 8],
+    pub(crate) mappings: [Vec<Binding>; 8],
     macros: [Level; 8],
     buffers: [Vec<Frame>; 3],
     pub(crate) dry_delay: Compensation,
@@ -63,12 +63,12 @@ pub(crate) enum AudioChild {
     Hosted(Box<dyn HostedEffect>),
 }
 
-struct Binding {
-    target: Target,
+pub(crate) struct Binding {
+    pub(crate) target: Target,
     mapping: MacroMapping,
 }
 
-enum Target {
+pub(crate) enum Target {
     Selector,
     Gain(usize),
     Pan(usize),

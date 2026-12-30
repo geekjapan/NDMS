@@ -671,6 +671,176 @@ mod tests {
         assert_eq!(new_worker.blocks().unwrap().len(), 1);
     }
 
+    /// An edit elsewhere keeps the running worker (core/EngineLifecycle.cpp 166-219, `cloneTrack`
+    /// shares the devices). The worker sees the blocks and the notes that it sees without the edit.
+    #[test]
+    fn an_edit_keeps_the_running_workers_and_their_held_notes() {
+        use crate::{GraphIdentity, GraphMap, Renderer, StreamingPolicy, StripIds};
+        use ndms_plugins::{ParameterTiming, PluginDescriptor, PluginId, PluginInfo};
+        use ndms_project::ProjectDocument;
+        use serde_json::json;
+
+        const RATE: u32 = 48_000;
+        const EDIT_AT: usize = 9 * BLOCK_FRAMES + 80;
+        let synth = PluginId::Vst2(42);
+        let effect = PluginId::Vst2(43);
+        let played = json!({
+            "type":1,
+            "instrument":{"kind":-1,"pluginId":synth.to_string()},
+            "midiClips":[{"startBeat":0,"lengthBeats":2,"active":true,"notes":[
+                {"pitch":60,"start":0,"length":0.5,"velocity":1.0},
+                {"pitch":64,"start":0.25,"length":0.5,"velocity":1.0},
+            ]}],
+        });
+        let other = json!({"type":1,"instrument":{"kind":6}});
+        let song = |tracks: serde_json::Value| {
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"tempo":120,"tracks":tracks,
+                    "master":{"devices":[{"builtinKind":-1,"pluginId":effect.to_string()}]},
+                }))
+                .unwrap()
+        };
+        let strip = |id| StripIds {
+            id,
+            instrument: id + 100,
+            midi: vec![],
+            effects: vec![],
+        };
+        let place = |track| EffectId {
+            node: NodeId::Track(track),
+            slot: None,
+        };
+        let on_master = EffectId {
+            node: NodeId::Master,
+            slot: Some(0),
+        };
+        let binding = |insert, plugin| super::super::Binding {
+            insert,
+            plugin,
+            rate: f64::from(RATE),
+            latency: BLOCK_FRAMES,
+        };
+        let info = |id, instrument| {
+            Arc::new(PluginInfo {
+                descriptor: PluginDescriptor {
+                    sidechain: None,
+                    instrument,
+                    id,
+                    name: "Synthetic plug-in".into(),
+                    vendor: None,
+                    category: None,
+                    version: 1,
+                },
+                sample_rate: f64::from(RATE),
+                latency_frames: 0,
+                parameter_timing: ParameterTiming::SampleOffset,
+                supports_offline_info: false,
+                instrument,
+                parameters: vec![],
+            })
+        };
+        let prepare = |document: &ProjectDocument, hosts| {
+            Renderer::prepare_hosted(
+                document,
+                RATE,
+                hosts,
+                &Default::default(),
+                StreamingPolicy::Memory,
+                [],
+            )
+            .unwrap()
+        };
+        // Render in odd callbacks, so that the edit falls inside an open worker block.
+        let play = |renderer: &mut Renderer, frames: usize| {
+            let mut output = vec![[0.0; 2]; frames];
+            for block in output.chunks_mut(100) {
+                renderer.process(block);
+            }
+            output
+        };
+        let before = song(json!([played, other]));
+        let after = song(json!([other, played, other]));
+        let (old_ids, new_ids) = ([strip(1), strip(2)], [strip(3), strip(1), strip(2)]);
+        let map = GraphMap::new(
+            GraphIdentity {
+                document: &before,
+                tracks: &old_ids,
+                master: &[900],
+            },
+            GraphIdentity {
+                document: &after,
+                tracks: &new_ids,
+                master: &[900],
+            },
+        );
+
+        let start = || {
+            let identities: [Arc<()>; 2] = std::array::from_fn(|_| Arc::new(()));
+            let (mut hosts, synth_worker) = instrument(RATE).unwrap();
+            let (mut master, master_worker) = processor(RATE).unwrap();
+            master.midi = None;
+            master.identity = Some(identities[1].clone());
+            hosts.processors.insert(on_master, master);
+            hosts.processors.get_mut(&place(0)).unwrap().identity = Some(identities[0].clone());
+            let renderer = prepare(&before, hosts);
+            (renderer, [synth_worker, master_worker], identities)
+        };
+        let (mut unchanged, expected_workers, _) = start();
+        let mut expected = play(&mut unchanged, EDIT_AT);
+        expected.extend(play(&mut unchanged, 40_000));
+
+        let (mut previous, workers, [synth_identity, master_identity]) = start();
+        let mut actual = play(&mut previous, EDIT_AT);
+        let continuations = vec![
+            super::super::HostedContinuation {
+                rack: None,
+                binding: binding(place(1), synth),
+                info: info(synth, true),
+                identity: synth_identity,
+            }
+            .prepare(),
+            super::super::HostedContinuation {
+                rack: None,
+                binding: binding(on_master, effect),
+                info: info(effect, false),
+                identity: master_identity,
+            }
+            .prepare(),
+        ];
+        let hosts = HostedInserts::bind(&after, f64::from(RATE), continuations).unwrap();
+        let mut next = prepare(&after, hosts);
+        assert!(next.continue_from(&mut previous, &map));
+        actual.extend(play(&mut next, 40_000));
+
+        assert_eq!(actual, expected);
+        for (name, worker, expected) in [
+            ("instrument", &workers[0], &expected_workers[0]),
+            ("Master effect", &workers[1], &expected_workers[1]),
+        ] {
+            let blocks = |sink: &TraceSink| -> Vec<Vec<(u32, [u8; 3])>> {
+                let blocks = sink.blocks().unwrap();
+                let block = |events: &Vec<MidiEvent>| {
+                    let event = |event: &MidiEvent| (event.frame_offset, event.data);
+                    events.iter().map(event).collect()
+                };
+                blocks.iter().map(block).collect()
+            };
+            assert_eq!(blocks(worker), blocks(expected), "{name}");
+            assert!(
+                blocks(worker).len() > EDIT_AT / BLOCK_FRAMES + 100,
+                "{name}"
+            );
+        }
+        let notes = workers[0].blocks().unwrap().concat();
+        let count = |status| notes.iter().filter(|event| event.data[0] == status).count();
+        assert_eq!(
+            (count(0x90), count(0x80)),
+            (2, 2),
+            "each note starts and ends once"
+        );
+    }
+
     #[test]
     fn hosted_attach_continues_held_notes_without_restarting_the_worker() {
         use crate::{Renderer, StreamingPolicy};

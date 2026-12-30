@@ -475,6 +475,76 @@ fn gated_pitch(pitch: u8) -> [f32; 2] {
     [f32::from(pitch) / 127.0, 0.0]
 }
 
+/// Nota shares the running devices with the edited song (core/EngineLifecycle.cpp 166-219,
+/// `cloneTrack`), so a held voice, a pending MIDI echo and an audio delay go on.
+#[test]
+fn custom_devices_run_on_when_another_track_joins_in_front() {
+    use ndms_engine::{GraphIdentity, StripIds};
+
+    const DELAY: &str = r#"
+        const line = buffer(0.1);
+        export default device({
+            process(l, r) {
+                const late = line.read(3000);
+                line.write(l + late * 0.7);
+                return [l + late, r + late];
+            }
+        });
+    "#;
+    let [voice, echo, delay] = [MIDI_LIFECYCLE_VOICE, MIDI_WITH_ECHO, DELAY]
+        .map(|script| ndms_custom::compiler::compile(script).unwrap());
+    let mut programs = CustomPrograms::default();
+    for (id, bytes) in [(1, &voice), (2, &echo), (3, &delay)] {
+        grant(&mut programs, id, bytes);
+    }
+    let played = json!({
+        "type":1,"volume":1,"pan":0,
+        "instrument":reference("kind",20,1,&voice),
+        "midiEffects":[reference("kind",7,2,&echo)],
+        "devices":[reference("builtinKind",28,3,&delay)],
+        "midiClips":[{"startBeat":0,"lengthBeats":2,"active":true,
+            "notes":[{"pitch":60,"start":0,"length":0.015},{"pitch":50,"start":0.02,"length":1}]}]
+    });
+    let song = |tracks: Value| {
+        ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"transport":{"bpm":120},"tracks":tracks}))
+            .unwrap()
+    };
+    let prepare =
+        |doc: &ProjectDocument| Renderer::prepare_with_custom(doc, RATE, &programs).unwrap();
+    let play = |graph: &mut Renderer, blocks: usize| {
+        let mut pcm = vec![[0.0; 2]; blocks * 128];
+        pcm.chunks_mut(128).for_each(|block| graph.process(block));
+        pcm
+    };
+    let before = song(json!([played]));
+    let after = song(json!([{"type":1,"instrument":{"kind":0}}, played]));
+    let strip = |id| StripIds {
+        id,
+        instrument: id,
+        midi: vec![2; usize::from(id == 1)],
+        effects: vec![3; usize::from(id == 1)],
+    };
+    let (old_ids, new_ids) = ([strip(1)], [strip(9), strip(1)]);
+    let graph = |document, tracks| GraphIdentity {
+        document,
+        tracks,
+        master: &[],
+    };
+    let map = GraphMap::new(graph(&before, &old_ids), graph(&after, &new_ids));
+
+    // The echo of the second note is due 515 frames after it, on the other side of the edit.
+    let expected = play(&mut prepare(&before), 200);
+    let mut old = prepare(&before);
+    let mut actual = play(&mut old, 7);
+    let mut next = prepare(&after);
+    assert!(next.continue_from(&mut old, &map));
+    actual.extend(play(&mut next, 193));
+    assert!(expected[7 * 128..].iter().flatten().any(|v| v.abs() > 0.1));
+    let difference = actual.iter().zip(&expected).position(|(a, b)| a != b);
+    assert_eq!(difference, None);
+}
+
 #[test]
 fn f2372_live_graph_edit_discards_held_output_and_delayed_echo() {
     let replacement = r#"
