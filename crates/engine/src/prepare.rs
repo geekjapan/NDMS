@@ -736,6 +736,14 @@ impl LoopWindow {
     pub(super) fn end_frame(&self, phase: f64) -> u64 {
         ((self.end_sample - phase).round() as u64).max(self.frames.start + 1)
     }
+
+    /// Whether playback from `position` starts at the loop start. A render segment that would
+    /// start half a frame short of the end wraps too, one frame before `end_frame`
+    /// (RenderBlockLoop.cpp 541-542).
+    pub(super) fn wraps(&self, position: u64, phase: f64, segment_ended: bool) -> bool {
+        position == self.end_frame(phase)
+            || (segment_ended && position as f64 + phase >= self.end_sample - 0.5)
+    }
 }
 
 pub(super) fn loop_window(

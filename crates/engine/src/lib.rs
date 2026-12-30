@@ -1009,7 +1009,7 @@ impl Renderer {
             if !preview
                 && let Some(window) = &self.loop_window
                 && self.loop_armed
-                && self.position == window.end_frame(self.tempo.sample_phase())
+                && window.wraps(self.position, self.tempo.sample_phase(), frames == control)
             {
                 if let Some(midi) = &mut self.midi
                     && midi.routed_capture.enabled()
@@ -1193,11 +1193,14 @@ impl Renderer {
                 .as_ref()
                 .filter(|_| *loop_armed)
                 .map(|window| window.end_frame(tempo.sample_phase()).saturating_sub(start));
-            let fade = (!preview)
-                .then(|| loop_fade.gains(output.len(), until_wrap))
-                .flatten();
-            let aux = (click.is_some() || fade.is_some()).then(|| AuxInput {
-                main_gain: fade,
+            let fades = if preview {
+                [None; 2]
+            } else {
+                loop_fade.gains(output.len(), until_wrap)
+            };
+            let faded = fades.iter().any(Option::is_some);
+            let aux = (click.is_some() || faded).then(|| AuxInput {
+                main_gains: fades,
                 ..click.unwrap_or_default()
             });
             if let Some(midi) = midi.as_mut() {

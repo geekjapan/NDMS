@@ -243,7 +243,7 @@ impl StoppedClick {
         Some(AuxInput {
             main: Some(main),
             cue: Some(cue),
-            main_gain: None,
+            main_gains: [None; 2],
         })
     }
 }
@@ -252,7 +252,7 @@ fn aux(pcm: &[Frame], destination: ClickDestination) -> AuxInput<'_> {
     AuxInput {
         main: (destination != ClickDestination::Cue).then_some(pcm),
         cue: (destination != ClickDestination::Main).then_some(pcm),
-        main_gain: None,
+        main_gains: [None; 2],
     }
 }
 

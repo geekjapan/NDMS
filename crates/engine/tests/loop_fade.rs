@@ -165,3 +165,24 @@ fn seeking_and_stopping_end_the_fade() {
         "a block while the transport is held",
     );
 }
+
+// RenderBlockLoop.cpp 541-542 and 562-565: a segment runs to the nearest frame, and one that
+// would start half a frame short of the end starts at the loop start instead.
+#[test]
+fn a_call_that_ends_half_a_frame_before_the_seam_wraps_early() {
+    let (_files, doc) = song([300.0, 1400.5], |_| {});
+    // Main's gains from frame 1399, in distances from the seam.
+    for (first, wrapped, distances) in [(1399, 1399, [2, 1, 1, 2]), (1400, 300, [2, 1, 2, 3])] {
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let mut pcm = play(&mut renderer, first, first);
+        assert_eq!(renderer.position(), wrapped, "after {first} frames");
+        pcm.extend(play(&mut renderer, 100, 100));
+        for (frame, distance) in (1399..).zip(distances) {
+            assert_close(
+                pcm[frame][0],
+                LEVEL * gain(distance),
+                format!("{first}: {frame}"),
+            );
+        }
+    }
+}

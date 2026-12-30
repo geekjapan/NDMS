@@ -98,8 +98,9 @@ pub struct Sidechain<'a> {
 pub struct AuxInput<'a> {
     pub main: Option<&'a [Frame]>,
     pub cue: Option<&'a [Frame]>,
-    /// Gain for each frame of the Main mix, `main` included, ahead of its devices and fader.
-    pub main_gain: Option<&'a [f32]>,
+    /// Gains for each frame of the Main mix, `main` included, ahead of its devices and fader.
+    /// They multiply the mix one after the other.
+    pub main_gains: [Option<&'a [f32]>; 2],
 }
 
 #[derive(Debug, Error)]
@@ -534,7 +535,7 @@ impl Mixer {
             for input in [aux.main, aux.cue].into_iter().flatten() {
                 assert_eq!(input.len(), main.len());
             }
-            if let Some(gain) = aux.main_gain {
+            for gain in aux.main_gains.into_iter().flatten() {
                 assert_eq!(gain.len(), main.len());
             }
         }
@@ -668,13 +669,13 @@ impl Mixer {
                             frame[1] += value[1];
                         }
                     }
-                    if i == self.graph.main_input
-                        && let Some(gain) = aux.main_gain
-                    {
-                        for (frame, gain) in
-                            buffer.iter_mut().zip(&gain[offset..offset + block.len()])
-                        {
-                            *frame = frame.map(|sample| sample * gain);
+                    if i == self.graph.main_input {
+                        for gain in aux.main_gains.into_iter().flatten() {
+                            for (frame, gain) in
+                                buffer.iter_mut().zip(&gain[offset..offset + block.len()])
+                            {
+                                *frame = frame.map(|sample| sample * gain);
+                            }
                         }
                     }
                 }

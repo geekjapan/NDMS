@@ -619,21 +619,19 @@ fn arrangement_loop_restarts_crossing_notes_without_partition_drift() {
     let mut explicit = Renderer::prepare(&doc.with_manifest(linear).unwrap(), RATE).unwrap();
     let mut expected = [[0.0; 2]; 600];
     explicit.process(&mut expected);
-    // Nota fades Main over 72 frames on each side of a seam
-    // (RenderBlockLoop.cpp 81-86, 645-661).
+    // Nota fades Main over 72 frames on each side of a seam, multiplying down then up
+    // (RenderBlockLoop.cpp 81-86, 650-660).
     let gain = |distance: usize| {
         (0.5 - 0.5 * (std::f64::consts::PI * distance as f64 / 73.0).cos()) as f32
     };
     for (index, frame) in expected.iter_mut().enumerate() {
         let (since, until) = (index % 120, 120 - index % 120);
-        let mut level = 1.0;
         if index >= 120 && until <= 72 {
-            level *= gain(until);
+            *frame = frame.map(|sample| sample * gain(until));
         }
         if index >= 240 && since < 72 {
-            level *= gain(since + 1);
+            *frame = frame.map(|sample| sample * gain(since + 1));
         }
-        *frame = frame.map(|sample| sample * level);
     }
     assert_eq!(joined, expected);
     assert!(joined[240..360].iter().any(|&frame| frame != [0.0; 2]));
