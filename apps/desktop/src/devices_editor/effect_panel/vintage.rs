@@ -14,7 +14,7 @@ use super::{
         signal_level,
     },
 };
-use crate::theme::{AMBER, MUTED, SOLO};
+use crate::theme::role;
 
 use crate::devices_editor::parameters::units::WOW_SYNC_NAMES;
 const MODES: [&str; 6] = ["Vinyl", "Cassette", "Reel", "VHS", "Tube", "Analog"];
@@ -181,7 +181,7 @@ fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
         };
         painter.extend(Shape::dashed_line(
             &[at(0.0, 0.0), at(1.0, 1.0)],
-            Stroke::new(1.0, MUTED),
+            Stroke::new(1.0, role("BorderStrong")),
             3.0,
             5.0,
         ));
@@ -208,16 +208,22 @@ fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
             )
         };
         if differs {
-            painter.add(line(&heard_points, Stroke::new(1.2, MUTED)));
+            painter.add(line(&heard_points, Stroke::new(1.2, role("TextTertiary"))));
         }
-        painter.add(line(points, Stroke::new(1.8, SOLO)));
+        painter.add(line(points, Stroke::new(1.8, role("VizInk"))));
         if let Some(&peak) = panel
             .scope
             .first()
             .filter(|&&peak| peak.is_finite() && peak > 0.002)
         {
             let peak = peak.clamp(0.0, 1.0);
-            painter.circle_filled(at(peak, interpolate(points, peak)), 3.5, AMBER);
+            // NotaGraph.cs:139
+            let ink = role(if plot.gesture.is_some() {
+                "Accent"
+            } else {
+                "TextSecondary"
+            });
+            painter.circle_filled(at(peak, interpolate(points, peak)), 3.5, ink);
         }
         if rect.width() >= 127.0 {
             for (x, text, align) in [
@@ -230,7 +236,7 @@ fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
                     align,
                     text,
                     FontId::monospace(10.0),
-                    MUTED,
+                    role("TextAxis"),
                 );
             }
         }
@@ -319,7 +325,7 @@ fn wear(ui: &mut Ui, panel: &mut Panel<'_>) {
     grid(&painter, area, 6);
     painter.extend(Shape::dashed_line(
         &[area.left_center(), area.right_center()],
-        Stroke::new(1.0, MUTED),
+        Stroke::new(1.0, role("BorderStrong")),
         2.0,
         4.0,
     ));
@@ -353,10 +359,10 @@ fn wear(ui: &mut Ui, panel: &mut Panel<'_>) {
             painter.add(Shape::line(points, stroke));
         };
         if show_flutter {
-            paint_trace(&flutter_trace, Stroke::new(1.2, MUTED));
+            paint_trace(&flutter_trace, Stroke::new(1.2, role("TextTertiary")));
         }
         if show_wow {
-            paint_trace(&|i| wow[i], Stroke::new(1.6, SOLO));
+            paint_trace(&|i| wow[i], Stroke::new(1.6, role("VizInk")));
         }
         let names = match view {
             WearView::Wow => "Wow",

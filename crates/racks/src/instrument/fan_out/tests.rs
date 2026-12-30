@@ -2,12 +2,12 @@
 
 use std::{cell::RefCell, collections::BTreeSet};
 
-use ndms_effects::ProcessContext;
+use ndms_effects::{ProcessContext, Sidechain};
 use ndms_midi::MidiEventKind;
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 
-use super::{Frame, MidiEvent, Sidechain};
+use super::{Frame, MidiEvent};
 use crate::{Chain, Child, InstrumentRack, RackKind, RackState};
 
 fn note(frame_offset: u32, pitch: u8, velocity: u8) -> MidiEvent {
@@ -184,16 +184,16 @@ fn six_native_chains_render_on_workers_with_serial_pcm_and_readback() {
                 assert_eq!(parallel_readback.chain_level(4), Some(0.0));
             }
             if frames >= 128 {
-                for buffers in &parallel.offline {
-                    workers.insert(buffers.worker.expect("chain DSP ran on a pool worker"));
+                for lane in &parallel.fan_out.lanes {
+                    workers.insert(lane.audio.worker.expect("chain DSP ran on a pool worker"));
                 }
             } else {
-                assert_eq!(parallel.offline[0].frames.len(), 512);
+                assert_eq!(parallel.fan_out.lanes[0].audio.len(), 512);
             }
             cursor += frames as u64;
         }
         assert!(peak > 0.01, "rack produced no useful output");
         assert!(workers.len() > 1, "chain DSP ran on only one worker");
-        assert!(serial.offline.is_empty());
+        assert!(serial.fan_out.lanes.is_empty());
     }
 }

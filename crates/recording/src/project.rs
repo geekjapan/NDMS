@@ -100,10 +100,18 @@ impl Recording {
                 let overdub = plan.overdub_length();
                 // EngineRecordingMidi.cpp:245-265 rounds the slot and keeps all that was played.
                 let frame_count = selected.frame_count;
+                let automation_frames = if overdub.is_some() {
+                    selected.frame_count
+                } else {
+                    let end = tempo.played_frame(plan.start_beat + length);
+                    selected
+                        .frame_count
+                        .min(end.saturating_sub(plan.start_frame))
+                };
                 // Automation follows the playhead, also through the song loop. The slot's notes
                 // keep its own beats.
                 let laps = (tempo.opening)
-                    .laps(plan.start_frame..plan.start_frame + frame_count)
+                    .laps(plan.start_frame..plan.start_frame + automation_frames)
                     .into_iter()
                     .map(|(frames, position)| Take {
                         start_frame: position,
@@ -2140,10 +2148,6 @@ fn fold_midi(
             });
             if let Some(index) = note.articulation {
                 value["articulation"] = json!(index);
-            }
-            if channel != 0 {
-                // Nota stores the routed channel in the low five bits of a v39 bend route.
-                value["mpe"]["bendRoute"] = json!([0, (48 << 5) | u16::from(channel + 1)]);
             }
             for (key, points) in ["bend", "pressure", "slide"]
                 .into_iter()

@@ -7,7 +7,7 @@ use std::f64::consts::PI;
 use eframe::egui::{self, Align2, Mesh, Pos2, Shape, Stroke, Ui};
 
 use super::{Panel, fraction, frequency};
-use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, SUBTLE, numeric};
+use crate::theme::{numeric, role};
 
 mod controls;
 mod entry;
@@ -122,11 +122,12 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32, offset: f64) {
         egui::lerp(graph.y_range(), t.clamp(0.0, 1.0) as f32)
     };
     let p = ui.painter().with_clip_rect(rect);
+    let grid = role("VizGrid");
     for hz in [100.0, 1000.0, 10_000.0] {
-        p.vline(x(hz), graph.y_range(), Stroke::new(1.0, GRID));
+        p.vline(x(hz), graph.y_range(), Stroke::new(1.0, grid));
     }
     for db in [0.0, -12.0, -24.0] {
-        let ink = if db == 0.0 { LINE } else { GRID };
+        let ink = if db == 0.0 { role("GridBar") } else { grid };
         p.hline(graph.x_range(), y(db), Stroke::new(1.0, ink));
     }
 
@@ -150,12 +151,12 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32, offset: f64) {
             &mut fill,
             &points,
             graph.bottom(),
-            SOLO.gamma_multiply(0.16),
+            role("TextAxis").gamma_multiply_u8(0x36),
         );
         p.add(Shape::mesh(fill));
         p.add(Shape::line(
             points,
-            Stroke::new(1.0, SOLO.gamma_multiply(0.65)),
+            Stroke::new(1.0, role("TextSecondary").gamma_multiply_u8(0xB2)),
         ));
     }
 
@@ -185,36 +186,54 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32, offset: f64) {
     }
     let [low, mid, high, sum] = curves;
     let mut fill = Mesh::default();
-    shade(&mut fill, &sum, y(0.0), AMBER.gamma_multiply(0.12));
+    shade(
+        &mut fill,
+        &sum,
+        y(0.0),
+        role("Accent").gamma_multiply_u8(0x1E),
+    );
     p.add(Shape::mesh(fill));
+    let light = role("TextSecondary"); // Eq3Views.cs:40
     if !killed[0] {
-        p.add(Shape::line(low, Stroke::new(1.1, MUTED)));
+        p.add(Shape::line(low, Stroke::new(1.1, light)));
     }
     if !killed[1] {
-        p.add(Shape::line(mid, Stroke::new(1.1, SUBTLE)));
+        p.add(Shape::line(mid, Stroke::new(1.1, role("TextTertiary"))));
     }
     if !killed[2] {
-        p.extend(Shape::dashed_line(&high, Stroke::new(1.1, MUTED), 3.0, 2.0));
+        p.extend(Shape::dashed_line(&high, Stroke::new(1.1, light), 3.0, 2.0));
     }
-    p.add(Shape::line(sum, Stroke::new(1.7, AMBER)));
+    p.add(Shape::line(sum, Stroke::new(1.7, role("AccentBright"))));
 
-    for hz in cutoffs {
+    // Eq3Views.cs:429-431, NotaGraph.cs:139
+    let hot = match plot.gesture.filter(|_| !typing) {
+        Some(g) => ui
+            .data(|data| data.get_temp::<Option<Handle>>(target))
+            .unwrap_or_else(|| fields.hit(g.start)),
+        None => plot.response.hover_pos().and_then(|at| fields.hit(at)),
+    };
+    for (i, hz) in cutoffs.into_iter().enumerate() {
+        let [line, node] = if hot == Some(Handle::Crossover(i)) {
+            ["AccentBright", "Accent"].map(role)
+        } else {
+            ["BorderStrong", "TextSecondary"].map(role)
+        };
         let edge = x(hz);
         let foot = egui::pos2(edge, graph.bottom());
         p.extend(Shape::dashed_line(
             &[egui::pos2(edge, graph.top()), foot],
-            Stroke::new(1.0, MUTED),
+            Stroke::new(1.0, line),
             3.0,
             3.0,
         ));
-        p.circle_filled(foot, 3.5, AMBER);
+        p.circle_filled(foot, 3.5, node);
     }
     if graph.width() >= 210.0 {
         for (label, align, point) in [
             ("20 Hz", Align2::LEFT_BOTTOM, rect.left_bottom()),
             ("20 kHz", Align2::RIGHT_BOTTOM, rect.right_bottom()),
         ] {
-            p.text(point, align, label, numeric(9.0), SUBTLE);
+            p.text(point, align, label, numeric(9.0), role("TextAxis"));
         }
     }
     ui.horizontal_wrapped(|ui| {

@@ -87,6 +87,14 @@ impl SlotTempo {
         SessionTempoAnchor::beat_at_frame(&self.slot, frame, self.rate, self.opening.map())
     }
 
+    /// The frame at which the slot's own counter reaches `beat`.
+    pub(crate) fn played_frame(&self, beat: f64) -> u64 {
+        match self.slot.iter().rfind(|anchor| anchor.beat <= beat) {
+            Some(anchor) => anchor.frame + self.frames(beat - anchor.beat, anchor.bpm),
+            None => self.opening.frame(beat),
+        }
+    }
+
     /// The beats that a take has recorded at `frame`. Audio is measured at the last tempo.
     pub fn beats(&self, plan: &SessionTakePlan, frame: u64) -> f64 {
         match (plan.kind, self.slot.last()) {

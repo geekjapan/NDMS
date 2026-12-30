@@ -705,7 +705,7 @@ fn modular_cv_drop_links_both_keys_pickup_parameters_and_changes_audio() {
                 .iter()
                 .find_map(|shape| match &shape.shape {
                     egui::Shape::Rect(shape)
-                        if shape.fill == crate::theme::WELL
+                        if shape.fill == crate::theme::role("BgSunken")
                             && (shape.rect.height() - 104.0).abs() < 0.1 =>
                     {
                         Some(shape.rect)

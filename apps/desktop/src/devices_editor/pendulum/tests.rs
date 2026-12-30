@@ -395,28 +395,31 @@ fn pendulum_strip_draws_the_bar_the_synth_reports() {
             _ => None,
         })
         .collect();
-    let well = rects
-        .iter()
-        .find(|(_, fill)| *fill == theme::WELL)
-        .unwrap()
-        .0;
+    let well_ink = theme::role("BgSunken");
+    let well = rects.iter().find(|(_, fill)| *fill == well_ink).unwrap().0;
     let cells: Vec<_> = rects
         .iter()
-        .filter(|(rect, fill)| *fill != theme::WELL && well.contains_rect(*rect))
+        .filter(|(rect, fill)| *fill != well_ink && well.contains_rect(*rect))
         .map(|(rect, fill)| {
             let height = rect.height() / (well.height() - 2.0);
             ((height * 100.0).round() as i32, *fill)
         })
         .collect();
+    // PendulumViews.cs:208-216
+    let [empty, ink, accent] = [
+        theme::role("GridBeat"),
+        theme::role("VizInk"),
+        theme::role("Accent"),
+    ];
     assert_eq!(
         cells,
         [
-            (50, theme::TRACKS[0]),
-            (75, theme::AMBER),
-            (18, theme::LINE),
-            (100, theme::MUTED),
-            (18, theme::LINE),
-            (18, theme::LINE),
+            (50, ink),
+            (75, accent),
+            (18, empty),
+            (100, ink.gamma_multiply_u8(0x60)),
+            (18, empty),
+            (18, empty),
         ]
     );
     let playhead = output.shapes.iter().find_map(|shape| match &shape.shape {

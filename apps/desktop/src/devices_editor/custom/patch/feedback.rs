@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use eframe::egui::{Color32, Stroke, Ui};
+use eframe::egui::{Stroke, Ui};
 use ndms_custom::Kind;
 use ndms_session::device_patch::DevicePatch;
 
@@ -12,7 +12,7 @@ use super::{Editor, project_focus, theme};
 
 #[derive(Default)]
 pub(super) struct Feedback {
-    marks: HashMap<String, Color32>,
+    marks: HashMap<String, &'static str>,
     summary: Option<String>,
     diagnostic: Option<String>,
     problems: Vec<String>,
@@ -30,15 +30,16 @@ impl Feedback {
             let mut before: HashMap<_, _> = original.blocks.iter().map(|b| (&b.id, b)).collect();
             let (mut added, mut changed) = (0, 0);
             for block in &patch.blocks {
+                // DevicePatchView.cs:302-303
                 let color = match before.remove(&block.id) {
                     Some(old) if old == block => continue,
                     Some(_) => {
                         changed += 1;
-                        theme::SOLO
+                        "Steel"
                     }
                     None => {
                         added += 1;
-                        theme::GREEN
+                        "AccentBright"
                     }
                 };
                 feedback.marks.insert(block.id.clone(), color);
@@ -69,7 +70,7 @@ impl Feedback {
                 });
                 if named || wired {
                     feedback.problems.push(block.id.clone());
-                    feedback.marks.insert(block.id.clone(), theme::DANGER);
+                    feedback.marks.insert(block.id.clone(), "Danger");
                 }
             }
             feedback.diagnostic = Some(error);
@@ -78,7 +79,9 @@ impl Feedback {
     }
 
     pub(super) fn stroke(&self, id: &str) -> Option<Stroke> {
-        self.marks.get(id).map(|&color| Stroke::new(2.0, color))
+        self.marks
+            .get(id)
+            .map(|&color| Stroke::new(2.0, theme::role(color)))
     }
 }
 
@@ -100,7 +103,7 @@ impl Editor {
             ui.label(summary);
         }
         if let Some(error) = &feedback.diagnostic {
-            ui.colored_label(theme::DANGER, error);
+            ui.colored_label(theme::role("Danger"), error);
             ui.horizontal_wrapped(|ui| {
                 for id in &feedback.problems {
                     let show = ui.button(format!("Show problem in {id}"));
@@ -113,7 +116,8 @@ impl Editor {
         if let Some(error) = &self.error
             && Some(error) != feedback.diagnostic.as_ref()
         {
-            ui.colored_label(theme::WARNING, error);
+            // PatchBoard.cs:74
+            ui.colored_label(theme::role("Danger"), error);
         }
     }
 }

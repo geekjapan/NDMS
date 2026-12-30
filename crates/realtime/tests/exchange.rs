@@ -14,6 +14,9 @@ use ndms_realtime::{
 };
 use serde_json::json;
 
+#[path = "exchange/ahead.rs"]
+mod ahead;
+
 #[path = "exchange/click_preview.rs"]
 mod click_preview;
 

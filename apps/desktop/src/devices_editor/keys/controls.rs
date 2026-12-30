@@ -110,9 +110,14 @@ impl Panel<'_> {
                 track.left()
             };
             let x = track.left() + track.width() * raw as f32;
-            p.hline(track.x_range(), y, Stroke::new(2., theme::GRID));
-            p.hline(from.min(x)..=from.max(x), y, Stroke::new(2., theme::AMBER));
-            p.circle_filled(egui::pos2(x, y), 3., theme::INK);
+            // NotaDepth.cs:22, SliderTrack.cs:35-38
+            p.hline(track.x_range(), y, Stroke::new(2., theme::role("Groove")));
+            p.hline(
+                from.min(x)..=from.max(x),
+                y,
+                Stroke::new(2., theme::role("AccentSoft")),
+            );
+            p.circle_filled(egui::pos2(x, y), 3., theme::role("Accent"));
             let field = self.field(ui, index, raw, label, scale);
             if graph_entry::option_clicked(ui, &slider) {
                 field.request_focus();
@@ -224,8 +229,7 @@ impl Panel<'_> {
             let raw = self.adjust(ui, &knob, index, original, |y, pos| {
                 original + f64::from(y - pos.y) / pixels
             });
-            let accent = matches!(id, "velhard" | "keybright" | "tremdepth");
-            draw_knob(ui, rect, raw as f32, accent);
+            draw_knob(ui, rect, raw as f32);
             let field = self.field(ui, index, raw, label, scale);
             if graph_entry::option_clicked(ui, &knob) {
                 field.request_focus();
@@ -234,16 +238,19 @@ impl Panel<'_> {
     }
 }
 
-fn draw_knob(ui: &Ui, rect: Rect, raw: f32, accent: bool) {
+fn draw_knob(ui: &Ui, rect: Rect, raw: f32) {
     let p = ui.painter_at(rect);
     let center = rect.center();
     let dir = |t: f32| egui::Vec2::angled(std::f32::consts::PI * (0.75 + 1.5 * t));
-    let ink = if accent { theme::SOLO } else { theme::INK };
-    for (end, color) in [(1., theme::GRID), (raw, ink)] {
+    // Knob.cs:30-38
+    for (end, color) in [(1., theme::role("KnobTrack")), (raw, theme::role("Accent"))] {
         let arc = (0..=24)
             .map(|i| center + dir(end * i as f32 / 24.) * 10.)
             .collect();
         p.add(Shape::line(arc, Stroke::new(2., color)));
     }
-    p.line_segment([center, center + dir(raw) * 7.], Stroke::new(1.7, ink));
+    p.line_segment(
+        [center, center + dir(raw) * 7.],
+        Stroke::new(1.7, theme::role("TextPrimary")),
+    );
 }

@@ -1332,6 +1332,11 @@ impl MidiPlayer {
         matches!(self.sources.get(track), Some(Source::Arrangement))
     }
 
+    /// Whether the track plays the Arrangement and no launch waits for it.
+    pub fn follows_arrangement(&self, track: usize) -> bool {
+        self.arrangement_source(track) && self.launches[track].is_none()
+    }
+
     /// Wrap the Arrangement clock without resetting clip-local phase or held Session voices.
     /// Waiting clips start here. Their scene keeps its tempo and follow position in the song,
     /// which a loop that ends before it never reaches (EngineSession.cpp 266-284).

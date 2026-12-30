@@ -1290,6 +1290,12 @@ fn custom_faceplate_edit_requires_fresh_approval_and_preserves_the_script() {
     editor.click("wet");
     editor.click("44");
     editor.frame(vec![]);
+    // Card edits stay in draft until applied, so the running device stays approved
+    // (Nota CardDesigner.cs:342-346, DeviceEditorWindow.cs:313-329).
+    assert!(editor.approved(stage, 0));
+    assert_eq!(read(&editor).source, script);
+    editor.click("Apply card");
+    editor.frame(vec![]);
     let review = read(&editor);
     let patch: serde_json::Value = serde_json::from_str(&review.source).unwrap();
     assert_eq!(patch["blocks"][0]["source"], script);

@@ -1608,8 +1608,10 @@ impl Arrangement {
         {
             drag.sample_only = true;
         }
-        ui.painter().rect_filled(body, 0.0, themed(CANVAS));
+        ui.painter().rect_filled(body, 0.0, role("BgApp")); // ArrangementView.cs:3633
         let (body_header, body_canvas) = columns.split(body);
+        let stripes = ui.painter().with_clip_rect(body_canvas).add(Shape::Noop);
+        let mut striped = Vec::new();
         grid.lines(
             &ui.painter().with_clip_rect(body_canvas),
             body_canvas,
@@ -1752,11 +1754,12 @@ impl Arrangement {
                     Stroke::new(1.0, themed(LINE)),
                 );
                 if index % 2 == 1 {
-                    painter.rect_filled(
-                        lane.shrink2(vec2(0.0, 1.0)),
+                    // ArrangementView.LaneControl.cs:1477 fills the row under the grid.
+                    striped.push(Shape::rect_filled(
+                        lane.shrink2(vec2(0.0, 1.0)).intersect(body_canvas),
                         0.0,
-                        Color32::from_white_alpha(3),
-                    );
+                        role("LaneB"),
+                    ));
                 }
                 let audio_take = audio_recording.iter().find(|take| take.track == track.id);
                 // A slim group has no room for an envelope (ArrangementView.LaneControl.cs:76).
@@ -1791,13 +1794,14 @@ impl Arrangement {
                         manifest_row,
                     )
                 }) {
+                    // RubberBand.cs:17.
                     painter.rect_filled(
                         Rect::from_min_max(
                             pos2(scale.x(range.beats[0]), lane.top()),
                             pos2(scale.x(range.beats[1]), lane.bottom()),
                         ),
                         0.0,
-                        themed(SOLO).linear_multiply(0.22),
+                        role("Marker").gamma_multiply_u8(0x28),
                     );
                 }
                 empty.widget_info(|| {
@@ -2227,6 +2231,7 @@ impl Arrangement {
         }
         let clip = body_canvas.intersect(scroll.inner_rect);
         let painter = ui.painter().with_clip_rect(clip);
+        painter.set(stripes, Shape::Vec(striped));
         loop_region.paint_lanes(&painter, clip, scale);
         self.update_selection(
             ui,
@@ -2433,7 +2438,7 @@ impl Arrangement {
         let per_beat = f64::from(rect.width()) / length;
         let x_at = |beat: f64| rect.left() + (beat * per_beat) as f32;
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 3.0, themed(CANVAS));
+        painter.rect_filled(rect, 3.0, themed(WELL)); // ArrangementView.Overview.cs:288
         let row_height = rect.height() / song.tracks.len().max(5) as f32;
         for (index, track) in song.tracks.iter().enumerate() {
             let y = rect.top() + index as f32 * row_height;
@@ -2445,7 +2450,8 @@ impl Arrangement {
                         pos2(x_at(clip.end).max(left + 1.0), y + row_height.max(1.0)),
                     ),
                     0.0,
-                    track_color(track.color).gamma_multiply(0.58),
+                    // ArrangementView.Overview.cs:142
+                    track_color(track.color).gamma_multiply(if clip.active { 0.6 } else { 0.22 }),
                 );
             }
         }
@@ -2453,11 +2459,12 @@ impl Arrangement {
             pos2(x_at(self.first_beat), rect.top()),
             pos2(x_at(right), rect.bottom()),
         );
-        painter.rect_filled(view, 3.0, Color32::from_white_alpha(13));
+        // ArrangementView.Overview.cs:129-130
+        painter.rect_filled(view, 3.0, role("TextPrimary").gamma_multiply_u8(0x0D));
         painter.rect_stroke(
             view,
             3.0,
-            Stroke::new(1.0, themed(SUBTLE)),
+            Stroke::new(1.0, themed(MUTED)),
             StrokeKind::Inside,
         );
         painter.vline(
@@ -2614,11 +2621,11 @@ impl Arrangement {
         let group_link = group.then(|| route["editLink"] == true);
         let stamp = session.stamp();
         let fill = if selected {
-            role_color("TrackHeaderSelected", themed(SELECTED))
+            role("SelHeaderBg") // ArrangementView.cs:2786
         } else if response.hovered() {
             themed(SELECTED)
-        } else if live_freeze.is_some() {
-            mix(themed(PANEL), themed(SOLO), 0.13)
+        } else if frozen || live_freeze.is_some() {
+            role("FrozenHeaderBg")
         } else {
             themed(PANEL)
         };
@@ -2882,7 +2889,7 @@ impl Arrangement {
         {
             title_right -= takes::DISCLOSURE_WIDTH;
         }
-        let ice = themed(SOLO);
+        let ice = role("Frozen"); // ArrangementView.cs:2432
         let mut name_x = rect.left() + title_x;
         if let Some(link) = live_freeze.filter(|_| !short_title || title_right - name_x >= 15.0) {
             let source = link.source == track.id;
@@ -3153,7 +3160,7 @@ impl Arrangement {
         if ui
             .place(
                 mute,
-                state_button("M", track.mute, WARNING).corner_radius(cell),
+                state_button("M", track.mute, role("Mute")).corner_radius(cell),
             )
             .on_hover_text(loc("Mute"))
             .clicked()
@@ -3166,7 +3173,7 @@ impl Arrangement {
         if ui
             .place(
                 solo,
-                state_button("S", track.solo, SOLO).corner_radius(cell),
+                state_button("S", track.solo, role("Solo")).corner_radius(cell),
             )
             .on_hover_text(loc("Solo"))
             .clicked()
@@ -3220,7 +3227,7 @@ impl Arrangement {
             let response = ui
                 .push_id(
                     ("group-link", track.id, stamp.generation, stamp.revision),
-                    |ui| ui.place(last, state_button("🔗", linked, SOLO).corner_radius(cell)),
+                    |ui| ui.place(last, accent_key("🔗", linked).corner_radius(cell)),
                 )
                 .inner
                 .on_hover_text("Edit matching clips together. Hold Alt to pick one clip.");
@@ -4079,7 +4086,7 @@ impl Arrangement {
             return;
         }
         let authored = clip_document(session, track, index);
-        let canvas = themed(CANVAS);
+        let canvas = role("BgApp");
         let mut tone = track_color(on.color);
         if !clip.active || on.mute {
             tone = mix(tone, canvas, 0.55);
@@ -4097,9 +4104,14 @@ impl Arrangement {
         };
         // ArrangementView.LaneControl.cs 2244-2275 and ArrangementView.cs 3807-3808 at ea4778c2.
         let (body, title_fill, detail) = if solid {
-            let shade = |amount| mix(tone, Color32::BLACK, amount);
-            let band = if selected { themed(AMBER) } else { shade(0.30) };
-            (tone, band, shade(0.58))
+            // ArrangementView.cs:3807-3812, ArrangementView.LaneControl.cs:2263
+            let shade = role("ShadeDown");
+            let band = if selected {
+                role("Accent")
+            } else {
+                mix(tone, shade, 0.30)
+            };
+            (tone, band, mix(tone, shade, 0.58))
         } else {
             (
                 mix(
@@ -4108,7 +4120,7 @@ impl Arrangement {
                     if response.is_some_and(egui::Response::hovered) {
                         0.30
                     } else {
-                        0.18
+                        0.20 // ArrangementView.cs:3799
                     },
                 ),
                 tone,
@@ -4183,7 +4195,7 @@ impl Arrangement {
             frame.rect_filled(
                 Rect::from_x_y_ranges(left..=left + 2.5, rect.y_range()),
                 0.0,
-                role_color("MarkerHot", themed(INK)),
+                role("MarkerHot"),
             );
         }
         let shape = self.paint_content(ui, &inner_painter, lane, scene, clip_body, detail);
@@ -4624,7 +4636,7 @@ fn paint_session_recording(
     let paint_piece = |start, end| {
         let rect = clip_rect(scale.x(start), scale.x(end), lane.top(), lane.height());
         let painter = painter.with_clip_rect(rect.intersect(lane));
-        painter.rect_filled(rect, 2.0, mix(themed(CANVAS), ink, 0.65));
+        painter.rect_filled(rect, 2.0, mix(role("BgApp"), ink, 0.65));
         painter.text(
             rect.left_top() + vec2(4.0, 2.0),
             Align2::LEFT_TOP,
@@ -5095,7 +5107,7 @@ pub fn title(painter: Painter, position: Pos2, label: &str, width: f32, size: f3
 /// Nota ArrangementView.cs 3232-3253 `PlayerTag`: a phone outline and the players' names in a
 /// pill. Returns its width, or zero when `room` cannot hold a readable part of a name.
 fn player_pill(painter: &Painter, align: Align2, at: Pos2, room: f32, names: &str) -> f32 {
-    let ink = themed(INK);
+    let ink = role("TextStrong");
     let mut layout = egui::text::LayoutJob::simple_singleline(names.into(), display(10.0), ink);
     layout.wrap.max_width = 70.0_f32.min(room - 22.0);
     layout.wrap.max_rows = 1;
@@ -5108,8 +5120,8 @@ fn player_pill(painter: &Painter, align: Align2, at: Pos2, room: f32, names: &st
     painter.rect(
         pill,
         radius(RadiusStep::Group, 5),
-        role_color("TrackOff", themed(WELL)),
-        Stroke::new(1.0, role_color("BorderStrong", themed(SUBTLE))),
+        role("TrackOff"),
+        Stroke::new(1.0, role("BorderStrong")),
         StrokeKind::Inside,
     );
     let phone = Rect::from_center_size(pos2(pill.left() + 9.0, pill.center().y), vec2(6.0, 9.0));
@@ -5120,23 +5132,40 @@ fn player_pill(painter: &Painter, align: Align2, at: Pos2, room: f32, names: &st
 }
 
 pub fn state_button(label: &'static str, active: bool, tone: Color32) -> Button<'static> {
-    let tone = themed(tone);
-    let color = if active { tone } else { themed(MUTED) };
-    Button::new(digits(label, 11.0).color(color))
+    let ink = if active {
+        ink_on(tone)
+    } else {
+        role("TextSecondary")
+    };
+    state_key(label, active, tone, ink)
+}
+
+/// A key for a setting that is no track state (ArrangementView.Link.cs:173-178).
+pub(crate) fn accent_key(label: &'static str, active: bool) -> Button<'static> {
+    let ink = role(if active {
+        "TextOnAccent"
+    } else {
+        "TextSecondary"
+    });
+    state_key(label, active, role("Accent"), ink)
+}
+
+/// On, the state colour fills the key (MixerView.cs:1224-1232).
+pub(crate) fn state_key(
+    label: &'static str,
+    active: bool,
+    tone: Color32,
+    ink: Color32,
+) -> Button<'static> {
+    let (fill, edge) = if active {
+        (tone, tone)
+    } else {
+        (themed(CONTROL), role("Seam"))
+    };
+    Button::new(digits(label, 11.0).color(ink))
         .selected(active)
-        .fill(if active {
-            mix(themed(WELL), tone, 0.22)
-        } else {
-            themed(CONTROL)
-        })
-        .stroke(Stroke::new(
-            1.0,
-            if active {
-                tone.gamma_multiply(0.65)
-            } else {
-                themed(LINE)
-            },
-        ))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, edge))
 }
 
 #[derive(Clone, Copy)]
@@ -5197,21 +5226,25 @@ impl<'a> Scale<'a> {
 
 struct Grid<'a>(GridLines, &'a MeterMap);
 
+// ArrangementView.cs:3642-3643
+fn phrase_ink() -> Color32 {
+    mix(role("GridBar"), role("TextTertiary"), 0.35)
+}
+
 impl Grid<'_> {
     /// A step above the bar line (ArrangementView.cs:3642-3643).
     fn phrase_stroke() -> Stroke {
-        Stroke::new(
-            1.0,
-            mix(role_color("GridBar", themed(GRID)), themed(SUBTLE), 0.35),
-        )
+        Stroke::new(1.0, phrase_ink())
     }
 
     fn ruler(&self, painter: &Painter, rect: Rect, scale: Scale) {
+        // ArrangementView.Controls.cs:201-224
+        let tick = role("GridBar");
         for beat in &self.0.subdivisions {
             painter.vline(
                 scale.x(*beat),
                 egui::Rangef::new(rect.bottom() - 5.0, rect.bottom()),
-                Stroke::new(1.0, themed(LINE)),
+                Stroke::new(1.0, tick),
             );
         }
         for beat in &self.0.phrases {
@@ -5225,7 +5258,7 @@ impl Grid<'_> {
                 painter.vline(
                     x,
                     egui::Rangef::new(rect.bottom() - 11.0, rect.bottom()),
-                    Stroke::new(1.0, themed(SUBTLE)),
+                    Stroke::new(1.0, tick),
                 );
             }
             if x > last_label + 29.0 && x >= rect.left() {
@@ -5234,7 +5267,7 @@ impl Grid<'_> {
                     Align2::LEFT_CENTER,
                     bar.to_string(),
                     numeric(11.0),
-                    themed(MUTED),
+                    role("TextSecondary"),
                 );
                 last_label = x;
             }
@@ -6020,7 +6053,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let line = mix(GRID, SUBTLE, 0.35);
+        let line = phrase_ink();
         assert_eq!(
             at_phrase,
             [(0.0, 20.0, 1.0, line), (20.0, 100.0, 1.0, line)]

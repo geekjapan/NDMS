@@ -10,7 +10,7 @@ use super::delay::graph::{
     self, Cut, History, LEVEL_POINTS, POINT_SECONDS, axis, duration, handle, hz_label, levels,
 };
 use super::{Panel, frequency, tabs};
-use crate::theme::{AMBER, GRID, MUTED, SOLO};
+use crate::theme::role;
 
 const DECAY: usize = 0;
 const DAMP: usize = 1;
@@ -199,6 +199,15 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>, trace: &Trace) {
     let window = fitting_window(&WINDOWS, (pre + if frozen { 2.0 } else { rt }) * 1.15);
     let x = |sec: f64| egui::lerp(rect.x_range(), (sec / window).clamp(0.0, 1.0) as f32);
     let y = |db: f32| egui::lerp(rect.y_range(), (-db / 72.0).clamp(0.0, 1.0));
+    // ReverbViews.cs:128,295-298
+    let hot = plot
+        .drag(ui)
+        .map(|g| g.start)
+        .or_else(|| plot.response.hover_pos())
+        .map(|at| {
+            let dist = |sec, db| (at.x - x(sec)).abs() + (at.y - y(db)).abs() * 0.5;
+            dist(pre, 0.0) <= dist(pre + rt, -60.0)
+        });
     if let Some(g) = plot.drag(ui).filter(|_| !frozen) {
         let dist = |sec, db| (g.start.x - x(sec)).abs() + (g.start.y - y(db)).abs() * 0.5;
         let sec = f64::from((g.at.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * window;
@@ -211,8 +220,11 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>, trace: &Trace) {
     }
 
     let p = ui.painter().with_clip_rect(plot.rect);
+    // ReverbViews.cs:194-282
+    let [grid, mark] = ["VizGrid", "TextTertiary"].map(role);
     for db in [0, -20, -40, -60] {
-        p.hline(rect.x_range(), y(db as f32), Stroke::new(1.0, GRID));
+        let ink = if db == -60 { mark } else { grid };
+        p.hline(rect.x_range(), y(db as f32), Stroke::new(1.0, ink));
         if rect.left() - plot.rect.left() > 20.0 {
             axis(
                 &p,
@@ -233,7 +245,7 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>, trace: &Trace) {
     };
     for i in 0..(window / step).ceil() as usize {
         let t = i as f64 * step;
-        p.vline(x(t), rect.y_range(), Stroke::new(1.0, GRID));
+        p.vline(x(t), rect.y_range(), Stroke::new(1.0, grid));
         if rect.width() * (step / window) as f32 >= 40.0 {
             let label = if i == 0 { "0".to_owned() } else { duration(t) };
             axis(
@@ -245,12 +257,14 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>, trace: &Trace) {
         }
     }
     if frozen {
-        p.rect_stroke(plot.rect, 3, Stroke::new(1.0, AMBER), StrokeKind::Inside);
+        let frame = role("BorderBrass");
+        p.rect_stroke(plot.rect, 3, Stroke::new(1.0, frame), StrokeKind::Inside);
         p.line_segment(
             [egui::pos2(x(pre), y(0.0)), rect.right_top()],
-            Stroke::new(1.8, AMBER),
+            Stroke::new(1.8, role("AccentBright")),
         );
-        ui.label("HOLD · Tail held · input muted");
+        // ReverbViews.cs:224
+        ui.colored_label(role("AccentBright"), "HOLD · Tail held · input muted");
         return;
     }
 
@@ -267,7 +281,7 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>, trace: &Trace) {
     let wet = points(&trace.wet);
     let measured = wet.len() > 1;
     if measured {
-        p.add(Shape::line(wet, Stroke::new(1.2, MUTED)));
+        p.add(Shape::line(wet, Stroke::new(1.2, role("TextSecondary"))));
     }
 
     let high = decay_at(
@@ -285,24 +299,25 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>, trace: &Trace) {
     let high_line = [pre_at, endpoint(high)];
     p.extend(Shape::dashed_line(
         &high_line,
-        Stroke::new(1.1, SOLO.gamma_multiply(0.7)),
+        Stroke::new(1.1, role("VizInk").gamma_multiply_u8(0x66)),
         4.0,
         3.0,
     ));
-    p.line_segment([pre_at, endpoint(rt)], Stroke::new(1.8, SOLO));
+    p.line_segment([pre_at, endpoint(rt)], Stroke::new(1.8, role("VizInk")));
     if panel.value(EARLY) >= 0.5 {
         let scale = [1.0, 0.45, 0.28, 0.7][algorithm(panel)] * (0.5 + panel.value(SIZE) * 0.8);
+        let ink = role("TextSecondary").gamma_multiply_u8(0xB0);
         for (ms, gain) in EARLY_MS.into_iter().zip(EARLY_GAIN) {
             let x = x(pre + ms * 0.001 * scale);
             p.vline(
                 x,
                 y(0.0) + 5.0..=y(0.0) + 5.0 + gain * 18.0,
-                Stroke::new(1.0, MUTED),
+                Stroke::new(1.0, ink),
             );
         }
     }
-    handle(&p, pre_at, true);
-    handle(&p, egui::pos2(x(pre + rt), y(-60.0)), true);
+    handle(&p, pre_at, hot == Some(true));
+    handle(&p, egui::pos2(x(pre + rt), y(-60.0)), hot == Some(false));
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Pre {} · RT60 {}", duration(pre), duration(rt)));
         ui.weak(if measured {
@@ -372,7 +387,7 @@ fn tone(ui: &mut Ui, panel: &mut Panel<'_>) {
         return;
     };
     let rect = plot.rect.shrink2(egui::vec2(7.0, 16.0));
-    let [low, high] = graph::edit_cuts(
+    let ([low, high], held) = graph::edit_cuts(
         ui,
         panel,
         &plot,
@@ -408,7 +423,8 @@ fn tone(ui: &mut Ui, panel: &mut Panel<'_>) {
 
     let p = ui.painter().with_clip_rect(plot.rect);
     graph::frequency_grid(&p, rect);
-    p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
+    let grid = role("VizGrid");
+    p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, grid));
     if !frozen && rect.width() >= 100.0 {
         axis(&p, rect.left_top(), Align2::LEFT_BOTTOM, duration(full));
         axis(
@@ -429,7 +445,7 @@ fn tone(ui: &mut Ui, panel: &mut Panel<'_>) {
             p.rect_filled(
                 Rect::from_x_y_ranges(from..=to, rect.y_range()),
                 0.0,
-                MUTED.gamma_multiply(0.11),
+                role("TextPrimary").gamma_multiply_u8(0x0A),
             );
         }
     }
@@ -437,12 +453,27 @@ fn tone(ui: &mut Ui, panel: &mut Panel<'_>) {
         (0..=96)
             .map(|i| point(frequency(f64::from(i) / 96.0)))
             .collect(),
-        Stroke::new(1.7, if frozen { AMBER } else { SOLO }),
+        Stroke::new(1.7, role(if frozen { "AccentBright" } else { "VizInk" })),
     ));
-    for (hz, enabled) in [(low.1, low.0 > 0.001), (high.1, true)] {
+    let hot = held.or_else(|| {
+        let at = plot.response.hover_pos()?;
+        Some(usize::from((at.x - high_x).abs() < (at.x - low_x).abs()))
+    });
+    for (i, (hz, enabled)) in [(low.1, low.0 > 0.001), (high.1, true)]
+        .into_iter()
+        .enumerate()
+    {
         let at = point(hz);
-        p.vline(at.x, rect.y_range(), Stroke::new(1.0, GRID));
-        handle(&p, at, enabled);
+        // SpaceGraphs.cs:242-244
+        let ink = role(if hot == Some(i) {
+            "Accent"
+        } else if enabled {
+            "TextSecondary"
+        } else {
+            "TextDisabled"
+        });
+        p.vline(at.x, rect.y_range(), Stroke::new(1.0, ink));
+        p.circle(at, 3.5, ink, Stroke::new(1.5, role("BgSunken")));
     }
     ui.horizontal_wrapped(|ui| {
         let low_label = if low.0 <= 0.001 {
@@ -455,7 +486,8 @@ fn tone(ui: &mut Ui, panel: &mut Panel<'_>) {
             hz_label(high.1)
         ));
         if frozen {
-            ui.label("HOLD · Tail held · input muted");
+            // ReverbDeviceBody.cs:306-307
+            ui.colored_label(role("AccentBright"), "HOLD · Tail held · input muted");
         } else {
             ui.weak(format!(
                 "250 Hz {} · 4 kHz {}",

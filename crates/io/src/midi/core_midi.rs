@@ -364,9 +364,19 @@ impl MidiOutput {
         endpoint_matches(self.endpoint, self.id)
     }
 
-    /// Immediately send one short, complete MIDI 1.0 SysEx message.
+    /// Immediately send one complete MIDI 1.0 SysEx message.
     pub fn send_sysex(&mut self, message: &[u8]) -> Result<(), IoError> {
-        let (words, count) = sysex_words(message)?;
+        // A list entry holds 64 words. Entries sent in turn arrive in that order.
+        let mut words = [0; 64];
+        let mut count = 0;
+        for packet in sysex_words(message)? {
+            if count == words.len() {
+                self.send_words(0, &words)?;
+                count = 0;
+            }
+            words[count..count + 2].copy_from_slice(&packet);
+            count += 2;
+        }
         self.send_words(0, &words[..count])
     }
 

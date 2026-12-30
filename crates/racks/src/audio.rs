@@ -3,12 +3,14 @@
 // Adapted from RackDevice.cpp and RackCore.h at Nota ea4778c2d0b1048340542d955fdaec28642636e7.
 
 use ndms_effects::{Effect, Frame, PrepareSpec, ProcessContext, Processor, Sidechain};
+use ndms_instruments::{Helpers, for_each};
 use serde_json::json;
 
 use crate::{
     ChainDevice, Child, CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects,
     HostedTelemetry, MacroMapping, RackControl, RackError, RackHosts, RackKind, RackReadback,
     RackState, hosted,
+    lanes::{self, KEYS, Keys, LANES, Lane, MIN_FRAMES},
     preview::{Level, Write},
 };
 
@@ -37,6 +39,8 @@ pub struct AudioRack {
     skipped: Vec<SkippedMacro>,
     macros: [Level; 8],
     buffers: [Vec<Frame>; 3],
+    /// One for each chain that can sound beside others. Empty until something splits the rack.
+    lanes: Vec<Lane>,
     dry_delay: Compensation,
     latency: usize,
     reported: usize,
@@ -245,6 +249,13 @@ impl AudioRack {
             .any(AudioChild::custom_faulted)
     }
 
+    pub fn hosts_plugins(&self) -> bool {
+        self.chains
+            .iter()
+            .flat_map(|chain| &chain.devices)
+            .any(|child| matches!(child, AudioChild::Hosted(_)))
+    }
+
     pub fn is_builtin(&self) -> bool {
         self.chains.iter().all(|chain| {
             chain
@@ -252,6 +263,14 @@ impl AudioRack {
                 .iter()
                 .all(|child| !matches!(child, AudioChild::Hosted(_) | AudioChild::Custom(_)))
         })
+    }
+
+    /// Whether an editor action waits for the next render of any child.
+    pub fn has_pending_action(&self) -> bool {
+        self.chains
+            .iter()
+            .flat_map(|chain| &chain.devices)
+            .any(AudioChild::has_pending_action)
     }
 
     pub fn needs_stopped_idle_render(&self) -> bool {
@@ -532,6 +551,7 @@ impl AudioRack {
             skipped,
             macros: std::array::from_fn(|index| Level::new(state.macro_values[index])),
             buffers: std::array::from_fn(|_| vec![[0.; 2]; cap]),
+            lanes: Vec::new(),
             dry_delay: Compensation::new(latency),
             latency,
             reported,
@@ -724,14 +744,44 @@ impl AudioRack {
         }
     }
 
+    /// Allocate what a device callback needs to split this rack. Returns how many chains
+    /// can sound at once, or 0 when the rack stays whole.
+    pub fn reserve_helpers(&mut self) -> usize {
+        let active = self.chains.iter().filter(|chain| chain.active);
+        let chains = active.clone().count();
+        if self.mode == Mode::Series || !is_worth_splitting(active) {
+            return 0;
+        }
+        self.lanes.resize_with(chains, Lane::default);
+        for lane in &mut self.lanes {
+            lane.reserve(self.buffers[0].len());
+        }
+        chains
+    }
+
     pub fn process_with_sidechains<'a>(
         &mut self,
         frames: &mut [Frame],
         context: ProcessContext<'a>,
+        sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+    ) {
+        self.process_with_helpers(frames, context, sidechain, None);
+    }
+
+    /// Render with threads that the caller can spare. The output does not depend on them.
+    pub fn process_with_helpers<'a>(
+        &mut self,
+        frames: &mut [Frame],
+        context: ProcessContext<'a>,
         mut sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+        helpers: Option<&dyn Helpers>,
     ) {
         if self.chains.is_empty() {
             return;
+        }
+        // Only an offline render may allocate here.
+        if self.lanes.is_empty() && helpers.is_some_and(|helpers| helpers.is_offline()) {
+            self.reserve_helpers();
         }
         let ramp = std::mem::take(&mut self.ramp_frames);
         let cap = self.buffers[0].len();
@@ -748,7 +798,13 @@ impl AudioRack {
                 sidechain: None,
                 ..context
             };
-            self.process_chunk(frames, ctx, offset, &mut sidechain);
+            let count = frames.len();
+            let mut key = |path: &[(usize, usize)]| {
+                let key = sidechain(path)?;
+                let frames = key.frames.get(offset..offset + count)?;
+                Some(Sidechain { frames, ..key })
+            };
+            self.process_chunk(frames, ctx, &mut key, helpers);
         }
         for chain in &mut self.chains {
             chain.ramp_limits.fill(usize::MAX);
@@ -759,8 +815,8 @@ impl AudioRack {
         &mut self,
         frames: &mut [Frame],
         ctx: ProcessContext<'a>,
-        offset: usize,
         sidechain: &mut impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+        helpers: Option<&dyn Helpers>,
     ) {
         let count = frames.len();
         let [input, sum, scratch] = &mut self.buffers;
@@ -783,7 +839,7 @@ impl AudioRack {
             for (index, chain) in self.chains.iter_mut().enumerate() {
                 let mut peak = 0.0_f32;
                 if chain.active {
-                    chain.render(index, sum, (ctx, self.readback.as_ref()), offset, sidechain);
+                    chain.render(index, sum, (ctx, self.readback.as_ref()), sidechain);
                     let gain = chain.gain.get();
                     for sample in sum.iter_mut().flatten() {
                         *sample *= gain;
@@ -798,41 +854,51 @@ impl AudioRack {
             }
         } else {
             sum.fill([0.; 2]);
+            let zone = (self.mode == Mode::Select).then_some(selector);
             for (index, chain) in self.chains.iter_mut().enumerate() {
-                if !chain.active
-                    || (self.mode == Mode::Select
-                        && (selector < chain.zone[0] || selector > chain.zone[1]))
-                {
+                if !chain.sounds(zone) {
                     chain.delay.invalidate();
                     if let Some(readback) = &self.readback {
                         readback.set(index, 0.0);
                     }
-                    continue;
                 }
-                scratch.copy_from_slice(input);
-                chain.render(
-                    index,
-                    scratch,
-                    (ctx, self.readback.as_ref()),
-                    offset,
-                    sidechain,
-                );
-                chain.delay.process(scratch);
-                let (gain, pan) = (chain.gain.get(), chain.pan.get());
-                let left = gain * (1. - pan.max(0.));
-                let right = gain * (1. + pan.min(0.));
-                let mut peak = 0.0_f32;
-                for (sum, source) in sum.iter_mut().zip(scratch.iter()) {
-                    let l = source[0] * left;
-                    let r = source[1] * right;
-                    sum[0] += l;
-                    sum[1] += r;
-                    if self.readback.is_some() {
-                        peak = peak.max(l.abs()).max(r.abs());
+            }
+            let helpers = helpers.filter(|_| {
+                let sounding = self.chains.iter().filter(|chain| chain.sounds(zone));
+                count >= MIN_FRAMES
+                    && sounding.clone().count() <= self.lanes.len()
+                    && is_worth_splitting(sounding)
+            });
+            let sounding = self.chains.iter_mut().enumerate();
+            let sounding = sounding.filter(|(_, chain)| chain.sounds(zone));
+            let readback = self.readback.as_ref();
+            if let Some(helpers) = helpers {
+                let mut keys = Keys::new();
+                let mut jobs: [_; LANES] = [const { None }; LANES];
+                let mut used = 0;
+                for ((index, chain), lane) in sounding.zip(&mut self.lanes) {
+                    for slot in chain.running() {
+                        keys.ask(&[(index, slot)], &mut *sidechain);
                     }
+                    jobs[used] = Some((index, chain, lane));
+                    used += 1;
                 }
-                if let Some(readback) = &self.readback {
-                    readback.set(index, peak);
+                let input = &*input;
+                for_each(helpers, &mut jobs[..used], |_, job| {
+                    if let Some((index, chain, lane)) = job {
+                        let frames = lane.frames(count);
+                        frames.copy_from_slice(input);
+                        chain.render(*index, frames, (ctx, readback), &mut |path| keys.find(path));
+                    }
+                });
+                for (index, chain, lane) in jobs[..used].iter_mut().flatten() {
+                    chain.mix(*index, lane.frames(count), sum, readback);
+                }
+            } else {
+                for (index, chain) in sounding {
+                    scratch.copy_from_slice(input);
+                    chain.render(index, scratch, (ctx, readback), sidechain);
+                    chain.mix(index, scratch, sum, readback);
                 }
             }
         }
@@ -847,22 +913,38 @@ impl AudioRack {
     }
 }
 
+/// Whether these chains sound faster side by side, and can.
+fn is_worth_splitting<'a>(chains: impl Iterator<Item = &'a PreparedChain> + Clone) -> bool {
+    let effects = chains.clone().map(|chain| chain.running().count()).sum();
+    lanes::is_worth_splitting(chains.clone().count(), effects)
+        && effects <= KEYS
+        && chains.clone().count() <= LANES
+        && chains
+            .flat_map(|chain| &chain.devices)
+            .all(|device| !matches!(device, AudioChild::Hosted(_) | AudioChild::Custom(_)))
+}
+
 impl PreparedChain {
+    /// Select mode plays only the chains whose zone holds the selector.
+    fn sounds(&self, selector: Option<f32>) -> bool {
+        self.active && selector.is_none_or(|at| !(at < self.zone[0] || at > self.zone[1]))
+    }
+
+    fn running(&self) -> impl Iterator<Item = usize> {
+        let slots = self.devices.iter().enumerate();
+        slots.filter_map(|(slot, device)| device.is_running().then_some(slot))
+    }
+
     fn render<'a>(
         &mut self,
         chain: usize,
         frames: &mut [Frame],
         (ctx, readback): (ProcessContext<'a>, Option<&RackReadback>),
-        offset: usize,
         sidechain: &mut impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
     ) {
         for (slot, device) in self.devices.iter_mut().enumerate() {
             if !device.passes_through() {
-                let sidechain = sidechain(&[(chain, slot)]).and_then(|key| {
-                    key.frames
-                        .get(offset..offset + frames.len())
-                        .map(|frames| Sidechain { frames, ..key })
-                });
+                let sidechain = sidechain(&[(chain, slot)]);
                 if let (Some(readback), Some(key)) = (readback, sidechain) {
                     readback.key(chain, ChainDevice::Audio(slot), key.frames);
                 }
@@ -872,6 +954,32 @@ impl PreparedChain {
             if let Some(readback) = readback {
                 readback.output(chain, ChainDevice::Audio(slot), frames);
             }
+        }
+    }
+
+    fn mix(
+        &mut self,
+        index: usize,
+        frames: &mut [Frame],
+        sum: &mut [Frame],
+        readback: Option<&RackReadback>,
+    ) {
+        self.delay.process(frames);
+        let (gain, pan) = (self.gain.get(), self.pan.get());
+        let left = gain * (1. - pan.max(0.));
+        let right = gain * (1. + pan.min(0.));
+        let mut peak = 0.0_f32;
+        for (sum, source) in sum.iter_mut().zip(frames.iter()) {
+            let l = source[0] * left;
+            let r = source[1] * right;
+            sum[0] += l;
+            sum[1] += r;
+            if readback.is_some() {
+                peak = peak.max(l.abs()).max(r.abs());
+            }
+        }
+        if let Some(readback) = readback {
+            readback.set(index, peak);
         }
     }
 }
@@ -885,6 +993,10 @@ impl AudioChild {
 
     pub(crate) fn passes_through(&self) -> bool {
         matches!(self, Self::Bypassed | Self::UnavailableHosted)
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        !self.passes_through()
     }
 
     pub(crate) fn visit_effects(
@@ -904,6 +1016,10 @@ impl AudioChild {
         if let Self::Effect(effect) = self {
             effect.prepare_offline_span(span);
         }
+    }
+
+    pub(crate) fn has_pending_action(&self) -> bool {
+        matches!(self, Self::Effect(effect) if effect.has_pending_action())
     }
 
     pub(crate) fn needs_stopped_idle_render(&self) -> bool {
