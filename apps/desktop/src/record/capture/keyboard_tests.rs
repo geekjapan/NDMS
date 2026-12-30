@@ -254,6 +254,26 @@ fn f0120_record_targets_the_selection_or_last_recordable_row_without_follow_sele
     }
 }
 
+/// Only audio and instrument tracks count as armed for a take (EngineRecording.cpp:62-73), so
+/// Record still arms the track to play (TransportViewModel.cs:219-225).
+#[test]
+fn f0383_an_armed_group_does_not_take_the_place_of_the_record_target() {
+    let (ctx, mut app, _root) = fixture(json!([{"type":3,"armed":true}, {"type":1,"groupId":0}]));
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    assert!(
+        app.recording.accepts_live_input(),
+        "{:?}",
+        app.recording.message
+    );
+    frame(&mut app, &ctx, vec![key(Key::A, true)]);
+    std::thread::sleep(Duration::from_millis(10));
+    frame(&mut app, &ctx, vec![key(Key::A, false)]);
+    let saved = finish(app, &ctx);
+    assert_eq!(saved["tracks"][0]["armed"], true);
+    assert_eq!(saved["tracks"][1]["armed"], true);
+    assert_eq!(saved["tracks"][1]["midiClips"][0]["notes"][0]["pitch"], 60);
+}
+
 #[test]
 fn f0120_record_does_not_replace_a_missing_explicit_input_or_arm_for_session_launches() {
     for launches in [false, true] {

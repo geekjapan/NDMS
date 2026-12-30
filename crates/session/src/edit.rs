@@ -303,10 +303,9 @@ impl<'a> Candidate<'a> {
             }
             SetArmed { track, value } => {
                 let node = self.track_mut(*track)?;
-                if *value && !matches!(node["type"].as_u64().unwrap_or(0), 0 | 1) {
-                    return Err(SessionError::InvalidEdit(
-                        "only audio or instrument tracks can arm",
-                    ));
+                // A group has the key too (Nota MixerView.cs:1195). It never records.
+                if *value && !matches!(node["type"].as_u64().unwrap_or(0), 0 | 1 | 3) {
+                    return Err(SessionError::InvalidEdit("a return track cannot arm"));
                 }
                 set_bool(node, "armed", *value)?;
             }

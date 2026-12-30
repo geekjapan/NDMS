@@ -598,6 +598,11 @@ impl RecordingState {
     }
 }
 
+/// An armed group records nothing (EngineRecording.cpp:65-73).
+fn is_armed_input(track: &serde_json::Value) -> bool {
+    track["armed"] == true && matches!(track["type"].as_u64().unwrap_or(0), 0 | 1)
+}
+
 enum RecordTarget {
     Current,
     Arm(TrackId),
@@ -608,7 +613,7 @@ impl RecordingState {
     fn arrangement_target(&self, workspace: &Workspace) -> RecordTarget {
         let session = &workspace.session;
         let tracks = crate::song::array(&session.document().manifest()["tracks"]);
-        if tracks.iter().any(|row| row["armed"] == true) {
+        if tracks.iter().any(is_armed_input) {
             return RecordTarget::Current;
         }
         let recordable =
@@ -959,7 +964,7 @@ impl Desktop {
                         || self.playback.listener_session_clock().is_some())
                     && !crate::song::array(&workspace.session.document().manifest()["tracks"])
                         .iter()
-                        .any(|track| track["armed"] == true)
+                        .any(is_armed_input)
             });
         // A performance take opens a Session pass even while no slot can sound yet.
         // EngineRecording.cpp starts one without asking for a Session clock.

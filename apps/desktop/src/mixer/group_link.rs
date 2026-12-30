@@ -39,7 +39,7 @@ impl GroupLinks {
         let tracks = source
             .iter()
             .enumerate()
-            .filter(|(_, track)| matches!(track["type"].as_u64().unwrap_or(0), 0 | 1))
+            .filter(|(_, track)| matches!(track["type"].as_u64().unwrap_or(0), 0 | 1 | 3))
             .filter_map(|(index, track)| {
                 let id = session.track_id(index)?;
                 let root = link_root(source, index);
@@ -171,6 +171,18 @@ impl GroupLinks {
         height: f32,
         commands: &mut Vec<Command>,
     ) {
+        self.arm_button_sized(ui, stamp, track, label, [22.0, height], commands);
+    }
+
+    pub(crate) fn arm_button_sized(
+        &self,
+        ui: &mut Ui,
+        stamp: Stamp,
+        track: TrackId,
+        label: &str,
+        size: [f32; 2],
+        commands: &mut Vec<Command>,
+    ) {
         let live = Self::live(ui.ctx(), stamp);
         let links = live.as_deref().unwrap_or(self);
         let Some(target) = links.tracks.get(&track) else {
@@ -178,7 +190,7 @@ impl GroupLinks {
         };
         let response = ui
             .push_id(("arm", track, stamp.generation, stamp.revision), |ui| {
-                ui.add_sized([22.0, height], state_button("●", target.armed, WARNING))
+                ui.add_sized(size, state_button("●", target.armed, WARNING))
             })
             .inner
             .on_hover_text(
@@ -215,10 +227,21 @@ pub(crate) fn link_button(
     on: bool,
     height: f32,
 ) -> Option<Command> {
+    link_button_sized(ui, stamp, track, name, on, [22.0, height])
+}
+
+pub(crate) fn link_button_sized(
+    ui: &mut Ui,
+    stamp: Stamp,
+    track: TrackId,
+    name: &str,
+    on: bool,
+    size: [f32; 2],
+) -> Option<Command> {
     let response = ui
         .push_id(
             ("group-link", track, stamp.generation, stamp.revision),
-            |ui| ui.add_sized([22.0, height], state_button("🔗", on, SOLO)),
+            |ui| ui.add_sized(size, state_button("🔗", on, SOLO)),
         )
         .inner
         .on_hover_text("Link tracks for arming and Arrangement clip edits.");
