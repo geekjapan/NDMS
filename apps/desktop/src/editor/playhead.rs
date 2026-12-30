@@ -252,19 +252,7 @@ impl Trim {
         } else {
             match self.edge {
                 Edge::Start => next.clamp(0., (clip.end - minimum).max(0.)),
-                Edge::End => {
-                    // ResizeMidiClip rejects right edges that conceal unlooped notes.
-                    let floor = if midi_loop(clips.active.target.data).is_some() {
-                        minimum
-                    } else {
-                        clips
-                            .active
-                            .notes
-                            .iter()
-                            .fold(minimum, |end, note| end.max(note.end))
-                    };
-                    next.max(clip.start + floor)
-                }
+                Edge::End => next.max(clip.start + minimum),
             }
         };
         if (self.beat - original).abs() <= 1e-8 {

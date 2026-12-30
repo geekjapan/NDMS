@@ -23,7 +23,7 @@ use super::{
 use crate::{
     browser::device_drop,
     settings::Language,
-    theme::{self, AMBER, LINE, PANEL, SUBTLE, WARNING, role_color},
+    theme::{self, AMBER, LINE, PANEL, SUBTLE, role_color},
 };
 
 /// Every card is this tall (DeviceCardKit.cs:75).
@@ -690,41 +690,26 @@ impl DeviceEditor {
         commands: &mut Vec<Command>,
     ) {
         let Chain { session, track, .. } = chain;
+        let master = track == TrackId::MASTER;
+        let drop_target = if master {
+            device_drop::Target::Master
+        } else {
+            device_drop::Target::track(track)
+        };
         ui.horizontal_wrapped(|ui| {
             let label = ui.add(
                 egui::Label::new(theme::strong(stage_label(stage), 13.0)).sense(Sense::click()),
             );
-            if track == TrackId::MASTER {
-                let label = "Add audio effect";
-                if let Some(kind) = device_picker(ui, label, available_devices(stage)) {
+            self.stage_clipboard(ui, &label, chain, commands);
+            device_drop::drop_on(ui, label.rect, session, drop_target, Some(stage), None);
+            if master {
+                let choices = available_devices(stage)
+                    .into_iter()
+                    .filter(|(kind, _)| *kind != 28);
+                if let Some(kind) = device_picker(ui, "Add audio effect", choices) {
                     commands.push(Command::AppendMasterBuiltinEffect { kind, preset: None });
                 }
                 return;
-            }
-            self.stage_clipboard(ui, &label, chain, commands);
-            let target = device_drop::Target::track(track);
-            device_drop::drop_on(ui, label.rect, session, target, Some(stage), None);
-            if ui.is_enabled()
-                && label
-                    .dnd_hover_payload::<crate::custom_devices::library::Drag>()
-                    .is_some_and(|drag| drag.entry.stage() == stage)
-            {
-                ui.painter().rect_stroke(
-                    label.rect.expand(2.0),
-                    2.0,
-                    ui.visuals().selection.stroke,
-                    egui::StrokeKind::Outside,
-                );
-                if let Some(drag) =
-                    label.dnd_release_payload::<crate::custom_devices::library::Drag>()
-                {
-                    match (*drag).clone().insert(session, track) {
-                        Ok(command) => commands.push(command),
-                        Err(error) => {
-                            ui.label(RichText::new(error).color(WARNING));
-                        }
-                    }
-                }
             }
             let label = match stage {
                 DeviceKind::Instrument => {

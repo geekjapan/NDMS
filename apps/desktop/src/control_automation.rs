@@ -4,6 +4,7 @@
 
 use crate::settings::loc;
 use eframe::egui::{self, Context, Id, Popup, Response, SetOpenCommand, Stroke, Ui, vec2};
+use ndms_engine::{EffectTarget, EffectTouch};
 use ndms_session::{
     AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit, Command, ProjectSession, Stamp,
     TrackId,
@@ -16,6 +17,8 @@ use crate::{
 };
 
 const REQUEST: &str = "control-automation-request";
+const PRESS: &str = "control-automation-press";
+const MOVED: &str = "control-automation-moved";
 
 #[derive(Clone)]
 pub(crate) enum Request {
@@ -25,6 +28,40 @@ pub(crate) enum Request {
     Resume(Option<TrackId>, usize),
     Reset(Command),
     Delete(Command),
+}
+
+/// An automated control under a primary press. Nota takes over on the press itself, moved or not
+/// (EffectCardEditing.cs:42-46, InstrumentCardEditing.cs:62, PluginCard.cs:446).
+#[derive(Clone)]
+pub(crate) enum Press {
+    /// Sets the parameter. Its value is replaced by the curve's at the press, which the playing
+    /// effect then holds.
+    Value(Box<Command>, Option<(EffectTarget, u32)>),
+    Hosted(HostedFocus),
+}
+
+/// Remember a press that has not become an edit yet, with the control it landed on.
+pub(crate) fn press(ui: &Ui, response: &Response, stamp: Stamp, press: Press) {
+    if response.enabled()
+        && response.sense.senses_drag()
+        && response.is_pointer_button_down_on()
+        && ui.input(|input| input.pointer.primary_pressed() && !input.modifiers.alt)
+    {
+        ui.data_mut(|data| data.insert_temp(Id::new(PRESS), Some((stamp, response.id, press))));
+    }
+}
+
+pub(crate) fn take_press(ctx: &Context) -> Option<(Stamp, Id, Press)> {
+    ctx.data_mut(|data| data.remove_temp::<Option<_>>(Id::new(PRESS)).flatten())
+}
+
+/// Remember where a drag holds an effect control, even back at the saved value.
+pub(crate) fn moved(ctx: &Context, stamp: Stamp, touch: EffectTouch) {
+    ctx.data_mut(|data| data.insert_temp(Id::new(MOVED), Some((stamp, touch))));
+}
+
+pub(crate) fn take_moved(ctx: &Context) -> Option<(Stamp, EffectTouch)> {
+    ctx.data_mut(|data| data.remove_temp::<Option<_>>(Id::new(MOVED)).flatten())
 }
 
 pub(crate) fn post(ctx: &Context, stamp: Stamp, request: Request) {
@@ -85,6 +122,18 @@ impl Control<'_> {
     }
 
     pub(crate) fn follow(&self, ui: &Ui, response: &Response) {
+        let held = match self.reset {
+            Command::SetDeviceParameter { device, index, .. } => Some(
+                crate::devices_editor::insert_id(self.session, device)
+                    .map(|insert| (EffectTarget::Insert(insert), index as u32)),
+            ),
+            Command::SetCustomDeviceParameter { .. } => Some(None),
+            _ => None,
+        };
+        if let Some(target) = held {
+            let held = Press::Value(self.reset.clone().into(), target);
+            press(ui, response, self.session.stamp(), held);
+        }
         if touched(ui, response) {
             post(ui.ctx(), self.session.stamp(), Request::Follow(self.target));
         }
@@ -147,7 +196,7 @@ impl Control<'_> {
             if matches!(self.target, AutomationTarget::RackCustom { .. }) {
                 crate::custom_devices::rack_lane(lane) == Some(self.key)
             } else if let Some(name) = name {
-                named_slot(lane, -1) && lane["pluginParamId"] == name
+                named_slot(lane, self.key.1) && lane["pluginParamId"] == name
             } else {
                 AutomationLaneKey::from_lane(lane) == Some(self.key)
                     && lane["pluginParamId"].is_null()
@@ -392,3 +441,6 @@ fn items(
 fn has_points(points: &Value) -> bool {
     points.as_array().is_some_and(|points| !points.is_empty())
 }
+
+#[cfg(test)]
+mod tests;

@@ -325,3 +325,87 @@ fn f1916_synth_oscillator_wears_field_radius_and_restores_its_bounds() {
         assert_eq!(oscillator(), stock);
     }
 }
+
+/// How strongly a label is drawn. A dimmed control keeps its place with less ink.
+fn ink(shapes: &[egui::epaint::ClippedShape], label: &str) -> u8 {
+    shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                let color = text.galley.job.sections[0].format.color;
+                Some(if color == egui::Color32::PLACEHOLDER {
+                    text.fallback_color.a()
+                } else {
+                    color.a()
+                })
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {label}"))
+}
+
+/// SynthInstrumentCard.cs:147-184: what a tab says, what it dims and the velocity switch.
+#[test]
+fn legacy_synth_tabs_dim_what_is_silent_and_the_switch_keeps_its_amount() {
+    let mut session = legacy_project();
+    let mut editor = DeviceEditor::default();
+    let ctx = tests::test_context();
+    let width = 940.0;
+    let set = |session: &mut ProjectSession, values: &[(usize, f64)]| {
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let commands: Vec<_> = values
+            .iter()
+            .map(|&(index, value)| Command::SetDeviceParameter {
+                device,
+                index,
+                value,
+            })
+            .collect();
+        session.apply(session.stamp(), &commands).unwrap();
+    };
+    let index = |id: &str| {
+        ndms_instruments::REGISTRATIONS[0]
+            .parameters
+            .iter()
+            .position(|parameter| parameter.id == id)
+            .unwrap()
+    };
+    let (wave, filter, velocity) = (index("wave"), index("filtype"), index("velamp"));
+    set(
+        &mut session,
+        &[(19, 0.), (wave, 0.), (filter, 0.), (velocity, 0.6)],
+    );
+    let (shapes, _) = frame(&ctx, &mut editor, &session, width, Vec::new());
+    frame(&ctx, &mut editor, &session, width, click(&shapes, "Synth"));
+
+    let (osc, _) = frame(&ctx, &mut editor, &session, width, Vec::new());
+    tests::text_position(&osc, "wave · pulse width · detune");
+    assert!(ink(&osc, "Pulse width") < ink(&osc, "Unison"));
+    set(&mut session, &[(wave, 1. / 3.)]);
+    let (osc, _) = frame(&ctx, &mut editor, &session, width, Vec::new());
+    assert_eq!(ink(&osc, "Pulse width"), ink(&osc, "Unison"));
+
+    frame(&ctx, &mut editor, &session, width, click(&osc, "Filter"));
+    let (page, _) = frame(&ctx, &mut editor, &session, width, Vec::new());
+    for label in ["Cutoff", "Resonance", "Env → Cutoff"] {
+        assert!(ink(&page, label) < ink(&page, "Type"), "{label}");
+    }
+    set(&mut session, &[(filter, 1. / 3.)]);
+    let (page, _) = frame(&ctx, &mut editor, &session, width, Vec::new());
+    assert_eq!(ink(&page, "Cutoff"), ink(&page, "Type"));
+
+    frame(&ctx, &mut editor, &session, width, click(&page, "Env"));
+    let mut switch = |session: &mut ProjectSession, label: &str| {
+        let (env, _) = frame(&ctx, &mut editor, session, width, Vec::new());
+        let (_, edits) = frame(&ctx, &mut editor, session, width, click(&env, label));
+        let [Command::SetDeviceParameter { index, value, .. }] = edits[..] else {
+            panic!("{edits:?}");
+        };
+        assert_eq!(index, velocity);
+        session.apply(session.stamp(), &edits).unwrap();
+        value
+    };
+    assert_eq!(switch(&mut session, "Vel → Vol 60%"), 0.);
+    assert!((switch(&mut session, "Vel → Vol off") - 0.6).abs() < 1e-6);
+}

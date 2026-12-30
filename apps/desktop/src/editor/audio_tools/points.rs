@@ -13,7 +13,7 @@ pub(super) enum Edit {
     Level(f64),
     Gain(f64),
     Set(f64),
-    Line(Line),
+    Line(LineShape),
     Bend(f64, bool),
 }
 
@@ -21,7 +21,7 @@ pub(super) enum Edit {
 struct Segment {
     from: usize,
     to: usize,
-    line: Line,
+    line: LineShape,
 }
 
 fn segments(items: &[Item]) -> Vec<Segment> {
@@ -44,11 +44,11 @@ fn segments(items: &[Item]) -> Vec<Segment> {
             && items[to].point.beat - a.beat > jump
         {
             let line = if step {
-                Line::Steps
+                LineShape::Steps
             } else if a.curve != 0. {
-                Line::Curve
+                LineShape::Curve
             } else {
-                Line::Straight
+                LineShape::Line
             };
             result.push(Segment { from, to, line });
         }
@@ -80,9 +80,9 @@ impl Edit {
                     }
                     changed.extend_from_slice(&base[cursor..seg.from]);
                     let mut start = base[seg.from];
-                    start.point.curve = if line == Line::Curve { 0.4 } else { 0. };
+                    start.point.curve = if line == LineShape::Curve { 0.4 } else { 0. };
                     changed.push(start);
-                    if line == Line::Steps {
+                    if line == LineShape::Steps {
                         let end = base[seg.to];
                         changed.push(Item {
                             point: Point {
@@ -100,7 +100,7 @@ impl Edit {
             Self::Bend(amount, relative) => {
                 for seg in segments(&changed)
                     .into_iter()
-                    .filter(|s| s.line != Line::Steps)
+                    .filter(|s| s.line != LineShape::Steps)
                 {
                     let curve = &mut changed[seg.from].point.curve;
                     *curve = (if relative { *curve + amount } else { amount }).clamp(-1., 1.);
@@ -108,7 +108,7 @@ impl Edit {
             }
             Self::Move(delta, snap) => {
                 let by = if snap && delta != 0. {
-                    frame.grid.snap(first.beat + delta) - first.beat
+                    frame.snap(first.beat + delta) - first.beat
                 } else {
                     delta
                 };
@@ -210,11 +210,28 @@ fn amount(text: &str, unit: &str) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 
-fn level(lane: Lane, value: f64) -> String {
+/// A typed level in the unit that [`level`] shows.
+pub(super) fn read_level(lane: Lane, text: &str) -> Option<f64> {
+    let text = text.trim().replace('−', "-").replace(',', ".");
+    match lane {
+        Lane::Volume if matches!(text.as_str(), "-∞" | "-∞ dB" | "-inf") => Some(0.),
+        Lane::Volume => Some(10_f64.powf(amount(&text, "dB")? / 20.)),
+        Lane::Pan => crate::mixer::parse_pan(&text, 100.),
+        Lane::Velocity => Some(amount(&text, "%")? / 100.),
+    }
+}
+
+pub(super) fn level(lane: Lane, value: f64) -> String {
     match lane {
         Lane::Volume if value == 0. => "−∞ dB".into(),
-        Lane::Volume => format!("{:.1} dB", 20. * value.log10()),
-        Lane::Pan => format!("{:.1}%", value * 100.),
+        Lane::Volume => format!("{:.1} dB", 20. * value.log10()).replace('-', "−"),
+        // As the mixer writes it (NotaNum.Pan).
+        Lane::Pan => match (value * 100.).round_ties_even() {
+            0. => "C".into(),
+            pan if pan < 0. => format!("{}L", -pan),
+            pan => format!("{pan}R"),
+        },
+        Lane::Velocity => format!("{:.0}%", value * 100.),
     }
 }
 
@@ -234,20 +251,13 @@ impl Reading {
                 let at = ruler.read(part, sign.is_some())?;
                 Edit::Move(sign.map_or(at - first, |sign| sign * at), false)
             }
-            Reading::Value if lane == Lane::Volume => {
-                let db = if sign.is_none() && matches!(part, "-∞" | "-∞ dB" | "-inf") {
-                    f64::NEG_INFINITY
-                } else {
-                    amount(part, "dB")?
-                };
-                sign.map_or(Edit::Set(10_f64.powf(db / 20.)), |sign| {
-                    Edit::Gain(db * sign)
-                })
-            }
-            Reading::Value => {
-                let value = amount(part, "%")? / 100.;
-                sign.map_or(Edit::Set(value), |sign| Edit::Level(value * sign))
-            }
+            Reading::Value => match (sign, lane) {
+                (None, _) => Edit::Set(read_level(lane, part)?),
+                (Some(sign), Lane::Volume) => Edit::Gain(amount(part, "dB")? * sign),
+                (Some(sign), Lane::Pan | Lane::Velocity) => {
+                    Edit::Level(amount(part, "%")? / 100. * sign)
+                }
+            },
             _ => Edit::Bend(amount(&text, "%")? / 100., false),
         })
     }
@@ -346,7 +356,7 @@ pub(super) fn section(
     ));
     let mut bends = segments
         .iter()
-        .filter(|s| s.line != Line::Steps)
+        .filter(|s| s.line != LineShape::Steps)
         .map(|s| (items[s.from].point.curve * 100.).round_ties_even());
     let first = bends.next();
     let curve = match first {
@@ -359,9 +369,9 @@ pub(super) fn section(
         ui.add_enabled_ui(!segments.is_empty(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (line, name) in [
-                    (Line::Straight, "Straight"),
-                    (Line::Curve, "Curve"),
-                    (Line::Steps, "Step"),
+                    (LineShape::Line, "Straight"),
+                    (LineShape::Curve, "Curve"),
+                    (LineShape::Steps, "Step"),
                 ] {
                     if ui
                         .selectable_label(

@@ -8,6 +8,7 @@ mod export;
 mod library;
 mod patch;
 mod samples;
+mod starter;
 
 use super::{DeviceKind, Notice, ProgramDigest, ProjectSession, RATE, device, mono_wav, project};
 
@@ -481,6 +482,7 @@ fn custom_editor_save_as_checkout_and_restart_restore_content_without_new_grants
         .filter(|pos| pos.y - bound.y < 60.0)
         .unwrap();
     editor.click_at(remove);
+    editor.frame(vec![]);
     editor.verify(true, false);
     editor.approve_all();
     editor.verify(true, true);

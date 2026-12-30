@@ -8,7 +8,7 @@ use crate::{arrangement::Arrangement, project_view::ProjectView, wire::DeviceAdd
 
 pub(crate) const MAX_TWIN_TRACKS: usize = 8;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TwinTrack {
     patterns: [Pattern; 8],
@@ -23,7 +23,7 @@ pub(crate) struct TwinTrack {
     twin_parameters_edited: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Pattern {
     steps: Vec<TwinStep>,
@@ -34,7 +34,7 @@ struct Pattern {
     stale_motion: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Motion {
     id: String,

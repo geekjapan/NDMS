@@ -375,7 +375,11 @@ fn position<'a>(
     learned: &impl Fn(TrackId, Parameter) -> bool,
 ) -> Option<&'a mut (f64, f64)> {
     match target {
-        Target::Send(..) | Target::Device { .. } | Target::Macro { .. } | Target::Hosted(_) => None,
+        Target::Send(..)
+        | Target::RackGain(..)
+        | Target::Device { .. }
+        | Target::Macro { .. }
+        | Target::Hosted(_) => None,
         Target::Master => {
             let value = master(session);
             let live = edits

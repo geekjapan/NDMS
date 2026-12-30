@@ -16,6 +16,8 @@ use super::sequence::{
 use crate::InstrumentError;
 use crate::dsp::steps;
 
+pub const KIND: i32 = REGISTRATION.kind;
+
 pub use super::automation::{twin_automation_parameter_supported, twin_parameter_steps};
 
 pub use super::route_names::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES};
@@ -198,8 +200,6 @@ impl PresetPatterns {
     }
 }
 
-pub const KIND: i32 = REGISTRATION.kind;
-
 /// A native TWN1 program with byte-preserving edits to its known fields.
 pub struct TwinProgram {
     bytes: Vec<u8>,
@@ -232,6 +232,11 @@ impl TwinProgram {
         })
     }
 
+    /// The state as it stands, for the previews that decode it themselves.
+    pub fn state(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub fn edited_state(&self) -> Option<&[u8]> {
         self.edited.then_some(self.bytes.as_slice())
     }
@@ -262,12 +267,15 @@ impl TwinProgram {
             .filter_map(|(i, value)| value.map(|v| (i, v)))
             .collect::<Vec<_>>();
         self.write_parameters(&writes)?;
-        if let Some(patterns) = patterns {
-            self.expand_parameters()?;
-            let start = self.pattern_block()?.start;
-            let block = &patterns.bytes()[12..];
-            self.replace_bytes(start..start + block.len(), block);
-        }
+        patterns.map_or(Ok(()), |patterns| self.load_patterns(patterns))
+    }
+
+    /// Replace the pattern bank and leave the controls alone.
+    pub fn load_patterns(&mut self, patterns: &PresetPatterns) -> Result<(), InstrumentError> {
+        self.expand_parameters()?;
+        let start = self.pattern_block()?.start;
+        let block = &patterns.bytes()[12..];
+        self.replace_bytes(start..start + block.len(), block);
         Ok(())
     }
 
@@ -734,17 +742,21 @@ impl TwinProgram {
         let pattern = self.pattern(index)?;
         let (values, patterns) = read_state(Some(&self.bytes))?;
         let value = |param: Global| values[param as usize];
-        let can_use_notes = clip_pitch_range(&values).is_some_and(|range| {
-            pattern
-                .steps
-                .iter()
-                .flat_map(|step| &step.notes)
-                .all(|pitch| range.contains(pitch))
-        });
-        if !can_use_notes {
-            return Err(InstrumentError::Invalid(
-                "Twin clip would play different parts from the sequencer",
-            ));
+        // Why a clip would not sound as the sequencer does: TwinPatterns.cs:235-276 at ea4778c2.
+        let mut notes = pattern.steps.iter().flat_map(|step| &step.notes);
+        let blocked = match clip_pitch_range(&values) {
+            Some(range) => notes
+                .any(|pitch| !range.contains(pitch))
+                .then_some("a clip would play different parts: a step is across the split key"),
+            None if steps(value(Global::GMode), 2.0) == 1 => Some(
+                "a clip would play different parts: both in Layer, where the sequencer plays one",
+            ),
+            None => Some(
+                "a clip would play different parts: one per key in Split, not both as the sequencer",
+            ),
+        };
+        if let Some(reason) = blocked {
+            return Err(InstrumentError::Invalid(reason));
         }
         let beat =
             [1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125][steps(value(Global::GSeqRate), 5.0)];

@@ -25,6 +25,7 @@ pub(crate) struct Preferences {
     pub(super) quantize_triplet: bool,
     pub(super) quantize_strength: u8,
     pub(super) audio: Panel,
+    pub(super) split_channels: bool,
 }
 
 impl Default for Preferences {
@@ -40,6 +41,7 @@ impl Default for Preferences {
             quantize_triplet: false,
             quantize_strength: 80,
             audio: Panel::new(Section::Clip),
+            split_channels: false,
         }
     }
 }

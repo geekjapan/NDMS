@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use super::mosaic_packs::{MOSAIC, PackPreset};
 use crate::arrangement::add_track::AddTrack;
+use crate::custom_devices::added::{Known, Place};
 use crate::devices_editor::{TrackDrop, pristine_instrument, stage_values};
 
 const REQUEST: &str = "browser-device-drop";
@@ -46,7 +47,7 @@ pub(crate) enum Source {
     SoundFont(PreparedFactoryMosaicPreset),
     User(PresetPatch, String),
     Whole(WholeDevice),
-    SavedInstrument(crate::custom_devices::library::Drag),
+    Saved(crate::custom_devices::library::Drag),
 }
 
 /// A preset that replaces the whole device, not only its controls.
@@ -143,9 +144,8 @@ impl Source {
             Self::Mosaic(preset, _) => preset.stage(),
             Self::User(patch, _) => patch.kind,
             Self::Whole(device) => device.kind(),
-            Self::SavedInstrument(_) | Self::Rhythm(_) | Self::Pack(_) | Self::SoundFont(_) => {
-                DeviceKind::Instrument
-            }
+            Self::Saved(saved) => saved.entry.stage(),
+            Self::Rhythm(_) | Self::Pack(_) | Self::SoundFont(_) => DeviceKind::Instrument,
         }
     }
 
@@ -166,7 +166,7 @@ impl Source {
             Self::Mosaic(preset, _) => preset.builtin(),
             Self::User(patch, _) => Some(patch.builtin_kind),
             Self::Whole(device) => Some(device.builtin()),
-            Self::Plugin(..) | Self::PluginPreset { .. } | Self::SavedInstrument(_) => None,
+            Self::Plugin(..) | Self::PluginPreset { .. } | Self::Saved(_) => None,
         }
     }
 
@@ -214,6 +214,29 @@ impl Source {
         Ok(Some(preset))
     }
 
+    /// Nota appends the effect, then moves it to its place (DeviceInsertService.Place).
+    fn insert_on_master(
+        &self,
+        session: &ProjectSession,
+        index: usize,
+    ) -> Result<Vec<Command>, String> {
+        let append = match self {
+            Self::PluginPreset { .. } | Self::Saved(_) => {
+                return Ok(vec![self.insert(session, TrackId::MASTER, index)?]);
+            }
+            Self::Plugin(_, plugin_id, name) => Command::AppendMasterHostedEffect {
+                plugin_id: *plugin_id,
+                name: name.clone(),
+            },
+            Self::Whole(device) => device.command(PresetTarget::Append(TrackId::MASTER)),
+            _ => Command::AppendMasterBuiltinEffect {
+                kind: self.builtin().expect("built-in Master effect"),
+                preset: self.patch()?,
+            },
+        };
+        Ok(vec![append, Command::PlaceMasterEffect { index }])
+    }
+
     pub(super) fn insert(
         &self,
         session: &ProjectSession,
@@ -241,7 +264,7 @@ impl Source {
                 preset_name: preset_name.clone(),
                 bytes: state.as_bytes().to_vec(),
             },
-            Self::SavedInstrument(saved) => return saved.instrument_command(session, track),
+            Self::Saved(saved) => return saved.command(session, track, index),
             _ => Command::InsertDevice {
                 track,
                 kind: self.stage(),
@@ -373,6 +396,17 @@ impl Target {
     fn accepts(self, session: &ProjectSession, source: &Source) -> bool {
         let stage = source.stage();
         match self {
+            Self::Master
+            | Self::Track {
+                track: TrackId::MASTER,
+                ..
+            } => {
+                // A Custom effect needs its source here. A saved one brings it.
+                stage == DeviceKind::Audio
+                    && (source.plugin().is_some()
+                        || matches!(source, Source::Saved(_))
+                        || source.builtin().is_some_and(|kind| kind != 28))
+            }
             Self::Track { track, .. } => unfrozen_track_node(session, track)
                 .is_some_and(|node| stage == DeviceKind::Audio || node["type"] == 1),
             Self::Rack { track, rack } => {
@@ -387,15 +421,13 @@ impl Target {
                         .rhythm_voice_fx(track, voice)
                         .is_ok_and(|effects| effects.len() < 8)
             }
-            Self::Master => {
+            Self::NewAudioTrack => {
                 stage == DeviceKind::Audio
-                    && (source.plugin().is_some()
-                        || source.builtin().is_some_and(|kind| kind != 28))
+                    && matches!(
+                        source,
+                        Source::Builtin(..) | Source::Plugin(..) | Source::Saved(_)
+                    )
             }
-            Self::NewAudioTrack => matches!(
-                source,
-                Source::Builtin(DeviceKind::Audio, _) | Source::Plugin(DeviceKind::Audio, ..)
-            ),
             Self::NewTrack { .. } | Self::AddTrack(_) => stage == DeviceKind::Instrument,
         }
     }
@@ -439,6 +471,8 @@ pub(crate) struct Plan {
     pub(crate) target: Target,
     pub(crate) confirmation: Option<&'static str>,
     pub(crate) created_track: Option<TrackId>,
+    /// A saved device that needs no other review.
+    pub(crate) added: Option<(Place, Known)>,
 }
 
 impl Request {
@@ -635,17 +669,9 @@ impl Request {
                 created_track = Some(track);
             }
             Target::Master => {
-                commands.push(match &self.source {
-                    Source::Plugin(_, plugin_id, name) => Command::AppendMasterHostedEffect {
-                        plugin_id: *plugin_id,
-                        name: name.clone(),
-                    },
-                    Source::Whole(device) => device.command(PresetTarget::Append(TrackId::MASTER)),
-                    _ => Command::AppendMasterBuiltinEffect {
-                        kind: self.source.builtin().expect("built-in Master effect"),
-                        preset: self.source.patch()?,
-                    },
-                });
+                let end =
+                    stage_values(&session.document().manifest()["master"], DeviceKind::Audio).len();
+                commands.extend(self.source.insert_on_master(session, end)?);
             }
             Target::Rack { rack, .. } => {
                 self.place_in_rack(session, rack, &mut commands, &mut confirmation)?;
@@ -661,7 +687,12 @@ impl Request {
                 track, placement, ..
             } => {
                 let stage = self.source.stage();
-                let node = track_node(session, track).expect("accepted track");
+                let master = track == TrackId::MASTER;
+                let node = if master {
+                    &session.document().manifest()["master"]
+                } else {
+                    track_node(session, track).expect("accepted track")
+                };
                 if stage == DeviceKind::Instrument {
                     self.instrument(
                         session,
@@ -706,13 +737,22 @@ impl Request {
                             index
                         }
                     };
-                    commands.push(self.source.insert(session, track, index)?);
-                    self.apply_preset(track, index, &mut commands)?;
+                    if master {
+                        commands.extend(self.source.insert_on_master(session, index)?);
+                    } else {
+                        commands.push(self.source.insert(session, track, index)?);
+                        self.apply_preset(track, index, &mut commands)?;
+                    }
                 }
             }
         }
+        let added = match &self.source {
+            Source::Saved(saved) => commands.iter().find_map(|command| saved.added(command)),
+            _ => None,
+        };
         Ok(Plan {
             stamp: self.stamp,
+            added,
             commands,
             target,
             confirmation,
@@ -1025,6 +1065,12 @@ impl Request {
                 slot,
                 values,
             });
+            if let Some(patterns) = patch.twin_patterns() {
+                push(RackEdit::LoadTwinPatterns {
+                    chain,
+                    patterns: patterns.clone(),
+                });
+            }
             if let Some(sample) = sample {
                 push(RackEdit::LoadGrainSample {
                     chain,
@@ -1052,9 +1098,13 @@ impl RackTarget {
                 Source::Plugin(DeviceKind::Instrument, ..) => {
                     matches!(self.kind, RackKind::Instrument | RackKind::Drum)
                 }
-                Source::Plugin(DeviceKind::Audio, ..) => {
-                    self.kind == RackKind::Audio && self.outer_chain.is_none()
-                }
+                // Only a MIDI rack hosts no plug-in effect (IRackAccess.cs:76, 388). Pads
+                // hold instruments, so a new pad needs one.
+                Source::Plugin(DeviceKind::Audio, ..) => match self.kind {
+                    RackKind::Audio | RackKind::Instrument => true,
+                    RackKind::Drum => matches!(self.placement, RackPlacement::Chain(_)),
+                    RackKind::Midi => false,
+                },
                 _ => false,
             };
         };
@@ -1160,15 +1210,19 @@ pub(crate) fn timeline_drop(
     beat: f64,
     place_after: bool,
 ) -> bool {
+    // An instrument has no home on a Return of the Arrangement (ArrangementView.cs:1644-1645).
+    // The Session starts a track after it (SessionView.Grid.cs:306-307).
+    let bus = !place_after && track_node(session, track).is_some_and(|node| node["type"] == 2);
     let on_track = Target::Track {
         track,
         scene,
         placement: Placement::End,
     };
-    let instrument = if track_node(session, track).is_some_and(|node| {
-        node["type"] != 1
-            || (!place_after && matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4)))
-    }) {
+    let instrument = if !bus
+        && track_node(session, track).is_some_and(|node| {
+            node["type"] != 1
+                || (!place_after && matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4)))
+        }) {
         Target::NewTrack {
             beat,
             after: place_after.then_some(track),
@@ -1274,6 +1328,8 @@ pub(crate) fn highlight(ui: &Ui, rect: Rect, insert_at: Option<f32>) {
 
 #[cfg(test)]
 mod grain_tests;
+#[cfg(test)]
+mod master_tests;
 
 #[cfg(test)]
 mod tests {

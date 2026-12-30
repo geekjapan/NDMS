@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use ureq::http::Uri;
-use ureq::tls::TlsConfig;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
@@ -102,7 +101,7 @@ impl ModelServer {
 
     /// The proxy every request to this server goes through.
     pub fn proxy(&self) -> Option<Proxy> {
-        self.network.proxy(&self.address)
+        self.address.proxy(&self.network)
     }
 
     /// Choose a model by name. This makes no request.
@@ -153,26 +152,19 @@ impl ModelServer {
         }
     }
 
-    /// No redirects: the request goes to the address the user saw, or nowhere. The certificate
-    /// check always covers the server itself, also behind a proxy.
+    /// No redirects: the request goes to the address the user saw, or nowhere.
     pub(super) fn agent(&self, limit: Option<Duration>) -> ureq::Agent {
         let local = self.address.on_this_computer();
-        let proxy = self.proxy();
-        let mut tls = TlsConfig::builder();
-        if self.address.secure() || proxy.is_some() {
-            tls = tls.root_certs(self.network.roots());
-        }
         let config = ureq::Agent::config_builder()
-            .proxy(proxy.map(|proxy| proxy.connection()))
-            .tls_config(tls.build())
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_resolve(Some(Duration::from_secs(5)))
             .timeout_connect(Some(Duration::from_secs(if local { 1 } else { 5 })))
-            .timeout_global(limit)
-            .build();
+            .timeout_global(limit);
+        let address = &self.address;
+        let config = self.network.reach(address.secure(), address.host(), config);
         ureq::Agent::with_parts(
-            config,
+            config.build(),
             DefaultConnector::default(),
             Lookup {
                 system: DefaultResolver::default(),

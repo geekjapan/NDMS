@@ -35,10 +35,11 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
     let bundle = scratch.path().join("Tools.nota");
     std::fs::create_dir_all(bundle.join("scripting")).unwrap();
     let source = bundle.join("scripting/tempo.js");
+    // ScriptingService.cs 318-330: "Set tempo" clashes with built-in set_tempo.
     std::fs::write(
         &source,
         r#"export default tool({
-            name: "Set tempo",
+            name: "Change tempo",
             description: "Set a synthetic test project's tempo",
             can: "change",
             params: { target: number(60, 180, 120) },
@@ -57,7 +58,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
         json!({
             "formatVersion": 39,
             "transport": {"bpm": 120},
-            "scripting": {"items":[{"file":"scripting/tempo.js","name":"Set tempo"}]},
+            "scripting": {"items":[{"file":"scripting/tempo.js","name":"Change tempo"}]},
         })
         .to_string(),
     )
@@ -100,7 +101,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|tool| tool["name"] == "user_set_tempo")
+            .any(|tool| tool["name"] == "user_change_tempo")
     };
     assert!(!read_tools());
     panel.dispatch(
@@ -127,7 +128,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
                 endpoint,
                 json!({
                     "jsonrpc":"2.0","id":2,"method":"tools/call",
-                    "params":{"name":"user_set_tempo","arguments":arguments},
+                    "params":{"name":"user_change_tempo","arguments":arguments},
                 }),
             )
         });
@@ -162,7 +163,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["name"] == "user_set_tempo")
+        .find(|t| t["name"] == "user_change_tempo")
         .unwrap();
     assert_eq!(
         user["description"],
@@ -206,4 +207,107 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
             .host
             .is_approved(publication.bundle.fingerprint())
     );
+}
+
+// ScriptingService.cs 318-330: a tool named after a built-in operation or an already declared tool
+// cannot be offered locally or published over MCP.
+#[test]
+#[ignore = "requires sibling ndms-script-host"]
+fn f2320_a_tool_that_clashes_with_a_builtin_or_another_tool_is_refused() {
+    let scratch = tempfile::tempdir().unwrap();
+    let bundle = scratch.path().join("Clash.nota");
+    std::fs::create_dir_all(bundle.join("scripting")).unwrap();
+    std::fs::write(
+        bundle.join("scripting/builtin.js"),
+        r#"tool({ name: "Set tempo", can: "read", run() { return 1; } });"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join("scripting/first.js"),
+        r#"tool({ name: "Warm up", can: "read", run() { return 1; } });"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join("scripting/second.js"),
+        r#"tool({ name: "warm-up", can: "read", run() { return 2; } });"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join("project.json"),
+        json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120},
+            "scripting": {"items":[
+                {"id":"00000000-0000-4000-8000-000000000001","file":"scripting/builtin.js","name":"Built-in"},
+                {"id":"00000000-0000-4000-8000-000000000002","file":"scripting/first.js","name":"First"},
+                {"id":"00000000-0000-4000-8000-000000000003","file":"scripting/second.js","name":"Second"}
+            ]},
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ctx = Context::default();
+    let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let mut panel = ScriptPanel::with_state_root(Some(scratch.path()));
+    panel.sync_project(&session);
+
+    let inspect = |panel: &mut ScriptPanel, session: &mut ProjectSession, index: usize| {
+        for intent in [Intent::Review(index), Intent::ApproveAndRemember] {
+            panel
+                .handle(intent, session, &ctx, ScriptTransport::default())
+                .unwrap();
+        }
+        super::tests::wait_for_approval(panel, session, &ctx);
+        let limit = Instant::now() + Duration::from_secs(4);
+        while (panel.pending.is_some()
+            || panel.review.as_ref().unwrap().inspection.is_none()
+            || panel
+                .project_trust
+                .inspection(&panel.review.as_ref().unwrap().bundle)
+                .is_none())
+            && Instant::now() < limit
+        {
+            panel.poll(session, &ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(panel.review.as_ref().unwrap().inspection.is_some());
+    };
+
+    // Built-in name clash is refused for publish and omitted from local tools.
+    inspect(&mut panel, &mut session, 0);
+    let err = panel
+        .handle(
+            Intent::Publish,
+            &mut session,
+            &ctx,
+            ScriptTransport::default(),
+        )
+        .unwrap_err();
+    assert!(err.contains("built-in operation"), "{err}");
+    assert!(panel.palette_tools(&session).is_empty());
+
+    // First user tool is accepted; second with the same slug is refused.
+    inspect(&mut panel, &mut session, 1);
+    panel
+        .handle(
+            Intent::Publish,
+            &mut session,
+            &ctx,
+            ScriptTransport::default(),
+        )
+        .unwrap();
+    assert_eq!(panel.palette_tools(&session).len(), 1);
+
+    inspect(&mut panel, &mut session, 2);
+    let err = panel
+        .handle(
+            Intent::Publish,
+            &mut session,
+            &ctx,
+            ScriptTransport::default(),
+        )
+        .unwrap_err();
+    assert!(err.contains("already a tool called"), "{err}");
+    assert_eq!(panel.palette_tools(&session).len(), 1);
 }

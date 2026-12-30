@@ -153,7 +153,7 @@ fn a_preset_keeps_portable_references_and_replaces_its_older_self() {
     let presets = root.join("state/Mosaic Packs/Soft Keys");
     let progress = Progress::default();
     let drafts = [draft];
-    let created = create(&presets, &drafts, &load, &progress).unwrap();
+    let created = create(&presets, &drafts, &load, None, &progress).unwrap();
     assert_eq!((created.count, created.name.as_str()), (1, "Soft/Keys"));
     created.preset.unwrap();
     assert_eq!(progress.counts(), (3, 3));
@@ -172,7 +172,7 @@ fn a_preset_keeps_portable_references_and_replaces_its_older_self() {
     );
 
     fs::write(&file, "older").unwrap();
-    create(&presets, &drafts, &load, &progress).unwrap();
+    create(&presets, &drafts, &load, None, &progress).unwrap();
     assert!(fs::read_to_string(&file).unwrap().contains("Soft/Keys"));
     assert_eq!(fs::read_dir(&presets).unwrap().count(), 1);
 

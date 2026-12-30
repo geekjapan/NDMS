@@ -9,43 +9,105 @@ struct Change {
     command: Command,
 }
 
+/// The controls that the commands move, one by one.
+fn split(commands: &[Command]) -> Option<Vec<(Target, Command)>> {
+    let parts: Option<Vec<_>> = commands.iter().map(Target::split).collect();
+    Some(parts?.concat())
+}
+
+fn targets(commands: &[Command]) -> Vec<Target> {
+    let parts = commands.iter().filter_map(Target::split).flatten();
+    parts.map(|(target, _)| target).collect()
+}
+
+/// What a listener's temporary edits depend on. They end together with any of it.
+#[derive(Clone)]
+struct Owner {
+    approval: Arc<crate::Approval>,
+    cancel: Cancellation,
+    tool_grants: crate::ToolGrants,
+}
+
 struct Batch {
     changes: Vec<Change>,
+    owner: Owner,
     samples: Option<publication::PublicationCheck>,
 }
 
-pub(crate) struct Overlay {
+impl Batch {
+    fn current(&self) -> bool {
+        !self.owner.cancel.is_cancelled()
+            && !self.owner.approval.revoked()
+            && self.owner.tool_grants.check().is_ok()
+            && publication::check(self.samples.as_deref()).is_ok()
+    }
+}
+
+struct Layer {
     before: CommandSnapshot,
     preview: EditPreview,
     batches: Vec<Batch>,
 }
 
-impl Overlay {
-    fn shared(&self) -> bool {
-        self.batches
+/// The temporary edits of every listening script, in the order in which they were made. Scripts
+/// share one project, so a later write to a control covers an earlier one by another script.
+#[derive(Default)]
+pub struct ListenerOverlay(Option<Layer>);
+
+impl ListenerOverlay {
+    fn current(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|layer| layer.batches.iter().all(Batch::current))
+    }
+
+    /// The caller renders this document while the reviews, project and input grants are current.
+    pub fn document(&self, session: &ProjectSession) -> Option<&ProjectDocument> {
+        let layer = self.0.as_ref()?;
+        (layer.preview.stamp() == session.stamp() && self.current())
+            .then(|| layer.preview.document())
+    }
+
+    fn changes(&self) -> impl DoubleEndedIterator<Item = &Change> {
+        self.0
             .iter()
-            .all(|batch| publication::check(batch.samples.as_deref()).is_ok())
+            .flat_map(|layer| &layer.batches)
+            .flat_map(|batch| &batch.changes)
     }
 
-    pub(super) fn document(&self, session: &ProjectSession) -> Option<&ProjectDocument> {
-        (self.preview.stamp() == session.stamp() && self.shared()).then(|| self.preview.document())
-    }
-}
-
-impl ListenerSession {
     /// An explicit tempo write takes over automation even at the nominal project BPM.
-    pub fn preview_tempo(&self, session: &ProjectSession) -> Option<f64> {
-        self.preview(session)?;
-        self.preview
-            .as_ref()?
-            .batches
-            .iter()
+    pub fn tempo(&self, session: &ProjectSession) -> Option<f64> {
+        self.document(session)?;
+        self.changes()
             .rev()
-            .flat_map(|batch| batch.changes.iter().rev())
             .find_map(|change| match change.command {
                 Command::SetTempo { bpm } => Some(bpm),
                 _ => None,
             })
+    }
+
+    /// The project as the handlers read it, with every temporary edit in place.
+    pub(super) fn view(&self, session: &ProjectSession) -> Option<ProjectSession> {
+        self.document(session)?;
+        let layer = self.0.as_ref()?;
+        Some(session.view_preview(&layer.preview, self.tempo(session).is_some()))
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// Playback starts. The edits made while it was stopped become the project's own values,
+    /// without an undo step. Nota's ScriptHost.Listeners.cs 176-191 empties its journal here.
+    pub fn settle(&mut self, session: &mut ProjectSession) -> Result<(), ScriptError> {
+        self.refresh(session);
+        let (_, commands) = self.carry(session, &[]);
+        self.clear();
+        if !commands.is_empty() {
+            let edit = session.preview_listener_edit(session.stamp(), &commands)?;
+            session.commit_listener_edit(edit)?;
+        }
+        Ok(())
     }
 
     // Keep commands in invocation order. Solo can depend on an earlier mute.
@@ -55,78 +117,43 @@ impl ListenerSession {
         session: &ProjectSession,
         overwritten: &[Target],
     ) -> (Vec<Target>, Vec<Command>) {
-        let Some(previous) = self.preview.as_ref().filter(|overlay| overlay.shared()) else {
+        let Some(layer) = &self.0 else {
             return Default::default();
         };
-        previous
+        layer
             .batches
             .iter()
+            .filter(|batch| batch.current())
             .flat_map(|batch| &batch.changes)
             .filter(|change| {
                 !overwritten.contains(&change.target)
-                    && change.target.unchanged_since(&previous.before, session)
+                    && change.target.unchanged_since(&layer.before, session)
             })
             .map(|change| (change.target, change.command.clone()))
             .unzip()
     }
 
     // Release old input grants only after the new batch has passed validation.
-    fn replace_preview(
+    fn replace(
         &mut self,
         session: &ProjectSession,
         preview: EditPreview,
         retained: &[Target],
         new: Option<Batch>,
     ) {
-        let mut batches = self
-            .preview
-            .take()
-            .map(|old| old.batches)
-            .unwrap_or_default();
+        let mut batches = self.0.take().map(|old| old.batches).unwrap_or_default();
         batches.retain_mut(|batch| {
             batch
                 .changes
                 .retain(|change| retained.contains(&change.target));
-            !batch.changes.is_empty()
+            batch.current() && !batch.changes.is_empty()
         });
         batches.extend(new);
-        self.preview = Some(Overlay {
+        self.0 = Some(Layer {
             before: session.command_snapshot(),
             preview,
             batches,
         });
-    }
-
-    pub(super) fn restore(
-        &mut self,
-        host: &ScriptHost,
-        session: &ProjectSession,
-        staged: &mut StagedRun,
-    ) -> Result<(), ScriptError> {
-        let targets = staged
-            .commands
-            .iter()
-            .map(Target::of)
-            .collect::<Option<Vec<_>>>()
-            .ok_or(ScriptError::Input("unsupported listener edit"))?;
-        let (retained, mut commands) = self.carry(session, &targets);
-        if commands.len() + staged.commands.len() > crate::wire::MAX_EDITS {
-            return Err(ScriptError::Input("too many simultaneous listener edits"));
-        }
-        commands.extend_from_slice(&staged.commands);
-        let preview = session.preview(staged.stamp, &commands)?;
-        host.verify_staged(staged, &self.cancel)?;
-        let changes = targets
-            .into_iter()
-            .zip(commands.into_iter().skip(retained.len()))
-            .map(|(target, command)| Change { target, command })
-            .collect();
-        let batch = Batch {
-            changes,
-            samples: staged.sample_publication.take(),
-        };
-        self.replace_preview(session, preview, &retained, Some(batch));
-        Ok(())
     }
 
     fn rebase(&mut self, session: &ProjectSession, targets: &[Target]) {
@@ -134,9 +161,21 @@ impl ListenerSession {
         if !commands.is_empty()
             && let Ok(preview) = session.preview(session.stamp(), &commands)
         {
-            self.replace_preview(session, preview, &retained, None);
+            self.replace(session, preview, &retained, None);
         } else {
-            self.clear_preview();
+            self.clear();
+        }
+    }
+
+    /// Drop the edits of listeners that ended and carry the others onto the current revision.
+    pub fn refresh(&mut self, session: &ProjectSession) {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|layer| layer.preview.stamp() != session.stamp())
+            || !self.current()
+        {
+            self.rebase(session, &[]);
         }
     }
 
@@ -147,46 +186,67 @@ impl ListenerSession {
         session: &ProjectSession,
         commands: &[Command],
     ) -> bool {
-        if self.preview(session).is_none() {
+        if self.document(session).is_none() {
             return false;
         }
-        let targets: Vec<_> = commands.iter().filter_map(Target::of).collect();
-        if !self.preview.as_ref().is_some_and(|overlay| {
-            overlay
-                .batches
-                .iter()
-                .flat_map(|batch| &batch.changes)
-                .any(|change| targets.contains(&change.target))
-        }) {
+        let targets = targets(commands);
+        if !self
+            .changes()
+            .any(|change| targets.contains(&change.target))
+        {
             return false;
         }
         self.rebase(session, &targets);
         true
     }
+}
 
-    /// Retain untouched live controls only within the project and review that created them.
-    pub fn refresh_preview(&mut self, session: &ProjectSession) -> Result<(), ScriptError> {
-        if self.approval.revoked()
-            || self.cancel.is_cancelled()
-            || session.stamp().generation != self.generation
-        {
-            self.clear_preview();
-            return Err(ScriptError::Cancelled);
+impl ListenerSession {
+    pub(super) fn restore(
+        &self,
+        overlay: &mut ListenerOverlay,
+        host: &ScriptHost,
+        session: &ProjectSession,
+        staged: &mut StagedRun,
+    ) -> Result<(), ScriptError> {
+        let edits =
+            split(&staged.commands).ok_or(ScriptError::Input("unsupported listener edit"))?;
+        let targets: Vec<_> = edits.iter().map(|(target, _)| *target).collect();
+        let (retained, mut commands) = overlay.carry(session, &targets);
+        if commands.len() + edits.len() > crate::wire::MAX_EDITS {
+            return Err(ScriptError::Input("too many simultaneous listener edits"));
         }
-        self.review.verify_session(session)?;
-        self.rebase(session, &[]);
+        commands.extend(edits.into_iter().map(|(_, command)| command));
+        let preview = session.preview(staged.stamp, &commands)?;
+        host.verify_staged(staged, &self.cancel)?;
+        let changes = targets
+            .into_iter()
+            .zip(commands.into_iter().skip(retained.len()))
+            .map(|(target, command)| Change { target, command })
+            .collect();
+        let batch = Batch {
+            changes,
+            owner: Owner {
+                approval: self.approval.clone(),
+                cancel: self.cancel.clone(),
+                tool_grants: self.tool_grants.clone(),
+            },
+            samples: staged.sample_publication.take(),
+        };
+        overlay.replace(session, preview, &retained, Some(batch));
         Ok(())
     }
 
     pub(super) fn keep(
-        &mut self,
+        &self,
+        overlay: &mut ListenerOverlay,
         host: &ScriptHost,
         session: &mut ProjectSession,
         staged: StagedRun,
     ) -> Result<RunResult, ScriptError> {
-        let targets: Vec<_> = staged.commands.iter().filter_map(Target::of).collect();
+        let targets = targets(&staged.commands);
         let result = host.commit_run(session, staged, &self.cancel, None)?;
-        self.rebase(session, &targets);
+        overlay.rebase(session, &targets);
         Ok(result)
     }
 }

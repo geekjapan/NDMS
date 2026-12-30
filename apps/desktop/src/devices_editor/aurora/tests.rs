@@ -319,23 +319,35 @@ fn oscillator_drop_targets_each_split_plot_and_survives_undo_and_project_reload(
     }
 }
 
+/// AuroraInstrumentCard.cs:501-523 installs the table whenever the instrument is still there.
 #[test]
-fn stale_revision_and_selected_track_cannot_receive_import_results() {
+fn an_import_outlasts_edits_and_a_visit_to_another_track_but_not_its_instrument() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("stale.wav");
+    let file = dir.path().join("late.wav");
     wave(&file, 64);
     let mut session = session();
     let track = session.track_id(0).unwrap();
     let other = session.track_id(1).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
     let mut devices = DeviceEditor::default();
     let ctx = editor::test_context();
-    let open = open(&ctx, &mut devices, &session, track, 280.0);
-    let plots = plot_rects(&open);
-    assert_eq!(plots.len(), 2);
-    assert_eq!(plots[0].left(), plots[1].left());
-    assert!(plots[0].bottom() < plots[1].top());
-    let point = plots[0].center();
-    for switch_track in [false, true] {
+    let mut card = open(&ctx, &mut devices, &session, track, 280.0);
+    let parameter = |value| Command::SetDeviceParameter {
+        device,
+        index: 0,
+        value,
+    };
+    for (shown, edit) in [
+        (track, parameter(0.25)),
+        (other, parameter(0.5)),
+        (track, Command::ReplaceBuiltinInstrument { track, kind: 0 }),
+    ] {
+        let removed = !matches!(edit, Command::SetDeviceParameter { .. });
+        let plots = plot_rects(&card);
+        assert_eq!(plots.len(), 2);
+        assert_eq!(plots[0].left(), plots[1].left());
+        assert!(plots[0].bottom() < plots[1].top());
+        let point = plots[0].center();
         let (_, commands) = frame(
             &ctx,
             &mut devices,
@@ -347,33 +359,36 @@ fn stale_revision_and_selected_track_cannot_receive_import_results() {
         );
         assert!(commands.is_empty());
         assert!(
-            devices.aurora.jobs[0].is_some(),
+            devices.aurora.importing(device, Some(0)),
             "drop did not start an import"
         );
-        if switch_track {
-            assert!(
-                frame(&ctx, &mut devices, &session, other, 280.0, vec![], vec![])
-                    .1
-                    .is_empty()
-            );
-        } else {
-            session
-                .apply(
-                    session.stamp(),
-                    &[Command::RenameTrack {
-                        track,
-                        name: "Revised".into(),
-                    }],
-                )
-                .unwrap();
+        session.apply(session.stamp(), &[edit]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !devices.aurora.jobs.is_empty() {
+            let (_, commands) = frame(&ctx, &mut devices, &session, shown, 280.0, vec![], vec![]);
+            assert!(Instant::now() < deadline, "the import never ended");
+            if !commands.is_empty() {
+                assert!(!removed);
+                session.apply(session.stamp(), &commands).unwrap();
+            }
+            thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            frame(&ctx, &mut devices, &session, track, 280.0, vec![], vec![])
-                .1
-                .is_empty()
-        );
-        assert!(devices.aurora.jobs.iter().all(Option::is_none));
-        assert!(preview(&session).iter().all(|table| table.frames == 0));
+        if removed {
+            continue;
+        }
+        let [first, second] = preview(&session);
+        assert_eq!((first.name.as_str(), second.frames), ("late.wav", 0));
+        // Undo takes back the table alone, and then the edit made while it was read.
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(preview(&session)[0].frames, 0);
+        session.redo(session.stamp()).unwrap();
+        session.undo(session.stamp()).unwrap();
+        for _ in 0..2 {
+            card = frame(&ctx, &mut devices, &session, track, 280.0, vec![], vec![]).0;
+        }
+        if plot_rects(&card).is_empty() {
+            card = open(&ctx, &mut devices, &session, track, 280.0);
+        }
     }
 }
 

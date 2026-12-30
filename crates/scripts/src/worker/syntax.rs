@@ -121,6 +121,7 @@ pub(super) fn diagnostic<'js>(
             column,
             message,
             log: Vec::new(),
+            warnings: Vec::new(),
         }),
         None => message.into(),
     }

@@ -673,13 +673,10 @@ impl DeviceEditor {
             menu::header(ui, &card_name(card), None, &format!("#{}", card.slot + 1));
             single_device(self, ui);
         }
-        // The session neither copies nor groups the Master's effects.
-        if chain.track != TrackId::MASTER {
-            if let Some(action) = clipboard::menu(ui, can_copy, can_paste, can_duplicate, false) {
-                self.clipboard_action(ui, chain, &selected, commands, action);
-            }
-            ui.separator();
+        if let Some(action) = clipboard::menu(ui, can_copy, can_paste, can_duplicate, false) {
+            self.clipboard_action(ui, chain, &selected, commands, action);
         }
+        ui.separator();
         for (label, folded) in [
             (if multiple { "Fold selected" } else { "Fold" }, true),
             (
@@ -983,13 +980,17 @@ fn group_selection(selected: &[Card<'_>], chain: Chain<'_>) -> Result<Command, &
     }) {
         return Err("A MIDI Effect Rack holds built-in MIDI effects only.");
     }
-    let index = chain.session.track_index(chain.track).ok_or(REFUSED)?;
+    let owner = if chain.track == TrackId::MASTER {
+        LinkOwner::Master
+    } else {
+        LinkOwner::Track(chain.session.track_index(chain.track).ok_or(REFUSED)?)
+    };
     if selected
         .iter()
         .any(|card| !DeviceSnapshot::supports_track_device(card.stage, card.value))
         || grouping::plan_group(
             chain.session.document().manifest(),
-            LinkOwner::Track(index),
+            owner,
             midi,
             instrument.is_some(),
             effects,

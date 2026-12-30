@@ -3,9 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -17,10 +15,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{HistoryError, fs as io};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 mod annotation;
 mod changes;
-#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
+#[cfg(any(test, windows))]
 mod index_edit;
 
 pub use changes::{VersionChanges, VersionSidecar};
@@ -99,14 +97,7 @@ pub fn annotate_version(
     annotation: &VersionAnnotation,
 ) -> Result<HistoryIndex, HistoryError> {
     let root = io::real_dir(bundle)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        annotate_version_at(&root, None, expected, id, annotation)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        index_edit::edit(&root, expected, |index| annotate(index, id, annotation))
-    }
+    annotate_version_at(&root, None, expected, id, annotation)
 }
 
 /// Removes reviewed versions from the index. The current version and all stored files stay.
@@ -116,26 +107,18 @@ pub fn remove_versions(
     ids: &[String],
 ) -> Result<HistoryIndex, HistoryError> {
     let root = io::real_dir(bundle)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        let bundle = io::lock_directory(&root)?;
-        edit_index_locked(
-            &root,
-            &bundle,
-            expected,
-            |index| remove(index, ids),
-            |_| Ok(()),
-        )
-        .map(|(index, ())| index)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        index_edit::edit(&root, expected, |index| remove(index, ids))
-    }
+    let bundle = io::lock_directory(&root)?;
+    edit_index_locked(
+        &root,
+        &bundle,
+        expected,
+        |index| remove(index, ids),
+        |_| Ok(()),
+    )
+    .map(|(index, ())| index)
 }
 
 /// Updates an annotation only on the same bundle directory the owner reviewed.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn annotate_version_pinned(
     bundle: &Path,
     identity: (u64, u64),
@@ -147,7 +130,6 @@ pub fn annotate_version_pinned(
     annotate_version_at(&root, Some(identity), expected, id, annotation)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn annotate_version_at(
     root: &Path,
     identity: Option<(u64, u64)>,
@@ -155,14 +137,11 @@ fn annotate_version_at(
     id: &str,
     annotation: &VersionAnnotation,
 ) -> Result<HistoryIndex, HistoryError> {
-    use std::os::unix::fs::MetadataExt;
-
     let bundle = io::lock_directory(root)?;
-    if let Some(identity) = identity {
-        let actual = bundle.metadata().map_err(|err| io::io_at(root, err))?;
-        if (actual.dev(), actual.ino()) != identity {
-            return Err(HistoryError::ChangedProject(root.to_owned()));
-        }
+    if let Some(identity) = identity
+        && io::identity(&bundle, root)? != identity
+    {
+        return Err(HistoryError::ChangedProject(root.to_owned()));
     }
     edit_index_locked(
         root,
@@ -249,7 +228,21 @@ pub(super) fn remove(index: &mut HistoryIndex, ids: &[String]) -> Result<(), His
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(windows)]
+pub(super) fn edit_index_locked<T>(
+    root: &Path,
+    bundle: &File,
+    expected: &HistoryIndex,
+    edit: impl FnOnce(&mut HistoryIndex) -> Result<(), HistoryError>,
+    after: impl FnOnce(bool) -> Result<T, HistoryError>,
+) -> Result<(HistoryIndex, T), HistoryError> {
+    index_edit::edit(root, expected, edit, |changed| {
+        io::verify_opened(bundle, root)?;
+        after(changed)
+    })
+}
+
+#[cfg(unix)]
 pub(super) fn edit_index_locked<T>(
     root: &Path,
     bundle: &File,
@@ -292,21 +285,19 @@ pub(super) fn edit_index_locked<T>(
 pub fn commit_version(bundle: &Path, note: Option<&str>) -> Result<Option<Version>, HistoryError> {
     let root = io::real_dir(bundle)?;
     let history = Path::new(".history");
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let bundle = io::lock_directory(&root)?;
     let original = read_index_bytes(&root)?;
     parse_index(original.as_deref())?;
     ProjectDocument::open(&root)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     io::verify_opened(&bundle, &root)?;
     io::create_dir(&root, history)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     let target = annotation::Index::open(&root, &bundle, true)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     let original = target.read()?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let _lock = io::lock_file(&root.join(history), ".ndms-lock")?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    let _lock = index_edit::lock(&root)?;
+    #[cfg(windows)]
     let original = read_index_bytes(&root)?;
     let mut index = parse_index(original.as_deref())?;
     let snapshot = capture(&root)?;
@@ -324,7 +315,7 @@ pub fn commit_version(bundle: &Path, note: Option<&str>) -> Result<Option<Versio
         for hash in snapshot.contents.keys() {
             read_object(&root, hash, MAX_OBJECT)?;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(unix)]
         {
             if target.read()? != original {
                 return Err(HistoryError::Changed(root.join(INDEX)));
@@ -386,11 +377,11 @@ pub fn commit_version(bundle: &Path, note: Option<&str>) -> Result<Option<Versio
     };
     index.head = Some(version.id.clone());
     index.versions.push(version.clone());
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     write_index(&root, &index, |_, bytes| {
         target.publish(original.as_deref(), bytes)
     })?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
     {
         if read_index_bytes(&root)? != original {
             return Err(HistoryError::Changed(root.join(INDEX)));
@@ -409,11 +400,15 @@ pub fn save_version(
     save_version_pinned(document, destination, note, None)
 }
 
+/// What tells the folder at `root` from any other that takes its place later.
+pub fn bundle_identity(root: &Path) -> Result<(u64, u64), HistoryError> {
+    io::directory_identity(root)
+}
+
 /// The history and source folder the owner reviewed for a copy.
 #[derive(Clone, Copy)]
 pub struct ReviewedHistory<'a> {
     pub index: &'a HistoryIndex,
-    #[cfg(unix)]
     pub identity: (u64, u64),
 }
 
@@ -426,15 +421,8 @@ impl ReviewedHistory<'_> {
     }
 
     fn verify_identity(self, source: &Path) -> Result<(), HistoryError> {
-        #[cfg(not(unix))]
-        let _ = source;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = fs::symlink_metadata(source).map_err(|err| io::io_at(source, err))?;
-            if !metadata.is_dir() || (metadata.dev(), metadata.ino()) != self.identity {
-                return Err(HistoryError::Changed(source.into()));
-            }
+        if io::directory_identity(source)? != self.identity {
+            return Err(HistoryError::Changed(source.into()));
         }
         Ok(())
     }
@@ -472,14 +460,14 @@ pub fn save_version_pinned(
             write_index(&prepared, &index, io::atomic_write)?;
         }
     }
-    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    #[cfg(test)]
     crate::working_copy::tests::pause("before-version", &prepared);
     if let Some(reviewed) = reviewed {
         reviewed.verify_source(document.root())?;
     }
     io::publish_bundle(&prepared, &target)?;
     let destination = target.path;
-    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    #[cfg(test)]
     crate::working_copy::tests::pause("after-version", &destination);
     Ok(ProjectDocument::open(&destination)?)
 }
@@ -935,7 +923,6 @@ fn object_path(hash: &str) -> PathBuf {
 }
 
 /// Whether a version in `project` holds the content of a top-level file of `bundle`.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn holds_file(
     project: &Path,
     index: &HistoryIndex,

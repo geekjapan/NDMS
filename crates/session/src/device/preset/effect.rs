@@ -9,11 +9,8 @@ use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
 use super::{PresetPatch, UNSUPPORTED, read_node};
-use crate::device::{
-    code, eq::read_eq_annotation_state, get, get_mut, read_native_state_with_limit,
-};
+use crate::device::{Location, code, eq::read_eq_annotation_state, read_native_state_with_limit};
 use crate::edit::{Candidate, object};
-use crate::identity::DevicePosition;
 use crate::{DeviceKind, ProjectSession, SessionError, TrackId};
 
 const INVALID: SessionError = SessionError::InvalidEdit("invalid effect preset state");
@@ -80,11 +77,11 @@ pub fn capture_effect_state(
 
 pub(super) fn apply(
     edit: &mut Candidate<'_>,
-    pos: DevicePosition,
+    location: Location,
     state: &[u8],
 ) -> Result<(), SessionError> {
-    let node = get(edit, pos);
-    let builtin = code(node, pos.kind)?;
+    let node = location.node(&edit.manifest);
+    let builtin = code(node, location.kind())?;
     let previous = node["state"].as_str().unwrap_or_default().to_owned();
     // Unreadable text is replaced as a whole. Undo still holds it.
     if !previous.is_empty()
@@ -104,7 +101,7 @@ pub(super) fn apply(
     if !previous.is_empty() {
         edit.state_prune_candidates.insert(previous);
     }
-    let node = object(get_mut(edit, pos)?, "effect")?;
+    let node = object(location.get_mut(edit)?, "effect")?;
     match reference {
         Some(reference) => node.insert("state".into(), json!(reference)),
         None => node.remove("state"),

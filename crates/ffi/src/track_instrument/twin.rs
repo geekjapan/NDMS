@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Twin instrument action dispatch follows Nota ea4778c2.
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 use ndms_instruments::twin_authoring::TwinProgram;
 use ndms_project::ProjectDocument;
@@ -32,6 +35,17 @@ pub(crate) struct Editor {
     pattern: usize,
     recorder: Option<Recorder>,
     motion_record_lane: Option<i32>,
+    publications: Option<Publications>,
+}
+
+/// How often a track's Twin has published its patterns (`Twin::publishPatterns`, `rev_`): the
+/// empty set when it is built, the saved one, then every edit. A change made elsewhere (undo,
+/// a restored state, a preset) counts when it is next seen.
+struct Publications {
+    count: u32,
+    /// The document's reference to the state, and a digest of the patterns in it.
+    state: Option<String>,
+    patterns: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -82,6 +96,48 @@ pub(crate) fn record_cursor(engine: &Engine, track: i32) -> f32 {
         .and_then(|identity| engine.twin_editors.get(&identity))
         .and_then(|editor| editor.recorder.as_ref())
         .map_or(-1.0, |recorder| recorder.cursor as f32)
+}
+
+/// The revision the card compares to reload its pattern view (`ScRevision`).
+pub(crate) fn pattern_revision(engine: &mut Engine, track: i32) -> Option<f32> {
+    let index = matching_track(engine, track, 18).ok()?;
+    let identity = engine.routing_identities.query(track, -1, -1, 0, -1)?;
+    let document = engine.document();
+    let instrument = &document.manifest()["tracks"][index]["instrument"];
+    let state = instrument["state"].as_str();
+    let seen = engine
+        .twin_editors
+        .get(&identity)
+        .and_then(|editor| editor.publications.as_ref());
+    if let Some(seen) = seen
+        && seen.state.as_deref() == state
+    {
+        return Some(seen.count as f32);
+    }
+    let patterns = TwinProgram::from_instrument(document, instrument)
+        .and_then(|program| program.preset_patterns())
+        .ok()
+        .map(|patterns| {
+            let mut digest = DefaultHasher::new();
+            patterns.bytes().hash(&mut digest);
+            digest.finish()
+        });
+    let count = match seen {
+        None => 1 + u32::from(state.is_some()),
+        // An edited control or a wider state leaves the patterns alone.
+        Some(seen) => seen.count + u32::from(seen.patterns != patterns),
+    };
+    let state = state.map(str::to_owned);
+    engine
+        .twin_editors
+        .entry(identity)
+        .or_default()
+        .publications = Some(Publications {
+        count,
+        state,
+        patterns,
+    });
+    Some(count as f32)
 }
 
 impl Recorder {
@@ -173,6 +229,11 @@ pub(crate) fn action(
         editor.recorder = (arg != 0).then(Recorder::default);
         return true;
     }
+    if chain.is_none() {
+        // Know the patterns before this edit, so that it counts.
+        pattern_revision(engine, track);
+    }
+    let editor = engine.twin_editors.entry(identity).or_default();
     let pattern = editor.pattern;
     let mut recorder = editor.recorder.clone();
     let mut arg = arg;

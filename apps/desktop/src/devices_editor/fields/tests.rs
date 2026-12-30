@@ -21,9 +21,24 @@ use crate::{
     theme,
 };
 
+mod patch;
+mod wheel;
+
 const PHYSICAL: i32 = 2;
 const AURORA: i32 = 5;
 const BASS: i32 = 7;
+
+fn button(pos: Pos2, pressed: bool) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pos),
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        },
+    ]
+}
 
 struct Rig {
     ctx: Context,
@@ -233,6 +248,48 @@ impl Rig {
     fn shown(&mut self, label: &str) -> String {
         let node = self.node(label);
         node.value().unwrap_or_default().to_owned()
+    }
+
+    /// Play each frame at its beat with automation recording on.
+    fn record(&mut self, frames: impl IntoIterator<Item = (f64, Vec<Event>)>) {
+        if !self.app.tempo_recording.write_armed() {
+            self.app
+                .dispatch(Action::ToggleTempoRecording, &self.ctx.clone());
+        }
+        self.app.playback.playing = true;
+        for (beat, events) in frames {
+            self.app.playback.beat = beat;
+            self.app.publish_graph_recording(&self.ctx);
+            let commands = self.frame(events).1;
+            self.app.record_parameter_drags(&self.ctx);
+            self.edit(commands);
+            self.app.finish_parameter_pointer(&self.ctx);
+        }
+        self.app.playback.playing = false;
+    }
+
+    /// The beats and values that the instrument's lane for `id` holds, in playing order.
+    fn points(&self, id: &str) -> Vec<(f64, f64)> {
+        let manifest = self.session().document().manifest();
+        let lanes = manifest["tracks"][0]["automation"].as_array();
+        let name = ndms_instruments::named_automation_parameter(self.kind, self.index(id));
+        let lane = lanes
+            .into_iter()
+            .flatten()
+            .find(|lane| lane["pluginParamId"] == name.unwrap());
+        lane.unwrap_or_else(|| panic!("no lane for {id}: {lanes:?}"))["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| {
+                let number = |key: &str| point[key].as_f64().unwrap();
+                (number("beat"), number("value"))
+            })
+            .collect()
+    }
+
+    fn lane(&self, id: &str) -> Vec<f64> {
+        self.points(id).into_iter().map(|point| point.1).collect()
     }
 
     fn undo(&mut self) {

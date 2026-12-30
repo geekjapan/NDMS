@@ -11,11 +11,12 @@ use eframe::egui::{
     self, Align, Align2, Id, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 use ndms_engine::MixerLevel;
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, ControllerTarget, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::state_button;
 use crate::browser::device_drop;
+use crate::midi_monitor::target_menu;
 use crate::song::{Song, Track, array};
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
@@ -24,14 +25,14 @@ pub(crate) mod compact;
 mod cue;
 mod devices;
 mod folds;
-pub(crate) use folds::fold_button;
+pub(crate) use folds::fold_button_response;
 pub(crate) mod group_link;
 mod levels;
 mod midi_input;
 mod midi_routes;
 mod numeric;
 mod sections;
-pub(crate) use numeric::{parse_gain, parse_parameter_quantity, select_all};
+pub(crate) use numeric::{parse_gain, parse_pan, parse_parameter_quantity, select_all};
 mod stereo_map;
 mod track_faders;
 
@@ -815,7 +816,9 @@ fn strip(
                     )
                 });
                 crate::midi_monitor::marks::mute(ui, &mute, track.id, false);
-                if project_focus(ui, mute).clicked() {
+                let mute = project_focus(ui, mute);
+                target_menu(&mute, ControllerTarget::Mute(track.id));
+                if mute.clicked() {
                     input.commands.push(Command::SetMute {
                         track: track.id,
                         value: !track.mute,
@@ -833,7 +836,9 @@ fn strip(
                     )
                 });
                 crate::midi_monitor::marks::mute(ui, &solo, track.id, true);
-                if project_focus(ui, solo).clicked() {
+                let solo = project_focus(ui, solo);
+                target_menu(&solo, ControllerTarget::Solo(track.id));
+                if solo.clicked() {
                     input.commands.push(Command::SetSolo {
                         track: track.id,
                         value: !track.solo,
@@ -1384,7 +1389,7 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
 
     let stamp = session.stamp();
     let key = ui.label(secondary("Pan")).id.with("master-pan-drag");
-    let previous = ui.data_mut(|data| {
+    let mut previous = ui.data_mut(|data| {
         let drag = data.get_temp::<MasterPanDrag>(key);
         data.remove::<MasterPanDrag>(key);
         drag.filter(|drag| drag.stamp == stamp)
@@ -1413,6 +1418,18 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
     let reset = !opening && numeric::double_click_reset(ui, &rail, stamp);
     let rail_click = numeric::rail_clicked(ui, &rail);
     let pending_press = rail.is_pointer_button_down_on() && !rail.dragged();
+    if track_faders::pressed(ui, &rail) {
+        previous = Some(MasterPanDrag {
+            stamp,
+            from: pan,
+            pan,
+        });
+    }
+    if let Some(drag) = previous.filter(|drag| drag.pan == drag.from)
+        && track_faders::resting(ui, &rail)
+    {
+        value = drag.from;
+    }
     let response = project_focus(ui, rail.union(field));
     if ui.input(|input| {
         !input.focused
@@ -1425,13 +1442,17 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
     if reset {
         return (pan != 0.0).then_some(0.0);
     }
-    if opening || rail_click || pending_press {
+    if opening || (rail_click || pending_press) && previous.is_none() {
         return None;
     }
-    if let Some((pan, released)) = pointer_touch(ui, &response, value, pan) {
-        crate::record::parameters::touch(ui.ctx(), stamp, Command::SetMasterPan { pan }, released);
+    let held = response.dragged() || pending_press;
+    let released = response.drag_stopped() || rail_click;
+    if previous.is_some() && (held || released) {
+        let command = Command::SetMasterPan { pan: value };
+        crate::record::parameters::touch(ui.ctx(), stamp, command, released);
     }
-    if response.dragged() {
+    let automated = || track_faders::automated(session, None, AutomationLaneKey(1, -1, -1));
+    if held {
         let drag = previous.or_else(|| {
             response.drag_started().then_some(MasterPanDrag {
                 stamp,
@@ -1441,16 +1462,15 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
         })?;
         ui.data_mut(|data| {
             data.insert_temp(key, MasterPanDrag { pan: value, ..drag });
-            data.insert_temp(Id::new(MASTER_PAN_PREVIEW), (stamp, value as f32));
+            if response.dragged() || automated() {
+                data.insert_temp(Id::new(MASTER_PAN_PREVIEW), (stamp, value as f32));
+            }
         });
         return None;
     }
-    if response.drag_stopped() {
+    if released {
         return previous
-            .filter(|drag| {
-                drag.from != value
-                    || track_faders::automated(session, None, AutomationLaneKey(1, -1, -1))
-            })
+            .filter(|drag| drag.from != value || automated())
             .filter(|_| ui.input(|input| input.pointer.primary_released()))
             .map(|_| value);
     }
@@ -2713,7 +2733,8 @@ mod tests {
         assert_eq!(control(&menu, "Morph").1.description(), Some("Automated"));
         dock.frame(vec![click(&menu, "Show automation")]);
         let frame = dock.frame(vec![]);
-        control(&frame, "Twin automation · lo.morph");
+        // TwinParams.cpp:267 pluginParamName.
+        control(&frame, "Twin automation · Lower · Morph");
         assert_eq!(dock.session().stamp(), stamp);
 
         let pan = control(&frame, "Twin pan, left to right value").0;
@@ -2722,7 +2743,7 @@ mod tests {
         control(&frame, "Twin automation · Pan");
         let morph = control(&frame, "Morph").0;
         dock.frame(vec![action(morph, Action::Focus, None)]);
-        control(&dock.frame(vec![]), "Twin automation · lo.morph");
+        control(&dock.frame(vec![]), "Twin automation · Lower · Morph");
         assert_eq!(dock.session().stamp(), stamp);
 
         let frame = dock.frame(vec![]);

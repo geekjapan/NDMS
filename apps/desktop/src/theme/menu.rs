@@ -206,12 +206,28 @@ pub(crate) fn clipboard(
 pub(crate) fn delete(ui: &mut Ui, object: Object, label: &str, enabled: bool) -> bool {
     ui.separator();
     let key = object.key(ui.ctx(), Shortcut::EditDelete);
-    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, &key)
+    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, &key).clicked()
 }
 
 /// A command with its icon. Give a `key` only where pressing it performs the same command.
 pub(crate) fn item(ui: &mut Ui, icon: Glyph, label: &str, enabled: bool, key: &str) -> bool {
-    row(ui, icon, label, None, enabled, key)
+    row(ui, icon, label, None, enabled, key).clicked()
+}
+
+/// A command that is off while `blocked` holds the reason, which shows under the pointer.
+pub(crate) fn item_unless(
+    ui: &mut Ui,
+    icon: Glyph,
+    label: &str,
+    blocked: Option<&str>,
+    key: &str,
+) -> bool {
+    let row = row(ui, icon, label, None, blocked.is_none(), key);
+    let clicked = row.clicked();
+    if let Some(reason) = blocked {
+        row.on_disabled_hover_text(reason);
+    }
+    clicked
 }
 
 pub(crate) fn submenu<R>(
@@ -243,7 +259,7 @@ fn row(
     ink: Option<Color32>,
     enabled: bool,
     key: &str,
-) -> bool {
+) -> egui::Response {
     let mut text = RichText::new(label);
     if let Some(ink) = ink {
         text = text.color(ink);
@@ -268,5 +284,5 @@ fn row(
     if row.clicked() {
         ui.close();
     }
-    row.clicked()
+    row
 }

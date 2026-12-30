@@ -126,6 +126,34 @@ fn library_presets_edit_real_devices_and_undo_tag_and_sound() {
     assert_eq!(patch[1], 0.55);
 }
 
+/// PresetService.cs:191-200 loads the notes and motion of a sequence with its controls.
+#[test]
+fn a_twin_sequence_preset_brings_its_notes_and_motion() {
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("library,instruments").unwrap()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    owner(&mut server, &mut session, |client| {
+        let initial = client.tool("get_overview", json!({}), None);
+        let created = client.tool(
+            "apply_factory_preset",
+            json!({"id":"twin/Morph Sequence","targetTrackId":0}),
+            Some(recent(&initial)),
+        );
+        assert_eq!(result(&created), "");
+        let track =
+            result(&client.tool("get_overview", json!({}), None))["tracks"][0]["id"].clone();
+        let pattern = result(&client.tool("get_twin_pattern", json!({"trackId":track}), None));
+        assert_eq!(pattern["sequencerOn"], true, "{pattern}");
+        assert_eq!(pattern["length"], 8, "{pattern}");
+        assert_eq!(pattern["rows"][2], "G3:100:70%", "{pattern}");
+        assert_eq!(
+            pattern["motionLanes"].as_array().unwrap().len(),
+            1,
+            "{pattern}"
+        );
+    });
+}
+
 #[test]
 fn library_presets_use_only_published_references_and_owner_approved_writes() {
     let mut session = ProjectSession::new(ProjectDocument::new());
@@ -331,10 +359,10 @@ fn f2254_plugin_presets_apply_only_under_the_current_matching_approval() {
 
     server.set_plugin_catalog(current, approved(EFFECT, SYNTH), full);
     owner(&mut server, &mut session, |client| {
-        assert_ne!(
-            result(&apply(client, &paths[0], json!(0), &json!(stamp))),
-            ""
-        );
+        for nowhere in [json!(null), json!(9999)] {
+            let refused = apply(client, &paths[0], nowhere, &json!(stamp));
+            assert_ne!(refused["result"]["content"][0]["text"], "\"\"", "{refused}");
+        }
         let applied = apply(client, &paths[0], json!(target), &json!(stamp));
         assert_eq!(result(&applied), "");
         let stale = apply(client, &paths[1], json!(0), &json!(stamp));
@@ -374,4 +402,219 @@ fn f2254_plugin_presets_apply_only_under_the_current_matching_approval() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &after);
     check(&session);
+
+    let expected = json!(session.stamp());
+    owner(&mut server, &mut session, |client| {
+        let first = apply(client, &paths[0], json!(0), &expected);
+        assert_eq!(result(&first), "");
+        let second = apply(client, &paths[0], json!(0), recent(&first));
+        assert_eq!(result(&second), "");
+    });
+    let master = session.document().manifest()["master"]["devices"].clone();
+    let master = master.as_array().unwrap();
+    assert_eq!(master.len(), 2);
+    for device in master {
+        assert_eq!(device["pluginName"], "Fixture FX");
+        assert_eq!(device["preset"]["name"], "Quiet effect");
+        let reference = device["state"].as_str().unwrap();
+        let saved = read_hosted_plugin_state(session.document(), EFFECT, reference).unwrap();
+        assert_eq!(saved.as_bytes(), state.as_ref());
+    }
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
+
+// The ten sounds and their order follow FactoryPresetCatalog.cs:1063-1080.
+#[test]
+fn factory_mosaic_sounds_are_listed_and_applied_with_their_samples() {
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("library").unwrap()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    // An unoptimized build takes seconds to render the samples of one sound.
+    let slow = Duration::from_secs(60);
+    owner_within(3 * slow, &mut server, &mut session, true, |client| {
+        let listing = result(&client.tool("list_factory_presets", json!({}), None));
+        let presets = listing.as_array().unwrap();
+        let first = presets
+            .iter()
+            .position(|preset| preset["builtinKind"] == 17 && preset["isInstrument"] == true)
+            .unwrap();
+        let rows: Vec<_> = presets[first..first + 11]
+            .iter()
+            .map(|preset| {
+                assert_eq!(preset["builtinKind"], 17);
+                (
+                    preset["id"].as_str().unwrap(),
+                    preset["category"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("mosaic/Init", ""),
+                ("mosaic/Felt Piano", "Keys"),
+                ("mosaic/Felt Piano Soft", "Keys"),
+                ("mosaic/Felt Piano Bright", "Keys"),
+                ("mosaic/Music Box", "Keys"),
+                ("mosaic/Glass Mallets", "Mallets & Plucks"),
+                ("mosaic/Nylon Guitar", "Mallets & Plucks"),
+                ("mosaic/Brass Pluck", "Mallets & Plucks"),
+                ("mosaic/Brass Lead", "Mallets & Plucks"),
+                ("mosaic/Warm Pad", "Pads"),
+                ("mosaic/Warm Pad Filtered", "Pads"),
+            ]
+        );
+        assert!(presets.iter().enumerate().all(|(index, preset)| {
+            preset["id"].as_str().unwrap().starts_with("mosaic/")
+                == (first..first + 11).contains(&index)
+        }));
+        let initial = client.tool("get_overview", json!({}), None);
+        let created = client.tool_within(
+            slow,
+            "apply_factory_preset",
+            json!({"id":"mosaic/Nylon Guitar"}),
+            Some(recent(&initial)),
+        );
+        assert_eq!(result(&created), "");
+        let overview = client.tool("get_overview", json!({}), None);
+        let track = result(&overview)["tracks"][0]["id"].clone();
+        assert_eq!(result(&overview)["tracks"][0]["instrumentKind"], 17);
+        let args = json!({"trackId":track,"deviceIndex":-1});
+        assert_eq!(
+            result(&client.tool("read_preset_state", args.clone(), None)),
+            json!({"id":"","name":"","modified":false})
+        );
+        let applied = client.tool_within(
+            slow,
+            "apply_factory_preset_in_place",
+            json!({"id":"mosaic/Warm Pad","trackId":track,"deviceIndex":-1}),
+            Some(recent(&overview)),
+        );
+        assert_eq!(result(&applied), "");
+        assert_eq!(
+            result(&client.tool("read_preset_state", args.clone(), None)),
+            json!({"id":"mosaic/Warm Pad","name":"Warm Pad","modified":false})
+        );
+        // One undo step takes back the program, the controls and the name.
+        let undone = client.tool("undo", json!({}), Some(recent(&applied)));
+        assert_eq!(
+            result(&client.tool("read_preset_state", args, None))["id"],
+            ""
+        );
+        let redone = client.tool("redo", json!({}), Some(recent(&undone)));
+        assert_eq!(result(&redone), true);
+        let synth = client.tool(
+            "apply_factory_preset",
+            json!({"id":"synth/Warm Pad"}),
+            Some(recent(&redone)),
+        );
+        let overview = client.tool("get_overview", json!({}), None);
+        let synth_track = result(&overview)["tracks"][1]["id"].clone();
+        let rejected = client.tool_within(
+            slow,
+            "apply_factory_preset_in_place",
+            json!({"id":"mosaic/Warm Pad","trackId":synth_track,"deviceIndex":-1}),
+            Some(recent(&synth)),
+        );
+        assert_eq!(
+            result(&rejected),
+            "Preset needs a matching built-in device."
+        );
+        assert_eq!(recent(&rejected), recent(&synth));
+    });
+    let document = session.document();
+    let instrument = &document.manifest()["tracks"][0]["instrument"];
+    let state = read_state(document, instrument["state"].as_str().unwrap());
+    let program = ndms_instruments::mosaic_program_text(Some(&state)).unwrap();
+    assert!(program.contains(" ls=57600 "), "{program}");
+    assert!(instrument["mosaicSamples"].as_array().unwrap().len() >= 5);
+}
+
+#[test]
+fn factory_presets_and_their_state_reach_the_master_effects() {
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("library,devices").unwrap()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    owner(&mut server, &mut session, |client| {
+        let listing = result(&client.tool("list_factory_presets", json!({}), None));
+        let effects: Vec<_> = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| {
+                p["builtinKind"] == 4 && p["isInstrument"] == false && p["isMidiEffect"] == false
+            })
+            .take(2)
+            .collect();
+        let initial = client.tool("get_overview", json!({}), None);
+        let master = result(&initial)["masterTrackId"].clone();
+        let untargeted = client.tool(
+            "apply_factory_preset",
+            json!({"id":effects[0]["id"]}),
+            Some(recent(&initial)),
+        );
+        assert_eq!(result(&untargeted), "Select a track first.");
+        let added = client.tool(
+            "apply_factory_preset",
+            json!({"id":effects[0]["id"],"targetTrackId":master}),
+            Some(recent(&untargeted)),
+        );
+        assert_eq!(result(&added), "");
+        let args = json!({"trackId":master,"deviceIndex":0});
+        assert_eq!(
+            result(&client.tool("read_preset_state", args.clone(), None)),
+            json!({"id":"","name":"","modified":false})
+        );
+        let applied = client.tool(
+            "apply_factory_preset_in_place",
+            json!({"id":effects[1]["id"],"trackId":master,"deviceIndex":0}),
+            Some(recent(&added)),
+        );
+        assert_eq!(result(&applied), "");
+        assert_eq!(
+            result(&client.tool("read_preset_state", args.clone(), None)),
+            json!({"id":effects[1]["id"],"name":effects[1]["displayName"],"modified":false})
+        );
+        let edited = client.tool(
+            "set_device_params",
+            json!({"device":{"track":master,"chain":"audio","index":0},
+            "raw":[{"index":0,"value":0.123}]}),
+            Some(recent(&applied)),
+        );
+        assert_eq!(edited["result"]["isError"], false, "{edited}");
+        assert_eq!(
+            result(&client.tool("read_preset_state", args, None))["modified"],
+            true
+        );
+        for (id, index) in [(&effects[1]["id"], 1), (&json!("eq/Unknown"), 0)] {
+            let rejected = client.tool(
+                "apply_factory_preset_in_place",
+                json!({"id":id,"trackId":master,"deviceIndex":index}),
+                Some(recent(&edited)),
+            );
+            assert_ne!(result(&rejected), "");
+        }
+        let midi = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["isMidiEffect"] == true)
+            .unwrap();
+        let rejected = client.tool(
+            "apply_factory_preset",
+            json!({"id":midi["id"],"targetTrackId":master}),
+            Some(recent(&edited)),
+        );
+        assert_ne!(result(&rejected), "");
+        assert_eq!(recent(&rejected), recent(&edited));
+    });
+    let devices = &session.document().manifest()["master"]["devices"];
+    assert_eq!(devices.as_array().unwrap().len(), 1);
+    assert_eq!(devices[0]["builtinKind"], 4);
+}
+
+fn read_state(document: &ProjectDocument, reference: &str) -> Vec<u8> {
+    std::fs::read(document.resolve_bundle_file(reference).unwrap()).unwrap()
 }
