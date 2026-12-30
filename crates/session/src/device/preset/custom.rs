@@ -236,7 +236,6 @@ impl CustomPreset {
         saved: &SavedState,
         source: Option<&str>,
     ) -> Result<CustomAssets, SessionError> {
-        let mut total = 0usize;
         let mut files = BTreeMap::new();
         for fingerprint in samples(saved) {
             let name = fingerprint.to_string();
@@ -247,16 +246,9 @@ impl CustomPreset {
             else {
                 continue;
             };
-            let Some(size) = sample_bytes(wav, MAX_SAMPLE_PCM_BYTES, MAX_SAMPLE_SECONDS) else {
-                continue;
-            };
-            total = total.saturating_add(size);
-            if total > MAX_SAMPLE_PCM_BYTES {
-                return Err(SessionError::InvalidEdit(
-                    "custom samples exceed 128 MiB per instrument",
-                ));
+            if sample_bytes(wav, MAX_SAMPLE_PCM_BYTES, MAX_SAMPLE_SECONDS).is_some() {
+                files.insert(name, wav.clone());
             }
-            files.insert(name, wav.clone());
         }
         Ok(CustomAssets {
             sources: source

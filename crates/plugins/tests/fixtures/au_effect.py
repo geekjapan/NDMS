@@ -21,7 +21,28 @@ while header := sys.stdin.buffer.read(8):
     op = request["op"]
     args = request.get("args")
     reply = {"result": "done"}
-    if op in ("scan_binary", "probe_binary", "open_binary"):
+    if op == "list_registered":
+        listed = json.loads((root / "registry.json").read_text())
+        reply = {"result": "registered", "data": listed[args["skip"]:][:256]}
+    elif op in ("probe_registered", "open_registered"):
+        with open(root / "opened", "a") as log:
+            log.write(op + "\n")
+        listed = json.loads((root / "registry.json").read_text())
+        unit = args["unit"]
+        found = [entry["descriptor"] for entry in listed
+                 if entry["descriptor"]["id"] == unit["id"]
+                 and entry["descriptor"]["version"] == unit["version"]
+                 and (entry["source"] == "extension") == unit["extension"]]
+        if found:
+            found[0]["sidechain"] = "stereo"
+            reply = {"result": "info", "data": {
+                "descriptor": found[0], "instrument": False,
+                "sample_rate": args.get("sample_rate", 48000), "latency_frames": 0,
+                "parameter_timing": "block_start", "parameters": [],
+            }}
+        else:
+            reply = {"result": "rejected", "data": "no longer listed"}
+    elif op in ("scan_binary", "probe_binary", "open_binary"):
         bundle = Path(args["path"])
         assert bundle.parent != root and bundle.name == "Gain.component"
         assert (bundle / "fixture").read_text() == identity
@@ -61,7 +82,10 @@ while header := sys.stdin.buffer.read(8):
         for event in args["events"]:
             assert event["id"] == 7 and event["frame_offset"] == 0
             gain = event["value"]
-        reply = {"result": "audio", "data": [[x * gain, y * gain] for x, y in args["input"]]}
+        key = args.get("sidechain") or [[0, 0]] * 64
+        reply = {"result": "audio", "data": [
+            [x * gain + left, y * gain + right]
+            for (x, y), (left, right) in zip(args["input"], key)]}
     elif op in ("open_editor", "editor_status"):
         if op == "open_editor":
             editor = {"worker_pid": os.getpid(), "window_number": 42}
@@ -73,5 +97,5 @@ while header := sys.stdin.buffer.read(8):
     payload = json.dumps(reply).encode()
     sys.stdout.buffer.write(struct.pack("<4sI", magic, len(payload)) + payload)
     sys.stdout.buffer.flush()
-    if op in ("scan_binary", "probe_binary", "close"):
+    if op in ("scan_binary", "probe_binary", "list_registered", "probe_registered", "close"):
         break

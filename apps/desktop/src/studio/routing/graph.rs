@@ -115,6 +115,10 @@ fn track_summary(strip: &Strip<'_>, language: Language) -> String {
 }
 
 impl Editor {
+    pub(in crate::studio) fn shows_track_headers(&self) -> bool {
+        self.view == View::Track && !self.detached
+    }
+
     pub(super) fn toggle(&mut self, view: View) {
         self.view = if self.view == view {
             View::Routes
@@ -165,7 +169,6 @@ impl Editor {
         self.front = Some(node);
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "linux"))]
     pub(in crate::studio) fn layout_changed(&self) -> bool {
         self.layout.as_ref().is_some_and(|layout| layout.changed)
     }

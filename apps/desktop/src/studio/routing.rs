@@ -94,9 +94,7 @@ pub(super) fn show(
                     .headers
                     .as_mut()
                     .filter(|_| !editor.detached)
-                    .and_then(|headers| {
-                        headers.show(ui, session, cards.activity.map_or(&[], |a| a.peaks), input)
-                    });
+                    .and_then(|headers| headers.show(ui, session, input));
                 let master = selected_track == Some(TrackId::MASTER);
                 if let Some(track) = selected
                     .map(|strip| strip.id)

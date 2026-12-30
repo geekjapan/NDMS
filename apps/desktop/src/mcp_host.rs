@@ -115,6 +115,9 @@ pub(super) struct Grants {
 }
 
 impl Grants {
+    pub(crate) fn shares_session(&self) -> bool {
+        self.session
+    }
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn allow_script_export_for_test(&mut self) {
         self.allow_export = true;
@@ -450,6 +453,9 @@ fn export_draft(spec: &ExportRequest, rate: Option<u32>) -> ExportDraft {
 
 impl Desktop {
     pub(super) fn stop_mcp(&mut self) {
+        if self.mcp.server.is_some() {
+            crate::daily_log::info("MCP server stopped");
+        }
         {
             self.scripts.clear_host_tools();
             self.scripts.clear_mcp_publication();

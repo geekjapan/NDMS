@@ -4,15 +4,18 @@
 
 use crate::format::{Image, Kind, MAX_PARAMETERS, MAX_SAMPLES, Role};
 use crate::intrinsics::{self, SampleView};
-use crate::midi::{Midi, Timing};
+use crate::midi::{Midi, PassedNotes, Timing};
 use crate::verify::{self, MAX_BLOCK_COST, MAX_COST_PER_ENTRY};
 use crate::vm::{self, Machine, Signal, VoiceMemory};
-use crate::{Error, Frame, MAX_SAMPLE_PCM_BYTES, MAX_SAMPLE_SECONDS, Program, SavedState};
+use crate::{Error, Frame, MAX_SAMPLE_SECONDS, Program, SavedState};
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use std::sync::Arc;
 
-pub(crate) const MAX_EVENTS_PER_BLOCK: usize = 512;
+pub(crate) const MAX_EVENTS_PER_BLOCK: usize = 2048;
+/// Notes that one block of a MIDI effect may send (CustomMidiEffect.h:107).
+pub const MAX_MIDI_NOTES_PER_BLOCK: usize = 1024;
 const MAX_BORROWED_SAMPLE_BYTES: usize = 16 << 20;
+const MAX_BORROWED_SAMPLE_SECONDS: usize = 30;
 const MAX_BPM: f64 = 1000.0;
 const CALL_BUDGET: usize = 2 * MAX_COST_PER_ENTRY;
 
@@ -108,7 +111,6 @@ struct Voice {
     note: Option<Note>,
     memory: VoiceMemory,
     quiet: usize,
-    released: usize,
 }
 
 struct Instrument {
@@ -133,7 +135,6 @@ impl Instrument {
                     note: None,
                     memory: VoiceMemory::new(image),
                     quiet: 0,
-                    released: 0,
                 })
                 .collect(),
             age: 0,
@@ -207,7 +208,6 @@ impl Instrument {
                 voice.memory.reset(image);
                 voice.note = Some(note);
                 voice.quiet = 0;
-                voice.released = 0;
                 if let Some(entry) = image.entry(Role::VoiceOn) {
                     signal.event = note.fields();
                     let mut budget = CALL_BUDGET;
@@ -398,6 +398,8 @@ impl Instance {
         self.program.latency_frames()
     }
 
+    /// The release that a host plans for. A voice rings on until it falls silent, so a live
+    /// host also waits while [`Self::active_voices`] is not zero.
     pub fn tail_frames(&self) -> u64 {
         match self.kind() {
             Kind::Instrument => (self.rate * 10.0).ceil() as u64,
@@ -581,23 +583,16 @@ impl Instance {
             self.wanted_samples[slot] = fingerprint;
             return Ok(());
         }
-        let (max_seconds, max_bytes) = if shared {
-            (MAX_SAMPLE_SECONDS, MAX_SAMPLE_PCM_BYTES)
+        let max_seconds = if shared {
+            MAX_SAMPLE_SECONDS
         } else {
-            (30, MAX_BORROWED_SAMPLE_BYTES)
+            MAX_BORROWED_SAMPLE_SECONDS
         };
         let frames = pcm.len() / channels;
         if frames > rate as usize * max_seconds {
             return Err(Error::Limit("sample duration"));
         }
-        let used: usize = self
-            .samples
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index != slot)
-            .filter_map(|(_, sample)| sample.as_ref().map(|sample| sample.data.len()))
-            .sum();
-        if pcm.len() > (max_bytes / size_of::<f32>()).saturating_sub(used) {
+        if !shared && size_of_val(pcm) > MAX_BORROWED_SAMPLE_BYTES {
             return Err(Error::Limit("sample byte limit"));
         }
         if pcm.iter().any(|sample| !sample.is_finite()) {
@@ -837,7 +832,6 @@ impl Instance {
             &mut budget,
         )?;
         let quiet_frames = (self.rate / 20.0).max(1.0) as usize;
-        let release_frames = (self.rate * 10.0).ceil() as usize;
         let mut events = instrument_events(events).peekable();
         let mut index = 0;
         while index < frames {
@@ -884,8 +878,7 @@ impl Instance {
                     if note.release {
                         let quiet = samples[0].abs().max(samples[1].abs()) < 1e-5;
                         voice.quiet = if quiet { voice.quiet + 1 } else { 0 };
-                        voice.released += 1;
-                        if voice.quiet >= quiet_frames || voice.released >= release_frames {
+                        if voice.quiet >= quiet_frames {
                             voice.note = None;
                             break;
                         }
@@ -920,6 +913,19 @@ impl Instance {
         input: &[MidiEvent],
         context: ProcessContext,
         track_panic: bool,
+        emit: impl FnMut(MidiEvent),
+    ) -> Result<(), Error> {
+        let limits = (MAX_MIDI_NOTES_PER_BLOCK, track_panic);
+        self.process_midi_limited(frames, input, context, limits, emit)
+    }
+
+    /// Send at most `note_limit` notes. A note over it is dropped alone.
+    pub fn process_midi_limited(
+        &mut self,
+        frames: usize,
+        input: &[MidiEvent],
+        context: ProcessContext,
+        (note_limit, track_panic): (usize, bool),
         mut emit: impl FnMut(MidiEvent),
     ) -> Result<(), Error> {
         if let Err(error) = self.check(Kind::Midi, frames, context) {
@@ -950,6 +956,7 @@ impl Instance {
                 globals: context.globals(self.rate, frames),
                 step: context.beat_step(self.rate),
                 start: context.start_frame,
+                note_limit,
                 track_panic,
             },
             input,
@@ -960,6 +967,20 @@ impl Instance {
             self.fault = true;
         }
         result
+    }
+
+    /// Take the place of a playing MIDI effect. Only the notes that it left sounding end.
+    pub fn end_midi_notes_of(&mut self, old: &mut Self) {
+        if let (Some(midi), Some(old)) = (&mut self.midi, &mut old.midi) {
+            midi.end_first(old.sounding());
+        }
+    }
+
+    /// Start where notes passed without a program. Only those that still sound end.
+    pub fn end_passed_midi_notes(&mut self, passed: &mut PassedNotes) {
+        if let Some(midi) = &mut self.midi {
+            midi.end_first(passed.notes());
+        }
     }
 
     pub fn stop_midi(&mut self, emit: impl FnMut(MidiEvent)) -> Result<(), Error> {

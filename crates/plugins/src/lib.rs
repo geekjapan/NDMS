@@ -23,7 +23,14 @@ pub use approval::WorkerExecutable;
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
-pub use approval::{ApprovedBinary, StagedBinary};
+mod authority;
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+pub use authority::{ApprovedBinary, StagedBinary};
+mod registered;
+pub use registered::{RegisteredUnit, UnitKey, UnitSource};
 
 #[cfg(any(
     unix,
@@ -45,7 +52,8 @@ mod playback;
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub use client::{
-    OpenCancellation, PluginHost, probe, probe_binary, scan, scan_binary, scan_binary_cancellable,
+    OpenCancellation, PluginHost, probe, probe_binary, registered_units, scan, scan_binary,
+    scan_binary_cancellable,
 };
 #[cfg(unix)]
 pub use playback::{AudioUnitTarget, AudioUnitWorkgroups};
@@ -54,7 +62,7 @@ pub use playback::{AudioUnitTarget, AudioUnitWorkgroups};
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub use playback::{
-    PlaybackConfig, PluginCommand, PluginControl, PluginEffect, PluginEvent,
+    ParameterTouches, PlaybackConfig, PluginCommand, PluginControl, PluginEffect, PluginEvent,
     prepare_playback_for_callback, start_binary_playback_for_callback, start_playback,
     start_playback_for_callback,
 };

@@ -2,6 +2,7 @@
 // Piano-roll selection and follow behavior adapt Nota PianoRollView.cs and PianoRollView.Follow.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+pub(crate) mod adsr_panel;
 pub(crate) mod articulation;
 pub(crate) mod audio_tools;
 pub(crate) use audio_tools::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
@@ -65,6 +66,8 @@ const MIN_PITCH_ROW: f32 = 6.0;
 const MAX_PITCH_ROW: f32 = 36.0;
 const MIN_FULL_LABEL_ROW: f32 = 10.0;
 const TIME_HEADER: f32 = 18.0;
+/// The height of the note rows that the lanes leave free.
+const NOTES_ROOM: f32 = 64.0;
 /// A waveform starts below its ruler and the strip of its warp markers
 /// (AudioClipEditorView.cs:798).
 const WAVE_TOP: f32 = TIME_HEADER + 22.0;
@@ -110,6 +113,22 @@ pub(crate) struct DetachedDevices<'a> {
     pub(crate) shown: &'a mut bool,
     pub(crate) label: &'a str,
     pub(crate) can_toggle: bool,
+}
+
+#[cfg(test)]
+impl Editor {
+    /// Shows the rows from this key down.
+    pub(crate) fn scroll_to_key(&mut self, high: u8) {
+        self.high = high;
+        self.pitch_fraction = 0.0;
+    }
+
+    /// With the lanes folded, for a test that needs their room for its notes.
+    fn folded() -> Self {
+        let mut editor = Self::default();
+        editor.controller_lanes.collapsed = true;
+        editor
+    }
 }
 
 #[derive(Default)]
@@ -324,16 +343,19 @@ impl Editor {
             return self
                 .pattern
                 .preview(stamp)
-                .map(|(edit, commands)| (edit.wrapping_mul(3).wrapping_add(2), commands));
+                .map(|(edit, commands)| (edit.wrapping_mul(4).wrapping_add(2), commands));
+        }
+        if let Some((edit, commands)) = self.pitch_expression.lilt.preview(stamp) {
+            return Some((edit.wrapping_mul(4).wrapping_add(3), commands));
         }
         self.multi_clip.preview(stamp).map_or_else(
             || {
                 self.tools
                     .generate
                     .audition(stamp)
-                    .map(|(edit, commands)| (edit.wrapping_mul(3), commands))
+                    .map(|(edit, commands)| (edit.wrapping_mul(4), commands))
             },
-            |(edit, commands)| Some((edit.wrapping_mul(3).wrapping_add(1), commands)),
+            |(edit, commands)| Some((edit.wrapping_mul(4).wrapping_add(1), commands)),
         )
     }
 
@@ -1071,19 +1093,20 @@ impl Editor {
                     page = Page::Clip;
                 }
                 self.switch_page(page);
+                let mut lanes_shown = !self.controller_lanes.collapsed;
                 if midi
                     && self.page == Page::Clip
                     && ui
-                        .toggle_value(&mut self.controller_lanes.roll_open, "Lanes")
+                        .toggle_value(&mut lanes_shown, "Lanes")
                         .on_hover_text(crate::settings::loc("Show or hide the controller lanes"))
                         .changed()
                 {
+                    self.controller_lanes.collapsed = !lanes_shown;
                     self.lanes.cancel_gestures();
                 }
                 if midi
-                    && !session_slot
                     && self.page == Page::Clip
-                    && self.controller_lanes.roll_open
+                    && lanes_shown
                     && ui
                         .toggle_value(&mut self.lanes.roll_expression, "MPE")
                         .on_hover_text(crate::settings::loc(
@@ -1206,16 +1229,19 @@ impl Editor {
                         line_step: 0.25,
                         shape: Default::default(),
                         single_click_adds_point: true,
+                        source_start: 0.0,
                     };
+                    let mut lanes = self.controller_lanes.for_expression();
                     self.lanes.controllers(
                         ui,
                         target,
-                        &mut self.controller_lanes,
+                        &mut lanes,
                         None,
                         controls,
                         position,
                         &mut commands,
                     );
+                    self.controller_lanes.keep_expression(lanes);
                 }
                 Page::Automation => self.lanes.automation(ui, target, &mut commands),
             }
@@ -1225,11 +1251,13 @@ impl Editor {
         }
         if self.page == Page::Clip && midi && previous_track_mode == self.clip_panel.track_mode {
             let accept = commands.is_empty() && self.drag.is_none() && !self.tools.active();
-            if let Some(edits) =
-                self.pitch_expression
-                    .lilt
-                    .poll(target, &self.selected_notes, accept)
-            {
+            if let Some(edits) = self.pitch_expression.lilt.poll(
+                ui.ctx(),
+                clips.as_ref(),
+                target,
+                &self.selected_notes,
+                accept,
+            ) {
                 commands.extend(edits);
             }
         } else {
@@ -1389,19 +1417,12 @@ impl Editor {
         let mut requested_fold = folded;
         let mut add_note = false;
         let mut duplicate = false;
-        let aligned_lanes = clips.inline_lanes_aligned();
-        let show_mpe = self.controller_lanes.roll_open && self.lanes.roll_expression;
-        let show_lanes = self.controller_lanes.roll_open && (aligned_lanes || show_mpe);
-        let show_velocity =
-            self.controller_lanes.roll_open && !show_mpe && !self.tools.generate.active();
-        if self.controller_lanes.roll_open && !show_lanes {
-            self.lanes.cancel_gestures();
-            ui.label(secondary(crate::settings::loc(
-                "Open MPE & CC to edit this loop’s source controllers.",
-            )));
-        }
+        let show_lanes = !self.controller_lanes.collapsed;
+        let show_mpe = show_lanes && self.lanes.roll_expression;
+        let show_velocity = show_lanes && !show_mpe && !self.tools.generate.active();
         let short = ui.available_width() < 700.0 && ui.available_height() < 350.0;
-        let compact_tools = show_lanes && short;
+        // The velocity lane alone leaves room for the tools.
+        let compact_tools = short && show_lanes && (show_mpe || self.controller_lanes.has_lanes());
         let mut toolbar = |ui: &mut Ui, editor: &mut Self, out: &mut Vec<Command>| {
             if ui.button(crate::settings::loc("Octave −")).clicked() {
                 editor.high = editor.high.saturating_sub(12);
@@ -1610,17 +1631,51 @@ impl Editor {
             0.0
         };
         let available = ui.available_height() - scroll_height;
-        let show_velocity = show_velocity && (!show_lanes || available >= 164.);
-        let height = if show_lanes || show_velocity {
-            // The lanes scroll independently, leaving enough room for the notes in a short dock.
+        let strip = clips.strip_height();
+        let spacing = ui.spacing().item_spacing.y;
+        // The notes keep room for some rows (PianoRollView.ControllerLanes.cs:142-157). In a short
+        // dock the controller lanes take the place of the velocity lane.
+        let room = available - TIME_HEADER - strip - NOTES_ROOM - spacing;
+        let show_velocity = show_velocity
+            && available - strip
+                >= if self.controller_lanes.has_lanes() {
+                    240.0
+                } else {
+                    120.0
+                };
+        let velocity_height = self.lanes.velocity_height(&self.controller_lanes, room);
+        let height = if show_mpe {
             (available * 0.6)
                 .clamp(56.0, 520.0)
                 .min((available - 65.0).max(44.0))
+        } else if show_lanes {
+            let velocity = if show_velocity {
+                lanes::Lanes::velocity_divider_height(&self.controller_lanes)
+                    + velocity_height
+                    + 2.0 * spacing
+            } else {
+                0.0
+            };
+            let line_shapes = self.tools.current(using_secondary) == tools::Tool::Line;
+            // The row that adds a lane always stays in view, with some of the first lane.
+            let least = if self.controller_lanes.has_lanes() {
+                65.0
+            } else {
+                ui.spacing().interact_size.y + spacing
+            };
+            let stack = self
+                .controller_lanes
+                .stack_height(ui, line_shapes)
+                .min((room - velocity).max(least));
+            (available - velocity - stack - spacing).clamp(44.0 + strip, 520.0)
         } else {
-            available.clamp(82.0, 520.0)
+            // The folded grip stands right under the notes (LaneGrip.cs:21, 50-53).
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let handle = lanes::Lanes::velocity_divider_height(&self.controller_lanes);
+            (available - handle).clamp(82.0, 520.0)
         };
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        let strip = clips.strip_height();
+        ui.spacing_mut().item_spacing.y = spacing;
         let response_area = if strip > 0.0 {
             Rect::from_min_max(area.min + vec2(0.0, TIME_HEADER + strip), area.max)
         } else {
@@ -2129,8 +2184,23 @@ impl Editor {
         } else {
             self.audition = None;
         }
+        if show_velocity || self.controller_lanes.collapsed {
+            self.lanes.velocity_divider(
+                ui,
+                grid_id.with("lane-divider"),
+                &mut self.controller_lanes,
+                velocity_height,
+            );
+        }
         if show_velocity {
-            self.velocity_lane(ui, clips, grid, self.tools.current(using_secondary), out);
+            self.velocity_lane(
+                ui,
+                velocity_height,
+                clips,
+                grid,
+                self.tools.current(using_secondary),
+                out,
+            );
         } else if self.velocity.drag.take().is_some() {
             self.multi_clip
                 .set_preview(target.session.stamp(), Vec::new());
@@ -2166,39 +2236,17 @@ impl Editor {
                 target,
                 &mut self.controller_lanes,
                 Some(lanes::controller::TimeView {
-                    first: grid.first + clips.origin - target.clip.start,
+                    first: grid.first + clips.origin - target.clip.start
+                        + clips.first_source_beat(),
                     zoom: grid.zoom,
                     gutter,
                     scroll_height,
+                    source_start: clips.first_source_beat(),
                 }),
                 controls,
                 position,
                 out,
             );
-        } else if aligned_lanes {
-            let handle = ui
-                .put(
-                    Rect::from_center_size(
-                        pos2(area.center().x, area.bottom() - 6.0),
-                        vec2(56.0, 12.0),
-                    ),
-                    egui::Button::new("▴")
-                        .frame(false)
-                        .sense(Sense::click_and_drag()),
-                )
-                .on_hover_text(crate::settings::loc("Expand controller lanes"));
-            handle.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::Button,
-                    true,
-                    crate::settings::loc("Expand controller lanes"),
-                )
-            });
-            if handle.clicked()
-                || handle.dragged_by(egui::PointerButton::Primary) && handle.drag_delta().y < -8.0
-            {
-                self.controller_lanes.roll_open = true;
-            }
         }
 
         if !input_taken
@@ -2962,10 +3010,16 @@ impl Editor {
     fn note_properties(&mut self, ui: &mut Ui, clips: &ClipSet<'_>, out: &mut Vec<Command>) {
         let members = self.selected_roll_notes(clips, self.note);
         let Some(primary) = members.first() else {
+            let mut opened_cc = None;
             ui.add_enabled_ui(!self.dragging_notes() && !self.tools.active(), |ui| {
-                self.pitch_expression
+                opened_cc = self
+                    .pitch_expression
                     .show(ui, clips, &self.selected_notes, out);
             });
+            if let Some(cc) = opened_cc {
+                self.lanes.roll_expression = false;
+                self.controller_lanes.show_controller(cc);
+            }
             return;
         };
         let note = primary.id;
@@ -3048,13 +3102,12 @@ impl Editor {
                         }
                     }
                 }
-                let (value, _, readout) = live_numeric_edit(
+                let (value, readout) = live_numeric_edit(
                     ui,
                     "Velocity",
                     number(&data["velocity"], 1.0),
                     0.0..=1.0,
                     0.01,
-                    false,
                 );
                 if readout.hovered() && !readout.has_focus() {
                     self.wheel_velocity(ui, clips, None, out);
@@ -3095,10 +3148,16 @@ impl Editor {
                 if ui.available_size_before_wrap().x < ui.spacing().combo_width {
                     ui.end_row();
                 }
+                let mut opened_cc = None;
                 ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
-                    self.pitch_expression
+                    opened_cc = self
+                        .pitch_expression
                         .show(ui, clips, &self.selected_notes, out);
                 });
+                if let Some(cc) = opened_cc {
+                    self.lanes.roll_expression = false;
+                    self.controller_lanes.show_controller(cc);
+                }
             })
         });
     }
@@ -3550,6 +3609,7 @@ impl Editor {
             (Section::EnvelopeCleanUp, 6.0),
         ];
         let show_point_sections = self.audio_tools.envelope();
+        let clock_bpm = target.song.tempo.clock_bpm(self.playhead);
         let adsr_length = if retained.is_some() {
             material.shape_length
         } else {
@@ -3589,7 +3649,14 @@ impl Editor {
                         }
                     }
                     Section::Adsr => {
-                        adsr_control(ui, target, adsr_length, out, true, &mut value_preview);
+                        adsr_control(
+                            ui,
+                            target,
+                            (adsr_length, clock_bpm),
+                            out,
+                            true,
+                            &mut value_preview,
+                        );
                     }
                     Section::EnvelopePoints
                     | Section::EnvelopeTransform
@@ -3611,7 +3678,14 @@ impl Editor {
         } else {
             playback(ui, out);
             clip_controls(ui, out, false);
-            inline_adsr = adsr_control(ui, target, adsr_length, out, false, &mut value_preview);
+            inline_adsr = adsr_control(
+                ui,
+                target,
+                (adsr_length, clock_bpm),
+                out,
+                false,
+                &mut value_preview,
+            );
             if let Some((source, wave)) = source.zip(wave) {
                 mapping = warp::controls(
                     ui,
@@ -3752,13 +3826,7 @@ impl Editor {
         let x_at = |frames| axis.x(frames + window.played_start());
         let local_at = |x| clock.beat_at_seconds(begin + played_at(x) / rate) - anchor;
         let beat_at = |x| material.song_beat(local_at(x));
-        let frame = audio_view::AdsrFrame {
-            rect: Rect::from_min_max(
-                pos2(x_at(0.) + 5.0, rect.top() + WAVE_TOP + 5.0),
-                pos2(x_at(played) - 5.0, rect.bottom() - 5.0),
-            ),
-            length: material.shape_length,
-        };
+        let frame = played_frame(rect, [x_at(0.), x_at(played)], material.shape_length);
         let edit = edit_waveform_adsr(
             &response,
             &mut self.adsr_drag,
@@ -3767,13 +3835,9 @@ impl Editor {
             (adsr_handles, value_preview),
             out,
         );
-        let envelope_rect = Rect::from_min_max(
-            pos2(x_at(0.), frame.rect.top()),
-            pos2(x_at(played), frame.rect.bottom()),
-        );
         let edit_frame = audio_tools::Frame {
-            rect: envelope_rect,
-            visible: envelope_rect,
+            rect: frame.rect,
+            visible: frame.rect,
             grid_start: 0.0,
             material,
             grid: EditGrid {
@@ -3955,6 +4019,18 @@ fn paint_audio_ruler(
     }
 }
 
+/// The played part of a wave, from edge to edge and six points inside its height
+/// (AudioClipEditorView.cs:960-964).
+fn played_frame(wave: Rect, [start, end]: [f32; 2], length: f64) -> audio_view::AdsrFrame {
+    audio_view::AdsrFrame {
+        rect: Rect::from_min_max(
+            pos2(start, wave.top() + WAVE_TOP + 6.0),
+            pos2(end, wave.bottom() - 6.0),
+        ),
+        length,
+    }
+}
+
 fn edit_waveform_adsr(
     response: &egui::Response,
     drag: &mut Option<audio_view::AdsrDrag>,
@@ -4037,12 +4113,11 @@ fn audio_trim(
 fn adsr_control(
     ui: &mut Ui,
     target: SelectedClip<'_>,
-    displayed_length: f64,
+    (displayed_length, bpm): (f64, f64),
     out: &mut Vec<Command>,
     in_panel: bool,
     preview: &mut Option<ClipAdsr>,
 ) -> bool {
-    let current = audio_view::read_adsr(target.data);
     let length = target.data["loop"]["duration"]
         .as_f64()
         .unwrap_or(displayed_length);
@@ -4051,95 +4126,9 @@ fn adsr_control(
     } else {
         f64::MAX
     };
-    let body = |ui: &mut Ui| {
-        let stamp = target.session.stamp();
-        let mut adsr = current;
-        let mut draft = current;
-        let field = |ui: &mut Ui, name, value: &mut f64, draft: &mut f64, range| {
-            let (commit, held, _) = live_numeric_edit(ui, name, *value, range, 0.01, true);
-            if let Some(held) = held {
-                *draft = held;
-            }
-            if let Some(commit) = commit {
-                *value = commit;
-            }
-        };
-        ui.push_id((stamp.generation, stamp.revision), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let times = [
-                    (
-                        "Attack (beats)",
-                        &mut adsr.attack,
-                        &mut draft.attack,
-                        (length - current.decay.max(0.0)).max(0.0),
-                    ),
-                    (
-                        "Decay (beats)",
-                        &mut adsr.decay,
-                        &mut draft.decay,
-                        (length - current.attack.max(0.0)).max(0.0),
-                    ),
-                    (
-                        "Release (beats)",
-                        &mut adsr.release,
-                        &mut draft.release,
-                        length,
-                    ),
-                ];
-                for (label, value, draft, limit) in times {
-                    field(ui, label, value, draft, 0.0..=limit);
-                }
-                field(
-                    ui,
-                    "Sustain",
-                    &mut adsr.sustain,
-                    &mut draft.sustain,
-                    0.0..=1.0,
-                );
-            });
-            ui.horizontal_wrapped(|ui| {
-                let curves = [
-                    (
-                        "Attack curve",
-                        &mut adsr.attack_curve,
-                        &mut draft.attack_curve,
-                        adsr.attack,
-                    ),
-                    (
-                        "Decay curve",
-                        &mut adsr.decay_curve,
-                        &mut draft.decay_curve,
-                        adsr.decay,
-                    ),
-                    (
-                        "Release curve",
-                        &mut adsr.release_curve,
-                        &mut draft.release_curve,
-                        adsr.release,
-                    ),
-                ];
-                for (label, value, draft, length) in curves {
-                    ui.add_enabled_ui(length > 0.0, |ui| {
-                        field(ui, label, value, draft, -1.0..=1.0)
-                    });
-                }
-                if ui.button(crate::settings::loc("Reset ADSR")).clicked() {
-                    adsr = ClipAdsr::default();
-                }
-            });
-        });
-        if draft != current {
-            *preview = Some(audio_view::clear_empty_curves(draft));
-        }
-        if adsr != current {
-            out.push(Command::SetAudioClipAdsr {
-                clip: target.id,
-                adsr: audio_view::clear_empty_curves(adsr),
-            });
-        }
-    };
+    let body = |ui: &mut Ui| adsr_panel::show(ui, target, (length, bpm), out, preview);
     if in_panel {
-        side_panel::more(ui, 8.0, body);
+        side_panel::more(ui, 7.0, body);
         true
     } else {
         egui::CollapsingHeader::new(crate::settings::loc("ADSR"))
@@ -4644,7 +4633,7 @@ fn numeric_edit(
     range: std::ops::RangeInclusive<f64>,
     speed: f64,
 ) -> Option<f64> {
-    live_numeric_edit(ui, name, current, range, speed, false).0
+    live_numeric_edit(ui, name, current, range, speed).0
 }
 
 fn live_numeric_edit(
@@ -4653,13 +4642,11 @@ fn live_numeric_edit(
     current: f64,
     range: std::ops::RangeInclusive<f64>,
     speed: f64,
-    track_adsr_gesture: bool,
-) -> (Option<f64>, Option<f64>, egui::Response) {
+) -> (Option<f64>, egui::Response) {
     let draft_id = ui.make_persistent_id(("numeric-edit", name));
-    type Draft = (f64, f64, Option<Pos2>);
-    let draft: Option<Draft> = ui.data(|data| data.get_temp(draft_id));
-    let draft = draft.filter(|(authored, ..)| *authored == current);
-    let mut value = draft.map_or(current, |(_, value, _)| value);
+    let draft: Option<(f64, f64)> = ui.data(|data| data.get_temp(draft_id));
+    let draft = draft.filter(|(authored, _)| *authored == current);
+    let mut value = draft.map_or(current, |(_, value)| value);
     let keyboard_commit =
         ui.input(|input| input.key_pressed(Key::Enter) || input.key_pressed(Key::Tab));
     let label = ui.label(secondary(name));
@@ -4667,7 +4654,7 @@ fn live_numeric_edit(
         .add(
             DragValue::new(&mut value)
                 .speed(speed)
-                .range(range.clone())
+                .range(range)
                 .clamp_existing_to_range(false)
                 .max_decimals(4)
                 .update_while_editing(false),
@@ -4676,44 +4663,15 @@ fn live_numeric_edit(
         .on_hover_text(crate::settings::loc(
             "Drag to adjust, or press Enter to confirm an entered value",
         ));
-    if track_adsr_gesture
-        && (response.dragged() || draft.is_some())
-        && ui.input(|input| !input.focused || input.key_pressed(Key::Escape))
-    {
-        if response.dragged() {
-            ui.ctx().stop_dragging();
-        }
-        ui.data_mut(|data| data.remove::<Draft>(draft_id));
-        return (None, None, response);
-    }
     if response.dragged() {
-        let draft = (current, value, response.interact_pointer_pos());
-        ui.data_mut(|data| data.insert_temp(draft_id, draft));
-        return (None, value.is_finite().then_some(value), response);
+        ui.data_mut(|data| data.insert_temp(draft_id, (current, value)));
+        return (None, response);
     }
-    ui.data_mut(|data| data.remove::<Draft>(draft_id));
-    if track_adsr_gesture
-        && response.drag_stopped_by(egui::PointerButton::Primary)
-        && let Some((_, last_value, Some(last_pos))) = draft
-        && let Some((released_at, modifiers)) = audio_view::primary_release(&response)
-    {
-        let delta = released_at - last_pos;
-        if delta != egui::Vec2::ZERO {
-            let speed = if modifiers.shift_only() {
-                speed / 10.0
-            } else {
-                speed
-            };
-            let final_value = last_value + f64::from(delta.x - delta.y) * speed;
-            value =
-                egui::emath::round_to_decimals(final_value, 4).clamp(*range.start(), *range.end());
-        }
-    }
+    ui.data_mut(|data| data.remove::<(f64, f64)>(draft_id));
     let committed = response.drag_stopped()
         || response.changed() && (!response.lost_focus() || keyboard_commit);
     (
         (committed && value.is_finite() && value != current).then_some(value),
-        None,
         response,
     )
 }
@@ -4892,6 +4850,9 @@ mod tests {
         );
     }
 
+    /// Folded lanes keep a row of 12 points under the notes (LaneGrip.cs:21).
+    pub(super) const EDITOR_SCREEN: egui::Vec2 = vec2(940.0, 372.0);
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Headless frames use the real editor entry point"
@@ -4909,7 +4870,7 @@ mod tests {
         let mut commands = Vec::new();
         let output = ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                 time: Some(f64::from(frame) / 60.0),
                 events,
                 ..Default::default()
@@ -4952,7 +4913,7 @@ mod tests {
             track: track.id,
             clip: Some(0),
         };
-        let mut editor = Editor::default();
+        let mut editor = Editor::folded();
         let capture = |editor: &Editor, selection| {
             editor.remote_articulation_selection(&session, &song, selection)
         };
@@ -5028,7 +4989,7 @@ mod tests {
         let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
         let peer = session.clip_id(track, ClipKind::Midi, 1).unwrap();
         let note = session.note_id(clip, 0).unwrap();
-        let mut editor = Editor::default();
+        let mut editor = Editor::folded();
         let mut frame_number = 0;
         let mut frame = |session: &ProjectSession, events| {
             frame_number += 1;
@@ -5312,7 +5273,7 @@ mod tests {
         };
         let mut editor = Editor {
             page: Page::Pattern,
-            ..Editor::default()
+            ..Editor::folded()
         };
         let first = edit_frame(
             &ctx,
@@ -5593,30 +5554,23 @@ mod tests {
                 .frames
         };
         for (name, value) in [
-            ("Attack (beats)", 0.5),
-            ("Decay (beats)", 0.5),
+            // A bar at 0.5 stands for a quarter of the two beats (ClipAdsrPanel.cs:53-56).
+            ("Attack", 0.5),
+            ("Decay", 0.5),
             ("Sustain", 0.5),
-            ("Release (beats)", 0.5),
+            ("Release", 0.5),
             ("Attack curve", 0.5),
             ("Decay curve", -0.5),
             ("Release curve", 0.5),
         ] {
             let (tree, _) = frame(&session, vec![]);
-            let label = tree
-                .nodes
-                .iter()
-                .find(|(_, node)| {
-                    node.role() == egui::accesskit::Role::Label && node.value() == Some(name)
-                })
-                .unwrap_or_else(|| panic!("missing ADSR control {name}"))
-                .0;
             let target = tree
                 .nodes
                 .iter()
                 .find(|(_, node)| {
-                    node.labelled_by().contains(&label) && node.supports_action(Action::SetValue)
+                    node.label() == Some(name) && node.supports_action(Action::SetValue)
                 })
-                .unwrap()
+                .unwrap_or_else(|| panic!("missing ADSR control {name}"))
                 .0;
             let (_, edits) = frame(
                 &session,
@@ -5918,7 +5872,7 @@ mod tests {
             let mut edits = Vec::new();
             let output = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                     events,
                     time: Some(f64::from(tick) / 60.0),
                     ..Default::default()
@@ -6016,7 +5970,7 @@ mod tests {
             let mut commands = Vec::new();
             let output = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                     time: Some(f64::from(tick) / 60.0),
                     events,
                     ..Default::default()
@@ -6286,14 +6240,14 @@ mod tests {
         let track = song.tracks[0].id;
         let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
         let note = session.note_id(clip, 0).unwrap();
-        let mut editor = Editor::default();
+        let mut editor = Editor::folded();
         let mut frame_number = 0;
         let mut frame = |events| {
             frame_number += 1;
             let mut commands = Vec::new();
             let output = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                     time: Some(f64::from(frame_number) / 60.0),
                     events,
                     ..Default::default()

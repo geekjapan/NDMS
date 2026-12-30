@@ -6,8 +6,8 @@ mod action;
 pub use action::{ActionQueue, ActionSender, DeviceAction};
 mod builtin_actions;
 pub use builtin_actions::{
-    LevelMeasurement, STRATA_LAYER_GAIN, STRATA_LAYER_GAIN_DB, accepts_builtin_action,
-    accepts_live_action, builtin_actions,
+    AutoShiftKey, LevelMeasurement, STRATA_LAYER_GAIN, STRATA_LAYER_GAIN_DB,
+    accepts_builtin_action, accepts_live_action, builtin_actions,
 };
 mod auto_pan;
 pub use auto_pan::orbit_lfo_preview;
@@ -30,7 +30,7 @@ mod observation;
 mod recovery;
 pub use recovery::recover_state;
 mod rhythmic;
-pub use rhythmic::AutoShiftScale;
+pub use rhythmic::{AutoShiftScale, auto_shift_live_key};
 mod spectral;
 pub use spectral::{ShifterReadback, shifter_lfo_preview};
 mod utility;
@@ -363,6 +363,10 @@ pub trait Processor: Send + std::any::Any {
     }
 
     fn utility_gain_match(&self) -> Option<UtilityGain> {
+        None
+    }
+
+    fn commit_auto_shift_learn(&mut self) -> Option<AutoShiftKey> {
         None
     }
 
@@ -961,6 +965,15 @@ impl Effect {
 
     pub fn utility_gain_match(&self) -> Option<UtilityGain> {
         self.processor.as_deref()?.utility_gain_match()
+    }
+
+    pub fn commit_auto_shift_learn(&mut self) -> Option<AutoShiftKey> {
+        let processor = self.processor.as_deref_mut()?;
+        let learned = processor.commit_auto_shift_learn();
+        if let Some(observation) = &mut self.observation {
+            observation.update(processor);
+        }
+        learned
     }
 
     pub fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {

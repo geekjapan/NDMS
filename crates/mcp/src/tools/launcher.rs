@@ -605,7 +605,13 @@ pub(super) fn edit(
             }
         }
     };
-    match session.apply(stamp, std::slice::from_ref(&command)) {
+    let commands = std::slice::from_ref(&command);
+    let applied = match command {
+        // Not an undo step (EngineSession.cpp:183-184).
+        Command::SetSessionLaunchQuant { .. } => session.apply_manual(stamp, commands),
+        _ => session.apply(stamp, commands),
+    };
+    match applied {
         Ok(_) => Ok(result),
         Err(SessionError::InvalidEdit("session slot is empty"))
             if matches!(command, Command::ClearSessionSlot { .. }) =>

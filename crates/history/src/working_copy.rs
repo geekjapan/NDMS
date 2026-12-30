@@ -1,23 +1,44 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 
 use ndms_project::ProjectDocument;
-use rustix::fs::{RenameFlags, renameat_with};
-use rustix::io::Errno;
 
 use crate::recovery::{FileStamp, stamp_directory};
 use crate::versions::{self, checkout_version_pinned};
 use crate::{
-    HistoryError, HistoryIndex, VersionAnnotation, fs as io, previous, read_history, save_version,
+    HistoryError, HistoryIndex, VersionAnnotation, fs as io, interrupted, previous, read_history,
+    save_version,
 };
+
+#[cfg(unix)]
+type DirectoryStamp = (u64, u64, u32);
+#[cfg(windows)]
+type DirectoryStamp = (u64, u32);
+
+#[cfg(unix)]
+fn stamp(directory: &Metadata) -> DirectoryStamp {
+    use std::os::unix::fs::MetadataExt;
+    (directory.dev(), directory.ino(), directory.mode())
+}
+
+/// A FAT disk gives a folder another file index when it moves, so the time at which the folder was
+/// made stands for its identity. Every entry in it keeps an identity of its own.
+#[cfg(windows)]
+fn stamp(directory: &Metadata) -> DirectoryStamp {
+    use std::os::windows::fs::MetadataExt;
+    const ARCHIVE: u32 = 0x20;
+    (
+        directory.creation_time(),
+        directory.file_attributes() & !ARCHIVE,
+    )
+}
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Generation {
-    directory: (u64, u64, u32),
+    directory: DirectoryStamp,
     contents: BTreeMap<PathBuf, FileStamp>,
 }
 
@@ -30,7 +51,7 @@ impl Generation {
         let mut files = BTreeMap::new();
         stamp_directory(root, &mut files, 0)?;
         Ok(Self {
-            directory: (dir.dev(), dir.ino(), dir.mode()),
+            directory: stamp(&dir),
             contents: files
                 .into_iter()
                 .map(|(path, stamp)| {
@@ -54,7 +75,7 @@ pub struct WorkingCopy {
 /// Another project that the owner agreed to replace, as it stood when they were asked.
 pub struct Replacement(WorkingCopy);
 
-fn uid_of(document: &ProjectDocument) -> Option<&str> {
+pub(super) fn uid_of(document: &ProjectDocument) -> Option<&str> {
     document.manifest()["uid"]
         .as_str()
         .filter(|uid| !uid.is_empty())
@@ -87,12 +108,10 @@ impl Replacement {
             return Err(HistoryError::UnsafePath(copy.root.clone()));
         }
         copy.replace_with(|destination, _| {
-            previous::write_record(
+            previous::write_replaced_record(
                 destination.parent().expect("stage holds the bundle"),
-                previous::RetainedKind::Replaced,
                 &copy.root,
                 copy.uid.as_deref(),
-                None,
             )?;
             if record {
                 save_version(document, destination, note)
@@ -183,7 +202,8 @@ impl WorkingCopy {
                 let other_entries = |path: &Path| {
                     !changed
                         || (path != Path::new(".history")
-                            && path != Path::new(".history/versions.json"))
+                            && path != Path::new(".history/versions.json")
+                            && !(cfg!(windows) && path == Path::new(".history/.ndms-lock")))
                 };
                 if updated.directory != self.generation.directory
                     || !self
@@ -278,10 +298,11 @@ impl WorkingCopy {
         let metadata = original
             .metadata()
             .map_err(|error| io::io_at(root, error))?;
-        if metadata.permissions().readonly() {
+        // On Windows this attribute of a folder only marks a customized icon.
+        if cfg!(unix) && metadata.permissions().readonly() {
             return Err(io::io_at(root, Error::from(ErrorKind::PermissionDenied)));
         }
-        Ok((metadata.dev(), metadata.ino()))
+        io::identity(original, root)
     }
 
     /// Remove all reviewed versions from this working copy, retaining a complete backup.
@@ -340,6 +361,8 @@ impl WorkingCopy {
     ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
         let root = &self.root;
         let parent = root.parent().expect("bundle has a parent");
+        // The record of an earlier save must not outlive this one.
+        interrupted::restore_interrupted_save(root)?;
         let base = io::open_directory(parent)?;
         let original = io::lock_directory(root)?;
         self.verify()?;
@@ -356,24 +379,25 @@ impl WorkingCopy {
         io::sync_dir(parent)?;
         #[cfg(test)]
         tests::pause("before", root);
-        self.verify()?;
-        if replacement != Generation::read(&previous)? {
-            return Err(HistoryError::ChangedProject(root.clone()));
-        }
-        io::verify_opened(&base, parent)?;
-        io::verify_opened(&original, root)?;
-        io::verify_opened(&folder, stage.path())?;
-        io::verify_opened(&replacement_lock, &previous)?;
-        renameat_with(
-            &base,
-            root.file_name().unwrap(),
-            &folder,
-            previous::BUNDLE,
-            RenameFlags::EXCHANGE,
-        )
-        .map_err(|error| exchange_error(root, error))?;
-        // After the exchange the staging directory owns the user's old data.
-        let retained = stage.keep();
+        let unchanged = |prepared: &Path| {
+            self.verify()?;
+            if replacement != Generation::read(prepared)? {
+                return Err(HistoryError::ChangedProject(root.clone()));
+            }
+            io::verify_opened(&base, parent)?;
+            io::verify_opened(&original, root)?;
+            io::verify_opened(&folder, prepared.parent().expect("stage holds the bundle"))?;
+            io::verify_opened(&replacement_lock, prepared)
+        };
+        unchanged(&previous)?;
+        let (retained, journal) = if exchange(&base, root, &folder)? {
+            // After the exchange the staging directory owns the user's old data.
+            (stage.keep(), None)
+        } else {
+            let (_, journal) = interrupted::replace(root, stage, unchanged)?;
+            let retained = previous.parent().expect("stage holds the bundle");
+            (retained.to_owned(), Some(journal))
+        };
         #[cfg(test)]
         tests::pause("after", root);
         let verify = || -> Result<ProjectDocument, HistoryError> {
@@ -391,6 +415,8 @@ impl WorkingCopy {
             io::verify_opened(&replacement_lock, root)?;
             io::verify_opened(&folder, &retained)?;
             io::verify_opened(&original, &previous)?;
+            // A record that stays makes the next opening look at both folders again.
+            journal.map_or(Ok(()), interrupted::Journal::finish)?;
             Ok(saved)
         };
         verify()
@@ -403,13 +429,30 @@ impl WorkingCopy {
     }
 }
 
-/// Linux answers EINVAL and macOS ENOTSUP on a disk that cannot swap two folders.
-fn exchange_error(root: &Path, error: Errno) -> HistoryError {
-    if [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS].contains(&error) {
-        HistoryError::NoExchange(root.to_owned())
-    } else {
-        io::io_at(root, error.into())
+/// Swap the project and the prepared one in one step. Returns false where the disk cannot.
+#[cfg(unix)]
+fn exchange(base: &File, root: &Path, folder: &File) -> Result<bool, HistoryError> {
+    use rustix::fs::{RenameFlags, renameat_with};
+
+    if interrupted::forced() {
+        return Ok(false);
     }
+    match renameat_with(
+        base,
+        root.file_name().expect("bundle has a name"),
+        folder,
+        previous::BUNDLE,
+        RenameFlags::EXCHANGE,
+    ) {
+        Ok(()) => Ok(true),
+        Err(error) if ndms_storage::lacks_rename_flags(error) => Ok(false),
+        Err(error) => Err(io::io_at(root, error.into())),
+    }
+}
+
+#[cfg(windows)]
+fn exchange(_: &File, _: &Path, _: &File) -> Result<bool, HistoryError> {
+    Ok(false)
 }
 
 #[cfg(test)]

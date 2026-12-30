@@ -38,7 +38,7 @@ pub use midi_keys::{ScaleSource, auto_shift_scale_source};
 mod midi_preview;
 pub use midi_effects::MidiEffectReadback;
 pub use midi_preview::MidiPreview;
-pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
+pub use ndms_midi_effects::{DeviceWrites, MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 mod loop_fade;
 mod metronome;
 mod modulation;
@@ -297,6 +297,7 @@ pub struct Renderer {
     audio_units: Vec<ndms_plugins::AudioUnitTarget>,
     bypass_fade_track: Option<usize>,
     duration: u64,
+    insert_tail: u64,
     external_midi_clock: Option<(Arc<ExternalMidiClock>, bool)>,
     tracks: Vec<TrackSource>,
     silent_monitor_inputs: Vec<usize>,
@@ -1818,6 +1819,8 @@ impl Renderer {
             if let TrackSource::Instrument(source) = track {
                 if rolling {
                     source.release_for_playback_seek();
+                } else if keep_effects {
+                    source.stop_keeping_effects();
                 } else {
                     source.reset();
                 }
@@ -2052,7 +2055,7 @@ impl Renderer {
                 (self.tracks.get_mut(track), previous.tracks.get_mut(track))
         {
             let changed = next.bypassed != old.bypassed;
-            let mut continued_sampler = false;
+            let mut continued_program = false;
             if !next.bypassed
                 && !old.bypassed
                 && let (
@@ -2060,13 +2063,12 @@ impl Renderer {
                     crate::rack::TrackInstrument::Leaf(old),
                 ) = (&mut next.instrument, &mut old.instrument)
             {
-                next.continue_rhythm_from(old);
-                continued_sampler = next.continue_sampler_from(old);
+                continued_program = next.continue_program_from(old);
             } else if next.bypassed && !old.bypassed {
                 next.fade_from(old);
                 self.bypass_fade_track = Some(track);
             }
-            if !changed && !continued_sampler {
+            if !changed && !continued_program {
                 return;
             }
             if changed
@@ -2088,7 +2090,7 @@ impl Renderer {
                 {
                     next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
                     if (index != track && next.instrument.continue_unchanged(&mut old.instrument))
-                        || (index == track && continued_sampler)
+                        || (index == track && continued_program)
                     {
                         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
                             midi.continue_track_notes(old, index);
@@ -2308,6 +2310,11 @@ impl Renderer {
 
     pub fn duration_frames(&self) -> u64 {
         self.duration
+    }
+
+    /// How long the inserts and their delay compensation ring after the last source.
+    pub fn insert_tail_frames(&self) -> u64 {
+        self.insert_tail
     }
 
     fn arrangement_audio_clips(&self) -> impl Iterator<Item = &Clip> {

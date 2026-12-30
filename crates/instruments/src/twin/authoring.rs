@@ -287,12 +287,15 @@ impl TwinProgram {
             .filter_map(|(i, value)| value.map(|v| (i, v)))
             .collect::<Vec<_>>();
         self.write_parameters(&writes)?;
-        if let Some(patterns) = patterns {
-            self.expand_parameters()?;
-            let start = self.pattern_block()?.start;
-            let block = &patterns.bytes()[12..];
-            self.replace_bytes(start..start + block.len(), block);
-        }
+        patterns.map_or(Ok(()), |patterns| self.load_patterns(patterns))
+    }
+
+    /// Replace the pattern bank and leave the controls alone.
+    pub fn load_patterns(&mut self, patterns: &PresetPatterns) -> Result<(), InstrumentError> {
+        self.expand_parameters()?;
+        let start = self.pattern_block()?.start;
+        let block = &patterns.bytes()[12..];
+        self.replace_bytes(start..start + block.len(), block);
         Ok(())
     }
 

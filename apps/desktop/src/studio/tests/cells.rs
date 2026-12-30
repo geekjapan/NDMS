@@ -18,6 +18,7 @@ struct Cells {
     assets: Assets,
     inspector: bool,
     height: f32,
+    events: Vec<egui::Event>,
 }
 
 impl Cells {
@@ -66,6 +67,7 @@ impl Cells {
             assets,
             inspector: false,
             height: 620.,
+            events: vec![],
         }
     }
 
@@ -80,9 +82,11 @@ impl Cells {
             assets: Some(&self.assets),
             ..Default::default()
         };
-        let mut run = || {
+        let events = std::mem::take(&mut self.events);
+        let mut run = |events| {
             self.ctx.run(
                 egui::RawInput {
+                    events,
                     screen_rect: Some(Rect::from_min_size(
                         egui::Pos2::ZERO,
                         egui::vec2(940., self.height),
@@ -103,8 +107,8 @@ impl Cells {
                 },
             )
         };
-        run();
-        let output = run();
+        run(events);
+        let output = run(vec![]);
         let tree = output.platform_output.accesskit_update.unwrap();
         (output.shapes, tree)
     }
@@ -219,15 +223,16 @@ fn cells_show_each_clips_name_length_and_content() {
     );
 }
 
-/// Eight scenes stay in view as long as their rows can shrink, whole in every row.
+/// A row is 58 points high in every view, and the rows scroll (SessionView.cs:40,
+/// SessionView.Axis.cs:54, 111).
 #[test]
-fn cells_of_a_low_view_shrink_and_keep_their_content() {
-    let mut heights = Vec::new();
+fn rows_of_a_low_view_keep_their_height_and_content_and_scroll() {
     for height in [900., 620., 440.] {
         let mut cells = Cells::with_scenes(8);
         cells.height = height;
         let (shapes, tree) = cells.paint();
         let cell = bounds(&tree, KEYS);
+        assert_eq!(cell.height(), 58.);
         for name in [
             "Launch Keys on Bass in scene 1",
             "Edit slot on Bass in scene 1",
@@ -238,23 +243,25 @@ fn cells_of_a_low_view_shrink_and_keep_their_content() {
             assert_eq!(bounds(&tree, name).y_range(), cell.y_range(), "{name}");
         }
         assert_eq!(texts(&shapes, cell), ["Keys", "1 bar"]);
-        let shown = shapes
-            .iter()
-            .find(|shape| {
-                matches!(&shape.shape, Shape::Mesh(_)) && cell.contains_rect(shape.clip_rect)
+        assert_eq!(bars(&shapes, cell, area(cell)).len(), 2);
+        let next = bounds(&tree, "Next · Bass · Scene 2");
+        assert_eq!(next.top() - cell.top(), 61.);
+
+        let last = "Edit slot on Bass in scene 8";
+        let whole = |tree: &accesskit::TreeUpdate| {
+            tree.nodes.iter().any(|(_, node)| {
+                node.label() == Some(last) && node.bounds().unwrap().y1 <= f64::from(height) - 8.
             })
-            .expect("a miniature")
-            .clip_rect;
-        assert_eq!(bars(&shapes, cell, shown).len(), 2);
-        assert!(shown.height() >= 10.);
-        if height > 440. {
-            let last = bounds(&tree, "Edit slot on Bass in scene 8");
-            assert!(last.bottom() <= height - 8.);
+        };
+        assert_eq!(whole(&tree), height == 900.);
+        cells.events = wheel(&tree, KEYS, egui::vec2(0., -2000.));
+        for _ in 0..15 {
+            cells.paint();
         }
-        heights.push(cell.height());
+        let (_, tree) = cells.paint();
+        assert!(whole(&tree), "{height}");
+        assert_eq!(bounds(&tree, last).height(), 58.);
     }
-    assert_eq!((heights[0], heights[2]), (58., 34.));
-    assert!((35.0..58.).contains(&heights[1]), "{heights:?}");
 }
 
 #[test]

@@ -6,7 +6,7 @@ use ndms_plugins::{PluginError, PluginId, PluginState};
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
-use crate::device;
+use crate::device::{self, Location};
 use crate::edit::{Candidate, list, object};
 use crate::{DeviceId, DeviceKind, HostedEffect, SessionError, TrackId, identity::Identities};
 
@@ -302,20 +302,21 @@ pub(crate) fn apply_preset(
     if !crate::preset::valid_preset_name(name) {
         return Err(SessionError::InvalidEdit("invalid plug-in preset name"));
     }
-    let kind = if index.is_some() {
-        DeviceKind::Audio
-    } else {
-        DeviceKind::Instrument
-    };
-    let slot = index.unwrap_or_default();
-    let device = if track == TrackId::MASTER {
-        edit.ids.master_audio_devices_mut().get(slot).copied()
-    } else {
-        let track = edit.track_index(track)?;
-        edit.ids.0[track].devices(kind).get(slot).copied()
+    let device = match index {
+        Some(index) if track == TrackId::MASTER => edit.ids.master_audio_device_id(index),
+        index => {
+            let kind = if index.is_some() {
+                DeviceKind::Audio
+            } else {
+                DeviceKind::Instrument
+            };
+            let track = edit.track_index(track)?;
+            let devices = edit.ids.0[track].devices(kind);
+            devices.get(index.unwrap_or_default()).copied()
+        }
     }
     .ok_or(SessionError::InvalidEdit("missing plug-in preset target"))?;
-    let location = device::Location::resolve(&edit.ids, device)?;
+    let location = Location::resolve(&edit.ids, device)?;
     if existing.is_some_and(|expected| expected != device)
         || id(location.node(&edit.manifest))? != Some(plugin)
     {

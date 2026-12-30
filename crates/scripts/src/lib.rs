@@ -28,8 +28,8 @@ mod plugin_edits;
 pub use patch::{
     MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, PatchValueKind, ToolPatchPorts,
     preview_tool_patch, preview_tool_patch_with_tools, tool_patch_block_at, tool_patch_block_kinds,
-    tool_patch_ports, tool_patch_value_wire_error, validate_reviewable_tool_patch,
-    validate_tool_patch,
+    tool_patch_errors, tool_patch_ports, tool_patch_value_wire_error,
+    validate_reviewable_tool_patch, validate_tool_patch,
 };
 mod process;
 #[cfg(feature = "worker")]
@@ -53,6 +53,7 @@ mod sections;
 pub use sections::listener_sections;
 mod sidechains;
 mod source_reads;
+pub use arrangement::launcher::{SessionRuntimeView, SessionSlotState, SessionSlotView};
 pub use bundle::{
     BundleScript, BundleScriptKind, new_script_id, review_bundle_script, review_library_script,
     review_library_script_in, review_session_script,
@@ -60,6 +61,7 @@ pub use bundle::{
 pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 pub use exchange::{ImportedTool, read_nota_tool};
 pub use listeners::{ListenerOverlay, ListenerSession, ListenerSpec, ScriptInspection, StopMode};
+pub use midi_routes::{SharedMidiInput, SharedMidiOutput};
 pub use source_reads::{
     SharedCustomDeviceSource, SharedCustomDeviceState, SharedUserToolDeclaration,
     SharedUserToolDraft, SharedUserToolSource,
@@ -173,6 +175,9 @@ pub struct SourceDiagnostic {
     pub message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<String>,
+    /// The lines of the log that `warn` wrote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<usize>,
 }
 
 impl std::fmt::Display for SourceDiagnostic {
@@ -1919,6 +1924,7 @@ impl ScriptHost {
             stop_mode: output.stop_mode,
             result: output.result,
             log: output.log,
+            warnings: output.warnings,
         })
     }
 
@@ -2253,6 +2259,7 @@ impl ScriptHost {
                 result: Value::Null,
                 draft: None,
                 log: Vec::new(),
+                warnings: Vec::new(),
             };
             *next = Some(HostContinuation::new(self.clone(), staged));
             return Ok(outcome);
@@ -2710,6 +2717,28 @@ impl ScriptRun {
         Ok(self)
     }
 
+    /// Show the script what the owner's Session playback does at this revision.
+    pub fn with_session_runtime(mut self, view: &SessionRuntimeView) -> Result<Self, ScriptError> {
+        if view.stamp != self.stamp || !view.validate() {
+            return Err(ScriptError::Input("invalid Session playback snapshot"));
+        }
+        self.request.arrangement.slot_states = view
+            .active_slots
+            .iter()
+            .filter_map(|slot| {
+                let track = script_track_id(slot.track)
+                    .filter(|id| self.ids.iter().any(|pair| pair.0 == *id))?;
+                Some(arrangement::launcher::SlotState {
+                    track,
+                    scene: slot.scene,
+                    state: slot.state,
+                    beats: slot.position_beats,
+                })
+            })
+            .collect();
+        Ok(self)
+    }
+
     /// Attach the local owner's active-slot snapshot from this project's revision.
     pub fn with_session_capture(
         mut self,
@@ -2802,6 +2831,7 @@ pub struct StagedRun {
     approval: Arc<Approval>,
     result: Value,
     log: Vec<String>,
+    warnings: Vec<usize>,
 }
 
 impl StagedRun {
@@ -2885,6 +2915,7 @@ impl StagedRun {
             draft: self.draft,
             result: self.result,
             log: self.log,
+            warnings: self.warnings,
         }
     }
 }
@@ -2896,6 +2927,8 @@ pub struct RunResult {
     pub draft: Option<EditorDraft>,
     pub result: Value,
     pub log: Vec<String>,
+    /// The lines of the log that `warn` wrote.
+    pub warnings: Vec<usize>,
 }
 
 #[cfg(test)]

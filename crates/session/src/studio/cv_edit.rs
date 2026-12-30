@@ -193,7 +193,6 @@ fn authorable_parameter(
         {
             !matches!(index, 57 | 58 | 74)
         }
-        "chamber" => matches!(index, 6..=10 | 13 | 14 | 42 | 44),
         "shutter" => {
             index == 24
                 || (index == 16
@@ -1510,5 +1509,176 @@ mod tests {
             .apply(before, &[cable(a, 27, a, 0), cable(a, 27, b, 28)])
             .unwrap();
         ndms_engine::Renderer::prepare(session.document(), 48000).unwrap();
+    }
+
+    #[test]
+    fn f1471_chamber_convolution_parameters_are_valid_cv_targets_that_undo_reload_and_render() {
+        // Pinned Nota EngineCvTopology.cpp:81: Chamber params 6..=10, 13, 14, 42, 44 are CV targets.
+        let targets = [6usize, 7, 8, 9, 10, 13, 14, 42, 44];
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        manifest["tracks"] = json!([{
+            "type": 0,
+            "devices": [{"builtinKind": 20}],
+            "modulators": [{"id": 1, "kind": 0}]
+        }]);
+        let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let owner = CvOwner::Track { track };
+        let device = CvDevice::Track {
+            id: session.device_id(track, DeviceKind::Audio, 0).unwrap(),
+        };
+        let offered: Vec<usize> = session.cv_parameters(device).map(|(i, _)| i).collect();
+        for &param in &targets {
+            assert!(
+                offered.contains(&param),
+                "Chamber parameter {param} must be offered as a CV target"
+            );
+        }
+
+        let before = session.document().manifest().clone();
+        let connects: Vec<_> = targets
+            .iter()
+            .map(|&parameter| Command::EditCv {
+                edit: CvEdit::Connect {
+                    source: CvRouteSource::Modulator { owner, id: 1 },
+                    target: CvParameter { device, parameter },
+                    base: None,
+                },
+            })
+            .collect();
+        session.apply(session.stamp(), &connects).unwrap();
+        let after = session.document().manifest().clone();
+        assert_eq!(after["tracks"][0]["cvLinks"].as_array().unwrap().len(), 9);
+
+        // Engine prepares and renders cleanly with all 9 CV cables attached.
+        let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let mut audio = [[0.0; 2]; 256];
+        renderer.process(&mut audio);
+
+        // Save / reload preserves all 9 CV cables.
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("chamber_cv.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reloaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        assert_eq!(
+            reloaded.document().manifest()["tracks"][0]["cvLinks"],
+            after["tracks"][0]["cvLinks"]
+        );
+
+        // Undo / Redo reverts and restores cleanly.
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), after);
+    }
+
+    #[test]
+    fn f1526_rack_shifter_accepts_whole_track_midi_sidechain_and_routes_in_engine() {
+        // Pinned Nota ShifterDeviceBody.cs:342: rack Shifter accepts whole-track MIDI source.
+        use ndms_racks::{Chain, Child, RackKind, RackState};
+
+        let mut rack = RackState::empty(RackKind::Audio);
+        let mut shifter = Child {
+            kind: 30,
+            ..Child::default()
+        };
+        shifter.params = vec![0.0; 37];
+        shifter.params[33] = 1.0; // MIDI control on
+        rack.chains = vec![Chain {
+            effects: vec![shifter],
+            ..Chain::default()
+        }];
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let doc = doc
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [
+                    {
+                        "type": 0,
+                        "name": "Audio",
+                        "devices": [{"builtinKind": 5, "state": state}]
+                    },
+                    {
+                        "type": 1,
+                        "name": "MIDI Keys",
+                        "instrument": {"kind": 0},
+                        "midiClips": [{
+                            "startBeat": 0.0,
+                            "lengthBeats": 2.0,
+                            "notes": [{"pitch": 69, "start": 0.0, "length": 1.0, "velocity": 1.0}]
+                        }]
+                    }
+                ]
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(doc);
+        let audio_track = session.track_id(0).unwrap();
+        let midi_track = session.track_id(1).unwrap();
+        let rack_id = session
+            .device_id(audio_track, DeviceKind::Audio, 0)
+            .unwrap();
+        let before = session.document().manifest().clone();
+
+        // Rejects part selection on MIDI-keyed Shifter.
+        assert!(
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::EditRack {
+                        rack: rack_id,
+                        edit: crate::RackEdit::SetSidechain {
+                            chain: 0,
+                            slot: 0,
+                            source: Some(midi_track),
+                            part: Some(0),
+                            tap_pre: None,
+                        },
+                    }]
+                )
+                .is_err()
+        );
+
+        // Accepts whole-track instrument source.
+        session
+            .apply(
+                session.stamp(),
+                &[Command::EditRack {
+                    rack: rack_id,
+                    edit: crate::RackEdit::SetSidechain {
+                        chain: 0,
+                        slot: 0,
+                        source: Some(midi_track),
+                        part: None,
+                        tap_pre: None,
+                    },
+                }],
+            )
+            .unwrap();
+        let after = session.document().manifest().clone();
+        assert_eq!(after["tracks"][0]["nestedSidechains"][0]["source"], 1);
+        assert_eq!(after["tracks"][0]["nestedSidechains"][0]["part"], -1);
+
+        // Engine routes the MIDI track into the rack Shifter cleanly.
+        let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        assert!(renderer.midi_key_sources().any(|t| t == 1));
+        let mut audio = [[0.0; 2]; 256];
+        renderer.process(&mut audio);
+
+        // Save / reload + Undo / Redo.
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("rack_shifter.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reloaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        assert_eq!(
+            reloaded.document().manifest()["tracks"][0]["nestedSidechains"],
+            after["tracks"][0]["nestedSidechains"]
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), after);
     }
 }
