@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -176,10 +179,9 @@ fn user_presets_require_current_explicit_host_authority() {
             }}}});
         "#
         );
-        assert!(matches!(
-            stage(&host, &session, &source, true, true, current(), &cancel),
-            Err(ScriptError::Rejected(_))
-        ));
+        refused(&source, |source| {
+            stage(&host, &session, source, true, true, current(), &cancel)
+        });
     }
     let lease = current();
     let staged = stage(&host, &session, APPLY, true, true, lease.clone(), &cancel).unwrap();

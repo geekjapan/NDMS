@@ -400,6 +400,29 @@ enum Modal {
     },
 }
 
+impl Modal {
+    /// Whether the dialog acts on the revision that was current when it opened.
+    fn holds_revision(&self) -> bool {
+        match self {
+            Self::BrowserDeviceDrop { .. }
+            | Self::FlattenTrack(..)
+            | Self::LegacyFreeze(_)
+            | Self::Changes(_)
+            | Self::ExportBeforeTransition(_)
+            | Self::VersionNote { .. }
+            | Self::Versions(_) => true,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::ReplaceProject { .. } => true,
+            Self::TrashBrowserProject(_)
+            | Self::Help(_)
+            | Self::Export(_)
+            | Self::ExportFailed { .. }
+            | Self::Recovery
+            | Self::Rename { .. } => false,
+        }
+    }
+}
+
 enum Action {
     BrowserDeviceDrop(browser::device_drop::Request, bool),
     Transition(Transition),
@@ -828,6 +851,7 @@ impl Desktop {
         app.remote.set_ports(preferences.remote_listener);
         app.show_mixer = !preferences.dock_sizes.mixer_hidden;
         app.detached = preferences.dock_sizes.mixer_floating;
+        app.scripts_visible = preferences.dock_sizes.scripts_shown;
         app.settings.current = preferences;
         app.settings.remember_startup_translation();
         app.settings.load_language_index(storage);
@@ -1404,7 +1428,10 @@ impl Desktop {
         next: Option<&Transition>,
         note: Option<&str>,
     ) -> bool {
-        self.keep_script_drafts(ctx);
+        let kept = self.keep_script_drafts(ctx);
+        if !self.can_leave_script_text(&kept, next) {
+            return false;
+        }
         let Some(workspace) = &mut self.workspace else {
             return false;
         };
@@ -1422,6 +1449,7 @@ impl Desktop {
             }
             self.midi_monitor.project_saved(&workspace.session);
             self.status("No unsaved changes");
+            self.report_script_text(kept);
             return true;
         }
         let document = workspace.session.document();
@@ -1438,7 +1466,9 @@ impl Desktop {
                 return false;
             }
         };
-        self.finish_saved_copy(ctx, saved, Some(&backup), next)
+        let saved = self.finish_saved_copy(ctx, saved, Some(&backup), next);
+        self.report_script_text(kept);
+        saved
     }
 
     fn finish_note_placement(&mut self, ctx: &Context) -> bool {
@@ -1765,7 +1795,10 @@ impl Desktop {
         next: Option<&Transition>,
         note: Option<&str>,
     ) -> bool {
-        self.keep_script_drafts(ctx);
+        let kept = self.keep_script_drafts(ctx);
+        if !self.can_leave_script_text(&kept, next) {
+            return false;
+        }
         let Some(workspace) = &self.workspace else {
             return false;
         };
@@ -1795,7 +1828,9 @@ impl Desktop {
                 return false;
             }
         };
-        self.finish_saved_copy(ctx, document, None, next)
+        let saved = self.finish_saved_copy(ctx, document, None, next);
+        self.report_script_text(kept);
+        saved
     }
 
     /// Save a copy in the place of another project, which stays complete beside it.
@@ -1818,7 +1853,10 @@ impl Desktop {
             );
             return false;
         }
-        self.keep_script_drafts(ctx);
+        let kept = self.keep_script_drafts(ctx);
+        if !self.can_leave_script_text(&kept, next) {
+            return false;
+        }
         let Some(workspace) = &self.workspace else {
             return false;
         };
@@ -1840,6 +1878,7 @@ impl Desktop {
                 .message
                 .push_str(&format!(" · {kept} {}", replaced.display()));
         }
+        self.report_script_text(kept);
         saved
     }
 
@@ -5038,7 +5077,14 @@ impl Desktop {
             self.browser.stop_audition();
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        if !self.controller_launch_available() || self.recording.busy() {
+        // Settings and dialogs leave mapped tools alone. A take keeps its revision.
+        if self.workspace.is_none()
+            || self.show_welcome
+            || self.exit_approved
+            || self.strata_busy()
+            || self.operation_modal_active()
+            || self.recording.busy()
+        {
             self.scripts.cancel_midi_tools();
         }
         // A collapsed Assistant skips its egui body when recording starts.
@@ -5129,7 +5175,17 @@ impl Desktop {
         if self.recording.capturing() {
             return;
         }
-        let (Some((previous, import)), Some(workspace)) = (browser, &mut self.workspace) else {
+        // Dialogs leave the listeners alone, as in Nota. Saving and closing wait for the project.
+        if browser.is_none()
+            && (self.pending_project_save.is_some() || self.exit_approved || self.strata_busy())
+        {
+            return;
+        }
+        // An open dialog and a finished take act on the revision they started from.
+        self.scripts.hold_listener_edits(
+            self.recording.busy() || self.modal.as_ref().is_some_and(Modal::holds_revision),
+        );
+        let Some(workspace) = &mut self.workspace else {
             return;
         };
         self.scripts.selection_changed(ctx, workspace);
@@ -5139,16 +5195,26 @@ impl Desktop {
                 .playback
                 .cv_readback(&workspace.session, &workspace.song.tempo),
         };
+        let transport = ScriptTransport {
+            playing: self.playback.playing,
+            position_beats: self.playback.beat,
+            loop_record_replace: self.recording.loop_record_replace(),
+            session_selection: None,
+        };
         let before_script = workspace.session.stamp();
+        let Some((previous, import)) = browser else {
+            let change =
+                self.scripts
+                    .poll_listeners(&mut workspace.session, ctx, transport, Some(playback));
+            if workspace.session.stamp() != before_script {
+                self.revision_changed_for_graph(ctx, change);
+            }
+            return;
+        };
         let change = self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
-            ScriptTransport {
-                playing: self.playback.playing,
-                position_beats: self.playback.beat,
-                loop_record_replace: self.recording.loop_record_replace(),
-                session_selection: None,
-            },
+            transport,
             Some(playback),
             self.mcp.server.as_ref(),
             &mut self.device_editor,
@@ -6858,6 +6924,7 @@ impl eframe::App for Desktop {
         }
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;
         self.settings.current.dock_sizes.mixer_floating = self.detached;
+        self.settings.current.dock_sizes.scripts_shown = self.scripts_visible;
         eframe::set_value(storage, "preferences", &self.settings.current);
         self.settings.save_language_index(storage);
         eframe::set_value(

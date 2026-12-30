@@ -14,8 +14,8 @@ mod controller_overrides;
 pub use controller_overrides::{ControllerOverride, ControllerTarget};
 mod curves;
 pub use curves::builtin::{
-    AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS,
-    automation_tempo_at, builtin_instrument_parameter_index,
+    AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_AUTOMATION_EDIT_POINTS,
+    MAX_BUILTIN_AUTOMATION_POINTS, automation_tempo_at, builtin_instrument_parameter_index,
 };
 use curves::overrides::ManualTarget;
 pub use curves::{ParameterCheckpoint, RecordedParameters};
@@ -127,7 +127,7 @@ pub use rack_edit::parse_rack_midi_note;
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
 };
-pub use script_drafts::{ScriptDraft, script_drafts};
+pub use script_drafts::{ScriptDraft, document_with_script_drafts, script_drafts};
 pub use session_scenes::{
     SessionLandingRule, SessionScenePatch, SessionSlotPatch, SessionTakeLength,
     SessionTimeSignature,
@@ -619,6 +619,30 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
+            last_controller_edit: None,
+            kept_device_automation_at: None,
+            device_transfer_at: None,
+            velocity_wheel: None,
+        }
+    }
+
+    /// Read the project as an uncommitted preview leaves it. The view keeps this session's stamp
+    /// and identities and has no history. A preview that sets the tempo suspends the Tempo lane.
+    pub fn view_preview(&self, preview: &EditPreview, sets_tempo: bool) -> Self {
+        let mut manual_automation = self.manual_automation.clone();
+        if sets_tempo {
+            manual_automation.insert(ManualTarget::Tempo);
+        }
+        Self {
+            current: preview.snapshot.clone(),
+            stamp: self.stamp,
+            saved: note_journal::Saved::Unsaved,
+            saved_identity: None,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            preview_group: None,
+            piano_folds: self.piano_folds.clone(),
+            manual_automation,
             last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
