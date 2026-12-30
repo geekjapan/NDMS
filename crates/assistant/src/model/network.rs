@@ -2,12 +2,14 @@
 
 //! The way to a server on another computer: the proxy the environment names and the certificate
 //! authorities this system trusts. Nota gets both from .NET's `HttpClient`
-//! (ModelServerHttp.cs:33).
+//! (ModelServerHttp.cs:33, GitHubThemeRegistry.cs:25).
 
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use ureq::tls::RootCerts;
+use ureq::config::ConfigBuilder;
+use ureq::tls::{RootCerts, TlsConfig};
+use ureq::typestate::AgentScope;
 
 use super::ModelAddress;
 
@@ -71,9 +73,25 @@ impl Network {
         (!text.trim().is_empty()).then(|| text.trim().to_owned())
     }
 
+    /// Settings for requests to this server. No redirects: a request goes to this address or
+    /// nowhere, and never without encryption where the address asks for it. A proxy only opens a
+    /// tunnel, so the certificate check always covers the server itself.
+    pub fn config(&self, address: &ModelAddress) -> ConfigBuilder<AgentScope> {
+        let proxy = self.proxy(address);
+        let mut tls = TlsConfig::builder();
+        if address.secure() || proxy.is_some() {
+            tls = tls.root_certs(self.roots());
+        }
+        ureq::Agent::config_builder()
+            .https_only(address.secure())
+            .proxy(proxy.map(|proxy| proxy.0))
+            .tls_config(tls.build())
+            .max_redirects(0)
+    }
+
     /// The authorities this system trusts. Where NDMS cannot read them, the ones it was built
     /// with: Mozilla's list.
-    pub(super) fn roots(&self) -> RootCerts {
+    fn roots(&self) -> RootCerts {
         #[cfg(target_os = "linux")]
         if let Some(certificates) = system::authorities(&*self.0) {
             return RootCerts::new_with_certs(&certificates);
@@ -85,12 +103,6 @@ impl Network {
 /// A proxy without the name and password its address may hold.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Proxy(ureq::Proxy);
-
-impl Proxy {
-    pub(super) fn connection(&self) -> ureq::Proxy {
-        self.0.clone()
-    }
-}
 
 impl std::fmt::Display for Proxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -310,6 +322,6 @@ mod tests {
         for text in [format!("{proxy}"), format!("{proxy:?} {network:?}")] {
             assert!(!text.contains("secret") && !text.contains("user"), "{text}");
         }
-        assert_eq!(proxy.connection().password(), Some("secret"));
+        assert_eq!(proxy.0.password(), Some("secret"));
     }
 }

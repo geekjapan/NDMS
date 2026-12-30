@@ -1544,8 +1544,8 @@ impl Language {
             "GitHub’s public_repo permission allows writes to public repositories. NDMS uses it only for theme submissions you approve." => {
                 "GitHub の public_repo は公開リポジトリへの書き込みを許可します。NDMS は承認したテーマの投稿にだけ使います。"
             }
-            "NDMS saves the connection in the system password store. Restore checks the saved account with GitHub." => {
-                "接続は OS のパスワード保管庫に保存します。復元時は GitHub にアカウントを照会します。"
+            "NDMS saves the connection in the system password store. Opening this page checks the saved account with GitHub." => {
+                "接続は OS のパスワード保管庫に保存します。このページを開くと、保存したアカウントを GitHub に照会します。"
             }
             "No system password store. The connection lasts for this session only." => {
                 "OS の保管庫がないため、接続は今回の起動中だけ有効です。"
@@ -1558,6 +1558,9 @@ impl Language {
             "Saving the connection…" => "接続を保存しています…",
             "Removing the saved connection…" => "保存した接続を削除しています…",
             "No saved connection was found." => "保存した接続が見つかりません。",
+            "Could not read the saved connection from the system password store." => {
+                "OS のパスワード保管庫から保存した接続を読み取れませんでした。"
+            }
             "Could not remove the saved connection. It may still be available after restart." => {
                 "保存した接続を削除できませんでした。再起動後も残っている可能性があります。"
             }

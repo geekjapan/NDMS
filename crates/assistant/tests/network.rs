@@ -151,6 +151,19 @@ fn f2032_a_server_without_a_valid_certificate_gets_no_request() {
     }
 }
 
+#[test]
+fn f2082_an_encrypted_address_never_gets_a_plain_request() {
+    let (address, server) = serve(|mut stream| list(&mut stream));
+    let secure = ModelAddress::parse(&format!("https://{address}"), ModelProtocol::OpenAi).unwrap();
+    let agent = network(vec![]).config(&secure).build().new_agent();
+    let request = agent.get(format!("http://{address}/"));
+    let answer = request
+        .header("Authorization", format!("Bearer {KEY}"))
+        .call();
+    assert!(matches!(answer, Err(ureq::Error::RequireHttpsOnly(_))));
+    assert_eq!(server.saw(), "");
+}
+
 /// A proxy that opens one tunnel and plays the server at its other end.
 fn tunnel(certificate: Option<&'static str>) -> (SocketAddr, Served<(String, String)>) {
     serve(move |mut stream| {
