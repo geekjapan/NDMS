@@ -1604,6 +1604,10 @@ pub(super) fn validate_sidechain_part(
 pub(crate) fn sidechain_keys(manifest: &Value) -> std::collections::BTreeSet<(usize, i64)> {
     let mut keys = std::collections::BTreeSet::new();
     let tracks = crate::identity::items(&manifest["tracks"]);
+    let present = |source: &Value| {
+        let source = usize::try_from(source.as_u64()?).ok()?;
+        (source < tracks.len()).then_some(source)
+    };
     for track in tracks {
         if track["type"] == 0
             && (track["monitor"] == true || track["armed"] == true)
@@ -1621,18 +1625,18 @@ pub(crate) fn sidechain_keys(manifest: &Value) -> std::collections::BTreeSet<(us
             .iter()
             .chain(std::iter::once(&track["instrument"]))
         {
-            if let Some(source) = listener["sidechainSource"].as_u64() {
+            if let Some(source) = present(&listener["sidechainSource"]) {
                 let part = listener["sidechainPart"].as_i64().unwrap_or(-1);
                 if part >= -1 {
-                    keys.insert((source as usize, part));
+                    keys.insert((source, part));
                 }
             }
         }
         for listener in crate::identity::items(&track["nestedSidechains"]) {
-            if let Some(source) = listener["source"].as_u64() {
+            if let Some(source) = present(&listener["source"]) {
                 let part = listener["part"].as_i64().unwrap_or(-1);
                 if part >= -1 {
-                    keys.insert((source as usize, part));
+                    keys.insert((source, part));
                 }
             }
         }
