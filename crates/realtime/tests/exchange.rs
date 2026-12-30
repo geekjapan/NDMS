@@ -44,6 +44,9 @@ mod pan_law;
 #[path = "exchange/piano_midi_preview.rs"]
 mod piano_midi_preview;
 
+#[path = "exchange/strata.rs"]
+mod strata;
+
 #[path = "exchange/workgroup.rs"]
 mod workgroup;
 

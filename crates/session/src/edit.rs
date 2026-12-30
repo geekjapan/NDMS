@@ -90,7 +90,24 @@ impl<'a> Candidate<'a> {
     }
 
     pub(crate) fn stage_tracked_state(&mut self, bytes: &[u8]) -> Result<String, SessionError> {
-        let (document, reference, introduced) = self.document.with_retained_plugin_state(bytes)?;
+        self.stage_tracked_state_within(bytes, ndms_project::MAX_STATE_BYTES)
+    }
+
+    pub(crate) fn stage_rack_state(
+        &mut self,
+        rack: &ndms_racks::RackState,
+    ) -> Result<String, SessionError> {
+        self.stage_tracked_state_within(&rack.encode()?, ndms_project::MAX_RACK_STATE_BYTES)
+    }
+
+    pub(crate) fn stage_tracked_state_within(
+        &mut self,
+        bytes: &[u8],
+        maximum: usize,
+    ) -> Result<String, SessionError> {
+        let (document, reference, introduced) = self
+            .document
+            .with_retained_plugin_state_within(bytes, maximum)?;
         if introduced {
             self.state_prune_candidates.insert(reference.clone());
         }

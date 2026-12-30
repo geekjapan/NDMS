@@ -465,6 +465,27 @@ impl InstrumentRack {
         })
     }
 
+    /// Whether a chain insert keeps sounding after every voice has ended.
+    pub fn sounds_without_input(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            matches!(&branch.source, Some(Source::Drum(rack)) if rack.sounds_without_input())
+                || (branch.processes_inserts()
+                    && branch.effects.iter().any(AudioChild::sounds_without_input))
+        })
+    }
+
+    /// Visits the running built-in effects of every chain, nested Drum Racks included.
+    pub fn visit_effects_mut(&mut self, visit: &mut dyn FnMut(&mut ndms_effects::Effect)) {
+        for branch in &mut self.branches {
+            if let Some(Source::Drum(rack)) = &mut branch.source {
+                rack.visit_effects_mut(visit);
+            }
+            for child in &mut branch.effects {
+                child.visit_effect_mut(visit);
+            }
+        }
+    }
+
     pub fn continue_grouped_effect(&mut self, slot: usize, previous: &mut ndms_effects::Effect) {
         if let Some(AudioChild::Effect(next)) = self
             .branches

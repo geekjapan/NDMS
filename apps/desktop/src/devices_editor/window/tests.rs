@@ -19,8 +19,10 @@ mod grain;
 mod held;
 mod keys;
 mod live;
+mod rack_meters;
 mod sampler;
 mod space;
+mod strata;
 mod utility;
 
 const POP_OUT: &str = "Audio Effect Rack: このデバイスを別ウィンドウで開く";

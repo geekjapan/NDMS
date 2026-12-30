@@ -359,30 +359,18 @@ pub(crate) fn assign(
             slot,
         } => {
             let pos = device::position(candidate, rack)?;
-            let row = device::get(candidate, pos);
-            let mut state = rack_edit::read_at(&candidate.document, row, pos)?;
-            if state.kind == RackKind::Midi
-                || row["pluginId"].as_str().is_some_and(|id| !id.is_empty())
-                || device::read_native_state_from(&candidate.document, row)?
-                    .is_some_and(|bytes| state.encode().ok().as_ref() != Some(&bytes))
-            {
-                return Err(SessionError::InvalidEdit(
-                    "existing rack state cannot be safely rewritten",
-                ));
-            }
-            let child =
-                crate::rack_transactions::builtin_effect(&mut state, outer_chain, chain, slot, 20)?;
-            let defaults = ndms_effects::builtin_parameters(20).expect("Chamber parameters");
-            child
-                .params
-                .extend(defaults.iter().skip(child.params.len()).map(|p| p.default));
-            child.params[USER_IR_MODE] = 1.0;
-            let effect = json!({"builtinKind": child.kind, "params": child.params});
-            child.payload = Payload::Bytes(chamber_state(&asset, name, &effect)?);
-            if let Some(previous) = row["state"].as_str() {
-                candidate.state_prune_candidates.insert(previous.to_owned());
-            }
-            rack_edit::stage_with_hosted(candidate, pos, rack, &state, None)?;
+            rack_edit::edit_effect(candidate, rack, |state| {
+                let child =
+                    crate::rack_transactions::builtin_effect(state, outer_chain, chain, slot, 20)?;
+                let defaults = ndms_effects::builtin_parameters(20).expect("Chamber parameters");
+                child
+                    .params
+                    .extend(defaults.iter().skip(child.params.len()).map(|p| p.default));
+                child.params[USER_IR_MODE] = 1.0;
+                let effect = json!({"builtinKind": child.kind, "params": child.params});
+                child.payload = Payload::Bytes(chamber_state(&asset, name, &effect)?);
+                Ok(())
+            })?;
             Ok(candidate.ids.0[pos.track].id)
         }
         PreparedSampleTarget::SessionAudioSlot { track, scene, beat } => {
@@ -934,7 +922,7 @@ pub(crate) fn slice_to_drum_rack(
     let length = offset(end).max(0.25);
     crate::edit::validate_span(start_beat, length)?;
     let name = name.to_owned();
-    let rack_state = edit.stage_tracked_state(&rack.encode()?)?;
+    let rack_state = edit.stage_rack_state(&rack)?;
     crate::track_authoring::instrument(edit, 4, None)?;
     let index = edit.ids.0.len() - 1;
     let track = edit.track_mut(edit.ids.0[index].id)?;

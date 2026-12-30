@@ -33,7 +33,9 @@ pub use state::{
     sampler_parameter_start,
 };
 
-const MAX_BLOB_BYTES: usize = 128 * 1024 * 1024;
+/// Everything in a rack except its Strata loops.
+const MAX_BLOB_BYTES: usize = ndms_project::MAX_STATE_BYTES;
+const MAX_RACK_BYTES: usize = ndms_project::MAX_RACK_STATE_BYTES;
 
 fn valid_processing_rate(rate: f64) -> bool {
     (0.5..=f64::from(u32::MAX)).contains(&rate)
@@ -70,13 +72,13 @@ pub struct RackReadBudget(usize);
 
 impl Default for RackReadBudget {
     fn default() -> Self {
-        Self(MAX_BLOB_BYTES)
+        Self(MAX_RACK_BYTES)
     }
 }
 
 impl RackReadBudget {
     pub fn with_limit(bytes: usize) -> Self {
-        Self(bytes.min(MAX_BLOB_BYTES))
+        Self(bytes.min(MAX_RACK_BYTES))
     }
 
     fn charge(&mut self, size: u64) -> Result<(), RackError> {

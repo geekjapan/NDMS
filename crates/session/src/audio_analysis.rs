@@ -116,7 +116,7 @@ impl AudioClipAnalysis {
                 let track = edit.ids.0[index].id;
                 new_track = Some(track);
                 if let Some(rack) = rack {
-                    let reference = edit.stage_tracked_state(&rack.encode()?)?;
+                    let reference = edit.stage_rack_state(&rack)?;
                     edit.track_mut(track)?["instrument"]["state"] = json!(reference);
                 }
                 edit.insert_clip(

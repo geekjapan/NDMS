@@ -1759,7 +1759,6 @@ impl Renderer {
 
     pub fn stop_with_phase(&mut self, frame: u64, phase: f64, emit: impl FnMut(SessionTransition)) {
         let tail_frame = self.preview_frame.unwrap_or(self.position);
-        self.effects.finish_captures();
         self.seek_inner((frame, phase), false, true, true, emit);
         self.preview_frame = Some(tail_frame);
     }
@@ -1982,6 +1981,36 @@ impl Renderer {
             }
         }
         self.effects.continue_unchanged(&mut previous.effects);
+    }
+
+    /// Keep Strata loops playing through any edit that left their saved layers alone, wherever
+    /// the device now sits. Loops already moved with their insert are not touched.
+    pub fn continue_loops_from(&mut self, previous: &mut Self) {
+        if let Some(old) = &mut previous.insert_waves {
+            old.reclaim(&mut previous.effects);
+        }
+        self.visit_strata(&mut |next| {
+            let mut continued = false;
+            previous.visit_strata(&mut |old| {
+                continued = continued || next.continue_loop_from(old);
+            });
+        });
+    }
+
+    fn visit_strata(&mut self, visit: &mut dyn FnMut(&mut ndms_effects::Effect)) {
+        let mut strata = |effect: &mut ndms_effects::Effect| {
+            if effect.id() == Some("strata") {
+                visit(effect);
+            }
+        };
+        self.effects.visit_effects_mut(&mut strata);
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(source) = track
+                && let Some(rack) = source.instrument.rack_mut(None)
+            {
+                rack.visit_effects_mut(&mut strata);
+            }
+        }
     }
 
     /// Transfer audio state across a clip edit or a change to the instrument switch.
