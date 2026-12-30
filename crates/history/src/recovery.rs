@@ -11,14 +11,16 @@ use std::time::SystemTime;
 use chrono::{SecondsFormat, Utc};
 use ndms_project::ProjectDocument;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::{HistoryError, fs as io};
+use crate::{HistoryError, RestoredSave, fs as io, interrupted, restore_interrupted_save};
 
 const LOCK: &str = ".ndms-recovery-lock";
 const STATE: &str = "ndms-recovery.json";
 const GENERATIONS: &str = "snapshots";
 const BUNDLE: &str = "project.nota";
 const STATE_LIMIT: u64 = 1024 * 1024;
+const SAVING: &str = "saving-";
 
 #[derive(Debug, Clone)]
 pub struct RecoveryStore {
@@ -39,6 +41,25 @@ pub struct RecoverySession {
     _lock: io::LockedFile,
     last_capture: Option<CaptureKey>,
 }
+
+/// Names a project in the recovery folder while its own folder is replaced.
+#[derive(Debug)]
+pub struct RunningSave {
+    note: PathBuf,
+    project: PathBuf,
+}
+
+impl Drop for RunningSave {
+    fn drop(&mut self) {
+        // A save that could not be taken back keeps its note for the next start.
+        if !interrupted::recorded(&self.project) {
+            let _ = fs::remove_file(&self.note);
+        }
+    }
+}
+
+/// A project and what became of the save that did not finish there.
+pub type UnfinishedSave = (PathBuf, Result<RestoredSave, HistoryError>);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,6 +143,65 @@ impl RecoveryStore {
             _lock: lock,
             last_capture: None,
         })
+    }
+
+    /// Names the project at `path` here until the returned value is dropped. The next start then
+    /// finds a save that stopped even if the project is missing and no list names it.
+    pub fn begin_save(&self, path: &Path) -> Result<RunningSave, HistoryError> {
+        io::ensure_private_tree(&self.root)?;
+        let root = io::real_dir(&self.root)?;
+        let bytes =
+            serde_json::to_vec(path).map_err(|e| HistoryError::InvalidRecovery(e.to_string()))?;
+        let mut hash = Sha256::new();
+        hash.update(std::process::id().to_le_bytes());
+        hash.update(&bytes);
+        let name: String = hash.finalize()[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let note = root.join(format!("{SAVING}{name}.json"));
+        io::atomic_write(&note, &bytes)?;
+        Ok(RunningSave {
+            note,
+            project: path.to_owned(),
+        })
+    }
+
+    /// Finishes or takes back the saves that [`Self::begin_save`] named and that did not end.
+    /// A save that another process still makes is left alone.
+    pub fn unfinished_saves(&self) -> Vec<UnfinishedSave> {
+        let Ok(entries) = io::real_dir(&self.root)
+            .and_then(|root| fs::read_dir(&root).map_err(|e| io::io_at(&root, e)))
+        else {
+            return Vec::new();
+        };
+        let mut unfinished = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name
+                .to_str()
+                .is_some_and(|name| name.starts_with(SAVING) && name.ends_with(".json"))
+            {
+                continue;
+            }
+            let Some(project) = io::file_if_present(&self.root, Path::new(&name))
+                .ok()
+                .flatten()
+                .and_then(|file| io::read_bounded(file, &entry.path(), STATE_LIMIT).ok())
+                .and_then(|bytes| serde_json::from_slice::<PathBuf>(&bytes).ok())
+            else {
+                continue;
+            };
+            match restore_interrupted_save(&project) {
+                Err(HistoryError::Busy(_)) => {}
+                Err(error) => unfinished.push((project, Err(error))),
+                Ok(restored) => {
+                    let _ = fs::remove_file(entry.path());
+                    unfinished.extend(restored.map(|save| (project, Ok(save))));
+                }
+            }
+        }
+        unfinished
     }
 }
 
@@ -320,7 +400,7 @@ fn nota_candidate(root: &Path) -> Result<Option<StoredRecovery>, HistoryError> {
 pub(super) struct FileStamp {
     length: u64,
     modified: SystemTime,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     identity: (u64, u64, i64, i64),
 }
 
@@ -339,6 +419,16 @@ impl FileStamp {
                 metadata.ctime(),
                 metadata.ctime_nsec(),
             ),
+            #[cfg(windows)]
+            identity: {
+                use ndms_project::windows_files::{change_times, file_identity, open_attributes};
+                open_attributes(path)
+                    .and_then(|file| {
+                        let (volume, index) = file_identity(&file)?;
+                        Ok((volume, index, change_times(&file)?.0, 0))
+                    })
+                    .map_err(|e| io::io_at(path, e))?
+            },
         })
     }
 }

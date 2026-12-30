@@ -1,29 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Edit the version index by its path alone. Windows has no directory handle to pin the project
-//! folder with, so the index has to read the same before and after the edit.
+//! Edit the version index by its path alone. Windows cannot lock the project folder, so the index
+//! has to read the same before and after the edit.
 
 use std::path::Path;
 
 use super::{HistoryIndex, INDEX, io, parse_index, read_index_bytes, write_index};
-use crate::HistoryError;
+use crate::{HistoryError, interrupted};
 
-pub(super) fn edit(
+/// Runs `after` with whether the index changed, before another writer can begin.
+pub(super) fn edit<T>(
     root: &Path,
     expected: &HistoryIndex,
     edit: impl FnOnce(&mut HistoryIndex) -> Result<(), HistoryError>,
-) -> Result<HistoryIndex, HistoryError> {
+    after: impl FnOnce(bool) -> Result<T, HistoryError>,
+) -> Result<(HistoryIndex, T), HistoryError> {
     let changed = || HistoryError::Changed(root.join(INDEX));
     // Without an index there is nothing to edit, and no folder to put a lock in.
     if read_index_bytes(root)?.is_none() {
         let mut index = HistoryIndex::default();
         return if &index == expected {
-            edit(&mut index).map(|()| index)
+            edit(&mut index)?;
+            Ok((index, after(false)?))
         } else {
             Err(changed())
         };
     }
-    let _lock = io::lock_file(&root.join(".history"), ".ndms-lock")?;
+    let _lock = lock(root)?;
     let previous = read_index_bytes(root)?;
     if &parse_index(previous.as_deref())? != expected {
         return Err(changed());
@@ -31,7 +34,7 @@ pub(super) fn edit(
     let mut index = expected.clone();
     edit(&mut index)?;
     if &index == expected {
-        return Ok(index);
+        return Ok((index, after(false)?));
     }
     let mut published = Vec::new();
     write_index(root, &index, |path, bytes| {
@@ -42,21 +45,40 @@ pub(super) fn edit(
         published = bytes.to_vec();
         Ok(())
     })?;
+    let result = after(true)?;
     if read_index_bytes(root)?.as_deref() != Some(&published) {
         return Err(changed());
     }
-    Ok(index)
+    Ok((index, result))
+}
+
+/// Keeps other writers of the index away. A save first publishes its record and then tries this
+/// lock, so either it finds the lock taken or this finds the record.
+pub(super) fn lock(root: &Path) -> Result<io::LockedFile, HistoryError> {
+    let lock = io::lock_file(&root.join(".history"), ".ndms-lock")?;
+    interrupted::restore_interrupted_save(root)?;
+    Ok(lock)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use ndms_project::ProjectDocument;
 
-    use super::*;
+    use super::{HistoryIndex, INDEX, io};
+    use crate::HistoryError;
     use crate::versions::{VersionAnnotation, annotate, remove};
     use crate::{read_history, save_version};
+
+    fn edit(
+        root: &Path,
+        expected: &HistoryIndex,
+        edit: impl FnOnce(&mut HistoryIndex) -> Result<(), HistoryError>,
+    ) -> Result<HistoryIndex, HistoryError> {
+        super::edit(root, expected, edit, |_| Ok(())).map(|(index, ())| index)
+    }
 
     fn song(root: &Path) -> (ProjectDocument, HistoryIndex) {
         let mut song = ProjectDocument::new();
@@ -105,7 +127,7 @@ mod tests {
         assert_eq!(fs::read(root.join("project.json")).unwrap(), manifest);
         // The stored content of a removed version stays, as in Nota.
         for hash in index.versions[1].files.values() {
-            assert!(root.join(super::super::object_path(hash)).is_file());
+            assert!(root.join(crate::versions::object_path(hash)).is_file());
         }
         assert!(edit(root, &left, |index| remove(index, &ids[2..])).is_err());
         assert_eq!(read_history(root).unwrap(), left);

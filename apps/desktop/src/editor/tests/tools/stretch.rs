@@ -8,7 +8,7 @@ impl Roll {
         self.tick += 1;
         let song = Song::read(&self.session, &self.assets);
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
             time: Some(f64::from(self.tick) / 60.),
             events,
             modifiers,

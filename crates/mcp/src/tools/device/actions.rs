@@ -51,6 +51,10 @@ pub enum DeviceActionReadback {
         live: bool,
         gain: Option<ndms_effects::UtilityGain>,
     },
+    AutoShiftLearn {
+        live: bool,
+        learned: Option<ndms_effects::AutoShiftKey>,
+    },
     Level {
         live: bool,
         measurement: LevelMeasurement,
@@ -290,6 +294,69 @@ impl DeviceActionRequest {
             }
             (
                 DeviceActionTarget::Audio {
+                    slot,
+                    kind: 10,
+                    action: DeviceAction { id: 1, index, .. },
+                    ..
+                },
+                DeviceActionReadback::AutoShiftLearn { live, learned },
+            ) if !matches!(index, 1 | 2) => {
+                if let Some(learned) = learned {
+                    let id = session
+                        .device_id(self.device.track, DeviceKind::Audio, slot)
+                        .ok_or("The learned Nota Auto Shift is no longer present")?;
+                    let mut edits = vec![
+                        Edit::SetDeviceParameter {
+                            device: id,
+                            index: 0,
+                            value: f64::from(learned.key) / 11.0,
+                        },
+                        Edit::SetDeviceParameter {
+                            device: id,
+                            index: 1,
+                            value: f64::from(learned.scale) * 0.25,
+                        },
+                        Edit::SetDeviceParameter {
+                            device: id,
+                            index: 17,
+                            value: 0.0,
+                        },
+                    ];
+                    if learned.manual {
+                        edits.push(Edit::SetDeviceParameter {
+                            device: id,
+                            index: 8,
+                            value: 0.5,
+                        });
+                    }
+                    session
+                        .apply(session.stamp(), &edits)
+                        .map_err(super::session_error)?;
+                }
+                let resolved = super::resolve(self.device, session)?;
+                let mut device = state(description, None, live);
+                super::text::read(
+                    &mut device,
+                    &resolved,
+                    session.document(),
+                    session,
+                    &[],
+                    None,
+                );
+                Ok(device)
+            }
+            (
+                DeviceActionTarget::Audio {
+                    kind: 10,
+                    action: DeviceAction { id: 1, index, .. },
+                    ..
+                },
+                _,
+            ) if !matches!(index, 1 | 2) => {
+                Err("The owner did not return the requested device action receipt".into())
+            }
+            (
+                DeviceActionTarget::Audio {
                     kind: 4,
                     action: DeviceAction { id: 0, .. },
                     ..
@@ -297,6 +364,7 @@ impl DeviceActionRequest {
                 _,
             )
             | (_, DeviceActionReadback::UtilityGain { .. })
+            | (_, DeviceActionReadback::AutoShiftLearn { .. })
             | (DeviceActionTarget::MatchLevel { .. }, _)
             | (_, DeviceActionReadback::Level { .. }) => {
                 Err("The owner did not return the requested device action receipt".into())

@@ -6,10 +6,11 @@ mod macros;
 mod tail;
 
 use std::f64::consts::TAU;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use macros::{Macros, Target};
 
-use ndms_effects::{ActionSender, Effect, EffectObserver, Frame, ProcessContext};
+use ndms_effects::{ActionSender, Effect, EffectObserver, Frame, ParameterInfo, ProcessContext};
 use ndms_media::Audio;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::{ProjectDocument, ProjectError};
@@ -19,6 +20,8 @@ use crate::dsp::{tanh_precise, xorshift32};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, optional};
 
 const PADS: usize = 8;
+/// The most effects on one pad.
+const EFFECTS: usize = 8;
 const CHUNK: usize = 256;
 const IDLE_SAMPLES: usize = 16_384;
 const STEPS: usize = 16;
@@ -119,7 +122,8 @@ pub(crate) fn compatible_control_edit(
                 }
             }
         }
-        bytes.drain(..4 + state.stored_parameters * 4 + 1);
+        // The bank follows its control, and the selected voice only matters to the editor.
+        bytes.drain(..4 + state.stored_parameters * 4 + 2);
         Ok(bytes)
     }
     Ok(structure(before)? == structure(after)?)
@@ -252,7 +256,7 @@ impl State {
             word(&mut bytes)?;
             for chain in &mut pad_effects {
                 let count = take::<1>(&mut bytes)?[0];
-                if count > 8 {
+                if usize::from(count) > EFFECTS {
                     return Err(InstrumentError::Invalid("Rhythm pad effect count"));
                 }
                 for _ in 0..count {
@@ -305,12 +309,15 @@ impl State {
                 let kind = effect.kind;
                 let offset = effect.offset;
                 let opaque = !effect.state.is_empty();
+                let mut hash = DefaultHasher::new();
+                effect.state.hash(&mut hash);
                 match effect.prepare(sample_rate) {
                     Ok((effect, params)) => chain.push(VoiceInsert {
                         params,
                         kind,
                         offset,
                         opaque,
+                        state: hash.finish(),
                         slot,
                         bypassed,
                         effect,
@@ -349,9 +356,43 @@ struct VoiceInsert {
     kind: u32,
     offset: usize,
     opaque: bool,
+    /// The hash of the opaque state.
+    state: u64,
     slot: usize,
     bypassed: bool,
     effect: Effect,
+}
+
+impl VoiceInsert {
+    fn changes<'a>(&'a self, old: &'a Self) -> impl Iterator<Item = usize> + 'a {
+        let pairs = self.params.iter().zip(&old.params);
+        pairs
+            .enumerate()
+            .filter(|(_, (next, old))| next != old)
+            .map(|(index, _)| index)
+    }
+
+    /// Whether `old` is this effect before an edit that it can follow while it plays.
+    fn follows(&self, old: &Self) -> bool {
+        const VIEW: u32 = ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE;
+        let metadata = ndms_effects::builtin_parameters(self.kind).unwrap_or_default();
+        self.kind == old.kind
+            && self.state == old.state
+            && self.params.len() == old.params.len()
+            && self.changes(old).all(|index| {
+                old.effect.supports_parameter(index as u32) || metadata[index].flags & VIEW != 0
+            })
+    }
+
+    fn continue_from(&mut self, old: &mut Self) {
+        self.effect
+            .continue_with_prepared_observation_from(&mut old.effect);
+        for index in 0..self.params.len() {
+            if self.params[index] != old.params[index] {
+                self.effect.set_parameter(index as u32, self.params[index]);
+            }
+        }
+    }
 }
 
 impl PadEffect<'_> {
@@ -440,21 +481,28 @@ struct Voice {
     band_two: f32,
     burst: u8,
     burst_time: f32,
+    /// The hit plays the sample from `position` to the end of its region.
+    sampled: bool,
     position: f64,
-}
-
-struct Sample {
-    audio: Audio,
-    rate: f64,
     start: f64,
     end: f64,
     reverse: bool,
 }
 
+struct Sample {
+    audio: Audio,
+    rate: f64,
+}
+
 #[derive(Default)]
 struct Pad {
     voice: Voice,
+    /// The buffer of the next hits, or of a hit that outlasts a switch to the synth.
     sample: Option<Sample>,
+    /// Whether the next hit plays the sample.
+    sampled: bool,
+    /// The bundle name of the pad's buffer, also while the pad plays its synth.
+    asset: Option<String>,
     punch: f32,
     tone: f32,
     drive: f32,
@@ -462,7 +510,8 @@ struct Pad {
     pan: [f32; 2],
     phase_step: f64,
     second_step: f64,
-    env_decay: f32,
+    /// For the synth and for the sample.
+    env_decay: [f32; 2],
     secondary_decay: f32,
 }
 
@@ -471,16 +520,13 @@ impl Pad {
         index: usize,
         values: &[f32; COUNT],
         sample: Option<Audio>,
+        asset: Option<String>,
         sample_rate: f64,
     ) -> Self {
         let mut pad = Self {
-            sample: sample.map(|audio| Sample {
-                audio,
-                rate: 1.,
-                start: 0.,
-                end: 0.,
-                reverse: false,
-            }),
+            sampled: sample.is_some(),
+            sample: sample.map(|audio| Sample { audio, rate: 1. }),
+            asset,
             ..Self::default()
         };
         pad.configure(index, values, sample_rate);
@@ -491,21 +537,18 @@ impl Pad {
         let [tune, decay, punch, tone, drive, level, pan]: [f32; 7] =
             values[index * 7..][..7].try_into().unwrap();
         let inverse_rate = 1.0 / sample_rate;
-        let seconds = decay_seconds(index, self.sample.is_some(), decay, punch);
-        let (hz, secondary) = if let Some(sample) = &mut self.sample {
+        if let Some(sample) = &mut self.sample {
             sample.rate = (f64::from(sample.audio.sample_rate) / sample_rate)
                 * ((f64::from(tune) - 0.5) * 2.0).exp2();
-            (0.0, 0.0)
-        } else {
-            match index {
-                0 => (exp_map(tune, 30.0, 120.0), 0.03 + 0.05 * tune),
-                1 => (exp_map(tune, 140.0, 330.0), 0.02),
-                2 => (exp_map(tune, 700.0, 1800.0), 0.01),
-                3 => (exp_map(tune, 900.0, 2600.0), 0.0),
-                4 | 5 => (exp_map(tune, 320.0, 900.0), 0.0),
-                6 => (exp_map(tune, 80.0, 300.0), 0.03 + 0.05 * tune),
-                _ => (exp_map(tune, 200.0, 1200.0), 0.0),
-            }
+        }
+        let (hz, secondary) = match index {
+            0 => (exp_map(tune, 30.0, 120.0), 0.03 + 0.05 * tune),
+            1 => (exp_map(tune, 140.0, 330.0), 0.02),
+            2 => (exp_map(tune, 700.0, 1800.0), 0.01),
+            3 => (exp_map(tune, 900.0, 2600.0), 0.0),
+            4 | 5 => (exp_map(tune, 320.0, 900.0), 0.0),
+            6 => (exp_map(tune, 80.0, 300.0), 0.03 + 0.05 * tune),
+            _ => (exp_map(tune, 200.0, 1200.0), 0.0),
         };
         let pan = pan * 2.0 - 1.0;
         let frequency = f64::from(hz) * inverse_rate;
@@ -526,7 +569,8 @@ impl Pad {
         self.phase_step = phase_step;
         self.second_step = second_step;
         self.pan = [1.0 - pan.max(0.0), 1.0 + pan.min(0.0)];
-        self.env_decay = decay_coef(seconds, sample_rate);
+        self.env_decay = [false, true]
+            .map(|sampled| decay_coef(decay_seconds(index, sampled, decay, punch), sample_rate));
         self.secondary_decay = decay_coef(secondary, sample_rate);
     }
 
@@ -542,47 +586,62 @@ impl Pad {
         voice.burst = 0;
         voice.burst_time = 0.0;
         voice.lowpass = [0.0; 2];
-        if let Some(sample) = &mut self.sample {
-            // RhythmVoiceDsp latches the region and direction only on retrigger.
+        voice.sampled = false;
+        if self.sampled
+            && let Some(sample) = &self.sample
+        {
+            // RhythmVoiceDsp latches the source, the region and the direction only on retrigger.
             let frames = sample.audio.frames.len() as f64;
-            sample.start = f64::from(region[0]) * frames;
-            sample.end = (sample.start + f64::from(region[1]) * frames)
-                .clamp(frames.min(sample.start + 48.0), frames);
-            sample.reverse = region[2] >= 0.5;
-            voice.position = if sample.reverse {
-                sample.start.max(sample.end - 1.0)
+            voice.sampled = true;
+            voice.start = f64::from(region[0]) * frames;
+            voice.end = (voice.start + f64::from(region[1]) * frames)
+                .clamp(frames.min(voice.start + 48.0), frames);
+            voice.reverse = region[2] >= 0.5;
+            voice.position = if voice.reverse {
+                voice.start.max(voice.end - 1.0)
             } else {
-                sample.start
+                voice.start
             };
+        }
+    }
+
+    /// Let the hit that plays on `old` ring out here, with its buffer if this pad has none.
+    fn continue_from(&mut self, old: &mut Self) {
+        std::mem::swap(&mut self.voice, &mut old.voice);
+        if self.voice.active && self.voice.sampled && self.sample.is_none() {
+            std::mem::swap(&mut self.sample, &mut old.sample);
         }
     }
 
     fn tick(&mut self, index: usize, inverse_rate: f64, rng: &mut u32) -> [f32; 2] {
         let voice = &mut self.voice;
-        if let Some(sample) = &self.sample {
+        let env_decay = self.env_decay[usize::from(voice.sampled)];
+        if voice.sampled
+            && let Some(sample) = &self.sample
+        {
             let mut frame = sample
                 .audio
                 .frames
                 .get(voice.position as usize)
                 .copied()
                 .unwrap_or([0.0; 2]);
-            let remaining = if sample.reverse {
-                voice.position - sample.start
+            let remaining = if voice.reverse {
+                voice.position - voice.start
             } else {
-                sample.end - voice.position
+                voice.end - voice.position
             };
             let fade = (remaining / (64.0 * sample.rate)).clamp(0.0, 1.0) as f32;
-            voice.position += if sample.reverse {
+            voice.position += if voice.reverse {
                 -sample.rate
             } else {
                 sample.rate
             };
-            voice.env *= self.env_decay;
+            voice.env *= env_decay;
             voice.active = voice.env >= 1e-4
-                && if sample.reverse {
-                    voice.position >= sample.start
+                && if voice.reverse {
+                    voice.position >= voice.start
                 } else {
-                    voice.position < sample.end
+                    voice.position < voice.end
                 };
             for (channel, lowpass) in frame.iter_mut().zip(&mut voice.lowpass) {
                 *lowpass += (0.05 + self.tone * 0.95) * (*channel * fade - *lowpass);
@@ -610,7 +669,7 @@ impl Pad {
                 let click = if voice.env > 0.6 { noise(rng) } else { 0.0 } * self.punch * 0.6;
                 let s = tanh_precise((sine(voice.phase) + click) * (1.0 + self.drive * 4.0));
                 voice.pitch_env *= self.secondary_decay;
-                voice.env *= self.env_decay;
+                voice.env *= env_decay;
                 s * voice.env * voice.velocity
             }
             1 => {
@@ -622,7 +681,7 @@ impl Pad {
                 voice.previous = n;
                 let mix = (1.0 - self.tone) * body + self.tone * voice.highpass;
                 let mix = tanh_precise(mix * (1.0 + self.drive * 3.0));
-                voice.env *= self.env_decay;
+                voice.env *= env_decay;
                 voice.noise_env *= self.secondary_decay;
                 (mix * voice.env + n * voice.noise_env * self.punch * 0.5) * voice.velocity
             }
@@ -639,7 +698,7 @@ impl Pad {
                 voice.env *= if voice.burst < 3 {
                     self.secondary_decay
                 } else {
-                    self.env_decay
+                    env_decay
                 };
                 s * voice.env * voice.velocity * 2.0
             }
@@ -652,7 +711,7 @@ impl Pad {
                 voice.band = g * hp + bp;
                 let lp = g * bp + voice.band_two;
                 voice.band_two = g * bp + lp;
-                voice.env *= self.env_decay;
+                voice.env *= env_decay;
                 tanh_precise(bp * (1.5 + self.drive * 3.0)) * voice.env * voice.velocity
             }
             4 | 5 => {
@@ -669,7 +728,7 @@ impl Pad {
                 let signal = (1.0 - self.tone) * metal + self.tone * noise(rng);
                 voice.highpass = 0.93 * (voice.highpass + signal - voice.previous);
                 voice.previous = signal;
-                voice.env *= self.env_decay;
+                voice.env *= env_decay;
                 tanh_precise(voice.highpass * (1.0 + self.drive * 2.0))
                     * voice.env
                     * voice.velocity
@@ -681,7 +740,7 @@ impl Pad {
                 let ring = sine(voice.phase) * sine(voice.second_phase);
                 let click = self.punch * noise(rng) * if voice.env > 0.7 { 0.5 } else { 0.0 };
                 let s = tanh_precise(ring * (1.0 + self.drive * 3.0) + click);
-                voice.env *= self.env_decay;
+                voice.env *= env_decay;
                 s * voice.env * voice.velocity
             }
         };
@@ -816,6 +875,7 @@ impl Rhythm {
             ..
         } = State::read(state, sample_rate)?;
         let mut sources: [Option<Audio>; PADS] = std::array::from_fn(|_| None);
+        let mut assets: [Option<String>; PADS] = Default::default();
         if let Some(items) = optional(instrument, "voiceSamples", Value::as_array)? {
             // Nota reloads each row on its own. One it cannot use leaves the pad as it was, and
             // a pad without a buffer plays its synth.
@@ -827,6 +887,10 @@ impl Rhythm {
                 };
                 let voice = optional(item, "voice", Value::as_i64)?.unwrap_or(0);
                 let synth = optional(item, "synth", Value::as_bool)?.unwrap_or(false);
+                if let Some(asset) = (usize::try_from(voice).ok()).and_then(|at| assets.get_mut(at))
+                {
+                    *asset = Some(reference.to_owned());
+                }
                 let Some(source) = usize::try_from(voice)
                     .ok()
                     .and_then(|voice| sources.get_mut(voice))
@@ -850,8 +914,10 @@ impl Rhythm {
             }
         }
         let rate = sample_rate;
-        let pads =
-            std::array::from_fn(|index| Pad::prepare(index, &values, sources[index].take(), rate));
+        let pads = std::array::from_fn(|index| {
+            let (source, asset) = (sources[index].take(), assets[index].take());
+            Pad::prepare(index, &values, source, asset, rate)
+        });
         let glue_coeffs = [0.005, 0.150, 0.7].map(|seconds| (-1.0 / (seconds * rate as f32)).exp());
         Ok(Self {
             pads,
@@ -903,6 +969,69 @@ impl Rhythm {
                 let fx = &mut self.effects[pad][insert];
                 fx.params[parameter as usize] = value;
                 fx.effect.set_parameter(parameter, value);
+            }
+        }
+    }
+
+    /// Take over the running machine after an edit of its steps, sources, effects or macros,
+    /// which Nota makes while the machine plays (RhythmMachine.cpp:207-265, 295-345). A sample
+    /// load swaps in a copy that only carries the bank switch (RhythmMachine.cpp:619-637).
+    /// Returns whether the sound plays on.
+    pub(crate) fn continue_from(&mut self, old: &mut Self) -> bool {
+        self.continue_pattern_from(old);
+        let mut pads = self.pads.iter().zip(&old.pads);
+        if self.rate != old.rate || !pads.all(|(next, old)| next.asset == old.asset) {
+            return false;
+        }
+        for (index, (next, old)) in self.pads.iter_mut().zip(&mut old.pads).enumerate() {
+            next.continue_from(old);
+            next.configure(index, &self.values, self.rate);
+        }
+        self.flashes = old.flashes;
+        self.glue_reduction = old.glue_reduction;
+        self.glue_peak = old.glue_peak;
+        self.glue_average = old.glue_average;
+        self.frame = old.frame;
+        self.audition_quiet = old.audition_quiet;
+        self.continue_effects_from(old);
+        true
+    }
+
+    /// An effect keeps its sound across edits of the chain. Prefer the slot it had, then an
+    /// identical effect that moved, then the same kind with other values.
+    fn continue_effects_from(&mut self, old: &mut Self) {
+        // A lane or a controller may have moved a macro away from the saved values.
+        for route in old.macros.iter().flatten() {
+            if let Target::Effect {
+                pad,
+                insert,
+                parameter,
+            } = route.target
+            {
+                let fx = &mut old.effects[pad][insert];
+                (fx.effect).set_parameter(parameter, fx.params[parameter as usize]);
+            }
+        }
+        for (next, old) in self.effects.iter_mut().zip(&mut old.effects) {
+            let mut continued = [false; EFFECTS];
+            let mut taken = [false; EFFECTS];
+            for pass in 0..3 {
+                for (at, next) in next.iter_mut().enumerate() {
+                    if continued[at] {
+                        continue;
+                    }
+                    let found = old.iter().enumerate().position(|(from, old)| {
+                        !taken[from]
+                            && next.follows(old)
+                            && (pass == 2
+                                || next.changes(old).next().is_none() && (pass == 1 || at == from))
+                    });
+                    if let Some(from) = found {
+                        next.continue_from(&mut old[from]);
+                        continued[at] = true;
+                        taken[from] = true;
+                    }
+                }
             }
         }
     }
@@ -1093,6 +1222,11 @@ impl Rhythm {
 }
 
 impl VoiceEngine for Rhythm {
+    // Drums ignore the pedal.
+    fn has_damper(&self) -> bool {
+        true
+    }
+
     fn rhythm_mut(&mut self) -> Option<&mut Rhythm> {
         Some(self)
     }
@@ -1149,7 +1283,7 @@ impl VoiceEngine for Rhythm {
             values[5 + PADS + index] = pad
                 .sample
                 .as_ref()
-                .filter(|s| pad.voice.active && !s.audio.frames.is_empty())
+                .filter(|s| pad.voice.active && pad.voice.sampled && !s.audio.frames.is_empty())
                 .map_or(-1.0, |s| {
                     (pad.voice.position / s.audio.frames.len() as f64) as f32
                 });

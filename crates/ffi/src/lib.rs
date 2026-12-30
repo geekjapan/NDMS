@@ -218,7 +218,10 @@ fn change(
         handle,
         NotaResult::InvalidArg,
         NotaResult::Unknown,
-        |engine| invoke(engine).err().unwrap_or(NotaResult::Ok),
+        |engine| {
+            engine.keep_played_parameters();
+            invoke(engine).err().unwrap_or(NotaResult::Ok)
+        },
     )
 }
 

@@ -28,6 +28,7 @@ use crate::{
 
 mod binaries;
 mod card;
+mod live;
 mod mcp;
 mod picture;
 mod presets;
@@ -57,6 +58,7 @@ pub(super) struct PluginInspector {
     editor: Option<ActiveEditor>,
     parameter_job: Option<mcp::parameters::Job>,
     pending_open: Option<(Target, bool)>,
+    live: live::Live,
     pub(super) focus: Option<super::HostedFocus>,
     approval: Option<(HostedApproval, HostedProcessing)>,
     pub(super) rack_request: Option<(super::RackHostedRequest, Option<ApprovedBinary>)>,
@@ -184,10 +186,6 @@ enum HostEvent {
 }
 
 impl ActiveEditor {
-    fn midi_enabled(&self) -> bool {
-        self.target.track != TrackId::MASTER && self.parameters_enabled()
-    }
-
     fn parameters_enabled(&self) -> bool {
         matches!(self.target.saved, SavedState::Insert(_))
             && self.capture.is_none()
@@ -236,7 +234,7 @@ impl ActiveEditor {
             return None;
         }
         let target = self.target.midi_device();
-        let learn = self.midi_enabled() && session.is_some();
+        let learn = self.parameters_enabled() && session.is_some();
         let focus = self.parameters.show(
             ui,
             &mut view,
@@ -301,6 +299,7 @@ impl super::DeviceEditor {
         self.plugins.save_card_pictures = enabled;
     }
 
+    /// The open editor on the selected track, for a controller's parameter pages.
     pub(crate) fn hosted_midi_surface(
         &self,
         session: &ProjectSession,
@@ -322,14 +321,46 @@ impl super::DeviceEditor {
         editor.parameters.midi_surface(editor.target.midi_device())
     }
 
+    /// The control that hardware or a phone moves. Nota begins an automation write there, and the
+    /// arrangement shows its lane (ControlApplier.cs:231-254, ControlParams.cs:97-121,
+    /// ArrangementView.Automation.cs:158).
+    fn moved_control(
+        &self,
+        session: &ProjectSession,
+        edit: &hosted::Edit,
+    ) -> Option<super::HostedFocus> {
+        let surfaces = self.hosted_midi_surfaces(session)?;
+        let device = edit.address.device;
+        let surface = surfaces.iter().find(|surface| surface.device == device)?;
+        surface.value(edit)?;
+        Some(super::HostedFocus {
+            stamp: session.stamp(),
+            track: device.track,
+            device: device.id,
+            plugin: device.plugin,
+            parameter: edit.address.parameter,
+            name: surface.parameter(edit.address)?.name.clone(),
+            normalized: edit.normalized,
+        })
+    }
+
     pub(crate) fn stage_hosted_midi(
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
-        edits: Vec<hosted::Edit>,
+        mut edits: Vec<hosted::Edit>,
     ) {
+        let mut moved = edits.iter().rev();
+        if let Some(focus) = moved.find_map(|edit| self.moved_control(session, edit)) {
+            self.plugins.focus = Some(focus);
+        }
+        edits.retain(|edit| !self.record_playing(session, edit));
+        let now = Instant::now();
+        for edit in &edits {
+            self.move_playing(edit, now);
+        }
         let Some(editor) = self.plugins.editor.as_mut().filter(|editor| {
-            editor.midi_enabled()
+            editor.parameters_enabled()
                 && editor.target.matches(
                     session,
                     &self.plugins.binaries,
@@ -678,6 +709,14 @@ impl PluginInspector {
         self.binaries.select_discovered(session, format, path);
     }
 
+    pub(super) fn select_registered_unit(
+        &mut self,
+        session: &ProjectSession,
+        unit: ndms_plugins::RegisteredUnit,
+    ) {
+        self.binaries.select_registered(session, unit);
+    }
+
     pub(super) fn review_discovered_plugins(
         &mut self,
         ui: &mut Ui,
@@ -741,7 +780,9 @@ impl PluginInspector {
                     .matches(session, &self.binaries, &self.rack_approved)
             })
         });
-        if let Some((target, native_first)) = self.pending_open.take()
+        if let Some((target, native_first)) = self
+            .pending_open
+            .take_if(|(target, _)| !self.live.moved(target.device))
             && self.editor.is_none()
             && let Some(session) = session
                 .filter(|session| target.matches(session, &self.binaries, &self.rack_approved))
@@ -1174,7 +1215,7 @@ impl PluginInspector {
             } else {
                 if view.full {
                     ui.label(theme::secondary(
-                        "Load plug-in parameters to use MIDI Learn mappings for this device.",
+                        "Load plug-in parameters to learn MIDI controls. Learned controls also work while the plug-in plays without its editor.",
                     ));
                 }
                 if facts.is_none() {

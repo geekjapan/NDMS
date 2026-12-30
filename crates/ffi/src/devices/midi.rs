@@ -287,6 +287,7 @@ pub extern "C" fn nota_midi_effect_get_param(
     parameter: i32,
 ) -> f32 {
     access(handle, 0.0, 0.0, |engine| {
+        engine.keep_played_parameters();
         let Some(row) = row(engine, track, index) else {
             return 0.0;
         };

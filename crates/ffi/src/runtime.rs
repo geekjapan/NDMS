@@ -329,16 +329,18 @@ impl Runtime {
         }
     }
 
-    fn start(
+    fn start_io(
         &mut self,
         mut graph: GraphSources<'_>,
         negotiation: OutputNegotiation,
         frame: u64,
         playing: bool,
         routing_activity: ndms_engine::RoutingActivityPlan,
-    ) -> Result<(), NotaResult> {
+    ) -> Result<(), StartError> {
         let rate = negotiation.config().sample_rate;
-        let (mut renderer, provider) = graph.prepare(negotiation.config())?;
+        let (mut renderer, provider) = graph
+            .prepare(negotiation.config())
+            .map_err(StartError::Other)?;
         renderer.bind_sleep_inhibition(Arc::clone(&self.sleep_inhibited));
         renderer.seek(frame);
         let external =
@@ -351,21 +353,24 @@ impl Runtime {
         );
         renderer
             .preload_streaming_at(frame)
-            .map_err(|_| NotaResult::Unknown)?;
+            .map_err(|_| StartError::Other(NotaResult::Unknown))?;
         let master_stereo = StereoMaster::default();
         let hybrid = if renderer_has_hosted(&renderer) {
             None
         } else {
-            self.hybrid.attach(&mut renderer, graph.document, frame)?
+            self.hybrid
+                .attach(&mut renderer, graph.document, frame)
+                .map_err(StartError::Other)?
         };
         let mut readback = GraphReadback::prepare(
             &mut renderer,
             master_stereo.clone(),
             &self.device_telemetry,
             Some(routing_activity),
-        )?;
+        )
+        .map_err(StartError::Other)?;
         readback.hybrid = hybrid;
-        let stamp = self.next_stamp()?;
+        let stamp = self.next_stamp().map_err(StartError::Other)?;
         self.stop();
         let mut mixer = self.preview.attach(rate);
         let master_output = master_stereo.clone();
@@ -379,9 +384,9 @@ impl Runtime {
         );
         let mut output = match opened {
             Ok(output) => output,
-            Err(_) => {
+            Err(error) => {
                 self.preview.detach();
-                return Err(NotaResult::AudioDevice);
+                return Err(StartError::Io(error));
             }
         };
         self.external_midi.commit(external);
@@ -1089,17 +1094,15 @@ impl Engine {
             return Err(NotaResult::AlreadyRunning);
         }
         if self.runtime.running() && !restart {
-            #[cfg(target_os = "linux")]
+            #[cfg(not(all(windows, target_pointer_width = "64")))]
             if !self.recording.active()
                 && self
                     .runtime
                     .running_config()
                     .is_some_and(OutputConfig::is_silent)
                 && let Ok(settings) = self.audio.output_settings()
-                && settings.device_id.is_none()
-                && let Ok(native) = Output::negotiate(&settings)
             {
-                return self.start_negotiated(native);
+                return self.try_leave_silent_output(&settings);
             }
             return Ok(());
         }
@@ -1122,9 +1125,7 @@ impl Engine {
         #[cfg(all(windows, target_pointer_width = "64"))]
         let started = self.start_windows_output(settings);
         #[cfg(not(all(windows, target_pointer_width = "64")))]
-        let started = Output::negotiate_playback(&settings)
-            .map_err(|_| NotaResult::AudioDevice)
-            .and_then(|negotiation| self.start_negotiated(negotiation));
+        let started = self.start_shared_output(&settings);
         if started.is_err() && self.audio.output_error_empty() {
             self.audio.set_output_state(
                 self.runtime.output_config(),
@@ -1136,38 +1137,91 @@ impl Engine {
         started
     }
 
+    #[cfg(not(all(windows, target_pointer_width = "64")))]
+    fn start_shared_output(
+        &mut self,
+        settings: &ndms_io::OutputSettings,
+    ) -> Result<(), NotaResult> {
+        let outcome = open_shared_output_with(
+            settings,
+            Output::negotiate_saved,
+            |negotiation| self.start_negotiated_io(negotiation),
+            Output::negotiate_silent,
+        )?;
+        self.audio.set_output_state(
+            self.runtime.output_config(),
+            outcome.reason,
+            false,
+            outcome.silent,
+        );
+        Ok(())
+    }
+
+    #[cfg(not(all(windows, target_pointer_width = "64")))]
+    fn try_leave_silent_output(
+        &mut self,
+        settings: &ndms_io::OutputSettings,
+    ) -> Result<(), NotaResult> {
+        if let Some(outcome) = leave_silent_output_with(
+            settings,
+            Output::negotiate_saved,
+            |negotiation| self.start_negotiated_io(negotiation),
+            Output::negotiate_silent,
+        )? {
+            self.audio.set_output_state(
+                self.runtime.output_config(),
+                outcome.reason,
+                false,
+                outcome.silent,
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     pub(crate) fn start_negotiated(
         &mut self,
         negotiation: OutputNegotiation,
     ) -> Result<(), NotaResult> {
+        self.start_negotiated_io(negotiation)
+            .map_err(StartError::into_result)
+    }
+
+    fn start_negotiated_io(&mut self, negotiation: OutputNegotiation) -> Result<(), StartError> {
         if self.automation_write.tempo_written() {
-            return Err(NotaResult::AlreadyRunning);
+            return Err(StartError::Other(NotaResult::AlreadyRunning));
         }
-        self.check_capture_format(false, Some(f64::from(negotiation.config().sample_rate)))?;
-        let document = self.playback_document()?;
-        let overrides = self.streaming_overrides(&document, None)?;
+        self.check_capture_format(false, Some(f64::from(negotiation.config().sample_rate)))
+            .map_err(StartError::Other)?;
+        let document = self.playback_document().map_err(StartError::Other)?;
+        let overrides = self
+            .streaming_overrides(&document, None)
+            .map_err(StartError::Other)?;
         let frame = match self.runtime.position() {
             Some((frame, _)) => frame,
-            None => self.device_start_frame(negotiation.config().sample_rate)?,
+            None => self
+                .device_start_frame(negotiation.config().sample_rate)
+                .map_err(StartError::Other)?,
         };
         let playing = self.playing();
         let routing_activity = self.routing_activity_plan();
         let track_ids = self.ordered_track_ids();
-        self.close_midi_inputs()?;
+        self.close_midi_inputs().map_err(StartError::Other)?;
         let (runtime, graph) = self.graph_sources(&document, &overrides, &track_ids);
-        runtime.start(graph, negotiation, frame, playing, routing_activity)?;
+        runtime.start_io(graph, negotiation, frame, playing, routing_activity)?;
         let config = self
             .runtime
             .output_config()
-            .ok_or(NotaResult::AudioDevice)?;
-        self.set_mode(false, Some(f64::from(config.sample_rate)))?;
-        #[cfg(target_os = "linux")]
+            .ok_or(StartError::Other(NotaResult::AudioDevice))?;
+        self.set_mode(false, Some(f64::from(config.sample_rate)))
+            .map_err(StartError::Other)?;
+        #[cfg(not(all(windows, target_pointer_width = "64")))]
         let (reason, silent) = if config.is_silent() {
             ("No default audio output device", true)
         } else {
             ("", false)
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(windows, target_pointer_width = "64"))]
         let (reason, silent) = ("", false);
         self.audio
             .set_output_state(Some(config), reason.into(), false, silent);
@@ -1424,5 +1478,316 @@ fn silent_clock_reports_its_abi_status_without_an_output_device() {
     crate::nota_engine_destroy(engine);
 }
 
+#[derive(Debug)]
+enum StartError {
+    Io(ndms_io::IoError),
+    Other(NotaResult),
+}
+
+impl StartError {
+    fn into_result(self) -> NotaResult {
+        match self {
+            Self::Io(_) => NotaResult::AudioDevice,
+            Self::Other(result) => result,
+        }
+    }
+}
+
+#[cfg(not(all(windows, target_pointer_width = "64")))]
+#[derive(Debug, PartialEq, Eq)]
+struct SharedOutcome {
+    reason: String,
+    silent: bool,
+}
+
+#[cfg(not(all(windows, target_pointer_width = "64")))]
+fn open_shared_output_with<N, F, S, Z>(
+    settings: &ndms_io::OutputSettings,
+    mut negotiate: F,
+    mut start: S,
+    silent: Z,
+) -> Result<SharedOutcome, NotaResult>
+where
+    F: FnMut(&ndms_io::OutputSettings) -> Result<N, ndms_io::IoError>,
+    S: FnMut(N) -> Result<(), StartError>,
+    Z: FnOnce() -> N,
+{
+    let mut attempt = settings.clone();
+    let mut reason = String::new();
+    loop {
+        let error = match negotiate(&attempt) {
+            Ok(negotiation) => match start(negotiation) {
+                Ok(()) => {
+                    return Ok(SharedOutcome {
+                        reason,
+                        silent: false,
+                    });
+                }
+                Err(StartError::Io(error)) => error,
+                Err(StartError::Other(result)) => return Err(result),
+            },
+            Err(error) => error,
+        };
+        if reason.is_empty() {
+            reason = error.to_string();
+        }
+        if let Some(next) = attempt.after_failure(&error) {
+            attempt = next;
+            continue;
+        }
+        if !error.is_output_failure() {
+            return Err(NotaResult::AudioDevice);
+        }
+        start(silent()).map_err(StartError::into_result)?;
+        if reason.is_empty() {
+            reason = "No default audio output device".into();
+        }
+        return Ok(SharedOutcome {
+            reason,
+            silent: true,
+        });
+    }
+}
+
+#[cfg(not(all(windows, target_pointer_width = "64")))]
+fn leave_silent_output_with<N, F, S, Z>(
+    settings: &ndms_io::OutputSettings,
+    mut negotiate: F,
+    mut start: S,
+    silent: Z,
+) -> Result<Option<SharedOutcome>, NotaResult>
+where
+    F: FnMut(&ndms_io::OutputSettings) -> Result<N, ndms_io::IoError>,
+    S: FnMut(N) -> Result<(), StartError>,
+    Z: FnOnce() -> N,
+{
+    let mut attempt = settings.clone();
+    let mut reason = String::new();
+    let first = loop {
+        match negotiate(&attempt) {
+            Ok(negotiation) => break (attempt, negotiation),
+            Err(error) => {
+                if reason.is_empty() {
+                    reason = error.to_string();
+                }
+                let Some(next) = attempt.after_failure(&error) else {
+                    return Ok(None);
+                };
+                attempt = next;
+            }
+        }
+    };
+    let (mut attempt, mut current) = first;
+    loop {
+        let error = match start(current) {
+            Ok(()) => {
+                return Ok(Some(SharedOutcome {
+                    reason,
+                    silent: false,
+                }));
+            }
+            Err(StartError::Io(error)) => error,
+            Err(StartError::Other(result)) => return Err(result),
+        };
+        if reason.is_empty() {
+            reason = error.to_string();
+        }
+        let mut step_error = error;
+        let next = loop {
+            let Some(candidate) = attempt.after_failure(&step_error) else {
+                break None;
+            };
+            attempt = candidate;
+            match negotiate(&attempt) {
+                Ok(negotiation) => break Some(negotiation),
+                Err(err) => {
+                    if !err.is_output_failure() {
+                        return Err(NotaResult::AudioDevice);
+                    }
+                    step_error = err;
+                }
+            }
+        };
+        match next {
+            Some(negotiation) => current = negotiation,
+            None => {
+                if !step_error.is_output_failure() {
+                    return Err(NotaResult::AudioDevice);
+                }
+                start(silent()).map_err(StartError::into_result)?;
+                return Ok(Some(SharedOutcome {
+                    reason,
+                    silent: true,
+                }));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod frozen_graph;
+
+#[cfg(all(test, not(all(windows, target_pointer_width = "64"))))]
+#[test]
+fn shared_output_start_failure_tries_default_before_silence_and_leaving_silence_retries_saved() {
+    use ndms_io::{IoError, OutputSettings};
+
+    let saved = OutputSettings {
+        device_id: Some("usb-dac".into()),
+        sample_rate: Some(96_000),
+        buffer_frames: Some(128),
+        ..OutputSettings::default()
+    };
+
+    let backend = |detail: &str| IoError::AudioBackend {
+        operation: "start",
+        detail: detail.into(),
+    };
+
+    // 1. Saved device negotiates but fails to start: tries system default before silence.
+    let mut negotiated = Vec::new();
+    let mut started = Vec::new();
+    let outcome = open_shared_output_with(
+        &saved,
+        |s| {
+            negotiated.push((s.device_id.clone(), s.sample_rate, s.buffer_frames));
+            Ok(s.device_id.clone().unwrap_or_else(|| "default".into()))
+        },
+        |id| {
+            started.push(id.clone());
+            if id == "usb-dac" {
+                Err(StartError::Io(backend("device busy")))
+            } else {
+                Ok(())
+            }
+        },
+        || "silent".into(),
+    )
+    .unwrap();
+    assert_eq!(
+        negotiated,
+        [
+            (Some("usb-dac".into()), Some(96_000), Some(128)),
+            (None, None, None),
+        ]
+    );
+    assert_eq!(started, ["usb-dac", "default"]);
+    assert!(!outcome.silent);
+    assert!(outcome.reason.contains("device busy"), "{outcome:?}");
+
+    // 2. Both saved and default fail to start: falls back to silent after trying default.
+    let mut started = Vec::new();
+    let outcome = open_shared_output_with(
+        &saved,
+        |s| Ok(s.device_id.clone().unwrap_or_else(|| "default".into())),
+        |id| {
+            started.push(id.clone());
+            if id == "silent" {
+                Ok(())
+            } else {
+                Err(StartError::Io(backend(&format!("{id} busy"))))
+            }
+        },
+        || "silent".into(),
+    )
+    .unwrap();
+    assert_eq!(started, ["usb-dac", "default", "silent"]);
+    assert!(outcome.silent);
+    assert!(outcome.reason.contains("usb-dac busy"), "{outcome:?}");
+
+    // 3. Unsupported rate on saved retries saved at native rate, then default, then silent.
+    let mut negotiated = Vec::new();
+    let outcome = open_shared_output_with(
+        &saved,
+        |s| {
+            negotiated.push((s.device_id.clone(), s.sample_rate, s.buffer_frames));
+            if s.device_id.is_some() && s.sample_rate.is_some() {
+                Err(IoError::UnsupportedOutputConfig)
+            } else {
+                Ok(s.device_id.clone().unwrap_or_else(|| "default".into()))
+            }
+        },
+        |id| {
+            if id == "usb-dac" {
+                Err(StartError::Io(backend("native rate busy")))
+            } else {
+                Ok(())
+            }
+        },
+        || "silent".into(),
+    )
+    .unwrap();
+    assert_eq!(
+        negotiated,
+        [
+            (Some("usb-dac".into()), Some(96_000), Some(128)),
+            (Some("usb-dac".into()), None, Some(128)),
+            (None, None, None),
+        ]
+    );
+    assert!(!outcome.silent);
+
+    // Non-output configuration errors fail immediately without falling back to default or silent.
+    assert_eq!(
+        open_shared_output_with(
+            &saved,
+            |_| Err::<String, _>(IoError::OverlappingCue),
+            |_| panic!("must not start after non-output error"),
+            || panic!("must not open silent after non-output error"),
+        ),
+        Err(NotaResult::AudioDevice)
+    );
+
+    // 4. Leaving silence tries the saved device first, then default, and stays silent if none.
+    let mut tried = Vec::new();
+    let stayed = leave_silent_output_with(
+        &saved,
+        |s| {
+            tried.push(s.device_id.clone());
+            Err::<String, _>(IoError::NoDefaultOutput)
+        },
+        |_| panic!("must not stop silent output when nothing negotiates"),
+        || "silent".into(),
+    )
+    .unwrap();
+    assert_eq!(tried, [Some("usb-dac".into()), None]);
+    assert_eq!(stayed, None);
+
+    let mut started = Vec::new();
+    let left = leave_silent_output_with(
+        &saved,
+        |s| {
+            if s.device_id.is_some() {
+                Err(IoError::AudioDeviceUnavailable("usb-dac".into()))
+            } else {
+                Ok("default".to_owned())
+            }
+        },
+        |id| {
+            started.push(id);
+            Ok(())
+        },
+        || "silent".into(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(started, ["default"]);
+    assert!(!left.silent);
+    assert!(!left.reason.is_empty());
+
+    let mut started = Vec::new();
+    let back_to_saved = leave_silent_output_with(
+        &saved,
+        |s| Ok(s.device_id.clone().unwrap_or_else(|| "default".into())),
+        |id| {
+            started.push(id);
+            Ok(())
+        },
+        || "silent".into(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(started, ["usb-dac"]);
+    assert!(!back_to_saved.silent);
+    assert!(back_to_saved.reason.is_empty());
+}

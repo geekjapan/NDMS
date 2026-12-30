@@ -344,18 +344,12 @@ impl<'a> Stage<'a> {
         }
 
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-        let result: io::Result<()> = {
-            use rustix::fs::{RenameFlags, renameat_with};
-
-            renameat_with(
-                &destination.directory,
-                from.file_name().expect("staging directory has a name"),
-                &destination.directory,
-                to.file_name().expect("destination has a name"),
-                RenameFlags::NOREPLACE,
-            )
-            .map_err(Into::into)
-        };
+        let result = rename_new(
+            &destination.directory,
+            Path::new(from.file_name().expect("staging directory has a name")),
+            &destination.directory,
+            Path::new(to.file_name().expect("destination has a name")),
+        );
 
         #[cfg(windows)]
         let result = publish_new_bundle_on_windows(from, to);
@@ -447,6 +441,34 @@ fn open_staged_directory(destination: &Destination, path: &Path) -> Result<File,
     openat(&destination.directory, name, flags, Mode::empty())
         .map(Into::into)
         .map_err(|error| rustix_error(path, error))
+}
+
+/// Whether the disk refused the flags of a rename and not the rename. Linux answers EINVAL and
+/// macOS ENOTSUP.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+pub fn lacks_rename_flags(error: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS].contains(&error)
+}
+
+/// Rename an entry to a name that nothing uses. On a disk without such a rename the name is looked
+/// up first, and a folder still never lands on a file or on a folder that holds something.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+pub fn rename_new(from: &File, name: &Path, to: &File, new_name: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, RenameFlags, renameat, renameat_with, statat};
+    use rustix::io::Errno;
+
+    match renameat_with(from, name, to, new_name, RenameFlags::NOREPLACE) {
+        Err(error) if lacks_rename_flags(error) => {
+            match statat(to, new_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+                Err(Errno::NOENT) => {}
+                Err(error) => return Err(error.into()),
+            }
+            renameat(from, name, to, new_name).map_err(Into::into)
+        }
+        result => result.map_err(Into::into),
+    }
 }
 
 /// Publish a staged bundle to an unused path on the same volume, requesting write-through.

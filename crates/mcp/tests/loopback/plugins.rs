@@ -1139,6 +1139,56 @@ fn f1659_master_plugins_share_parameters_mappings_and_state_like_track_plugins()
     let read = json!({"device":in_rack,"raw":true});
     let mapped = result(&run(&mut server, &mut session, "get_device_state", read));
     assert_eq!(mapped["parameters"][0]["value"], 0.25);
+
+    // DeviceParameters.cs:97 writes past the macro, and the macro keeps its place. The value
+    // stays through other edits until that macro moves (RackCore.cpp:333).
+    let value =
+        |server: &mut McpServer,
+         session: &mut ProjectSession,
+         run: &mut dyn FnMut(&mut McpServer, &mut ProjectSession, &str, Value) -> Value| {
+            let read = json!({"device":in_rack,"raw":true});
+            result(&run(server, session, "get_device_state", read))["parameters"][0]["value"]
+                .clone()
+        };
+    let write = json!({"device":in_rack,"raw":[{"index":0,"value":0.625}]});
+    let written = result(&run(&mut server, &mut session, "set_device_params", write));
+    assert_eq!(written["parameters"][0]["value"], 0.625);
+    assert_eq!(value(&mut server, &mut session, &mut run), 0.625);
+    let macros = session.rack_state(root).unwrap().macro_values;
+    assert_eq!(macros[2], 0.75);
+    let marked = |session: &ProjectSession| {
+        session.playback_document().unwrap().manifest()["master"]["devices"][0]["directParameters"]
+            .clone()
+    };
+    assert_eq!(
+        marked(&session),
+        json!([{"drum":null,"chain":0,"slot":0,"parameter":0}])
+    );
+    let saved = session.document().manifest().clone();
+    assert!(saved["master"]["devices"][0]["directParameters"].is_null());
+    let reopened = ProjectSession::new(session.document().clone());
+    assert!(marked(&reopened).is_null(), "a song starts from its macros");
+
+    let tempo = Command::SetTempo { bpm: 97. };
+    session.apply(session.stamp(), &[tempo]).unwrap();
+    assert_eq!(value(&mut server, &mut session, &mut run), 0.625);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(value(&mut server, &mut session, &mut run), 0.625);
+    result(&run(
+        &mut server,
+        &mut session,
+        "set_effect_rack_macro",
+        json!({"trackId":0,"deviceIndex":0,"macro":2,"value":0.5}),
+    ));
+    assert_eq!(value(&mut server, &mut session, &mut run), 0.5);
+    assert!(marked(&session).is_null());
+
+    // Undoing the write loads the rack again, so its macros win.
+    let write = json!({"device":in_rack,"raw":[{"index":0,"value":0.875}]});
+    result(&run(&mut server, &mut session, "set_device_params", write));
+    assert_eq!(value(&mut server, &mut session, &mut run), 0.875);
+    session.undo(session.stamp()).unwrap();
+    assert!(marked(&session).is_null());
     owner(&mut server, &mut session, |client| {
         let saved = result(&client.tool(
             "get_plugin_state",

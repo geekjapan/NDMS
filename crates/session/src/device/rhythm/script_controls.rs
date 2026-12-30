@@ -160,18 +160,15 @@ impl ScriptRhythmControls {
                 if index >= chain.len() {
                     return Err(invalid("unknown Rhythm insert"));
                 }
-                let targets = self.macros.iter().flat_map(|entry| &entry.targets);
-                if targets.into_iter().any(|target| {
+                chain.remove(index);
+                self.remove_mappings(|_, target| {
                     target.voice == i32::from(*voice) && target.device == index as i32
-                }) {
-                    return Err(invalid("Rhythm insert is a macro target"));
-                }
+                });
                 for target in self.macros.iter_mut().flat_map(|entry| &mut entry.targets) {
                     if target.voice == i32::from(*voice) && target.device > index as i32 {
                         target.device -= 1;
                     }
                 }
-                chain.remove(index);
                 json!(true)
             }
             SetVoiceFx {
