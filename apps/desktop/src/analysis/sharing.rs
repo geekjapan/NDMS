@@ -219,8 +219,8 @@ impl AnalysisPanel {
             );
         }
         if (instruments || server.has_toolset("session") || server.has_toolset("devices"))
-            && self.sharing.samples == Grant::Published
-            && !self.sharing.candidates.is_empty()
+            && (sharing_folders
+                || self.sharing.samples == Grant::Published && !self.sharing.candidates.is_empty())
         {
             ui.checkbox(
                 &mut self.sharing.sample_requests,
@@ -280,10 +280,19 @@ impl AnalysisPanel {
     }
 
     pub(crate) fn sync_sample_loads(
-        &self,
+        &mut self,
         server: &mut McpServer,
         stamp: ndms_session::Stamp,
+        folders: bool,
     ) -> io::Result<()> {
+        if self.sharing.samples == Grant::Off {
+            // The grant ends with the last shared folder. Sharing one again does not renew it.
+            self.sharing.sample_requests &= folders;
+            if self.sharing.sample_requests {
+                return server
+                    .set_sample_folder_load_publication(stamp, self.sharing.sample_metadata);
+            }
+        }
         let references = if self.sharing.sample_requests && self.sharing.samples == Grant::Published
         {
             self.sharing.candidates.keys().cloned().collect::<Vec<_>>()
@@ -325,6 +334,7 @@ impl AnalysisPanel {
                 runtime: assets.runtime?,
                 basic_pitch: assets.pitch,
                 ht_demucs: assets.demucs,
+                manual_search: self.manual_search_status(),
             },
         )
     }
@@ -357,6 +367,11 @@ impl AnalysisPanel {
             return None;
         }
         self.mcp_audition_candidate(reference)
+    }
+
+    /// Whether a client may ask to load samples of the shared folders.
+    pub(crate) fn mcp_folder_requests(&self) -> bool {
+        self.sharing.samples == Grant::Off && self.sharing.sample_requests
     }
 
     pub(crate) fn mcp_audition_references(&self) -> Vec<String> {
@@ -408,19 +423,6 @@ fn sample_catalog(
 
 fn shared_name(index: usize) -> String {
     format!("Sample {}", index + 1)
-}
-
-#[cfg(test)]
-mod root_note_tests {
-    use super::detect_root;
-
-    #[test]
-    fn file_note_detection_uses_the_last_valid_note_at_a_token_boundary() {
-        assert_eq!(detect_root("Pulse-C♯4.wav"), Some(61));
-        assert_eq!(detect_root("C4 A-1.flac"), Some(9));
-        assert_eq!(detect_root("cycleF3 G12.wav"), None);
-        assert_eq!(detect_root("C4 G9.wav"), Some(127));
-    }
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

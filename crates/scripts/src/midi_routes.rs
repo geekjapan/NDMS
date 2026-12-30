@@ -10,27 +10,65 @@ use ndms_session::{ExternalMidiDestination, MidiInputRouting};
 
 use crate::{project_view::ProjectView, wire::Edit};
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedMidiInput {
+    /// Host-only identifier matched against the project manifest before IPC.
+    pub project_uid: String,
+    pub handle: String,
+    pub name: String,
+    pub availability: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedMidiOutput {
+    /// Host-only identifier matched against the project manifest before IPC.
+    pub project_uid: String,
+    pub handle: String,
+    pub name: String,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(crate) struct MidiInputPort {
+    pub(crate) channels: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) availability: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) enum MidiRouteInput {
     All(u16),
-    Ports(Vec<u16>),
+    Ports(Vec<MidiInputPort>),
 }
 
 impl From<MidiInputRouting> for MidiRouteInput {
     fn from(input: MidiInputRouting) -> Self {
         match input {
             MidiInputRouting::All(channels) => Self::All(channels),
-            MidiInputRouting::Ports(ports) => {
-                Self::Ports(ports.into_iter().map(|port| port.channels).collect())
-            }
+            MidiInputRouting::Ports(ports) => Self::Ports(
+                ports
+                    .into_iter()
+                    .map(|port| MidiInputPort {
+                        channels: port.channels,
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
         }
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct ExternalMidi {
     channel: Option<u8>,
     configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) output_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) output_name: Option<String>,
 }
 
 impl ExternalMidi {
@@ -43,7 +81,14 @@ impl ExternalMidi {
             configured: settings["outputUid"]
                 .as_str()
                 .is_some_and(|uid| !uid.is_empty()),
+            output_handle: None,
+            output_name: None,
         }
+    }
+
+    pub(crate) fn share_output(&mut self, handle: String, name: String) {
+        self.output_handle = Some(handle);
+        self.output_name = Some(name);
     }
 
     #[cfg(feature = "worker")]
@@ -113,9 +158,12 @@ pub(crate) fn stage(
                 .resolve_output(output_uid, local_run && !project.transport.playing)?;
             let channel = ExternalMidiDestination::parse_channel(channel)?;
             project.midi_roles.forget_track(track_id);
+            let shared_name = project.midi_roles.output_name();
             track.external_midi = ExternalMidi {
                 configured: true,
                 channel: Some(channel),
+                output_handle: shared_name.is_some().then(|| output_uid.clone()),
+                output_name: shared_name,
             };
             ExternalMidiDestination::Port {
                 uid,
@@ -151,8 +199,23 @@ pub(crate) fn query(
             .find(|track| track.id == track_id && track.instrument_kind == 19)
             .ok_or("Track is not an External MIDI track")?;
         let destination = destination(project, track)?;
+        let (output_uid, output_name, role) = match project.midi_roles.route_role(track)? {
+            Some((_, role)) => (
+                Value::Null,
+                role.and_then(|row| row.get("outputName"))
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map_or(Value::Null, |name| json!(name)),
+                destination["name"].clone(),
+            ),
+            None => (
+                destination["key"].clone(),
+                destination["name"].clone(),
+                Value::Null,
+            ),
+        };
         return Ok(json!({
-            "outputUid":null, "outputName":null, "role":destination["name"],
+            "outputUid":output_uid, "outputName":output_name, "role":role,
             "channel":destination["detail"], "availability":destination["availability"],
             "dropped":null,
         }));
@@ -197,9 +260,20 @@ fn routes(project: &ProjectView, filters: Filters) -> Result<Value, &'static str
             MidiRouteInput::Ports(ports) => (
                 false,
                 String::new(),
-                ports.iter().map(|mask| json!({
-                    "key":null,"name":null,"detail":channel_label(*mask),"availability":"configured",
-                })).collect(),
+                ports
+                    .iter()
+                    .map(|port| {
+                        let name = port
+                            .name
+                            .as_deref()
+                            .map(|name| label(name, "Selected MIDI input"));
+                        let availability = port.availability.as_deref().unwrap_or("configured");
+                        json!({
+                            "key":port.handle,"name":name,"detail":channel_label(port.channels),
+                            "availability":availability,
+                        })
+                    })
+                    .collect(),
             ),
         };
         if let Some(source) = filters
@@ -207,6 +281,7 @@ fn routes(project: &ProjectView, filters: Filters) -> Result<Value, &'static str
             .as_deref()
             .filter(|source| !source.is_empty())
             && !(all && source == "all")
+            && !inputs.iter().any(|input| input["key"] == source)
             && !sources
                 .iter()
                 .any(|id| tracks.contains_key(id) && source == format!("track:{id}"))
@@ -218,11 +293,22 @@ fn routes(project: &ProjectView, filters: Filters) -> Result<Value, &'static str
         } else {
             Value::Null
         };
+        let role_output_uid = (track.instrument_kind == 19)
+            .then(|| {
+                project
+                    .midi_roles
+                    .route_role(track)
+                    .ok()
+                    .flatten()
+                    .and_then(|(_, role)| role?.get("outputUid")?.as_str())
+            })
+            .flatten();
         if let Some(filter) = filters
             .destination
             .as_deref()
             .filter(|filter| !filter.is_empty())
             && destination["key"] != filter
+            && role_output_uid != Some(filter)
         {
             continue;
         }
@@ -264,23 +350,31 @@ fn destination(
             let name =
                 role.map(|role| label(role["name"].as_str().unwrap_or_default(), "Output role"));
             let status = role.map_or("missing", |row| {
-                if row["configured"] == true {
-                    "configured"
-                } else {
-                    "unbound"
-                }
+                row["availability"]
+                    .as_str()
+                    .unwrap_or(if row["configured"] == true {
+                        "configured"
+                    } else {
+                        "unbound"
+                    })
             });
             (key, name, status)
         }
-        None => (
-            None,
-            None,
-            if track.external_midi.configured {
+        None => {
+            let key = track.external_midi.output_handle.clone();
+            let name =
+                track.external_midi.output_name.as_deref().map(|name| {
+                    label(name, ndms_session::ExternalMidiDestination::SELECTED_OUTPUT)
+                });
+            let status = if key.is_some() {
+                "available"
+            } else if track.external_midi.configured {
                 "configured"
             } else {
                 "none"
-            },
-        ),
+            };
+            (key, name, status)
+        }
     };
     Ok(json!({
         "key": key, "name": name, "detail":track.external_midi.channel(), "availability":availability,

@@ -908,8 +908,6 @@ fn f1121_what_follows_the_mosaic_waveform_stays_in_place_when_it_arrives() {
 
 #[test]
 fn mosaic_waveform_edits_large_stereo_sample_after_reopen() {
-    use std::time::{Duration, Instant};
-
     use eframe::egui::accesskit::{Action, ActionData, ActionRequest};
 
     let frames = 9_000_000;
@@ -929,9 +927,12 @@ fn mosaic_waveform_edits_large_stereo_sample_after_reopen() {
     drop(h);
     let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
     let mut h = Harness::with_session(reopened);
-    let deadline = Instant::now() + Duration::from_secs(10);
     let field = loop {
         let output = h.render();
+        assert!(
+            find_text_position(&output.shapes, "Waveform unavailable").is_none(),
+            "reopened stereo waveform failed to load"
+        );
         let tree = output.platform_output.accesskit_update.unwrap();
         if let Some((field, node)) = tree.nodes.iter().find(|(_, node)| {
             node.label() == Some("Sample end") && node.supports_action(Action::SetValue)
@@ -943,10 +944,10 @@ fn mosaic_waveform_edits_large_stereo_sample_after_reopen() {
             break *field;
         }
         assert!(
-            Instant::now() < deadline,
-            "reopened stereo waveform did not load"
+            find_text_position(&output.shapes, "Loading waveform…").is_some(),
+            "reopened stereo waveform stopped loading before Sample end appeared"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::yield_now();
     };
     let end = (frames - 128) as f64;
     let (_, commands) = h.frame(vec![Event::AccessKitActionRequest(ActionRequest {

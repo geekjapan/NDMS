@@ -285,6 +285,112 @@ fn f0170_an_audio_header_picks_its_record_input_beside_the_levels() {
 }
 
 #[test]
+fn f0170_the_header_lists_every_input_of_the_device_then_the_pairs() {
+    // InputPickList.cs:32-51 and 83-86, ArrangementView.cs:3043-3060.
+    let input = "Record input for Kick";
+    let mut ui = project(54.);
+    let open = |ui: &mut Harness| {
+        let picker = find(&ui.frame(vec![]), input).unwrap();
+        click(ui, picker.center());
+        ui.frame(vec![]);
+        ui.frame(vec![])
+    };
+    let value = |ui: &mut Harness| {
+        control(&ui.frame(vec![]), input)
+            .1
+            .value()
+            .map(str::to_owned)
+    };
+    let listed = |frame: &FullOutput, labels: &[&str]| {
+        let rows: Vec<_> = labels
+            .iter()
+            .map(|label| find(frame, label).unwrap_or_else(|| panic!("no {label}")))
+            .collect();
+        assert!(
+            rows.windows(2)
+                .all(|rows| rows[0].bottom() <= rows[1].top()),
+            "{rows:?}"
+        );
+    };
+
+    // Without a device: 1, 2 and 1/2.
+    assert_eq!(value(&mut ui).as_deref(), Some("In 1/2"));
+    let frame = open(&mut ui);
+    listed(&frame, &["In 1", "In 2", "In 1/2", "Master output"]);
+    assert!(find(&frame, "In 3").is_none());
+    click(&mut ui, pos2(900., 700.));
+
+    ui.app
+        .recording
+        .set_test_audio_inputs(Some("synthetic:A"), &[("synthetic:A", 4)]);
+    let mut setup = crate::settings::input_setup::InputSetup::default();
+    setup.disabled.insert(1);
+    setup.set_name(2, 1, "Voice");
+    ui.app
+        .settings
+        .current
+        .audio_input_setups
+        .insert("synthetic:A".into(), setup);
+    ui.frame(vec![]);
+    let before = ui.manifest().clone();
+    let frame = open(&mut ui);
+    // Input 2 is off. The pair with it stays, because it is the track's own.
+    listed(&frame, &["In 1", "Voice", "In 4", "In 1/2", "In 3/4"]);
+    assert!(find(&frame, "In 2").is_none() && find(&frame, "In 3").is_none());
+    let voice = find(&frame, "Voice").unwrap();
+    click(&mut ui, voice.center());
+    assert_eq!(track(&ui, 1)["recordInput"].as_i64().unwrap_or(0), 0);
+    assert_eq!(track(&ui, 1)["inputFirst"], 3);
+    assert_eq!(track(&ui, 1)["inputWidth"], 1);
+    assert_eq!(value(&mut ui).as_deref(), Some("Voice"));
+    let frame = open(&mut ui);
+    assert!(find(&frame, "In 1/2").is_none());
+    click(&mut ui, pos2(900., 700.));
+    ui.history_and_save(&before);
+}
+
+#[test]
+fn f0170_a_shown_lane_leaves_the_levels_in_the_header_and_names_its_target_on_the_lane() {
+    // ArrangementView.cs:2430-2560 (the card is the same with the lane shown) and
+    // ArrangementView.AutoEditor.cs:87-96, 125.
+    let mut ui = project(54.);
+    let levels = |ui: &mut Harness| {
+        let frame = ui.frame(vec![]);
+        [VOLUME, PAN, "MIDI from for Lead"].map(|name| find(&frame, name).expect(name))
+    };
+    let closed = levels(&mut ui);
+    ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
+    for height in [54., 72., 128.] {
+        set_heights(&mut ui, height);
+        let frame = ui.frame(vec![]);
+        let lane = find(&frame, "Lead automation · Volume").unwrap();
+        let target = find(&frame, "Lead automation destination").unwrap();
+        assert_eq!(target.min, lane.min + vec2(4., 3.));
+        assert_eq!(target.height(), 16.);
+        assert!((34.0..=180.0).contains(&target.width()));
+        levels(&mut ui);
+    }
+    set_heights(&mut ui, 54.);
+    let open = levels(&mut ui);
+    for (closed, open) in closed.iter().zip(open) {
+        assert_eq!(closed.y_range(), open.y_range());
+        assert_eq!(closed.right(), open.right());
+    }
+    let before = ui.manifest().clone();
+    let target = find(&ui.frame(vec![]), "Lead automation destination").unwrap();
+    click(&mut ui, target.center());
+    ui.frame(vec![]);
+    let choice = find(&ui.frame(vec![]), "Pan").expect("the open list");
+    click(&mut ui, choice.center());
+    assert!(find(&ui.frame(vec![]), "Lead automation · Pan").is_some());
+    assert_eq!(
+        ui.manifest(),
+        &before,
+        "no point is written under the label"
+    );
+}
+
+#[test]
 fn f0170_header_levels_follow_automation_until_a_hand_takes_over() {
     let mut ui = Harness::with_tracks(json!([
         {"type":1, "name":"Lead", "volume":1., "pan":0.,

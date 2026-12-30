@@ -102,4 +102,38 @@ int main() {
     notes("arp-seek",run(fx,{},4096,9000),9000);
     notes("arp-seek-2",run(fx,{},4096,15000),15000);
   }
+  {
+    // The values that Learn and Follow Key leave in the device, after each note.
+    MidiScale fx;
+    uint32_t id = 0;
+    auto play = [&](const char* label, int pitch) {
+      run(fx,{{0,true,pitch,100/127.f,0,{0,++id}},{64,false,pitch,0,0,{0,id}}},128);
+      std::cout << label;
+      for (int i=0; i<15; ++i) std::cout << ' ' << fx.getParam(i);
+      std::cout << '\n';
+    };
+    fx.setParam(0, 2);
+    fx.setParam(19, 1);
+    play("scale-learn-1", 62);
+    play("scale-learn-2", 66);
+    fx.setParam(15, 2);
+    play("scale-learn-fold", 69);
+    fx.setParam(1, 0);
+    play("scale-learn-type", 61);
+    fx.reset();
+    play("scale-learn-reset", 64);
+    fx.setParam(19, 0);
+    play("scale-learn-off", 65);
+    fx.setParam(19, 1);
+    play("scale-learn-again", 74);
+    MidiScale followed;
+    followed.setParam(1, 0);
+    followed.setParam(16, 1);
+    std::cout << "scale-follow";
+    for (int pitch : {67, 71, 74, 66, 67, 62, 69, 73, 76, 66, 69, 62, 61}) {
+      run(followed,{{0,true,pitch,100/127.f,0,{0,1}},{64,false,pitch,0,0,{0,1}}},128);
+      std::cout << ' ' << followed.getParam(0);
+    }
+    std::cout << '\n';
+  }
 }

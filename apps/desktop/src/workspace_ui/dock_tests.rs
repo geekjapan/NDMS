@@ -85,6 +85,15 @@ impl Harness {
         }
     }
 
+    /// Writes the browser's settings, as the app does after a frame.
+    fn save_browser(&mut self) {
+        let workspace = self.app.workspace.as_mut().unwrap();
+        self.app
+            .browser
+            .pump(&self.context, &mut workspace.session, None, 0.0)
+            .unwrap();
+    }
+
     fn edge(&mut self, edge: &str) -> Rect {
         rect(&self.frame(Vec::new()), edge).unwrap_or_else(|| panic!("missing {edge}"))
     }
@@ -280,6 +289,50 @@ fn f2112_right_browser_and_bottom_stack_preserve_working_edges() {
     assert_eq!(reopened.edge(BROWSER), browser);
     assert_eq!(reopened.edge(CLIP), clip);
     assert_eq!(reopened.edge(MIXER), mixer);
+}
+
+/// BrowserView.cs:444 and BodyLayout.cs:46: only the rail stays, on either side.
+#[test]
+fn f2112_the_browser_folds_to_its_rail_and_stays_folded_after_a_restart() {
+    for side in [BrowserSide::Left, BrowserSide::Right] {
+        let mut view = Harness::new(Preferences::default());
+        view.app.settings.current.dock_placement.browser = side;
+        let folder = tempfile::tempdir().unwrap();
+        view.app.browser.configure(Some(folder.path().into()));
+        let wide = view.edge(BROWSER);
+        let rail = |frame: &FullOutput| rect(frame, "Files").unwrap();
+        let open = rail(&view.frame(Vec::new()));
+        view.activate("Collapse browser");
+        let folded = view.frame(Vec::new());
+        assert!(rect(&folded, BROWSER).is_none());
+        assert!(rect(&folded, "Collapse browser").is_none());
+        assert!((rail(&folded).center().x - open.center().x).abs() < 10.0);
+        let edge = rect(&folded, "Keys").map(|track| track.left());
+        assert!(edge.is_some());
+        view.save_browser();
+
+        let mut again = Harness::new(Preferences::default());
+        again.app.settings.current.dock_placement.browser = side;
+        again.app.browser.configure(Some(folder.path().into()));
+        assert!(again.app.browser.folded());
+        // A guide only shows it. The next start is folded again.
+        assert!(again.app.browser.reveal_manual_tab("ui:browser.tab.files"));
+        assert!(!again.app.browser.folded());
+        again.save_browser();
+        again.app.browser.configure(Some(folder.path().into()));
+        assert!(again.app.browser.folded());
+        // A click on the rail opens that tab.
+        again.activate("Presets");
+        assert!(!again.app.browser.folded());
+        assert_eq!(again.edge(BROWSER), wide);
+        again.save_browser();
+        again.app.browser.configure(Some(folder.path().into()));
+        assert!(!again.app.browser.folded());
+        // The key after the last device needs the search (BrowserView.cs:426-432).
+        again.app.browser.set_folded(true, true);
+        again.app.browser.find_audio_effect();
+        assert_eq!(again.edge(BROWSER), wide);
+    }
 }
 
 fn paints_tab_text(frame: &FullOutput, label: &str, bounds: Rect) -> bool {
@@ -1832,8 +1885,10 @@ fn short_dock_keeps_files_instruments_and_record_input_above_the_mixer() {
     }
 }
 
+/// The rows keep 58 points above the mixer and scroll as far as the last scene
+/// (SessionView.cs:40, SessionView.Axis.cs:99, 111).
 #[test]
-fn short_dock_leaves_the_eighth_scene_editable_without_scrolling() {
+fn short_dock_scrolls_to_the_eighth_scene_and_leaves_it_editable() {
     use crate::studio::SessionSelection;
     for size in [vec2(1280., 810.), vec2(1366., 900.), vec2(1440., 1000.)] {
         let mut view = Harness::new(Preferences::default());
@@ -1842,9 +1897,25 @@ fn short_dock_leaves_the_eighth_scene_editable_without_scrolling() {
         view.app.view = View::Session;
         let frame = view.frame(vec![]);
         let edge = rect(&frame, MIXER).unwrap();
+        let row = rect(&frame, "Edit slot on Keys in scene 1").unwrap();
         for scene in 1..=8 {
+            let frame = view.frame(vec![]);
             assert!(painted_text(&frame, &format!("Scene {scene}")).bottom() < edge.top());
+            view.frame(vec![
+                Event::PointerMoved(row.center()),
+                Event::MouseWheel {
+                    unit: eframe::egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -61.),
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            for _ in 0..15 {
+                view.frame(vec![]);
+            }
         }
+        // The tooltip of the resting pointer closes, as it does while a pointer moves on.
+        view.frame(vec![Event::PointerGone]);
+        let frame = view.frame(vec![]);
         let edit = rect(&frame, "Edit slot on Keys in scene 8").unwrap();
         assert!(edit.bottom() <= edge.top(), "{size:?} {edit:?} {edge:?}");
         if size.y == 1000. {

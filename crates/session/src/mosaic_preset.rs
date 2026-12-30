@@ -414,7 +414,7 @@ fn install_preset(
         install_chain(
             candidate, index, &mut rack, chain, program, samples, overrides,
         )?;
-        let reference = candidate.stage_tracked_state(&rack.encode()?)?;
+        let reference = candidate.stage_rack_state(&rack)?;
         candidate.manifest["tracks"][index]["instrument"]["state"] = json!(reference);
     } else if let Some(program) = program {
         install_program(candidate, track, program, samples, overrides)?;

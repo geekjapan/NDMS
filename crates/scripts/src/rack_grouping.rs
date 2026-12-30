@@ -80,7 +80,7 @@ impl Grouping {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Restoration {
     audio: Vec<Device>,
     midi: Vec<Device>,

@@ -6,7 +6,9 @@ pub(crate) mod device_drop;
 mod device_tests;
 mod devices;
 mod factory_presets;
+mod fold;
 mod folders;
+pub(crate) use fold::FOLDED_WIDTH;
 #[cfg(test)]
 mod import_graph_tests;
 mod import_progress;
@@ -26,6 +28,7 @@ mod rail_tests;
 mod result_tests;
 mod results;
 mod sample_index;
+pub(crate) use sample_index::SharedFile;
 mod sample_player;
 mod spectrum;
 pub(crate) mod system_trash;
@@ -406,6 +409,7 @@ pub(crate) struct BrowserState {
     other_tab: Option<Tab>,
     in_modular: bool,
     tool_bounds: Option<egui::Rect>,
+    folded: bool,
     pub(crate) modular: modular::Browser,
     pub(crate) history: crate::workspace_ui::history::Docked,
     audition: Option<Audition>,
@@ -505,6 +509,7 @@ impl BrowserState {
         if let Some(path) = self.settings_path() {
             match Preferences::load(&path) {
                 Ok(settings) => {
+                    self.folded = settings.folded;
                     self.preferences = settings;
                     self.rebuild_files();
                     if self.preferences.browse_mode {
@@ -607,6 +612,7 @@ impl BrowserState {
 
     pub(crate) fn request_import(&mut self) {
         self.requests.push(Request::ChooseFile { new_track: true });
+        self.set_folded(false, true);
     }
 
     pub(crate) fn set_pack_roots(&mut self, ctx: &Context, mut roots: Vec<PathBuf>) {
@@ -686,6 +692,7 @@ impl BrowserState {
     }
 
     pub(crate) fn locate_clip_file(&mut self, path: PathBuf) -> Result<(), String> {
+        self.set_folded(false, true);
         self.pending_clip_location = None;
         let in_tree = self.in_approved_folder(&path);
         if in_tree && !self.library.iter().any(|entry| entry.path == path) {
@@ -1072,12 +1079,14 @@ impl BrowserState {
             _ => return false,
         };
         self.select_tab(tab);
+        self.set_folded(false, false);
         true
     }
 
     /// Show Audio Effects with the keyboard in its search.
     pub(crate) fn find_audio_effect(&mut self) {
         self.select_tab(Tab::AudioEffects);
+        self.set_folded(false, true);
         self.devices.focus_search = true;
     }
 
@@ -1227,7 +1236,8 @@ impl BrowserState {
         self.devices.drop_empty_category(&target);
         let selected_track = target.selected_track;
         let mut commands = Vec::new();
-        let scope = theme::panel(theme::PANEL, 10, 9).show(ui, |ui| {
+        let margin = if self.folded { fold::FOLDED_MARGIN } else { 10 };
+        let scope = theme::panel(theme::PANEL, margin, 9).show(ui, |ui| {
             if ui.available_height().is_finite() {
                 ui.set_min_height(ui.available_height());
             }
@@ -1241,6 +1251,9 @@ impl BrowserState {
             let tr = &Translation::shared(ui.ctx());
             ui.allocate_ui_with_layout(ui.available_size_before_wrap(), layout, |ui| {
                 self.show_rail(ui, right);
+                if self.folded {
+                    return;
+                }
                 ui.vertical(|ui| {
                     ui.set_min_width(ui.available_width());
                     let generation = session.stamp().generation;
@@ -1408,6 +1421,9 @@ impl BrowserState {
                 });
             });
         });
+        if self.folded {
+            return commands;
+        }
         self.tool_bounds = matches!(self.tab, Tab::Map | Tab::History)
             .then(|| scope.response.rect.intersect(ui.clip_rect()));
         if matches!(self.tab, Tab::Files | Tab::Settings)
@@ -1458,6 +1474,7 @@ impl BrowserState {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 egui::ScrollArea::vertical()
                     .id_salt("browser rail")
+                    .max_height((ui.available_height() - fold::KEY_HEIGHT).max(24.0))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for (tab, name) in [
@@ -1479,7 +1496,7 @@ impl BrowserState {
                             if matches!(tab, Tab::Files | Tab::Map | Tab::TrackInspector) {
                                 ui.separator();
                             }
-                            let active = self.tab == tab;
+                            let active = self.tab == tab && !self.folded;
                             let response = ui
                                 .push_id(name, |ui| {
                                     ui.add_sized(
@@ -1533,12 +1550,14 @@ impl BrowserState {
                             if response.clicked() {
                                 self.devices.clear_notice();
                                 self.select_tab(tab);
+                                self.set_folded(false, true);
                                 if tab == Tab::Files {
                                     self.files.focus_list = true;
                                 }
                             }
                         }
                     });
+                self.fold_key(ui);
             },
         );
     }
@@ -6112,19 +6131,27 @@ mod tests {
             click_label(&ctx, &mut desktop, "Audition preset");
             let session = &mut desktop.workspace.as_mut().unwrap().session;
             let mut block = None;
-            let changed = desktop
-                .browser
-                .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
-                    audition.wait_until_prepared();
-                    block = audition.render_prepared()?;
-                    Ok(block.is_none())
-                })
-                .unwrap();
-            assert!(!changed);
-            assert_eq!(session.stamp(), stamp);
-            assert_eq!(*session.document().manifest(), expected);
-            assert!(!session.is_dirty());
-            assert!(session.can_undo() && session.can_redo());
+            // Look once while the worker still renders, then once more when it is done.
+            for wait in [false, true] {
+                if block.is_some() {
+                    break;
+                }
+                let changed = desktop
+                    .browser
+                    .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
+                        if wait {
+                            audition.wait_until_prepared();
+                        }
+                        block = audition.render_prepared()?;
+                        Ok(block.is_none())
+                    })
+                    .unwrap();
+                assert!(!changed);
+                assert_eq!(session.stamp(), stamp);
+                assert_eq!(*session.document().manifest(), expected);
+                assert!(!session.is_dirty());
+                assert!(session.can_undo() && session.can_redo());
+            }
             let pcm = block.unwrap_or_else(|| {
                 panic!("preset \"{label}\" did not reach the synthetic endpoint")
             });

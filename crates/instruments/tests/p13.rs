@@ -526,7 +526,7 @@ fn sampler_control_edit_preserves_program_and_migrated_envelope() {
 }
 
 #[test]
-fn callback_is_allocation_free_and_tracks_same_pitch_note_ids() {
+fn callback_is_allocation_free_and_a_note_off_ends_every_note_on_its_pitch() {
     let doc = ProjectDocument::new();
     let mut synth = Instrument::prepare(&doc, &json!({"instrument":{"kind":0}}), RATE).unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -581,11 +581,13 @@ fn callback_is_allocation_free_and_tracks_same_pitch_note_ids() {
         &mut output,
         &[note_on(0, 1, 60, 127), note_on(0, 2, 60, 127)],
     );
+    assert!(output.iter().any(|frame| frame[0] != 0.0));
+    // Synth.cpp:153-154 releases every voice on the pitch, whichever note ended.
     synth.process(&mut output, &[note_off(0, 1, 60)]);
     for _ in 0..8 {
         synth.process(&mut output, &[]);
     }
-    assert!(output.iter().any(|frame| frame[0] != 0.0));
+    assert!(output.iter().all(|frame| *frame == [0.0; 2]));
     synth.process(&mut output, &[note_off(0, 2, 60)]);
     for _ in 0..8 {
         synth.process(&mut output, &[]);

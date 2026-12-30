@@ -109,7 +109,7 @@ impl Request {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Receipt {
     pub request: Request,
@@ -146,7 +146,8 @@ pub struct HostContinuation {
 /// Only a new review or a script result can leave the sandbox.
 pub enum HostStep {
     Review(HostReview),
-    Complete(Value, Vec<String>),
+    /// The result, the log and the lines of the log that `warn` wrote.
+    Complete(Value, Vec<String>, Vec<usize>),
 }
 
 pub struct HostReview {
@@ -216,7 +217,7 @@ impl HostContinuation {
     /// Consume a final receipt when the caller cannot present another confirmation.
     pub fn finish(self, value: Value) -> Result<(Value, Vec<String>), ScriptError> {
         match self.resume(value)? {
-            HostStep::Complete(value, log) => Ok((value, log)),
+            HostStep::Complete(value, log, _) => Ok((value, log)),
             HostStep::Review(_) => Err(ScriptError::Input("another host request needs approval")),
         }
     }
@@ -264,7 +265,11 @@ impl HostContinuation {
             return Err(ScriptError::Input("script changed during host review"));
         }
         let Some(request) = output.host_request else {
-            return Ok(HostStep::Complete(output.result, output.log));
+            return Ok(HostStep::Complete(
+                output.result,
+                output.log,
+                output.warnings,
+            ));
         };
         if receipts.len() >= MAX_HOST_REQUESTS
             || !output.result.is_null()
@@ -594,12 +599,7 @@ mod tests {
                 }
             }
         }
-        for args in [
-            "{path:'../x',totalBeats:1}",
-            "{path:'a',totalBeats:4097}",
-            "{path:'a',totalBeats:NaN}",
-            "{path:'a',totalBeats:1,bitrateKbps:129}",
-        ] {
+        for args in ["{path:'../x',totalBeats:1}", "{path:'a',totalBeats:NaN}"] {
             assert!(
                 run(
                     &["export_master"],

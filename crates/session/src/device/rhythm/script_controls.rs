@@ -17,10 +17,12 @@ use crate::SessionError;
 const MAX_MAPPINGS: usize = 64;
 
 /// Bounded state for script planning. Contains no device attachments or sample references.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptRhythmControls {
     parameters: Vec<f32>,
+    /// The voices that have a sample, and those that play it.
+    loaded_samples: [bool; VOICES],
     sample_sources: [bool; VOICES],
     fx: [Vec<RhythmFx>; VOICES],
     macros: Vec<RhythmMacro>,
@@ -34,6 +36,7 @@ impl ScriptRhythmControls {
             .expect("valid Rhythm defaults");
         Self {
             parameters,
+            loaded_samples: [false; VOICES],
             sample_sources: [false; VOICES],
             fx: Default::default(),
             macros,
@@ -106,6 +109,7 @@ impl ScriptRhythmControls {
         for (index, value) in sample_parameter_resets(voice) {
             self.parameters[index] = value;
         }
+        self.loaded_samples[voice] = true;
         self.sample_sources[voice] = true;
         Ok(())
     }
@@ -129,17 +133,13 @@ impl ScriptRhythmControls {
                 }
                 Value::Null
             }
-            SetVoiceSource {
-                voice,
-                sample: false,
-            } => {
-                self.sample_sources[checked(*voice, VOICES)?] = false;
+            SetVoiceSource { voice, sample } => {
+                let voice = checked(*voice, VOICES)?;
+                if *sample && !self.loaded_samples[voice] {
+                    return Err(invalid("Rhythm voice has no sample"));
+                }
+                self.sample_sources[voice] = *sample;
                 Value::Null
-            }
-            SetVoiceSource { sample: true, .. } => {
-                return Err(invalid(
-                    "Rhythm sample activation is unavailable to scripts",
-                ));
             }
             AddVoiceFx { voice, kind } => {
                 let chain = &mut self.fx[checked(*voice, VOICES)?];
@@ -160,18 +160,15 @@ impl ScriptRhythmControls {
                 if index >= chain.len() {
                     return Err(invalid("unknown Rhythm insert"));
                 }
-                let targets = self.macros.iter().flat_map(|entry| &entry.targets);
-                if targets.into_iter().any(|target| {
+                chain.remove(index);
+                self.remove_mappings(|_, target| {
                     target.voice == i32::from(*voice) && target.device == index as i32
-                }) {
-                    return Err(invalid("Rhythm insert is a macro target"));
-                }
+                });
                 for target in self.macros.iter_mut().flat_map(|entry| &mut entry.targets) {
                     if target.voice == i32::from(*voice) && target.device > index as i32 {
                         target.device -= 1;
                     }
                 }
-                chain.remove(index);
                 json!(true)
             }
             SetVoiceFx {
@@ -358,7 +355,17 @@ pub(crate) fn capture(
     check_state_reference(instrument)?;
     let bytes = super::super::read_native_state_with_limit(document, instrument, 256 * 1024)?
         .unwrap_or_else(initial_bytes);
-    capture_bytes(&bytes, voice_samples(instrument)?)
+    let samples = voice_samples(instrument)?;
+    let mut controls = capture_bytes(&bytes, samples)?;
+    // A voice can only play a sample whose file is there.
+    controls.loaded_samples = samples.each_ref().map(|sample| {
+        sample.as_ref().is_some_and(|sample| {
+            let path = std::path::Path::new(sample.reference);
+            document.resident_sample(path).is_some()
+                || document.resolve_sample(sample.reference).is_ok()
+        })
+    });
+    Ok(controls)
 }
 
 pub(super) fn capture_bytes(
@@ -370,6 +377,7 @@ pub(super) fn capture_bytes(
     let tail = Tail::read(&bytes[layout.sources + layout.source_len..])?;
     let macros = tail.macros(&parameters)?;
     let result = ScriptRhythmControls {
+        loaded_samples: samples.each_ref().map(Option::is_some),
         sample_sources: std::array::from_fn(|voice| {
             source_at(bytes, layout, voice, samples[voice])
         }),

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Ui};
 use ndms_io::AudioDeviceInfo;
 
@@ -7,10 +9,10 @@ use super::{RecordingAction, RecordingState};
 use crate::Action;
 use crate::playback::AsioInput;
 use crate::settings::input_setup::{InputSetup, channels_enabled};
-use crate::settings::{Language, Preferences};
+use crate::settings::{Language, Preferences, Translation};
 use crate::theme::{quiet_button, secondary};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct InputLayout<'a> {
     pub(super) channels: u16,
     pub(super) active: Option<&'a [bool]>,
@@ -77,15 +79,114 @@ impl<'a> InputLayout<'a> {
         (width == 1 || first.is_multiple_of(2)) && self.allows(first, width)
     }
 
+    /// Each input alone, then the pairs that start on an odd one.
+    fn inputs(self) -> impl Iterator<Item = (u16, u8)> {
+        (0..self.channels).map(|first| (first, 1)).chain(
+            (0..self.channels.saturating_sub(1))
+                .step_by(2)
+                .map(|first| (first, 2)),
+        )
+    }
+
     pub(crate) fn choices(self) -> impl Iterator<Item = (u16, u8)> {
-        (0..self.channels)
-            .map(|first| (first, 1))
-            .chain(
-                (0..self.channels.saturating_sub(1))
-                    .step_by(2)
-                    .map(|first| (first, 2)),
-            )
+        self.inputs()
             .filter(move |&(first, width)| self.allows(first, width))
+    }
+
+    /// The choices and the track's own input, which a picker lists even where it is off or
+    /// missing (InputPickList.cs:32-51).
+    pub(crate) fn choices_with(self, own: Option<(u16, u8)>) -> Vec<(u16, u8)> {
+        let mut choices: Vec<_> = self
+            .inputs()
+            .filter(|&input| Some(input) == own || self.allows(input.0, input.1))
+            .collect();
+        choices.extend(own.filter(|own| !choices.contains(own)));
+        choices
+    }
+
+    /// The user's name, else "In 3" or "In 3/4" (InputPickList.cs:83-86).
+    pub(crate) fn short_label(self, first: u16, width: u8, words: &Translation) -> String {
+        if let Some(name) = self.setup.and_then(|setup| setup.name(first, width)) {
+            return name.to_owned();
+        }
+        let number = |offset: u32| (u32::from(first) + offset).to_string();
+        if width == 2 {
+            words.format("In {0}/{1}", &[&number(1), &number(2)])
+        } else {
+            words.format("In {0}", &[&number(1)])
+        }
+    }
+}
+
+/// The chosen device's inputs, for menus and headers drawn away from the recording state.
+#[derive(Clone)]
+pub(crate) struct SharedInputs {
+    channels: u16,
+    active: Option<Vec<bool>>,
+    names: Vec<String>,
+    setup: Option<InputSetup>,
+    known: bool,
+}
+
+const SHARED: &str = "record-inputs";
+const SETUP: &str = "record-inputs-setup";
+
+impl SharedInputs {
+    fn of(layout: InputLayout<'_>, known: bool) -> Self {
+        Self {
+            channels: layout.channels,
+            active: layout.active.map(Into::into),
+            names: layout.names.into(),
+            setup: layout.setup.cloned(),
+            known,
+        }
+    }
+
+    pub(crate) fn layout(&self) -> InputLayout<'_> {
+        InputLayout {
+            channels: self.channels,
+            active: self.active.as_deref(),
+            names: &self.names,
+            setup: self.setup.as_ref(),
+        }
+    }
+
+    /// Keeps the device's inputs for this window's menus. True when a menu asked for the setup.
+    pub(crate) fn share(ctx: &egui::Context, layout: Option<InputLayout<'_>>) -> bool {
+        let known = layout.is_some();
+        // Nota offers inputs 1, 2 and 1/2 while it does not know the device.
+        let layout = layout.unwrap_or(InputLayout {
+            channels: 2,
+            active: None,
+            names: &[],
+            setup: None,
+        });
+        ctx.data_mut(|data| {
+            let id = egui::Id::new(SHARED);
+            let kept = data.get_temp::<Arc<Self>>(id);
+            if kept.is_none_or(|kept| kept.known != known || kept.layout() != layout) {
+                data.insert_temp(id, Arc::new(Self::of(layout, known)));
+            }
+            data.remove_temp::<bool>(egui::Id::new(SETUP)).is_some()
+        })
+    }
+
+    pub(crate) fn get(ctx: &egui::Context) -> Option<Arc<Self>> {
+        ctx.data(|data| data.get_temp(egui::Id::new(SHARED)))
+    }
+
+    pub(crate) fn open_setup(ctx: &egui::Context) {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new(SETUP), true));
+        ctx.request_repaint();
+    }
+
+    /// The track's own input, marked when this device cannot give it.
+    pub(crate) fn caption(&self, first: u16, width: u8, language: Language) -> String {
+        if self.known {
+            self.layout().track_caption(first, width, language)
+        } else {
+            self.layout().label(first, width)
+        }
     }
 }
 

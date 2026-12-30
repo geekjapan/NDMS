@@ -172,6 +172,127 @@ fn external_midi_applies_articulations_and_note_length_before_fixed_output() {
     );
 }
 
+/// An action that names a channel leaves on it. The others follow the channel of the device,
+/// like the note (ExternalMidi.cpp:220-243, RenderHelpers.h:194-204).
+#[test]
+fn articulation_actions_leave_on_the_channel_their_map_names() {
+    let track = json!({
+        "type":1, "instrument":{"kind":19},
+        "articulationMap":{"format":"nota-articulation-map","version":1,
+            "articulations":[{"id":1,"actions":[
+                {"kind":"programChange","channel":3,"data1":12},
+                {"kind":"controlChange","channel":2,"data1":64,"data2":127},
+                {"kind":"controlChange","data1":32,"data2":7},
+                {"kind":"keyswitch","channel":1,"data1":24,"data2":100},
+                {"kind":"keyswitch","data1":25,"data2":100}]}]},
+        "midiClips":[{"startBeat":0,"lengthBeats":2,"notes":[
+            {"pitch":65,"start":0.002,"length":0.01,"velocity":1.0,"articulation":1}]}]
+    });
+    assert_eq!(
+        render_track(track.clone(), 5, 3)[..9],
+        [
+            0x20c2_0c00,
+            0x20b1_407f,
+            0x20b4_2007,
+            0x2090_1864,
+            0x2094_1964,
+            0x2094_417f,
+            0x2084_4100,
+            0x2080_1800,
+            0x2084_1900,
+        ]
+    );
+
+    // MPE: a named channel takes no member, and the zone is set up before any message
+    // (ExternalMidi.cpp:153, 281-301).
+    let words = render_track(track, 0, 3);
+    let (zone, words) = words.split_at(5);
+    assert_eq!(
+        zone,
+        [
+            0x20b0_6500,
+            0x20b0_6406,
+            0x20b0_060f,
+            0x20b0_657f,
+            0x20b0_647f
+        ]
+    );
+    assert_eq!(
+        words[..9],
+        [
+            0x20c2_0c00,
+            0x20b1_407f,
+            0x20b0_2007,
+            0x2090_1864,
+            0x2091_1964,
+            0x2092_417f,
+            0x2082_4100,
+            0x2080_1800,
+            0x2081_1900,
+        ]
+    );
+}
+
+/// Each latching press has a release of its own, also when both actions meet on one channel
+/// (ArticulationSchedule.cpp:97-99).
+#[test]
+fn a_named_and_a_default_switch_on_one_channel_each_get_a_release() {
+    let track = json!({
+        "type":1, "instrument":{"kind":19},
+        "articulationMap":{"format":"nota-articulation-map","version":1,
+            "articulations":[{"id":1,"actions":[
+                {"kind":"keyswitch","channel":1,"data1":24,"data2":100},
+                {"kind":"keyswitch","data1":24,"data2":100}]}]},
+        "midiClips":[{"startBeat":0,"lengthBeats":2,"notes":[
+            {"pitch":65,"start":0.002,"length":0.01,"velocity":1.0,"articulation":1}]}]
+    });
+    assert_eq!(
+        render_track(track, 1, 3)[..6],
+        [
+            0x2090_1864,
+            0x2090_1864,
+            0x2090_417f,
+            0x2080_4100,
+            0x2080_1800,
+            0x2080_1800,
+        ]
+    );
+}
+
+/// Two notes hold one key, one through its own channel and one through channel 1. The key goes
+/// up once, on the channel of the last note (ArticulationSchedule.cpp:118-127, 338-347).
+#[test]
+fn momentary_switches_on_the_default_and_the_first_channel_share_a_release() {
+    for first in [0, 1] {
+        let track = json!({
+            "type":1, "instrument":{"kind":19},
+            "articulationMap":{"format":"nota-articulation-map","version":1,"articulations":[
+                {"id":1,"trigger":"momentary","actions":[
+                    {"kind":"keyswitch","channel":first,"data1":24,"data2":100}]},
+                {"id":2,"trigger":"momentary","actions":[
+                    {"kind":"keyswitch","channel":1 - first,"data1":24,"data2":100}]}]},
+            "midiClips":[{"startBeat":0,"lengthBeats":2,"notes":[
+                {"pitch":65,"start":0.002,"length":0.02,"velocity":1.0,"articulation":1},
+                {"pitch":67,"start":0.006,"length":0.004,"velocity":1.0,"articulation":2}]}]
+        });
+        let words = render_track(track, 5, 3);
+        let switches: Vec<_> = words
+            .into_iter()
+            .filter(|word| (word >> 8) & 127 == 24)
+            .take(3)
+            .collect();
+        let [long, short] = if first == 0 { [4, 0] } else { [0, 4] };
+        assert_eq!(
+            switches,
+            [
+                0x2090_1864 | long << 16,
+                0x2090_1864 | short << 16,
+                0x2080_1800 | long << 16,
+            ]
+        );
+    }
+}
+
 #[test]
 fn external_midi_keep_sends_bend_pressure_slide_and_releases_each_overlapping_press() {
     let track = json!({

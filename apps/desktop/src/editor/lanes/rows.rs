@@ -90,6 +90,8 @@ impl Control {
 enum Drag {
     Point(usize),
     Bend(usize),
+    /// Added by the second press of a double-click, saved on release.
+    New(Point),
 }
 
 struct Owner<'a> {
@@ -839,6 +841,18 @@ impl Row {
         }
     }
 
+    fn target_name(&mut self, owner: &Owner<'_>) -> String {
+        let key = self.parameter(owner);
+        if let Some(entry) = self.rack(owner) {
+            entry.name.clone()
+        } else if let Some((focus, _)) = self.hosted(owner) {
+            focus.name.clone()
+        } else {
+            key.and_then(|key| self.resolve(owner, key))
+                .map_or_else(|| "Unavailable".into(), |control| control.name)
+        }
+    }
+
     fn hosted<'a>(&'a self, owner: &'a Owner<'_>) -> Option<(&'a HostedFocus, i64)> {
         let Destination::Hosted(view) = self.destination.as_ref()? else {
             return None;
@@ -1023,6 +1037,48 @@ impl ArrangementLanes {
         })
     }
 
+    /// The target of an open lane, at its top left and as wide as its name. A click opens the
+    /// choices (ArrangementView.AutoEditor.cs:87-96, 125 and 590-597).
+    pub(crate) fn target_label(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        track: Option<&Track>,
+        lane: Rect,
+        active: LaneKind,
+    ) -> Option<LaneKind> {
+        const HEIGHT: f32 = 16.;
+        const PADDING: f32 = 6.;
+        let owner = Owner {
+            approved: &self.approved,
+            card: self.card.as_ref(),
+            ..Owner::new(session, track)
+        };
+        let row = self.rows.entry(owner.id()).or_default();
+        let name = match active {
+            LaneKind::Tempo => "Tempo".to_owned(),
+            LaneKind::Parameter => row.target_name(&owner),
+        };
+        let font = crate::theme::readable(9.);
+        let name = ui.painter().layout_no_wrap(name, font.clone(), color(INK));
+        let width = (name.size().x.ceil() + 2. * PADDING).clamp(34., 180.);
+        let label = Rect::from_min_size(lane.min + vec2(4., 3.), vec2(width, HEIGHT));
+        let mut ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("lane-parameter", track.map(|track| track.id)))
+                .max_rect(label)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        ui.shrink_clip_rect(lane);
+        let style = ui.style_mut();
+        style.text_styles.insert(egui::TextStyle::Button, font);
+        style.visuals.widgets.inactive.weak_bg_fill = color(CONTROL);
+        style.spacing.interact_size.y = HEIGHT;
+        style.spacing.button_padding = vec2(PADDING, 0.);
+        (style.spacing.icon_width, style.spacing.icon_spacing) = (0., 0.);
+        self.picker(&mut ui, session, track, width, active)
+    }
+
     pub(crate) fn picker(
         &mut self,
         ui: &mut Ui,
@@ -1040,16 +1096,7 @@ impl ArrangementLanes {
         let key = row.parameter(&owner);
         let name = match active {
             LaneKind::Tempo => "Tempo".to_owned(),
-            LaneKind::Parameter => {
-                if let Some(entry) = row.rack(&owner) {
-                    entry.name.clone()
-                } else if let Some((focus, _)) = row.hosted(&owner) {
-                    focus.name.clone()
-                } else {
-                    key.and_then(|key| row.resolve(&owner, key))
-                        .map_or_else(|| "Unavailable".into(), |c| c.name)
-                }
-            }
+            LaneKind::Parameter => row.target_name(&owner),
         };
         let value = match active {
             LaneKind::Tempo => Some(TEMPO),
@@ -1278,6 +1325,8 @@ impl ArrangementLanes {
                 AutomationTarget::Device { .. }
                     | AutomationTarget::MasterDevice { .. }
                     | AutomationTarget::RackCustom { .. }
+                    | AutomationTarget::RackMidi { .. }
+                    | AutomationTarget::HostedDevice { .. }
             )
         {
             let node = owner.track.map_or(ndms_engine::NodeId::Master, |track| {
@@ -1594,11 +1643,17 @@ impl Row {
                     i.pointer.button_released(primary),
                 )
             });
+            let double = press.is_some_and(|(at, _)| {
+                (response.is_pointer_button_down_on() || response.clicked_by(primary))
+                    && crate::workspace_ui::pointer_double_press(&response, at)
+            });
             if cancel || (!pressed && !released) {
                 self.drag = None;
             } else if response.double_clicked_by(primary)
+                && press.is_some()
                 && let Some(p) = response.interact_pointer_pos()
             {
+                // Both ends of the click arrived in one frame.
                 self.clear_drag();
                 self.edit.automation_range = None;
                 if let Some(index) = near(p) {
@@ -1623,19 +1678,63 @@ impl Row {
             {
                 self.edit.automation_range = None;
                 let drag = if let Some(index) = near(press) {
-                    Some(Drag::Point(index))
+                    if double {
+                        out.push(change_point(lane.target, points, index, None));
+                        None
+                    } else {
+                        Some(Drag::Point(index))
+                    }
                 } else if bend {
                     plot.hit(points, press).map(Drag::Bend)
                 } else {
-                    None
+                    double.then(|| {
+                        Drag::New(Point {
+                            time: beat(press),
+                            value: value(press, None),
+                            curve: 0.,
+                        })
+                    })
                 };
                 self.drag = drag.map(|drag| (drag, ui.ctx().cumulative_frame_nr()));
-            } else if response.clicked() && !alt {
+            } else if response.clicked() && !alt && !matches!(self.drag, Some((Drag::New(_), _))) {
                 self.drag = None;
                 self.edit.automation_range = None;
             }
-            if let Some(((drag, started), p)) = self.drag.zip(pointer)
-                && (response.dragged_by(primary) || response.drag_stopped_by(primary))
+            let dragged = response.dragged_by(primary) || response.drag_stopped_by(primary);
+            let preview = |started, change, command| AutomationPreview {
+                gesture: (response.id, started),
+                change,
+                target: lane.target,
+                device_lane: lane.device_lane,
+                commands: vec![command],
+            };
+            if let Some(((Drag::New(mut point), started), p)) = self.drag.zip(pointer) {
+                if dragged {
+                    let index = points.partition_point(|other| other.time <= point.time);
+                    let from = index.checked_sub(1).map_or(0., |i| points[i].time);
+                    let to = points.get(index).map_or(f64::MAX, |next| next.time);
+                    point.time = beat(p).clamp(from, to);
+                    point.value = value(p, ui.input(|i| i.modifiers.shift).then_some(point.value));
+                }
+                let group = beat_group(points, point.time);
+                let command = point_command(
+                    lane.target,
+                    point.time,
+                    (!group.is_empty()).then_some(group.len()),
+                    Some(point),
+                );
+                view.to_mut().insert(group.end, point);
+                if released {
+                    out.push(command);
+                } else if dragged {
+                    let change = AutomationChange::Point {
+                        beat: point.time,
+                        value: point.value,
+                    };
+                    self.drag_preview = Some(preview(started, change, command));
+                }
+            } else if let Some(((drag, started), p)) = self.drag.zip(pointer)
+                && dragged
             {
                 let edited = view.to_mut();
                 let (index, change) = match drag {
@@ -1671,19 +1770,14 @@ impl Row {
                         highlighted = Some(index);
                         (index, AutomationChange::Bend(edited[index].curve))
                     }
+                    Drag::New(_) => unreachable!("handled above"),
                 };
                 if points[index] != edited[index] {
                     let command = change_point(lane.target, points, index, Some(edited[index]));
                     if released {
                         out.push(command);
                     } else {
-                        self.drag_preview = Some(AutomationPreview {
-                            gesture: (response.id, started),
-                            change,
-                            target: lane.target,
-                            device_lane: lane.device_lane,
-                            commands: vec![command],
-                        });
+                        self.drag_preview = Some(preview(started, change, command));
                     }
                 }
                 if points[index].time != edited[index].time {

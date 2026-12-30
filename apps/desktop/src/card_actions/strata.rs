@@ -25,6 +25,12 @@ pub(super) struct Place {
 }
 
 impl Place {
+    /// Nota watches the tracks and every rack chain for a first loop, but no Master insert
+    /// (StrataDeviceBody.cs:108-122, 486-487).
+    fn sets_tempo(&self) -> bool {
+        self.track != TrackId::MASTER || self.rack.is_some()
+    }
+
     fn processor<'a>(
         &self,
         session: &ProjectSession,
@@ -62,6 +68,7 @@ pub(crate) struct Capture {
     observer: EffectObserver,
     before: StrataStatus,
     first_pass: bool,
+    stopping: bool,
     meters: DeviceMeters,
     stalled_since: Option<Instant>,
 }
@@ -116,7 +123,15 @@ impl Desktop {
             return Err("Finish the current device operation first.".into());
         }
         let layer = action.index as usize;
-        if !self.playback.playing || place.bypassed {
+        // Strata keeps its own clock, so a connected graph runs the loop while the song is stopped.
+        let meters = (!place.bypassed)
+            .then(|| self.playback.device_meters(session))
+            .flatten();
+        if meters.is_none() && !place.bypassed && (self.playback.playing || self.playback.preparing)
+        {
+            return Err("Waiting for audio.".into());
+        }
+        let Some(meters) = meters else {
             if self.strata_capture.is_some() || action.id < 5 {
                 return Err("Start playback with Strata enabled to use the loop transport.".into());
             }
@@ -143,12 +158,8 @@ impl Desktop {
                     edit: Box::new(edit),
                 })
             });
-        }
+        };
 
-        let meters = self
-            .playback
-            .device_meters(session)
-            .ok_or("Waiting for audio.")?;
         let processor = place
             .processor(session, &meters)
             .ok_or("Waiting for the Strata processor.")?;
@@ -185,6 +196,7 @@ impl Desktop {
                     .strata_capture
                     .as_ref()
                     .map_or(action.id <= 1 && before.layers == 0, |old| old.first_pass),
+                stopping: action.id == 3,
                 meters,
                 stalled_since: None,
             });
@@ -229,10 +241,23 @@ impl Desktop {
         let Some(status) = status
             .filter(|s| !pending && !s.recording && !s.queued && s.take != capture.before.take)
         else {
-            // A take or a quantized command can outlast the transport's final callback.
-            if self.playback.playing && !pending && status.is_some_and(|s| s.recording || s.queued)
-            {
+            // A take ends on a Strata command, even after the transport stops.
+            if !pending && status.is_some_and(|s| s.recording || s.queued) {
                 capture.stalled_since = None;
+                if self.recording.stops_strata() && !capture.stopping {
+                    capture.stopping = true;
+                    let place = capture.place;
+                    self.strata_capture = Some(capture);
+                    let stop = DeviceAction {
+                        id: 3,
+                        index: 0,
+                        value: 0.0,
+                    };
+                    if let Err(error) = self.strata_action(ctx, expected, place, stop) {
+                        self.error("Could not stop the Strata loop", error);
+                    }
+                    return;
+                }
             } else if capture
                 .stalled_since
                 .get_or_insert_with(Instant::now)
@@ -249,7 +274,10 @@ impl Desktop {
             self.strata_capture = Some(capture);
             return;
         };
-        let bpm = if capture.first_pass && !workspace.session.tempo_automated() {
+        let bpm = if capture.first_pass
+            && capture.place.sets_tempo()
+            && !workspace.session.tempo_automated()
+        {
             status.first_loop_bpm()
         } else {
             None
@@ -262,7 +290,7 @@ impl Desktop {
                 Some(
                     capture
                         .observer
-                        .read_strata_loop(ndms_project::MAX_STATE_BYTES)
+                        .read_strata_loop(ndms_project::MAX_STRATA_STATE_BYTES)
                         .ok_or("The loop changed or exceeds the project size limit.")?,
                 )
             };

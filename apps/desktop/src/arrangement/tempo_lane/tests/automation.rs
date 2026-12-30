@@ -256,10 +256,9 @@ fn open_picker(ui: &mut Harness, lane: &str) {
             .then_some(b)
         })
         .expect("visible lane parameter picker");
-    assert!(
-        picker.x1 <= f64::from(canvas.left()),
-        "picker overlaps beat zero"
-    );
+    // It is on the lane itself, at the top left (ArrangementView.AutoEditor.cs:96).
+    let corner = pos2(picker.x0 as f32, picker.y0 as f32);
+    assert_eq!(corner, canvas.min + vec2(4., 3.));
     ui.click(
         pos2(
             (picker.x0 + picker.x1) as f32 * 0.5,
@@ -309,7 +308,8 @@ fn f0988_track_picker_keeps_early_beats_editable_and_quantizes_sustain() {
         &ui.frame(vec![], Modifiers::NONE),
         "Keys automation · Sustain · CC 64",
     );
-    ui.double_click(at(lane, 0.25, 0.7));
+    // Below the lane's target label, which takes a press itself (ArrangementView.AutoEditor.cs:96).
+    ui.double_click(at(lane, 0.25, 0.3));
     ui.double_click(at(lane, 0.5, -0.2));
     let track = &ui.session().document().manifest()["tracks"][0];
     let cc = &track["automation"][1];

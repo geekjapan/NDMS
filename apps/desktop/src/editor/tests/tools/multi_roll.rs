@@ -2126,13 +2126,15 @@ fn f0611_right_click_assigns_only_the_hit_track_in_open_clips_and_track_mode() {
         .unwrap();
         let mut events = Vec::new();
         timeline.arrangement_track_events(0, 0, 4000, |e| match e.kind {
-            ndms_midi::MidiEventKind::ArticulationAction(
-                ndms_midi::ArticulationAction::KeyOn {
-                    pitch: 24,
-                    velocity: 99,
-                    ..
-                },
-            ) => events.push((e.frame_offset, 24)),
+            ndms_midi::MidiEventKind::ArticulationAction {
+                action:
+                    ndms_midi::ArticulationAction::KeyOn {
+                        pitch: 24,
+                        velocity: 99,
+                        ..
+                    },
+                ..
+            } => events.push((e.frame_offset, 24)),
             ndms_midi::MidiEventKind::NoteOn { pitch, .. } => events.push((e.frame_offset, pitch)),
             _ => {}
         });
@@ -2148,6 +2150,39 @@ fn f0611_right_click_assigns_only_the_hit_track_in_open_clips_and_track_mode() {
             ]
         );
     }
+}
+
+/// PianoRollView.cs:3799: the roll copies, cuts and pastes with the keys these commands have now.
+#[test]
+fn f2043_the_roll_copies_cuts_and_pastes_with_rebound_keys() {
+    use crate::settings::Shortcut;
+    let mut roll = Roll::new();
+    let mut prefs = crate::settings::Preferences::default();
+    for (id, key) in [
+        (Shortcut::EditCopy, Key::J),
+        (Shortcut::EditCut, Key::K),
+        (Shortcut::EditPaste, Key::U),
+    ] {
+        prefs.set_test_shortcut(id, egui::KeyboardShortcut::new(Modifiers::SHIFT, key));
+    }
+    crate::settings::editor_keys::install(&roll.ctx, &prefs);
+    let selection = [roll.at(0.3, 61), roll.at(2.35, 57)];
+    roll.stroke(&selection);
+    assert_eq!(roll.editor.selected_notes.len(), 2);
+    let count = roll.notes(0).len();
+    // The keys that these commands had do nothing here any more.
+    for event in [Event::Copy, Event::Cut] {
+        assert!(roll.frame(vec![event]).1.is_empty());
+    }
+    assert!(key(&mut roll, Key::X, Modifiers::COMMAND).is_empty());
+    assert!(roll.frame(vec![Event::Paste("text".into())]).1.is_empty());
+    assert!(key(&mut roll, Key::J, Modifiers::SHIFT).is_empty());
+    let edits = key(&mut roll, Key::U, Modifiers::SHIFT);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0).len(), count + 2);
+    let edits = key(&mut roll, Key::K, Modifiers::SHIFT);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0).len(), count);
 }
 
 #[test]

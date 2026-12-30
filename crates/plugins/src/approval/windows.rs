@@ -46,13 +46,13 @@ const CHANGED_SNAPSHOT: &str = "approved plugin snapshot changed; select and app
 
 /// A private snapshot awaiting explicit confirmation of its source and digest.
 #[derive(Debug)]
-pub struct StagedBinary(Selection);
+pub struct StagedFile(Selection);
 
 /// In-memory authority for one approved collection of bytes.
 #[derive(Clone, Debug)]
-pub struct ApprovedBinary(Arc<Selection>);
+pub struct ApprovedFile(Arc<Selection>);
 
-impl StagedBinary {
+impl StagedFile {
     fn bundle_module(format: BinaryFormat, source: &Path) -> Result<Option<PathBuf>, PluginError> {
         let name = source.file_name().ok_or(invalid(INVALID_ARTIFACT))?;
         let directory = match (format, source.extension().and_then(OsStr::to_str)) {
@@ -119,12 +119,12 @@ impl StagedBinary {
     }
 
     /// Call only after the selected path and digest have been explicitly confirmed.
-    pub fn approve(self) -> ApprovedBinary {
-        ApprovedBinary(Arc::new(self.0))
+    pub fn approve(self) -> ApprovedFile {
+        ApprovedFile(Arc::new(self.0))
     }
 }
 
-impl ApprovedBinary {
+impl ApprovedFile {
     pub fn source_path(&self) -> &Path {
         &self.0.source
     }
