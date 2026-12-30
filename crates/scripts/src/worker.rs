@@ -3686,15 +3686,14 @@ fn registered_argument_names_match_their_published_contracts() {
         .chain(DESTROY_OPERATIONS)
     {
         assert!(registered.insert(name), "duplicate registration for {name}");
-        if !matches!(name, "annotate_version" | "save_version" | "switch_version") {
-            let block = format!("op.{name}");
-            assert!(blocks.remove(&block), "missing {block}");
-            assert_eq!(
-                crate::tool_patch_ports(&block).unwrap().value_inputs,
-                fields,
-                "{block}"
-            );
-        }
+        // F2344-4 (HistoryTools.cs 48, 64, 85): version operations are now patch blocks too.
+        let block = format!("op.{name}");
+        assert!(blocks.remove(&block), "missing {block}");
+        assert_eq!(
+            crate::tool_patch_ports(&block).unwrap().value_inputs,
+            fields,
+            "{block}"
+        );
         let definition = if name == project_samples::SIMILAR.0 {
             catalog.definition(name)
         } else {
