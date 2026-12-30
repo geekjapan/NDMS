@@ -1614,6 +1614,37 @@ fn a_selected_expression_curve_wears_the_neutral_viz_ink() {
     assert!(dashes.count() > 3);
 }
 
+// PianoRollView.cs:427-430 and 2107.
+#[test]
+fn f1898_bars_beats_and_finer_lines_differ_over_the_notes_and_the_curves() {
+    let mut roll = mpe_chord();
+    let (canvas, _) = grid(&mut roll);
+    assert!(roll.click(at(canvas, 2.8, 60), Modifiers::NONE).is_empty());
+    let lane = expression_lane(&mut roll, "Bend");
+    let (canvas, shapes) = grid(&mut roll);
+    for area in [canvas, lane] {
+        let inks: Vec<_> = shapes
+            .iter()
+            .filter_map(|entry| match entry.shape {
+                Shape::LineSegment {
+                    points: [a, b],
+                    stroke,
+                } if a.x == b.x
+                    && area.x_range().contains(a.x)
+                    && egui::Rangef::new(a.y, b.y).contains(area.center().y) =>
+                {
+                    Some(stroke.color)
+                }
+                _ => None,
+            })
+            .collect();
+        for token in ["BorderStrong", "GraphBorder", "GridSubBeat"] {
+            assert!(inks.contains(&crate::theme::role(token)), "{token}");
+        }
+        assert!(!inks.contains(&themed(GRID)));
+    }
+}
+
 #[test]
 fn mpe_draw_edits_only_the_selected_spans_at_press_across_tracks_as_one_undo() {
     let mut roll = mpe_chord();

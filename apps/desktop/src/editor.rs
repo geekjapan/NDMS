@@ -3619,7 +3619,7 @@ impl Editor {
         painter.hline(
             wave_area.x_range(),
             wave_area.center().y,
-            Stroke::new(1.0, themed(GRID)),
+            Stroke::new(1.0, role("GridBeat")), // AudioClipEditorView.cs:788
         );
         if envelope {
             self.grid_scale = Some(edit_frame.grid.scale());
@@ -4158,6 +4158,21 @@ fn roll_scrollbar(
     manual
 }
 
+/// A line on a beat stands out from the finer ones (PianoRollView.cs:427-430 and 2107).
+fn step_ink(meter: &ndms_transport::MeterMap, beat: f64) -> egui::Color32 {
+    let pulses = if meter.has_markers() {
+        let region = meter.at_beat(beat);
+        (beat - region.start_beat) * f64::from(region.marker.denominator) / 4.0
+    } else {
+        beat
+    };
+    role(if (pulses - pulses.round()).abs() < 1e-6 {
+        "GraphBorder"
+    } else {
+        "GridSubBeat"
+    })
+}
+
 fn draw_time_grid(
     ui: &Ui,
     area: Rect,
@@ -4188,20 +4203,20 @@ fn draw_time_grid(
         painter.vline(
             grid.x(beat - origin),
             grid.canvas.y_range(),
-            Stroke::new(1.0, themed(GRID)),
+            Stroke::new(1.0, step_ink(&target.song.bars, beat)),
         );
     }
     let mut last_label = f32::NEG_INFINITY;
     for (bar, beat) in lines.bars {
         let x = grid.x(beat - origin);
-        painter.vline(x, area.y_range(), Stroke::new(1.0, themed(LINE)));
+        painter.vline(x, area.y_range(), Stroke::new(1.0, role("BorderStrong"))); // PianoRollView.cs:429
         if !show_time && x >= grid.canvas.left() && x > last_label + 29.0 {
             painter.text(
                 pos2(x + 4.0, area.top() + 2.0),
                 Align2::LEFT_TOP,
                 bar.to_string(),
                 numeric(10.0),
-                themed(MUTED),
+                role("TextStrong"), // PianoRollView.cs:401
             );
             last_label = x;
         }
@@ -4230,7 +4245,7 @@ fn draw_time_grid(
     painter.vline(
         grid.x(clips.length),
         area.y_range(),
-        Stroke::new(1.0, themed(SUBTLE)),
+        Stroke::new(1.0, role("TextStrong")), // PianoRollView.cs:407
     );
 }
 

@@ -1754,7 +1754,7 @@ fn f0268_audio_header_sets_the_played_envelope_grid_and_saves_one_edit() {
         let snapped_x = line[0].lerp(*line.last().unwrap(), 1.5 / 4.).x;
         assert!(output.shapes.iter().any(|entry| matches!(&entry.shape,
             Shape::LineSegment { points: [a,b], stroke }
-                if a.x == b.x && (a.x - snapped_x).abs() < 0.5 && stroke.color == themed(GRID))));
+                if a.x == b.x && (a.x - snapped_x).abs() < 0.5 && stroke.color == role("GridSubBeat"))));
         for (mods, expected) in [(Modifiers::ALT, 1.6), (Modifiers::NONE, 1.5)] {
             let (_, pending) = view.draw(
                 &session,

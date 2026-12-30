@@ -1738,7 +1738,7 @@ impl Row {
                     Align2::RIGHT_BOTTOM,
                 ),
             ] {
-                painter.text(at, align, text, readable(9.), color(SUBTLE));
+                painter.text(at, align, text, readable(9.), role("TextTertiary"));
             }
         }
         if let Some((text, span)) = label.zip(selection) {
