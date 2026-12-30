@@ -862,11 +862,14 @@ impl Desktop {
         );
         app.playback.load_audio_settings(storage, &mut app.devices);
         app.recording.load_input_device(storage);
-        app.recording.restore_count_in(&app.settings.current);
-        if app.recording.count_in_bars() == 0 {
-            app.recording.restore_legacy_count_in(storage);
-            app.settings.current.count_in_bars = app.recording.count_in_bars();
+        if app.settings.current.count_in_bars == 0
+            && let Some(bars) = storage
+                .and_then(|storage| eframe::get_value::<i32>(storage, "count_in_bars"))
+                .map(|bars| bars.clamp(0, 4) as u8)
+        {
+            app.settings.current.count_in_bars = bars;
         }
+        app.recording.restore_count_in(&app.settings.current);
         app
     }
 
@@ -5183,16 +5186,20 @@ impl Desktop {
             session_selection: None,
         };
         let before_script = workspace.session.stamp();
+        let clock = (self.playback.has_graph()).then(|| RoutingEdit::before(&workspace.session));
         let Some((previous, import)) = browser else {
             let change =
                 self.scripts
                     .poll_listeners(&mut workspace.session, ctx, transport, Some(playback));
             if workspace.session.stamp() != before_script {
+                let change = clock
+                    .filter(|_| change == GraphChange::Edit)
+                    .and_then(|clock| clock.tempo_change(&workspace.session))
+                    .unwrap_or(change);
                 self.revision_changed_for_graph(ctx, change);
             }
             return;
         };
-        let clock = (self.playback.has_graph()).then(|| RoutingEdit::before(&workspace.session));
         let change = self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
@@ -6808,6 +6815,7 @@ impl WindowApp for Desktop {
                 || self.settings.current.kept_listeners() != kept_listeners
                 || self.settings.current.remote_listener != kept_remote;
             if changed_preferences {
+                self.settings.current.count_in_bars = self.recording.count_in_bars();
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }
             let saved_profile = self.midi_monitor.save_pending_profile(storage);
@@ -6910,6 +6918,7 @@ impl eframe::App for Desktop {
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;
         self.settings.current.dock_sizes.mixer_floating = self.detached;
         self.settings.current.dock_sizes.scripts_shown = self.scripts_visible;
+        self.settings.current.count_in_bars = self.recording.count_in_bars();
         eframe::set_value(storage, "preferences", &self.settings.current);
         eframe::set_value(storage, "count_in_bars", &self.recording.count_in_bars());
         self.settings.save_language_index(storage);

@@ -335,20 +335,27 @@ impl Editor {
                 }
                 Tab::Options => {
                     Self::set_preview(&mut self.panel, playback, None);
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Count-in"));
+                        for (bars, label) in
+                            [(0, "Off"), (1, "1 bar"), (2, "2 bars"), (4, "4 bars")]
+                        {
+                            let label = tr(label);
+                            let bars_now = &mut preferences.count_in_bars;
+                            let response = ui.selectable_value(bars_now, bars, label);
+                            let selected = *bars_now == bars;
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::RadioButton,
+                                    response.enabled(),
+                                    selected,
+                                    label,
+                                )
+                            });
+                        }
+                    });
                     if let Some(recording) = recording {
-                        recording.show_count_in(ui, language);
-                        preferences.count_in_bars = recording.count_in_bars();
-                        ui.separator();
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Count-in"));
-                            for (bars, label) in
-                                [(0, "Off"), (1, "1 bar"), (2, "2 bars"), (4, "4 bars")]
-                            {
-                                let bars_now = &mut preferences.count_in_bars;
-                                ui.selectable_value(bars_now, bars, tr(label));
-                            }
-                        });
+                        recording.restore_count_in(preferences);
                     }
                     if let Some(edited) = crate::edit_grid::meter_accent_editor(ui, marker) {
                         actions.push(Action::PanelCommands(

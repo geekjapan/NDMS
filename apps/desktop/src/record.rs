@@ -461,6 +461,7 @@ impl RecordingState {
         self.settings.count_in_bars = bars;
     }
 
+    #[cfg(test)]
     pub(crate) fn restore_legacy_count_in(&mut self, storage: Option<&dyn eframe::Storage>) {
         self.settings.count_in_bars = storage
             .and_then(|storage| eframe::get_value::<i32>(storage, "count_in_bars"))

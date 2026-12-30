@@ -1213,8 +1213,21 @@ fn removing_an_effect_automation_lane_restores_its_authored_value_without_resett
     // While the lane holds Dry/Wet at 0.0 during the note, the delay line still records the
     // dry signal. Removing the lane restores Dry/Wet to 1.0 so the recorded echo rings out.
     let delay_params = [
-        1.0, 0.35, 0.35, 0.2857143, 0.2857143, 0.0, 0.85, 0.0, 0.0, 0.3, 0.15, 0.0, 1.0, 0.5,
-        0.70711,
+        1.0,
+        0.35,
+        0.35,
+        0.2857143,
+        0.2857143,
+        0.0,
+        0.85,
+        0.0,
+        0.0,
+        0.3,
+        0.15,
+        0.0,
+        1.0,
+        0.5,
+        std::f64::consts::FRAC_1_SQRT_2,
     ];
     let delay = || json!({"builtinKind":3,"params":delay_params});
     let short_note = || {
