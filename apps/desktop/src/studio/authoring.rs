@@ -570,7 +570,7 @@ impl TakeFields {
             let label = "Landing quantization (beats)";
             field(ui, label, &mut self.quant, hint, false);
         }
-        ui.button("Save take settings").clicked().then(|| {
+        ui.button(loc("Save take settings")).clicked().then(|| {
             Ok(vec![
                 Command::SetSessionSlotTakeLength {
                     track,

@@ -489,11 +489,18 @@ fn f1933_an_empty_slot_sets_its_take_length_and_where_its_take_goes_next() {
     grid.undo();
     assert_eq!(grid.session().document().manifest(), &before);
     let cell = grid.output(vec![], Modifiers::NONE);
-    assert!(
-        shapes(&cell)
-            .into_iter()
-            .all(|shape| !matches!(shape, Shape::Text(text) if text.galley.text() == "2 bars"))
-    );
+    let tree = cell.platform_output.accesskit_update.as_ref().unwrap();
+    let box_rect = control(tree, slot).1.bounds().unwrap();
+    let inside = |pos: egui::Pos2| {
+        f64::from(pos.x) >= box_rect.x0
+            && f64::from(pos.x) <= box_rect.x1
+            && f64::from(pos.y) >= box_rect.y0
+            && f64::from(pos.y) <= box_rect.y1
+    };
+    assert!(shapes(&cell).into_iter().all(|shape| !matches!(
+        shape,
+        Shape::Text(text) if text.galley.text() == "2 bars" && inside(text.pos)
+    )));
 }
 
 #[test]

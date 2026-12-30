@@ -120,6 +120,8 @@ fn swatches(ui: &mut Ui, language: Language, current: Option<i64>, shades: usize
     let cell = ((ui.available_width() - 16.0) / TRACKS.len() as f32).clamp(12.0, 16.0);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+        // Three 16 px rows with 2 px gaps match the 52 px Automatic button beside them.
+        ui.spacing_mut().interact_size.y = 16.0;
         for shade in 0..shades {
             ui.horizontal(|ui| {
                 for base in 0..TRACKS.len() {

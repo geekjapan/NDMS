@@ -1817,6 +1817,8 @@ impl Language {
             "Record input" => "録音入力",
             "Automation lane" => "オートメーションレーン",
             "Delete group and its tracks" => "グループとそのトラックを削除",
+            "Delete chain" => "チェーンを削除",
+            "Save take settings" => "録音設定を保存",
             "Track color" => "トラックの色",
             "Automatic" => "自動",
             "Teal" => "青緑",

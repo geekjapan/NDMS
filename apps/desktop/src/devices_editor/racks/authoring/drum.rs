@@ -544,7 +544,13 @@ fn pad_menu(
                 }
             }
         });
-        if menu::item(ui, Glyph::Arrow, crate::settings::loc("Open chain"), true, "") {
+        if menu::item(
+            ui,
+            Glyph::Arrow,
+            crate::settings::loc("Open chain"),
+            true,
+            "",
+        ) {
             select(selection, key);
             selection.view = View::Chain;
         }
