@@ -899,6 +899,7 @@ fn articulation_events(
     )?;
     for (index, action) in art.actions.iter().enumerate() {
         let channel = action.channel.unwrap_or(trigger.channel);
+        let addressed = action.channel.is_some();
         let kind = match action.kind {
             ActionKind::Control => ArticulationAction::Control {
                 controller: action.data1,
@@ -914,10 +915,13 @@ fn articulation_events(
                         trigger.release.max(trigger.frame.saturating_add(1)),
                         dest.event(
                             channel,
-                            MidiEventKind::ArticulationAction(ArticulationAction::KeyOff {
-                                note_id,
-                                pitch: action.data1,
-                            }),
+                            MidiEventKind::ArticulationAction {
+                                action: ArticulationAction::KeyOff {
+                                    note_id,
+                                    pitch: action.data1,
+                                },
+                                addressed,
+                            },
                         ),
                         articulation::Event::MomentaryRelease,
                     )?;
@@ -936,7 +940,13 @@ fn articulation_events(
         };
         sink.put_articulation(
             trigger.frame,
-            dest.event(channel, MidiEventKind::ArticulationAction(kind)),
+            dest.event(
+                channel,
+                MidiEventKind::ArticulationAction {
+                    action: kind,
+                    addressed,
+                },
+            ),
             articulation::Event::Action { hold },
         )?;
     }

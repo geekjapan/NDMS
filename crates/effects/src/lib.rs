@@ -6,8 +6,8 @@ mod action;
 pub use action::{ActionQueue, ActionSender, DeviceAction};
 mod builtin_actions;
 pub use builtin_actions::{
-    LevelMeasurement, STRATA_LAYER_GAIN, STRATA_LAYER_GAIN_DB, accepts_builtin_action,
-    accepts_live_action, builtin_actions,
+    AutoShiftKey, LevelMeasurement, STRATA_LAYER_GAIN, STRATA_LAYER_GAIN_DB,
+    accepts_builtin_action, accepts_live_action, builtin_actions,
 };
 mod auto_pan;
 pub use auto_pan::orbit_lfo_preview;
@@ -28,7 +28,7 @@ mod modulation;
 pub use modulation::{auto_filter_lfo_value, auto_filter_sample_hold};
 mod observation;
 mod rhythmic;
-pub use rhythmic::AutoShiftScale;
+pub use rhythmic::{AutoShiftScale, auto_shift_live_key};
 mod spectral;
 pub use spectral::{ShifterReadback, shifter_lfo_preview};
 mod utility;
@@ -245,9 +245,16 @@ pub trait Processor: Send + std::any::Any {
     /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
     fn reset(&mut self);
-    fn capture_active(&self) -> bool {
+    /// A looper keeps its own clock, so transport jumps leave its takes and playback running.
+    fn free_running(&self) -> bool {
         false
     }
+
+    /// Whether the processor makes sound while its input is silent.
+    fn sounds_without_input(&self) -> bool {
+        false
+    }
+
     fn parameter_count(&self) -> u32;
     fn set_parameter(&mut self, index: u32, value: f32);
 
@@ -314,6 +321,11 @@ pub trait Processor: Send + std::any::Any {
         false
     }
 
+    /// Move a running loop into a newly prepared device that opened the same saved loop.
+    fn continue_loop_from(&mut self, _previous: &mut dyn Processor) -> bool {
+        false
+    }
+
     /// Whether an idle stopped instrument should keep running this insert.
     fn needs_stopped_idle_render(&self) -> bool {
         self.has_pending_update()
@@ -352,6 +364,10 @@ pub trait Processor: Send + std::any::Any {
     }
 
     fn utility_gain_match(&self) -> Option<UtilityGain> {
+        None
+    }
+
+    fn commit_auto_shift_learn(&mut self) -> Option<AutoShiftKey> {
         None
     }
 
@@ -810,8 +826,7 @@ impl Effect {
     }
 
     pub fn is_idle(&self) -> bool {
-        !self.actions.as_ref().is_some_and(ActionQueue::is_pending)
-            && self.processor.as_deref().is_none_or(Processor::is_idle)
+        !self.has_pending_action() && self.processor.as_deref().is_none_or(Processor::is_idle)
     }
 
     pub fn tail_frames(&self) -> u64 {
@@ -819,15 +834,29 @@ impl Effect {
     }
 
     pub fn needs_stopped_idle_render(&self) -> bool {
-        self.processor
-            .as_deref()
-            .is_some_and(Processor::needs_stopped_idle_render)
+        self.has_pending_action()
+            || self
+                .processor
+                .as_deref()
+                .is_some_and(Processor::needs_stopped_idle_render)
     }
 
     pub fn has_pending_update(&self) -> bool {
+        self.has_pending_action()
+            || self
+                .processor
+                .as_deref()
+                .is_some_and(Processor::has_pending_update)
+    }
+
+    fn has_pending_action(&self) -> bool {
+        self.actions.as_ref().is_some_and(ActionQueue::is_pending)
+    }
+
+    pub fn sounds_without_input(&self) -> bool {
         self.processor
             .as_deref()
-            .is_some_and(Processor::has_pending_update)
+            .is_some_and(Processor::sounds_without_input)
     }
 
     /// Let a test wait for a background worker instead of a clock. May block.
@@ -994,6 +1023,15 @@ impl Effect {
         self.processor.as_deref()?.utility_gain_match()
     }
 
+    pub fn commit_auto_shift_learn(&mut self) -> Option<AutoShiftKey> {
+        let processor = self.processor.as_deref_mut()?;
+        let learned = processor.commit_auto_shift_learn();
+        if let Some(observation) = &mut self.observation {
+            observation.update(processor);
+        }
+        learned
+    }
+
     pub fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {
         value.is_finite()
             && self
@@ -1036,6 +1074,26 @@ impl Effect {
             (Some(next), Some(old)) => next.continue_morph_from(old.as_mut()),
             _ => false,
         }
+    }
+
+    /// Keep a loop playing across an edit that left its saved layers alone.
+    /// Observers of this effect read the running loop from now on.
+    pub fn continue_loop_from(&mut self, previous: &mut Self) -> bool {
+        if self.id != previous.id {
+            return false;
+        }
+        let (Some(next), Some(old)) = (&mut self.processor, &mut previous.processor) else {
+            return false;
+        };
+        if !next.continue_loop_from(old.as_mut()) {
+            return false;
+        }
+        if let Some(actions) = &mut previous.actions {
+            actions.drain(|action| {
+                next.device_action(action.id, action.index, action.value);
+            });
+        }
+        true
     }
 
     /// Preserve DSP state for an unchanged effect when its observations can stay attached.
@@ -1212,12 +1270,12 @@ impl Effect {
         self.processor.as_deref()?.save_state()
     }
 
-    /// Close only active takes. Already playing loops and other insert tails keep running.
-    pub fn finish_capture(&mut self) {
-        if self
+    /// Clear signal history for a transport jump.
+    pub fn reset_for_seek(&mut self) {
+        if !self
             .processor
             .as_deref()
-            .is_some_and(Processor::capture_active)
+            .is_some_and(Processor::free_running)
         {
             self.reset();
         }

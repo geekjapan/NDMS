@@ -83,7 +83,7 @@ impl Take {
         };
         take.app.playback.play_recording_test_clock();
         take.clock.step();
-        take.input = take.app.playback.test_clock_position();
+        take.input = take.app.playback.recording_test_snapshot().position;
         take
     }
 
@@ -154,7 +154,7 @@ impl Take {
 
     /// Record a track from the next beat, and play until it does. Returns its first frame.
     fn start(&mut self, track: usize) -> u64 {
-        let position = self.app.playback.test_clock_position();
+        let position = self.app.playback.recording_test_snapshot().position;
         let session = session(&self.app);
         let id = session.track_id(track).unwrap();
         let stamp = session.stamp();

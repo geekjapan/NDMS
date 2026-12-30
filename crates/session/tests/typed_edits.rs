@@ -913,11 +913,24 @@ fn joint_midi_trim_preserves_authored_data_and_updates_loop_duration() {
         length_beats: length,
     };
 
-    assert!(session.apply(original_stamp, &[trim(0, 4.5, 1.)]).is_err());
-    assert_eq!(session.stamp(), original_stamp);
+    // ClipArrangementOps.cpp:430-455 trimClip accepts an edge inside a note and keeps the note.
+    session.apply(original_stamp, &[trim(0, 4.5, 1.)]).unwrap();
+    let hidden = &session.document().manifest()["tracks"][0]["midiClips"][0];
+    assert_eq!(hidden["startBeat"], 4.5);
+    assert_eq!(hidden["lengthBeats"], 1.);
+    assert_eq!(
+        hidden["notes"],
+        json!([{"start":0.,"length":2,"pitch":60,"extension":{"pressure":[0,0.25]}}])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &baseline);
+    // 1e-4 beat stays the shortest clip (ClipArrangementOps.cpp:428).
+    let stamp = session.stamp();
+    assert!(session.apply(stamp, &[trim(0, 4.5, 0.00005)]).is_err());
+    assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &baseline);
 
-    session.apply(original_stamp, &[trim(0, 9., 3.)]).unwrap();
+    session.apply(stamp, &[trim(0, 9., 3.)]).unwrap();
     let clips = &session.document().manifest()["tracks"][0]["midiClips"];
     let mut expected = baseline["tracks"][0]["midiClips"][0].clone();
     expected["startBeat"] = json!(9.);

@@ -58,17 +58,6 @@ impl TransportUi {
     fn bpm(&self) -> f64 {
         self.app.workspace.as_ref().unwrap().song.base_bpm
     }
-
-    fn clock_bpm(&self, beat: f64) -> f64 {
-        self.app
-            .workspace
-            .as_ref()
-            .unwrap()
-            .session
-            .playback_tempo()
-            .unwrap()
-            .clock_bpm(beat)
-    }
 }
 
 fn tap_control(output: &FullOutput) -> (NodeId, Rect) {
@@ -295,10 +284,19 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
     );
 
     assert!(ui.app.recording.capturing());
-    // Nota ea4778c2 writes manual tempo changes during a running Arrangement take to the
-    // master Tempo lane (EngineRecordingMidi.cpp 402-407, EngineAutomationWrite.cpp 174-240).
+    // Nota EngineRecordingMidi.cpp 402-407: tapping during a running Arrangement take writes a
+    // step to the master Tempo lane rather than changing base_bpm.
     let beat = ui.app.playback.beat;
-    assert_eq!(ui.clock_bpm(beat), 138.0);
+    let map = ui
+        .app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .playback_tempo()
+        .unwrap();
+    assert!(map.has_tempo_lane());
+    assert_eq!(map.clock_bpm(beat), 138.0);
     assert_ne!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
     ui.app.dispatch(Action::Stop, &ui.ctx);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
@@ -307,7 +305,16 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
-    assert_eq!(ui.clock_bpm(beat), 138.0);
+    let after = ui
+        .app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .playback_tempo()
+        .unwrap();
+    assert!(after.has_tempo_lane());
+    assert_eq!(after.clock_bpm(beat), 138.0);
 }
 
 /// Nota ea4778c2 edits the project while it records (MainWindow.Commands.cs 52-74).
@@ -412,10 +419,17 @@ fn the_tempo_field_changes_a_running_take_at_once_unless_the_take_holds_its_temp
         ui.frame(0.3, vec![pointer(to, false)]);
         ui.app.recording_tick(&ui.ctx);
         assert!(ui.app.recording.capturing());
-        // Nota ea4778c2 writes manual tempo changes during a running Arrangement take to the
-        // master Tempo lane (EngineRecordingMidi.cpp 402-407, EngineAutomationWrite.cpp 174-240).
         let beat = ui.app.playback.beat;
-        let bpm = ui.clock_bpm(beat);
+        let map = ui
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .playback_tempo()
+            .unwrap();
+        assert_eq!(map.has_tempo_lane(), !held);
+        let bpm = map.clock_bpm(beat);
         assert_eq!(bpm > 120.0, !held, "{bpm} BPM");
 
         ui.app.dispatch(Action::Stop, &ui.ctx);
@@ -425,7 +439,16 @@ fn the_tempo_field_changes_a_running_take_at_once_unless_the_take_holds_its_temp
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
-        assert_eq!(ui.clock_bpm(beat), bpm);
+        let after = ui
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .playback_tempo()
+            .unwrap()
+            .clock_bpm(beat);
+        assert_eq!(after, bpm);
     }
 }
 

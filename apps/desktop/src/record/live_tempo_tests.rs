@@ -691,18 +691,6 @@ fn f0140_notes_keep_the_beats_they_are_played_at_when_a_take_changes_tempo() {
     assert_eq!(manifest(&app), &original);
 }
 
-struct Stored(std::collections::BTreeMap<String, String>);
-
-impl eframe::Storage for Stored {
-    fn get_string(&self, key: &str) -> Option<String> {
-        self.0.get(key).cloned()
-    }
-    fn set_string(&mut self, key: &str, value: String) {
-        self.0.insert(key.into(), value);
-    }
-    fn flush(&mut self) {}
-}
-
 #[test]
 fn f0140_a_tempo_tapped_during_the_count_in_applies_at_once() {
     let lane = json!([{"target":6,"points":[
@@ -714,9 +702,7 @@ fn f0140_a_tempo_tapped_during_the_count_in_applies_at_once() {
         let source = noise(tmp.path());
         let document = bus_project(tmp.path(), source.len(), 240.0, automation);
         let mut app = open(document, &ctx, tmp.path());
-        let mut store = std::collections::BTreeMap::new();
-        store.insert("count_in_bars".to_owned(), "1".to_owned());
-        app.recording.restore_legacy_count_in(Some(&Stored(store)));
+        app.recording.set_test_count_in(1);
         let original = manifest(&app).clone();
         let stamp = session(&app).stamp();
         app.playback

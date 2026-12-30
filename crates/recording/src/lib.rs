@@ -12,6 +12,7 @@ mod slot_tempo;
 mod spool;
 mod stream;
 mod tempo_lane;
+mod wave;
 
 pub use capture::{
     AudioInput, CaptureStream, MidiInput, MonitorInput, MonitorOutput, Recorder, RecordingSpan,
@@ -32,6 +33,7 @@ pub use project::{
 pub use slot_tempo::SlotTempo;
 pub use spool::{AudioTake, Recording, Take, recover};
 pub use tempo_lane::{LaneLead, TempoLane};
+pub use wave::WaveChannel;
 
 use std::path::PathBuf;
 

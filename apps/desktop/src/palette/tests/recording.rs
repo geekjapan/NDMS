@@ -136,7 +136,11 @@ fn f1880_commands_from_the_list_edit_the_project_during_an_arrangement_take() {
         let before = project(&app);
         select_clip(&mut app);
         choose(&mut app, &ctx, query);
-        assert_eq!(notice(&app), "", "{query}");
+        assert_eq!(
+            notice(&app),
+            if query == ">edit.undo" { "Undo" } else { "" },
+            "{query}"
+        );
         assert!(app.palette.is_none(), "{query}");
         assert_ne!(project(&app).1, before.1, "{query}");
         assert!(app.recording.can_retry_take(), "{query}");
@@ -317,6 +321,23 @@ fn f1880_tempo_steps_from_the_list_write_to_the_master_tempo_lane_during_a_take(
     );
     let reopened_map = ndms_transport::TempoMap::from_manifest(reopened.manifest()).unwrap();
     assert_eq!(reopened_map, map);
+}
+
+#[test]
+fn f1858_pasting_bounced_audio_names_the_take_as_the_reason() {
+    let ctx = Context::default();
+    let recovery = tempfile::tempdir().unwrap();
+    let mut app = desktop(&ctx);
+    let reason = |app: &Desktop| {
+        app.command_action(Shortcut::PasteBounced, &ctx, egui::ViewportId::ROOT)
+            .err()
+    };
+    let select = "Select a range and a destination audio track first.";
+    assert_eq!(reason(&app), Some(select));
+    start_take(&mut app, &ctx, recovery.path());
+    assert_eq!(reason(&app), Some(crate::FINISH_RECORDING));
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    wait(&mut app, &ctx, |app| !app.recording.capturing());
 }
 
 #[test]

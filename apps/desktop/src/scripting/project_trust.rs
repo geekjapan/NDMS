@@ -151,6 +151,32 @@ impl ProjectTrust {
         })
     }
 
+    /// Why the tool is not offered under its name. The scripts are declared in the order of their
+    /// approval, so of two tools with one name the first keeps it (ScriptingService.cs 307-330).
+    pub(super) fn name_clash<'a>(
+        &'a self,
+        bundle: &BundleScript,
+        tool: &ToolDeclaration,
+        published: impl IntoIterator<Item = &'a ToolDeclaration>,
+    ) -> Option<String> {
+        let mut declared: Vec<_> = published.into_iter().collect();
+        for grant in &self.grants {
+            if grant.bundle.same_item(bundle) {
+                break;
+            }
+            if let Inspection::Ready(inspection) = &grant.inspection
+                && let Some(other) = &inspection.tool
+                && grant.host.is_approved(grant.bundle.fingerprint())
+                && other
+                    .name_clash(declared.iter().copied(), ndms_mcp::is_tool_name)
+                    .is_none()
+            {
+                declared.push(other);
+            }
+        }
+        tool.name_clash(declared, ndms_mcp::is_tool_name)
+    }
+
     pub(super) fn local_tools(
         &self,
         session: &ProjectSession,
@@ -161,7 +187,8 @@ impl ProjectTrust {
             };
             let declaration = inspection.tool.as_ref()?;
             let bundle = &grant.bundle;
-            if declaration.can == ToolAccess::Destroy
+            if self.name_clash(bundle, declaration, []).is_some()
+                || declaration.can == ToolAccess::Destroy
                 || !grant.host.is_approved(bundle.fingerprint())
             {
                 return None;

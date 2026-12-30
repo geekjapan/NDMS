@@ -86,6 +86,9 @@ impl Http for Server {
 struct Memory {
     stored: AtomicBool,
     refused: AtomicBool,
+    /// Reading fails, or waits until this is taken back.
+    unreadable: AtomicBool,
+    hold: AtomicBool,
     reads: AtomicUsize,
     writes: AtomicUsize,
     deletes: AtomicUsize,
@@ -94,6 +97,13 @@ struct Memory {
 impl Vault for Memory {
     fn load(&self) -> Result<Option<Token>, Error> {
         self.reads.fetch_add(1, SeqCst);
+        let end = Instant::now() + Duration::from_secs(5);
+        while self.hold.load(SeqCst) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if self.unreadable.load(SeqCst) {
+            return Err(Error::Failed);
+        }
         Ok(self.stored.load(SeqCst).then(|| Token(DUMMY.into())))
     }
 
@@ -182,6 +192,16 @@ impl Screen {
         }
     }
 
+    fn shows(&mut self, label: &str) -> bool {
+        node(&self.draw(vec![]), label).is_some()
+    }
+
+    /// Leave Connections and open it again.
+    fn revisit(&mut self) {
+        self.click("Appearance");
+        self.click("Connections");
+    }
+
     fn click(&mut self, label: &str) -> FullOutput {
         let frame = self.until(label);
         let target = node(&frame, label).unwrap().0;
@@ -223,7 +243,9 @@ fn f2082_code_requires_consent_and_cancels_on_navigation_or_close() {
     screen.click("Connections");
     screen.until("Connect to GitHub");
     assert_eq!(screen.server.count(), 0);
-    assert_eq!(vault.reads.load(SeqCst), 0);
+    // Opening the page looks for a saved connection once
+    // (PreferencesWindow.Connections.cs:118, GitHubThemeRegistry.Connection.cs:94).
+    assert_eq!(vault.reads.load(SeqCst), 1);
     for (i, cancel) in ["Cancel connection", "Appearance", "Cancel"]
         .into_iter()
         .enumerate()
@@ -251,6 +273,7 @@ fn f2082_code_requires_consent_and_cancels_on_navigation_or_close() {
         assert_eq!(screen.server.count(), i + 1);
         assert_eq!(vault.writes.load(SeqCst), 0);
     }
+    assert_eq!(vault.reads.load(SeqCst), 1);
 }
 
 #[test]
@@ -298,18 +321,21 @@ fn f2082_device_polling_backs_off_and_restore_checks_identity_before_disconnect(
     assert_eq!(screen.root.path().read_dir().unwrap().count(), 0);
     drop(screen);
     let mut reopened = Screen::new(Some(vault.clone()));
-    reopened.click("Connections");
-    assert_eq!(vault.reads.load(SeqCst), 0);
+    let reads = vault.reads.load(SeqCst);
     reopened.server.reply(200, json!({"login":"renamed-user"}));
-    reopened.click("Restore saved connection");
+    // Without a button (PreferencesWindow.Connections.cs:118).
+    reopened.click("Connections");
     reopened.until("GitHub · @renamed-user");
-    assert_eq!(vault.reads.load(SeqCst), 1);
+    assert_eq!(vault.reads.load(SeqCst), reads + 1);
     reopened.click("Disconnect");
     reopened.until("Connect to GitHub");
     assert!(!vault.stored.load(SeqCst));
     assert_eq!(vault.deletes.load(SeqCst), 1);
-    reopened.click("Restore saved connection");
-    reopened.until("No saved connection was found.");
+    // Nothing is left to restore in this run (GitHubThemeRegistry.Connection.cs:61).
+    reopened.revisit();
+    reopened.until("Connect to GitHub");
+    assert!(!reopened.shows("Restore saved connection"));
+    assert_eq!(vault.reads.load(SeqCst), reads + 1);
     assert_eq!(reopened.server.count(), 1);
 }
 
@@ -386,7 +412,28 @@ fn f2082_denial_expiry_invalid_login_and_redirect_never_persist() {
     assert_eq!(vault.writes.load(SeqCst), 0);
 }
 
+mod proxies;
+mod restore;
 mod submission;
+
+#[test]
+fn f2082_the_client_id_comes_from_the_start_or_else_from_the_build() {
+    // GitHubThemeRegistry.Connection.cs:19-22.
+    for (start, build, id) in [
+        (None, None, None),
+        (Some(" own-1\n"), Some("built_2"), Some("own-1")),
+        (Some("  "), Some("built_2"), Some("built_2")),
+        (None, Some(" built_2 "), Some("built_2")),
+        (Some("own-1"), None, Some("own-1")),
+        (Some("two words"), Some("built_2"), Some("built_2")),
+        (Some("a&scope=repo"), None, None),
+        (None, Some("../built"), None),
+    ] {
+        let found = github::client_id(start, build);
+        assert_eq!(found.as_deref(), id, "{start:?} {build:?}");
+    }
+    assert_eq!(github::client_id(Some(&"a".repeat(129)), None), None);
+}
 
 #[test]
 fn f2082_wrong_or_missing_scope_and_oversized_responses_stop_before_identity() {

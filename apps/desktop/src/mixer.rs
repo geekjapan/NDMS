@@ -11,11 +11,12 @@ use eframe::egui::{
     self, Align, Align2, Id, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 use ndms_engine::MixerLevel;
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, ControllerTarget, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::state_button;
 use crate::browser::device_drop;
+use crate::midi_monitor::target_menu;
 use crate::song::{Song, Track, array};
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
@@ -24,14 +25,14 @@ pub(crate) mod compact;
 mod cue;
 mod devices;
 mod folds;
-pub(crate) use folds::fold_button;
+pub(crate) use folds::fold_button_response;
 pub(crate) mod group_link;
 mod levels;
 mod midi_input;
 mod midi_routes;
 mod numeric;
 mod sections;
-pub(crate) use numeric::{parse_gain, parse_parameter_quantity, select_all};
+pub(crate) use numeric::{parse_gain, parse_pan, parse_parameter_quantity, select_all};
 mod stereo_map;
 mod track_faders;
 
@@ -815,7 +816,9 @@ fn strip(
                     )
                 });
                 crate::midi_monitor::marks::mute(ui, &mute, track.id, false);
-                if project_focus(ui, mute).clicked() {
+                let mute = project_focus(ui, mute);
+                target_menu(&mute, ControllerTarget::Mute(track.id));
+                if mute.clicked() {
                     input.commands.push(Command::SetMute {
                         track: track.id,
                         value: !track.mute,
@@ -833,7 +836,9 @@ fn strip(
                     )
                 });
                 crate::midi_monitor::marks::mute(ui, &solo, track.id, true);
-                if project_focus(ui, solo).clicked() {
+                let solo = project_focus(ui, solo);
+                target_menu(&solo, ControllerTarget::Solo(track.id));
+                if solo.clicked() {
                     input.commands.push(Command::SetSolo {
                         track: track.id,
                         value: !track.solo,
@@ -2711,7 +2716,8 @@ mod tests {
         assert_eq!(control(&menu, "Morph").1.description(), Some("Automated"));
         dock.frame(vec![click(&menu, "Show automation")]);
         let frame = dock.frame(vec![]);
-        control(&frame, "Twin automation · lo.morph");
+        // TwinParams.cpp:267 pluginParamName.
+        control(&frame, "Twin automation · Lower · Morph");
         assert_eq!(dock.session().stamp(), stamp);
 
         let pan = control(&frame, "Twin pan, left to right value").0;
@@ -2720,7 +2726,7 @@ mod tests {
         control(&frame, "Twin automation · Pan");
         let morph = control(&frame, "Morph").0;
         dock.frame(vec![action(morph, Action::Focus, None)]);
-        control(&dock.frame(vec![]), "Twin automation · lo.morph");
+        control(&dock.frame(vec![]), "Twin automation · Lower · Morph");
         assert_eq!(dock.session().stamp(), stamp);
 
         let frame = dock.frame(vec![]);

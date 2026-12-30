@@ -5,6 +5,7 @@ use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId};
 use serde_json::json;
 
 mod commands;
+mod envelope_edits;
 #[cfg(any(
     target_os = "macos",
     all(target_os = "linux", target_pointer_width = "64")
@@ -410,8 +411,8 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
         }
         app.recording_tick(&ctx);
         assert!(app.recording.capturing());
-        // Nota ea4778c2 writes manual tempo changes during a running Arrangement take to the
-        // master Tempo lane (EngineRecordingMidi.cpp 402-407, EngineAutomationWrite.cpp 174-240).
+        // Nota EngineRecordingMidi.cpp 402-407: tapping during a running Arrangement take writes
+        // a step to the master Tempo lane rather than changing base_bpm.
         tapped_beat = app.playback.beat;
         let tempo = app
             .workspace
@@ -429,15 +430,15 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
-    let after = app
+    let map = app
         .workspace
         .as_ref()
         .unwrap()
         .session
         .playback_tempo()
-        .unwrap()
-        .clock_bpm(tapped_beat);
-    assert!((after - 100.0).abs() < 1e-9, "{after} BPM");
+        .unwrap();
+    assert!(map.has_tempo_lane());
+    assert!((map.clock_bpm(tapped_beat) - 100.0).abs() < 1e-9);
 }
 
 fn activate_device(app: &mut Desktop, ctx: &Context, modifiers: Modifiers) {
@@ -826,16 +827,32 @@ fn f1880_palette_commands_use_the_live_view_and_project_history() {
     dispatch(&mut app, stale);
     assert!(metronome(&app));
 
-    for (query, label, expected) in [
-        (">undo", &undo, false),
-        (">redo", &redo, true),
-        (">metronome", &metronome_row, false),
+    // The metronome is not an undo step (EngineTransport.cpp:203-208), so it keeps its state.
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::SetVolume {
+            track,
+            value: 0.25,
+        }]),
+        &ctx,
+    );
+    let volume = |app: &Desktop| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        session.document().manifest()["tracks"][0]["volume"].as_f64()
+    };
+    for (query, label, clicks, level, notice) in [
+        (">undo", &undo, true, None, Some("Undo")),
+        (">redo", &redo, true, Some(0.25), Some("Redo")),
+        (">metronome", &metronome_row, false, Some(0.25), None),
     ] {
         let nodes = search(&mut app, query);
         assert!(!node(&nodes, label).is_disabled());
         let actions = enter(&mut app);
         dispatch(&mut app, actions);
-        assert_eq!(metronome(&app), expected);
+        assert_eq!((metronome(&app), volume(&app)), (clicks, level));
+        // MainWindow.Menu.cs:61-72
+        let shown = app.notice.as_ref().map(|notice| notice.message.as_str());
+        assert_eq!(shown, notice);
         assert!(app.palette.is_none());
     }
     for (query, label, expected) in [

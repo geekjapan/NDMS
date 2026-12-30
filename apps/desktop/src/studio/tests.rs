@@ -84,6 +84,22 @@ fn control<'a>(
         .unwrap_or_else(|| panic!("Missing control {name}"))
 }
 
+/// Turns the wheel over a cell. The grid takes some more frames to come to rest.
+fn wheel(tree: &accesskit::TreeUpdate, label: &str, delta: egui::Vec2) -> Vec<egui::Event> {
+    let bounds = control(tree, label).1.bounds().unwrap();
+    vec![
+        egui::Event::PointerMoved(egui::pos2(
+            bounds.x0.midpoint(bounds.x1) as f32,
+            bounds.y0.midpoint(bounds.y1) as f32,
+        )),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
 fn activate(target: accesskit::NodeId) -> Vec<egui::Event> {
     vec![egui::Event::AccessKitActionRequest(
         accesskit::ActionRequest {
@@ -573,6 +589,20 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
     let owner = ndms_session::CvOwner::Track { track };
     let (_, parameter) = session.cv_link(owner, 0).unwrap();
     assert_eq!((parameter.minimum, parameter.maximum), (-24.0, 24.0));
+
+    // The eighth row lies below a view this low, and the grid scrolls to it
+    // (SessionView.cs:40, SessionView.Axis.cs:99, 111).
+    let mut show = |events| {
+        frame(&ctx, events, |ui| {
+            panel.show_session(ui, &session, &runtime, TRACK_MENU)
+        })
+        .1
+    };
+    let tree = show(vec![]);
+    show(wheel(&tree, "Launch Scene 1", egui::vec2(0., -2000.)));
+    for _ in 0..20 {
+        show(vec![]);
+    }
 
     let mut propagation = [Duration::ZERO; ITERATIONS];
     let mut switching = [Duration::ZERO; ITERATIONS];

@@ -216,7 +216,7 @@ impl TryFrom<Event> for WireEvent {
                         },
                         value,
                     ),
-                    ArticulationAction(_) => {
+                    ArticulationAction { .. } => {
                         return Err(RecordingError::Data("generated articulation event"));
                     }
                     Articulation { index } => WireKind::Articulation(index),
@@ -403,7 +403,7 @@ pub(crate) fn valid_midi(event: MidiEvent) -> bool {
                     }
             }
             Articulation { .. } | AllNotesOff => true,
-            ArticulationAction(_) => false,
+            ArticulationAction { .. } => false,
         }
 }
 
@@ -749,11 +749,10 @@ impl Spool {
     ) -> Result<(bool, bool), RecordingError> {
         let mut wrote = false;
         let mut preview_changed = false;
-        let mut audio_preview = match previews {
-            [preview] if preview.is_audio() => Some(preview),
-            _ => None,
-        };
         for (queue, writer) in audio.iter_mut().zip(&mut self.audio) {
+            let mut audio_preview = previews
+                .iter_mut()
+                .find(|preview| preview.is_audio() && preview.track() == writer.track);
             let incoming = queue.len();
             for packet in queue.drain(..) {
                 if rolling_bounds

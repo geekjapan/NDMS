@@ -13,6 +13,12 @@ pub(crate) use held::{Held, Input};
 
 const CAPACITY: usize = 4096;
 
+/// Automated runs of the desktop set this. Its MIDI inputs then stay closed until one is switched on.
+#[cfg(not(test))]
+pub(crate) fn no_devices() -> bool {
+    std::env::var_os("NDMS_NO_MIDI_DEVICE").is_some_and(|value| value == "1")
+}
+
 thread_local! {
     // Desktop's playback, recording and Learn all poll on the UI thread.
     static SOURCES: RefCell<BTreeMap<i32, Weak<RefCell<Source>>>> = RefCell::default();

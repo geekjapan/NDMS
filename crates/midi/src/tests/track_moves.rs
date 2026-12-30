@@ -202,11 +202,13 @@ fn a_note_edit_on_another_track_keeps_held_switches_and_notes() {
     let_go.sort_by_key(|kind| format!("{kind:?}"));
     let mut pressed: Vec<_> = (started.iter())
         .filter_map(|(_, event)| match event.kind {
-            MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
-                pitch, note_id, ..
-            }) => Some(MidiEventKind::ArticulationAction(
-                ArticulationAction::KeyOff { pitch, note_id },
-            )),
+            MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOn { pitch, note_id, .. },
+                addressed,
+            } => Some(MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOff { pitch, note_id },
+                addressed,
+            }),
             _ => None,
         })
         .collect();
@@ -315,12 +317,14 @@ fn held_articulation_keys_move_with_their_track() {
     let keys = |events: &Events| -> Vec<(u64, usize, bool)> {
         (events.iter())
             .filter_map(|&(frame, event)| match event.kind {
-                MidiEventKind::ArticulationAction(ArticulationAction::KeyOn { .. }) => {
-                    Some((frame, event.track, true))
-                }
-                MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { .. }) => {
-                    Some((frame, event.track, false))
-                }
+                MidiEventKind::ArticulationAction {
+                    action: ArticulationAction::KeyOn { .. },
+                    ..
+                } => Some((frame, event.track, true)),
+                MidiEventKind::ArticulationAction {
+                    action: ArticulationAction::KeyOff { .. },
+                    ..
+                } => Some((frame, event.track, false)),
                 _ => None,
             })
             .collect()

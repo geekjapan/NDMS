@@ -416,6 +416,12 @@ impl RecordingState {
             .find(|take| take.plan.stamp.generation == generation)
     }
 
+    /// Whether the audio input is already open for a take in a slot.
+    pub(super) fn records_an_audio_slot(&self) -> bool {
+        self.live_slot_takes()
+            .any(|take| !take.pending && take.plan.kind == ndms_session::SessionTakeKind::Audio)
+    }
+
     pub(super) fn live_slot_takes(&self) -> impl Iterator<Item = RemoteSlotTake<'_>> {
         let awaiting = self.awaiting_slot_retry();
         let primary = match (&self.active_slot, &self.phase) {

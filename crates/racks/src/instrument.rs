@@ -8,17 +8,17 @@ use ndms_media::Audio;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, MidiTimeline};
 use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
 use ndms_project::{ProjectDocument, RackGrainAddress};
-use ndms_transport::TempoMap;
+use ndms_transport::{MeterMarker, TempoMap};
 use rayon_core::ThreadPool;
 use serde_json::json;
 
-use crate::audio::AudioChild;
+use crate::audio::{AudioChild, Compensation};
 use crate::midi::prepare_chain;
 use crate::preview::{Level, Write};
 use crate::{
-    Chain, Child, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress, HostedTelemetry,
-    LoadingMidi, MAX_LOADING_REPLAY_EVENTS, MacroMapping, RackError, RackHosts, RackKind,
-    RackReadback, RackState,
+    Chain, ChainDevice, Child, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress,
+    HostedTelemetry, LoadingMidi, MAX_LOADING_REPLAY_EVENTS, MacroMapping, RackError, RackHosts,
+    RackKind, RackReadback, RackState,
 };
 
 mod offline;
@@ -49,11 +49,22 @@ struct Part {
     post: Vec<Frame>,
 }
 
+const MAX_SETTLE_SECONDS: f64 = 30.0;
+
+#[derive(Clone, Copy)]
+enum EffectTail {
+    Idle,
+    Fed,
+    Ringing(u64),
+    Settling(u64),
+}
+
 pub(crate) struct Branch {
     sampler: bool,
     pub(crate) source: Option<Source>,
     pub(crate) loading: Option<Box<LoadingMidi>>,
     pub(crate) effects: Vec<AudioChild>,
+    tails: Vec<EffectTail>,
     pub(crate) midi: Option<MidiChain>,
     pub(crate) routed_pitches: u128,
     active: bool,
@@ -64,6 +75,10 @@ pub(crate) struct Branch {
     pan: Level,
     pub(crate) pad: Option<Pad>,
     part: Option<Part>,
+    /// Waits for the slowest worker of the other chains. See [`RackHosts::align_workers`].
+    delay: Compensation,
+    /// The same for the tap before the inserts.
+    tap_delay: Compensation,
 }
 
 #[derive(Clone, Copy)]
@@ -95,7 +110,7 @@ fn macro_target(
             Source::Hosted(host) => {
                 let parameter = parameter as u32;
                 host.bind_macro_parameter(parameter).then_some(())?;
-                host.set_macro_parameter(parameter, mapping.value(initial));
+                host.start_macro_parameter(parameter, mapping.value(initial));
                 Some(MacroTarget::Hosted(chain, parameter))
             }
             Source::Instrument(_) => Some(MacroTarget::Leaf(chain, parameter as usize)),
@@ -124,7 +139,7 @@ fn macro_target(
             let effect = branch.effects.get_mut(slot)?;
             if let AudioChild::Hosted(host) = effect {
                 host.bind_macro_parameter(parameter).then_some(())?;
-                host.set_macro_parameter(parameter, mapping.value(initial));
+                host.start_macro_parameter(parameter, mapping.value(initial));
             } else if let AudioChild::Custom(custom) = effect {
                 custom.set_parameter(parameter, mapping.value(initial));
             } else if !effect.supports_parameter(parameter) {
@@ -215,6 +230,8 @@ pub struct InstrumentRack {
     loading_pad_groups: [u128; 128],
     volume: Level,
     pub(crate) macros: [Option<Vec<(MacroMapping, MacroTarget)>>; 8],
+    /// Macros with a saved link, also while the linked plug-in still loads.
+    linked: [bool; 8],
     knobs: [Level; 8],
     pub(crate) rate: f64,
     track: usize,
@@ -386,6 +403,9 @@ impl InstrumentRack {
                 next.routed_pitches = old.routed_pitches;
                 next_midi.continue_midi_routing_from(old_midi);
             }
+            if next.tails.len() == old.tails.len() {
+                std::mem::swap(&mut next.tails, &mut old.tails);
+            }
             for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
                 match (next, old) {
                     (AudioChild::Effect(next), AudioChild::Effect(old)) => {
@@ -426,6 +446,9 @@ impl InstrumentRack {
     pub fn continue_strata_from(&mut self, previous: &mut Self) {
         for (next, old) in self.branches.iter_mut().zip(&mut previous.branches) {
             if self.readback.is_some() {
+                if next.tails.len() == old.tails.len() {
+                    std::mem::swap(&mut next.tails, &mut old.tails);
+                }
                 for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
                     if let (AudioChild::Effect(next), AudioChild::Effect(old)) = (next, old)
                         && next.id() == Some("strata")
@@ -487,10 +510,14 @@ impl InstrumentRack {
             };
             source
                 || (branch.processes_inserts()
-                    && branch
+                    && (branch
                         .effects
                         .iter()
-                        .any(AudioChild::needs_stopped_idle_render))
+                        .any(AudioChild::needs_stopped_idle_render)
+                        || branch
+                            .tails
+                            .iter()
+                            .any(|tail| matches!(tail, EffectTail::Settling(_)))))
         })
     }
 
@@ -502,6 +529,49 @@ impl InstrumentRack {
         match branch.effects.get_mut(slot)? {
             AudioChild::Effect(effect) => Some(effect),
             _ => None,
+        }
+    }
+
+    /// Whether a chain insert is still ringing after a transport stop.
+    pub fn has_ringing_effects(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            matches!(&branch.source, Some(Source::Drum(rack)) if rack.has_ringing_effects())
+                || (branch.processes_inserts()
+                    && branch
+                        .tails
+                        .iter()
+                        .any(|tail| matches!(tail, EffectTail::Fed | EffectTail::Ringing(_))))
+        })
+    }
+
+    /// Whether a chain insert keeps sounding after every voice has ended.
+    pub fn sounds_without_input(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            matches!(&branch.source, Some(Source::Drum(rack)) if rack.sounds_without_input())
+                || (branch.processes_inserts()
+                    && branch.effects.iter().any(AudioChild::sounds_without_input))
+        })
+    }
+
+    /// Visits the running built-in effects of every chain, nested Drum Racks included.
+    pub fn visit_effects_mut(&mut self, visit: &mut dyn FnMut(&mut ndms_effects::Effect)) {
+        for branch in &mut self.branches {
+            if let Some(Source::Drum(rack)) = &mut branch.source {
+                rack.visit_effects_mut(visit);
+            }
+            for child in &mut branch.effects {
+                child.visit_effect_mut(visit);
+            }
+        }
+    }
+
+    pub fn continue_grouped_effect(&mut self, slot: usize, previous: &mut ndms_effects::Effect) {
+        if let Some(AudioChild::Effect(next)) = self
+            .branches
+            .first_mut()
+            .and_then(|branch| branch.effects.get_mut(slot))
+        {
+            crate::continue_builtin_effect(next, previous);
         }
     }
 
@@ -650,6 +720,7 @@ impl InstrumentRack {
         let mut tail = 0;
         let mut latent = 0;
         let mut reported = 0;
+        let mut workers = Vec::with_capacity(state.chains.len());
         for (index, chain) in state.chains.iter().enumerate() {
             if ![chain.gain, chain.pan, chain.decay]
                 .into_iter()
@@ -713,7 +784,7 @@ impl InstrumentRack {
                         "MIDI device placement in instrument rack",
                     ));
                 }
-                Some(prepare_chain(chain, sample_rate, tempo)?)
+                Some(prepare_chain(chain, sample_rate, tempo)?.nested())
             };
             let effects = chain
                 .effects
@@ -755,23 +826,31 @@ impl InstrumentRack {
             let insert_tail = effects
                 .iter()
                 .fold(source_tail, |sum, effect| sum.saturating_add(effect.tail()));
-            latent = latent.max(effects.iter().fold(source_latency, |latency, effect| {
+            let chain_latency = effects.iter().fold(source_latency, |latency, effect| {
                 latency.saturating_add(effect.latency())
-            }));
+            });
+            latent = latent.max(chain_latency);
             let source_reported = match &source {
                 Some(Source::Drum(nested)) => nested.reported_latency(),
                 Some(Source::Hosted(host)) => source_latency - host.pipeline_frames(),
                 _ => source_latency,
             };
-            reported = reported.max(effects.iter().fold(source_reported, |latency, effect| {
+            let chain_reported = effects.iter().fold(source_reported, |latency, effect| {
                 latency.saturating_add(effect.reported_latency())
-            }));
+            });
+            reported = reported.max(chain_reported);
+            workers.push([
+                chain_latency.saturating_sub(chain_reported),
+                source_latency.saturating_sub(source_reported),
+            ]);
             tail = tail.max(insert_tail);
+            let tails = vec![EffectTail::Idle; effects.len()];
             branches.push(Branch {
                 sampler: chain.instrument.kind == 1,
                 source,
                 loading,
                 effects,
+                tails,
                 midi,
                 routed_pitches: 0,
                 active: !chain.mute && (!solo || chain.solo),
@@ -782,7 +861,17 @@ impl InstrumentRack {
                 pan: Level::new(pan),
                 pad,
                 part: None,
+                delay: Compensation::default(),
+                tap_delay: Compensation::default(),
             });
+        }
+        if hosts.align_workers {
+            let slowest = workers.iter().map(|[chain, _]| *chain).max().unwrap_or(0);
+            for (branch, [chain, source]) in branches.iter_mut().zip(workers) {
+                branch.delay = Compensation::new(slowest - chain);
+                branch.tap_delay = Compensation::new(slowest - source);
+            }
+            latent = reported.saturating_add(slowest);
         }
         let routing_capacity = EVENT_CAPACITY
             + if branches.iter().any(|branch| {
@@ -811,6 +900,9 @@ impl InstrumentRack {
             loading_pad_groups,
             volume: Level::new(state.volume.clamp(0.0, 4.0)),
             macros,
+            linked: std::array::from_fn(|index| {
+                (state.mappings.iter()).any(|mapping| mapping.macro_index == index as i32)
+            }),
             knobs: state.macro_values.map(Level::new),
             rate: sample_rate,
             track: rack_location.map_or(0, |(track, _)| track),
@@ -865,6 +957,8 @@ impl InstrumentRack {
             if let Some(pad) = &mut branch.pad {
                 pad.gain = 0.0;
             }
+            branch.delay.invalidate();
+            branch.tap_delay.invalidate();
             if let Some(midi) = &mut branch.midi {
                 branch.routed_pitches = 0;
                 midi.reset();
@@ -872,11 +966,46 @@ impl InstrumentRack {
             for effect in &mut branch.effects {
                 effect.reset();
             }
+            branch.tails.fill(EffectTail::Idle);
+        }
+    }
+
+    /// Release voices and MIDI state on transport stop while letting chain effects ring out
+    /// (Nota RenderBlockLoop.cpp:427-445, RackInstrument.cpp:377-390, DrumRack.cpp:60-65).
+    pub fn reset_voices_for_stop(&mut self) {
+        if let Some(mono) = &mut self.mono {
+            mono.pressed.clear();
+            mono.remaining = 0;
+        }
+        if let Some(drum) = &mut self.drum_time {
+            drum.rng = SEED;
+        }
+        self.part_frames = 0;
+        for branch in &mut self.branches {
+            if let Some(loading) = &mut branch.loading {
+                loading.clear();
+            }
+            match &mut branch.source {
+                Some(Source::Instrument(leaf)) => leaf.reset(),
+                Some(Source::Drum(nested)) => nested.reset_voices_for_stop(),
+                Some(Source::Hosted(host)) => host.reset(),
+                None => {}
+            }
+            if let Some(midi) = &mut branch.midi {
+                branch.routed_pitches = 0;
+                midi.reset();
+            }
         }
     }
 
     pub fn has_chain_midi_effects(&self) -> bool {
         self.branches.iter().any(|branch| branch.midi.is_some())
+    }
+
+    pub fn midi_forget_roll(&mut self) {
+        for midi in self.branches.iter_mut().filter_map(|b| b.midi.as_mut()) {
+            midi.forget_roll();
+        }
     }
 
     pub fn midi_set_sample_phase(&mut self, phase: f64) {
@@ -1162,6 +1291,17 @@ impl InstrumentRack {
         Some(&(if pre { &part.pre } else { &part.post })[..self.part_frames])
     }
 
+    /// Hand the signature a launched scene set to every instrument in the rack.
+    pub fn set_scene_meter(&mut self, meter: Option<MeterMarker>) {
+        for branch in &mut self.branches {
+            match &mut branch.source {
+                Some(Source::Instrument(leaf)) => leaf.set_scene_meter(meter),
+                Some(Source::Drum(nested)) => nested.set_scene_meter(meter),
+                _ => {}
+            }
+        }
+    }
+
     /// Set where Nota would end the rack call that starts with the next `process`.
     /// See [`ndms_effects::Processor::set_ramp_frames`].
     pub fn set_ramp_frames(&mut self, frames: usize) {
@@ -1350,10 +1490,12 @@ impl InstrumentRack {
             groups: &groups,
             admit,
             drum: self.drum_time.is_some(),
+            readback: self.readback.as_ref(),
         };
         let dsp = BlockDsp {
             context,
             timeline: timeline.expression,
+            rate: self.rate,
             samples_per_beat: spb,
             ramp_frames,
             readback: self.readback.as_ref(),
@@ -1425,6 +1567,7 @@ struct BlockRouting<'a> {
     groups: &'a [i32; 128],
     admit: &'a dyn Fn(usize, &MidiEvent) -> bool,
     drum: bool,
+    readback: Option<&'a RackReadback>,
 }
 
 impl BlockRouting<'_> {
@@ -1445,13 +1588,19 @@ impl BlockRouting<'_> {
             } else {
                 self.pads
             };
+            let hosted =
+                branch.loading.is_some() || matches!(branch.source, Some(Source::Hosted(_)));
+            let damper = match &branch.source {
+                Some(Source::Instrument(instrument)) => instrument.has_damper(),
+                _ => hosted,
+            };
             route_pad(
                 pad,
                 pads,
                 self.groups,
                 self.events,
                 routed,
-                branch.loading.is_some() || matches!(branch.source, Some(Source::Hosted(_))),
+                (hosted, damper),
             );
         } else if !self.drum {
             let incoming = if branch.midi.is_some() {
@@ -1469,14 +1618,23 @@ impl BlockRouting<'_> {
         }
         if let Some(midi) = &mut branch.midi {
             played.clear();
-            midi.process_with_note_lengths(
+            midi.process_limited_observed(
                 start_frame,
                 frames as u32,
                 routed,
-                |id| self.timeline?.arrangement_note_length_beats(id),
-                |event| {
+                ndms_midi_effects::MAX_BLOCK_NOTES,
+                (
+                    |id| self.timeline?.arrangement_note_length_beats(id),
+                    |_| false,
+                ),
+                |event, _| {
                     if played.len() < EVENT_CAPACITY {
                         played.push(event);
+                    }
+                },
+                |slot| {
+                    if let Some(readback) = self.readback {
+                        readback.midi_output(index, slot);
                     }
                 },
             );
@@ -1491,6 +1649,7 @@ impl BlockRouting<'_> {
 struct BlockDsp<'audio, 'rack> {
     context: ProcessContext<'audio>,
     timeline: Option<&'rack MidiTimeline>,
+    rate: f64,
     samples_per_beat: f64,
     ramp_frames: usize,
     readback: Option<&'rack RackReadback>,
@@ -1540,7 +1699,7 @@ impl Branch {
                 leaf.set_transport(context.beat, dsp.samples_per_beat, context.playing);
                 leaf.process(scratch, events);
                 if let Some(readback) = dsp.readback {
-                    readback.update_voices(index, leaf, self.sampler);
+                    readback.update_voices(index, leaf, self.sampler, events);
                 }
             }
             Some(Source::Drum(nested)) => {
@@ -1569,25 +1728,43 @@ impl Branch {
             }
             None => return,
         }
+        // A muted chain still measures its instrument (RackInstrument.cpp 574-575).
+        if let Some(readback) = dsp.readback {
+            readback.output(index, ChainDevice::Instrument, scratch);
+        }
         if let Some(part) = &mut self.part {
-            part.pre[..scratch.len()].copy_from_slice(scratch);
+            let pre = &mut part.pre[..scratch.len()];
+            pre.copy_from_slice(scratch);
+            self.tap_delay.process(pre);
         }
         if !self.processes_inserts() {
             return;
         }
         for (slot, effect) in self.effects.iter_mut().enumerate() {
+            if let Some(tail) = self.tails.get_mut(slot) {
+                update_effect_tail(tail, effect, scratch, !context.playing, dsp.rate);
+            }
             effect.set_ramp_frames(dsp.ramp_frames);
+            let sidechain = sidechain(&[(index, slot)]);
             effect.process(
                 scratch,
                 ProcessContext {
-                    sidechain: sidechain(&[(index, slot)]),
+                    sidechain,
                     ..context
                 },
             );
+            if let Some(readback) = dsp.readback {
+                let device = ChainDevice::Audio(slot);
+                if let Some(key) = sidechain.filter(|_| !effect.passes_through()) {
+                    readback.key(index, device, key.frames);
+                }
+                readback.output(index, device, scratch);
+            }
         }
         if let Some(pad) = &mut self.pad {
             apply_decay(pad, events, scratch);
         }
+        self.delay.process(scratch);
         if let Some(part) = &mut self.part {
             for (out, input) in part.post.iter_mut().zip(scratch.iter()) {
                 *out = [input[0] * self.gains[0], input[1] * self.gains[1]];
@@ -1608,6 +1785,45 @@ impl Branch {
                 out[1] += input[1] * gains[1];
             }
         }
+    }
+}
+
+fn update_effect_tail(
+    tail: &mut EffectTail,
+    effect: &AudioChild,
+    frames: &[Frame],
+    preview: bool,
+    sample_rate: f64,
+) {
+    if matches!(effect, AudioChild::Bypassed | AudioChild::UnavailableHosted) {
+        *tail = EffectTail::Idle;
+        return;
+    }
+    if effect.sounds_without_input() || frames.iter().any(|frame| *frame != [0.0; 2]) {
+        *tail = EffectTail::Fed;
+    } else if preview {
+        let elapsed = frames.len() as u64;
+        let remaining = match *tail {
+            EffectTail::Fed => effect.tail().saturating_add(effect.latency() as u64),
+            EffectTail::Ringing(remaining) => remaining,
+            EffectTail::Idle | EffectTail::Settling(_) => 0,
+        };
+        let settling = match *tail {
+            EffectTail::Idle => 0,
+            EffectTail::Settling(remaining) => remaining.saturating_sub(elapsed),
+            _ => (MAX_SETTLE_SECONDS * sample_rate) as u64,
+        };
+        *tail = if remaining == u64::MAX {
+            EffectTail::Ringing(u64::MAX)
+        } else if effect.is_settled() == Some(true) {
+            EffectTail::Idle
+        } else if remaining > elapsed {
+            EffectTail::Ringing(remaining - elapsed)
+        } else if settling != 0 && effect.is_settled() == Some(false) {
+            EffectTail::Settling(settling)
+        } else {
+            EffectTail::Idle
+        };
     }
 }
 
@@ -1761,21 +1977,24 @@ fn route_pad(
     groups: &[i32; 128],
     input: &[MidiEvent],
     output: &mut Vec<MidiEvent>,
-    hosted: bool,
+    (hosted, damper): (bool, bool),
 ) {
     let mut last_hit = None;
     let tune = pad.tune.get() as i32;
     for event in input.iter().take(EVENT_CAPACITY) {
         let tuned = |pitch| (i32::from(pitch) + tune).clamp(0, 127) as u8;
         let kind = match event.kind.with_normalized_controller() {
-            MidiEventKind::ArticulationAction(_)
-            | MidiEventKind::Controller {
+            MidiEventKind::ArticulationAction { .. } if hosted => event.kind,
+            // A Drum Rack leaves the pedal to its pads (DrumRack.h:29): it holds no note of a
+            // pad that has no damper.
+            MidiEventKind::Controller {
                 controller: 64 | 66,
                 ..
             }
-            | MidiEventKind::AddressedPedal { .. }
-                if hosted =>
-            {
+            | MidiEventKind::AddressedPedal { .. } => {
+                if !damper {
+                    continue;
+                }
                 event.kind
             }
             MidiEventKind::Expression {
@@ -1846,6 +2065,10 @@ fn route_pad(
                 controller: 120 | 123,
                 ..
             } => MidiEventKind::AllNotesOff,
+            // Every pad hears the wheels, the other controllers and a program change
+            // (RackInstrument.cpp:394-425).
+            MidiEventKind::Controller { .. } | MidiEventKind::ProgramChange { .. } => event.kind,
+            MidiEventKind::Expression { .. } if !hosted => event.kind,
             _ => continue,
         };
         output.push(MidiEvent { kind, ..*event });

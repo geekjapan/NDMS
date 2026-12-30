@@ -149,7 +149,7 @@ pub(super) fn prepare_mix(panel: &Panel<'_>, source: Source<'_>) -> Option<Prepa
         Source::Live(_) => {
             let bytes = panel
                 .observer?
-                .read_strata_loop(ndms_project::MAX_STATE_BYTES)?;
+                .read_strata_loop(ndms_project::MAX_STRATA_STATE_BYTES)?;
             let size = bytes.len() as u64;
             LoopFile::new(Cursor::new(bytes), size)?.prepare_mix(mix)
         }

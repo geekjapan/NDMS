@@ -602,7 +602,7 @@ fn f2228_only_a_recording_stop_fires_the_landing_rule_and_playback_stops_suppres
         }
         until(&mut app, &ctx, |app| {
             !app.recording.holds_transport()
-                && (tool != "stop_slot" || active(app, other, 0))
+                && active(app, other, 0) == (tool == "stop_slot")
                 && (!land || active(app, other, 1))
                 && app
                     .playback

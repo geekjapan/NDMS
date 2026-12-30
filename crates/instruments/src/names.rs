@@ -31,6 +31,7 @@ pub fn parameter_name(kind: i32, index: usize) -> Option<&'static str> {
         5 => &AURORA,
         7 => &BASS,
         10 => &GRAIN,
+        0 | 8 | 15 | 18 => return control_name(kind, index),
         _ => return None,
     };
     names.get(index).copied()
@@ -341,6 +342,24 @@ fn every_named_instrument_names_each_of_its_controls() {
     assert_eq!(named(5, "fxreverbsize"), Some("Reverb Size"));
     assert_eq!(named(7, "fenvexp"), Some("Filter Env Exp"));
     assert_eq!(named(10, "drywet"), Some("Dry/Wet"));
+    assert_eq!(named(0, "filenv"), Some("Env →Cutoff"));
+    assert_eq!(named(8, "panspread"), Some("Spread Pan"));
+    assert_eq!(named(15, "dlyspacing"), Some("Delay Spacing"));
+    for (id, name) in [
+        ("splitkey", "Patch SplitKey"),
+        ("arp.oct", "Arp Octaves"),
+        ("lo.morph", "Lower · Morph"),
+        ("up.macro8", "Upper · Macros Macro8"),
+        ("lo.m12.dst", "Lower · Routing Destination12"),
+        ("up.m64.src", "Upper · Routing Source64"),
+        ("lo.a.o1wave", "Lower A · Osc1 Wave"),
+        ("lo.b.m64amt", "Lower B · Routing Depth64"),
+        ("up.a.modfxon", "Upper A · ModFX On"),
+        ("up.b.menvexp", "Upper B · ModEnv Exp"),
+    ] {
+        assert_eq!(named(18, id), Some(name));
+    }
+    assert_eq!(parameter_name(18, 1001), None);
 }
 
 #[test]

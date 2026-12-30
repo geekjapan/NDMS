@@ -54,6 +54,10 @@ pub trait HostedEffect: Send + std::any::Any {
     }
     /// Updates a bound macro target on the audio thread.
     fn set_macro_parameter(&mut self, _index: u32, _value: f32) {}
+    /// Sets the value of a macro when the graph starts. The host may keep a value of its own.
+    fn start_macro_parameter(&mut self, index: u32, value: f32) {
+        self.set_macro_parameter(index, value);
+    }
     fn can_continue_from(&self, _previous: &dyn HostedEffect) -> bool {
         false
     }
@@ -104,6 +108,10 @@ pub trait HostedInstrument: Send + std::any::Any {
         false
     }
     fn set_macro_parameter(&mut self, _index: u32, _value: f32) {}
+    /// Sets the value of a macro when the graph starts. The host may keep a value of its own.
+    fn start_macro_parameter(&mut self, index: u32, value: f32) {
+        self.set_macro_parameter(index, value);
+    }
     fn identifier(&self) -> &str;
     fn process(
         &mut self,
@@ -158,6 +166,10 @@ pub trait CustomEffect: ndms_effects::Processor {
 pub struct RackHosts {
     pub custom: BTreeMap<HostedEffectAddress, Box<dyn CustomEffect>>,
     pub allow_unavailable: bool,
+    /// Lines the chains up as if the plug-ins ran in this process. Workers add time that a plug-in
+    /// does not report, and Nota has no such time. A live graph leaves this off, because a plug-in
+    /// that attaches must not move the sound that already plays.
+    pub align_workers: bool,
     pub mosaic: Option<ndms_instruments::MosaicLoader>,
     pub effects: HostedEffects,
     pub instruments: HostedInstruments,

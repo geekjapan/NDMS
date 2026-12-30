@@ -102,6 +102,7 @@ pub(crate) struct Key {
     order_len: usize,
     current: MidiKey,
     values: [MidiKey; MIX_FRAMES],
+    struck: bool,
 }
 
 impl MidiKeys {
@@ -316,7 +317,9 @@ impl MidiKeys {
     pub fn capture(&mut self, wires: &[Option<Vec<MidiEvent>>], frames: usize) {
         for key in &mut self.notes {
             let mut cursor = 0;
-            for event in wires[key.source].as_deref().unwrap_or_default() {
+            let events = wires[key.source].as_deref().unwrap_or_default();
+            key.struck = events.iter().any(crate::instrument::is_activity_event);
+            for event in events {
                 let offset = (event.frame_offset as usize).clamp(cursor, frames);
                 key.fill(cursor, offset);
                 cursor = offset;
@@ -350,11 +353,17 @@ impl Key {
             order_len: 0,
             current,
             values: [current; MIX_FRAMES],
+            struck: false,
         }
     }
 
     pub fn child(&self) -> Option<(usize, usize)> {
         self.child
+    }
+
+    /// Whether the last captured span brought any MIDI.
+    pub fn struck(&self) -> bool {
+        self.struck
     }
 
     pub fn span(&self, offset: usize, span: &mut usize) -> MidiKey {

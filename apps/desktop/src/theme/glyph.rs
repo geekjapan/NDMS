@@ -7,6 +7,7 @@ use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Glyph {
     Arrow,
+    Automation,
     Bypass,
     ChainLink,
     Close,
@@ -104,6 +105,13 @@ pub(crate) fn paint(painter: &Painter, rect: Rect, glyph: Glyph, ink: Color32) {
         Glyph::Arrow => {
             pen.line(&[(-0.4, 0.), (0.38, 0.)]);
             pen.line(&[(0.12, -0.26), (0.38, 0.), (0.12, 0.26)]);
+        }
+        Glyph::Automation => {
+            let points = [(-0.125, 0.229), (0.104, -0.1875)];
+            pen.line(&[(-0.375, 0.229), points[0], points[1], (0.375, -0.1875)]);
+            for point in points {
+                painter.circle_filled(pen.at(point), side * 0.079, ink);
+            }
         }
         Glyph::Bypass => {
             pen.ring((0., 0.), 0.36);

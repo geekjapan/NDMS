@@ -8,8 +8,8 @@ use ndms_effects::{Frame, PrepareSpec, ProcessContext, Processor};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use ndms_racks::{
-    AudioRack, Chain, Child, EmbeddedSample, InstrumentRack, MacroMapping, MidiRack, Payload,
-    RackControl, RackKind, RackState,
+    AudioRack, Chain, Child, EmbeddedSample, HostedInstrument, HostedInstrumentAddress,
+    InstrumentRack, MacroMapping, MidiRack, Payload, RackControl, RackHosts, RackKind, RackState,
 };
 use ndms_transport::TempoMap;
 
@@ -504,4 +504,64 @@ fn a_released_macro_returns_to_the_latest_played_value() {
     }];
     state.mappings = vec![mapping(0, -1000, 0, 0.3, 2.)];
     check::<MidiRack>(&state);
+}
+
+/// A plug-in that joins while the rack plays must find the same list of controls. The list is
+/// addressed by position, and the audio thread refuses a graph with another one.
+#[test]
+fn a_loading_plugin_does_not_change_the_controls_of_its_rack() {
+    struct Worker;
+    impl HostedInstrument for Worker {
+        fn identifier(&self) -> &str {
+            "vst2:0000002a"
+        }
+        fn process(&mut self, _: &mut [Frame], _: &[MidiEvent], _: ProcessContext<'_>) {}
+        fn latency_frames(&self) -> usize {
+            0
+        }
+        fn reset(&mut self) {}
+        fn bind_macro_parameter(&mut self, _: u32) -> bool {
+            true
+        }
+        fn is_prepared_live(&self) -> bool {
+            true
+        }
+    }
+    let mut state = RackState::empty(RackKind::Instrument);
+    state.chains.push(Chain {
+        instrument: Child {
+            plugin_id: "vst2:0000002a".into(),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    state.mappings.push(MacroMapping {
+        macro_index: 2,
+        chain: 0,
+        device: -1,
+        parameter: 0,
+        min: 0.,
+        max: 1.,
+        curve: 0,
+    });
+    let project = ProjectDocument::new();
+    let rack = |instruments| {
+        let hosts = RackHosts {
+            allow_unavailable: true,
+            instruments,
+            ..RackHosts::default()
+        };
+        InstrumentRack::prepare_with_hosted(&project, &state, SPEC, &tempo(), Some(0), hosts)
+            .unwrap()
+    };
+    let address = HostedInstrumentAddress {
+        chain: 0,
+        drum: None,
+    };
+    let worker: Box<dyn HostedInstrument> = Box::new(Worker);
+    let loading = rack(Default::default());
+    let mut ready = rack([(address, worker)].into());
+    assert_eq!(ready.controls(), loading.controls());
+    assert!(ready.can_attach_hosted_from(&loading));
+    heapless(|| ready.set_macro(2, 0.5));
 }

@@ -482,8 +482,12 @@ impl Desktop {
         let surface_meters = self.midi_monitor.hardware_surface_meters();
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let surface_meters = false;
-        self.playback
-            .show_mixer_meters(mixer_visible || surface_meters || self.view != View::Modular);
+        self.playback.show_mixer_meters(
+            mixer_visible
+                || surface_meters
+                || self.view != View::Modular
+                || self.studio.shows_track_headers(),
+        );
         self.playback
             .show_stereo_meter(mixer_visible && mixer::map_selected(ctx));
         if !mixer_visible {
@@ -514,6 +518,11 @@ impl Desktop {
             actions.push(Action::Transition(Transition::Open(path)));
         }
         if self.modal.is_none() && !self.operation_modal_active() {
+            if let Some(pack_id) = crate::devices_editor::take_mosaic_pack_install(ctx) {
+                self.downloads_visible = true;
+                self.downloads.open_sample_pack(&pack_id);
+                ctx.request_repaint();
+            }
             self.downloads
                 .set_sample_folder(self.browser.sample_pack_folder().map(PathBuf::as_path));
             if self.show_downloads(ctx) {
@@ -526,6 +535,12 @@ impl Desktop {
                 self.settings.refresh_catalog_themes(ctx);
             }
             self.mcp_window(ctx, actions);
+            self.browser.set_extra_mosaic_packs_folder(
+                self.mcp.host.mosaic_packs_folder().map(Path::to_path_buf),
+            );
+            if self.mcp.host.take_mosaic_packs_changed() {
+                self.browser.rescan_packs();
+            }
             if let Err(error) = self.sync_mcp_grants() {
                 self.stop_mcp();
                 self.mcp.error = Some(error.to_string());
@@ -624,6 +639,14 @@ impl Desktop {
                 .follow_hosted_control(&workspace.session, focus)
         {
             ctx.request_repaint();
+        }
+        if let Some(workspace) = &mut self.workspace
+            && let Some(problem) =
+                workspace
+                    .arrangement
+                    .follow_learn(ctx, &workspace.session, &mut self.device_editor)
+        {
+            self.error("Learn could not start", problem);
         }
     }
 
@@ -1209,21 +1232,6 @@ impl Desktop {
                             }
                         }
                         runtime.connectable &= session_can_start;
-                        if self.show_mixer
-                            && !self.detached
-                            && self.settings.current.session_grid == SessionGridOrientation::Down
-                        {
-                            let rows = crate::studio::scene_count(&workspace.session)
-                                .min(INITIAL_SCENE_ROWS)
-                                as f32;
-                            let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-                            let gaps = rows + 4.;
-                            let shortfall = (gaps + 2.) * row - ui.available_height();
-                            if shortfall > 0. {
-                                ui.spacing_mut().item_spacing.y =
-                                    (ui.spacing().item_spacing.y - shortfall / gaps).max(1.);
-                            }
-                        }
                         self.studio.show_session_with_layout(
                             ui,
                             &workspace.session,
@@ -1269,6 +1277,11 @@ impl Desktop {
                                         .browser
                                         .arrangement_audio_imports(&workspace.session)
                                         .processing_tracks,
+                                    mixer: mixer::compact::Readout::of(
+                                        &self.playback,
+                                        &workspace.session,
+                                    ),
+                                    playing: self.playback.playing,
                                 }),
                                 shortcuts: modular_shortcuts.then_some(&self.settings.current),
                                 activity: self.playback.routing_activity(&workspace.session),
@@ -1473,6 +1486,7 @@ impl Desktop {
                 workspace.arrangement.freeze_availability = freeze_availability;
                 workspace.arrangement.can_transcribe = self.analysis.can_transcribe();
                 let session_recording = self.recording.session_clips(&workspace.session);
+                let audio_takes = self.recording.audio_takes(&workspace.session);
                 let audio_imports = self.browser.arrangement_audio_imports(&workspace.session);
                 let audio_track_pending = audio_imports.placeholder.is_some();
                 workspace.arrangement.prepare_hosted_automation(
@@ -1489,6 +1503,7 @@ impl Desktop {
                         beat: self.playback.beat,
                         playing: self.playback.playing,
                         recording: &self.live_midi_takes,
+                        audio_recording: &audio_takes,
                         session_recording: &session_recording,
                         pending_audio_track: Some(audio_imports),
                         mixer: mixer::compact::Readout::of(&self.playback, &workspace.session),
@@ -1763,9 +1778,8 @@ impl Desktop {
         };
         let pitches =
             track.and_then(|track| self.playback.pressed_pitches(&workspace.session, track));
-        // The computer keyboard still drives the roll when no audio graph is available.
-        workspace.editor.pressed_pitches =
-            pitches.unwrap_or_else(|| self.playback.keyboard_pitches());
+        // The keys of the player light up regardless of routing and without an audio graph.
+        workspace.editor.pressed_pitches = self.playback.input_pitches() | pitches.unwrap_or(0);
         if pitches.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(25));
         }
@@ -1858,10 +1872,15 @@ impl Desktop {
                     workspace.session.document().manifest()["tracks"][row]["instrument"]["kind"]
                         == 4
                 });
+        let devices_owner = if workspace.arrangement.master_selected {
+            Some(ndms_session::TrackId::MASTER)
+        } else {
+            devices_track
+        };
         let devices_xl = tab == Tab::Devices
             && self
                 .device_editor
-                .has_docked_xl(&workspace.session, devices_track);
+                .has_docked_xl(&workspace.session, devices_owner);
         let area = ctx.available_rect();
         let edge = dock::Edge::Clip(tab);
         let mixer_space = if mixer_docked {
@@ -2048,22 +2067,13 @@ impl Desktop {
                 if next == Tab::Devices {
                     let mut commands = Vec::new();
                     ui.add_enabled_ui(!blocked, |ui| {
-                        if workspace.arrangement.master_selected {
-                            self.device_editor.show_master_chain(
-                                ui,
-                                &workspace.session,
-                                language,
-                                &mut commands,
-                            );
-                        } else {
-                            self.device_editor.show_dock(
-                                ui,
-                                &workspace.session,
-                                devices_track,
-                                language,
-                                &mut commands,
-                            );
-                        }
+                        self.device_editor.show_dock(
+                            ui,
+                            &workspace.session,
+                            devices_owner,
+                            language,
+                            &mut commands,
+                        );
                     });
                     if !commands.is_empty() {
                         actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
@@ -2131,6 +2141,9 @@ impl Desktop {
                 workspace.editor.clip_panel_side =
                     self.settings.preview().dock_placement.clip_panel;
                 workspace.editor.clip_panel = self.settings.current.clip_panel;
+                workspace
+                    .editor
+                    .set_tool_options(self.settings.current.clip_tools);
                 workspace.editor.set_arrangement_references(
                     workspace
                         .arrangement
@@ -2193,6 +2206,7 @@ impl Desktop {
                 };
                 self.settings.current.clip_grid = workspace.editor.grid_settings;
                 self.settings.current.clip_panel = workspace.editor.clip_panel;
+                self.settings.current.clip_tools = workspace.editor.tool_options();
                 self.settings.current.piano_roll_label_all_notes = workspace.editor.label_all_notes;
                 self.settings
                     .current
@@ -2298,6 +2312,9 @@ impl Desktop {
             .clone_from(&self.settings.current.controller_lanes);
         workspace.editor.clip_panel_side = clip_panel_side;
         workspace.editor.clip_panel = self.settings.current.clip_panel;
+        workspace
+            .editor
+            .set_tool_options(self.settings.current.clip_tools);
         workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
         workspace
             .editor
@@ -2377,6 +2394,7 @@ impl Desktop {
         }
         self.settings.current.clip_grid = workspace.editor.grid_settings;
         self.settings.current.clip_panel = workspace.editor.clip_panel;
+        self.settings.current.clip_tools = workspace.editor.tool_options();
         self.settings.current.piano_roll_label_all_notes = workspace.editor.label_all_notes;
         self.settings
             .current
@@ -3714,7 +3732,6 @@ impl Desktop {
     }
 
     fn dialog_at(&mut self, ctx: &Context, actions: &mut Vec<Action>, now: Instant) {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.pending_project_save.as_ref().is_some_and(|save| {
             matches!(
                 save.transition,
@@ -3991,7 +4008,6 @@ impl Desktop {
                     None => self.modal = Some(Modal::Changes(transition)),
                 }
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Modal::ReplaceProject {
                 project,
                 version,
@@ -4038,6 +4054,19 @@ impl Desktop {
                             self.finish_save_transition(transition, false, ctx);
                         }
                     }
+                }
+            }
+            Modal::UnfinishedSaves(saves) => {
+                use crate::startup::unfinished::{self, Reply};
+
+                let reply = unfinished::show(ctx, &self.settings.preview().translation(), &saves);
+                if let Some(Reply::Reveal(folder)) = &reply
+                    && let Err(error) = crate::file_reveal::reveal_project(folder)
+                {
+                    self.error("Could not show the folder", error);
+                }
+                if !matches!(reply, Some(Reply::Close)) {
+                    self.modal = Some(Modal::UnfinishedSaves(saves));
                 }
             }
             Modal::Rename {

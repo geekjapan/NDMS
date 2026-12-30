@@ -21,7 +21,6 @@ pub(super) struct Snapshot {
 pub(super) struct Writer {
     root: PathBuf,
     index: HistoryIndex,
-    #[cfg(unix)]
     identity: (u64, u64),
 }
 
@@ -29,11 +28,8 @@ impl Writer {
     pub(super) fn commit(
         &self,
         request: &ndms_scripts::VersionAnnotation,
-        #[cfg(any(target_os = "macos", target_os = "linux"))] working_copy: Option<
-            &mut ndms_history::WorkingCopy,
-        >,
+        working_copy: Option<&mut ndms_history::WorkingCopy>,
     ) -> Result<(), ScriptError> {
-        #[cfg(unix)]
         if Some(self.identity) != crate::mcp_host::history::bundle_identity(&self.root) {
             return Err(ScriptError::Input(
                 "the project bundle changed before version annotation",
@@ -44,7 +40,6 @@ impl Writer {
             note: request.note.clone(),
             starred: request.starred,
         };
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let updated = match working_copy {
             Some(copy) => copy.annotate(&self.index, &request.version_id, &annotation),
             None => ndms_history::annotate_version_pinned(
@@ -55,13 +50,6 @@ impl Writer {
                 &annotation,
             ),
         };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let updated = ndms_history::annotate_version(
-            &self.root,
-            &self.index,
-            &request.version_id,
-            &annotation,
-        );
         updated
             .map(|_| ())
             .map_err(|_| ScriptError::Input("the reviewed version annotation could not be applied"))
@@ -92,7 +80,6 @@ impl Snapshot {
                 "project version history is no longer shared",
             ));
         }
-        #[cfg(unix)]
         let identity = if self.annotate {
             Some(crate::mcp_host::history::bundle_identity(&self.root).ok_or(
                 ScriptError::Input("version annotation requires a saved project"),
@@ -117,7 +104,6 @@ impl Snapshot {
             let writer = Writer {
                 root: self.root,
                 index,
-                #[cfg(unix)]
                 identity: identity.expect("valid annotation bundle"),
             };
             let run = run
@@ -156,8 +142,7 @@ impl Snapshot {
 }
 
 pub(super) fn can_annotate(session: &ProjectSession, bundle: &ndms_scripts::BundleScript) -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux"))
-        && !session.document().root().as_os_str().is_empty()
+    !session.document().root().as_os_str().is_empty()
         && bundle.project_index().is_some()
         && bundle.kind() == ndms_scripts::BundleScriptKind::JavaScript
 }
@@ -227,7 +212,6 @@ fn buttons(ui: &mut eframe::egui::Ui, id: u64, accept: &str, cancel: &str) -> Op
 impl Writer {
     fn check_current(&self, session: &ProjectSession) -> Result<(), ScriptError> {
         let root = session.document().root();
-        #[cfg(unix)]
         if crate::mcp_host::history::bundle_identity(root) != Some(self.identity) {
             return Err(ScriptError::Input("The reviewed project folder changed."));
         }
@@ -247,7 +231,6 @@ impl Writer {
         self.check_current(session)?;
         let reviewed = ndms_history::ReviewedHistory {
             index: &self.index,
-            #[cfg(unix)]
             identity: self.identity,
         };
         match request {

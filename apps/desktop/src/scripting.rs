@@ -49,9 +49,7 @@ static NEXT_CONFIRMATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub(crate) struct ScriptPanel {
-    #[cfg(unix)]
     multisample_destination: Option<Arc<crate::mcp_host::mosaic_packs::generated::Destination>>,
-    #[cfg(unix)]
     generated_multisample: bool,
     pub(crate) record_version_history: bool,
     scope: Option<(u64, PathBuf)>,
@@ -66,6 +64,8 @@ pub(crate) struct ScriptPanel {
     host_job: Option<host_tools::Running>,
     listening: event_watch::Listening,
     feedback: Option<Result<Completion, String>>,
+    /// What each Session slot does now. Tools read it in `get_session`.
+    pub(crate) session_runtime: Option<ndms_mcp::SessionRuntimeView>,
     console: console::Console,
     draft: Option<authoring::Draft>,
     source_editor: Option<egui::Id>,
@@ -375,6 +375,8 @@ struct Pending {
     result: mpsc::Receiver<Result<(StagedRun, Option<versions::Writer>), ScriptError>>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller: Option<ScriptControllerRun>,
+    /// A reading tool that was started while a take runs.
+    take: Option<recorder::TakeRun>,
 }
 
 impl Pending {
@@ -434,6 +436,38 @@ impl Pending {
                 .attach(run, stamp)
                 .map_err(|error| error.to_string())?,
             None => run,
+        };
+        let run = if let Some(publication) = &inputs.live {
+            let (raw_inputs, raw_outputs) = publication.shared_midi_routes();
+            if !raw_inputs.is_empty() || !raw_outputs.is_empty() {
+                let shared_inputs: Vec<_> = raw_inputs
+                    .into_iter()
+                    .map(|(project_uid, handle, name, availability)| {
+                        ndms_scripts::SharedMidiInput {
+                            project_uid,
+                            handle,
+                            name,
+                            availability: availability.to_owned(),
+                        }
+                    })
+                    .collect();
+                let shared_outputs: Vec<_> = raw_outputs
+                    .into_iter()
+                    .map(
+                        |(project_uid, handle, name)| ndms_scripts::SharedMidiOutput {
+                            project_uid,
+                            handle,
+                            name,
+                        },
+                    )
+                    .collect();
+                run.with_shared_midi_routes(session, &shared_inputs, &shared_outputs)
+                    .map_err(|error| error.to_string())?
+            } else {
+                run
+            }
+        } else {
+            run
         };
         std::thread::Builder::new()
             .name("ndms-script-control".into())
@@ -542,6 +576,7 @@ impl Pending {
             result,
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             controller,
+            take: None,
         })
     }
 }
@@ -845,6 +880,47 @@ fn code_page_start(source: &str, page: usize) -> usize {
         boundary + 1
     } else {
         boundary
+    }
+}
+
+/// A snapshot of an older revision is left out, so every slot with a clip reads as filled.
+pub(crate) fn with_runtime(
+    run: ScriptRun,
+    runtime: Option<&ndms_mcp::SessionRuntimeView>,
+    session: &ProjectSession,
+) -> Result<ScriptRun, ScriptError> {
+    match runtime.filter(|view| view.stamp == session.stamp()) {
+        Some(view) => {
+            let view = ndms_scripts::SessionRuntimeView {
+                stamp: view.stamp,
+                position_beats: view.position_beats,
+                active_slots: view
+                    .active_slots
+                    .iter()
+                    .map(|slot| ndms_scripts::SessionSlotView {
+                        track: slot.track,
+                        scene: slot.scene,
+                        state: match slot.state {
+                            ndms_mcp::SessionSlotState::Queued => {
+                                ndms_scripts::SessionSlotState::Queued
+                            }
+                            ndms_mcp::SessionSlotState::Playing => {
+                                ndms_scripts::SessionSlotState::Playing
+                            }
+                            ndms_mcp::SessionSlotState::Recording => {
+                                ndms_scripts::SessionSlotState::Recording
+                            }
+                            ndms_mcp::SessionSlotState::RecordPending => {
+                                ndms_scripts::SessionSlotState::RecordPending
+                            }
+                        },
+                        position_beats: slot.position_beats,
+                    })
+                    .collect(),
+            };
+            run.with_session_runtime(&view)
+        }
+        None => Ok(run),
     }
 }
 
@@ -1341,6 +1417,23 @@ impl ScriptPanel {
         tools
     }
 
+    fn name_clash(&self, bundle: &BundleScript, tool: &ToolDeclaration) -> Option<String> {
+        Self::name_clash_in(&self.project_trust, &self.kept, bundle, tool)
+    }
+
+    fn name_clash_in(
+        project_trust: &project_trust::ProjectTrust,
+        kept: &[Arc<ScriptPublication>],
+        bundle: &BundleScript,
+        tool: &ToolDeclaration,
+    ) -> Option<String> {
+        let published = kept
+            .iter()
+            .filter(|kept| !kept.bundle.same_item(bundle))
+            .map(|kept| &kept.declaration);
+        project_trust.name_clash(bundle, tool, published)
+    }
+
     fn retained_tools<'a>(
         &'a self,
         session: &ProjectSession,
@@ -1380,10 +1473,14 @@ impl ScriptPanel {
         {
             return None;
         }
+        let declaration = inspection.tool.clone()?;
+        if self.name_clash(&review.bundle, &declaration).is_some() {
+            return None;
+        }
         Some(PaletteTool {
             title: display_source(review.bundle.name()),
             stable_id: review.bundle.unambiguous_id(session),
-            declaration: inspection.tool.clone()?,
+            declaration,
             stamp: session.stamp(),
             reference: review.bundle.reference().to_owned(),
             fingerprint,
@@ -1988,6 +2085,12 @@ impl ScriptPanel {
         let busy = self.busy();
         let scripts = entries(session.document());
         intent = self.show_item_menu(ui, session, busy).or(intent);
+        let can_run_patch = !busy
+            && self.reviewing_editor()
+            && self
+                .review
+                .as_ref()
+                .is_some_and(|review| review.approval.is_some() && review.run_enabled(scripts));
         if let Some(draft) = &mut self.draft {
             intent = ui
                 .add_enabled_ui(!busy, |ui| {
@@ -1997,6 +2100,7 @@ impl ScriptPanel {
                         session,
                         &self.script_calls,
                         &mut self.source_editor,
+                        can_run_patch,
                     )
                 })
                 .inner
@@ -2083,7 +2187,6 @@ impl ScriptPanel {
                             analysis,
                             session.stamp(),
                             &mut review.multisample,
-                            #[cfg(unix)]
                             self.multisample_destination.as_ref(),
                         );
                     });
@@ -2420,6 +2523,12 @@ impl ScriptPanel {
                 .as_ref()
                 .filter(|inspection| inspection.stamp == session.stamp())
             {
+                if let Some(tool) = &inspection.tool
+                    && let Some(clash) =
+                        Self::name_clash_in(&self.project_trust, &self.kept, &review.bundle, tool)
+                {
+                    ui.colored_label(theme::DANGER, display_source(&clash));
+                }
                 ui.collapsing(loc("Tool declaration"), |ui| {
                     if let Some(tool) = &inspection.tool {
                         let fingerprint = review.bundle.fingerprint();
@@ -2649,7 +2758,7 @@ impl ScriptPanel {
                     samples::show_multisample_proposal(ui, result);
                     if !self.console.displayed {
                         self.console
-                            .record_run(&completion.outcome.log, &result.to_string());
+                            .record_run((&completion.outcome).into(), &result.to_string());
                     }
                 }
             }
@@ -2915,7 +3024,6 @@ impl ScriptPanel {
                     .approval
                     .as_ref()
                     .ok_or("Script approval was revoked.")?;
-                #[cfg(unix)]
                 let saves_presets = staged.saves_multisample_presets();
                 let outcome = if staged.history_action().is_some() {
                     host.commit_history_action(session, staged, &run.cancel)
@@ -2928,7 +3036,6 @@ impl ScriptPanel {
                     )
                 }
                 .map_err(|error| error.to_string())?;
-                #[cfg(unix)]
                 if saves_presets {
                     self.generated_multisample = true;
                 }
@@ -3024,6 +3131,10 @@ impl ScriptPanel {
                 if self.kept.iter().any(|p| p.declaration.mcp_name() == name) {
                     return Err(format!("{name} is already published. Withdraw it first."));
                 }
+                if let Some(clash) = self.name_clash(&publication.bundle, &publication.declaration)
+                {
+                    return Err(clash);
+                }
                 self.review.as_mut().expect("verified review").publication = Some(publication);
             }
             Intent::Approve | Intent::ApproveAndRemember | Intent::SaveAndRemember(_) => {
@@ -3070,6 +3181,7 @@ impl ScriptPanel {
                             },
                         )
                     })
+                    .and_then(|run| with_runtime(run, self.session_runtime.as_ref(), session))
                     .map_err(|error| error.to_string())?;
                 self.pending = Some(Pending::spawn(
                     session,
@@ -3152,6 +3264,7 @@ impl ScriptPanel {
                     .filter(|_| !annotate)
                     .map(|r| self.tools_for(&r.bundle))
                     .unwrap_or_default();
+                let runtime = self.session_runtime.clone();
                 let review = self.verified_review(session)?;
                 if annotate && !versions::can_annotate(session, &review.bundle) {
                     return Err("Version annotation requires a saved project script.".into());
@@ -3206,6 +3319,13 @@ impl ScriptPanel {
                     }
                 }
                 .and_then(|run| run.with_transport(session, transport))
+                .and_then(|run| {
+                    if inspect {
+                        Ok(run)
+                    } else {
+                        with_runtime(run, runtime.as_ref(), session)
+                    }
+                })
                 .map_err(|error| error.to_string())?;
                 let run = if can_history {
                     review
@@ -3461,7 +3581,6 @@ impl ScriptPanel {
             .transport_action()
     }
 
-    #[cfg(unix)]
     pub(crate) fn sync_multisample_destination(
         &mut self,
         destination: Option<crate::mcp_host::mosaic_packs::generated::Destination>,
@@ -3476,7 +3595,6 @@ impl ScriptPanel {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn take_generated_multisample(&mut self) -> bool {
         std::mem::take(&mut self.generated_multisample)
     }
@@ -3528,9 +3646,7 @@ impl ScriptPanel {
         session: &mut ProjectSession,
         ctx: &Context,
         allowed: bool,
-        #[cfg(any(target_os = "macos", target_os = "linux"))] mut working_copy: Option<
-            &mut ndms_history::WorkingCopy,
-        >,
+        mut working_copy: Option<&mut ndms_history::WorkingCopy>,
     ) -> Option<bool> {
         let Intent::ResolveVersion { id, confirm } = action.intent else {
             return None;
@@ -3565,11 +3681,7 @@ impl ScriptPanel {
                         "A new version copy needs a destination.",
                     ));
                 };
-                writer.commit(
-                    request,
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
-                    working_copy.take(),
-                )
+                writer.commit(request, working_copy.take())
             })
             .map(|outcome| Completion {
                 outcome,
@@ -3703,7 +3815,7 @@ impl ScriptPanel {
                     if matches!(pending.purpose, Purpose::Run | Purpose::Inspect)
                         && !pending.cancel.is_cancelled()
                     {
-                        self.console.record(&[], &message, true);
+                        self.console.record_failure(Default::default(), &message);
                     }
                     return message;
                 };
@@ -3725,7 +3837,7 @@ impl ScriptPanel {
                         {
                             let message =
                                 format!("Failed block {id} (generated JavaScript {diagnostic})");
-                            self.console.record(&diagnostic.log, &message, true);
+                            self.console.record_failure((&diagnostic).into(), &message);
                             self.review.as_mut().expect("verified review").failed_block =
                                 Some(id.clone());
                             if let Some(draft) = &mut self.draft {
@@ -3735,7 +3847,7 @@ impl ScriptPanel {
                         }
                     } else if review.mark_source_error(line) {
                         self.console
-                            .record(&diagnostic.log, &diagnostic.to_string(), true);
+                            .record_failure((&diagnostic).into(), &diagnostic.to_string());
                         if let Some(draft) = &mut self.draft {
                             draft.mark_error(line);
                         }

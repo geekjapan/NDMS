@@ -354,10 +354,22 @@ fn f1880_recent_commands_restore_after_restart_and_browser_items_only_affect_ran
         actions.as_slice(),
         [Action::RunPaletteCommand(Shortcut::Metronome, ..)]
     ));
+    let click = |app: &Desktop| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["transport"]["metronomeOn"]
+            == true
+    };
+    let before = click(&loaded);
     for action in actions {
         loaded.dispatch(action, &new_ctx);
     }
-    assert!(loaded.workspace.as_ref().unwrap().session.can_undo());
+    // The click changes without a step to undo (EngineTransport.cpp:203-208).
+    assert_ne!(click(&loaded), before);
+    assert!(!loaded.workspace.as_ref().unwrap().session.can_undo());
 }
 
 #[test]

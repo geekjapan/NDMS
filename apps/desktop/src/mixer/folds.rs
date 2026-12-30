@@ -5,7 +5,16 @@
 use super::*;
 use crate::arrangement::Outline;
 
-pub(crate) fn fold_button(ui: &mut Ui, track: &Track, folded: bool, suffix: &str) -> bool {
+fn fold_button(ui: &mut Ui, track: &Track, folded: bool, suffix: &str) -> bool {
+    fold_button_response(ui, track, folded, suffix).clicked()
+}
+
+pub(crate) fn fold_button_response(
+    ui: &mut Ui,
+    track: &Track,
+    folded: bool,
+    suffix: &str,
+) -> egui::Response {
     let label = format!(
         "{} {}{suffix}",
         if folded { "Expand" } else { "Collapse" },
@@ -29,11 +38,11 @@ pub(crate) fn fold_button(ui: &mut Ui, track: &Track, folded: bool, suffix: &str
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), &label)
     });
-    let clicked = project_focus(ui, response).clicked();
-    if clicked {
+    let response = project_focus(ui, response);
+    if response.clicked() {
         ui.data_mut(|data| data.remove::<u64>(latch(track)));
     }
-    clicked
+    response
 }
 
 const BAND: f32 = 14.;

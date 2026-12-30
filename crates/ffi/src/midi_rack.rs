@@ -15,7 +15,7 @@ use crate::state::Engine;
 use crate::tracks::identity::{Edit, List, RoutingIdentities};
 use crate::{NotaEngine, NotaResult, access, guarded};
 
-const MIDI_BASE: i32 = -1000;
+pub(crate) const MIDI_BASE: i32 = -1000;
 const MAX_CHAINS: usize = 16;
 const NESTED_BASE: i32 = -100_000;
 const INVALID: NotaResult = NotaResult::InvalidArg;
@@ -74,6 +74,7 @@ fn read<T: Copy>(
     read: impl FnOnce(&RackState) -> Option<T>,
 ) -> T {
     access(engine, default, default, |engine| {
+        engine.keep_played_parameters();
         host.and_then(|host| read_rack(engine, track, host).ok())
             .and_then(|rack| read(&rack))
             .unwrap_or(default)
@@ -182,7 +183,7 @@ fn param(child: &Child, index: i32) -> Option<Parameter> {
     kind(child.kind)?.param(index as usize)
 }
 
-fn child_param_set(child: &mut Child, index: i32, value: f32) -> Result<(), NotaResult> {
+pub(crate) fn child_param_set(child: &mut Child, index: i32, value: f32) -> Result<(), NotaResult> {
     let kind = kind(child.kind).ok_or(INVALID)?;
     let spec = kind.param(index as usize).ok_or(INVALID)?;
     let value = bounded(value, spec.min, spec.max)?;

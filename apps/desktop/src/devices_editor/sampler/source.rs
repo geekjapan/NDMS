@@ -207,6 +207,15 @@ impl Sample {
         })
     }
 
+    /// Two silent frames, for a page whose sample has not arrived.
+    pub(super) fn silent() -> Self {
+        Self::new(Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.0; 2]; 2],
+        }))
+        .expect("a sample with frames")
+    }
+
     pub(in crate::devices_editor) fn frames(&self) -> usize {
         self.audio.frames.len()
     }

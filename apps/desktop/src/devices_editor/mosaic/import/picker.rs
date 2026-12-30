@@ -546,8 +546,10 @@ pub(super) fn prepare(
     {
         return Err(format!("Select the referenced file · {name}"));
     }
+    let program =
+        ndms_instruments::mosaic_program_with_named_roots(&import.program, &import.sample_paths);
     picker.stage(
-        import.program,
+        program,
         samples.into_files(),
         import.parameter_overrides,
         import.summary.missing + import.summary.generators,

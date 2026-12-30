@@ -110,6 +110,10 @@ struct RackPartTap {
 }
 
 impl PlayedInstrument {
+    pub(crate) fn swap_clip_volume(&mut self, volume: &mut Vec<ClipVolume>) {
+        std::mem::swap(&mut self.clip_volume, volume);
+    }
+
     pub(crate) fn new(
         instrument: TrackInstrument,
         chain: TrackMidi,
@@ -308,6 +312,16 @@ impl PlayedInstrument {
             wire.clear();
         }
         self.instrument.reset();
+    }
+
+    pub(crate) fn stop_keeping_effects(&mut self) {
+        self.bypass_fade = None;
+        self.chain.reset();
+        self.wire.clear();
+        if let Some(wire) = &mut self.loading_midi {
+            wire.clear();
+        }
+        self.instrument.reset_voices_for_stop();
     }
 
     pub(crate) fn reset_at_loop_boundary(&mut self) {
@@ -1592,7 +1606,7 @@ impl MidiRender {
                     || !matches!(
                         event.kind,
                         ndms_midi::MidiEventKind::Articulation { .. }
-                            | ndms_midi::MidiEventKind::ArticulationAction(_)
+                            | ndms_midi::MidiEventKind::ArticulationAction { .. }
                     )
             };
             self.timeline.arrangement_track_events_with_phase(

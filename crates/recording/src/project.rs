@@ -100,8 +100,8 @@ impl Recording {
                 if route.track != plan.track_index || !selected.audio.is_empty() {
                     return Err(RecordingError::Data("Session MIDI target"));
                 }
-                let end = tempo.played_frame(plan.start_beat + length);
-                let frame_count = (selected.frame_count).min(end.saturating_sub(plan.start_frame));
+                // EngineRecordingMidi.cpp:245-265 rounds the slot and keeps all that was played.
+                let frame_count = selected.frame_count;
                 // Automation follows the playhead. The slot's notes keep its own beats.
                 let (playhead, slot) = Timeline::slot(tempo, plan.rate);
                 let span = Take {
@@ -2155,7 +2155,7 @@ fn fold_midi(
             MidiEventKind::PolyPressure { pitch, value } => placement.events.push(json!({
                 "beat": beat(frame) - start_beat, "channel": channel + 1, "pitch": pitch, "pressure": value
             })),
-            MidiEventKind::ArticulationAction(_) | MidiEventKind::AddressedPedal { .. } => {}
+            MidiEventKind::ArticulationAction { .. } | MidiEventKind::AddressedPedal { .. } => {}
             MidiEventKind::Articulation { index } => articulation[usize::from(channel)] = Some(index),
         }
     }

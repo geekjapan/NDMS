@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use thiserror::Error;
 
 pub use format::{Curve, Kind, MAX_PARAMETERS, Parameter, SourceLocation};
-pub use instance::{Instance, ProcessContext};
+pub use instance::{Instance, MAX_MIDI_NOTES_PER_BLOCK, ProcessContext};
+pub use midi::PassedNotes;
 pub use state::SavedState;
 
 pub type Frame = [f32; 2];
@@ -35,10 +36,12 @@ pub fn instrument_parameter_slot(parameters: &[Parameter], id: &str) -> Option<u
     Some(usize::from(parameter.slot))
 }
 
-/// Maximum duration of a host-verified instrument sample.
-pub const MAX_SAMPLE_SECONDS: usize = 600;
-/// Aggregate decoded PCM budget across one instrument's sample slots.
-pub const MAX_SAMPLE_PCM_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum duration of a host-verified instrument sample (Nota CustomInstrument.cpp:104).
+pub const MAX_SAMPLE_SECONDS: usize = 660;
+/// A loaded audio file keeps its first ten minutes (Nota CustomDeviceService MaxSampleSeconds).
+pub const LOADED_SAMPLE_SECONDS: usize = 600;
+/// Decoded mono PCM of the longest sample at 384 kHz. Each slot has this limit for itself.
+pub const MAX_SAMPLE_PCM_BYTES: usize = MAX_SAMPLE_SECONDS * 384_000 * size_of::<f32>();
 
 /// The digest of all program bytes, independent of the source fingerprint carried in META.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

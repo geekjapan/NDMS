@@ -337,15 +337,31 @@ impl MidiTake {
         })
     }
 
-    fn paint_notes(
+    pub(crate) fn pitches(&self) -> impl Iterator<Item = f32> {
+        self.notes.iter().map(|note| f32::from(note.pitch))
+    }
+
+    /// `place` gives the top and the height of a pitch.
+    pub(crate) fn paint_notes(
         &self,
         painter: &Painter,
         color: Color32,
         x: impl Fn(f64) -> f32,
-        y: impl Fn(u8) -> f32,
-        height: f32,
+        place: impl Fn(f32) -> (f32, f32),
     ) {
-        self.paint_on_roll(painter, color, x, |pitch| Some(y(pitch)), height);
+        for note in &self.notes {
+            let left = x(note.start);
+            let right = x(note.end).max(left + 2.0);
+            let (top, height) = place(f32::from(note.pitch));
+            let rect = Rect::from_min_size(pos2(left, top), vec2(right - left, height));
+            if rect.intersects(painter.clip_rect()) {
+                painter.rect_filled(
+                    rect,
+                    1.0,
+                    theme::mix(theme::color(AMBER), color, note.colour_progress),
+                );
+            }
+        }
     }
 
     /// Overlay live and held recorded notes onto an editable piano roll grid
@@ -390,13 +406,9 @@ impl MidiTake {
         });
         let row = (rect.height() / f32::from(high - low + 1)).clamp(1.0, 3.0);
         let top = rect.center().y - row * f32::from(high - low + 1) * 0.5;
-        self.paint_notes(
-            &painter.with_clip_rect(rect),
-            color,
-            x,
-            |pitch| top + f32::from(high - pitch) * row,
-            (row - 1.0).max(1.0),
-        );
+        self.paint_notes(&painter.with_clip_rect(rect), color, x, |pitch| {
+            (top + (f32::from(high) - pitch) * row, (row - 1.0).max(1.0))
+        });
     }
 
     pub(crate) fn piano_roll(&self, ui: &mut Ui, track: &crate::song::Track) {
@@ -462,7 +474,9 @@ impl MidiTake {
                 );
             }
         }
-        self.paint_notes(&grid, theme::track_color(track.color), x, y, row - 2.0);
+        self.paint_notes(&grid, theme::track_color(track.color), x, |pitch| {
+            (area.top() + (f32::from(top) - pitch) * row, row - 2.0)
+        });
         grid.vline(
             x(self.now),
             area.y_range(),
@@ -825,6 +839,7 @@ pub(super) mod tests {
                         beat: takes.first().map_or(0.0, |take| take.now),
                         playing: false,
                         recording: takes,
+                        audio_recording: &[],
                         session_recording: &[],
                         pending_audio_track: None,
                         mixer: Default::default(),

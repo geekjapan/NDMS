@@ -601,6 +601,7 @@ impl Renderer {
             .all(|(next, old)| match (next, old) {
                 (TrackSource::Instrument(next), TrackSource::Instrument(old)) => {
                     next.instrument.can_attach_hosted_from(&old.instrument)
+                        && next.chain.can_attach_custom_from(&old.chain)
                 }
                 _ => std::mem::discriminant(next) == std::mem::discriminant(old),
             })

@@ -59,6 +59,7 @@ pub(crate) enum Error {
     Incomplete,
     Status(u16),
     NoSavedAccount,
+    StoreUnreadable,
     ForgetFailed,
     InvalidTheme,
     SubmissionFailed,
@@ -67,10 +68,23 @@ pub(crate) enum Error {
 enum Stage {
     Starting,
     Code(String),
-    Restoring,
+    Restoring { asked: bool },
     Saving,
     Forgetting,
     Submitting,
+}
+
+/// How far this run has come with the connection saved in an earlier one. Nota keeps the same in
+/// `_restore` (GitHubThemeRegistry.Connection.cs:88-116).
+#[derive(Default, PartialEq, Eq)]
+enum Saved {
+    /// Checked when the page opens, again after GitHub could not be reached.
+    #[default]
+    Unchecked,
+    /// The password store refused. It may have asked the user, so only the user tries again.
+    Unread,
+    /// Restored, gone or never there.
+    Settled,
 }
 
 impl Stage {
@@ -127,6 +141,9 @@ impl Drop for Connections {
 #[derive(Default)]
 pub(super) struct Connections {
     client: Option<Client>,
+    saved: Saved,
+    /// The page is open and has had its check.
+    visited: bool,
     account: Option<(Arc<Account>, bool)>,
     submission: Option<Submission>,
     job: Option<Job>,
@@ -138,17 +155,18 @@ impl Connections {
         if cfg!(test) {
             return Self::default();
         }
-        let id = std::env::var("NDMS_GITHUB_CLIENT_ID").unwrap_or_default();
-        let id = id.trim();
-        if !github::valid_code(id) {
-            return Self::default();
-        }
+        let start = std::env::var("NDMS_GITHUB_CLIENT_ID").ok();
+        // Another name, so that a developer's own ID does not end up in what they build.
+        let build = option_env!("NDMS_BUILD_GITHUB_CLIENT_ID");
+        let client = github::client_id(start.as_deref(), build).map(|id| Client {
+            http: Arc::new(ndms_network::Network::default()),
+            vault: vault::system(format!("github-themes-{id}"), "NDMS (GitHub themes)"),
+            id,
+        });
         Self {
-            client: Some(Client {
-                id: id.to_owned(),
-                http: Arc::new(ndms_network::Network::default()),
-                vault: vault::system(format!("github-themes-{id}"), "NDMS (GitHub themes)"),
-            }),
+            client,
+            saved: Saved::default(),
+            visited: false,
             account: None,
             submission: None,
             job: None,
@@ -199,21 +217,56 @@ impl Connections {
         });
     }
 
-    fn restore(&mut self, ctx: &egui::Context) {
+    fn restore(&mut self, ctx: &egui::Context, asked: bool) {
         let Some(vault) = self.vault() else { return };
-        self.start(ctx, Stage::Restoring, move |job| {
-            let token = vault.load()?.ok_or(Error::NoSavedAccount)?;
+        self.start(ctx, Stage::Restoring { asked }, move |job| {
+            let token = vault
+                .load()
+                .map_err(|_| Error::StoreUnreadable)?
+                .ok_or(Error::NoSavedAccount)?;
             Ok(Outcome::Connected(job.identify(token)?, true))
         });
     }
 
+    /// Nota does this when Connections opens and when a theme is chosen for submission
+    /// (PreferencesWindow.Connections.cs:118,130). Here a chosen theme opens this page.
+    fn restore_on_opening(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.visited, true)
+            || self.saved != Saved::Unchecked
+            || self.account.is_some()
+            || self.job.is_some()
+        {
+            return;
+        }
+        // Why a chosen theme was refused has to outlast the check.
+        let error = self.error.take_if(|error| *error == Error::InvalidTheme);
+        self.restore(ctx, false);
+        self.error = error;
+    }
+
     fn disconnect(&mut self, ctx: &egui::Context) {
         let saved = self.account.take().is_some_and(|(_, saved)| saved);
+        let settled = std::mem::replace(&mut self.saved, Saved::Settled) == Saved::Settled;
         self.submission = None;
         self.error = None;
         if saved {
             self.forget(ctx);
+        } else if !settled {
+            self.forget_unchecked(ctx);
         }
+    }
+
+    /// The store may still hold a connection from an earlier run, which would come back by itself
+    /// at the next start. Nota always deletes it here (GitHubThemeRegistry.Connection.cs:56-63).
+    fn forget_unchecked(&mut self, ctx: &egui::Context) {
+        let Some(vault) = self.vault() else { return };
+        self.start(ctx, Stage::Forgetting, move |_| {
+            if matches!(vault.load(), Ok(None)) || vault.forget() {
+                Ok(Outcome::Forgotten)
+            } else {
+                Err(Error::ForgetFailed)
+            }
+        });
     }
 
     fn forget(&mut self, ctx: &egui::Context) {
@@ -239,7 +292,10 @@ impl Connections {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(Error::Failed),
         };
-        let restoring = matches!(job.stage, Stage::Restoring);
+        let restoring = match job.stage {
+            Stage::Restoring { asked } => Some(asked),
+            _ => None,
+        };
         let submitting = matches!(job.stage, Stage::Submitting);
         self.job = None;
         match result {
@@ -254,13 +310,28 @@ impl Connections {
                 }
             }
             Ok(Outcome::Connected(account, saved)) => {
+                if restoring.is_some() {
+                    self.saved = Saved::Settled;
+                }
                 self.account = Some((Arc::new(account), saved))
             }
             Ok(Outcome::Forgotten) => {}
             Ok(Outcome::Submitted(receipt)) => self.submission = Some(receipt),
-            Err(Error::Status(401)) if restoring => {
+            Err(Error::Status(401)) if restoring.is_some() => {
+                self.saved = Saved::Settled;
                 self.forget(ctx);
                 self.error = Some(Error::Status(401));
+            }
+            Err(error) if let Some(asked) = restoring => {
+                self.saved = match error {
+                    Error::NoSavedAccount => Saved::Settled,
+                    Error::StoreUnreadable => Saved::Unread,
+                    _ => Saved::Unchecked,
+                };
+                // Nota says nothing about a check the user did not ask for.
+                if asked {
+                    self.error = Some(error);
+                }
             }
             Err(Error::Status(401)) if submitting => {
                 self.disconnect(ctx);
@@ -272,6 +343,11 @@ impl Connections {
     }
 
     pub(super) fn leave(&mut self) {
+        self.visited = false;
+        self.cancel();
+    }
+
+    fn cancel(&mut self) {
         self.submission = None;
         if self.job.as_ref().is_some_and(|job| job.stage.cancellable()) {
             self.job = None;
@@ -287,6 +363,7 @@ impl Connections {
             ui.add_enabled(false, egui::Button::new(tr("Connect to GitHub")));
             return;
         }
+        self.restore_on_opening(ui.ctx());
         if let Some(job) = &self.job {
             match &job.stage {
                 Stage::Code(code) => {
@@ -302,7 +379,7 @@ impl Connections {
                 Stage::Starting => {
                     ui.label(tr("Requesting a code…"));
                 }
-                Stage::Restoring => {
+                Stage::Restoring { .. } => {
                     ui.label(tr("Checking the saved connection…"));
                 }
                 Stage::Saving => {
@@ -321,13 +398,16 @@ impl Connections {
                 "Cancel connection"
             };
             if job.stage.cancellable() && ui.button(tr(cancel)).clicked() {
-                self.leave();
+                self.cancel();
             }
             return;
         }
         if let Some(error) = &self.error {
             let text = match error {
                 Error::NoSavedAccount => "No saved connection was found.",
+                Error::StoreUnreadable => {
+                    "Could not read the saved connection from the system password store."
+                }
                 Error::ForgetFailed => {
                     "Could not remove the saved connection. It may still be available after restart."
                 }
@@ -362,9 +442,12 @@ impl Connections {
         } else {
             ui.label(tr("GitHub’s public_repo permission allows writes to public repositories. NDMS uses it only for theme submissions you approve."));
             if self.vault().is_some() {
-                ui.label(tr("NDMS saves the connection in the system password store. Restore checks the saved account with GitHub."));
-                if ui.button(tr("Restore saved connection")).clicked() {
-                    self.restore(ui.ctx());
+                ui.label(tr("NDMS saves the connection in the system password store. Opening this page checks the saved account with GitHub."));
+                // Only after a check that failed or was cancelled.
+                if self.saved != Saved::Settled
+                    && ui.button(tr("Restore saved connection")).clicked()
+                {
+                    self.restore(ui.ctx(), true);
                 }
             } else {
                 ui.label(tr(

@@ -247,3 +247,119 @@ fn removing_pitch_preserves_the_selected_external_folder_and_installed_search() 
     ui.wait();
     assert_eq!(ui.panel.assets.as_ref().unwrap().folder, external);
 }
+
+/// MainWindow.Stems.cs:23, 78-97: the download needs a yes, and the separation follows it.
+#[test]
+fn f0938_a_download_that_the_clip_menu_asked_for_goes_on_with_the_separation() {
+    use crate::{Desktop, Workspace, analysis::ClipAnalysis};
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    if runtime_pin().is_none() || !ndms_analysis::ONNX_ENABLED {
+        return;
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Answer {
+        Download,
+        FailedDownload,
+        Cancel,
+        Close,
+        ReplaceProject,
+        RemoveClip,
+    }
+    let song = tempfile::tempdir().unwrap();
+    let wave = song.path().join("mix.wav");
+    crate::analysis::tests::tone(&wave, 440., 1.);
+    let document = ndms_project::ProjectDocument::new()
+        .with_sample_file(song.path(), &wave)
+        .unwrap();
+    let sample = document.sample_files().next().unwrap().1.to_owned();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type": 0, "name": "Input", "audioClips": [
+        {"sample": sample, "name": "Other", "startBeat": 4, "lengthFrames": 20_000},
+        {"sample": sample, "name": "Mix", "startBeat": 0, "lengthFrames": 40_000},
+    ]}]);
+    let document = document.with_manifest(manifest).unwrap();
+    for answer in [
+        Answer::Download,
+        Answer::FailedDownload,
+        Answer::Cancel,
+        Answer::Close,
+        Answer::ReplaceProject,
+        Answer::RemoveClip,
+    ] {
+        let state = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let mut ui = open(state.path(), source.path());
+        ui.panel.models.close();
+        let store = ui.panel.models.store.as_mut().unwrap();
+        let pin = Pin {
+            name: "htdemucs.onnx",
+            bytes: 3,
+            sha256: ABC,
+        };
+        store.fixtures.insert(Package::Stems, vec![pin]);
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        app.analysis = std::mem::take(&mut ui.panel);
+        app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let (stamp, track) = (session.stamp(), session.track_id(0).unwrap());
+        let clip = session
+            .clip_id(track, ndms_session::ClipKind::Audio, 1)
+            .unwrap();
+        app.begin_clip_analysis(&ctx, stamp, track, 1, ClipAnalysis::Stems);
+        app.tick_clip_analysis(&ctx);
+        assert!(app.analysis_visible && app.analysis.worker.is_none());
+        assert!(app.analysis.models.asks_for(Model::HtDemucs));
+        assert!(app.analysis.waiting.is_some(), "{answer:?}");
+
+        match answer {
+            Answer::Cancel => app.analysis.models.pending = None,
+            Answer::Close => app.analysis_visible = false,
+            _ => {
+                let fails = answer == Answer::FailedDownload;
+                app.analysis
+                    .download_model(&ctx, Package::Stems, move |url| {
+                        assert!(url.starts_with("https://"));
+                        let body: &[u8] = if fails { b"xyz" } else { b"abc" };
+                        Ok(Box::new(std::io::Cursor::new(body)))
+                    });
+                assert!(app.analysis.worker.is_some());
+            }
+        }
+        match answer {
+            Answer::ReplaceProject => {
+                app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
+            }
+            Answer::RemoveClip => {
+                let session = &mut app.workspace.as_mut().unwrap().session;
+                let remove = ndms_session::Command::DeleteClip { clip };
+                session.apply(session.stamp(), &[remove]).unwrap();
+            }
+            _ => {}
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.analysis.waiting.is_some() {
+            app.tick_clip_analysis(&ctx);
+            assert!(Instant::now() < deadline, "{answer:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let goes_on = answer == Answer::Download;
+        assert_eq!(app.analysis.converting(), goes_on, "{answer:?}");
+        assert_eq!(
+            app.analysis.error.is_some(),
+            answer == Answer::FailedDownload
+        );
+        if goes_on {
+            assert!(!app.analysis_visible && !app.analysis.models.visible);
+            // The stand-in is no model, so the analysis ends without a change.
+            while app.analysis.converting() {
+                app.tick_clip_analysis(&ctx);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+        }
+    }
+}

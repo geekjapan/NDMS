@@ -530,6 +530,8 @@ pub struct MosaicZoneEdit {
     pub gain_db: Option<f64>,
     pub pan: Option<f64>,
     pub loop_mode: Option<MosaicLoop>,
+    /// Loop crossfade in seconds.
+    pub crossfade: Option<f64>,
     pub group: Option<usize>,
     pub step: Option<u32>,
     pub release: Option<bool>,
@@ -571,6 +573,11 @@ pub enum MosaicEdit {
         index: usize,
         marker: MosaicSampleMarker,
         frame: Option<u32>,
+    },
+    /// Start, end, loop start and loop end in one step. A marker without a frame stays.
+    ZoneSampleMarkers {
+        index: usize,
+        frames: [Option<u32>; 4],
     },
     GroupExclusive {
         index: usize,
@@ -628,22 +635,24 @@ impl MosaicEdit {
                 frame,
             } => {
                 let mut fields = records.fields("zone", *index).ok_or(INVALID_ZONE)?;
-                let (key, default) = match marker {
-                    MosaicSampleMarker::Start => ("s", 0),
-                    MosaicSampleMarker::End => ("e", -1),
-                    MosaicSampleMarker::LoopStart => ("ls", -1),
-                    MosaicSampleMarker::LoopEnd => ("le", -1),
-                };
-                if matches!(
-                    marker,
-                    MosaicSampleMarker::End | MosaicSampleMarker::LoopEnd
-                ) && *frame == Some(0)
+                fields.marker(*marker, *frame)?;
+                records.replace_or_add("zone", *index, fields);
+            }
+            Self::ZoneSampleMarkers { index, frames } => {
+                let mut fields = records.fields("zone", *index).ok_or(INVALID_ZONE)?;
+                for (marker, frame) in [
+                    MosaicSampleMarker::Start,
+                    MosaicSampleMarker::End,
+                    MosaicSampleMarker::LoopStart,
+                    MosaicSampleMarker::LoopEnd,
+                ]
+                .into_iter()
+                .zip(frames)
                 {
-                    return Err(SessionError::InvalidEdit(
-                        "Mosaic end marker must be positive",
-                    ));
+                    if frame.is_some() {
+                        fields.marker(marker, *frame)?;
+                    }
                 }
-                fields.set(key, frame.map_or(default, i64::from));
                 records.replace_or_add("zone", *index, fields);
             }
             Self::GroupExclusive {
@@ -707,6 +716,37 @@ impl MosaicEdit {
     pub fn stage_script(&self, snapshot: &mut String) -> Result<String, SessionError> {
         let mut records = ProgramLines::read(snapshot);
         self.apply(&mut records)?;
+        let next = records.lines.join("\n") + "\n";
+        let summary = ndms_instruments::mosaic_program_summary(&next)?;
+        *snapshot = next;
+        Ok(summary)
+    }
+
+    /// Stage adding a new zone against a path-free script snapshot (Nota MosaicTools.cs 148-174).
+    #[doc(hidden)]
+    pub fn stage_script_add_zone(
+        snapshot: &mut String,
+        detected_root: u8,
+        changes: &MosaicZoneEdit,
+    ) -> Result<String, SessionError> {
+        let mut records = ProgramLines::read(snapshot);
+        let files = records.count("file");
+        if files >= MAX_PROGRAM_FILES || records.count("zone") >= MAX_PROGRAM_FILES {
+            return Err(SessionError::InvalidEdit(
+                "Mosaic program exceeds its record limit",
+            ));
+        }
+        if records.count("group") == 0 {
+            records.lines.push("group name=Group%201".into());
+        }
+        let mut fields = RecordFields::default();
+        fields.set("f", files);
+        fields.set("root", detected_root.min(127));
+        fields.set("klo", detected_root.min(127));
+        fields.set("khi", detected_root.min(127));
+        fields.zone(changes, records.count("group"))?;
+        records.lines.push("file x".into());
+        records.replace_or_add("zone", records.count("zone"), fields);
         let next = records.lines.join("\n") + "\n";
         let summary = ndms_instruments::mosaic_program_summary(&next)?;
         *snapshot = next;
@@ -1044,6 +1084,7 @@ fn script_mosaic_snapshot(text: &str) -> Result<String, SessionError> {
                                 | "root"
                                 | "gain"
                                 | "tune"
+                                | "xf"
                                 | "seq"
                                 | "trig"
                         )
@@ -1149,6 +1190,7 @@ pub(crate) fn assign_zone(
     changes: &MosaicZoneEdit,
     asset: PreparedAudio,
     detected_root: u8,
+    name: &str,
 ) -> Result<(), SessionError> {
     edit_program(candidate, track, |candidate, index, records| {
         let files = records.count("file");
@@ -1165,6 +1207,9 @@ pub(crate) fn assign_zone(
         fields.set("root", detected_root);
         fields.set("klo", detected_root);
         fields.set("khi", detected_root);
+        if let Some(named) = ndms_instruments::detect_root(name) {
+            fields.set("named", named);
+        }
         fields.zone(changes, records.count("group"))?;
         let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
             "prepared sample has non-UTF-8 reference",
@@ -1339,6 +1384,27 @@ impl RecordFields {
         }
     }
 
+    fn marker(
+        &mut self,
+        marker: MosaicSampleMarker,
+        frame: Option<u32>,
+    ) -> Result<(), SessionError> {
+        use MosaicSampleMarker::*;
+        if matches!(marker, End | LoopEnd) && frame == Some(0) {
+            return Err(SessionError::InvalidEdit(
+                "Mosaic end marker must be positive",
+            ));
+        }
+        let (key, default) = match marker {
+            Start => ("s", 0),
+            End => ("e", -1),
+            LoopStart => ("ls", -1),
+            LoopEnd => ("le", -1),
+        };
+        self.set(key, frame.map_or(default, i64::from));
+        Ok(())
+    }
+
     fn zone(&mut self, edit: &MosaicZoneEdit, group_count: usize) -> Result<(), SessionError> {
         if edit.group.is_some_and(|group| group >= group_count) {
             return Err(INVALID_GROUP);
@@ -1350,6 +1416,7 @@ impl RecordFields {
         self.number("gain", edit.gain_db, -60.0, 24.0)?;
         self.number("pan", edit.pan, -1.0, 1.0)?;
         self.option("lm", edit.loop_mode.map(|mode| mode as u8));
+        self.number("xf", edit.crossfade, 0.0, 2.0)?;
         self.option("g", edit.group);
         self.option("seq", edit.step.map(|step| step.max(1)));
         self.option("trig", edit.release.map(u8::from));
