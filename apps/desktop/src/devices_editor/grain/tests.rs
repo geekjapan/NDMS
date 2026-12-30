@@ -184,6 +184,31 @@ fn grain_card_follows_factory_source_replacement_and_undo() {
     check(&session, "Sample 2");
 }
 
+/// GrainInstrumentCard.cs:69-82
+#[test]
+fn f1149_the_card_tells_how_many_grains_start_each_second() {
+    let mut session = ProjectSession::new(document());
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let ctx = device_tests::test_context();
+    let mut editor = DeviceEditor::default();
+    select(&ctx, &mut editor, &session, 720.0);
+    for (size, density, rate) in [(0.0, 1.0, "2000 gr/s"), (1.0, 1.0, "20 gr/s")] {
+        let set = [("grainsize", size), ("density", density)].map(|(id, value)| {
+            let index = ndms_session::builtin_instrument_parameter_index(KIND, id).unwrap();
+            Command::SetDeviceParameter {
+                device,
+                index,
+                value,
+            }
+        });
+        session.apply(session.stamp(), &set).unwrap();
+        let (output, _) = screen(&ctx, &mut editor, &session, 720.0, vec![]);
+        let shown = device_tests::find_text_position(&output.shapes, rate);
+        assert!(shown.is_some(), "{rate}");
+    }
+}
+
 #[test]
 fn grain_position_drag_survives_save_and_undo_and_rejects_stale_release() {
     let ctx = device_tests::test_context();

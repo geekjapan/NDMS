@@ -1796,7 +1796,7 @@ fn each_page_sums_up_what_it_holds() {
         &mut harness,
         &[(14, 1.0 / 3.0), (58, 1.0), (57, 1.0), (15, 0.5)],
     );
-    has(&mut harness, "Notch 24 dB · 632 Hz · 0%");
+    has(&mut harness, "Notch 24 dB/oct · 632 Hz · reso 0%");
     let (shapes, _) = harness.frame(vec![]);
     let edits = harness.click(card_test::text_position(&shapes, "HP"));
     harness.apply(&edits);

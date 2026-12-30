@@ -20,12 +20,15 @@ use crate::{
 pub(super) mod parts;
 #[cfg(test)]
 mod tests;
+pub(super) mod tips;
 
 /// How a stored 0–1 value reads in the engine's own unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Unit {
     /// Linear, with a fixed number of decimals. A range below zero prints its sign.
     Range(f64, f64, &'static str, usize),
+    /// A signed range in tenths whose middle also shows its tenths: `0.0 dB`.
+    Tenths(f64, f64, &'static str),
     /// Linear, stored on whole steps.
     Steps(f64, f64, &'static str),
     Hertz(f64, f64),
@@ -81,6 +84,13 @@ impl Unit {
                     format!("{value:.decimals$}{space}{unit}")
                 }
             }
+            Self::Tenths(lo, hi, unit) => {
+                let text = Self::Range(lo, hi, unit, 1).format(raw);
+                match text.strip_prefix('0') {
+                    Some(unit) => format!("0.0{unit}"),
+                    None => text,
+                }
+            }
             Self::Steps(lo, hi, unit) => Self::Range(lo, hi, unit, 0).format(raw),
             Self::Synced(division, ..) => division.into(),
             Self::Hertz(lo, hi) => hertz(ratio(lo, hi)),
@@ -131,7 +141,9 @@ impl Unit {
         let text = text.trim();
         let ratio = |value: f64, lo: f64, hi: f64| (value.max(lo) / lo).ln() / (hi / lo).ln();
         let raw = match self {
-            Self::Range(lo, hi, unit, _) | Self::Steps(lo, hi, unit) => {
+            Self::Range(lo, hi, unit, _)
+            | Self::Steps(lo, hi, unit)
+            | Self::Tenths(lo, hi, unit) => {
                 let unit = if unit == "c" { "ct" } else { unit };
                 let cents = text.replace('¢', "ct");
                 let text = match cents.strip_suffix(['c', 'C']) {
@@ -307,6 +319,14 @@ impl<'a> Fields<'a> {
         ndms_instruments::parameter_name(self.kind, index).unwrap_or(self.definitions[index].id)
     }
 
+    /// Tells on hover what a control does, where its caption leaves that open.
+    fn explain(&self, response: Response, id: &str) -> Response {
+        match tips::parameter(self.kind, id) {
+            Some(tip) => response.on_hover_text(tip),
+            None => response,
+        }
+    }
+
     /// Adds the automation and CV menu for a parameter to any control.
     pub(super) fn control(&self, ui: &Ui, response: &Response, id: &str) {
         if let Some((index, _)) = self.parameter(id) {
@@ -347,9 +367,12 @@ impl<'a> Fields<'a> {
         ui.allocate_ui_with_layout(vec2(unit.width(), height), layout, |ui| {
             ui.push_id(id, |ui| {
                 if !caption.is_empty() {
+                    let name = self.name(index);
+                    let about = tips::parameter(self.kind, id)
+                        .map_or_else(|| name.to_owned(), |tip| format!("{name}\n{tip}"));
                     let title = ui
                         .add(Label::new(theme::secondary(caption)).truncate())
-                        .on_hover_text(self.name(index));
+                        .on_hover_text(about);
                     cv_control(ui, &title, index);
                 }
                 ui.spacing_mut().interact_size.x = unit.width();
@@ -432,7 +455,7 @@ impl<'a> Fields<'a> {
             });
         }
         self.control(ui, &response, id);
-        response.clicked()
+        self.explain(response, id).clicked()
     }
 
     pub(super) fn waves(
@@ -520,7 +543,7 @@ impl<'a> Fields<'a> {
         let mut on = self.on(id);
         let response = ui.checkbox(&mut on, label);
         self.control(ui, &response, id);
-        if response.changed() {
+        if self.explain(response, id).changed() {
             self.set(id, f64::from(on));
         }
     }

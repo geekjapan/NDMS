@@ -19,7 +19,7 @@ use super::{
     fields::{
         BIPOLAR, Fields, PERCENT, Unit, dimmed,
         parts::{root_key, step},
-        row, tabs_with,
+        row, tabs_with, tips,
     },
     filter_graph,
     parameters::{Parameter, child_touch, graph_entry},
@@ -43,9 +43,9 @@ pub(super) const KIND: i32 = 1;
 
 const ATTACK: Unit = Unit::Seconds(0.0005, 4.0);
 const RELEASE: Unit = Unit::Seconds(0.002, 6.0);
-const DECIBELS: Unit = Unit::Range(-24.0, 24.0, "dB", 1);
-const OCTAVES: Unit = Unit::Range(-6.0, 6.0, "oct", 1);
-const PRESSURE: Unit = Unit::Range(-4.0, 4.0, "oct", 1);
+const DECIBELS: Unit = Unit::Tenths(-24.0, 24.0, "dB");
+const OCTAVES: Unit = Unit::Tenths(-6.0, 6.0, "oct");
+const PRESSURE: Unit = Unit::Tenths(-4.0, 4.0, "oct");
 const LOOPS: [&str; 4] = ["Off", "Fwd", "Ping", "Rev"];
 const FILTERS: [&str; 5] = ["Off", "LP", "HP", "BP", "Notch"];
 const WHEELS: f32 = 134.0;
@@ -442,7 +442,7 @@ fn summary(fields: &Fields<'_>, program: &SamplerProgram, tab: usize) -> String 
         3 => match filter_kind(fields) {
             0 => "off · the sample passes untouched".into(),
             kind => format!(
-                "{} {} dB · {} · {}",
+                "{} {} dB/oct · {} · reso {}",
                 FILTERS[kind],
                 if fields.on("filterslope") { 24 } else { 12 },
                 read("cutoff", filter_graph::SAMPLER),
@@ -476,7 +476,7 @@ fn pitch_page(ui: &mut Ui, fields: &mut Fields<'_>, target: Target<'_>) {
     let shift = (fields.value("transpose") - 0.5) * 48. + (fields.value("detune") - 0.5);
     let natural = (track >= 0.01).then(|| (f64::from(root) - shift / track).round());
     let playing = target.sounding(4).map(f32::round);
-    let mut next = keyboard::show(ui, root, natural, playing);
+    let mut next = keyboard::show(ui, root, natural, playing, track);
     row(ui, |ui| {
         let semitones = Unit::Range(-24.0, 24.0, "st", 0);
         fields.number(ui, "transpose", "Transpose", semitones);
@@ -713,8 +713,25 @@ fn set_bounds(fields: &mut Fields<'_>, previous: Bounds, next: Bounds, frames: u
     }
 }
 
+/// The label of a setting, which tells on hover what it does.
+fn setting(ui: &mut Ui, label: &str) -> egui::Response {
+    explained(ui.label(label), label)
+}
+
+fn explained(response: egui::Response, label: &str) -> egui::Response {
+    match tips::setting(label) {
+        Some(tip) => response.on_hover_text(tip),
+        None => response,
+    }
+}
+
+/// A button that tells on hover what it does.
+fn action(ui: &mut Ui, label: &str) -> bool {
+    explained(ui.button(label), label).clicked()
+}
+
 fn choose(ui: &mut Ui, label: &str, selected: &mut usize, choices: &[&str]) -> bool {
-    let label = ui.label(label);
+    let label = setting(ui, label);
     ComboBox::from_id_salt(label.id)
         .width(ui.available_width().min(116.0))
         .truncate()
@@ -730,7 +747,7 @@ fn integer(
     range: std::ops::RangeInclusive<usize>,
 ) -> bool {
     ui.horizontal_wrapped(|ui| {
-        let label = ui.label(label);
+        let label = setting(ui, label);
         ui.add(
             DragValue::new(value)
                 .range(range)
@@ -750,7 +767,7 @@ fn number(
     suffix: &str,
 ) -> bool {
     ui.horizontal_wrapped(|ui| {
-        let label = ui.label(label);
+        let label = setting(ui, label);
         ui.add(
             DragValue::new(value)
                 .range(range)
@@ -828,15 +845,15 @@ fn sample_page(
         }
     }
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Snap to zero").clicked() {
+        if action(ui, "Snap to zero") {
             for marker in 0..4 {
                 let frame = sample.snap(next.0[marker], next.limits(marker, n));
                 next = next.at(marker, frame, n);
             }
         }
-        if ui
-            .add_enabled(sample.trim.is_some(), egui::Button::new("Trim silence"))
-            .clicked()
+        let trim = "Trim silence";
+        let button = ui.add_enabled(sample.trim.is_some(), egui::Button::new(trim));
+        if explained(button, trim).clicked()
             && let Some([a, b]) = sample.trim
         {
             next = next.with_range(a, b);
@@ -983,8 +1000,8 @@ fn slice_export(
     let (midi, rack) = ui
         .horizontal_wrapped(|ui| {
             (
-                ui.button("Create MIDI clip").clicked(),
-                ui.button("Slice to Drum Rack").clicked(),
+                action(ui, "Create MIDI clip"),
+                action(ui, "Slice to Drum Rack"),
             )
         })
         .inner;

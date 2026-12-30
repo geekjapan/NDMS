@@ -949,13 +949,25 @@ fn aurora_draws_only_sounding_waves_in_ink() {
 }
 
 /// The texts on the page, in painting order.
+fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+    match shape {
+        egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+        egui::Shape::Vec(shapes) => {
+            for shape in shapes {
+                collect_texts(shape, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn texts(rig: &mut Rig) -> Vec<String> {
     rig.frame(vec![]);
-    let texts = rig.paint.iter().filter_map(|clipped| match &clipped.shape {
-        egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
-        _ => None,
-    });
-    texts.collect()
+    let mut out = Vec::new();
+    for clipped in &rig.paint {
+        collect_texts(&clipped.shape, &mut out);
+    }
+    out
 }
 
 #[test]
@@ -1470,4 +1482,66 @@ fn a_control_stands_where_its_lane_is_until_a_hand_takes_it() {
 
     rig.enter("Osc2 Semi", "3");
     assert_eq!([0., 4.].map(|beat| at(&mut rig, beat)), ["+3", "+3"]);
+}
+
+/// The hover texts of SamplerInstrumentCard.cs, SamplerSlicePanel.cs,
+/// PhysicalInstrumentCard.cs, BassInstrumentCard.cs and GrainInstrumentCard.cs.
+#[test]
+fn a_control_tells_on_hover_what_it_does() {
+    for (kind, filter, caption, tip) in [
+        (
+            SAMPLER,
+            false,
+            "Playback",
+            "Repitch changes speed with pitch",
+        ),
+        (
+            SAMPLER,
+            false,
+            "Trim silence",
+            "where the sound begins and fades out",
+        ),
+        (SAMPLER, false, "Random start", "Randomize playback start"),
+        (SAMPLER, false, "Choke", "a new note cuts the ringing ones"),
+        (SAMPLER, false, "Sustain pedal", "(CC64) is down"),
+        (
+            SAMPLER,
+            true,
+            "Drive",
+            "Pre-filter saturation drive (0–24 dB)",
+        ),
+        (SAMPLER, true, "Env → Cutoff", "the depth is Env"),
+        (
+            PHYSICAL,
+            false,
+            "Note off",
+            "How hard a released key damps the body",
+        ),
+        (BASS, false, "Legato", "without a new attack"),
+        (GRAIN, false, "Freeze", "Freeze holds Position"),
+    ] {
+        let mut rig = Rig::new(kind, 720.0);
+        rig.ctx.style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        if filter {
+            rig.click("Filter");
+        }
+        let told = |rig: &mut Rig| texts(rig).iter().any(|text| text.contains(tip));
+        assert!(!told(&mut rig), "{caption}");
+        let at = rig.paint.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.job.text == caption => {
+                Some(text.pos + text.galley.size() / 2.)
+            }
+            _ => None,
+        });
+        let at = at.unwrap_or_else(|| panic!("missing {caption}"));
+        // egui suppresses tooltips for 0.1 s after the clicks that opened the card and tab.
+        for _ in 0..10 {
+            rig.frame(vec![]);
+        }
+        rig.frame(vec![Event::PointerMoved(at)]);
+        assert!(told(&mut rig), "{caption}");
+    }
 }

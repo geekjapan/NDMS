@@ -32,7 +32,7 @@ const WINDOWS: &[&str] = &["Hann", "Gauss", "Tukey", "Tri"];
 const FILTERS: &[&str] = &["LP", "HP", "BP"];
 const SIZE: Unit = Unit::Seconds(0.004, 0.4);
 const DENSITY: Unit = Unit::Range(1.0, 8.0, "×", 1);
-const COARSE: Unit = Unit::Range(-24.0, 24.0, "st", 1);
+const COARSE: Unit = Unit::Tenths(-24.0, 24.0, "st");
 const FINE: Unit = Unit::Range(-100.0, 100.0, "ct", 0);
 const CUTOFF: Unit = Unit::Hertz(60.0, 18_000.0);
 
@@ -166,14 +166,19 @@ impl Editor {
                         ui.small("Loading waveform…");
                     }
                 }
-                let voices = source.scope.first().copied().unwrap_or_default() as usize;
-                let grains = source.scope.len().saturating_sub(2) / 3;
-                ui.small(format!("{voices} voices · {grains} grains"));
+                ui.small(format!("{:.0} gr/s", grains_per_second(&fields)));
             });
             drop.filter(|_| !source.in_rack)
         })
         .inner
     }
+}
+
+/// GrainInstrumentCard.cs:54-57,69-82
+fn grains_per_second(fields: &Fields<'_>) -> f64 {
+    let overlap = 1.0 + 7.0 * fields.value("density");
+    let seconds = 0.004 * 100_f64.powf(fields.value("grainsize"));
+    overlap / seconds
 }
 
 /// The waveform with the tab under it. Returns an audio file dropped on the waveform.
@@ -198,15 +203,13 @@ fn sound(
         value,
         default: fields.default_value(index),
     };
-    let overlap = 1.0 + 7.0 * fields.value("density");
-    let seconds = 0.004 * 100_f64.powf(fields.value("grainsize"));
     let display = graph::Display {
         waveform,
         grains: source.scope.get(2..).unwrap_or_default(),
         heads: &source.heads,
         band: (step(fields.value("scanmode"), MODES.len()) != 2)
             .then(|| fields.value("spray") as f32 * 0.25),
-        rate: overlap / seconds,
+        rate: grains_per_second(fields),
     };
     let (edit, drop) = graph::show(
         ui,
@@ -284,7 +287,7 @@ fn rail(ui: &mut Ui, fields: &mut Fields<'_>) {
         // The scan speed only moves the read position in Scan mode.
         let still = step(fields.value("scanmode"), MODES.len()) != 0;
         dimmed(ui, still, |ui| {
-            fields.number(ui, "scan", "Scan", Unit::Range(-4.0, 4.0, "×", 1));
+            fields.number(ui, "scan", "Scan", Unit::Tenths(-4.0, 4.0, "×"));
         });
         fields.number(ui, "spray", "Spray", PERCENT);
     });

@@ -210,7 +210,10 @@ pub(in crate::devices_editor) fn root_key(
             let label = format!("Root · {}", note_name(root));
             let key = ui
                 .add(egui::Label::new(note_name(root)).sense(Sense::click()))
-                .on_hover_text("Scroll to change it · Double-click: the note in the file's name");
+                .on_hover_text(
+                    "The root — the key that plays the sample as recorded. Scroll to step it · \
+                     double-click takes it from the file name (C4 if none)",
+                );
             let steps = scrolled(ui, &key);
             if steps != 0 {
                 next = Some(root.saturating_add_signed(steps.clamp(-127, 127) as i8));

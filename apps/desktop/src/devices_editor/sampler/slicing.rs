@@ -8,7 +8,10 @@ use eframe::egui::{self, ComboBox, DragValue, Ui};
 use ndms_project::ProjectDocument;
 use ndms_session::{ProjectSession, Stamp};
 
-use super::{Bounds, Sample, SamplerPlayback, SamplerProgram, choose, generate_cuts, source};
+use super::{
+    Bounds, Sample, SamplerPlayback, SamplerProgram, action, choose, explained, generate_cuts,
+    setting, source,
+};
 
 #[derive(Default)]
 pub(super) struct Window {
@@ -168,7 +171,7 @@ struct Settings {
 
 fn adjust(ui: &mut Ui, label: &str, field: DragValue<'_>) -> egui::Response {
     ui.horizontal_wrapped(|ui| {
-        let label = ui.label(label);
+        let label = setting(ui, label);
         ui.add(field.update_while_editing(false))
             .labelled_by(label.id)
     })
@@ -296,7 +299,7 @@ impl Settings {
             }
             Method::Beats => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Beat division");
+                    setting(ui, "Beat division");
                     let old = self.division;
                     ComboBox::from_id_salt("beat-division")
                         .width(66.)
@@ -428,7 +431,7 @@ pub(super) fn show(
             ][playback];
         }
     }
-    let mut request = ui.button("Detect BPM").clicked().then_some(Request::Tempo);
+    let mut request = action(ui, "Detect BPM").then_some(Request::Tempo);
     if old_bpm == 0. {
         if ui
             .button("Set 120 BPM")
@@ -458,16 +461,12 @@ pub(super) fn show(
             program.source_bpm = bpm;
         }
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(old_bpm >= 40., egui::Button::new("÷2"))
-                .clicked()
-            {
+            let halve = ui.add_enabled(old_bpm >= 40., egui::Button::new("÷2"));
+            if explained(halve, "÷2").clicked() {
                 program.source_bpm = old_bpm * 0.5;
             }
-            if ui
-                .add_enabled(old_bpm <= 200., egui::Button::new("×2"))
-                .clicked()
-            {
+            let double = ui.add_enabled(old_bpm <= 200., egui::Button::new("×2"));
+            if explained(double, "×2").clicked() {
                 program.source_bpm = old_bpm * 2.;
             }
         });
@@ -477,7 +476,7 @@ pub(super) fn show(
         settings.message = "";
     }
     let was_sliced = program.sliced;
-    let toggled = ui.checkbox(&mut program.sliced, "Slice").changed();
+    let toggled = explained(ui.checkbox(&mut program.sliced, "Slice"), "Slice").changed();
     if program.sliced {
         let enabled = toggled && (program.cuts().is_empty() || sample.window.reslice_on_enable);
         let selected = settings.method_controls(ui, program);
