@@ -320,12 +320,39 @@ impl super::DeviceEditor {
         editor.parameters.midi_surface(editor.target.midi_device())
     }
 
+    /// The control that hardware or a phone moves. Nota begins an automation write there, and the
+    /// arrangement shows its lane (ControlApplier.cs:231-254, ControlParams.cs:97-121,
+    /// ArrangementView.Automation.cs:158).
+    fn moved_control(
+        &self,
+        session: &ProjectSession,
+        edit: &hosted::Edit,
+    ) -> Option<super::HostedFocus> {
+        let surfaces = self.hosted_midi_surfaces(session)?;
+        let device = edit.address.device;
+        let surface = surfaces.iter().find(|surface| surface.device == device)?;
+        surface.value(edit)?;
+        Some(super::HostedFocus {
+            stamp: session.stamp(),
+            track: device.track,
+            device: device.id,
+            plugin: device.plugin,
+            parameter: edit.address.parameter,
+            name: surface.parameter(edit.address)?.name.clone(),
+            normalized: edit.normalized,
+        })
+    }
+
     pub(crate) fn stage_hosted_midi(
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
         mut edits: Vec<hosted::Edit>,
     ) {
+        let mut moved = edits.iter().rev();
+        if let Some(focus) = moved.find_map(|edit| self.moved_control(session, edit)) {
+            self.plugins.focus = Some(focus);
+        }
         edits.retain(|edit| !self.record_playing(session, edit));
         let now = Instant::now();
         for edit in &edits {

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ndms_plugins::{ApprovedBinary, BinaryFormat, PluginId};
 use ndms_project::ProjectDocument;
-use ndms_session::{Command, DeviceId, DeviceKind};
+use ndms_session::{AutomationTarget, Command, DeviceId, DeviceKind};
 use serde_json::json;
 
 use super::*;
@@ -356,6 +356,56 @@ impl Rig {
             .map(|[beat, value]| (beat, value))
     }
 
+    /// The lane that the arrangement shows on a device's track.
+    fn shown_lane(&mut self, index: usize) -> String {
+        let owner = if self.on_master(index) {
+            "Master"
+        } else {
+            self.session().document().manifest()["tracks"][0]["name"]
+                .as_str()
+                .unwrap()
+        };
+        let prefix = format!("{owner} automation · ");
+        // The arrangement follows a move once it has been drawn, so the lane changes a frame later.
+        self.frame();
+        let app = &mut self.app;
+        self.ctx.enable_accesskit();
+        let output = self.ctx.run(Default::default(), |ctx| {
+            eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
+        });
+        self.ctx.disable_accesskit();
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let mut labels = tree.nodes.iter().filter_map(|(_, node)| node.label());
+        let shown = labels.find_map(|label| label.strip_prefix(&prefix));
+        shown.unwrap().to_owned()
+    }
+
+    /// Show automation, with the volume lane of the effect's track.
+    fn show_volume(&mut self) {
+        let target = if self.on_master(1) {
+            AutomationTarget::MasterVolume
+        } else {
+            AutomationTarget::Volume {
+                track: self.track(1),
+            }
+        };
+        let workspace = self.app.workspace.as_mut().unwrap();
+        workspace.arrangement.set_automation_mode(true);
+        (workspace.arrangement).follow_automation_control(
+            &workspace.session,
+            &workspace.song,
+            target,
+        );
+        assert_eq!(self.shown_lane(1), "Volume");
+    }
+
+    fn parameter_name(&self, index: usize) -> String {
+        let device = self.device(index);
+        let mut playing = self.app.playback.playing_devices(self.session());
+        let playing = playing.find(|playing| playing.device.id == device).unwrap();
+        playing.info.parameters[0].name.clone()
+    }
+
     #[track_caller]
     fn frame(&mut self) {
         let app = &mut self.app;
@@ -616,11 +666,13 @@ fn moves_play_without_an_editor(format: BinaryFormat, place: Place) {
     let full = rig.full();
     let before = rig.session().stamp();
     let states = [0, 1].map(|index| rig.state(index).unwrap().to_owned());
+    rig.show_volume();
 
     // A move plays at once and stays out of the project until the movement ends.
     for value in (64..127).rev() {
         rig.turn(EFFECT_CC, value);
     }
+    assert_eq!(rig.shown_lane(1), rig.parameter_name(1));
     assert_eq!(rig.session().stamp(), before);
     assert!(rig.app.dirty());
     let moved = Instant::now();
@@ -632,7 +684,9 @@ fn moves_play_without_an_editor(format: BinaryFormat, place: Place) {
     assert_ne!(rig.state(1), Some(states[1].as_str()));
     assert_eq!(rig.state(0), Some(states[0].as_str()));
     rig.settle(full * norm(64));
+    rig.show_volume();
     rig.turn(INSTRUMENT_CC, 32);
+    assert_eq!(rig.shown_lane(0), rig.parameter_name(0));
     rig.settle(full * norm(64) * norm(32));
     rig.commit();
 
@@ -1027,7 +1081,9 @@ fn master_moves_play_without_an_editor(format: BinaryFormat) {
     assert!(!rig.app.device_editor.has_plugin_editor());
     let full = rig.full();
     let saved = rig.state(1).unwrap().to_owned();
+    rig.show_volume();
     rig.turn(EFFECT_CC, 64);
+    assert_eq!(rig.shown_lane(1), rig.parameter_name(1));
     rig.settle(full * norm(64));
     rig.commit();
     assert_ne!(rig.state(1), Some(saved.as_str()));
