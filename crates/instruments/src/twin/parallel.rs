@@ -20,7 +20,13 @@ struct Signal {
 }
 
 impl Voice {
-    fn render_alone(&mut self, frame: VoiceFrame, fade_length: usize, lfo: &[f32]) -> Signal {
+    fn render_alone(
+        &mut self,
+        frame: VoiceFrame,
+        global: [f32; 3],
+        fade_length: usize,
+        lfo: &[f32],
+    ) -> Signal {
         let mut signal = Signal {
             frames: [[[0.0; 2]; 2]; CONTROL],
             rendered: 0,
@@ -35,7 +41,7 @@ impl Voice {
                 }
                 fade = self.fade as f32 * (1.0 / fade_length as f32);
             }
-            *output = self.tick(frame, fade, lfo);
+            *output = self.tick(frame, global, fade, lfo);
             signal.rendered += 1;
             if !self.active {
                 break;
@@ -63,23 +69,25 @@ impl Twin {
         frame: VoiceFrame,
     ) -> [Mix; CONTROL] {
         let lfos = self.parts.each_ref().map(|part| part.vibrato);
+        let expressions = self.parts.each_ref().map(|part| part.expression);
         let fade_length = self.fade_length;
-        let mut jobs: [Option<(&mut Voice, usize, Option<Signal>)>; VOICES] =
-            [const { None }; VOICES];
+        type Job<'a> = (&'a mut Voice, usize, [f32; 3], Option<Signal>);
+        let mut jobs: [Option<Job<'_>>; VOICES] = [const { None }; VOICES];
         let active = self.voices.iter_mut().filter(|voice| voice.active);
         let mut count = 0;
         for (job, voice) in jobs.iter_mut().zip(active) {
             let part = voice.part;
-            *job = Some((voice, part, None));
+            let expression = voice.own.unwrap_or(expressions[part]);
+            *job = Some((voice, part, expression, None));
             count += 1;
         }
         for_each_in_groups(helpers, &mut jobs[..count], GROUPS, |_, job| {
-            if let Some((voice, part, signal)) = job {
-                *signal = Some(voice.render_alone(frame, fade_length, &lfos[*part]));
+            if let Some((voice, part, expression, signal)) = job {
+                *signal = Some(voice.render_alone(frame, *expression, fade_length, &lfos[*part]));
             }
         });
         let mut mixes = [Mix::default(); CONTROL];
-        for (_, part, signal) in jobs[..count].iter().flatten() {
+        for (_, part, _, signal) in jobs[..count].iter().flatten() {
             let Some(signal) = signal else { continue };
             for (mix, signal) in mixes.iter_mut().zip(&signal.frames[..signal.rendered]) {
                 for (sum, signal) in mix[*part].iter_mut().zip(signal) {

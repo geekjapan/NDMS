@@ -104,6 +104,7 @@ impl Contour {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct OscTarget {
+    /// None until a note was assigned. The first one does not glide in (`setOscTarget`).
     pitch: Option<f32>,
     target: f32,
     linear: Option<f32>,
@@ -134,7 +135,10 @@ impl OscTarget {
     }
 
     fn tick(&mut self, glide: f32, fade: f32) -> f32 {
-        let pitch = self.pitch.get_or_insert(60.0);
+        let Some(pitch) = &mut self.pitch else {
+            self.gain += (self.target_gain - self.gain) * fade;
+            return 60.0;
+        };
         let delta = self.target - *pitch;
         if delta != 0.0 {
             *pitch += match self.linear {
@@ -177,6 +181,10 @@ pub(super) struct Voice {
     random: Option<Noise>,
     previous: Control,
     fresh: bool,
+    /// Key octave and VCA gain of the note the voice had when the current span began. A stolen
+    /// voice takes its new note over within a span but keeps these to its end
+    /// (`Consort::renderVoice`: `keyOct`, `velA`).
+    span: [f32; 2],
 }
 
 #[derive(Default)]
@@ -369,9 +377,9 @@ impl Voice {
         positions
     }
 
+    /// The VCA level after velocity, the four-oscillator gain and voice stealing (`V.level`).
     pub(super) fn poly_level(&self) -> f32 {
-        // Poly mixing halves the envelope after velocity and voice stealing.
-        self.previous.amp * 2.0
+        self.previous.amp
     }
 
     pub(super) fn sources(&self, sources: &mut [f32; SOURCES], atten: [f32; 2], noise: f32) {
@@ -420,6 +428,18 @@ impl Voice {
         self.clear_envelopes();
     }
 
+    pub(super) fn begin_span(&mut self, cfg: &Circuit) {
+        let velocity = if cfg.velocity {
+            1.0 - 0.85 * (1.0 - self.velocity)
+        } else {
+            1.0
+        };
+        self.span = [
+            (f32::from(self.note) - 60.0) * (1.0 / 12.0),
+            velocity * if cfg.poly { 0.5 } else { 1.0 },
+        ];
+    }
+
     pub(super) fn tick(
         &mut self,
         cfg: &Circuit,
@@ -447,7 +467,9 @@ impl Voice {
         self.retrigger = false;
         if self.envelopes[1].stage == Stage::Off && !self.gate && self.fade == 0 {
             self.active = false;
-            self.envelopes[0] = Envelope::default();
+            // The level stays: the next attack rises from it (`V.fst = 0`, `V.fenv` untouched).
+            self.envelopes[0].stage = Stage::Off;
+            self.envelopes[0].restart_shape();
             self.oscillator_out.fill(0.0);
             self.filter_out = 0.0;
             self.vca_out = 0.0;
@@ -466,11 +488,7 @@ impl Voice {
             *value += (target - *value) * cfg.drift_slew;
         }
 
-        let vel = if cfg.velocity {
-            1.0 - 0.85 * (1.0 - self.velocity)
-        } else {
-            1.0
-        };
+        let [key_octave, velocity] = self.span;
         let pitches = std::array::from_fn(|i| {
             let lfo = if !cfg.lfo_targets_24 || i % 2 == 1 {
                 control.lfo_pitch
@@ -484,7 +502,6 @@ impl Voice {
                 + lfo
                 + cfg.drift * (0.15 * self.offsets[i] + 0.1 * self.drift[i])
         });
-        let key_octave = (f32::from(self.note) - 60.0) * (1.0 / 12.0);
         let cutoff = control.cut
             + control.fenv * self.envelopes[0].level
             + cfg.tracking * key_octave
@@ -492,7 +509,7 @@ impl Voice {
         let target = Control {
             pitch: pitches,
             cut: [cutoff, cutoff + control.spacing],
-            amp: self.envelopes[1].level * vel * if cfg.poly { 0.5 } else { 1.0 } * fade,
+            amp: self.envelopes[1].level * velocity * fade,
             duty: control.duty,
         };
         if self.fresh {

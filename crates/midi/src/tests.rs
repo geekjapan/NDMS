@@ -5,8 +5,8 @@ use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use crate::{
-    ExpressionDimension, MidiError, MidiEvent, MidiEventKind, MidiTimeline, SessionMeter,
-    SlotChange,
+    ExpressionDimension, MidiError, MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline,
+    SessionMeter, SlotChange,
 };
 
 fn timeline(tracks: Value, session: Value) -> MidiTimeline {
@@ -564,7 +564,8 @@ fn scene_replacement_cancellation_and_arrangement_chase() {
         .unwrap();
     assert_eq!(player.bpm(), 60.0);
     assert_eq!(player.active_scene(), Some(1));
-    assert_eq!(player.active_slot(&midi, 0), Some((1, 8.0)));
+    // Transport.h 47-59: the scene's 60 BPM puts sample 4,000 on beat 4.
+    assert_eq!(player.active_slot(&midi, 0), Some((1, 4.0)));
     assert_eq!(
         changes,
         [SlotChange {
@@ -592,7 +593,7 @@ fn scene_replacement_cancellation_and_arrangement_chase() {
         && matches!(event.kind, MidiEventKind::NoteOn { pitch: 58, .. })));
     assert_eq!(player.bpm(), 60.0);
     assert_eq!(player.active_slot(&midi, 0), None);
-    assert!((player.beat() - 8.507).abs() < 1e-9);
+    assert!((player.beat() - 4.507).abs() < 1e-9);
 }
 
 type Timed<T> = Vec<(u64, T)>;
@@ -962,7 +963,8 @@ fn cancelling_a_track_launch_makes_the_next_scene_slot_own_the_commit_clock() {
             .filter(|anchor| anchor.0 < 1400)
             .all(|anchor| anchor.2 == 120.0)
     );
-    assert_eq!(anchors.last().copied(), Some((1400, 4.0, 90.0)));
+    // Transport.h 47-59: the scene's 90 BPM puts sample 2,000 on beat 3.
+    assert_eq!(anchors.last().copied(), Some((1400, 3.0, 90.0)));
     assert_eq!(
         changes,
         [SlotChange {
@@ -1229,6 +1231,182 @@ fn audio_session_spans_split_at_rounded_seams_and_one_shot_end() {
 }
 
 #[test]
+fn an_audio_slot_keeps_its_beats_when_a_slower_tempo_puts_its_start_before_frame_zero() {
+    use crate::SessionAudioSource;
+    // The reference reads a slot from its own beat counter: RenderSessionAndMonitor.cpp 222-247.
+    let at = |bpm| {
+        let empty = ProjectDocument::new();
+        let mut manifest = empty.manifest().clone();
+        manifest["session"] = json!({"launchQuant": 0});
+        manifest["tracks"] = json!([
+            {"type":0,"sessionSlots":[{"scene":0,"lengthBeats":4,"loop":true,"audio":{}}]},
+            {"type":0,"sessionSlots":[{"scene":0,"lengthBeats":8,"loop":false,"audio":{}}]}
+        ]);
+        let document = empty.with_manifest(manifest).unwrap();
+        MidiTimeline::prepare(&document, &TempoMap::constant(bpm).unwrap(), 1_000).unwrap()
+    };
+    let old = at(120.0);
+    let mut player = old.new_player_with_audio();
+    player.sync_arrangement(0);
+    for track in [0, 1] {
+        player.queue_slot(&old, track, 0).unwrap();
+    }
+    let render = |player: &mut MidiPlayer, midi: &MidiTimeline, frames| {
+        let mut slots = Vec::new();
+        player
+            .process_with_audio_segments(
+                midi,
+                frames,
+                |_| {},
+                |_| {},
+                |_, _, _| {},
+                |segment| {
+                    let SessionAudioSource::Slot {
+                        local_frame,
+                        local_beat,
+                        ..
+                    } = segment.source
+                    else {
+                        panic!("{segment:?}");
+                    };
+                    slots.push((segment.track, local_frame, local_beat));
+                },
+            )
+            .unwrap();
+        slots
+    };
+    render(&mut player, &old, 500);
+    assert_eq!(player.beat(), 1.0);
+    // Beat 1 of the slot is source frame 1,000 at 60 BPM, although the playhead is at frame 500.
+    let slow = at(60.0);
+    let mut next = slow.new_player_with_audio();
+    let page =
+        [0, 1].map(|track| player.active_audio_slot_at_tempo(&old, &next, (500, 0.0), track));
+    assert_eq!(page, [Some((0, 1_000)); 2]);
+    assert!(player.rebind_session_tempo(&old, &slow, &mut next, (500, 0.0)));
+    assert_eq!(player.beat(), 0.5);
+    let page = [0, 1].map(|track| player.active_audio_slot_frame(&slow, track));
+    assert_eq!(page, [Some((0, 1_000)); 2]);
+    let slots = render(&mut player, &slow, 100);
+    assert_eq!(slots, [(0, 1_000, 1.0), (1, 1_000, 1.0)]);
+}
+
+#[test]
+fn a_scene_tempo_keeps_the_playhead_time_or_its_beat_over_a_held_lane() {
+    // EngineSessionScenes.cpp 371-380 sets a scene's tempo through Transport.h 47-59 after the row
+    // started. The follow keeps its transport beat (423), and a slot its own counter.
+    for (bpm, held, landed, follow, repeat) in [
+        (90, false, 3.0, 8.0, 4.0),
+        (150, false, 5.0, 8.0, 8.0),
+        (300, false, 10.0, 12.0, 12.0),
+        (90, true, 4.0, 8.0, 8.0),
+        (150, true, 4.0, 8.0, 8.0),
+    ] {
+        let midi = timeline(
+            json!([
+                {"type":1,"sessionSlots":[
+                    {"scene":0,"lengthBeats":1,"notes":[{"pitch":60,"length":0.25}]},
+                    {"scene":1,"lengthBeats":1,"notes":[{"pitch":72,"length":0.25}]}
+                ]},
+                {"type":1,"sessionNoStop":[0,1],"sessionSlots":[
+                    {"scene":2,"lengthBeats":1,"notes":[{"pitch":48,"length":0.25}]}
+                ]}
+            ]),
+            json!({"launchQuant":4,"scenes":[
+                {"index":0,"tempo":bpm,"follow":true,"followBeats":4}, {"index":1}, {"index":2}
+            ]}),
+        );
+        let mut player = midi.new_player();
+        player.hold_tempo(held);
+        let mut now = 0;
+        let mut run = |player: &mut MidiPlayer, frames: u32| {
+            let (mut started, mut heard, mut clocks) = (Vec::new(), Vec::new(), Vec::new());
+            player
+                .process_with_changes_and_clock(
+                    &midi,
+                    frames,
+                    |event| {
+                        if let MidiEventKind::NoteOn { pitch, .. } = event.kind {
+                            heard.push((now + event.frame_offset, pitch));
+                        }
+                    },
+                    |change| {
+                        if change.started {
+                            started.push((now + change.frame_offset, change.scene));
+                        }
+                    },
+                    |offset, beat, bpm| clocks.push((now + offset, beat, bpm)),
+                )
+                .unwrap();
+            now += frames;
+            (started, heard, clocks)
+        };
+        run(&mut player, 1_000);
+        player.queue_scene(&midi, 0).unwrap();
+        let (started, heard, clocks) = run(&mut player, 1_001);
+        assert_eq!(started, [(2_000, 0)]);
+        assert_eq!(heard, [(2_000, 60)]);
+        let clock = *clocks.last().unwrap();
+        assert_eq!(clock, (2_000, landed, f64::from(bpm)));
+        assert_eq!(player.active_slot(&midi, 0), Some((0, landed)));
+
+        // A slot launched now waits for a boundary of the moved transport.
+        let frames = |beats: f64| (beats * 60_000.0 / f64::from(bpm)).round() as u32;
+        assert_eq!(
+            player.queue_slot(&midi, 1, 2).unwrap(),
+            u64::from(2_000 + frames(repeat - landed)),
+            "{bpm} BPM, held {held}"
+        );
+        let (started, heard, _) = run(&mut player, frames(follow - landed));
+        let boundary = 2_000 + frames(follow - landed);
+        assert_eq!(
+            started.iter().find(|(_, scene)| *scene == 1),
+            Some(&(boundary, 1)),
+            "{bpm} BPM, held {held}"
+        );
+        // The slot repeats on its own beats until the row follows.
+        let hits = (heard.iter()).filter(|(_, pitch)| *pitch == 60);
+        let expected = (1..).map(|beat| 2_000 + beat * 60_000 / bpm);
+        assert_eq!(
+            hits.map(|hit| hit.0).collect::<Vec<_>>(),
+            expected.take_while(|at| *at < boundary).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn a_scene_tempo_restarts_arrangement_notes_where_the_playhead_lands() {
+    // The scene leaves the first track alone.
+    let midi = timeline(
+        json!([
+            {"type":1,"midiClips":[{"startBeat":0,"lengthBeats":32,"notes":[
+                {"pitch":40,"start":3.5,"length":1}, {"pitch":41,"start":5,"length":1}
+            ]}],"sessionNoStop":[0]},
+            {"type":1,"sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[]}]}
+        ]),
+        json!({"launchQuant":4,"scenes":[{"index":0,"tempo":150}]}),
+    );
+    let mut player = midi.new_player();
+    player.process(&midi, 1_000, |_| {}).unwrap();
+    player.queue_scene(&midi, 0).unwrap();
+    let mut events = Vec::new();
+    player
+        .process(&midi, 1_001, |event| {
+            events.push((event.frame_offset, event.kind))
+        })
+        .unwrap();
+    let at = |frame: u32| {
+        (events.iter())
+            .filter(move |(offset, _)| *offset == frame)
+            .map(|(_, kind)| kind)
+    };
+    assert!(at(750).any(|kind| matches!(kind, MidiEventKind::NoteOn { pitch: 40, .. })));
+    // Beat 4 becomes beat 5: the first note ends and the second starts.
+    assert!(at(1_000).any(|kind| matches!(kind, MidiEventKind::AllNotesOff)));
+    assert!(at(1_000).any(|kind| matches!(kind, MidiEventKind::NoteOn { pitch: 41, .. })));
+}
+
+#[test]
 fn scene_meter_and_tempo_wait_for_global_quant_after_an_earlier_slot() {
     let midi = timeline(
         json!([{"type":1,"sessionSlots":[
@@ -1265,7 +1443,7 @@ fn scene_meter_and_tempo_wait_for_global_quant_after_an_earlier_slot() {
     };
     assert_eq!(
         (clock.frame_offset, clock.beat, clock.bpm, clock.meter),
-        (400, 1.0, 90.0, Some(meter))
+        (400, 0.75, 90.0, Some(meter)) // Transport.h 47-59: sample 500 at 90 BPM.
     );
     player.return_to_arrangement();
     assert_eq!(player.scene_meter(), Some(meter));

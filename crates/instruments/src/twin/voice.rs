@@ -46,12 +46,20 @@ enum Stage {
     Release,
 }
 
-#[derive(Default)]
+// The segment an envelope entered last, which outlives the stage (`EnvShapeState::last`).
+const ATTACK: usize = 0;
+const DECAY: usize = 1;
+const SUSTAIN: usize = 2;
+const RELEASE: usize = 3;
+const OFF: usize = 4;
+
 pub(super) struct Env {
     stage: Stage,
     pub(super) level: f32,
     delay: u32,
+    segment: usize,
     from: f32,
+    /// Negative while a straight segment runs, as in Nota's shared step.
     progress: f32,
     attack_target: f32,
     sustain: f32,
@@ -62,47 +70,81 @@ pub(super) struct Env {
     looping: bool,
 }
 
+impl Default for Env {
+    fn default() -> Self {
+        Self {
+            stage: Stage::Idle,
+            level: 0.0,
+            delay: 0,
+            segment: OFF,
+            from: 0.0,
+            progress: 0.0,
+            attack_target: 1.3,
+            sustain: 1.0,
+            native: true,
+            coeffs: [1.0; 3],
+            rates: [1.0; 3],
+            bends: [0.0; 3],
+            looping: false,
+        }
+    }
+}
+
 impl Env {
+    /// The stage and progress the envelope graphs show (`Env::teleStage`, `Env::progress`).
     pub(super) fn scope(&self) -> [f32; 2] {
         let stage = match self.stage {
-            Stage::Attack => 0.0,
-            Stage::Decay => 1.0,
-            Stage::Sustain => 2.0,
-            Stage::Release => 3.0,
-            Stage::Delay | Stage::Idle => return [4.0, 0.0],
+            Stage::Attack => ATTACK,
+            Stage::Decay if !self.settled() => DECAY,
+            Stage::Decay | Stage::Sustain => SUSTAIN,
+            Stage::Release => RELEASE,
+            Stage::Delay | Stage::Idle => OFF,
         };
-        let progress = if self.native {
-            let (done, span) = match self.stage {
-                Stage::Attack => (self.level - self.from, 1.0 - self.from),
-                Stage::Decay | Stage::Sustain => (self.from - self.level, self.from - self.sustain),
-                _ => (self.from - self.level, self.from),
-            };
-            if span > 1e-6 {
-                (done / span).clamp(0.0, 1.0)
-            } else {
-                1.0
-            }
+        [stage as f32, self.progress()]
+    }
+
+    fn settled(&self) -> bool {
+        self.segment == SUSTAIN || (self.level - self.sustain).abs() < 1e-3
+    }
+
+    fn progress(&self) -> f32 {
+        if !self.native && self.progress >= 0.0 {
+            return self.progress;
+        }
+        let (done, span) = match self.segment {
+            ATTACK => (self.level - self.from, 1.0 - self.from),
+            DECAY | SUSTAIN => (self.from - self.level, self.from - self.sustain),
+            RELEASE => (self.from - self.level, self.from),
+            _ => return 0.0,
+        };
+        let floor = if self.segment == ATTACK { 0.0 } else { 1e-6 };
+        if span > floor {
+            (done / span).clamp(0.0, 1.0)
         } else {
-            self.progress
-        };
-        [stage, progress]
+            1.0
+        }
     }
 
     fn configure(&mut self, params: &EnvParams, drift: f32, rate: f64) {
         let [decay_bend, release_bend, exp] = params.shape;
         let native = exp >= 0.5 && decay_bend == 0.5 && release_bend == 0.5;
         if self.native && !native {
-            let (done, span) = match self.stage {
-                Stage::Attack => (self.level - self.from, 1.0 - self.from),
-                Stage::Decay | Stage::Sustain => (self.from - self.level, self.from - self.sustain),
-                Stage::Release => (self.from - self.level, self.from),
-                _ => (0.0, 1.0),
+            self.progress = self.progress();
+        }
+        if !self.native && native && !matches!(self.stage, Stage::Idle | Stage::Delay) {
+            // The shared step starts a segment on its first sample. The RC one expects it started.
+            let segment = match self.stage {
+                Stage::Attack => ATTACK,
+                Stage::Release => RELEASE,
+                _ if self.segment == SUSTAIN => SUSTAIN,
+                _ => DECAY,
             };
-            self.progress = if span > 1e-6 {
-                (done / span).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
+            if segment != self.segment {
+                self.enter(segment);
+            }
+            if segment == SUSTAIN {
+                self.stage = Stage::Sustain;
+            }
         }
         self.native = native;
         let base = if exp >= 0.5 { 0.6 } else { 0.0 };
@@ -126,59 +168,121 @@ impl Env {
         self.looping = params.looping;
     }
 
-    fn enter(&mut self, stage: Stage) {
-        self.stage = stage;
+    fn enter(&mut self, segment: usize) {
+        self.segment = segment;
         self.progress = 0.0;
         self.from = self.level;
     }
 
     pub(super) fn release(&mut self) {
-        if !matches!(self.stage, Stage::Idle | Stage::Release) {
-            self.enter(Stage::Release);
+        if self.stage == Stage::Idle {
+            return;
         }
+        if self.stage != Stage::Release || self.segment != RELEASE {
+            self.enter(RELEASE);
+        }
+        self.stage = Stage::Release;
     }
 
     fn trigger(&mut self, delay: u32) {
         self.delay = delay;
-        self.enter(if delay > 0 {
+        self.stage = if delay > 0 {
             Stage::Delay
         } else {
             Stage::Attack
-        });
+        };
+        self.enter(ATTACK);
     }
 
-    fn shaped(&mut self, segment: usize, target: f32) -> bool {
-        let bend = self.bends[segment];
-        let rate = self.rates[segment];
-        let distance = (target - self.from).abs();
+    fn restart_loop(&mut self) {
+        if self.looping && (self.level - self.sustain).abs() < 1e-3 {
+            self.stage = Stage::Attack;
+            self.enter(ATTACK);
+        }
+    }
+
+    /// Moves a bent or straight segment by one sample and tells whether it arrived.
+    fn advance(&mut self, bend: usize, target: f32) -> bool {
+        let rate = self.rates[bend];
+        let bend = self.bends[bend];
         if bend == 0.0 {
-            self.level += if segment == 0 { rate } else { -rate };
-            self.progress = -1.0;
-            return if segment == 0 {
+            let up = self.segment == ATTACK;
+            self.level += if up { rate } else { -rate };
+            let done = if up {
                 self.level >= target
             } else {
                 self.level <= target
             };
+            self.progress = if done { 1.0 } else { -1.0 };
+            if done {
+                self.level = target;
+            }
+            return done;
         }
         if self.progress < 0.0 {
             self.from = self.level;
             self.progress = 0.0;
         }
-        if distance <= 1e-6 {
-            return true;
-        }
-        self.progress += rate / distance;
-        if self.progress >= 1.0 {
-            return true;
-        }
-        let exponent = 1.0 + 4.0 * bend.abs();
-        let amount = if bend > 0.0 {
-            1.0 - (1.0 - self.progress).powf(exponent)
+        let span = if self.segment == ATTACK {
+            target - self.from
         } else {
-            self.progress.powf(exponent)
+            self.from - target
         };
-        self.level = self.from + (target - self.from) * amount;
-        false
+        if span > 1e-6 {
+            self.progress += rate / span;
+            if self.progress < 1.0 {
+                let exponent = 1.0 + 4.0 * bend.abs();
+                let amount = if bend > 0.0 {
+                    1.0 - (1.0 - self.progress).powf(exponent)
+                } else {
+                    self.progress.powf(exponent)
+                };
+                self.level = self.from + (target - self.from) * amount;
+                return false;
+            }
+        }
+        self.level = target;
+        true
+    }
+
+    /// Nota's shared shaped step (`advanceRcEnv` away from its native shape).
+    fn tick_shaped(&mut self) {
+        let decaying = matches!(self.stage, Stage::Decay | Stage::Sustain);
+        if decaying && self.level <= self.sustain + 1e-3 {
+            self.segment = SUSTAIN;
+        }
+        let segment = match self.stage {
+            Stage::Attack => ATTACK,
+            Stage::Release => RELEASE,
+            _ if self.segment == SUSTAIN => SUSTAIN,
+            _ => DECAY,
+        };
+        if segment != self.segment {
+            self.enter(segment);
+        }
+        match segment {
+            ATTACK => {
+                if self.advance(0, 1.0) {
+                    self.stage = Stage::Decay;
+                }
+            }
+            RELEASE => {
+                if self.advance(2, 0.0) {
+                    self.stage = Stage::Idle;
+                }
+            }
+            _ => {
+                self.stage = Stage::Decay;
+                if segment == SUSTAIN || self.advance(1, self.sustain) {
+                    self.segment = SUSTAIN;
+                    self.level += (self.sustain - self.level) * self.coeffs[1];
+                    if self.looping {
+                        self.stage = Stage::Attack;
+                        self.enter(ATTACK);
+                    }
+                }
+            }
+        }
     }
 
     fn tick(&mut self) -> f32 {
@@ -187,59 +291,28 @@ impl Env {
             Stage::Delay => {
                 self.delay -= 1;
                 if self.delay == 0 {
-                    self.enter(Stage::Attack);
+                    self.stage = Stage::Attack;
                 }
             }
+            _ if !self.native => self.tick_shaped(),
             Stage::Attack => {
-                let done = if self.native {
-                    self.level += (self.attack_target - self.level) * self.coeffs[0];
-                    self.level >= 1.0
-                } else {
-                    self.shaped(0, 1.0)
-                };
-                if done {
+                self.level += (self.attack_target - self.level) * self.coeffs[0];
+                if self.level >= 1.0 {
                     self.level = 1.0;
-                    self.enter(Stage::Decay);
-                    if self.native && self.looping && (1.0 - self.sustain).abs() < 1e-3 {
-                        self.enter(Stage::Attack);
-                    }
+                    self.stage = Stage::Decay;
+                    self.enter(DECAY);
+                    self.restart_loop();
                 }
             }
-            Stage::Decay => {
-                if self.native {
-                    self.level += (self.sustain - self.level) * self.coeffs[1];
-                    if self.looping && (self.level - self.sustain).abs() < 1e-3 {
-                        self.enter(Stage::Attack);
-                    }
-                } else {
-                    if self.level <= self.sustain + 1e-3 {
-                        self.level += (self.sustain - self.level) * self.coeffs[1];
-                        self.enter(if self.looping {
-                            Stage::Attack
-                        } else {
-                            Stage::Sustain
-                        });
-                    } else if self.shaped(1, self.sustain) {
-                        self.level = self.sustain;
-                        self.enter(if self.looping {
-                            Stage::Attack
-                        } else {
-                            Stage::Sustain
-                        });
-                    }
-                }
+            Stage::Decay | Stage::Sustain => {
+                self.level += (self.sustain - self.level) * self.coeffs[1];
+                self.restart_loop();
             }
-            Stage::Sustain => self.level += (self.sustain - self.level) * self.coeffs[1],
             Stage::Release => {
-                let done = if self.native {
-                    self.level -= self.level * self.coeffs[2];
-                    self.level < 3e-5
-                } else {
-                    self.shaped(2, 0.0)
-                };
-                if done {
+                self.level -= self.level * self.coeffs[2];
+                if self.level < 3e-5 {
                     self.level = 0.0;
-                    self.enter(Stage::Idle);
+                    self.stage = Stage::Idle;
                 }
             }
         }
@@ -263,6 +336,8 @@ pub(super) struct Lfo {
     pub phase: f64,
     pub value: f32,
     pub fade: f32,
+    /// Added to a voice's fade per sample. Set when its note starts.
+    fade_step: f32,
     last: f32,
     next: f32,
     rng: Rng,
@@ -274,6 +349,7 @@ impl Lfo {
             phase: 0.0,
             value: 0.0,
             fade: 1.0,
+            fade_step: 0.0,
             last: 0.0,
             next: 0.0,
             rng: Rng::seeded(seed),
@@ -347,17 +423,32 @@ impl Lfo {
         self.value
     }
 
-    pub fn fade(&mut self, rate: f64, samples: usize, seconds: f32) {
-        if self.fade < 1.0 && seconds > 0.0 {
-            self.fade =
-                (self.fade + (samples as f64 / (f64::from(seconds) * rate)) as f32).min(1.0);
+    /// A part's shared LFO follows its Fade control while it fades in.
+    pub fn fade_shared(&mut self, rate: f64, params: LfoParams) {
+        self.fade = if params.global && params.fade > 0.0 {
+            (self.fade + (CONTROL as f64 / (f64::from(params.fade) * rate)) as f32).min(1.0)
+        } else {
+            1.0
+        };
+    }
+
+    fn start_fade(&mut self, rate: f64, seconds: f32) {
+        (self.fade, self.fade_step) = if seconds > 0.0 {
+            (0.0, (1.0 / (f64::from(seconds) * rate)) as f32)
+        } else {
+            (1.0, 0.0)
+        };
+    }
+
+    pub fn fade_in(&mut self, samples: usize) {
+        if self.fade < 1.0 {
+            self.fade = (self.fade + self.fade_step * samples as f32).min(1.0);
         }
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Controls {
-    pub morph: f32,
     pub fx: FxControls,
     pub oscs: [OscParams; 2],
     pub sync: bool,
@@ -527,7 +618,6 @@ pub(super) struct Note {
 pub(super) struct VoiceFrame {
     pub rate: f64,
     pub oversampling: usize,
-    pub global: [f32; 3],
     pub expression_coeff: f32,
     pub mod_wheel: f32,
 }
@@ -548,6 +638,11 @@ pub(super) struct Voice {
     pub envs: [Env; 3],
     pub lfos: [Lfo; 3],
     pub controls: Controls,
+    /// The voice sounds values of its own because a per-note route moves something. They come
+    /// with the part's wheel, pressure and slide of the same interval.
+    pub own: Option<[f32; 3]>,
+    /// What per-note routes add to the part's Morph.
+    pub morph_shift: f32,
     pitch: f32,
     pitch_target: f32,
     pitched: bool,
@@ -560,6 +655,8 @@ pub(super) struct Voice {
     fold_x: [f64; 2],
     fold_y: [f32; 2],
     mm: Multimode,
+    /// Resonance and mode as of the last `configure`.
+    mm_shape: [f32; 2],
     ladder: Ladder,
     drive: Drive,
     feedback: f32,
@@ -618,6 +715,8 @@ impl Voice {
             envs: std::array::from_fn(|_| Env::default()),
             lfos,
             controls,
+            own: None,
+            morph_shift: 0.0,
             pitch: 60.0,
             pitch_target: 60.0,
             pitched: false,
@@ -630,6 +729,7 @@ impl Voice {
             fold_x: [0.0; 2],
             fold_y: [0.0; 2],
             mm: Multimode::default(),
+            mm_shape: [controls.mm[1], controls.mm[2]],
             ladder: Ladder::default(),
             drive: Drive::default(),
             feedback: 0.0,
@@ -728,9 +828,13 @@ impl Voice {
             if params.retrigger && !params.global {
                 lfo.phase = 0.0;
             }
-            lfo.fade = if params.fade > 0.0 { 0.0 } else { 1.0 };
+            lfo.start_fade(rate, params.fade);
         }
+        // The matrix weighs in at the next control interval. Until then a reused voice keeps
+        // the values it ended with, except those the ramps snap to.
+        let last = self.own.map(|_| self.controls);
         self.configure(controls, rate, true);
+        self.controls = last.unwrap_or(controls);
         self.envs[0].trigger(0);
         self.envs[1].trigger(0);
         self.envs[2].trigger((f64::from(controls.mod_delay) * rate) as u32);
@@ -771,6 +875,7 @@ impl Voice {
             self.wave_ramp[index].target(osc.shape, snap);
             self.metal_ramp[index].target(osc.metal, snap);
         }
+        self.mm_shape = [controls.mm[1], controls.mm[2]];
         let cutoff = controls.drift * 0.15 * self.drift_cutoff;
         self.cutoff_ramp[0].target(controls.mm[0] + cutoff, snap);
         self.cutoff_ramp[1].target(controls.ladder[0] + cutoff, snap);
@@ -792,11 +897,16 @@ impl Voice {
         self.envs = std::array::from_fn(|_| Env::default());
     }
 
-    pub fn tick(&mut self, frame: VoiceFrame, fade: f32, lfo: f32) -> [[f32; 2]; 2] {
+    pub fn tick(
+        &mut self,
+        frame: VoiceFrame,
+        global: [f32; 3],
+        fade: f32,
+        lfo: f32,
+    ) -> [[f32; 2]; 2] {
         let VoiceFrame {
             rate,
             oversampling,
-            global,
             expression_coeff,
             mod_wheel,
         } = frame;
@@ -820,7 +930,7 @@ impl Voice {
             self.lfos[0].step(rate, 1, lfo_params)
         };
         let vibrato = lfo * self.lfos[0].fade * vibrato;
-        self.lfos[0].fade(rate, 1, lfo_params.fade);
+        self.lfos[0].fade_in(1);
         let key = self.pitch + self.detune_ramp.tick() + self.expr.bend() as f32;
         let pitch = [
             key + self.pitch_ramp[0].tick() + vibrato,
@@ -837,7 +947,8 @@ impl Voice {
         });
         let keytrack = (key - 60.0) * (1.0 / 12.0);
         let filter_velocity = 1.0 - controls.envs[0].velocity * (1.0 - self.velocity);
-        let [_mm_cutoff, mm_resonance, mm_mode, mm_key, mm_depth] = controls.mm;
+        let [_mm_cutoff, fed_resonance, _, mm_key, mm_depth] = controls.mm;
+        let [mm_resonance, mm_mode] = self.mm_shape;
         let [_ld_cutoff, ld_resonance, ld_key, ld_depth] = controls.ladder;
         let mm_oct = self.cutoff_ramp[0].tick()
             + mm_key * keytrack
@@ -882,7 +993,7 @@ impl Voice {
         let osc_one = levels[0] != 0.0 || controls.sync;
         let osc_two = levels[1] != 0.0 || controls.fm21 != 0.0 || controls.fm_filter != 0.0;
         let mm_fed =
-            mm_mix != [0.0; 2] || nm != 0.0 || controls.brute != 0.0 || mm_resonance >= 0.5;
+            mm_mix != [0.0; 2] || nm != 0.0 || controls.brute != 0.0 || fed_resonance >= 0.5;
         let mm_on = mm_fed || self.filter_idle[0] < FILTER_HANG;
         let ld_fed = ld_mix != [0.0; 2]
             || nl != 0.0

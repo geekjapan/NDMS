@@ -688,7 +688,7 @@ fn f0945_long_import_draws_decoded_audio_only_and_drops_cancelled_or_stale_peaks
             .iter()
             .find_map(|shape| match &shape.shape {
                 egui::Shape::Mesh(mesh)
-                    if (shape.clip_rect.left() - (label.x - 4.)).abs() < 1.
+                    if (shape.clip_rect.left() - (label.x - 5.)).abs() < 1.
                         && shape.clip_rect.top() > label.y
                         && shape.clip_rect.intersect(mesh.calc_bounds()).height() > 3. =>
                 {

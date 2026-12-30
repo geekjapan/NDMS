@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Only live input enters Twin step record. Song notes and graph replays stay out.
+// Twin step record takes every note that reaches the instrument, from a key, a clip or a MIDI
+// effect: Twin::noteOn and noteOff, TwinVoices.cpp:259-267 and 304-311 at ea4778c2.
 
-use ndms_midi::MidiEventKind;
-use std::sync::atomic::{
-    AtomicU64,
-    Ordering::{Acquire, Relaxed, Release},
+use std::sync::{
+    Arc,
+    atomic::{
+        AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
+
+use ndms_midi::{MidiEvent, MidiEventKind};
+
+use crate::Instrument;
 
 const CAPACITY: usize = 256;
 
@@ -24,7 +31,23 @@ impl Default for TwinInput {
 }
 
 impl TwinInput {
-    pub(super) fn publish(&self, event: MidiEventKind) {
+    /// The notes a Twin gets. Other instruments have no steps to record.
+    pub fn observe(instrument: &Instrument) -> Option<Arc<Self>> {
+        instrument.is_twin().then(Arc::default)
+    }
+
+    pub fn publish(&self, events: &[MidiEvent]) {
+        for event in events {
+            self.push(event.kind);
+        }
+    }
+
+    /// The renderer dropped its notes without releasing them.
+    pub fn interrupt(&self) {
+        self.push(MidiEventKind::AllNotesOff);
+    }
+
+    fn push(&self, event: MidiEventKind) {
         let (pitch, velocity) = match event {
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
