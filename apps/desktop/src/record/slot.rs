@@ -378,7 +378,7 @@ impl RecordingState {
         deleted
     }
 
-    /// Whether an edit put a clip where a take is about to land.
+    /// Whether an edit changed a slot that a take records into.
     pub(super) fn records_into(&self, slots: &[(TrackId, usize)]) -> bool {
         (self.active_slot.iter())
             .chain(self.joined_slots.iter().map(|slot| &slot.active))

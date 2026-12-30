@@ -4,7 +4,8 @@
 
 use ndms_project::ProjectDocument;
 use ndms_session::{
-    ClipKind, Command, MidiInputRouting, ProjectSession, TakeImpact, TrackId, TrackKind,
+    ClipKind, Command, MidiInputRouting, ProjectSession, SessionSlotPatch, TakeImpact, TrackId,
+    TrackKind,
 };
 use serde_json::{Value, json};
 
@@ -14,7 +15,7 @@ const NONE: TakeImpact = TakeImpact {
     loop_region: false,
     scenes: false,
     inputs: false,
-    filled_slots: Vec::new(),
+    changed_slots: Vec::new(),
 };
 
 fn song(edit: impl FnOnce(&mut Value)) -> ProjectSession {
@@ -244,9 +245,9 @@ fn f2418_edits_of_the_clock_rows_or_inputs_show_their_impact() {
     );
 }
 
-/// A take lands in an empty slot, so an edit may not fill it first.
+/// A take records into its slot as it found it, so an edit may not fill, empty or swap it.
 #[test]
-fn f2418_an_edit_names_the_empty_slots_that_it_fills() {
+fn f2418_an_edit_names_the_slots_that_it_changes() {
     let mut song = song(|_| {});
     let [first, second] = [0, 1].map(|track| song.track_id(track).unwrap());
     let clip = |track, scene| Command::CreateSessionMidiClip {
@@ -254,16 +255,19 @@ fn f2418_an_edit_names_the_empty_slots_that_it_fills() {
         scene,
         length_beats: 4.0,
     };
-    let filled = |slots: &[(TrackId, usize)]| TakeImpact {
-        filled_slots: slots.to_vec(),
+    let changed = |slots: &[(TrackId, usize)]| TakeImpact {
+        changed_slots: slots.to_vec(),
         ..NONE
     };
     let edit = [clip(first, 1), clip(second, 0)];
     let impact = song.take_impact(&edit).unwrap();
-    assert_eq!(impact, filled(&[(first, 1), (second, 0)]));
+    assert_eq!(impact, changed(&[(first, 1), (second, 0)]));
     song.apply(song.stamp(), &edit).unwrap();
-    // Undo empties them again, and a move of the track keeps them.
-    assert_eq!(song.history_take_impact(false).unwrap(), Some(NONE));
+    // Undo would empty them again, and a move of the track keeps them.
+    assert_eq!(
+        song.history_take_impact(false).unwrap(),
+        Some(impact.clone())
+    );
     let moved = [Command::MoveTrack {
         track: second,
         index: 0,
@@ -271,4 +275,46 @@ fn f2418_an_edit_names_the_empty_slots_that_it_fills() {
     assert_eq!(song.take_impact(&moved).unwrap(), NONE);
     song.undo(song.stamp()).unwrap();
     assert_eq!(song.history_take_impact(true).unwrap(), Some(impact));
+}
+
+/// A take keeps the clip's settings, but not another clip or another length.
+#[test]
+fn f2418_a_slot_changes_with_its_clip_or_length_and_not_with_its_settings() {
+    let mut song = song(|_| {});
+    let track = song.track_id(0).unwrap();
+    for scene in [0, 1] {
+        let clip = Command::CreateSessionMidiClip {
+            track,
+            scene,
+            length_beats: 4.0,
+        };
+        song.apply(song.stamp(), &[clip]).unwrap();
+    }
+    let changed = |command| song.take_impact(&[command]).unwrap().changed_slots;
+    let settings = SessionSlotPatch {
+        name: Some("Verse".into()),
+        color: Some(3),
+        ..SessionSlotPatch::default()
+    };
+    let rename = Command::SetSessionSlot {
+        track,
+        scene: 0,
+        settings,
+    };
+    assert_eq!(changed(rename), []);
+    let longer = Command::SetSessionSlotLength {
+        track,
+        scene: 0,
+        length_beats: 8.0,
+    };
+    assert_eq!(changed(longer), [(track, 0)]);
+    let copy = |move_slot| Command::CopySessionSlot {
+        source_track: track,
+        source_scene: 1,
+        track,
+        scene: 0,
+        move_slot,
+    };
+    assert_eq!(changed(copy(false)), [(track, 0)]);
+    assert_eq!(changed(copy(true)), [(track, 0), (track, 1)]);
 }

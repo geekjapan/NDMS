@@ -86,7 +86,7 @@ impl Desktop {
             !impact.loop_region
                 && !impact.scenes
                 && !impact.inputs
-                && !self.recording.records_into(&impact.filled_slots)
+                && !self.recording.records_into(&impact.changed_slots)
                 && (!impact.tempo || !impact.tempo_lane && self.take_follows_tempo())
         })
     }

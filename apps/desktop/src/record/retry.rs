@@ -10,11 +10,11 @@ use ndms_session::{SessionTakePlan, Stamp, TrackId};
 use super::{Finished, Phase, RECORDING_STOP_GRACE, RecordingState, Review, slot::OpenSlotCapture};
 use crate::Desktop;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Destination {
     Arrangement { beat: f64, rolling: bool },
     Slot { track: TrackId, scene: usize },
-    LiveSlot(SessionTakePlan),
+    LiveSlot(Box<SessionTakePlan>),
 }
 
 pub(super) struct Retry {
@@ -190,7 +190,7 @@ impl Desktop {
                 Some(Destination::Slot { track, scene })
             } else {
                 match self.plan_slot(track, scene) {
-                    Ok((plan, None)) => Some(Destination::LiveSlot(plan)),
+                    Ok((plan, None)) => Some(Destination::LiveSlot(Box::new(plan))),
                     Ok((_, Some(_))) => {
                         self.recording.message = Some(
                             "Playback stopped before the Session recording could restart.".into(),
@@ -255,9 +255,10 @@ impl Desktop {
         journal: PathBuf,
         open_slot: OpenSlotCapture,
     ) {
-        let Destination::LiveSlot(plan) = retry.target else {
+        let Destination::LiveSlot(plan) = &retry.target else {
             unreachable!("only live Session retries start before journal finalization");
         };
+        let plan = **plan;
         self.recording.active_slot = None;
         let others = self.recording.retire_joined_slots();
         let stamp = self
@@ -377,7 +378,7 @@ impl Desktop {
         } else if stamp != Some(retry.stamp) || finished.origin.stamp != retry.stamp {
             Err("The recording's project changed before the restart.".into())
         } else {
-            restart(self, retry.stamp, retry.target)
+            restart(self, retry.stamp, retry.target.clone())
         };
         let status = if previous_issue.is_empty() {
             format!("Previous recovery journal: {}", journal.display())

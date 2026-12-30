@@ -7,7 +7,8 @@ use ndms_transport::{LoopedTempo, TempoMap};
 use serde_json::{Value, json};
 
 use crate::{
-    ProjectSession, RecordedPass, SessionError, Stamp, TrackId, session_scenes::fixed_take_beats,
+    ClipId, ProjectSession, RecordedPass, SessionError, Stamp, TrackId,
+    session_scenes::fixed_take_beats,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,6 +44,8 @@ pub struct SessionTakePlan {
     pub follow: Option<SessionTakeFollow>,
     /// The length of the clip that the slot already holds. Audio replaces it and MIDI adds to it.
     recorded_over: Option<f64>,
+    /// That clip. Another one of the same length may take its place while the take records.
+    recorded_clip: Option<ClipId>,
     /// The frame on which the clip under an overdub started, when that is not `start_frame`. An
     /// unquantized launch waits for the next audio block.
     pub overdub_start: Option<u64>,
@@ -243,6 +246,7 @@ impl SessionTakePlan {
             looped_frames: 0,
             song_loop,
             recorded_over,
+            recorded_clip: session.session_clip_id(track, scene),
             overdub_start: None,
             fixed_length,
             own_length: mode == 2,
@@ -367,6 +371,7 @@ impl ProjectSession {
         }
         let target = (plan.track_index, plan.kind, plan.recorded_over);
         if take_slot(self, plan.track, plan.scene)? != target
+            || self.session_clip_id(plan.track, plan.scene) != plan.recorded_clip
             || !length.is_finite()
             || length <= 0.0
         {
@@ -524,8 +529,15 @@ fn take_slot(
     if clip["audio"].is_null() == (kind == SessionTakeKind::Audio) {
         return Err(SessionError::MalformedField("sessionSlots.audio"));
     }
-    let length = clip["lengthBeats"].as_f64().filter(|beats| *beats > 0.0);
-    Ok((index, kind, Some(length.unwrap_or(4.0))))
+    Ok((index, kind, Some(clip_beats(clip))))
+}
+
+/// The length of a Session clip. One without a usable length is four beats long.
+pub(crate) fn clip_beats(clip: &Value) -> f64 {
+    clip["lengthBeats"]
+        .as_f64()
+        .filter(|beats| *beats > 0.0)
+        .unwrap_or(4.0)
 }
 
 #[cfg(test)]

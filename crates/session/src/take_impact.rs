@@ -5,14 +5,15 @@
 //! Nota ea4778c2 records through every edit (MainWindow.Commands.cs 52-74). A take here fixes its
 //! clock, loop region and inputs when it starts, so an edit of those has to be known beforehand.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
 use crate::identity::items;
-use crate::{Command, MidiInputRouting, ProjectSession, SessionError, Snapshot, TrackId};
+use crate::session_take::clip_beats;
+use crate::{ClipId, Command, MidiInputRouting, ProjectSession, SessionError, Snapshot, TrackId};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TakeImpact {
@@ -24,8 +25,9 @@ pub struct TakeImpact {
     pub scenes: bool,
     /// A track of both projects takes its recording from elsewhere.
     pub inputs: bool,
-    /// Session slots that were empty before the edit, where a take could still land.
-    pub filled_slots: Vec<(TrackId, usize)>,
+    /// Session slots that hold something else after the edit: another clip, another length, a
+    /// clip where none was, or none where one was. A take records into its slot as it found it.
+    pub changed_slots: Vec<(TrackId, usize)>,
 }
 
 impl TakeImpact {
@@ -43,22 +45,46 @@ impl TakeImpact {
             loop_region: ["loopOn", "loopStart", "loopEnd"].into_iter().any(changed),
             scenes: before["sceneCount"] != after["sceneCount"],
             inputs: inputs_changed(old, new),
-            filled_slots: filled_slots(old, new),
+            changed_slots: changed_slots(old, new),
         }
     }
 }
 
-fn filled_slots(old: &Snapshot, new: &Snapshot) -> Vec<(TrackId, usize)> {
-    let slots = |snapshot: &Snapshot| -> BTreeSet<(TrackId, usize)> {
+/// A take ends with its track, so the slots of a deleted track do not count.
+fn changed_slots(old: &Snapshot, new: &Snapshot) -> Vec<(TrackId, usize)> {
+    let slots = |snapshot: &Snapshot| -> BTreeMap<(TrackId, usize), (ClipId, f64)> {
         let rows = items(&snapshot.document.manifest()["tracks"]);
         (snapshot.ids.0.iter().zip(rows))
             .flat_map(|(ids, row)| {
                 let scene = |slot: &Value| slot["scene"].as_u64().unwrap_or(0) as usize;
-                (items(&row["sessionSlots"]).iter()).map(move |slot| (ids.id, scene(slot)))
+                (items(&row["sessionSlots"]).iter().zip(&ids.slots))
+                    .map(move |(slot, clip)| ((ids.id, scene(slot)), (clip.id, clip_beats(slot))))
             })
             .collect()
     };
-    (slots(new).difference(&slots(old))).copied().collect()
+    let (before, after) = (slots(old), slots(new));
+    let kept = |track| [old, new].map(|side| side.ids.track_index(track).is_some()) == [true; 2];
+    (before.keys().chain(after.keys()))
+        .filter(|&key| kept(key.0) && before.get(key) != after.get(key))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .copied()
+        .collect()
+}
+
+/// Whether `commands` put Session rows elsewhere. Rows without clips can trade places without
+/// a trace in the slots, so a history step has to remember it.
+pub(crate) fn moves_rows(commands: &[Command]) -> bool {
+    commands.iter().any(|command| {
+        matches!(
+            command,
+            Command::MoveSessionScene { .. }
+                | Command::InsertSessionScene { .. }
+                | Command::DeleteSessionScene { .. }
+                | Command::DuplicateSessionScene { .. }
+                | Command::CaptureSessionScene { .. }
+        )
+    })
 }
 
 fn inputs_changed(old: &Snapshot, new: &Snapshot) -> bool {
@@ -101,10 +127,7 @@ impl ProjectSession {
     pub fn take_impact(&self, commands: &[Command]) -> Result<TakeImpact, SessionError> {
         let preview = self.preview(self.stamp, commands)?;
         let mut impact = TakeImpact::between(&self.current, &preview.snapshot);
-        // Two equal rows can trade places without a trace.
-        impact.scenes |= commands
-            .iter()
-            .any(|command| matches!(command, Command::MoveSessionScene { .. }));
+        impact.scenes |= moves_rows(commands);
         Ok(impact)
     }
 
@@ -117,6 +140,8 @@ impl ProjectSession {
         };
         let Some(entry) = entry else { return Ok(None) };
         let next = self.restore_piano_folds(&entry.restore(&self.current)?)?;
-        Ok(Some(TakeImpact::between(&self.current, &next)))
+        let mut impact = TakeImpact::between(&self.current, &next);
+        impact.scenes |= entry.moves_rows();
+        Ok(Some(impact))
     }
 }

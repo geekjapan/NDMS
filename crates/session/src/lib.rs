@@ -377,14 +377,20 @@ struct Snapshot {
 
 #[derive(Debug)]
 enum History {
-    Snapshot(Snapshot, Vec<LiveMix>, KeptParameters),
+    /// The project on the other side, the mix and parameters that stay over it, and whether the
+    /// step puts Session rows elsewhere.
+    Snapshot(Snapshot, Vec<LiveMix>, KeptParameters, bool),
     NoteStarts(Arc<NoteStarts>),
     Fader(FaderHistory),
 }
 
 impl History {
     fn snapshot(snapshot: Snapshot) -> Self {
-        Self::Snapshot(snapshot, Vec::new(), KeptParameters::default())
+        Self::Snapshot(snapshot, Vec::new(), KeptParameters::default(), false)
+    }
+
+    fn moves_rows(&self) -> bool {
+        matches!(self, Self::Snapshot(.., true))
     }
 
     fn open_fader(&self) -> bool {
@@ -407,7 +413,7 @@ impl History {
     /// The project on the other side of this step.
     fn restore(&self, current: &Snapshot) -> Result<Snapshot, SessionError> {
         match self {
-            Self::Snapshot(previous, mix, kept) => {
+            Self::Snapshot(previous, mix, kept, _) => {
                 kept.restore(previous.keep_live_mix(current, mix)?, current)
             }
             Self::NoteStarts(patch) => {
@@ -433,7 +439,11 @@ impl History {
                 out.push(Self::Fader(edit.clone()));
                 continue;
             }
-            out.push(map(&snapshot)?);
+            let mut mapped = map(&snapshot)?;
+            if let Self::Snapshot(.., moves_rows) = &mut mapped {
+                *moves_rows = entry.moves_rows();
+            }
+            out.push(mapped);
         }
         out.reverse();
         Ok(out)
@@ -449,6 +459,8 @@ pub struct EditPreview {
     snapshot: Snapshot,
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
+    /// Its history step remembers this, see `take_impact::moves_rows`.
+    moves_rows: bool,
     kept_device_automation: bool,
     device_transfer: Option<Box<DeviceTransferResult>>,
     automation_resumes: std::collections::HashSet<ManualTarget>,
@@ -1523,6 +1535,13 @@ impl ProjectSession {
             History::trim(&mut self.undo, UNDO_LIMIT);
             self.redo.clear();
         }
+        // A group of edits is one step, which moves rows if any of them does.
+        if preview.record_history
+            && preview.moves_rows
+            && let Some(History::Snapshot(.., moves_rows)) = self.undo.back_mut()
+        {
+            *moves_rows = true;
+        }
         self.piano_folds.extend(preview.piano_folds);
         self.manual_automation
             .retain(|target| !preview.automation_resumes.contains(target));
@@ -1613,7 +1632,7 @@ impl ProjectSession {
 
     fn exchange_history(&mut self, entry: &mut History) -> Result<(), SessionError> {
         match entry {
-            History::Snapshot(snapshot, mix, kept) => {
+            History::Snapshot(snapshot, mix, kept, _) => {
                 self.saved.consolidate(&self.current.document)?;
                 let next = snapshot.keep_live_mix(&self.current, mix)?;
                 let next = kept.restore(next, &self.current)?;
@@ -1776,6 +1795,7 @@ impl Snapshot {
             commands.is_empty()
                 || edit::unchanged_note_moves(self.document.manifest(), &self.ids, commands),
         )?;
+        preview.moves_rows = take_impact::moves_rows(commands);
         preview
             .piano_folds
             .extend(commands.iter().filter_map(|command| match command {
@@ -1857,6 +1877,7 @@ impl Snapshot {
             snapshot,
             piano_folds: HashMap::new(),
             record_history: true,
+            moves_rows: false,
             kept_device_automation,
             device_transfer,
             automation_resumes,

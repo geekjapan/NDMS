@@ -49,7 +49,7 @@ impl KeptParameters {
     ) {
         let saved = before.saved_parameter(command);
         for entry in entries {
-            if let History::Snapshot(snapshot, _, kept) = entry {
+            if let History::Snapshot(snapshot, _, kept, _) = entry {
                 // A step that changed the parameter owns its previous value.
                 if kept.0.iter().any(|(other, _)| *other == target)
                     || snapshot.saved_parameter(command) != saved
