@@ -8,8 +8,10 @@ use std::rc::{Rc, Weak};
 use ndms_io::MidiEvent;
 use ndms_io::{IoError, MidiInput, MidiInputPoll};
 use ndms_midi::MidiEventKind;
+use ndms_midi::mpe::{ChannelMessage, Mpe};
 
 use crate::held_input::{Down, Input};
+use crate::settings::MpeInputPreferences;
 
 const CAPACITY: usize = 4096;
 
@@ -32,6 +34,9 @@ struct Source {
     readers: Vec<Weak<RefCell<Reader>>>,
     /// What music on this port holds down, for a take that starts later.
     down: Down,
+    /// MPE zone setup and per-channel pitch-bend range learned on this open port
+    /// (io/IoOps.h:173, MpeInput.cpp).
+    mpe: Option<(MpeInputPreferences, Mpe)>,
     surface_claims: usize,
     released_at: Option<u64>,
     disconnected_while_claimed: Option<bool>,
@@ -103,15 +108,42 @@ impl Source {
             _ => false,
         };
         match event {
-            Delivery::Midi(MidiInputPoll::Event(packet)) => {
-                if !claimed && let Some((channel, kind)) = decode(packet.words()[0]) {
+            Delivery::Midi(MidiInputPoll::Event(packet)) if !claimed => {
+                let word = packet.words()[0];
+                if let Some((channel, kind)) = decode(word) {
                     self.down
                         .fold(packet.host_time, true, Input { device: 0, channel }, kind);
                 }
+                let [header, command, first, second] = word.to_be_bytes();
+                if header >> 4 == 2 && first < 128 && second < 128 {
+                    let status = command & 0xf0;
+                    let channel = command & 15;
+                    let (_, mpe) = self.mpe.get_or_insert_with(|| {
+                        let prefs = MpeInputPreferences::default();
+                        (prefs, Mpe::new(prefs.enabled, prefs.bend_range.semitones()))
+                    });
+                    if status == 0xb0 && matches!(first, 120 | 123) {
+                        mpe.clear_notes(channel);
+                    } else {
+                        mpe.message(
+                            ChannelMessage {
+                                status,
+                                channel,
+                                first,
+                                second,
+                            },
+                            |_| {},
+                        );
+                    }
+                }
             }
-            Delivery::SurfaceClaimed(_) => self.down.release(),
-            Delivery::Midi(MidiInputPoll::Overrun | MidiInputPoll::Disconnected) => {
+            Delivery::Midi(MidiInputPoll::Event(_)) => {}
+            Delivery::SurfaceClaimed(_)
+            | Delivery::Midi(MidiInputPoll::Overrun | MidiInputPoll::Disconnected) => {
                 self.down.clear();
+                if let Some((_, mpe)) = &mut self.mpe {
+                    mpe.clear_all_notes();
+                }
             }
             _ => {}
         }
@@ -196,10 +228,7 @@ impl Subscription {
     }
 
     fn open_reader(id: i32, musical: bool) -> Result<Self, IoError> {
-        #[cfg(test)]
-        let since = crate::record::stepped::host_time();
-        #[cfg(not(test))]
-        let since = ndms_io::midi_host_time();
+        let since = crate::record::host_time();
         SOURCES.with(|sources| {
             let mut sources = sources.borrow_mut();
             sources.retain(|_, source| source.strong_count() != 0);
@@ -248,14 +277,31 @@ impl Subscription {
         self.source.borrow().down.clone()
     }
 
+    /// Snapshot the port's MPE zone and bend-range state (io/IoOps.h:173). Resets when MPE
+    /// preferences change, and clears held-note bits so the caller tracks its own note holds.
+    pub(crate) fn mpe(&self, preferences: MpeInputPreferences) -> Mpe {
+        let mut source = self.source.borrow_mut();
+        let mpe = match &mut source.mpe {
+            Some((saved, mpe)) if *saved == preferences => mpe,
+            slot => {
+                &mut slot
+                    .insert((
+                        preferences,
+                        Mpe::new(preferences.enabled, preferences.bend_range.semitones()),
+                    ))
+                    .1
+            }
+        };
+        let mut snapshot = mpe.clone();
+        snapshot.clear_all_notes();
+        snapshot
+    }
+
     pub(crate) fn surface_claimed(&self) -> bool {
         self.source.borrow().surface_claims != 0
     }
 
     pub(crate) fn set_surface_claim(&self, active: bool) {
-        #[cfg(test)]
-        self.set_surface_claim_at(active, crate::record::stepped::host_time);
-        #[cfg(not(test))]
         self.set_surface_claim_at(active, ndms_io::midi_host_time);
     }
 

@@ -22,7 +22,7 @@ use super::{
 use crate::{
     devices_editor::RackChild,
     settings::Translation,
-    theme::{AMBER, INK, MUTED, PANEL, RadiusStep, color, numeric, radius, role_color},
+    theme::{AMBER, INK, PANEL, RadiusStep, color, numeric, radius, role},
 };
 
 const MARKS: &str = "controller-focus-marks";
@@ -420,7 +420,7 @@ fn plate(ui: &Ui, at: Pos2, text: &str, ink: egui::Color32) {
         rect,
         radius(RadiusStep::Fine, 3),
         color(PANEL),
-        Stroke::new(1.0, role_color("AccentEdge", color(AMBER))),
+        Stroke::new(1.0, role("AccentEdge")),
         StrokeKind::Inside,
     );
     painter.galley(rect.min + vec2(3.0, 1.0), galley, ink);
@@ -434,7 +434,7 @@ fn number(ui: &Ui, rect: Rect, number: usize, underline: bool) {
             Stroke::new(1.5, color(AMBER)),
         );
     }
-    let ink = role_color("AccentBright", color(AMBER));
+    let ink = role("AccentBright");
     plate(ui, rect.min - vec2(6.0, 5.0), &number.to_string(), ink);
 }
 
@@ -462,7 +462,8 @@ fn hint(ui: &Ui, rect: Rect, waiting: &Waiting) {
             )
         }
     };
-    painter.line_segment([at(0.0), at(1.0)], Stroke::new(1.0, color(MUTED)));
+    // ControllerFocusOverlay.cs:211
+    painter.line_segment([at(0.0), at(1.0)], Stroke::new(1.0, role("TextTertiary")));
     if let Some(value) = waiting.value {
         let value = at(value.clamp(0.0, 1.0) as f32);
         let half = if vertical {
@@ -489,7 +490,7 @@ pub(crate) fn card(ui: &Ui, rect: Rect, device: DeviceId) {
         Stroke::new(2.0, color(AMBER)),
     );
     let text = format!("Controller · {}", card.page);
-    let ink = role_color("AccentBright", color(AMBER));
+    let ink = role("AccentBright");
     let width = ui
         .painter()
         .layout_no_wrap(text.clone(), numeric(9.0), ink)

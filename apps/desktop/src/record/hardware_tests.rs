@@ -600,7 +600,7 @@ impl RoutedTake {
     fn play(&mut self, blocks: usize) {
         for _ in 0..blocks {
             self.clock.step();
-            let block = self.clock.block().chunks_exact(6);
+            let block = self.clock.heard().chunks_exact(6);
             let first = self.heard.len();
             self.heard
                 .extend(block.map(|frame| <[f32; 6]>::try_from(frame).unwrap()));

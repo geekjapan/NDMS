@@ -756,6 +756,7 @@ fn f1669_pending_drum_group_replays_only_the_pad_that_survived_choke() {
 fn observed_effects_ring_on_unchanged_in_an_equal_rack() {
     const HALF: usize = 6_000;
     let mut restarted = Vec::new();
+    let mut recounted = Vec::new();
     const RACK: u32 = 5;
     let effects = (0..31).filter(|&kind| ndms_effects::builtin_parameters(kind).is_some());
     for kind in effects.filter(|&kind| kind != RACK) {
@@ -775,31 +776,44 @@ fn observed_effects_ring_on_unchanged_in_an_equal_rack() {
         };
         let play = |replace: bool| {
             let mut rack = prepare(&state, HALF);
-            rack.observe();
+            let mut readback = rack.observe();
             let mut frames = vec![[0.0; 2]; 2 * HALF];
             rack.process(
                 &mut frames[..HALF],
                 &[note(0, 60, 100), note(5_500, 60, 0)],
                 context(0),
             );
-            let (mut next, mut readback) = (prepare(&state, HALF), None);
+            let mut next = prepare(&state, HALF);
             if replace {
-                readback = Some(next.observe());
+                readback = next.observe();
                 no_allocations(|| assert!(next.continue_unchanged_from(&mut rack)));
                 rack = next;
             }
             rack.process(&mut frames[HALF..], &[], context(HALF as u64));
-            let shown = readback.as_ref().and_then(|readback| readback.effect(0, 0));
             let mut scope = [0.0; ndms_effects::EFFECT_SCOPE_CAPACITY];
-            let shows = shown.is_none_or(|observer| observer.read_desktop_scope(&mut scope) > 0);
-            assert!(shows, "effect {kind} shows nothing");
-            frames
+            if let Some(observer) = readback.effect(0, 0) {
+                let shows = observer.read_desktop_scope(&mut scope) > 0;
+                assert!(shows, "effect {kind} shows nothing");
+                // Strata and Lens also number their processor.
+                match kind {
+                    15 => scope[34] = 0.0,
+                    22 => scope[21] = 0.0,
+                    _ => {}
+                }
+            }
+            (frames, scope)
         };
-        if play(false) != play(true) {
+        let ((kept, shown), (replaced, counted)) = (play(false), play(true));
+        if kept != replaced {
             restarted.push(kind);
+        }
+        if shown != counted {
+            recounted.push(kind);
         }
     }
     assert!(restarted.is_empty(), "{restarted:?}");
+    // InstrumentRackEngine keeps its processors when notes change, so their meters go on.
+    assert!(recounted.is_empty(), "{recounted:?}");
 }
 
 #[test]

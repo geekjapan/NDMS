@@ -22,7 +22,7 @@ use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::{Value, json};
 
 use crate::song::array;
-use crate::theme::{DANGER, track_color};
+use crate::theme::{role, track_color};
 use crate::{Action, Desktop};
 
 const STORAGE_KEY: &str = "articulation_library";
@@ -182,7 +182,7 @@ impl Panel {
                 }
             }
             if let Some(error) = &self.error {
-                ui.colored_label(DANGER, error);
+                ui.colored_label(role("Danger"), error);
             }
         });
         if ui.is_enabled()
@@ -281,7 +281,7 @@ impl Panel {
             ui.separator();
         }
         if let Some(error) = &self.error {
-            ui.colored_label(DANGER, error);
+            ui.colored_label(role("Danger"), error);
         }
         self.follow_project(session);
         let Some(draft) = &mut self.draft else { return };
@@ -293,13 +293,17 @@ impl Panel {
             .show(ui, |ui| fields::show(ui, draft, offset));
         let error = validate_map(&draft.map).err();
         if let Some(error) = &error {
-            ui.colored_label(DANGER, error.to_string());
+            // ArticulationMapManager.cs:786
+            ui.colored_label(role("Warning"), error.to_string());
         }
         // Another edit of the song leaves the map alone. Only a changed copy of it stops a save.
         let divergent = use_tracks(session, &draft.key)
             .any(|(_, row)| draft.baseline != row["articulationMap"]);
         if divergent {
-            ui.colored_label(DANGER, loc("Tracks hold different copies of this map."));
+            ui.colored_label(
+                role("Warning"),
+                loc("Tracks hold different copies of this map."),
+            );
             ui.label(loc("Assign matching copies before saving to all tracks."));
         }
         let dirty = draft.dirty();
@@ -545,7 +549,7 @@ impl Panel {
         let live = pending.stamp == session.stamp();
         let response = egui::Modal::new("articulation-import-preview".into()).show(ctx, |ui| {
             ui.heading(loc("Import articulation map"));
-            ui.label(&pending.preview.name);
+            ui.colored_label(role("TextTertiary"), &pending.preview.name);
             ui.strong(title(&pending.preview.map));
             egui::ScrollArea::vertical()
                 .max_height(310.)
@@ -565,7 +569,11 @@ impl Panel {
                     }
                 });
             if !live {
-                ui.colored_label(DANGER, loc("The project changed. Import the file again."));
+                // ArticulationImportPreview.cs:44,47
+                ui.colored_label(
+                    role("Danger"),
+                    loc("The project changed. Import the file again."),
+                );
             }
             ui.horizontal(|ui| {
                 let label = if pending.track.is_some() {

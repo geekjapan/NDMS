@@ -1227,7 +1227,8 @@ fn cc_only_loop_pass_preserves_notes_and_restores_authored_curve() {
     assert!((restored.1 - (0.6 + 0.2 * 126. / 550.)).abs() < 1e-6);
     assert!(points.contains(&(900, 0.8)));
     assert!(points.contains(&(2500, 0.4)));
-    assert!(notes[1]["mpe"]["bendRoute"].is_array());
+    // RecordingMidiFold.cpp:385: recorded notes store expression curves only, never a bendRoute.
+    assert!(notes[1]["mpe"]["bendRoute"].is_null());
 
     let saved_stamp = source.commit_recorded_bundle(stamp, saved).unwrap();
     assert_eq!(source.track_id(0), Some(track_id));

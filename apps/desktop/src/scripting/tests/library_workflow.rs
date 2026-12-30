@@ -1138,3 +1138,57 @@ fn f2402_library_row_exports_the_saved_tool_even_when_the_project_uses_its_id() 
     assert_eq!(fs::read_to_string(sidecar).unwrap(), PROJECT);
     assert_eq!(fs::read_to_string(source).unwrap(), SAVED);
 }
+
+#[test]
+fn f2352_allow_all_lists_every_source_approves_valid_items_and_drops_on_content_change() {
+    let (root, first, second, mut session) = project_review_fixture();
+    let mut view = View::new(root.path());
+
+    view.click(&mut session, "Review project scripts");
+    let nodes = view.frame(&mut session, None);
+    // Target list shows every pending project source on the same screen, and Allow all is enabled.
+    assert!(nodes.iter().any(|(_, n)| {
+        n.label()
+            .is_some_and(|l| l.contains("Synthetic") && l.contains("Pending"))
+    }));
+    assert!(nodes.iter().any(|(_, n)| {
+        n.label()
+            .is_some_and(|l| l.contains("Second") && l.contains("Pending"))
+    }));
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Allow all") && !n.is_disabled()),
+        "Allow all must be enabled when valid targets exist"
+    );
+
+    // Clicking an entry in the target list shows that source on the same screen.
+    view.click(&mut session, "Second · Pending");
+    let nodes = view.frame(&mut session, None);
+    assert!(nodes.iter().any(|(_, n)| {
+        n.label()
+            .or(n.value())
+            .is_some_and(|l| l.contains("2 of 2 · Second"))
+    }));
+
+    // Approve all valid sources in one confirmation (without marking each page).
+    let first_host = ScriptHost::new(&first).unwrap();
+    let second_host = ScriptHost::new(&second).unwrap();
+    let hosts = vec![first_host.clone(), second_host.clone()];
+    view.panel
+        .begin_project_allow_all(&session, &view.ctx, move |count| {
+            assert_eq!(count, 2);
+            Ok(hosts)
+        })
+        .unwrap();
+    finish_group_verification(&mut view, &mut session);
+    assert!(view.panel.project_trust.approved(0));
+    assert!(view.panel.project_trust.approved(1));
+
+    // Changing a script's content immediately invalidates its approval on recheck
+    // while leaving unmodified scripts approved.
+    fs::write(&second, "// tampered after allow all\n").unwrap();
+    view.panel.project_trust.recheck_all(&session);
+    assert!(view.panel.project_trust.approved(0));
+    assert!(!view.panel.project_trust.approved(1));
+}

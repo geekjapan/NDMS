@@ -141,13 +141,21 @@ fn draw(ui: &Ui, bounds: Rect, history: &History, reaction: f32) {
         bounds.max,
     );
     let painter = ui.painter().with_clip_rect(bounds);
-    let edge = Stroke::new(1.0, theme::LINE);
+    let edge = Stroke::new(1.0, theme::role("GraphBorder"));
+    let well = theme::role("BgSunken");
     for rect in [plot, meter] {
-        painter.rect(rect, 4.0, theme::WELL, edge, StrokeKind::Inside);
+        painter.rect(rect, 4.0, well, edge, StrokeKind::Inside);
     }
     let center = plot.center().y;
     let mid = plot.height() * 0.42;
-    painter.hline(plot.x_range(), center, Stroke::new(1.0, theme::GRID));
+    painter.hline(
+        plot.x_range(),
+        center,
+        Stroke::new(1.0, theme::role("VizGrid")),
+    );
+    // FluxReactScope.cs:79,91-92,110
+    let tick = Stroke::new(1.0, theme::role("TextDisabled"));
+    let ink = theme::role("VizInk");
     let mut envelope = Vec::with_capacity(history.points.len());
     let mut tilt = Vec::with_capacity(history.points.len());
     let mut previous = 0.0;
@@ -155,15 +163,18 @@ fn draw(ui: &Ui, bounds: Rect, history: &History, reaction: f32) {
     for (i, (_, sample)) in history.points.iter().enumerate() {
         let x = plot.left() + plot.width() * (first + i) as f32 / SAMPLES as f32;
         if sample.transient > 0.35 && previous <= 0.35 {
-            painter.vline(x, plot.y_range(), Stroke::new(1.0, theme::SUBTLE));
+            painter.vline(x, plot.y_range(), tick);
         }
         previous = sample.transient;
         envelope.push(egui::pos2(x, center - sample.envelope * mid));
         tilt.push(egui::pos2(x, center + sample.tilt * mid));
     }
     if envelope.len() > 1 {
-        painter.add(Shape::line(envelope, Stroke::new(1.5, theme::TRACKS[0])));
-        painter.add(Shape::line(tilt, Stroke::new(1.0, theme::MUTED)));
+        painter.add(Shape::line(envelope, Stroke::new(1.5, ink)));
+        painter.add(Shape::line(
+            tilt,
+            Stroke::new(1.0, theme::role("TextTertiary")),
+        ));
     }
     if reaction > 0.005 {
         let fill = meter.shrink(1.0);
@@ -173,7 +184,7 @@ fn draw(ui: &Ui, bounds: Rect, history: &History, reaction: f32) {
                 fill.max,
             ),
             2.0,
-            theme::TRACKS[0],
+            ink,
         );
     }
 }

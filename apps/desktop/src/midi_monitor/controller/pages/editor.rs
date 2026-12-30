@@ -15,13 +15,15 @@ const MAX_PAGES: usize = 1024;
 pub(in crate::midi_monitor::controller) struct Request {
     name: String,
     knobs: Arc<[DeviceKnob]>,
+    type_key: Option<String>,
 }
 
 impl Request {
-    pub fn new(name: String, knobs: Vec<DeviceKnob>) -> Self {
+    pub fn new(name: String, knobs: Vec<DeviceKnob>, type_key: Option<String>) -> Self {
         Self {
             name,
             knobs: knobs.into(),
+            type_key,
         }
     }
 }
@@ -32,14 +34,18 @@ pub(crate) fn menu(
     label: &str,
     name: impl FnOnce() -> String,
     knobs: Vec<DeviceKnob>,
+    type_key: Option<String>,
 ) {
     if !ui
-        .add_enabled(!knobs.is_empty(), egui::Button::new(label))
+        .add_enabled(
+            !knobs.is_empty() || type_key.is_some(),
+            egui::Button::new(label),
+        )
         .clicked()
     {
         return;
     }
-    let request = Request::new(name(), knobs);
+    let request = Request::new(name(), knobs, type_key);
     ui.data_mut(|data| data.insert_temp(egui::Id::new(REQUEST), Some(request)));
     ui.ctx()
         .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
@@ -92,14 +98,23 @@ pub(in crate::midi_monitor::controller) struct Editor {
 
 impl Editor {
     pub fn open(request: &Request, session: &ProjectSession, layout: &Layout) -> Option<Self> {
-        let key = Focus::of(session, &request.knobs)?.key;
+        let key = Focus::of(session, &request.knobs)
+            .map(|focus| focus.key)
+            .or_else(|| request.type_key.clone())?;
         let params: Vec<_> = request
             .knobs
             .iter()
             .filter_map(DeviceKnob::parameter)
             .map(|(index, name)| (index, name.to_owned()))
             .collect();
-        let pages = layout.pages(&key, &params);
+        let mut pages = layout.pages(&key, &params);
+        // DevicePageEditor.cs:48: start with one empty page when the plug-in is not yet loaded.
+        if pages.is_empty() {
+            pages.push(Page {
+                name: None,
+                params: Vec::new(),
+            });
+        }
         Some(Self {
             generation: session.stamp().generation,
             device: request.name.clone(),
@@ -272,7 +287,7 @@ impl Controller {
             if self.pages.blocked {
                 let blocked =
                     "The pages in this project could not be read, so they cannot be changed.";
-                ui.label(secondary(language.text(blocked)).color(WARNING));
+                ui.label(secondary(language.text(blocked)).color(crate::theme::role("Warning")));
             }
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| editor.list(ui, language));

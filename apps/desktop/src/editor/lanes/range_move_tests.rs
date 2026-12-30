@@ -17,7 +17,7 @@ use ndms_realtime::{AudioEndpoint, Control, GraphStamp, connect};
 use ndms_session::{Command, ProjectSession};
 use serde_json::{Value, json};
 
-use super::{AMBER_WELL, WELL, array, lane_value, point};
+use super::{WELL, array, lane_value, point};
 use crate::arrangement::Selection;
 use crate::editor::{Editor, Page};
 use crate::playback::piano_preview::{PianoPreview, Request};
@@ -124,7 +124,7 @@ impl Harness {
         let (output, commands) = self.pointer(end, false, Modifiers::SHIFT);
         assert!(commands.is_empty());
         assert!(output.shapes.iter().any(|shape| {
-            matches!(&shape.shape, Shape::Rect(mark) if mark.fill == crate::theme::color(AMBER_WELL)
+            matches!(&shape.shape, Shape::Rect(mark) if mark.fill == band(0x30)
                 && (mark.rect.left() - start.x).abs() < 0.1
                 && (mark.rect.right() - end.x).abs() < 0.1)
         }));
@@ -221,6 +221,11 @@ fn lane_events(timeline: &MidiTimeline, frames: u32, call: usize) -> Vec<(u32, M
         }
     }
     wire
+}
+
+// ArrangementView.AutoRangeMove.cs:30-31
+fn band(alpha: u8) -> eframe::egui::Color32 {
+    crate::theme::ink(0x4CC2B0).gamma_multiply_u8(alpha)
 }
 
 fn plot(output: &FullOutput) -> Rect {
@@ -365,7 +370,7 @@ fn selected_volume_moves_vertically_with_fine_preview_escape_and_one_undo() {
     );
     assert!(commands.is_empty());
     assert!(!output.shapes.iter().any(|shape| {
-        matches!(&shape.shape, Shape::Rect(mark) if mark.fill == crate::theme::color(AMBER_WELL)
+        matches!(&shape.shape, Shape::Rect(mark) if [band(0x30), band(0x45)].contains(&mark.fill)
             && mark.rect.height() > 100.0)
     }));
 }

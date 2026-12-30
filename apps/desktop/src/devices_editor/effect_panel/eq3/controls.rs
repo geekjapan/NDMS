@@ -11,7 +11,6 @@ use crate::devices_editor::parameters::{
     cv_control,
     graph_entry::{self, Edit, Field},
 };
-use crate::theme::{INK, WELL};
 use egui::{Rect, Sense};
 
 const BANDS: [&str; 3] = ["Low", "Mid", "High"];
@@ -196,11 +195,18 @@ fn gain(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, offset: f64, knob: boo
         db = edit_gain(ui, panel, index, offset, g);
     }
     let p = ui.painter();
-    let ink = if killed { MUTED } else { AMBER };
+    // Eq3Views.cs:179, Knob.cs:289
+    let ink = if killed {
+        role("TextDisabled")
+    } else if knob {
+        role("TextPrimary")
+    } else {
+        role("Accent")
+    };
     let pos = ((db + offset) / span) as f32;
     if knob {
         let c = rect.center_top() + egui::vec2(0., 19.);
-        p.circle(c, 15., WELL, Stroke::new(1., LINE));
+        p.circle(c, 15., role("KnobCap"), Stroke::new(1., role("Seam")));
         let tip = egui::Vec2::angled(std::f32::consts::PI * (0.75 + 1.5 * pos));
         p.line_segment([c + tip * 5., c + tip * 14.], Stroke::new(2., ink));
     } else {
@@ -210,17 +216,27 @@ fn gain(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, offset: f64, knob: boo
         );
         let y = |t| egui::lerp(rail.bottom()..=rail.top(), t);
         let zero = y((offset / span) as f32);
-        p.rect_filled(rail, 3., WELL);
+        p.rect_filled(rail, 3., role("Groove"));
         if !killed {
+            // Eq3Views.cs:162-177
+            let soft = role("AccentSoft");
+            let lift = if response.is_pointer_button_down_on() {
+                0.45
+            } else if response.hovered() {
+                0.2
+            } else {
+                0.
+            };
             p.rect_filled(
                 Rect::from_two_pos(
                     egui::pos2(rail.left(), zero),
                     egui::pos2(rail.right(), y(pos)),
                 ),
                 2.,
-                AMBER.gamma_multiply(0.28),
+                crate::theme::mix(soft, role("Accent"), lift),
             );
         }
+        let tick = role("BorderStrong");
         for (db, y) in [
             (span - offset, rail.top() + 5.),
             (0., zero),
@@ -231,9 +247,9 @@ fn gain(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, offset: f64, knob: boo
                 Align2::RIGHT_CENTER,
                 format!("{db:.0}"),
                 numeric(9.),
-                MUTED,
+                role("TextTertiary"),
             );
-            p.hline(rail.right()..=rail.right() + 5., y, Stroke::new(1., MUTED));
+            p.hline(rail.right()..=rail.right() + 5., y, Stroke::new(1., tick));
         }
         p.hline(rail.x_range(), y(pos), Stroke::new(3., ink));
     }
@@ -249,7 +265,15 @@ fn gain(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, offset: f64, knob: boo
         Align2::CENTER_BOTTOM,
         text,
         numeric(if knob { 11. } else { 9. }),
-        if killed { MUTED } else { INK },
+        if killed && knob {
+            role("TextDisabled")
+        } else if killed {
+            role("TextTertiary")
+        } else if knob || db.abs() > 0.05 {
+            role("TextPrimary")
+        } else {
+            role("TextSecondary") // Eq3DeviceBody.cs:160
+        },
     );
     response.widget_info(|| egui::WidgetInfo::slider(response.enabled(), db, format!("{name} dB")));
     let lanes = [Controls::new(panel).lane(panel, index)];

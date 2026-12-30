@@ -146,12 +146,7 @@ pub(super) fn route(
     if target["type"] != 1 {
         return Err(LiveMidiSubmitError::Stale);
     }
-    if !matches!(kind, MidiEventKind::NoteOff { .. })
-        && ndms_session::MidiInputRouting::from_track(target).channels_for(None) & (1 << channel)
-            == 0
-    {
-        return Ok(());
-    }
+    // RenderMidiAndSynth.cpp:450: track-targeted events bypass the track's MIDI input filter.
     let key = match kind {
         MidiEventKind::NoteOn { pitch, .. } => Some((event.connection, track, pitch)),
         _ => None,

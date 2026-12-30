@@ -10,37 +10,38 @@ use crate::{
 /// Longest call Nota renders in one piece (`kMaxBlock` in RenderBlockLoop.cpp).
 pub const MAX_SEGMENT_FRAMES: u64 = 16_384;
 
-/// The last value of each controller on each track's outgoing MIDI.
-///
-/// Nota reads a controller lane once per render segment, at its start, and sends the value only
-/// when the controller does not already have it (RenderMidiAndSynth.cpp:714-745).
-pub struct LaneOutput {
-    sent: Vec<[Option<f32>; CONTROLLERS]>,
+/// The last value of each controller on one track's outgoing MIDI.
+#[derive(Clone)]
+pub struct TrackLanes {
+    sent: [Option<f32>; CONTROLLERS],
 }
 
-impl LaneOutput {
-    pub fn new(tracks: usize) -> Self {
+impl Default for TrackLanes {
+    fn default() -> Self {
         Self {
-            sent: vec![[None; CONTROLLERS]; tracks],
+            sent: [None; CONTROLLERS],
         }
     }
+}
 
+impl TrackLanes {
     /// Send every lane again, as after a seek or a stop.
     pub fn forget(&mut self) {
-        self.sent.fill([None; CONTROLLERS]);
+        self.sent.fill(None);
     }
 
-    /// Forget controllers whose lanes are no longer on their tracks.
-    pub fn drop_removed(&mut self, timeline: &MidiTimeline) {
-        for (sent, track) in self.sent.iter_mut().zip(&timeline.tracks) {
-            for (number, slot) in sent.iter_mut().enumerate() {
-                if !track
-                    .controllers
-                    .iter()
-                    .any(|lane| usize::from(lane.number) == number)
-                {
-                    *slot = None;
-                }
+    /// Forget controllers whose lanes are no longer on `track`.
+    pub fn drop_removed(&mut self, timeline: &MidiTimeline, track: usize) {
+        let Some(track) = timeline.tracks.get(track) else {
+            return;
+        };
+        for (number, slot) in self.sent.iter_mut().enumerate() {
+            if !track
+                .controllers
+                .iter()
+                .any(|lane| usize::from(lane.number) == number)
+            {
+                *slot = None;
             }
         }
     }
@@ -58,7 +59,7 @@ impl LaneOutput {
         let mut at = None;
         for lane in &source.controllers {
             let value = lane.lane_value(beat);
-            let sent = &mut self.sent[track][usize::from(lane.number)];
+            let sent = &mut self.sent[usize::from(lane.number)];
             if *sent == Some(value) {
                 continue;
             }
@@ -99,13 +100,60 @@ impl LaneOutput {
                             && (own.role, own.channel) == (event.role, event.channel)
                     };
                     if source.controllers.iter().any(|lane| same_channel(&lane)) {
-                        self.sent[track][usize::from(controller)] = Some(value);
+                        self.sent[usize::from(controller)] = Some(value);
                     }
                 }
-                MidiEventKind::AllNotesOff => self.sent[track] = [None; CONTROLLERS],
+                MidiEventKind::AllNotesOff => self.sent = [None; CONTROLLERS],
                 _ => {}
             }
         }
+    }
+}
+
+/// The last value of each controller on each track's outgoing MIDI.
+///
+/// Nota reads a controller lane once per render segment, at its start, and sends the value only
+/// when the controller does not already have it (RenderMidiAndSynth.cpp:714-745).
+pub struct LaneOutput {
+    tracks: Vec<TrackLanes>,
+}
+
+impl LaneOutput {
+    pub fn new(tracks: usize) -> Self {
+        Self {
+            tracks: vec![TrackLanes::default(); tracks],
+        }
+    }
+
+    /// Send every lane again, as after a seek or a stop.
+    pub fn forget(&mut self) {
+        for track in &mut self.tracks {
+            track.forget();
+        }
+    }
+
+    /// Forget controllers whose lanes are no longer on their tracks.
+    pub fn drop_removed(&mut self, timeline: &MidiTimeline) {
+        for (index, track) in self.tracks.iter_mut().enumerate() {
+            track.drop_removed(timeline, index);
+        }
+    }
+
+    /// Put the lanes of a segment that starts at `beat` into its events, which are in time order.
+    /// They follow the notes and the clip's own events there. Returns false if `events` is full.
+    pub fn send(
+        &mut self,
+        timeline: &MidiTimeline,
+        track: usize,
+        at: (u32, f64),
+        events: &mut Vec<MidiEvent>,
+    ) -> bool {
+        self.tracks[track].send(timeline, track, at, events)
+    }
+
+    /// Follow what else reached the wire, such as a wheel moved by hand over its lane.
+    pub fn observe(&mut self, timeline: &MidiTimeline, track: usize, events: &[MidiEvent]) {
+        self.tracks[track].observe(timeline, track, events);
     }
 }
 

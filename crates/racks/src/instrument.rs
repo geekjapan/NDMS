@@ -3,13 +3,12 @@
 // Instrument and Drum Rack routing follows Nota ea4778c2d0b1048340542d955fdaec28642636e7.
 
 use ndms_effects::{Frame, PrepareSpec, ProcessContext, Sidechain};
-use ndms_instruments::Instrument;
+use ndms_instruments::{Helpers, Instrument};
 use ndms_media::Audio;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, MidiTimeline};
 use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiCall, MidiChain};
 use ndms_project::{ProjectDocument, RackGrainAddress};
 use ndms_transport::{MeterMarker, TempoMap};
-use rayon_core::ThreadPool;
 use serde_json::json;
 
 use crate::audio::{AudioChild, Compensation, SkippedMacro};
@@ -21,7 +20,7 @@ use crate::{
     RackKind, RackReadback, RackState,
 };
 
-mod offline;
+mod fan_out;
 mod preview;
 
 const MAX_BLOCK: usize = 16_384;
@@ -174,6 +173,21 @@ fn pad_fall(decay: f32, sample_rate: f64) -> f32 {
 }
 
 impl Branch {
+    /// Whether a plug-in plays in this branch, or will once it has loaded.
+    fn hosts_plugins(&self) -> bool {
+        let source = match &self.source {
+            Some(Source::Hosted(_)) => true,
+            Some(Source::Drum(rack)) => rack.branches.iter().any(Self::hosts_plugins),
+            Some(Source::Instrument(_)) => false,
+            None => self.loading.is_some(),
+        };
+        source
+            || self
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, AudioChild::Hosted(_)))
+    }
+
     fn is_builtin(&self) -> bool {
         let native = match &self.source {
             Some(Source::Hosted(_)) => false,
@@ -205,7 +219,7 @@ pub struct InstrumentRack {
     /// Start and samples per beat of the host's call, for clip note lengths.
     midi_call: Option<(u64, f64)>,
     scratch: Vec<Frame>,
-    offline: Vec<offline::BranchBuffers>,
+    fan_out: fan_out::FanOut,
     pad_groups: [u128; 128],
     loading_pad_groups: [u128; 128],
     volume: Level,
@@ -466,8 +480,24 @@ impl InstrumentRack {
         })
     }
 
+    pub fn hosts_plugins(&self) -> bool {
+        self.branches.iter().any(Branch::hosts_plugins)
+    }
+
     pub fn is_builtin(&self) -> bool {
         self.branches.iter().all(Branch::is_builtin)
+    }
+
+    /// Whether an editor action waits for the next render of any child.
+    pub fn has_pending_action(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            let source = match &branch.source {
+                Some(Source::Instrument(instrument)) => instrument.awaits_action(),
+                Some(Source::Drum(rack)) => rack.has_pending_action(),
+                Some(Source::Hosted(_)) | None => false,
+            };
+            source || branch.effects.iter().any(AudioChild::has_pending_action)
+        })
     }
 
     /// Resolve pending insert changes before dispatching offline branch rendering.
@@ -878,7 +908,7 @@ impl InstrumentRack {
             branches,
             midi_call: None,
             scratch: vec![[0.0; 2]; max_block],
-            offline: Vec::new(),
+            fan_out: fan_out::FanOut::default(),
             pad_groups,
             loading_pad_groups,
             volume: Level::new(state.volume.clamp(0.0, 4.0)),
@@ -1349,7 +1379,7 @@ impl InstrumentRack {
         self.process_routed_offline(output, events, context, sidechain, admit, None);
     }
 
-    /// Renders independent native chains on a caller-owned offline pool.
+    /// Renders independent native chains with threads that the caller can spare.
     /// Admission and insert-key callbacks run in chain order before parallel DSP.
     pub fn process_routed_offline<'a>(
         &mut self,
@@ -1358,9 +1388,16 @@ impl InstrumentRack {
         context: ProcessContext<'a>,
         sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
         admit: impl Fn(usize, &MidiEvent) -> bool,
-        pool: Option<&ThreadPool>,
+        helpers: Option<&dyn Helpers>,
     ) {
-        self.process_routed_with_timeline(output, (events, None), context, sidechain, admit, pool);
+        self.process_routed_with_timeline(
+            output,
+            (events, None),
+            context,
+            sidechain,
+            admit,
+            helpers,
+        );
     }
 
     /// Supply the clip timeline only while note IDs still carry their original durations.
@@ -1371,13 +1408,20 @@ impl InstrumentRack {
         context: ProcessContext<'a>,
         sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
         admit: impl Fn(usize, &MidiEvent) -> bool,
-        pool: Option<&ThreadPool>,
+        helpers: Option<&dyn Helpers>,
     ) {
         let sources = NoteTimelines {
             expression: timeline,
             lengths: timeline,
         };
-        self.process_with_routes(output, (events, sources), context, sidechain, admit, pool);
+        self.process_with_routes(
+            output,
+            (events, sources),
+            context,
+            sidechain,
+            admit,
+            helpers,
+        );
     }
 
     pub fn process_with_routes<'a>(
@@ -1387,7 +1431,7 @@ impl InstrumentRack {
         context: ProcessContext<'a>,
         mut sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
         admit: impl Fn(usize, &MidiEvent) -> bool,
-        pool: Option<&ThreadPool>,
+        helpers: Option<&dyn Helpers>,
     ) {
         let cap = self.scratch.len();
         if output.len() <= cap {
@@ -1397,7 +1441,7 @@ impl InstrumentRack {
                 context,
                 &mut sidechain,
                 &admit,
-                pool,
+                helpers,
             );
             return;
         }
@@ -1443,7 +1487,7 @@ impl InstrumentRack {
                     })
                 },
                 &admit,
-                pool,
+                helpers,
             );
             staged.clear();
             self.timed_events = staged;
@@ -1460,9 +1504,10 @@ impl InstrumentRack {
         context: ProcessContext<'a>,
         sidechain: &mut SidechainResolver<'a, '_>,
         admit: &dyn Fn(usize, &MidiEvent) -> bool,
-        pool: Option<&ThreadPool>,
+        helpers: Option<&dyn Helpers>,
     ) {
         output.fill([0.0; 2]);
+        let fan_out = helpers.filter(|&helpers| self.can_fan_out(helpers, output.len()));
         self.part_frames = output.len();
         if output.is_empty() {
             return;
@@ -1511,28 +1556,17 @@ impl InstrumentRack {
             ramp_frames,
             readback: self.readback.as_ref(),
         };
-        if let Some(pool) = pool.filter(|pool| {
-            output.len() >= 128
-                && pool.current_num_threads() > 1
-                && self.branches.len() > 1
-                && self.branches.iter().all(|branch| {
-                    matches!(branch.source, Some(Source::Instrument(_))) && branch.is_builtin()
-                })
-        }) {
-            let keys = offline::stage(
-                &mut self.branches,
-                &mut self.offline,
+        if let Some(helpers) = fan_out {
+            let volume = self.volume.get();
+            fan_out::render(
+                (&mut self.branches, &mut self.fan_out),
                 (&mut self.routed, &mut self.played),
                 &routing,
                 dsp,
                 sidechain,
-                output.len(),
+                (helpers, output.len()),
+                |branch, frames| branch.mix(frames, output, volume),
             );
-            pool.install(|| offline::render(&mut self.branches, &mut self.offline, 0, dsp, &keys));
-            // Preserve the serial accumulation order and floating-point rounding.
-            for (branch, buffers) in self.branches.iter().zip(&self.offline) {
-                branch.mix(&buffers.frames, output, self.volume.get());
-            }
             return;
         }
         let scratch = &mut self.scratch[..output.len()];
@@ -1563,7 +1597,7 @@ impl InstrumentRack {
                     loading.clear();
                 }
             }
-            branch.render(index, scratch, events, dsp, sidechain);
+            branch.render(index, scratch, events, dsp, sidechain, helpers);
             branch.mix(scratch, output, self.volume.get());
         }
     }
@@ -1704,12 +1738,13 @@ impl Branch {
         events: &[MidiEvent],
         dsp: BlockDsp<'a, '_>,
         sidechain: &mut SidechainResolver<'a, '_>,
+        helpers: Option<&dyn Helpers>,
     ) {
         let context = dsp.context;
         match &mut self.source {
             Some(Source::Instrument(leaf)) => {
                 leaf.set_transport(context.beat, dsp.samples_per_beat, context.playing);
-                leaf.process(scratch, events);
+                leaf.process_with_helpers(scratch, events, None, helpers);
                 if let Some(readback) = dsp.readback {
                     readback.update_voices(index, leaf, self.sampler, events);
                 }
@@ -1731,7 +1766,7 @@ impl Branch {
                         _ => None,
                     },
                     |_, _| true,
-                    None,
+                    helpers,
                 );
             }
             Some(Source::Hosted(host)) => {

@@ -602,7 +602,14 @@ fn custom_song_learn_validates_the_program_again_after_reopen() {
             }],
         )
         .unwrap();
-    assert!(poll(&mut c, session, &[[0xb1, 36, 127]]).is_empty());
+    // Nota CustomDeviceBody.cs:46 binds MIDI Learn to the parameter slot, so editing the
+    // script keeps the slot mapped (dispatch still requires approval).
+    let edited = poll(&mut c, session, &[[0xb1, 36, 127]]);
+    assert_eq!(edited.len(), 1);
+    let before_edited = session.stamp();
+    app.dispatch(crate::Action::ControllerCommands(edited), &ctx);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    assert_eq!(session.stamp(), before_edited);
     session.undo(session.stamp()).unwrap();
     assert_eq!(poll(&mut c, session, &[[0xb1, 36, 127]]).len(), 1);
 }
@@ -1442,6 +1449,81 @@ fn f1037_rack_macros_learn_for_the_app_or_the_song_on_every_kind_of_rack() {
             session.undo(session.stamp()).unwrap();
             assert_eq!(level(&session), (0.25, "Tone".into()));
         }
+    }
+}
+
+#[test]
+fn f1037_removing_macro_row_resolved_by_param_id_deletes_that_macro_only() {
+    use ndms_session::{DeviceKind, SongMidiTarget};
+    for (row, expected_param) in [
+        (
+            json!({
+                "Kind": 1,
+                "TrackIndex": 0,
+                "DeviceIndex": 0,
+                "ParamIndex": 0,
+                "ParamId": "macro3",
+                "NdmsBuiltin": 5,
+                "SourceKind": 0,
+                "Channel": 0,
+                "Number": 24,
+                "RangeMin": 0.0,
+                "RangeMax": 1.0,
+                "Invert": false,
+                "DisplayName": "Macro 3"
+            }),
+            2usize,
+        ),
+        (
+            json!({
+                "Kind": 0,
+                "TrackIndex": 0,
+                "DeviceIndex": 0,
+                "ParamIndex": 1,
+                "NdmsBuiltin": 5,
+                "SourceKind": 0,
+                "Channel": 0,
+                "Number": 25,
+                "RangeMin": 0.0,
+                "RangeMax": 1.0,
+                "Invert": false,
+                "DisplayName": "Macro 2"
+            }),
+            1usize,
+        ),
+    ] {
+        let mut document = ndms_project::ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39, "tracks":[{"type":1,"name":"Track 1"}]}))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(0).unwrap();
+        session
+            .apply_manual(
+                session.stamp(),
+                &[Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 5,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+        document = session.document().clone();
+        document.edit_midi_map().unwrap().push(row);
+        let mut session = ProjectSession::new(document);
+        let mut c = controller();
+        let edits = frame(&mut c, &session, &context(), Some("Remove from song"));
+        assert!(matches!(
+            edits.as_slice(),
+            [Command::SetSongMidiMapping {
+                target: SongMidiTarget::Device { parameter, .. },
+                mapping: None,
+                ..
+            }] if *parameter == expected_param
+        ));
+        session.apply_manual(session.stamp(), &edits).unwrap();
+        assert_eq!(session.song_midi_mappings().count(), 0);
+        assert!(session.document().midi_map_rows().is_empty());
     }
 }
 

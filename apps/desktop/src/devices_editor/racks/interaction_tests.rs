@@ -1176,7 +1176,8 @@ fn drum_waveform_playhead_uses_only_the_current_rack_observer() {
                     points: [start, end],
                     stroke,
                 } => {
-                    stroke.color == theme::AMBER
+                    // PadWave.cs:20
+                    stroke.color == theme::role("AccentBright")
                         && start.x == end.x
                         && (end.y - start.y - 42.0).abs() < 0.01
                 }

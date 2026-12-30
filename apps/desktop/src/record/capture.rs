@@ -47,7 +47,7 @@ mod midi;
 mod routed;
 mod slot_tempo;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub(super) use midi::host_time;
+pub(crate) use midi::host_time;
 #[cfg(all(
     test,
     any(target_os = "macos", target_os = "windows", target_os = "linux")
@@ -900,10 +900,16 @@ impl Capture {
                     }
                     let channels = input.channels_for(None);
                     if channels != 0 {
-                        virtual_masks.push((index, channels));
-                        if settings.gamepad && channels & 1 != 0 {
+                        // MidiInputFilter.h:33: All-Inputs accepts non-hardware inputs regardless
+                        // of channel mask.
+                        virtual_masks.push((index, u16::MAX));
+                        if settings.gamepad {
                             pad_masks.push((index, 1));
                         }
+                    } else if physical {
+                        // RenderLiveMidi.cpp:722-727: Remote still records on port-filtered tracks
+                        // while keyboard (mask 0) does not.
+                        virtual_masks.push((index, 0));
                     }
                     let listens = crate::playback::routed_midi::listens(tracks, index);
                     if listens && let Some(id) = session.track_id(index) {
@@ -2460,13 +2466,20 @@ impl Capture {
         self.count_in.is_some()
     }
 
-    /// When the callback rendered the first block of this take or of its count-in.
     #[cfg(test)]
     pub(super) fn test_take_host_time(&self) -> Option<u64> {
-        match &self.rolling {
-            Some(rolling) => rolling.timing.plan.clock.host_time(),
-            None => self.count_in.as_ref()?.clock.host_time(),
-        }
+        self.count_in.as_ref()?.clock.host_time()
+    }
+
+    /// Whether the callback has rendered the first block of this take or of its count-in.
+    #[cfg(test)]
+    fn test_take_has_begun(&self) -> bool {
+        let clock = match (&self.rolling, &self.count_in) {
+            (Some(rolling), _) => &rolling.timing.plan.clock,
+            (None, Some(count_in)) => &count_in.clock,
+            (None, None) => return false,
+        };
+        clock.host_time().is_some()
     }
 
     pub(super) fn count_in_waiting(&self) -> bool {

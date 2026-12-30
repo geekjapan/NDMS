@@ -3,7 +3,6 @@
 // controls follow MidiLearnOverlay.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use crate::settings::{Translation, loc};
 use std::{collections::BTreeMap, sync::Arc};
 
 use eframe::egui::{self, Context, Id, Response, Sense, Stroke, StrokeKind, Ui};
@@ -12,6 +11,7 @@ use ndms_session::{DeviceId, DeviceKind, Stamp, TrackId};
 use serde_json::Value;
 
 use super::{cue_learn::Transport, profiles::Target};
+use crate::settings::loc;
 use crate::theme::{AMBER, GREEN, RadiusStep, color, radius, role_color};
 
 const LEARN: &str = "midi-card-learn";
@@ -213,36 +213,4 @@ pub(crate) fn header(
         ui.ctx().request_repaint();
     }
     true
-}
-
-/// The pick for one control of a card that has no parameter list, while MIDI Learn is armed.
-pub(crate) fn pick_control(
-    ui: &mut Ui,
-    label: &str,
-    (track, device, index): (TrackId, DeviceId, usize),
-) {
-    let Some(state) = state(ui).filter(|state| state.armed) else {
-        return;
-    };
-    let pending = state.pending == Some((device, index));
-    ui.horizontal_wrapped(|ui| {
-        let intent = if pending {
-            ui.small(loc("Move a control or press a button."));
-            ui.small_button(loc("Cancel"))
-                .clicked()
-                .then_some(Intent::Cancel)
-        } else {
-            let label = Translation::shared(ui.ctx()).format("Learn {0}", &[label]);
-            ui.add(egui::Button::new(label).fill(crate::theme::AMBER_WELL))
-                .clicked()
-                .then_some(Intent::Pick(track, device, index))
-        };
-        if let Some(source) = state.mapped.get(&(device, index)) {
-            ui.small(source);
-        }
-        if let Some(intent) = intent {
-            ui.data_mut(|data| data.insert_temp(Id::new(LEARN), (Arc::clone(&state), intent)));
-            ui.ctx().request_repaint();
-        }
-    });
 }

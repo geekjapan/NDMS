@@ -347,14 +347,15 @@ fn f1257_delay_reads_both_taps_and_switches_from_ping_to_stereo() {
     let (frame, _) = h.frame(vec![]);
     position(&frame, "Analog delay · BBD");
     position(&frame, "L 20 · R 20 ms");
+    // ConsortViews.cs:278
     let taps = |out: &egui::FullOutput| {
         out.shapes
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r)
                     if r.rect.width() == 3.
-                        && (r.fill == theme::color(theme::SOLO)
-                            || r.fill == theme::color(theme::MUTED)) =>
+                        && (r.fill == theme::role("VizInk")
+                            || r.fill == theme::role("TextTertiary")) =>
                 {
                     Some(r.rect.center().x)
                 }

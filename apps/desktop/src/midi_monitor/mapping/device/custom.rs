@@ -47,29 +47,53 @@ impl Path {
             stage: self.stage,
         };
         let controls = Review::controller_parameters(session, device)?;
-        if self.binding != controls.binding {
-            return None;
-        }
-        let control = controls
-            .parameters
-            .iter()
-            .find(|p| p.id == self.parameter)?;
-        Some(vec![Parameter {
-            id,
-            index: usize::from(control.slot),
-            name: control.name.clone(),
-            current: control.current,
-            min: 0.0,
-            max: 1.0,
-        }])
+        // Nota CustomDeviceBody.cs:46 binds MIDI Learn to the parameter slot so edits to the
+        // script keep working on the same slot.
+        Some(
+            controls
+                .parameters
+                .iter()
+                .map(|control| Parameter {
+                    id,
+                    index: usize::from(control.slot),
+                    name: control.name.clone(),
+                    current: control.current,
+                    min: 0.0,
+                    max: 1.0,
+                })
+                .collect(),
+        )
     }
 
-    pub(super) fn command(self, device: DeviceId, normalized: f64) -> Command {
-        Command::SetCustomDeviceParameter {
+    pub(super) fn command(
+        self,
+        session: &ProjectSession,
+        track: TrackId,
+        device: DeviceId,
+        slot: usize,
+        normalized: f64,
+    ) -> Option<Command> {
+        let target = Device {
+            track,
+            id: device,
+            stage: self.stage,
+        };
+        let controls = Review::controller_parameters(session, target)?;
+        let parameter_id = (self.binding == controls.binding)
+            .then(|| controls.parameters.iter().find(|p| p.id == self.parameter))
+            .flatten()
+            .or_else(|| {
+                controls
+                    .parameters
+                    .iter()
+                    .find(|p| usize::from(p.slot) == slot)
+            })?
+            .id;
+        Some(Command::SetCustomDeviceParameter {
             device,
-            parameter_id: self.parameter,
+            parameter_id,
             normalized: normalized as f32,
-        }
+        })
     }
 }
 

@@ -13,6 +13,9 @@ use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Pro
 use crate::{dynamics::WindowLoudness, observation::WaveWriter};
 
 mod sync;
+mod trace;
+use trace::decimate;
+pub use trace::lens_trace;
 
 const DEFAULTS: [f32; 43] = [
     0.0,
@@ -569,22 +572,8 @@ impl Trace {
         self.range = hi - lo;
         self.rms = (energy / window as f64).sqrt() as f32;
         self.period = detect_period(&self.raw, readback.rate);
-        for i in 0..TRACE {
-            let a = i * window / TRACE;
-            let b = ((i + 1) * window / TRACE).max(a + 1);
-            let strongest = |samples: &mut dyn Iterator<Item = f32>| {
-                samples.fold(0.0_f32, |best, sample| {
-                    if sample.abs() > best.abs() {
-                        sample
-                    } else {
-                        best
-                    }
-                })
-            };
-            self.trace[i] = strongest(&mut self.raw[a..b].iter().copied());
-            self.key[i] =
-                strongest(&mut (start + a..start + b).map(|index| pick(&self.source, 2, index)));
-        }
+        self.trace = lens_trace(&self.raw);
+        self.key = decimate(window, |index| pick(&self.source, 2, start + index));
     }
 }
 

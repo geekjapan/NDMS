@@ -81,7 +81,7 @@ pub(super) fn show(
                         };
                         let label = format!("Enable {label}");
                         let switch = ui
-                            .add_sized([18.0, height], state_button("⏻", enabled, GREEN))
+                            .add_sized([18.0, height], accent_key("⏻", enabled))
                             .on_hover_text(caption);
                         switch.widget_info(|| {
                             egui::WidgetInfo::selected(

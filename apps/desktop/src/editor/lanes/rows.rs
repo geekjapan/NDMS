@@ -1237,7 +1237,7 @@ impl ArrangementLanes {
                 [scale.beat(graph.left()), scale.beat(graph.right())],
                 Some(view.current),
                 CurveStyle::default(),
-                color(AMBER),
+                role("VizInk"),
             );
             response.context_menu(|ui| {
                 if let Some(index) = overridden {
@@ -1479,7 +1479,7 @@ fn level_names(ui: &Ui, plot: segment::Plot<'_>, name: impl Fn(u16) -> Option<St
                 Align2::RIGHT_CENTER,
                 name,
                 readable(9.),
-                color(SUBTLE),
+                role("TextTertiary"),
             );
         }
     }
@@ -1624,7 +1624,11 @@ impl Row {
             _ => self.edit.automation_range,
         };
         if let Some(span) = selection {
-            painter.rect_filled(band(span), 0., AMBER_WELL);
+            // ArrangementView.AutoRangeMove.cs:30-31
+            let lit = matches!(gesture, Interaction::Preview { .. })
+                || response.hover_pos().is_some_and(hot) && !ui.input(|i| i.modifiers.shift);
+            let wash = ink(0x4CC2B0).gamma_multiply_u8(if lit { 0x45 } else { 0x30 });
+            painter.rect_filled(band(span), 0., wash);
         }
         let mut view = std::borrow::Cow::Borrowed(points);
         let mut label = None;
@@ -1812,9 +1816,11 @@ impl Row {
         if lane.levels >= 2 {
             let gap = rect.height() / f32::from(lane.levels - 1);
             if gap >= 1. {
+                // ArrangementView.AutoEditor.cs:466,517
+                let level = role("TextTertiary").gamma_multiply_u8(0x33);
                 for index in 0..lane.levels {
                     let y = rect.bottom() - gap * f32::from(index);
-                    painter.hline(rect.x_range(), y, Stroke::new(1., color(GRID)));
+                    painter.hline(rect.x_range(), y, Stroke::new(1., level));
                 }
             }
         }
@@ -1828,7 +1834,7 @@ impl Row {
                 lane: Some(lane),
                 highlighted,
             },
-            color(AMBER),
+            role("VizInk"),
         );
         if lane.holds_between_points() && area.height() >= 25. {
             for (text, at, align) in [
@@ -1839,7 +1845,7 @@ impl Row {
                     Align2::RIGHT_BOTTOM,
                 ),
             ] {
-                painter.text(at, align, text, readable(9.), color(SUBTLE));
+                painter.text(at, align, text, readable(9.), role("TextTertiary"));
             }
         }
         if let Some((text, span)) = label.zip(selection) {

@@ -12,6 +12,7 @@ use crate::Desktop;
 
 /// More transport than any of these tests needs. Reaching it means that the state never came.
 const MAX_BLOCKS: usize = 1_000;
+/// The frames of one block.
 pub(crate) const BLOCK: u64 = 512;
 const CHANNELS: usize = 2;
 
@@ -39,7 +40,7 @@ impl SteppedClock {
         let output = app
             .playback
             .connect_stepped_test_device(session, id, channels);
-        Self::start(output, usize::from(channels))
+        Self::start(output, usize::from(channels).max(1))
     }
 
     fn start(output: ndms_io::StepClock, channels: usize) -> Self {
@@ -53,7 +54,7 @@ impl SteppedClock {
     }
 
     /// The interleaved samples that the last step sent to the device.
-    pub(crate) fn block(&self) -> &[f32] {
+    pub(crate) fn heard(&self) -> &[f32] {
         self.output.block()
     }
 
@@ -65,7 +66,7 @@ impl SteppedClock {
     }
 
     /// The left channel of every block since the clock was connected.
-    pub(crate) fn heard(&self) -> &[f32] {
+    pub(crate) fn heard_left(&self) -> &[f32] {
         &self.heard
     }
 

@@ -212,7 +212,7 @@ impl RackInspector {
                 }
             }
             Some((_, Err(error))) => {
-                ui.label(egui::RichText::new(error).color(theme::WARNING));
+                ui.label(egui::RichText::new(error).color(theme::role("Warning")));
             }
             None => {
                 self.pending_focus = surface
@@ -287,7 +287,7 @@ impl RackInspector {
                 open
             }
             Some((_, Err(error))) => {
-                ui.label(egui::RichText::new(error).color(theme::WARNING));
+                ui.label(egui::RichText::new(error).color(theme::role("Warning")));
                 None
             }
             None => {
@@ -620,7 +620,7 @@ impl RackDetails {
                             });
                         }
                         Err(error) => {
-                            ui.label(egui::RichText::new(error).color(theme::WARNING));
+                            ui.label(egui::RichText::new(error).color(theme::role("Warning")));
                         }
                     }
                     if let Some(nested) = &child.rack {

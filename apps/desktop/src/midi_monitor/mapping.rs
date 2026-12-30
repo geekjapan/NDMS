@@ -519,6 +519,13 @@ impl Binding {
         }
     }
 
+    pub fn gamepad_control(&self, session: Option<&ProjectSession>) -> Option<PadControl> {
+        match self.source()? {
+            Source::Gamepad(control) if self.in_project(session) => Some(control),
+            _ => None,
+        }
+    }
+
     /// The control on screen that this mapping moves.
     pub(super) fn control(&self, session: &ProjectSession) -> Option<OnScreen> {
         match &self.scope {
@@ -1327,7 +1334,7 @@ impl LearnTarget {
                 let param = target.parameter(session)?;
                 let value = param.value(value);
                 target
-                    .state_edit(value)
+                    .child_edit(session, value)
                     .unwrap_or(Command::SetDeviceParameter {
                         device: param.id,
                         index: param.index,
@@ -1365,7 +1372,8 @@ impl LearnTarget {
             profiles::Target::Macro { rack, index } => {
                 device::Target::for_macro(session, rack, index).map(Self::Device)
             }
-            // The card names the parameter of a plug-in itself.
+            // The card names the parameter of a plug-in itself. A device in a rack is picked in
+            // the list.
             profiles::Target::Send(..)
             | profiles::Target::RackGain(..)
             | profiles::Target::Hosted(_)
@@ -1478,7 +1486,7 @@ fn apply(
             };
             if change.write_continuous {
                 let next = parameter.value(value);
-                if let Some(command) = target.state_edit(next) {
+                if let Some(command) = target.child_edit(session, next) {
                     let entry = edits
                         .rack_parameters
                         .iter_mut()

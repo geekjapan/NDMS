@@ -2316,6 +2316,13 @@ impl Desktop {
             self.device_editor
                 .begin_transfer(&workspace.session, commands)
         });
+        let caught = match (&self.workspace, manual) {
+            (Some(workspace), true) => {
+                let stamp = stamp.unwrap_or_else(|| workspace.session.stamp());
+                self.caught_curves(ctx, stamp, commands)
+            }
+            _ => Vec::new(),
+        };
         self.edit(ctx, |session| {
             let previous = destination.map(|_| {
                 session
@@ -2324,7 +2331,7 @@ impl Desktop {
             });
             let stamp = stamp.unwrap_or_else(|| session.stamp());
             let result = if manual {
-                session.apply_manual(stamp, commands)
+                session.apply_manual_from(stamp, &caught, commands)
             } else {
                 session.apply(stamp, commands)
             };
@@ -7634,7 +7641,6 @@ mod tests {
     #[test]
     fn loopback_mcp_changes_the_displayed_session_and_stops_explicitly()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::io::{Read, Write};
         use std::net::TcpStream;
 
         let fixture = tempfile::tempdir()?;
@@ -7642,6 +7648,7 @@ mod tests {
         let ctx = Context::default();
         let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
         assert!(app.mcp.server.is_none());
+        app.mcp.port = 0;
         app.mcp.toolsets = "not-a-toolset".into();
         app.dispatch(Action::StartMcp, &ctx);
         assert!(app.mcp.server.is_none());
@@ -7651,30 +7658,14 @@ mod tests {
         let endpoint = app.mcp.server.as_ref().expect("opt-in server").local_addr();
         assert!(endpoint.ip().is_loopback());
         let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
-        let client = std::thread::spawn(move || {
-            let body = serde_json::json!({
-                "jsonrpc":"2.0","id":9,"method":"tools/call",
-                "params":{"name":"set_track_volume","arguments":{"trackId":track,"volume":0.25}},
-            });
-            let body = body.to_string();
-            let mut conn = TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)).unwrap();
-            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            write!(
-                conn,
-                "POST /mcp HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len(),
-            ).unwrap();
-            let mut response = String::new();
-            conn.read_to_string(&mut response).unwrap();
-            let (_, payload) = response.split_once("\r\n\r\n").unwrap();
-            serde_json::from_str::<serde_json::Value>(payload).unwrap()
-        });
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !client.is_finished() && Instant::now() < deadline {
-            app.tick_mcp(&ctx);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(client.join().unwrap()["result"]["isError"], false);
+        let reply = crate::mcp_host::test_call(
+            &mut app,
+            &ctx,
+            "set_track_volume",
+            serde_json::json!({"trackId": track, "volume": 0.25}),
+            |_| {},
+        );
+        assert_eq!(reply["result"]["isError"], false);
         assert_eq!(app.workspace.as_ref().unwrap().song.tracks[0].volume, 0.25);
         assert!(app.dirty());
         app.dispatch(Action::Undo, &ctx);
@@ -7809,38 +7800,13 @@ mod tests {
     #[test]
     fn loopback_mcp_transport_requires_opt_in_and_seeks_the_desktop_playhead()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::io::{Read, Write};
-        use std::net::{SocketAddr, TcpStream};
-
         let fixture = tempfile::tempdir()?;
         let source = project_at(fixture.path())?;
         let ctx = Context::default();
         let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+        app.mcp.port = 0;
         let call = |app: &mut Desktop, name: &'static str, arguments: serde_json::Value| {
-            let endpoint: SocketAddr = app.mcp.server.as_ref().unwrap().local_addr();
-            let client = std::thread::spawn(move || {
-                let body = serde_json::json!({
-                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
-                    "params": {"name": name, "arguments": arguments},
-                })
-                .to_string();
-                let mut connection =
-                    TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)).unwrap();
-                connection
-                    .set_read_timeout(Some(Duration::from_secs(4)))
-                    .unwrap();
-                write!(connection, "POST /mcp HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-                let mut response = String::new();
-                connection.read_to_string(&mut response).unwrap();
-                let (_, body) = response.split_once("\r\n\r\n").unwrap();
-                serde_json::from_str::<serde_json::Value>(body).unwrap()
-            });
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while !client.is_finished() && Instant::now() < deadline {
-                app.tick_mcp(&ctx);
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            client.join().unwrap()
+            crate::mcp_host::test_call(app, &ctx, name, arguments, |_| {})
         };
 
         app.dispatch(Action::StartMcp, &ctx);

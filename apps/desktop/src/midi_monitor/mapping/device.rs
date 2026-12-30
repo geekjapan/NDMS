@@ -64,7 +64,7 @@ impl ChildPath {
             Self::Custom(path) => path.read(session, track, id),
             Self::Rack(path) => path.read(session, id),
             Self::Gain(path) => path.read(session, id).map(|parameter| vec![parameter]),
-            Self::Macros => Some(Vec::from(rack::macros(id, &session.rack_state(id).ok()?))),
+            Self::Macros => Some(rack::macros(&session.rack_state(id).ok()?, id)),
             Self::Rhythm(path) => path.read(session, track, id),
         }
     }
@@ -93,6 +93,7 @@ impl Target {
         let custom = match self.child {
             _ if self.track == TrackId::MASTER => return None,
             Some(ChildPath::Custom(path)) => Some(path.stored()),
+            Some(ChildPath::Macros) => None,
             None if !self.is_hosted() => None,
             _ => return None,
         };
@@ -102,7 +103,12 @@ impl Target {
                 parameter: self.index,
                 custom,
             },
-            self.parameter(session)?.name,
+            match self.child {
+                Some(ChildPath::Macros) => {
+                    rack::macro_label(&session.rack_state(self.id).ok()?, self.index)
+                }
+                _ => self.parameter(session)?.name,
+            },
         ))
     }
 
@@ -132,6 +138,7 @@ impl Target {
                 // the reviewed controls. Dispatch still requires the local grant.
                 return custom::from_nota(session, target, parameter_id);
             }
+            (None, None) if is_rack(stage, code) => target.child = Some(ChildPath::Macros),
             (None, None) => {}
             (None, Some(_)) => return None,
         }
@@ -162,8 +169,7 @@ impl Target {
     }
 
     fn on_card(self) -> bool {
-        (matches!(self.stage, DeviceKind::Midi | DeviceKind::Instrument)
-            || is_rack(self.stage, self.kind))
+        matches!(self.stage, DeviceKind::Midi | DeviceKind::Instrument)
             && self.child.is_none()
             && !self.is_hosted()
     }
@@ -181,21 +187,13 @@ impl Target {
 
     /// A macro knob of a rack outside any rack. MacroPanel.cs 168.
     pub fn for_macro(session: &ProjectSession, rack: DeviceId, index: usize) -> Option<Self> {
-        let target = Self::from_song(session, rack, index, None, None)?;
-        if !is_rack(target.stage, target.kind) {
-            return None;
-        }
-        target.parameter(session)?;
-        Some(target)
+        Self::for_control(session, rack, index)
+            .filter(|target| target.child == Some(ChildPath::Macros))
     }
 
     pub fn control(self, session: &ProjectSession) -> Option<Control> {
         match self.child {
             None if self.is_hosted() => self.hosted(session).map(Control::Hosted),
-            None if is_rack(self.stage, self.kind) => Some(Control::Macro {
-                rack: self.id,
-                index: self.index,
-            }),
             None => Some(Control::Device {
                 id: self.id,
                 index: self.index,
@@ -265,20 +263,15 @@ impl Target {
             .filter(|(_, node)| kind(self.stage, node) == Some(self.kind))
     }
 
-    /// The edit of a control that is not a parameter of the device's own row.
-    pub(super) fn state_edit(self, value: f64) -> Option<ndms_session::Command> {
-        let Some(child) = self.child else {
-            return is_rack(self.stage, self.kind).then(|| ndms_session::Command::EditRack {
-                rack: self.id,
-                edit: ndms_session::RackEdit::SetMacro {
-                    index: self.index,
-                    value: Some(value),
-                    name: None,
-                },
-            });
-        };
-        Some(match child {
-            ChildPath::Custom(path) => path.command(self.id, value),
+    pub(super) fn child_edit(
+        self,
+        session: &ProjectSession,
+        value: f64,
+    ) -> Option<ndms_session::Command> {
+        Some(match self.child? {
+            ChildPath::Custom(path) => {
+                path.command(session, self.track, self.id, self.index, value)?
+            }
             ChildPath::Rack(path) => path.command(self.id, self.index, value),
             ChildPath::Gain(path) => path.command(self.id, value),
             ChildPath::Macros => ndms_session::Command::EditRack {
@@ -342,22 +335,14 @@ fn track_parameters(
     stage: DeviceKind,
     node: &Value,
 ) -> impl Iterator<Item = Parameter> {
-    let macros = kind(stage, node)
-        .filter(|kind| is_rack(stage, *kind))
-        .and_then(|_| session.rack_state(id).ok())
-        .map(|state| rack::macros(id, &state));
-    learnable_parameters(session.document(), stage, node)
-        .map(Parameter::from_card(id))
-        .chain(macros.into_iter().flatten())
+    learnable_parameters(session.document(), stage, node).map(Parameter::from_card(id))
 }
 
 /// A rack's own controls are its macros.
-fn is_rack(stage: DeviceKind, kind: Kind) -> bool {
+fn is_rack(stage: DeviceKind, kind: i32) -> bool {
     matches!(
         (stage, kind),
-        (DeviceKind::Audio, Kind::Builtin(5))
-            | (DeviceKind::Midi, Kind::Builtin(6))
-            | (DeviceKind::Instrument, Kind::Builtin(3 | 4))
+        (DeviceKind::Audio, 5) | (DeviceKind::Midi, 6) | (DeviceKind::Instrument, 3 | 4)
     )
 }
 
@@ -427,7 +412,7 @@ pub(in crate::midi_monitor) fn choices(
                 rhythm::choices(session, host, &mut choices);
                 continue;
             }
-            if is_rack(stage, host.kind) {
+            if is_rack(stage, kind) {
                 if let Ok(state) = session.rack_state_with_budget(id, &mut budget) {
                     rack::choices(&state, host, slot, &mut choices);
                 }
@@ -525,7 +510,7 @@ impl Location {
             },
             parameter,
             values: snapshot(
-                (target.stage, target.kind),
+                target.kind,
                 node,
                 target.child,
                 session,
@@ -571,14 +556,7 @@ impl Location {
                         && session
                             .device_id(track, self.stage, *slot)
                             .and_then(|id| {
-                                snapshot(
-                                    (self.stage, self.kind),
-                                    node,
-                                    self.child_path(),
-                                    session,
-                                    track,
-                                    id,
-                                )
+                                snapshot(self.kind, node, self.child_path(), session, track, id)
                             })
                             .as_ref()
                             == Some(params)
@@ -638,7 +616,7 @@ enum Snapshot {
 }
 
 fn snapshot(
-    (stage, kind): (DeviceKind, Kind),
+    kind: Kind,
     node: &Value,
     child: Option<ChildPath>,
     session: &ProjectSession,
@@ -664,10 +642,6 @@ fn snapshot(
                 _ => return None,
             };
             Some(Snapshot::Hosted { state })
-        }
-        Kind::Builtin(_) if is_rack(stage, kind) => {
-            let state = session.rack_state(id).ok()?;
-            Some(Snapshot::Builtin(state.macro_values.map(f64::from).into()))
         }
         Kind::Builtin(_) => {
             let values = if node["params"].is_null() {

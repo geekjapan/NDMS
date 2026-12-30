@@ -289,7 +289,8 @@ fn grid(
     }
     let mut change = None;
     let painter = ui.painter_at(rect);
-    let accent = ui.visuals().selection.bg_fill;
+    // TwinViews.cs:459-478
+    let accent = theme::role("Accent");
     for (index, row) in rows.iter().enumerate().skip(start as usize).take(16) {
         let step = index as u8;
         let r = cell(step);
@@ -321,18 +322,13 @@ fn grid(
             painter.hline(r.x_range(), r.top() + 3., (3., accent));
         }
         if Some(step) == cursor {
-            painter.rect_stroke(
-                r.shrink(2.),
-                1.,
-                (2., theme::color(theme::DANGER)),
-                egui::StrokeKind::Inside,
-            );
+            painter.rect_stroke(r.shrink(2.), 1., (2., accent), egui::StrokeKind::Inside);
         }
         if *selected == step {
             painter.rect_stroke(
                 r,
                 1.,
-                (1., theme::color(theme::INK)),
+                (1., theme::role("TextSecondary")),
                 egui::StrokeKind::Inside,
             );
         }
@@ -350,25 +346,26 @@ fn grid(
                 egui::Align2::CENTER_CENTER,
                 label,
                 egui::FontId::monospace(9.),
-                theme::color(theme::INK),
+                theme::role("TextSecondary"),
             );
         }
         if !row.notes.is_empty() {
             let y = r.bottom() - 16.;
+            let bar = if drag.is_some_and(|(s, _)| s == step) {
+                accent
+            } else {
+                theme::role("VizInk")
+            };
             painter.vline(
                 r.center().x,
                 y - 58. * f32::from(velocity) / 127. ..=y,
-                (w * 0.4, accent),
+                (w * 0.4, bar),
             );
-            let color = if gate == 101 {
-                theme::GREEN
-            } else {
-                theme::MUTED
-            };
+            let color = if gate == 101 { "Teal" } else { "TextTertiary" };
             painter.hline(
                 r.left()..=r.left() + w * f32::from(gate.min(100)) / 100.,
                 r.bottom() - 8.,
-                (4., theme::color(color)),
+                (4., theme::role(color)),
             );
         }
         if let Some(value) = motion
@@ -378,7 +375,7 @@ fn grid(
             painter.hline(
                 r.shrink(2.).x_range(),
                 r.bottom() - 16. - 58. * value,
-                (2., theme::color(theme::GREEN)),
+                (2., theme::role("Teal")),
             );
         }
     }

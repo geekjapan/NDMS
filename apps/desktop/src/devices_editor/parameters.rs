@@ -277,33 +277,64 @@ impl Parameter {
                 if let Some(child) = audition.and_then(Audition::child) {
                     crate::midi_monitor::marks::rack_child(ui, &response, child, self.index);
                 }
-                if let Some((card, chain, eligible)) = automation
-                    && self.snapshot
-                {
-                    if card.stage != DeviceKind::Audio {
-                        record_touch(ui, card, chain, self.index, touch);
-                    }
-                    match card.stage {
-                        DeviceKind::Audio if eligible.contains(&self.index) => {
-                            if let Some(default) = builtin_kind(card.stage, card.value)
-                                .and_then(|kind| u32::try_from(kind).ok())
-                                .and_then(ndms_effects::builtin_parameters)
-                                .and_then(|info| info.get(self.index))
-                                .map(|info| f64::from(info.default))
-                                && let Some(control) =
-                                    automation_control(card, chain, self.index, default)
-                            {
-                                if matches!(self.control, Control::Physical(..)) {
-                                    control.show_with_entry(ui, &response, response.id);
-                                } else {
-                                    control.show(ui, &response);
+                if let Some((card, chain, eligible)) = automation {
+                    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                    let mut marked = false;
+                    if self.snapshot {
+                        if card.stage != DeviceKind::Audio {
+                            record_touch(ui, card, chain, self.index, touch);
+                        }
+                        match card.stage {
+                            DeviceKind::Audio if eligible.contains(&self.index) => {
+                                if let Some(default) = builtin_kind(card.stage, card.value)
+                                    .and_then(|kind| u32::try_from(kind).ok())
+                                    .and_then(ndms_effects::builtin_parameters)
+                                    .and_then(|info| info.get(self.index))
+                                    .map(|info| f64::from(info.default))
+                                    && let Some(control) =
+                                        automation_control(card, chain, self.index, default)
+                                {
+                                    if matches!(self.control, Control::Physical(..)) {
+                                        control.show_with_entry(ui, &response, response.id);
+                                    } else {
+                                        control.show(ui, &response);
+                                    }
+                                    #[cfg(any(
+                                        target_os = "macos",
+                                        target_os = "linux",
+                                        target_os = "windows"
+                                    ))]
+                                    {
+                                        marked = true;
+                                    }
                                 }
                             }
+                            DeviceKind::Instrument => {
+                                instrument_control(ui, &response, card, chain, self.index);
+                                #[cfg(any(
+                                    target_os = "macos",
+                                    target_os = "linux",
+                                    target_os = "windows"
+                                ))]
+                                {
+                                    marked = true;
+                                }
+                            }
+                            _ => {}
                         }
-                        DeviceKind::Instrument => {
-                            instrument_control(ui, &response, card, chain, self.index)
-                        }
-                        _ => {}
+                    }
+                    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                    if !marked {
+                        // ControllerFocusOverlay.cs:117 / EffectCardEditing.cs:74: draw knob
+                        // numbers and pickup hints on every device control, even non-automatable.
+                        crate::midi_monitor::marks::control(
+                            ui,
+                            &response,
+                            AutomationTarget::Device {
+                                device: card.id,
+                                param: self.index,
+                            },
+                        );
                     }
                 }
                 if let Some(value) = value {
@@ -443,6 +474,16 @@ pub(super) fn instrument_control(
     cv_control(ui, response, index);
     if let Some((control, name)) = instrument_automation(card, chain, index) {
         control.named(ui, response, name);
+    } else {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        crate::midi_monitor::marks::control(
+            ui,
+            response,
+            AutomationTarget::Device {
+                device: card.id,
+                param: index,
+            },
+        );
     }
 }
 
@@ -485,6 +526,16 @@ pub(super) fn show_control_automation(
 ) {
     if let Some(control) = automation_control(card, chain, index, default) {
         control.show(ui, response);
+    } else {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        crate::midi_monitor::marks::control(
+            ui,
+            response,
+            AutomationTarget::Device {
+                device: card.id,
+                param: index,
+            },
+        );
     }
 }
 

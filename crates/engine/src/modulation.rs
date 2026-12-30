@@ -62,6 +62,22 @@ enum Endpoint {
     },
 }
 
+impl Endpoint {
+    fn track(self) -> Option<usize> {
+        match self {
+            Self::Audio { insert, .. } => match insert.node {
+                NodeId::Track(track) => Some(track),
+                NodeId::Master => None,
+            },
+            Self::InstrumentAudio { track, .. }
+            | Self::Midi { track, .. }
+            | Self::InstrumentMidi { track, .. }
+            | Self::InstrumentParameter { track, .. }
+            | Self::ChainInstrument { track, .. } => Some(track),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Address {
     endpoint: Endpoint,
@@ -560,6 +576,24 @@ impl Modulation {
     }
 
     /// Frames left in the current CV control interval, when the graph has links.
+    /// Whether a modulator of the track, or a link from or to one of its devices,
+    /// needs the current block.
+    pub(crate) fn reaches(&self, track: usize) -> bool {
+        self.level[track].is_some()
+            || self.midi[track].is_some()
+            || self.indices.keys().any(|&(strip, _)| strip == track)
+            || self.ports.iter().any(|port| {
+                std::iter::once(&port.address)
+                    .chain(port.mapped.iter().map(|(address, _)| address))
+                    .any(|address| address.endpoint.track() == Some(track))
+            })
+    }
+
+    /// Frames before the next control interval starts.
+    pub(crate) fn interval_after(&self) -> Option<usize> {
+        self.interval.map(|(_, after)| after)
+    }
+
     pub(crate) fn interval_left(&self) -> Option<usize> {
         self.interval.map(|(left, _)| left)
     }

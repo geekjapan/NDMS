@@ -27,11 +27,16 @@ pub(super) fn voices(ui: &mut Ui, scope: &[f32], polyphony: f64) {
         let left = row.min + egui::vec2((size + gap) * i as f32, 0.);
         let cell = Rect::from_min_size(left, egui::Vec2::splat(size));
         let lit = level > 0.0005;
-        let color = if lit { theme::AMBER } else { theme::LINE };
+        // PentadViews.cs:141-153
+        let color = if lit {
+            theme::role("Accent")
+        } else {
+            theme::role("BorderDefault")
+        };
         let fill = if lit {
             color.gamma_multiply((34. + level.clamp(0., 1.) * 64.) / 255.)
         } else {
-            theme::WELL
+            theme::role("BgSunken")
         };
         ui.painter()
             .rect(cell, 2., fill, Stroke::new(1., color), StrokeKind::Inside);
@@ -41,7 +46,11 @@ pub(super) fn voices(ui: &mut Ui, scope: &[f32], polyphony: f64) {
                 egui::Align2::CENTER_CENTER,
                 i + 1,
                 egui::FontId::proportional(9.),
-                if lit { theme::AMBER } else { theme::MUTED },
+                if lit {
+                    theme::role("AccentBright")
+                } else {
+                    theme::role("TextDisabled")
+                },
             );
         }
     }
@@ -58,12 +67,13 @@ pub(super) fn sum(ui: &mut Ui, scope: &[f32]) {
         ui.label("Sum −∞ dB");
     }
     let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.), Sense::hover());
-    ui.painter().rect_filled(bar, 2., theme::WELL);
+    // MeterBar.cs:86,134-136
+    ui.painter().rect_filled(bar, 2., theme::role("Well"));
     let x = |d: f32| bar.left() + bar.width() * (d + 48.) / 51.;
     for (low, high, color) in [
-        (-48., -6., theme::GREEN),
-        (-6., 0., theme::AMBER),
-        (0., 3., theme::DANGER),
+        (-48., -6., theme::role("MeterSafe")),
+        (-6., 0., theme::role("MeterHot")),
+        (0., 3., theme::role("MeterOver")),
     ] {
         if db > low {
             ui.painter().rect_filled(

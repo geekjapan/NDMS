@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_engine::{HybridCounters, HybridObserver, HybridStatistics, Renderer};
+use ndms_engine::{HybridCounters, HybridObserver, HybridStatistics, RenderThreads, Renderer};
 use ndms_project::ProjectDocument;
 
-use crate::{NotaEngine, NotaResult, access, change, state::Engine};
+use crate::{NotaEngine, NotaResult, access, access_rolling, change, state::Engine};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(i32)]
@@ -17,21 +17,42 @@ pub(crate) enum Mode {
 pub(crate) struct Configuration {
     pub(crate) mode: Mode,
     pub(crate) counters: HybridCounters,
+    /// Threads for the parallel tracks, which do not depend on the mode.
+    pub(crate) threads: RenderThreads,
 }
 
 impl Configuration {
+    /// Prepare a graph for a device. Only Auto renders ahead and is observed.
     pub(crate) fn attach(
         &self,
         renderer: &mut Renderer,
         document: &ProjectDocument,
         frame: u64,
     ) -> Result<Option<HybridObserver>, NotaResult> {
-        if self.mode == Mode::Off {
-            return Ok(None);
-        }
-        renderer
-            .enable_device_hybrid(document, frame, self.counters.clone())
-            .map_err(|_| NotaResult::Unknown)
+        renderer.use_render_threads(&self.threads);
+        self.observed(renderer.enable_device_workers(document, frame, self.lookahead(), None))
+    }
+
+    pub(crate) fn attach_simulated(
+        &self,
+        renderer: &mut Renderer,
+        document: &ProjectDocument,
+        frame: u64,
+    ) -> Result<Option<HybridObserver>, NotaResult> {
+        renderer.use_render_threads(&self.threads);
+        self.observed(renderer.enable_simulated_device_workers(document, frame, self.lookahead()))
+    }
+
+    fn lookahead(&self) -> Option<HybridCounters> {
+        (self.mode == Mode::Auto).then(|| self.counters.clone())
+    }
+
+    fn observed(
+        &self,
+        attached: Result<Option<HybridObserver>, ndms_engine::RenderError>,
+    ) -> Result<Option<HybridObserver>, NotaResult> {
+        let observer = attached.map_err(|_| NotaResult::Unknown)?;
+        Ok(observer.filter(|_| self.mode == Mode::Auto))
     }
 }
 
@@ -86,9 +107,7 @@ fn set_mode(engine: &mut Engine, mode: Mode) -> Result<(), NotaResult> {
     }
     if !engine.runtime.running() {
         engine.runtime.set_hybrid_mode(mode);
-        if mode == Mode::Off {
-            engine.detach_simulated_hybrid();
-        }
+        engine.detach_simulated_hybrid();
         return Ok(());
     }
     let document = engine.playback_document()?;
@@ -134,7 +153,7 @@ pub unsafe extern "C" fn nota_engine_hybrid_stats(
     if output.is_null() || !output.is_aligned() {
         return NotaResult::InvalidArg;
     }
-    access(
+    access_rolling(
         handle,
         NotaResult::InvalidArg,
         NotaResult::Unknown,
@@ -267,6 +286,35 @@ mod tests {
         assert_eq!(control.snapshot().stamp, next);
         assert_eq!(control.reclaim(), 1);
         assert!(!observer.stats(true).active);
+    }
+
+    #[test]
+    fn tracks_render_in_parallel_without_the_lookahead() {
+        // The mode only selects the look-ahead, RenderGraphWaves.cpp:85-121.
+        let mut manifest = fixture().manifest().clone();
+        manifest["tracks"][1]["armed"] = json!(false);
+        let document = fixture().with_manifest(manifest).unwrap();
+        let config = Configuration {
+            threads: ndms_engine::RenderThreads::new(Some(2)),
+            ..Configuration::default()
+        };
+        let mut serial = Renderer::prepare(&document, 48_000).unwrap();
+        let mut renderer = Renderer::prepare(&document, 48_000).unwrap();
+        assert!(config.threads.cpu_seconds().is_empty());
+        let observer = config.attach(&mut renderer, &document, 0).unwrap();
+        assert!(observer.is_none());
+        assert_eq!(config.threads.cpu_seconds().len(), 2);
+        let mut peak = 0.0_f32;
+        for _ in 0..16 {
+            let mut expected = [[0.0; 2]; 256];
+            let mut actual = [[0.0; 2]; 256];
+            serial.process(&mut expected);
+            renderer.process(&mut actual);
+            assert_eq!(actual, expected);
+            let samples = actual.as_flattened().iter();
+            peak = samples.fold(peak, |peak, sample| peak.max(sample.abs()));
+        }
+        assert!(peak > 0.0);
     }
 
     // Adapted from Nota MidiFanInTests.HybridOwnershipHandback at ea4778c2.

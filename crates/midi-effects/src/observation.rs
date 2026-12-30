@@ -116,9 +116,6 @@ impl MidiEffectObserver {
         }
         let kept = self.kept();
         self.0.snapshots.read(|snapshot| {
-            if snapshot.written.is_empty() {
-                return None;
-            }
             let mut writes = DeviceWrites {
                 serial: kept,
                 values: Vec::new(),

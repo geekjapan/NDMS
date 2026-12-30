@@ -214,6 +214,18 @@ impl Routes {
         quantized_start: Option<u64>,
         port: Option<(i32, MpeInputPreferences)>,
     ) -> Self {
+        Self::with_mpe(
+            tracks,
+            quantized_start,
+            port.map(|(port, mpe)| (port, Mpe::new(mpe.enabled, mpe.bend_range.semitones()))),
+        )
+    }
+
+    fn with_mpe(
+        tracks: Vec<(usize, u16)>,
+        quantized_start: Option<u64>,
+        port: Option<(i32, Mpe)>,
+    ) -> Self {
         Self {
             tracks,
             gate: quantized_start.map(|frame| StartGate {
@@ -223,7 +235,7 @@ impl Routes {
             physical: port.map(|(port, mpe)| PhysicalNotes {
                 // Typing and gamepad IDs use 0xc….
                 note_id: 0x8000_0000_0000_0000 | u64::from(port as u32),
-                mpe: Mpe::new(mpe.enabled, mpe.bend_range.semitones()),
+                mpe,
             }),
             before: Some(Down::default()),
         }
@@ -243,6 +255,10 @@ impl Routes {
                 .tracks
                 .iter()
                 .any(|&(_, channels)| channels & (1 << channel) != 0)
+    }
+
+    fn takes_virtual(&self, input: Input) -> bool {
+        (input.is_phone() && input.channel < 16) || self.takes(input.channel)
     }
 }
 
@@ -418,7 +434,8 @@ impl Source {
         for (device, tracks) in plan.ports {
             match open(device) {
                 Ok(input) => {
-                    let mut routes = Routes::new(tracks, quantized_start, Some((device, plan.mpe)));
+                    let mpe = input.mpe(plan.mpe);
+                    let mut routes = Routes::with_mpe(tracks, quantized_start, Some((device, mpe)));
                     let device = routes.input(0).device;
                     routes.before = Some(input.down().played_by(device, plan.rolling_since));
                     hardware.push((input, routes));
@@ -499,7 +516,7 @@ impl Source {
         if !self
             .virtual_routes
             .get(&event.track)
-            .is_some_and(|routes| routes.takes(input.channel))
+            .is_some_and(|routes| routes.takes_virtual(input))
         {
             return Ok(());
         }
@@ -543,7 +560,7 @@ impl Source {
             .into_iter()
             .chain(others)
         {
-            if !routes.takes(input.channel) {
+            if !routes.takes_virtual(input) {
                 continue;
             }
             match &mut routes.before {
@@ -1034,7 +1051,7 @@ fn route_midi(
             return;
         }
         for &(track, channels) in tracks {
-            if channels & (1 << input.channel) != 0 {
+            if (input.is_phone() && input.channel < 16) || channels & (1 << input.channel) != 0 {
                 lanes.played.push(Played {
                     generation,
                     at,
@@ -1883,8 +1900,10 @@ mod tests {
                         ..
                     } = event.kind
                     {
+                        // RecordingMidiFold.cpp:385 and MidiTypes.h:16: recorded notes carry no
+                        // bendRoute, so playback uses channel 0 while preserving semitone bend.
                         played |= event.frame_offset == 100
-                            && event.channel == 1
+                            && event.channel == 0
                             && value == -(semitones as f32);
                     }
                 });

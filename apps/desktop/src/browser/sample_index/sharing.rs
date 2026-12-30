@@ -223,10 +223,10 @@ impl BrowserState {
             ));
         }
         if let Some(error) = share.error {
-            ui.colored_label(theme::DANGER, error);
+            ui.colored_label(theme::role("Danger"), error);
         }
         if let Err(err) = self.sync_mcp_sample_folders(server) {
-            ui.colored_label(theme::DANGER, err.to_string());
+            ui.colored_label(theme::role("Danger"), err.to_string());
         }
         !self.index.sharing.roots.is_empty()
     }

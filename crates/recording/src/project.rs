@@ -2008,10 +2008,6 @@ fn fold_midi(
             if let Some(index) = note.articulation {
                 value["articulation"] = json!(index);
             }
-            if channel != 0 {
-                // Nota stores the routed channel in the low five bits of a v39 bend route.
-                value["mpe"]["bendRoute"] = json!([0, (48 << 5) | u16::from(channel + 1)]);
-            }
             for (key, points) in ["bend", "pressure", "slide"]
                 .into_iter()
                 .zip(note.expression)

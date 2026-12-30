@@ -4,11 +4,12 @@ use eframe::egui::{self, Event, Shape};
 use ndms_effects::{Effect, ProcessContext};
 use ndms_session::Command;
 
-use super::{Curve, INK};
+use super::Curve;
 use crate::devices_editor::{
     effect_panel::tests::{button, drag, frame, frame_with_live, plot, session},
     tests::{find_text_position, test_context, text_position},
 };
+use crate::theme::role;
 
 #[test]
 fn crossover_and_below_curve_commit_one_undo_and_reject_stale_drag() {
@@ -137,13 +138,14 @@ fn spectral_graph_draws_observed_input_and_attenuated_output_after_full_history(
             .unwrap()
     };
     let peak = input_peak(&output);
+    let ink = role("TextSecondary"); // PrismViews.cs:222
     let output_peak = output
         .shapes
         .iter()
         .find_map(|shape| match &shape.shape {
             Shape::Path(line)
                 if line.points.len() == 128
-                    && line.stroke.color == egui::epaint::ColorMode::Solid(INK) =>
+                    && line.stroke.color == egui::epaint::ColorMode::Solid(ink) =>
             {
                 line.points.iter().map(|point| point.y).reduce(f32::min)
             }

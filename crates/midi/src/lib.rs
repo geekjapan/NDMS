@@ -14,7 +14,7 @@ mod player;
 
 pub use articulation::{articulation_buffer_check, articulation_pending_check};
 pub use bend_route::BendRoute;
-pub use lanes::{LaneOutput, MAX_SEGMENT_FRAMES};
+pub use lanes::{LaneOutput, MAX_SEGMENT_FRAMES, TrackLanes};
 pub use moves::insert_in_order;
 pub use pedal::PedalRoutes;
 

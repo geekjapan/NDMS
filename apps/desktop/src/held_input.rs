@@ -44,10 +44,18 @@ impl Input {
         }
     }
 
+    pub(crate) fn is_phone(self) -> bool {
+        self.device >> 61 == PHONES >> 61
+    }
+
+    fn is_phone_client(self) -> bool {
+        self.is_phone() && self.device != PHONES
+    }
+
     /// Who plays this input. Phones address a track, so all of them are one player
     /// (render/RenderLiveMidi.cpp:610).
     pub(crate) fn player(self) -> Self {
-        let phone = self.device >> 61 == PHONES >> 61;
+        let phone = self.is_phone();
         Self {
             device: if phone { PHONES } else { self.device },
             ..self
@@ -84,7 +92,6 @@ pub(crate) struct Press {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dial {
     Controller(u8),
-    Registered(u8, u8),
     Bend,
     Pressure,
 }
@@ -116,15 +123,8 @@ impl Down {
                 controller: 120 | 123,
                 ..
             } => return self.keys.retain(|&(_, owner, _)| owner != input),
-            // Data entry sets the parameter that 101 and 100 selected.
-            MidiEventKind::ControlChange { controller: 6, .. } => {
-                let (Some(high), Some(low)) = (self.dial(input, 101), self.dial(input, 100)) else {
-                    return;
-                };
-                Dial::Registered(high, low)
-            }
             MidiEventKind::ControlChange {
-                controller: 38 | 96..=99 | 121..,
+                controller: 6 | 38 | 96..=101 | 121..,
                 ..
             } => return,
             MidiEventKind::ControlChange { controller, .. } => Dial::Controller(controller),
@@ -139,14 +139,6 @@ impl Down {
 
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
-    }
-
-    /// Forget what was played, but not the MPE zones and bend ranges, which stay for as long as
-    /// the port is open (io/MpeInput.cpp:98-118).
-    pub(crate) fn release(&mut self) {
-        self.keys.clear();
-        self.dials
-            .retain(|(_, _, dial, _)| matches!(dial, Dial::Registered(..)));
     }
 
     /// The same keys and controllers on `device`. A key keeps when it went down only if the
@@ -168,23 +160,10 @@ impl Down {
 
     /// The messages that set the controllers again, each with when it was moved.
     pub(crate) fn controllers(&self) -> Vec<(u64, (Input, MidiEventKind))> {
-        let mut messages = Vec::new();
-        for &(at, input, dial, kind) in &self.dials {
-            if let Dial::Registered(high, low) = dial {
-                for (controller, value) in [(101, high), (100, low)] {
-                    let select = MidiEventKind::ControlChange { controller, value };
-                    messages.push((at, (input, select)));
-                }
-                messages.push((at, (input, kind)));
-            }
-        }
-        messages.extend(
-            self.dials
-                .iter()
-                .filter(|(_, _, dial, _)| !matches!(dial, Dial::Registered(..)))
-                .map(|&(at, input, _, kind)| (at, (input, kind))),
-        );
-        messages
+        self.dials
+            .iter()
+            .map(|&(at, input, _, kind)| (at, (input, kind)))
+            .collect()
     }
 
     fn lift(&mut self, input: Input, pitch: u8) {
@@ -193,24 +172,12 @@ impl Down {
                 || !matches!(kind, MidiEventKind::NoteOn { pitch: held, .. } if held == pitch)
         });
     }
-
-    fn dial(&self, input: Input, controller: u8) -> Option<u8> {
-        self.dials.iter().find_map(|&(_, owner, dial, kind)| {
-            if (owner, dial) != (input, Dial::Controller(controller)) {
-                return None;
-            }
-            match kind {
-                MidiEventKind::ControlChange { value, .. } => Some(value),
-                _ => None,
-            }
-        })
-    }
 }
 
 struct Key {
-    note_id: u64,
     channel: u8,
     owners: Vec<Input>,
+    active: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -263,9 +230,9 @@ impl Held {
                 velocity,
             } => {
                 let key = self.keys.entry(pitch).or_insert_with(|| Key {
-                    note_id,
                     channel: input.channel,
                     owners: Vec::new(),
+                    active: Vec::new(),
                 });
                 let sounding = !key.owners.is_empty();
                 if !key.owners.contains(&input) {
@@ -274,13 +241,23 @@ impl Held {
                     }
                     key.owners.push(input);
                 }
-                // The only player that holds a key strikes it again.
+                // The only player that holds a key strikes it again. Remote clients keep their
+                // own note IDs so each phone's release reaches the instrument directly while
+                // another phone's key stays pressed (RemoteHub.cs:153, Synth.cpp:153-154).
                 let player = input.player();
                 if !sounding || key.owners.iter().all(|owner| owner.player() == player) {
+                    let id = if !sounding || input.is_phone_client() {
+                        if !key.active.contains(&note_id) {
+                            key.active.push(note_id);
+                        }
+                        note_id
+                    } else {
+                        key.active[0]
+                    };
                     emit(
                         key.channel,
                         MidiEventKind::NoteOn {
-                            note_id: key.note_id,
+                            note_id: id,
                             pitch,
                             velocity,
                         },
@@ -295,11 +272,17 @@ impl Held {
             } => {
                 if let Some(key) = self.keys.get(&pitch)
                     && key.owners.contains(&input)
+                    && let Some(id) = key
+                        .active
+                        .iter()
+                        .copied()
+                        .find(|&id| id == input.note_id(pitch))
+                        .or_else(|| key.active.first().copied())
                 {
                     emit(
                         key.channel,
                         MidiEventKind::Expression {
-                            note_id: key.note_id,
+                            note_id: id,
                             pitch,
                             dimension,
                             value,
@@ -345,17 +328,25 @@ impl Held {
             return;
         };
         let key = self.keys.entry(pitch).or_insert_with(|| Key {
-            note_id,
             channel: input.channel,
             owners: Vec::new(),
+            active: Vec::new(),
         });
         if !key.owners.contains(&input) && key.owners.len() < OWNERS {
             key.owners.push(input);
         }
+        let id = if key.active.is_empty() || input.is_phone_client() {
+            if !key.active.contains(&note_id) {
+                key.active.push(note_id);
+            }
+            note_id
+        } else {
+            key.active[0]
+        };
         emit(
             key.channel,
             MidiEventKind::NoteOn {
-                note_id: key.note_id,
+                note_id: id,
                 pitch,
                 velocity,
             },
@@ -374,10 +365,31 @@ impl Held {
         mut emit: impl FnMut(u8, MidiEventKind),
     ) {
         self.keys.retain(|&pitch, key| {
-            key.owners.retain(|&owner| !leaves(owner));
+            let mut left_phones = Vec::new();
+            key.owners.retain(|&owner| {
+                if leaves(owner) {
+                    if owner.is_phone_client() {
+                        left_phones.push(owner.note_id(pitch));
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
             let held = !key.owners.is_empty();
             if !held {
-                emit(key.channel, note_off(key.note_id, pitch, 0));
+                for id in key.active.drain(..) {
+                    emit(key.channel, note_off(id, pitch, 0));
+                }
+            } else if !left_phones.is_empty()
+                && key.owners.iter().all(|owner| owner.is_phone_client())
+            {
+                for id in left_phones {
+                    if let Some(pos) = key.active.iter().position(|&active| active == id) {
+                        key.active.remove(pos);
+                        emit(key.channel, note_off(id, pitch, 0));
+                    }
+                }
             }
             held
         });
@@ -410,10 +422,22 @@ impl Held {
         let Some(key) = self.keys.get_mut(&pitch) else {
             return;
         };
+        let had = key.owners.contains(&input);
         key.owners.retain(|&owner| owner != input);
         if key.owners.is_empty() {
-            emit(key.channel, note_off(key.note_id, pitch, velocity));
+            for id in key.active.drain(..) {
+                emit(key.channel, note_off(id, pitch, velocity));
+            }
             self.keys.remove(&pitch);
+        } else if had
+            && input.is_phone_client()
+            && key.owners.iter().all(|owner| owner.is_phone_client())
+        {
+            let id = input.note_id(pitch);
+            if let Some(pos) = key.active.iter().position(|&active| active == id) {
+                key.active.remove(pos);
+                emit(key.channel, note_off(id, pitch, velocity));
+            }
         }
     }
 }

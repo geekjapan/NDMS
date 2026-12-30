@@ -128,9 +128,15 @@ fn f1028_a_returned_fader_keeps_its_level_in_pcm_until_automation_is_reenabled()
         .dispatch(crate::Action::ReenableAutomation, &dock.ctx);
     player.publish(dock.session());
     close(player.gain(&dock), 1.);
+    // Returning to the value heard at the press adds no undo step
+    // (Nota EngineHistory.cpp:424-439, EngineAutomation.cpp:108-152).
+    assert!(!dock.session().can_undo());
+    let mut expected = project.manifest().clone();
+    expected["tracks"][0]["volume"] = json!(0.25);
+    let stamp = dock.session().stamp();
     dock.app.dispatch(crate::Action::Undo, &dock.ctx);
-    assert_eq!(dock.session().document().manifest(), project.manifest());
-    player.publish(dock.session());
+    assert_eq!(dock.session().stamp(), stamp);
+    assert_eq!(dock.session().document().manifest(), &expected);
     close(player.gain(&dock), 1.);
 }
 
@@ -210,8 +216,11 @@ fn f1028_pressing_the_fader_holds_its_level_before_it_moves() {
             .dispatch(crate::Action::ReenableAutomation, &dock.ctx);
         player.publish(dock.session());
         close(player.gain(&dock), 1.);
+        assert!(!dock.session().can_undo());
+        let mut expected = project.manifest().clone();
+        expected["tracks"][0]["volume"] = json!(0.25);
         dock.app.dispatch(crate::Action::Undo, &dock.ctx);
-        assert_eq!(dock.session().document().manifest(), project.manifest());
+        assert_eq!(dock.session().document().manifest(), &expected);
         assert!(!dock.session().can_undo());
     }
 }

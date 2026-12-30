@@ -8,7 +8,8 @@ use ndms_session::{
 };
 
 use super::Panel;
-use crate::devices_editor::{RackChild, racks::builtin_rack};
+use crate::devices_editor::RackChild;
+use crate::devices_editor::racks::builtin_rack;
 
 type Pending = Option<(Stamp, Vec<EffectTouch>)>;
 const KEY: &str = "effect-card-previews";

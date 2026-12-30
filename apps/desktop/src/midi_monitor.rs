@@ -61,7 +61,7 @@ fn context_menu(response: &Response, contents: impl FnOnce(&mut Ui)) {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) use mcp::{ControllerInputScope, InputActivity, ScriptControllerSnapshot};
+pub(crate) use mcp::{ControllerInputScope, InputActivity, McpScope, ScriptControllerSnapshot};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod minilab;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

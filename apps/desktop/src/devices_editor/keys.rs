@@ -290,8 +290,8 @@ fn window(ui: &Ui, bounds: Rect) -> Painter {
     painter.rect(
         bounds,
         3,
-        theme::WELL,
-        Stroke::new(1.0, theme::LINE),
+        theme::role("BgSunken"),
+        Stroke::new(1.0, theme::role("GraphBorder")),
         StrokeKind::Inside,
     );
     painter
@@ -307,7 +307,7 @@ fn draw_curve(
 ) {
     let painter = window(ui, bounds);
     let center = plot.center();
-    let grid = Stroke::new(1.0, theme::GRID);
+    let grid = Stroke::new(1.0, theme::role("VizGrid"));
     for step in 1..4 {
         let x = plot.left() + plot.width() * step as f32 / 4.0;
         painter.vline(x, bounds.y_range(), grid);
@@ -319,7 +319,7 @@ fn draw_curve(
             egui::pos2(plot.left(), center.y + y_scale),
             egui::pos2(plot.right(), center.y - y_scale),
         ],
-        Stroke::new(1.0, theme::MUTED.gamma_multiply(0.6)),
+        Stroke::new(1.0, theme::role("TextAxis")),
         3.0,
         3.0,
     ));
@@ -328,8 +328,12 @@ fn draw_curve(
         .map(|i| pickup.sample(-1.0 + f64::from(i) / 30.0).abs())
         .fold(1e-6, f64::max);
     for (extent, steps, stroke) in [
-        (1.0, 80, Stroke::new(1.5, theme::INK)),
-        (0.72, 40, Stroke::new(4.5, theme::INK.gamma_multiply(0.24))),
+        (1.0, 80, Stroke::new(1.5, theme::role("VizInk"))),
+        (
+            0.72,
+            40,
+            Stroke::new(4.5, theme::role("VizInk").gamma_multiply_u8(0x38)),
+        ),
     ] {
         painter.add(Shape::line(
             (0..=steps)
@@ -353,8 +357,8 @@ fn draw_curve(
         painter.rect(
             inset,
             3,
-            theme::WELL,
-            Stroke::new(1.0, theme::LINE),
+            theme::role("BgSunken"),
+            Stroke::new(1.0, theme::role("GraphBorder")),
             StrokeKind::Inside,
         );
         painter.text(
@@ -362,7 +366,7 @@ fn draw_curve(
             Align2::LEFT_TOP,
             "H1–H8",
             FontId::monospace(9.0),
-            theme::MUTED,
+            theme::role("TextAxis"),
         );
         for (index, mag) in mags.into_iter().enumerate() {
             let db = 20.0 * (mag / mags[0].max(1e-9) + 1e-9).log10();
@@ -374,11 +378,13 @@ fn draw_curve(
                     egui::vec2(6.0, height),
                 ),
                 0,
-                if index % 2 == 0 {
-                    theme::MUTED
+                theme::role(if index == 0 {
+                    "TextTertiary"
+                } else if index % 2 == 0 {
+                    "TextSecondary"
                 } else {
-                    theme::INK
-                },
+                    "VizInk"
+                }),
             );
         }
     }
@@ -388,9 +394,14 @@ fn draw_curve(
         egui::lerp(plot.x_range(), sym),
         egui::lerp(plot.y_range(), dist),
     );
+    // KeysViews.cs:177-180
     let crosshair = Stroke::new(
         1.0,
-        theme::AMBER.gamma_multiply(if active { 0.7 } else { 0.4 }),
+        if active {
+            theme::role("Accent").gamma_multiply_u8(0xA0)
+        } else {
+            theme::role("VizInk").gamma_multiply_u8(0x60)
+        },
     );
     for line in [
         [
@@ -407,8 +418,8 @@ fn draw_curve(
     painter.circle(
         handle,
         4.0,
-        if active { theme::AMBER } else { theme::WELL },
-        Stroke::new(1.5, theme::AMBER),
+        theme::role(if active { "AccentBright" } else { "Accent" }),
+        Stroke::new(1.5, theme::role("BgSunken")),
     );
 }
 
@@ -418,8 +429,15 @@ fn draw_string(ui: &Ui, bounds: Rect, selected: usize) {
     let amp = bounds.height() * 0.2;
     let margin = 24.0_f32.min(bounds.width() * 0.2);
     let x = |t| egui::lerp(bounds.left() + margin..=bounds.right() - margin, t);
-    painter.hline(bounds.x_range(), y, Stroke::new(1.0, theme::GRID));
-    for (scale, color) in [(1.0, theme::INK), (-0.7, theme::MUTED)] {
+    painter.hline(
+        bounds.x_range(),
+        y,
+        Stroke::new(1.0, theme::role("VizGrid")),
+    );
+    for (scale, color) in [
+        (1.0, theme::role("VizInk")),
+        (-0.7, theme::role("TextTertiary")),
+    ] {
         painter.add(Shape::line(
             (0..=48)
                 .map(|i| {
@@ -432,7 +450,11 @@ fn draw_string(ui: &Ui, bounds: Rect, selected: usize) {
         ));
     }
     for t in [0.0, 1.0] {
-        painter.vline(x(t), y - 8.0..=y + 8.0, Stroke::new(3.0, theme::MUTED));
+        painter.vline(
+            x(t),
+            y - 8.0..=y + 8.0,
+            Stroke::new(3.0, theme::role("TextSecondary")),
+        );
     }
     for (index, (t, label)) in [(0.2, "Up"), (0.34, "Lo")].into_iter().enumerate() {
         let lit = selected == 1 || selected == index * 2;
@@ -441,7 +463,7 @@ fn draw_string(ui: &Ui, bounds: Rect, selected: usize) {
         painter.rect_filled(
             Rect::from_center_size(center, egui::vec2(width, 9.0)),
             2,
-            if lit { theme::AMBER } else { theme::LINE },
+            theme::role(if lit { "Accent" } else { "BorderStrong" }),
         );
         if bounds.width() >= 156.0 {
             painter.text(
@@ -449,7 +471,7 @@ fn draw_string(ui: &Ui, bounds: Rect, selected: usize) {
                 Align2::CENTER_TOP,
                 label,
                 FontId::monospace(9.0),
-                theme::MUTED,
+                theme::role(if lit { "AccentBright" } else { "TextAxis" }),
             );
         }
     }

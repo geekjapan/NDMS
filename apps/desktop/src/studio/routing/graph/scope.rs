@@ -298,7 +298,8 @@ impl Editor {
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, theme::WELL);
+        // ModularView.Scope.cs:306-308
+        painter.rect_filled(rect, 3.0, theme::role("SurfaceDeep"));
         let response = ui
             .interact(rect, ui.id().with((node.id, "scope")), Sense::click())
             .on_hover_text(settings);
@@ -329,12 +330,12 @@ impl Editor {
                 let x = plot.left() + plot.width() * quarter;
                 painter.line_segment(
                     [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
-                    Stroke::new(1.0, theme::LINE),
+                    Stroke::new(1.0, theme::role("SurfaceRaised")),
                 );
             }
             painter.line_segment(
                 [egui::pos2(plot.left(), mid), egui::pos2(plot.right(), mid)],
-                Stroke::new(1.0, theme::LINE),
+                Stroke::new(1.0, theme::role("SurfaceRaised")),
             );
             self.x.resize(samples.len(), 0.0);
             self.y.resize(samples.len(), 0.0);
@@ -387,7 +388,7 @@ impl Editor {
                 Align2::CENTER_CENTER,
                 caption,
                 theme::readable(10.0),
-                theme::MUTED,
+                theme::role("TextMuted"),
             );
         } else {
             let hint = if !wired {

@@ -89,16 +89,8 @@ fn presses(input: Input, presses: &Presses) -> impl Iterator<Item = Press> + '_ 
 
 /// The clock that stamps live input.
 pub(super) fn host_time() -> u64 {
-    #[cfg(all(
-        test,
-        any(target_os = "macos", target_os = "windows", target_os = "linux")
-    ))]
-    return crate::record::stepped::host_time();
-    #[cfg(all(
-        not(test),
-        any(target_os = "macos", target_os = "windows", target_os = "linux")
-    ))]
-    return ndms_io::midi_host_time();
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    return crate::record::host_time();
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     0
 }
@@ -400,7 +392,9 @@ impl Desktop {
             && self.pending_project_save.is_none()
             && self.after_export.is_none();
         let available = project_available && !self.settings.is_open();
-        let gamepad_project = available || (project_available && self.settings.showing_gamepads());
+        // MainWindow.Gamepad.cs:77: Settings is its own window, so gamepad play and mappings
+        // stay active while any settings page is open.
+        let gamepad_project = project_available;
         let editing = available && !self.recording.busy();
         let taking_keys =
             available && (self.recording.preparing() || self.recording.accepts_live_input());
@@ -417,7 +411,10 @@ impl Desktop {
                     input.focused && !input.events.contains(&Event::WindowFocused(false))
                 }));
         let gamepad_available = gamepad_mapping_available
-            && (keyboard_available || take.is_some() || !self.recording.busy());
+            && (!self.recording.busy()
+                || self.recording.preparing()
+                || self.recording.accepts_live_input()
+                || take.is_some());
         let ready = self.workspace.as_ref().filter(|w| {
             (keyboard_available || gamepad_available) && self.playback.studio_ready(&w.session)
         });
@@ -716,9 +713,10 @@ fn keyboard_tracks<'a>(
         .iter()
         .enumerate()
         .filter_map(move |(index, track)| {
+            // MidiInputFilter.h:33: in All-Inputs mode, non-hardware inputs pass on any channel mask.
             (track["type"] == 1
                 && enabled(index, track["armed"] == true)
-                && ndms_session::MidiInputRouting::from_track(track).channels_for(None) & 1 != 0)
+                && ndms_session::MidiInputRouting::from_track(track).channels_for(None) != 0)
                 .then_some(index)
         })
 }

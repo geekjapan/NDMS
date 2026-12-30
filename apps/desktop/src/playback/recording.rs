@@ -414,7 +414,10 @@ impl Playback {
         rate: u32,
     ) -> ndms_engine::Renderer {
         let doc = Self::live_recording_document(session).unwrap();
-        let mut renderer = ndms_engine::Renderer::prepare(&doc, rate).unwrap();
+        let custom = self.custom_permissions.plan(session).unwrap();
+        let doc = custom.prepare_document(&doc).unwrap();
+        let mut renderer =
+            ndms_engine::Renderer::prepare_with_custom(&doc, rate, custom.programs()).unwrap();
         renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
         renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
         self.mixer_reader = Some((
@@ -505,6 +508,11 @@ impl Playback {
                 },
             );
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seek_recording_test_clock(&mut self, beat: f64) {
+        self.output.as_mut().unwrap().control().seek_beat(beat);
     }
 
     #[cfg(test)]
