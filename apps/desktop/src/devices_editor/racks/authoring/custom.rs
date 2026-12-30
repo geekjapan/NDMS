@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{self, Ui};
-use ndms_session::{AutomationTarget, DeviceKind, RackCustomParameter, RackEdit, Stamp, TrackId};
+use ndms_session::{
+    AutomationTarget, DeviceKind, RackChildAddress, RackCustomParameter, RackEdit, Stamp, TrackId,
+};
 use std::sync::Arc;
 
 use super::RackEditor;
@@ -98,9 +100,21 @@ impl RackEditor<'_> {
             }
         };
         let fingerprint = program.source_fingerprint;
-        let draft_id = id.with((
+        // The draft stays with its device, wherever an edit, the dock or a window takes it.
+        let child = self.session.rack_child_id(
+            self.rack,
+            RackChildAddress {
+                outer_chain: self.outer_chain,
+                chain,
+                kind: DeviceKind::Audio,
+                slot,
+            },
+        );
+        let draft_id = egui::Id::new((
+            "custom-rack-draft",
             stamp.generation,
-            self.session.custom_rack_layout(self.rack),
+            self.rack,
+            child,
             fingerprint,
         ));
         ui.collapsing("Edit source", |ui| {

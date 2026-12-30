@@ -290,7 +290,7 @@ impl DeviceEditor {
                     .then_some(crate::custom_devices::Device { track, id, stage })
             })
             .min_by_key(|d| Some(d.id) != focused)?;
-        self.custom.can_edit_script(device).then_some(device)
+        self.custom.can_edit_script().then_some(device)
     }
 
     pub(crate) fn edit_script(

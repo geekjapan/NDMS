@@ -252,3 +252,113 @@ fn f2013_a_custom_effect_in_a_rack_opens_in_its_own_window() {
         test.until_windows(1);
     }
 }
+
+#[test]
+fn two_custom_devices_shown_together_keep_their_own_drafts() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [
+                { "type": 0, "name": "First", "devices": [{ "builtinKind": 28 }, { "builtinKind": 28 }] },
+                { "type": 0, "name": "Second", "devices": [{ "builtinKind": 24 }] }
+            ]
+        }))
+        .unwrap();
+    let mut test = english(doc);
+    let key = "Custom Audio Effect: Open this device in a separate window";
+    test.open_control(key);
+    test.until_windows(1);
+    test.open_control("Write source");
+    let (tree, _) = test.until_visible("Validate draft");
+    // Type into the popped-out custom device's draft while another custom device is drawn in the dock.
+    let draft_node = tree
+        .nodes
+        .iter()
+        .find_map(|(id, node)| {
+            (node.role() == egui::accesskit::Role::MultilineTextInput).then_some(*id)
+        })
+        .expect("window source editor");
+    test.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: AccessAction::Focus,
+        target: draft_node,
+        data: None,
+    })]);
+    test.frame(vec![Event::Text("// keep-me".into())]);
+    // Also select the second custom device in the dock on the same track.
+    let second = test
+        .session()
+        .device_id(test.track, DeviceKind::Audio, 1)
+        .unwrap();
+    test.app.device_editor.select_one(Some(second));
+    for _ in 0..3 {
+        let (tree, _) = test.frame(vec![]);
+        let has_marker = tree.nodes.iter().any(|(_, node)| {
+            node.value()
+                .is_some_and(|value| value.contains("// keep-me"))
+        });
+        assert!(has_marker, "second custom device wiped the first draft");
+    }
+}
+
+#[test]
+fn rack_custom_effect_draft_survives_edits_elsewhere_in_the_rack() {
+    let mut test = english(project());
+    let rack = test.rack;
+    let change = |edit| Command::EditRack { rack, edit };
+    edit(
+        &mut test,
+        vec![
+            change(RackEdit::AddChain {
+                instrument_kind: None,
+            }),
+            change(RackEdit::AddChild {
+                chain: 0,
+                kind: DeviceKind::Audio,
+                builtin_kind: 2,
+            }),
+            change(RackEdit::AddChild {
+                chain: 0,
+                kind: DeviceKind::Audio,
+                builtin_kind: 28,
+            }),
+        ],
+    );
+    test.open_control("Audio Effect Rack");
+    test.open_control("Chain 1");
+    test.open_control("Custom Audio Effect: Dedicated device editor");
+    test.until_windows(1);
+    test.open_control("Edit source");
+    let (tree, _) = test.until_visible("Save rack source");
+    let editor_id = tree
+        .nodes
+        .iter()
+        .find_map(|(id, node)| {
+            (node.role() == egui::accesskit::Role::MultilineTextInput).then_some(*id)
+        })
+        .expect("rack custom source editor");
+    test.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: AccessAction::Focus,
+        target: editor_id,
+        data: None,
+    })]);
+    test.frame(vec![Event::Text("// rack-draft".into())]);
+
+    // Remove the Utility before the Custom Audio Effect so its slot index shifts from 1 to 0.
+    edit(
+        &mut test,
+        vec![change(RackEdit::RemoveChild {
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 0,
+        })],
+    );
+    let (tree, _) = test.until_visible("Save rack source");
+    let has_marker = tree.nodes.iter().any(|(_, node)| {
+        node.value()
+            .is_some_and(|value| value.contains("// rack-draft"))
+    });
+    assert!(
+        has_marker,
+        "rack structural edit reset the open custom draft"
+    );
+}
