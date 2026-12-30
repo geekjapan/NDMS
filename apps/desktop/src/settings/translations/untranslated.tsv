@@ -1911,7 +1911,7 @@ raw	Remove {} → {}
 raw	Remove {}…
 raw	Rename
 raw	Rename pad
-raw	Render workers · {} / {} selected · {} inserts · {} dry fallbacks · {} failures
+raw	Render workers · {} / {} selected · {} tracks · {} failures
 raw	Repeats to −48 dB · {count}
 raw	Repeats {low} — {high}
 raw	Replace
