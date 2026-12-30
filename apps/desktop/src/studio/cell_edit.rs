@@ -8,6 +8,7 @@ use ndms_session::{Command, ProjectSession, TrackId};
 use super::{
     MAX_SCENES, SlotClipboard, StudioState,
     authoring::{SlotAddress, Target},
+    launcher::ancestors,
     project_tracks, scene_count,
 };
 use crate::settings::Shortcut::{self, *};
@@ -56,11 +57,14 @@ fn slot_commands(
         }
         return Ok(source.0.transfer(session, cell, source.1));
     }
+    if id == EditCopyAcross {
+        return copy_across(session, members(session, track), scene, beat)
+            .ok_or("Select a Session clip first.");
+    }
     if session.session_clip_id(track, scene).is_none() {
         return Err("Select a Session clip first.");
     }
     Ok(match id {
-        EditCopyAcross => vec![to_arrangement(track, scene, beat)],
         EditDelete => vec![Command::ClearSessionSlot { track, scene }],
         EditDuplicate => {
             let below = SlotAddress {
@@ -97,15 +101,10 @@ fn scene_commands(
     match id {
         Rename => Ok(Vec::new()),
         EditCopyAcross => {
-            let clips: Vec<_> = (0..project_tracks(session).len())
+            let tracks = (0..project_tracks(session).len())
                 .filter_map(|index| session.track_id(index))
-                .filter(|&track| session.session_clip_id(track, scene).is_some())
-                .map(|track| to_arrangement(track, scene, beat))
                 .collect();
-            if clips.is_empty() {
-                return Err("This scene has no clips.");
-            }
-            Ok(clips)
+            copy_across(session, tracks, scene, beat).ok_or("This scene has no clips.")
         }
         EditDuplicate if scenes < MAX_SCENES => Ok(vec![Command::DuplicateSessionScene { scene }]),
         EditDuplicate => Err("The Session has no room for another scene."),
@@ -115,12 +114,38 @@ fn scene_commands(
     }
 }
 
-fn to_arrangement(track: TrackId, scene: usize, start_beat: f64) -> Command {
-    Command::SessionSlotToArrangement {
-        track,
-        scene,
-        start_beat,
+/// The tracks a cell stands for: its own, or every track below a group (SessionView.cs:726-732).
+fn members(session: &ProjectSession, track: TrackId) -> Vec<TrackId> {
+    let tracks = project_tracks(session);
+    if session
+        .track_index(track)
+        .is_none_or(|index| tracks[index]["type"] != 3)
+    {
+        return vec![track];
     }
+    (0..tracks.len())
+        .filter(|&child| ancestors(session, tracks, child).contains(&track))
+        .filter_map(|child| session.track_id(child))
+        .collect()
+}
+
+/// Every clip of a scene on these tracks, each onto its own track at `start_beat`.
+fn copy_across(
+    session: &ProjectSession,
+    tracks: Vec<TrackId>,
+    scene: usize,
+    start_beat: f64,
+) -> Option<Vec<Command>> {
+    let clips: Vec<_> = tracks
+        .into_iter()
+        .filter(|&track| session.session_clip_id(track, scene).is_some())
+        .map(|track| Command::SessionSlotToArrangement {
+            track,
+            scene,
+            start_beat,
+        })
+        .collect();
+    (!clips.is_empty()).then_some(clips)
 }
 
 fn focused_cell() -> egui::Id {

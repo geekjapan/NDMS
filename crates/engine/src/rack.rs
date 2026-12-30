@@ -703,6 +703,19 @@ impl TrackMidi {
         })
     }
 
+    pub(crate) fn visit_devices(
+        &self,
+        mut visit: impl FnMut(usize, ndms_midi_effects::MidiEffectKind),
+    ) {
+        for stage in &self.stages {
+            if let MidiStage::Leaf(first, chain) = stage {
+                for (offset, kind) in (0..).map_while(|i| Some((i, chain.kind(i)?))) {
+                    visit(first + offset, kind);
+                }
+            }
+        }
+    }
+
     pub(crate) fn visit_racks(&self, mut visit: impl FnMut(usize, &MidiRack)) {
         for stage in &self.stages {
             if let MidiStage::Rack(slot, rack) = stage {
@@ -1033,7 +1046,6 @@ impl TrackMidi {
             // Keep adjacent leaves in one chain so each device sees the
             // duration produced upstream, including an unknown live duration.
             let automation = match stage {
-                _ if matches!(sampling, Sampling::Stopped) => &[][..],
                 MidiStage::Leaf(first, chain) => &self.automation[*first..*first + chain.len()],
                 MidiStage::Rack(slot, _) | MidiStage::Custom(slot, _) => {
                     std::slice::from_ref(&self.automation[*slot])

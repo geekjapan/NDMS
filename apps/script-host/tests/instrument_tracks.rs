@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -53,12 +56,13 @@ fn builtin_tracks_can_be_inspected_and_edited_in_the_run_that_creates_them() {
 
     let tracks = session.document().manifest()["tracks"].as_array().unwrap();
     assert_eq!(tracks.len(), 20);
+    // A new track has no name of its own (InstrumentTools.cs:55).
     let staged_tracks: Vec<_> = (0..20)
         .map(|index| {
             json!([
                 session.track_id(index).unwrap(),
                 "instrument",
-                "Instrument",
+                "",
                 index,
                 false
             ])
@@ -73,14 +77,7 @@ fn builtin_tracks_can_be_inspected_and_edited_in_the_run_that_creates_them() {
     for (kind, track) in tracks.iter().enumerate() {
         assert_eq!(track["type"], 1);
         assert_eq!(track["instrument"]["kind"], kind);
-        assert_eq!(
-            track["name"],
-            if kind == 6 {
-                "Synthetic Volt"
-            } else {
-                "Instrument"
-            }
-        );
+        assert_eq!(track["name"], if kind == 6 { "Synthetic Volt" } else { "" });
     }
     assert_eq!(tracks[6]["sessionSlots"][0]["name"], "Synthetic slot");
     assert_eq!(tracks[6]["midiClips"][0]["notes"][0]["pitch"], 60);
@@ -96,7 +93,7 @@ fn builtin_tracks_can_be_inspected_and_edited_in_the_run_that_creates_them() {
 #[test]
 fn invalid_and_read_only_creation_reject_the_entire_script() {
     let host = host();
-    let mut session = ProjectSession::new(ProjectDocument::new());
+    let session = ProjectSession::new(ProjectDocument::new());
     let stamp = session.stamp();
     let cancel = Cancellation::default();
     let before = session.document().manifest().clone();
@@ -124,11 +121,11 @@ fn invalid_and_read_only_creation_reject_the_entire_script() {
         (read_only, json!({})),
     ] {
         host.approve(Fingerprint::of(source).unwrap());
-        let run = host.prepare(&session, source, arguments).unwrap();
-        assert!(matches!(
-            host.execute(run, &cancel),
-            Err(ScriptError::Rejected(_))
-        ));
+        refused(source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host.prepare(&session, source, arguments.clone()).unwrap();
+            host.execute(run, &cancel)
+        });
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
         assert!(!session.can_undo());
@@ -140,10 +137,10 @@ fn invalid_and_read_only_creation_reject_the_entire_script() {
     "#;
     host.approve(Fingerprint::of(failed_commit).unwrap());
     let run = host.prepare(&session, failed_commit, json!({})).unwrap();
-    let staged = host.execute(run, &cancel).unwrap();
+    // The script can handle this error (CatalogBridge.cs 176-186).
     assert!(matches!(
-        host.commit(&mut session, staged, &cancel),
-        Err(ScriptError::Session(_))
+        host.execute(run, &cancel),
+        Err(ScriptError::Rejected(_))
     ));
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &before);

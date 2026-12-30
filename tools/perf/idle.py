@@ -114,7 +114,8 @@ def run(binary, limit, seconds):
         command = [str(binary), str(project)]
         quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
         if sys.platform != "linux":
-            env = {**os.environ, "HOME": str(home), "NDMS_DESKTOP_STATE_DIR": str(home / "state")}
+            env = {**os.environ, "HOME": str(home), "NDMS_DESKTOP_STATE_DIR": str(home / "state"),
+                   "NDMS_NO_AUDIO_DEVICE": "1"}
             with process(*command, env=env, **quiet) as child:
                 return watch(child, limit, seconds)
         missing = [tool for tool in ("Xvfb", "openbox", "xauth", "xdotool", "xprop") if not shutil.which(tool)]

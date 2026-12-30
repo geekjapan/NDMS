@@ -257,6 +257,24 @@ fn f2024_visibility_and_user_width_survive_relaunch_and_explicit_close() {
     assert_eq!(dock_width(&mut closed), 360.0);
 }
 
+// Nota.App/MainWindow.Scripts.cs 137 opens the panel again when it was open.
+#[test]
+fn f2310_an_open_scripts_panel_is_open_after_a_restart() {
+    let size = vec2(1440.0, 940.0);
+    let mut view = Offscreen::new(size);
+    assert!(!view.app.scripts_visible);
+    for (press, open) in [("Scripts", true), ("Close Scripts", false)] {
+        view.activate(press);
+        let mut storage = Storage::default();
+        eframe::App::save(&mut view.app, &mut storage);
+        view = Offscreen::with_preferences(size, Preferences::load(Some(&storage)));
+        assert_eq!(view.app.scripts_visible, open);
+        let nodes = view.frame(Vec::new());
+        let close = |node: &Node| node.label() == Some("Close Scripts");
+        assert_eq!(nodes.iter().any(|(_, node)| close(node)), open);
+    }
+}
+
 #[test]
 fn f2024_layout_clamps_saved_widths_and_shares_the_scripts_minimum() {
     let size = vec2(1440.0, 940.0);
@@ -744,6 +762,13 @@ fn f2024_manual_search_uses_the_active_translation_and_english_fallback() {
     view.app
         .settings
         .apply_startup_language_override(Some(std::ffi::OsStr::new("ja")));
+    // Asking leaves an empty field behind (Nota AssistantView.cs 327 at ea4778c2).
+    view.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: AccessAction::Focus,
+        target: search,
+        data: None,
+    })]);
+    view.frame(vec![Event::Text("palette".into())]);
     view.activate("Search");
     assert!(view.frame(vec![]).iter().any(|(_, n)| {
         n.value()
@@ -765,7 +790,8 @@ fn f2024_manual_search_walkthrough_reveals_view_without_an_edit() {
     let search = nodes
         .iter()
         .find_map(|(_, node)| {
-            (node.role() == Role::TextInput && node.placeholder() == Some("Search manual"))
+            // The question may have several lines (Nota AssistantView.cs 73-77 at ea4778c2).
+            (node.role() == Role::MultilineTextInput && node.placeholder() == Some("Search manual"))
                 .then(|| node.bounds())
                 .flatten()
         })

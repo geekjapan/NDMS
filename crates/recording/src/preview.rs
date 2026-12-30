@@ -84,6 +84,14 @@ impl TakePreview {
         }
     }
 
+    /// Move an empty linear preview to the frame where its take starts.
+    pub(crate) fn place(&mut self, start: u64) {
+        if self.replay.is_none() {
+            self.start = start;
+            self.end = start;
+        }
+    }
+
     pub fn track(&self) -> usize {
         self.track
     }

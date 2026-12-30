@@ -2,6 +2,7 @@
 // Arp pattern and Groove editor follow Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{self, Rect, Sense, Stroke, StrokeKind, Ui, pos2};
 use ndms_engine::MidiEffectObserver;
 use ndms_session::Stamp;
@@ -47,12 +48,12 @@ pub(super) fn show(
         .data(|data| data.get_temp::<(bool, usize, usize)>(ui.id()))
         .unwrap_or_default();
     ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut groove, false, "Pattern");
+        ui.selectable_value(&mut groove, false, loc("Pattern"));
         ui.selectable_value(&mut groove, true, "Groove");
     });
     if groove {
         ui.horizontal(|ui| {
-            let label = ui.label("Lane");
+            let label = ui.label(loc("Lane"));
             egui::ComboBox::from_id_salt("groove-lane")
                 .width(ui.available_width().min(92.0))
                 .truncate()
@@ -74,6 +75,7 @@ pub(super) fn show(
         panel.choice(ui, 0, "Rate", RATES);
     } else {
         let original = 1000.0 / f64::from(panel.p(2).clamp(0.1, 50.0));
+        let rate = loc("Rate");
         ui.push_id(2, |ui| {
             ui.horizontal(|ui| {
                 let (changed, response, touch) = crate::mixer::number_response_with_touch(
@@ -82,7 +84,7 @@ pub(super) fn show(
                     20.0..=10_000.0,
                     2.0,
                     0,
-                    "Rate",
+                    rate,
                 );
                 panel.automation(ui, &response, 2);
                 let to_hz = |ms: f64| (1000.0 / ms.round().clamp(20.0, 10_000.0)) as f32;
@@ -93,7 +95,7 @@ pub(super) fn show(
                     2,
                     touch.map(|(ms, released)| (f64::from(to_hz(ms)), released)),
                 );
-                let label = ui.add(egui::Label::new("Rate · ms").truncate());
+                let label = ui.add(egui::Label::new(format!("{rate} · ms")).truncate());
                 cv_control(ui, &label, 2);
                 if let Some(ms) = changed {
                     panel.set(2, to_hz(ms));
@@ -106,7 +108,7 @@ pub(super) fn show(
     panel.number(ui, 4, "Octaves", 1.0, "", 0);
     panel.toggle(ui, 8, "Hold");
     if ui
-        .add_enabled(live.is_some(), egui::Button::new("Restart"))
+        .add_enabled(live.is_some(), egui::Button::new(loc("Restart")))
         .on_disabled_hover_text("Available when the device has a current playback graph")
         .clicked()
         && let Some(observer) = live
@@ -266,7 +268,7 @@ fn draw_groove(
         ui.data_mut(|data| data.insert_temp(id, Some(edit)));
     }
     ui.horizontal_wrapped(|ui| {
-        ui.label("Step");
+        ui.label(loc("Step"));
         for i in 0..steps {
             if ui
                 .selectable_label(*step == i, (i + 1).to_string())

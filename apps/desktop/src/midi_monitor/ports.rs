@@ -2,6 +2,7 @@
 // Port selection and labels follow Nota MidiInputPortsWindow and MidiRoutesQuery.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,8 @@ use ndms_session::{Command, MidiInputPort, MidiInputRouting, ProjectSession, Tra
 use serde_json::Value;
 
 use crate::{Action, record::midi_source_uid, settings::Settings};
+
+pub(crate) mod menu;
 
 const PORTS: &str = "midi-track-ports";
 const EDITOR: &str = "midi-track-input-editor";
@@ -36,6 +39,7 @@ pub(crate) struct Ports {
     inputs: BTreeMap<String, Endpoint>,
     outputs: BTreeMap<String, Endpoint>,
     known: bool,
+    mpe: bool,
 }
 
 impl Ports {
@@ -44,6 +48,7 @@ impl Ports {
         let known = inventory.is_some_and(|list| list.error.is_none());
         let mut ports = Ports {
             known,
+            mpe: settings.current.midi_mpe.enabled,
             ..Default::default()
         };
         for id in settings.current.selected_midi_ports() {
@@ -163,6 +168,17 @@ pub(crate) fn overview(ctx: &Context) -> Arc<Ports> {
     })
 }
 
+/// Keeps a port's name in the UI's storage, outside the project, for when the port is away.
+fn remember_name(ctx: &Context, ports: &Ports, uid: &str) {
+    let Some(endpoint) = ports.inputs.get(uid).filter(|port| !port.name.is_empty()) else {
+        return;
+    };
+    ctx.data_mut(|data| {
+        data.get_persisted_mut_or_default::<BTreeMap<String, String>>(Id::new(NAMES))
+            .insert(uid.into(), endpoint.name.clone());
+    });
+}
+
 #[derive(Clone)]
 struct Draft {
     generation: u64,
@@ -239,19 +255,19 @@ pub(crate) fn prepare(
             draft.controls(ui, &ports, saved);
             let ready = draft.ready(&ports);
             if !ready {
-                ui.label("A new MIDI input is unavailable. Reconnect it or clear its channels.");
+                ui.label(loc("A new MIDI input is unavailable. Reconnect it or clear its channels."));
             }
             ready
         } else {
-            ui.label("The saved MIDI inputs changed or cannot be edited safely. Reopen the input settings.");
+            ui.label(loc("The saved MIDI inputs changed or cannot be edited safely. Reopen the input settings."));
             false
         };
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.add_enabled(valid && draft.input != draft.original, egui::Button::new("Apply MIDI inputs")).clicked() {
+            if ui.add_enabled(valid && draft.input != draft.original, egui::Button::new(loc("Apply MIDI inputs"))).clicked() {
                 apply = true;
             }
-            if ui.button("Cancel").clicked() {
+            if ui.button(loc("Cancel")).clicked() {
                 ui.close();
             }
         });
@@ -342,7 +358,9 @@ impl Draft {
                 self.input = MidiInputRouting::Ports(vec![]);
             }
         });
-        ui.small("Select channels for each port. Enable performance inputs in Settings.");
+        ui.small(loc(
+            "Select channels for each port. Enable performance inputs in Settings.",
+        ));
         let mut uids: Vec<_> = ports
             .inputs
             .iter()

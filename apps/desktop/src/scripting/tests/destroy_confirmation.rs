@@ -133,7 +133,7 @@ fn button(nodes: &[(NodeId, Node)], label: &str) -> Option<NodeId> {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn destructive_run_requires_a_fresh_confirmation_and_undoes_as_one_batch() {
     let mut app = Offscreen::reviewed(DESTROY);
     let before = app.session().document().manifest().clone();
@@ -172,7 +172,7 @@ fn destructive_run_requires_a_fresh_confirmation_and_undoes_as_one_batch() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn destructive_confirmation_disappears_after_stale_source_or_session_or_revocation() {
     for invalidation in [
         "source",
@@ -216,7 +216,7 @@ fn destructive_confirmation_disappears_after_stale_source_or_session_or_revocati
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn closing_scripts_discards_destructive_batches_but_preserves_ordinary_runs() {
     for staged in [false, true] {
         let mut app = Offscreen::reviewed(DESTROY);

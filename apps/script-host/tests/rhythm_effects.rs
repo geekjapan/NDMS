@@ -9,6 +9,10 @@
     )
 ))]
 
+mod common;
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -260,13 +264,7 @@ fn invalid_controls_reject_the_entire_batch() {
             }}}});
             "#
         );
-        assert!(
-            matches!(
-                execute(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{call}"
-        );
+        refused(&source, |source| execute(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp, "{call}");
         assert!(!session.can_undo());
     }
@@ -356,12 +354,14 @@ fn listener_cannot_edit_rhythm_controls_even_when_it_catches_the_error() {
     let listener = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let beat = listener
-        .prepare_event(&host, &session, "beat", json!({"beat":1}))
-        .unwrap()
-        .unwrap();
     assert!(matches!(
-        host.execute(beat, listener.cancellation()),
+        common::in_time(|| {
+            let beat = listener
+                .prepare_event(&host, &session, "beat", json!({"beat":1}))
+                .unwrap()
+                .unwrap();
+            host.execute(beat, listener.cancellation())
+        }),
         Err(ScriptError::Rejected(_))
     ));
     assert_eq!(

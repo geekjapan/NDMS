@@ -8,9 +8,10 @@ use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceKind, ProjectSession, RhythmEdit};
 use serde_json::json;
 
-use super::super::{Chain, find_card, parameters, tests};
+use super::super::{Chain, find_card, parameters, parameters::capture_cv_control, tests};
 use super::{KIND, QUIET, Row, STEP_HEIGHT, VELOCITY_HEIGHT, show};
 
+mod card;
 mod samples;
 
 struct Panel {
@@ -18,6 +19,8 @@ struct Panel {
     session: ProjectSession,
     width: f32,
     scope: Option<[f32; 21]>,
+    /// The parameter that a control-voltage cable held at the pointer would reach.
+    cable: std::cell::Cell<Option<usize>>,
     waveform: std::cell::RefCell<super::source::Source>,
 }
 
@@ -34,6 +37,7 @@ impl Panel {
             session: ProjectSession::new(document),
             width,
             scope: None,
+            cable: Default::default(),
             waveform: Default::default(),
         }
     }
@@ -81,26 +85,29 @@ impl Panel {
                 commands.clear();
                 CentralPanel::default().show(ctx, |ui| {
                     let right = ui.max_rect().right();
-                    show(
-                        ui,
-                        card,
-                        Chain {
-                            session,
-                            track,
-                            tracks,
-                            node,
-                            len: 1,
-                            language: Default::default(),
-                        },
-                        &params,
-                        &mut commands,
-                        super::Live {
-                            waveform: &mut self.waveform.borrow_mut(),
-                            scope: self.scope.as_ref().map_or(&[], |s| &s[..]),
-                            actions: None,
-                        },
-                        None,
-                    );
+                    let cable = capture_cv_control(ui, |ui| {
+                        show(
+                            ui,
+                            card,
+                            Chain {
+                                session,
+                                track,
+                                tracks,
+                                node,
+                                len: 1,
+                                language: Default::default(),
+                            },
+                            &params,
+                            &mut commands,
+                            super::Live {
+                                waveform: &mut self.waveform.borrow_mut(),
+                                scope: self.scope.as_ref().map_or(&[], |s| &s[..]),
+                                actions: None,
+                            },
+                            None,
+                        );
+                    });
+                    self.cable.set(cable.map(|(index, _)| index));
                     assert!(
                         ui.min_rect().right() <= right + 1.0,
                         "card expanded to {} past {right}",
@@ -817,6 +824,85 @@ fn rhythm_lane_picker_lists_the_kit_and_card_macro_drag_records_its_own_id() {
         target,
         ndms_session::AutomationTarget::Device { device, param: 85 }
     );
+}
+
+/// RhythmInstrumentCard.cs 154, 172 and 394, MacroPanel.cs 169, AutomationContextMenu.cs.
+#[test]
+fn f1213_every_rhythm_knob_offers_its_lane_and_its_default_value() {
+    use crate::control_automation::{Request, take};
+    use ndms_session::AutomationTarget;
+
+    for (page, text, id) in [
+        ("Perform", "Volume", "volume"),
+        ("Perform", "Glue", "glue"),
+        ("Voice controls", "Drive", "v0_drive"),
+        ("Macros", "0.000", "macro1"),
+    ] {
+        let mut panel = Panel::new(460.);
+        let track = panel.session.track_id(0).unwrap();
+        let device = panel
+            .session
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let index = ndms_session::builtin_instrument_parameter_index(KIND, id).unwrap();
+        panel.click(page, Modifiers::NONE);
+        for _ in 0..12 {
+            panel.frame(vec![]);
+        }
+        let shapes = panel.frame(vec![]).0;
+        let mut at = tests::text_position(&shapes, text);
+        if page != "Macros" {
+            // The number stands before its name, at the left edge of the section.
+            at.x = 44.;
+        }
+        let menu = |panel: &Panel, choice| {
+            let secondary = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            panel.frame(vec![Event::PointerMoved(at)]);
+            panel.frame(vec![
+                Event::PointerMoved(at),
+                secondary(true),
+                secondary(false),
+            ]);
+            panel.click(choice, Modifiers::NONE);
+            take(&panel.ctx).unwrap_or_else(|| panic!("{id}: {choice}"))
+        };
+        let (stamp, request) = menu(&panel, "Show automation");
+        assert_eq!(stamp, panel.session.stamp());
+        let target = AutomationTarget::Device {
+            device,
+            param: index,
+        };
+        assert!(
+            matches!(request, Request::Show(Some(at), shown) if at == track && shown == target),
+            "{id}"
+        );
+
+        let read = |panel: &Panel| panel.session.rhythm_state(track).unwrap().parameters[index];
+        let default = read(&panel);
+        panel
+            .session
+            .apply_manual(
+                panel.session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index,
+                    value: 0.25,
+                }],
+            )
+            .unwrap();
+        assert_eq!(read(&panel), 0.25);
+        let (stamp, request) = menu(&panel, "Reset to default");
+        let Request::Reset(command) = request else {
+            panic!("{id}")
+        };
+        panel.session.apply_manual(stamp, &[command]).unwrap();
+        assert_eq!(read(&panel), default, "{id}");
+    }
 }
 
 #[test]

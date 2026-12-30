@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{
     path::Path,
     sync::{
@@ -299,7 +302,7 @@ fn plugin_edits_require_a_current_direct_grant_and_cannot_accept_a_plugin_id_or_
     for attempt in [
         r#"nota.add_plugin_effect({trackId,catalogIndex:70,pluginId:"vst2:FFFFFFFF",path:"fixture.vst3"})"#,
         r#"nota.set_track_instrument_plugin({trackId,catalogIndex:69})"#,
-        r#"nota.set_device_bypass({trackId,deviceIndex:nota.add_plugin_effect({trackId,catalogIndex:70}),bypassed:false})"#,
+        r#"const deviceIndex=nota.add_plugin_effect({trackId,catalogIndex:70}); nota.set_device_bypass({trackId,deviceIndex,bypassed:false})"#,
     ] {
         let source = format!(
             r#"tool({{can:"change",run({{trackId}}) {{
@@ -307,17 +310,16 @@ fn plugin_edits_require_a_current_direct_grant_and_cannot_accept_a_plugin_id_or_
                 try {{{attempt}}} catch {{}}
             }}}})"#
         );
-        assert!(
+        refused(&source, |source| {
             stage(
                 &host,
                 &session,
-                &source,
+                source,
                 Some(snapshot(true)),
                 live(),
-                &cancel
+                &cancel,
             )
-            .is_err()
-        );
+        });
         assert_eq!(session.document().manifest(), &before);
     }
 
@@ -547,17 +549,16 @@ fn hosted_automation_refuses_missing_revoked_stale_and_tampered_access() {
         let script = format!(
             "tool({{can:'change',run({{trackId}}){{ nota.set_tempo({{bpm:144}}); try {{nota.add_plugin_param_automation({bad});}} catch {{}} }}}})"
         );
-        assert!(
+        refused(&script, |source| {
             stage(
                 &host,
                 &session,
-                &script,
+                source,
                 Some(shared.to_string()),
                 live(),
-                &cancel
+                &cancel,
             )
-            .is_err()
-        );
+        });
     }
     let read_only = r#"tool({can:"read",run({trackId}){
         nota.add_plugin_param_automation({trackId,deviceIndex:1,paramId:"vst2-p41"});

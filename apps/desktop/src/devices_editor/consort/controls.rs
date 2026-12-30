@@ -7,6 +7,7 @@ use crate::devices_editor::{
     parameters::{focus::Scope, instrument_control, record_touch, units::Quantity},
     volt::wheel,
 };
+use crate::settings::loc;
 
 pub(super) struct Controls<'a, 'b> {
     pub card: Card<'a>,
@@ -172,7 +173,7 @@ impl Controls<'_, '_> {
                 if let Some(freq) = freq {
                     self.field(ui, freq, "");
                 } else {
-                    ui.label(theme::secondary("Master"));
+                    ui.label(theme::secondary(loc("Master")));
                 }
                 self.options(ui, wave);
                 patch.indicator(ui, &[I(5 + i), I(4)]);

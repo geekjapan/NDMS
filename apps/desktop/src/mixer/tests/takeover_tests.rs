@@ -164,3 +164,130 @@ fn f1028_escape_and_project_changes_return_the_audio_to_the_curve() {
         assert_eq!(dock.session().document().manifest(), project.manifest());
     }
 }
+
+const PAN: &str = "Keys pan, left to right";
+const MASTER_PAN: &str = "Master pan, left to right";
+
+/// Presses a control and waits longer than a click lasts without moving.
+fn press(dock: &mut Dock, name: &str) -> egui::Pos2 {
+    let at = parity_tests::point(&dock.frame(vec![]), name);
+    dock.frame(vec![egui::Event::PointerMoved(at), button(at, true)]);
+    at
+}
+
+fn wait(dock: &mut Dock, frames: usize) {
+    for _ in 0..frames {
+        dock.frame(vec![]);
+    }
+}
+
+#[test]
+fn f1028_pressing_the_fader_holds_its_level_before_it_moves() {
+    for frames in [1, 80] {
+        let project = stepped();
+        let mut dock = Dock::new(project.clone(), vec2(1020., 780.));
+        let mut player = Player::new(dock.session());
+        for cancel in [true, false] {
+            let at = press(&mut dock, GAIN);
+            player.control.seek_beat(6.);
+            dock.app.playback.beat = 6.;
+            wait(&mut dock, frames);
+            close(player.gain(&dock), 0.25);
+            assert!(!dock.session().can_undo());
+            if cancel {
+                dock.frame(vec![key(egui::Key::Escape)]);
+                close(player.gain(&dock), 1.);
+            }
+            dock.frame(vec![button(at, false)]);
+            assert_eq!(dock.session().has_automation_overrides(), !cancel);
+            // The next press is a new one, not the second half of a double-click.
+            dock.app.playback.beat = 0.;
+            wait(&mut dock, 40);
+        }
+        player.publish(dock.session());
+        close(player.gain(&dock), 0.25);
+        dock.app
+            .dispatch(crate::Action::ReenableAutomation, &dock.ctx);
+        player.publish(dock.session());
+        close(player.gain(&dock), 1.);
+        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+        assert_eq!(dock.session().document().manifest(), project.manifest());
+        assert!(!dock.session().can_undo());
+    }
+}
+
+#[test]
+fn f1028_a_click_leaves_the_compact_meter_fader_on_its_curve() {
+    for frames in [1, 80] {
+        let project = stepped();
+        let mut dock = Dock::new(project.clone(), vec2(1020., 780.));
+        let mut player = Player::new(dock.session());
+        dock.ctx.data_mut(|data| {
+            data.insert_persisted(Id::new("mixer-strip-layout"), StripLayout::Compact)
+        });
+        let at = press(&mut dock, GAIN);
+        player.control.seek_beat(6.);
+        wait(&mut dock, frames);
+        close(player.gain(&dock), 1.);
+        dock.frame(vec![button(at, false)]);
+        close(player.gain(&dock), 1.);
+        assert!(!dock.session().has_automation_overrides());
+        assert_eq!(dock.session().document().manifest(), project.manifest());
+    }
+}
+
+#[test]
+fn f1028_pressing_a_pan_control_takes_over_only_its_own_lane() {
+    for layout in [StripLayout::Full, StripLayout::Compact] {
+        for name in [PAN, MASTER_PAN] {
+            let project = automation_ramp();
+            let mut manifest = project.manifest().clone();
+            manifest["master"]["pan"] = json!(0.25);
+            manifest["master"]["automation"] =
+                json!([{"target":1,"points":[{"beat":0,"value":0.5}]}]);
+            let project = project.with_manifest(manifest).unwrap();
+            let mut dock = Dock::new(project.clone(), vec2(1020., 780.));
+            dock.ctx
+                .data_mut(|data| data.insert_persisted(Id::new("mixer-strip-layout"), layout));
+            let master = name == MASTER_PAN;
+            let at = press(&mut dock, name);
+            wait(&mut dock, 80);
+            let stamp = dock.session().stamp();
+            let held = if master {
+                take_master_pan_preview(&dock.ctx, stamp).map(f64::from)
+            } else {
+                map_mix_previews(&dock.ctx, stamp).find_map(|(fader, value)| {
+                    matches!(fader, ndms_remote::Fader::Pan(_)).then_some(value)
+                })
+            };
+            assert_eq!(held, Some(if master { 0.25 } else { -0.5 }), "{name}");
+            dock.frame(vec![button(at, false)]);
+            let session = dock.session();
+            let track = session.track_id(0).unwrap();
+            assert_eq!(session.track_mix_overrides(track), [false, !master]);
+            assert_eq!(
+                session.overridden_automation(None).count(),
+                usize::from(master)
+            );
+            let mut expected = project.manifest().clone();
+            if !master {
+                expected["tracks"][0]["pan"] = json!(-0.5);
+            }
+            assert_eq!(session.document().manifest(), &expected);
+        }
+    }
+}
+
+#[test]
+fn f1028_double_clicking_an_automated_fader_still_resets_it() {
+    for (name, field, value) in [(GAIN, "volume", 1.), (PAN, "pan", 0.)] {
+        let mut dock = Dock::new(automation_ramp(), vec2(1020., 780.));
+        let at = press(&mut dock, name);
+        for pressed in [false, true, false] {
+            dock.frame(vec![button(at, pressed)]);
+        }
+        let track = &dock.session().document().manifest()["tracks"][0];
+        assert_eq!(track[field], value, "{name}");
+        assert!(dock.session().has_automation_overrides());
+    }
+}

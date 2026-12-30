@@ -14,6 +14,9 @@ use crate::wire::Edit;
 
 mod consolidation;
 mod launcher;
+mod moves;
+
+pub(crate) use moves::ClipMove;
 
 const MAX_CLIPS: usize = 2048;
 const MAX_COPY_METADATA_BYTES: usize = 128 * 1024;
@@ -37,10 +40,14 @@ struct ControllerLane {
     curves: Vec<f64>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Arrangement {
     tracks: BTreeMap<u32, ClipTrack>,
     scene_count: Option<usize>,
+    /// The project tempo. Moved audio is cut on it unless `tempo_lanes` plays another one.
+    project_bpm: Option<f64>,
+    /// The tempo lanes that audio plays on. None when they exceed the snapshot limit.
+    tempo_lanes: Option<Value>,
     launcher: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) active_slots: Option<BTreeMap<u32, usize>>,
@@ -55,7 +62,7 @@ pub(crate) struct Arrangement {
     slots_need_refresh: bool,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct ClipTrack {
     order: usize,
     slots: Option<BTreeMap<usize, Clip>>,
@@ -65,6 +72,8 @@ struct ClipTrack {
     midi_count: usize,
     clip_count: usize,
     clips: Vec<Clip>,
+    #[serde(skip)]
+    clips_unknown: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -82,6 +91,9 @@ struct Clip {
     active: bool,
     timing: Option<consolidation::Timing>,
     has_note_playback_data: bool,
+    /// Imported audio that plays at its own seconds after a tempo change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keeps_timing: bool,
     source: Option<u64>,
     notes: Option<Vec<SessionNote>>,
     controllers: Option<Controllers>,
@@ -109,6 +121,7 @@ pub(crate) struct ControllerInfo<'a> {
 impl Arrangement {
     pub(crate) fn capture<'a>(
         document: &ProjectDocument,
+        tempo_overridden: bool,
         tracks: impl Iterator<Item = (u32, &'a Value)>,
     ) -> Self {
         let manifest = document.manifest();
@@ -192,6 +205,7 @@ impl Arrangement {
                         midi_count: midi.len(),
                         clip_count,
                         clips,
+                        clips_unknown: false,
                     },
                 )
             })
@@ -199,6 +213,12 @@ impl Arrangement {
         Self {
             tracks,
             scene_count,
+            project_bpm: if manifest["transport"]["bpm"].is_null() {
+                Some(120.)
+            } else {
+                manifest["transport"]["bpm"].as_f64()
+            },
+            tempo_lanes: moves::capture_clock(manifest, tempo_overridden),
             launcher,
             active_slots: None,
             sections: Sections::capture(&manifest["sections"]),
@@ -274,9 +294,7 @@ impl Arrangement {
     pub(crate) fn clips(&self, track_id: u32) -> Result<Vec<ClipInfo<'_>>, &'static str> {
         self.require_current_clips()?;
         let track = self.tracks.get(&track_id).ok_or("unknown trackId")?;
-        if track.clips.len() != track.clip_count {
-            return Err("clip overview exceeds its size limit");
-        }
+        track.require_all_clips()?;
         Ok(track
             .clips
             .iter()
@@ -301,6 +319,7 @@ impl Arrangement {
         let Some(track) = self.tracks.get(&track_id) else {
             return Ok(&[]);
         };
+        track.require_known_clips()?;
         if clip_index >= track.midi_count {
             return Ok(&[]);
         }
@@ -321,6 +340,7 @@ impl Arrangement {
         let Some(track) = self.tracks.get(&track_id) else {
             return Ok(Vec::new());
         };
+        track.require_known_clips()?;
         if clip_index >= track.midi_count {
             return Ok(Vec::new());
         }
@@ -342,6 +362,7 @@ impl Arrangement {
     pub(crate) fn stage_twin_clip(&mut self, track_id: u32) -> Result<usize, &'static str> {
         self.require_current_clip_indices()?;
         let track = self.tracks.get_mut(&track_id).ok_or("unknown trackId")?;
+        track.require_known_clips()?;
         let index = track.midi_count;
         track.midi_count += 1;
         track.clip_count += 1;
@@ -411,7 +432,10 @@ impl Arrangement {
         self.stage_launcher_settings(edit)?;
         match edit {
             Edit::SetScene(_) => Ok(EditResult::Value(Value::Null)),
-            Edit::SetTempo { .. } => Ok(EditResult::Void),
+            Edit::SetTempo { bpm } => {
+                self.project_bpm = Some(*bpm);
+                Ok(EditResult::Void)
+            }
             Edit::ArrangementClipToSession {
                 track_id,
                 clip_index,
@@ -631,10 +655,9 @@ impl Arrangement {
                 track_id,
                 clip_index,
                 new_start_beat,
-            } => {
-                self.clip_mut(*track_id, *clip_index)?.start_beat = new_start_beat.max(0.);
-                Ok(EditResult::Void)
-            }
+            } => self
+                .move_clip(*track_id, *clip_index, new_start_beat.max(0.))
+                .map(EditResult::ClipMoved),
             Edit::TrimClip {
                 track_id,
                 clip_index,
@@ -726,6 +749,7 @@ impl Arrangement {
         let Some(track) = self.tracks.get_mut(&track_id) else {
             return Ok(EditResult::Unchanged(json!(false)));
         };
+        track.require_known_clips()?;
         let mut clip = track
             .clips
             .get(clip_index)
@@ -850,7 +874,7 @@ impl Arrangement {
         start: f64,
         end: f64,
     ) -> Result<EditResult, &'static str> {
-        if track_ids.len() > crate::wire::MAX_EDITS {
+        if track_ids.len() > crate::wire::MAX_BATCH_ITEMS {
             return Err("too many tracks to consolidate");
         }
         if end <= start + 1e-9 || track_ids.is_empty() {
@@ -871,9 +895,7 @@ impl Arrangement {
             if !track.instrument {
                 return Err("script consolidation requires instrument tracks");
             }
-            if track.clips.len() != track.clip_count {
-                return Err("clip overview exceeds its size limit");
-            }
+            track.require_all_clips()?;
             let Some(plan) = consolidation::plan(&track.clips[..track.midi_count], start, end)?
             else {
                 continue;
@@ -931,6 +953,7 @@ impl Arrangement {
         let mut targets = Vec::new();
         if let Some(source) = clip.source {
             for track in self.tracks.values_mut() {
+                track.require_known_clips()?;
                 if track.midi_count > track.clips.len() && !notes.is_empty() {
                     return Err("linked clips exceed the script snapshot limit");
                 }
@@ -976,10 +999,10 @@ impl Arrangement {
     }
 
     fn clip_mut(&mut self, track_id: u32, clip_index: usize) -> Result<&mut Clip, &'static str> {
-        self.tracks
-            .get_mut(&track_id)
-            .and_then(|track| track.clips.get_mut(clip_index))
-            .ok_or("unknown or unavailable clip index")
+        let missing = "unknown or unavailable clip index";
+        let track = self.tracks.get_mut(&track_id).ok_or(missing)?;
+        track.require_known_clips()?;
+        track.clips.get_mut(clip_index).ok_or(missing)
     }
 }
 
@@ -987,6 +1010,7 @@ pub(crate) enum EditResult {
     Void,
     Value(Value),
     Unchanged(Value),
+    ClipMoved(ClipMove),
     ArrangementClipCopy {
         length: f64,
         bpm: f64,
@@ -1000,7 +1024,7 @@ pub(crate) enum EditResult {
 impl EditResult {
     pub(crate) fn into_reply(self) -> (bool, Option<Value>) {
         match self {
-            Self::Void => (true, None),
+            Self::Void | Self::ClipMoved(_) => (true, None),
             Self::Value(value) => (true, Some(value)),
             Self::Unchanged(value) => (false, Some(value)),
             Self::ArrangementClipCopy { .. } => (true, Some(json!(true))),
@@ -1010,6 +1034,23 @@ impl EditResult {
 }
 
 impl ClipTrack {
+    fn require_known_clips(&self) -> Result<(), &'static str> {
+        if self.clips_unknown {
+            return Err(
+                "the clips of this track need a new script run after a move the snapshot cannot follow",
+            );
+        }
+        Ok(())
+    }
+
+    fn require_all_clips(&self) -> Result<(), &'static str> {
+        self.require_known_clips()?;
+        if self.clips.len() != self.clip_count {
+            return Err("clip overview exceeds its size limit");
+        }
+        Ok(())
+    }
+
     fn slots(&self) -> Result<&BTreeMap<usize, Clip>, &'static str> {
         self.slots
             .as_ref()
@@ -1023,9 +1064,7 @@ impl ClipTrack {
     }
 
     fn insert_midi(&mut self, clip: Clip) -> Result<usize, &'static str> {
-        if self.clips.len() != self.clip_count {
-            return Err("clip overview exceeds its size limit");
-        }
+        self.require_all_clips()?;
         let index = self.midi_count;
         self.clips.insert(index, clip);
         self.midi_count += 1;
@@ -1047,6 +1086,7 @@ impl Clip {
             active: true,
             timing: Some(consolidation::Timing::default()),
             has_note_playback_data: false,
+            keeps_timing: false,
             source: None,
             notes: Some(Vec::new()),
             controllers: Some(BTreeMap::new()),
@@ -1096,6 +1136,7 @@ impl Clip {
             timing: consolidation::Timing::capture(clip, timing_budget),
             source: clip["clipSourceId"].as_u64().filter(|id| *id != 0),
             has_note_playback_data,
+            keeps_timing: !clip["retainedTiming"].is_null(),
             notes,
             controllers: is_midi
                 .then(|| capture_controllers(&clip["controllers"], controller_budget))

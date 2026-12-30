@@ -2,6 +2,7 @@
 // Volt wheel behavior follows Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{self, Context, Id, Ui, ViewportId};
 use ndms_engine::LiveMidiEvent;
 use ndms_instruments::PitchWheel;
@@ -212,7 +213,7 @@ fn turn(
         info.current_text_value = Some(readout.clone());
         info
     });
-    ui.label(crate::theme::secondary("Pitch"));
+    ui.label(crate::theme::secondary(loc("Pitch")));
     ui.label(readout);
     (response, touch)
 }

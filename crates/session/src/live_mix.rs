@@ -8,10 +8,10 @@ use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
 use crate::curves::overrides::ManualTarget;
-use crate::identity::items;
+use crate::identity::{DevicePosition, items};
 use crate::{
-    AutomationTarget, Command, EditPreview, History, ProjectSession, SessionError, Snapshot, Stamp,
-    TrackId, routing,
+    AutomationTarget, BuiltinDeviceEdit, Command, DeviceId, DeviceKind, EditPreview, History,
+    ProjectSession, RackEdit, SessionError, Snapshot, Stamp, TrackId, device, rack_edit, routing,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,8 +28,21 @@ pub(super) enum LiveMix {
     Tempo,
     Meter,
     Loop,
+    Metronome,
+    Input(TrackId),
+    MasterVolume,
+    Device(TrackId, DeviceKind, usize, DeviceValue),
     /// A value that a playing MIDI effect wrote to its own parameter.
     Played(crate::played::PlayedParameter),
+}
+
+/// One value of a built-in device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeviceValue {
+    Bypass,
+    Parameter(usize),
+    /// A knob of the track's instrument rack.
+    Macro(usize),
 }
 
 /// A control a listener can keep or temporarily override. Mute and solo share state.
@@ -37,8 +50,29 @@ pub(super) enum LiveMix {
 pub struct ListenerTarget(LiveMix);
 
 impl ListenerTarget {
-    pub fn of(command: &Command) -> Option<Self> {
-        LiveMix::listener(command).map(Self)
+    /// Every control that the command moves, each with the part of the command that moves it.
+    pub fn split(command: &Command) -> Option<Vec<(Self, Command)>> {
+        if let Command::SetBuiltinDeviceParameters {
+            track,
+            chain,
+            device_index,
+            ref values,
+        } = *command
+        {
+            let part = |&(index, value): &(usize, f64)| {
+                let target = DeviceValue::Parameter(index);
+                let command = Command::SetBuiltinDeviceParameters {
+                    track,
+                    chain,
+                    device_index,
+                    values: vec![(index, value)],
+                };
+                let target = LiveMix::Device(track, chain, device_index, target);
+                (Self(target), command)
+            };
+            return Some(values.iter().map(part).collect());
+        }
+        LiveMix::listener(command).map(|target| vec![(Self(target), command.clone())])
     }
 
     pub fn unchanged_since(
@@ -48,6 +82,41 @@ impl ListenerTarget {
     ) -> bool {
         before.stamp.generation == session.stamp.generation
             && self.0.unchanged(&before.current, &session.current)
+    }
+}
+
+/// What an audio track records, by identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordSource {
+    Hardware,
+    Master,
+    Track(Option<TrackId>),
+}
+
+impl RecordSource {
+    fn of(row: &Value, snapshot: &Snapshot) -> Self {
+        match row["recordInput"].as_i64().unwrap_or(0) {
+            0 => Self::Hardware,
+            source @ 2.. => Self::Track(
+                usize::try_from(source - 2)
+                    .ok()
+                    .and_then(|index| snapshot.ids.0.get(index))
+                    .map(|row| row.id),
+            ),
+            _ => Self::Master,
+        }
+    }
+
+    /// The manifest value in another snapshot. None when that track is not in it.
+    fn stored(self, snapshot: &Snapshot) -> Option<i64> {
+        match self {
+            Self::Hardware => Some(0),
+            Self::Master => Some(-1),
+            Self::Track(track) => {
+                let index = snapshot.ids.track_index(track?)?;
+                Some(i64::try_from(index).ok()? + 2)
+            }
+        }
     }
 }
 
@@ -71,6 +140,21 @@ impl LiveMix {
             .filter(|v| !v.is_empty())
     }
 
+    /// A control the original keeps on the transport or the live track, outside its undo
+    /// history (EngineTransport.cpp:191-208, TrackLifecycle.cpp:48-53 and 96-115,
+    /// EngineRecordingInputs.cpp:95-124).
+    fn outside_history(command: &Command) -> Option<Self> {
+        match *command {
+            Command::SetMute { .. }
+            | Command::SetSolo { .. }
+            | Command::SetSend { .. }
+            | Command::SetLoop { .. } => Self::listener(command),
+            Command::SetMetronome { .. } => Some(Self::Metronome),
+            Command::SetTrackRecordInput { track, .. } => Some(Self::Input(track)),
+            _ => None,
+        }
+    }
+
     fn listener(command: &Command) -> Option<Self> {
         match *command {
             Command::SetVolume { track, .. } => Some(Self::Volume(track)),
@@ -83,6 +167,23 @@ impl LiveMix {
                 Some(Self::Mute(track))
             }
             Command::SetSend { track, bus, .. } => Some(Self::Send(track, bus)),
+            Command::SetMasterVolume { .. } => Some(Self::MasterVolume),
+            Command::EditBuiltinDevice {
+                track,
+                action: BuiltinDeviceEdit::SetBypass { chain, index, .. },
+            } => Some(Self::Device(track, chain, index, DeviceValue::Bypass)),
+            Command::EditTrackRack {
+                track,
+                edit:
+                    RackEdit::SetMacro {
+                        index,
+                        value: Some(_),
+                        name: None,
+                    },
+            } => {
+                let value = DeviceValue::Macro(index);
+                Some(Self::Device(track, DeviceKind::Instrument, 0, value))
+            }
             _ => None,
         }
     }
@@ -100,7 +201,11 @@ impl LiveMix {
             Self::Tempo => &["bpm"],
             Self::Meter => &["timeSigNumerator", "timeSigDenominator"],
             Self::Loop => &["loopOn", "loopStart", "loopEnd"],
-            Self::Send(..) | Self::Played(_) => &[],
+            Self::Metronome => &["metronomeOn"],
+            // The source is a manifest position, so [RecordSource] follows the track instead.
+            Self::Input(_) => &["inputChannels", "inputFirst", "inputWidth"],
+            Self::MasterVolume => &["masterVolume"],
+            Self::Send(..) | Self::Device(..) | Self::Played(_) => &[],
         }
     }
 
@@ -113,10 +218,16 @@ impl LiveMix {
             | Self::Volume(track)
             | Self::Pan(track)
             | Self::Name(track)
-            | Self::Color(track) => track,
-            Self::Tempo | Self::Meter | Self::Loop | Self::CueVolume | Self::Played(_) => {
-                return Ok(None);
-            }
+            | Self::Color(track)
+            | Self::Input(track)
+            | Self::Device(track, ..) => track,
+            Self::Tempo
+            | Self::Meter
+            | Self::Loop
+            | Self::CueVolume
+            | Self::Metronome
+            | Self::MasterVolume
+            | Self::Played(_) => return Ok(None),
         };
         snapshot
             .ids
@@ -141,7 +252,66 @@ impl LiveMix {
         }
     }
 
+    /// The device and its value, or None when the device is gone or keeps the value elsewhere.
+    fn device_value(self, snapshot: &Snapshot) -> Option<(DeviceId, f64)> {
+        let Self::Device(track, kind, index, value) = self else {
+            return None;
+        };
+        let track = snapshot.ids.track_index(track)?;
+        let id = *snapshot.ids.0[track].devices(kind).get(index)?;
+        let position = DevicePosition { track, kind, index };
+        let document = &snapshot.document;
+        let node = device::node(document.manifest(), position);
+        let value = match value {
+            DeviceValue::Bypass => f64::from(node["bypassed"] == true),
+            DeviceValue::Parameter(index) => {
+                *kind.builtin_parameter_values(document, node)?.get(index)?
+            }
+            DeviceValue::Macro(index) => {
+                let rack = rack_edit::read_at(document, node, position).ok()?;
+                f64::from(*rack.macro_values.get(index)?)
+            }
+        };
+        Some((id, value))
+    }
+
+    /// The command that gives this device the value it has in the snapshot.
+    fn device_command(self, snapshot: &Snapshot) -> Option<Command> {
+        let Self::Device(track, chain, index, target) = self else {
+            return None;
+        };
+        let (_, value) = self.device_value(snapshot)?;
+        Some(match target {
+            DeviceValue::Bypass => Command::EditBuiltinDevice {
+                track,
+                action: BuiltinDeviceEdit::SetBypass {
+                    chain,
+                    index,
+                    bypassed: value != 0.,
+                },
+            },
+            DeviceValue::Parameter(parameter) => Command::SetBuiltinDeviceParameters {
+                track,
+                chain,
+                device_index: index,
+                values: vec![(parameter, value)],
+            },
+            DeviceValue::Macro(index) => Command::EditTrackRack {
+                track,
+                edit: RackEdit::SetMacro {
+                    index,
+                    value: Some(value),
+                    name: None,
+                },
+            },
+        })
+    }
+
     fn unchanged(self, before: &Snapshot, other: &Snapshot) -> bool {
+        if matches!(self, Self::Device(..)) {
+            let value = self.device_value(before);
+            return value.is_some() && value == self.device_value(other);
+        }
         let (Ok(a), Ok(b)) = (self.row(before), self.row(other)) else {
             return false;
         };
@@ -159,6 +329,10 @@ impl LiveMix {
                 };
                 let level = |row: &Value| row["sends"][bus as usize].as_f64().unwrap_or(0.);
                 destination(before) == destination(other) && level(a) == level(b)
+            }
+            Self::Input(_) => {
+                RecordSource::of(a, before) == RecordSource::of(b, other)
+                    && self.fields().iter().all(|&key| a[key] == b[key])
             }
             _ => self.fields().iter().all(|&key| a[key] == b[key]),
         }
@@ -237,10 +411,12 @@ impl ProjectSession {
     ) -> Result<ListenerEdit, SessionError> {
         let mut controls = Vec::new();
         for command in commands {
-            let control = LiveMix::listener(command)
+            let targets = ListenerTarget::split(command)
                 .ok_or(SessionError::InvalidEdit("listener cannot keep this edit"))?;
-            if !controls.contains(&control) {
-                controls.push(control);
+            for (ListenerTarget(control), _) in targets {
+                if !controls.contains(&control) {
+                    controls.push(control);
+                }
             }
         }
         Ok(ListenerEdit {
@@ -382,6 +558,22 @@ impl ProjectSession {
         Ok(Some(step))
     }
 
+    /// Apply one control that is not an undo step in the original: a send, mute, solo, the
+    /// loop, the metronome or a record input. Undo then takes back the edit before it, and
+    /// keeps this value. Any other command is an ordinary edit.
+    pub fn apply_outside_history(
+        &mut self,
+        expected: Stamp,
+        command: Command,
+    ) -> Result<Stamp, SessionError> {
+        match LiveMix::outside_history(&command) {
+            Some(control) if self.preview_group.is_none() => {
+                self.apply_live_mix(expected, &[command], &[control])
+            }
+            _ => self.apply(expected, &[command]),
+        }
+    }
+
     pub(super) fn apply_live_mix(
         &mut self,
         expected: Stamp,
@@ -390,6 +582,16 @@ impl ProjectSession {
     ) -> Result<Stamp, SessionError> {
         let preview = self.preview(expected, commands)?;
         self.commit_live_mix(preview, controls)
+    }
+}
+
+fn copy_fields(row: &Value, target: &mut serde_json::Map<String, Value>, fields: &[&str]) {
+    for &key in fields {
+        if let Some(value) = row.get(key) {
+            target.insert(key.into(), value.clone());
+        } else {
+            target.remove(key);
+        }
     }
 }
 
@@ -413,6 +615,9 @@ impl Snapshot {
         let mut manifest = document.manifest().clone();
         let mut connections = Vec::new();
         for &control in mix {
+            if matches!(control, LiveMix::Device(..)) {
+                continue;
+            }
             let row = control.row(live)?;
             let index = control.owner(self)?;
             if control == LiveMix::Tempo {
@@ -424,6 +629,28 @@ impl Snapshot {
                 None => &mut manifest[control.section()],
             };
             match (control, index) {
+                (LiveMix::Input(_), Some(_)) => {
+                    // A source that this state does not have keeps the state's own input.
+                    let Some(source) = RecordSource::of(row, live).stored(self) else {
+                        continue;
+                    };
+                    let old = target["recordInput"].as_i64().unwrap_or(0);
+                    let picked = control.fields().iter().all(|&key| row[key] == target[key]);
+                    let same_input = old == source && (source != 0 || picked);
+                    let target = crate::edit::object(target, "live control owner")?;
+                    if old != source {
+                        target.insert("recordInput".into(), json!(source));
+                    }
+                    copy_fields(row, target, control.fields());
+                    // The restored state may have monitored another input. It must not open
+                    // this one, which nobody is listening to now.
+                    if !same_input
+                        && row["monitor"] != true
+                        && target.get("monitor").is_some_and(|value| value == true)
+                    {
+                        target.insert("monitor".into(), json!(false));
+                    }
+                }
                 (LiveMix::Send(_, bus), Some(index)) => {
                     let level = row["sends"][bus as usize].as_f64().unwrap_or(0.);
                     let previous = target["sends"][bus as usize].as_f64().unwrap_or(0.);
@@ -438,13 +665,7 @@ impl Snapshot {
                         *target = json!({});
                     }
                     let target = crate::edit::object(target, "live control owner")?;
-                    for &key in control.fields() {
-                        if let Some(value) = row.get(key) {
-                            target.insert(key.into(), value.clone());
-                        } else {
-                            target.remove(key);
-                        }
-                    }
+                    copy_fields(row, target, control.fields());
                 }
             }
         }
@@ -463,9 +684,25 @@ impl Snapshot {
                 }
             }
         }
-        Ok(Self {
+        let mut kept = Self {
             document: Arc::new(document.with_same_audio_order(manifest)?),
             ids: self.ids.clone(),
-        })
+        };
+        let stamp = Stamp {
+            generation: 0,
+            revision: 0,
+        };
+        for command in mix
+            .iter()
+            .filter_map(|control| control.device_command(live))
+        {
+            // A value that the older project cannot take stays as it was there.
+            let command = std::slice::from_ref(&command);
+            let edit = |candidate: &mut crate::edit::Candidate<'_>| candidate.apply_all(command);
+            if let Ok(preview) = kept.build_preview(stamp, edit, false) {
+                kept = preview.snapshot;
+            }
+        }
+        Ok(kept)
     }
 }

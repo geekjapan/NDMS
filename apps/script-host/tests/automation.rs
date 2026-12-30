@@ -10,6 +10,10 @@
     )
 ))]
 
+mod common;
+mod refused;
+
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -177,13 +181,7 @@ fn reject_display_parameters_before_a_script_observes_a_new_lane() {
             }}
         }}}})"#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{call}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp);
     }
 }
@@ -244,13 +242,7 @@ fn unsupported_lanes_keep_their_slots_and_caught_edit_errors_reject_the_batch() 
             }}}})
         "#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{bad}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
     }
@@ -351,11 +343,14 @@ fn published_changes_work_but_published_destruction_and_watch_edits_fail() {
             let watch = host
                 .start_listeners(&session, &review, &inspection)
                 .unwrap();
-            let run = watch
-                .prepare_event(&host, &session, "beat", json!({"beat":1}))
-                .unwrap()
-                .unwrap();
-            let result = host.execute(run, watch.cancellation()).map(|_| ());
+            let result = common::in_time(|| {
+                let run = watch
+                    .prepare_event(&host, &session, "beat", json!({"beat":1}))
+                    .unwrap()
+                    .unwrap();
+                host.execute(run, watch.cancellation())
+            })
+            .map(|_| ());
             assert!(
                 matches!(result, Err(ScriptError::Rejected(_))),
                 "{result:?}"

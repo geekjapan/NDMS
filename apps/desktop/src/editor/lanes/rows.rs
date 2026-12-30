@@ -12,7 +12,7 @@ use rack_midi::{LaneKey, LaneKey::Flat as Address};
 
 use super::*;
 use crate::{
-    arrangement::{ClipClipboardAction, Scale, clipboard_shortcut, delete_pressed},
+    arrangement::Scale,
     control_automation::{self, Request},
     custom_devices::{self, Device, Review, Target},
     devices_editor::HostedFocus,
@@ -90,6 +90,8 @@ impl Control {
 enum Drag {
     Point(usize),
     Bend(usize),
+    /// Added by the second press of a double-click, saved on release.
+    New(Point),
 }
 
 struct Owner<'a> {
@@ -132,7 +134,7 @@ impl<'a> Owner<'a> {
         if ui
             .push_id(
                 ("reenable-lane", stamp.generation, stamp.revision, index),
-                |ui| ui.button("Re-enable automation"),
+                |ui| ui.button(crate::settings::loc("Re-enable automation")),
             )
             .inner
             .clicked()
@@ -615,7 +617,7 @@ impl<'a> Owner<'a> {
         }
         option(ui, PAN, "Pan".into(), false);
         if self.node["type"] == 1 && self.id().is_some() {
-            ui.menu_button("MIDI controllers", |ui| {
+            ui.menu_button(crate::settings::loc("MIDI controllers"), |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(260.)
                     .show(ui, |ui| {
@@ -686,7 +688,7 @@ impl<'a> Owner<'a> {
                         .show(ui, |ui| {
                             let controls = row.controls(self, kind, index);
                             if controls.is_empty() {
-                                ui.weak("No editable parameters");
+                                ui.weak(crate::settings::loc("No editable parameters"));
                             }
                             for (id, control) in controls {
                                 option(ui, *id, control.label(), false);
@@ -1278,6 +1280,8 @@ impl ArrangementLanes {
                 AutomationTarget::Device { .. }
                     | AutomationTarget::MasterDevice { .. }
                     | AutomationTarget::RackCustom { .. }
+                    | AutomationTarget::RackMidi { .. }
+                    | AutomationTarget::HostedDevice { .. }
             )
         {
             let node = owner.track.map_or(ndms_engine::NodeId::Master, |track| {
@@ -1594,11 +1598,17 @@ impl Row {
                     i.pointer.button_released(primary),
                 )
             });
+            let double = press.is_some_and(|(at, _)| {
+                (response.is_pointer_button_down_on() || response.clicked_by(primary))
+                    && crate::workspace_ui::pointer_double_press(&response, at)
+            });
             if cancel || (!pressed && !released) {
                 self.drag = None;
             } else if response.double_clicked_by(primary)
+                && press.is_some()
                 && let Some(p) = response.interact_pointer_pos()
             {
+                // Both ends of the click arrived in one frame.
                 self.clear_drag();
                 self.edit.automation_range = None;
                 if let Some(index) = near(p) {
@@ -1623,19 +1633,63 @@ impl Row {
             {
                 self.edit.automation_range = None;
                 let drag = if let Some(index) = near(press) {
-                    Some(Drag::Point(index))
+                    if double {
+                        out.push(change_point(lane.target, points, index, None));
+                        None
+                    } else {
+                        Some(Drag::Point(index))
+                    }
                 } else if bend {
                     plot.hit(points, press).map(Drag::Bend)
                 } else {
-                    None
+                    double.then(|| {
+                        Drag::New(Point {
+                            time: beat(press),
+                            value: value(press, None),
+                            curve: 0.,
+                        })
+                    })
                 };
                 self.drag = drag.map(|drag| (drag, ui.ctx().cumulative_frame_nr()));
-            } else if response.clicked() && !alt {
+            } else if response.clicked() && !alt && !matches!(self.drag, Some((Drag::New(_), _))) {
                 self.drag = None;
                 self.edit.automation_range = None;
             }
-            if let Some(((drag, started), p)) = self.drag.zip(pointer)
-                && (response.dragged_by(primary) || response.drag_stopped_by(primary))
+            let dragged = response.dragged_by(primary) || response.drag_stopped_by(primary);
+            let preview = |started, change, command| AutomationPreview {
+                gesture: (response.id, started),
+                change,
+                target: lane.target,
+                device_lane: lane.device_lane,
+                commands: vec![command],
+            };
+            if let Some(((Drag::New(mut point), started), p)) = self.drag.zip(pointer) {
+                if dragged {
+                    let index = points.partition_point(|other| other.time <= point.time);
+                    let from = index.checked_sub(1).map_or(0., |i| points[i].time);
+                    let to = points.get(index).map_or(f64::MAX, |next| next.time);
+                    point.time = beat(p).clamp(from, to);
+                    point.value = value(p, ui.input(|i| i.modifiers.shift).then_some(point.value));
+                }
+                let group = beat_group(points, point.time);
+                let command = point_command(
+                    lane.target,
+                    point.time,
+                    (!group.is_empty()).then_some(group.len()),
+                    Some(point),
+                );
+                view.to_mut().insert(group.end, point);
+                if released {
+                    out.push(command);
+                } else if dragged {
+                    let change = AutomationChange::Point {
+                        beat: point.time,
+                        value: point.value,
+                    };
+                    self.drag_preview = Some(preview(started, change, command));
+                }
+            } else if let Some(((drag, started), p)) = self.drag.zip(pointer)
+                && dragged
             {
                 let edited = view.to_mut();
                 let (index, change) = match drag {
@@ -1671,19 +1725,14 @@ impl Row {
                         highlighted = Some(index);
                         (index, AutomationChange::Bend(edited[index].curve))
                     }
+                    Drag::New(_) => unreachable!("handled above"),
                 };
                 if points[index] != edited[index] {
                     let command = change_point(lane.target, points, index, Some(edited[index]));
                     if released {
                         out.push(command);
                     } else {
-                        self.drag_preview = Some(AutomationPreview {
-                            gesture: (response.id, started),
-                            change,
-                            target: lane.target,
-                            device_lane: lane.device_lane,
-                            commands: vec![command],
-                        });
+                        self.drag_preview = Some(preview(started, change, command));
                     }
                 }
                 if points[index].time != edited[index].time {
@@ -1758,16 +1807,15 @@ enum RangeAction {
 
 impl RangeAction {
     fn shortcut(ui: &Ui) -> Option<Self> {
-        match ui.input_mut(clipboard_shortcut) {
-            Some(ClipClipboardAction::Copy) => Some(Self::Copy),
-            Some(ClipClipboardAction::Cut) => Some(Self::Cut),
-            Some(ClipClipboardAction::Paste) => Some(Self::Paste),
-            _ if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::D)) => {
-                Some(Self::Duplicate)
-            }
-            _ if delete_pressed(ui) => Some(Self::Delete),
-            _ => None,
-        }
+        use crate::settings::Shortcut::{EditCopy, EditCut, EditDelete, EditDuplicate, EditPaste};
+        let keys = [EditCopy, EditCut, EditPaste, EditDuplicate, EditDelete];
+        Some(match crate::settings::pressed(ui.ctx(), &keys)? {
+            EditCopy => Self::Copy,
+            EditCut => Self::Cut,
+            EditPaste => Self::Paste,
+            EditDuplicate => Self::Duplicate,
+            _ => Self::Delete,
+        })
     }
 }
 
@@ -1797,21 +1845,9 @@ impl RangeClipboard {
             && self
                 .last_lane
                 .is_none_or(|id| id == response.id || ui.ctx().read_response(id).is_none())
-            && ui.input(|input| {
-                input.events.iter().any(|event| match event {
-                    egui::Event::Paste(_) => true,
-                    egui::Event::Key {
-                        key: Key::V,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } => modifiers.matches_logically(egui::Modifiers::COMMAND),
-                    _ => false,
-                })
-            })
+            && crate::settings::pressed(ui.ctx(), &[crate::settings::Shortcut::EditPaste]).is_some()
         {
-            return (ui.input_mut(clipboard_shortcut) == Some(ClipClipboardAction::Paste))
-                .then_some(RangeAction::Paste);
+            return Some(RangeAction::Paste);
         }
         None
     }

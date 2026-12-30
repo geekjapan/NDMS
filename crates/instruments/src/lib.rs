@@ -639,6 +639,8 @@ impl Instrument {
             instrument
                 .prepare_previews(parameter_values(registration.kind, state).unwrap_or_default());
         }
+        // Audio holds a control without allocating.
+        instrument.previewed = Vec::with_capacity(instrument.control_values.len());
         Ok(instrument)
     }
 

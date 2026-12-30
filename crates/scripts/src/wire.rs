@@ -19,10 +19,17 @@ use crate::{ListenerSpec, ScriptError, SourceDiagnostic, StopMode, ToolDeclarati
 pub(crate) const MAX_SOURCE: usize = 256 * 1024;
 pub(crate) const MAX_ARGUMENTS: usize = 16 * 1024;
 pub(crate) const MAX_TRACKS: usize = 1024;
-pub(crate) const MAX_EDITS: usize = 256;
+/// Nota's ScriptLimits.cs 10-22 counts time, work and memory, never edits. This only bounds the
+/// staging area.
+pub(crate) const MAX_EDITS: usize = 16 * 1024;
+/// Rows of one bulk edit: sections, grouped tracks and device parameters.
+pub(crate) const MAX_BATCH_ITEMS: usize = 1024;
 pub(crate) const MAX_USER_TOOLS: usize = 16;
 pub(crate) const MAX_REQUEST: usize = 3 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE: usize = 512 * 1024;
+/// JSON of every edit in one run, and the worker's reply that carries them.
+pub(crate) const MAX_EDIT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_OUTPUT: usize = 2 * MAX_EDIT_BYTES;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,7 +78,7 @@ pub(crate) struct Request {
     pub user_tools: Vec<UserTool>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UserTool {
     pub id: [u8; 16],
@@ -103,6 +110,14 @@ impl From<&str> for Failure {
 }
 
 impl Failure {
+    #[cfg(feature = "worker")]
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Rejected(message) => message,
+            Self::Source(diagnostic) => &diagnostic.message,
+        }
+    }
+
     pub(crate) fn into_error(self, max_line: usize) -> ScriptError {
         match self {
             Self::Rejected(message) => ScriptError::Rejected(message),
@@ -146,7 +161,7 @@ pub(crate) struct Output {
     pub stop_mode: Option<StopMode>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GrantedEdit {
     pub index: usize,
@@ -179,7 +194,7 @@ fn default_midi_channel() -> String {
     "1".into()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(
     tag = "operation",
     rename_all = "snake_case",
@@ -1034,7 +1049,7 @@ pub(crate) enum Edit {
     },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SessionClipEdit {
     pub track_id: u32,
@@ -1105,7 +1120,7 @@ impl SessionClipEdit {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SessionSceneEdit {
     pub scene: usize,
@@ -1886,6 +1901,9 @@ impl Edit {
         })
     }
 
+    /// What an event may change. Nota keeps these values in a journal and puts them back when the
+    /// listener stops (EditJournal.cs 34-45). Arming, monitoring and the transport stay with the
+    /// owner here.
     pub(crate) fn listener_edit(&self) -> bool {
         matches!(
             self,
@@ -1898,6 +1916,10 @@ impl Edit {
                 | Self::SetLoop { .. }
                 | Self::SetTrackColor { .. }
                 | Self::RenameTrack { .. }
+                | Self::SetMasterVolume { .. }
+                | Self::SetDeviceParams { .. }
+                | Self::SetDeviceBypass { .. }
+                | Self::SetMacro { .. }
         )
     }
 
@@ -2158,11 +2180,9 @@ impl Edit {
     pub(crate) fn new_track(&self) -> Option<(TrackKind, &'static str)> {
         Some(match self {
             Self::AddAudioTrack {} => (TrackKind::Audio, ""),
-            Self::AddInstrumentTrack { .. } => {
-                (TrackKind::Instrument, TrackKind::DEFAULT_INSTRUMENT_NAME)
-            }
-            Self::AddReturnTrack {} => (TrackKind::Return, "Return"),
-            Self::AddGroupTrack {} => (TrackKind::Group, "Group"),
+            Self::AddInstrumentTrack { .. } => (TrackKind::Instrument, ""),
+            Self::AddReturnTrack {} => (TrackKind::Return, ""),
+            Self::AddGroupTrack {} => (TrackKind::Group, ""),
             _ => return None,
         })
     }
@@ -2621,11 +2641,10 @@ impl Edit {
                 track_id,
                 clip_index,
                 new_start_beat,
-            } => Command::SetArrangementClipPlacement {
+            } => Command::MoveArrangementClip {
                 track: track(track_id)?,
                 index: clip_index,
                 start_beat: new_start_beat.max(0.),
-                length_beats: None,
             },
             Self::TrimClip {
                 track_id,
@@ -2636,7 +2655,7 @@ impl Edit {
                 track: track(track_id)?,
                 index: clip_index,
                 start_beat: new_start_beat.max(0.),
-                length_beats: Some(new_length_beats.max(0.25)),
+                length_beats: new_length_beats.max(0.25),
             },
         })
     }

@@ -10,11 +10,14 @@
     )
 ))]
 
+mod common;
+
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
-    BundleScript, Cancellation, ScriptError, ScriptHost, review_session_script, validate_tool_patch,
+    BundleScript, Cancellation, ScriptError, ScriptHost, ToolAccess, review_session_script,
+    validate_tool_patch,
 };
 use ndms_session::{Command, ProjectSession, ScriptAsset, ScriptAssetKind};
 use serde_json::json;
@@ -100,11 +103,14 @@ fn midi_role_patches_edit_on_run_and_read_on_beat() {
     let mut listener = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let run = listener
-        .prepare_event(&host, &session, "beat", json!({"beat":1}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(run, listener.cancellation()).unwrap();
+    let staged = common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "beat", json!({"beat":1}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .unwrap();
     let result = listener.apply_event(&host, &mut session, staged).unwrap();
     assert_eq!(result.log, ["Lead"]);
     assert_eq!(
@@ -161,11 +167,10 @@ fn eq3_patch_runs_with_named_raw_and_mixed_edits() {
         });
         let source = patch.to_string();
         validate_tool_patch(&source).unwrap();
+        // An event may set parameters, which the stop puts back:
+        // Nota.Scripting/Patches/ToolPatchCompiler.cs 224 and Runtime/EditJournal.cs 34-45.
         patch["blocks"][0]["type"] = json!("event.beat");
-        assert!(matches!(
-            validate_tool_patch(&patch.to_string()),
-            Err(ScriptError::Rejected(reason)) if reason.contains("On run")
-        ));
+        validate_tool_patch(&patch.to_string()).unwrap();
         patch["blocks"][0]["type"] = json!("event.run");
         for params in [
             json!({"device":device}),
@@ -192,6 +197,53 @@ fn eq3_patch_runs_with_named_raw_and_mixed_edits() {
         assert_eq!(stored[5], f64::from(u8::from(killed)));
         session.undo(result.stamp).unwrap();
         assert_eq!(session.document().manifest(), &before);
+    }
+}
+
+// Nota.Scripting/Patches/ToolPatchCompiler.cs 118: a patch may do what its boxes do.
+#[test]
+fn f2344_a_patch_that_only_reads_is_a_read_tool() {
+    let host = host();
+    let cancel = Cancellation::default();
+    for (last, can) in [
+        (
+            json!({"id":"last","type":"op.get_transport"}),
+            ToolAccess::Read,
+        ),
+        (
+            json!({"id":"last","type":"op.set_tempo","params":{"bpm":90}}),
+            ToolAccess::Change,
+        ),
+        (
+            json!({"id":"last","type":"op.remove_track","params":{"trackId":1}}),
+            ToolAccess::Destroy,
+        ),
+    ] {
+        let patch = json!({
+            "format":"nota.patch","formatVersion":1,"kind":"tool",
+            "blocks":[
+                {"id":"start","type":"event.run"},
+                {"id":"read","type":"op.get_overview"},
+                {"id":"print","type":"logic.print"},
+                last
+            ],
+            "wires":[
+                {"from":"start.fired","to":"read.run"},
+                {"from":"read.done","to":"print.run"},
+                {"from":"read.result","to":"print.value"},
+                {"from":"print.done","to":"last.run"}
+            ]
+        });
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let review = put_patch(&mut session, patch.to_string());
+        host.approve(review.fingerprint());
+        let run = host.prepare_bundle_inspection(&session, &review).unwrap();
+        let staged = host.execute(run, &cancel).unwrap();
+        let inspection = host.finish_inspection(staged, &cancel).unwrap();
+        assert_eq!(inspection.tool.unwrap().can, can);
+        if can == ToolAccess::Read {
+            assert!(run_patch(patch).unwrap()[0].contains("tracks"));
+        }
     }
 }
 
@@ -287,7 +339,9 @@ fn patch_loops_scope_item_and_index_and_bound_total_work() {
         validate_tool_patch(&scoped.to_string()),
         Err(ScriptError::Rejected(_))
     ));
-    patch["blocks"][1]["params"]["count"] = json!(1_000_000);
+    // A patch has no count of its own to stop at (ToolPatchCompiler.cs 207). The run's own limits
+    // stop it (ScriptLimits.cs 10-22).
+    patch["blocks"][1]["params"]["count"] = json!(100_000_000);
     assert!(matches!(
         run_patch(patch.clone()),
         Err(ScriptError::Rejected(_))
@@ -297,25 +351,31 @@ fn patch_loops_scope_item_and_index_and_bound_total_work() {
         .as_array_mut()
         .unwrap()
         .retain(|w| w["from"] != "repeat.each");
-    assert!(matches!(run_patch(patch), Err(ScriptError::Rejected(_))));
+    patch["blocks"][3]["params"]["times"] = json!(100_000_000);
+    assert!(matches!(
+        run_patch(patch),
+        Err(ScriptError::Rejected(_) | ScriptError::Timeout)
+    ));
 }
 
 #[test]
 fn repeated_patch_edits_commit_together_and_reject_over_budget_without_writes() {
     let host = host();
     let cancel = Cancellation::default();
-    for count in [3, 257] {
+    for count in [3, 257, 16 * 1024 + 1] {
         let mut session = ProjectSession::new(ProjectDocument::new());
         let patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
         "blocks":[
             {"id":"run","type":"event.run"},
             {"id":"loop","type":"logic.repeat","params":{"times":count}},
+            {"id":"index","type":"logic.math","params":{"op":"mod","b":128}},
             {"id":"bpm","type":"logic.math","params":{"a":105}},
             {"id":"edit","type":"op.set_tempo"}
         ],"wires":[
             {"from":"run.fired","to":"loop.run"},
             {"from":"loop.each","to":"edit.run"},
-            {"from":"loop.index","to":"bpm.b"},
+            {"from":"loop.index","to":"index.a"},
+            {"from":"index.out","to":"bpm.b"},
             {"from":"bpm.out","to":"edit.bpm"}
         ]});
         let review = put_patch(&mut session, patch.to_string());
@@ -324,18 +384,20 @@ fn repeated_patch_edits_commit_together_and_reject_over_budget_without_writes() 
         host.approve(review.fingerprint());
         let run = host.prepare_bundle(&session, &review, json!({})).unwrap();
         let result = host.execute(run, &cancel);
-        if count == 257 {
+        if count > 257 {
             assert!(matches!(result, Err(ScriptError::Rejected(_))));
             assert_eq!(session.stamp(), stamp);
             assert_eq!(&original, session.document().manifest());
             continue;
         }
         host.commit(&mut session, result.unwrap(), &cancel).unwrap();
-        assert_eq!(session.document().manifest()["transport"]["bpm"], 107.0);
+        // Nota repeats as often as the box says (ToolPatchCompiler.cs 207).
+        let last = f64::from(105 + (count - 1) % 128);
+        assert_eq!(session.document().manifest()["transport"]["bpm"], last);
         session.undo(session.stamp()).unwrap();
         assert_eq!(&original, session.document().manifest());
         session.redo(session.stamp()).unwrap();
-        assert_eq!(session.document().manifest()["transport"]["bpm"], 107.0);
+        assert_eq!(session.document().manifest()["transport"]["bpm"], last);
     }
 }
 

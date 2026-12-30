@@ -137,7 +137,9 @@ fn rejects_invalid_aiff_without_writing_staged_assets() {
         truncated,
         wrong_offset,
         oversized_chunk,
-        aiff(3, 16, 1, &RATE_44100, &[0; 6]),
+        // dr_wav takes 1 to 256 channels.
+        aiff(0, 16, 1, &RATE_44100, &[]),
+        aiff(257, 8, 1, &RATE_44100, &[0; 257]),
         aiff(1, 16, 1, &[0; 10], &[0; 2]),
         aiff(1, 16, 0, &RATE_44100, &[]),
         aiff(1, 16, 2, &RATE_44100, &[0; 2]),
@@ -153,4 +155,21 @@ fn rejects_invalid_aiff_without_writing_staged_assets() {
         assert!(stage_import(&path, &stage).is_err());
         assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
     }
+}
+
+#[test]
+fn f0903_multichannel_aiff_plays_its_first_two_channels() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("surround.aif");
+    let bytes: Vec<u8> = (0..300 * 5)
+        .flat_map(|i: i16| (i * 20).to_be_bytes())
+        .collect();
+    fs::write(&path, aiff(5, 16, 300, &RATE_48000, &bytes)).unwrap();
+    let decoded = decode_with_metadata(&path).unwrap();
+    assert_eq!(decoded.metadata.channels, 2);
+    assert_eq!(decoded.metadata.source_channels, 5);
+    let expected: Vec<_> = (0..300)
+        .map(|i| [i * 100, i * 100 + 20].map(|sample| sample as f32 / 32768.0))
+        .collect();
+    assert_eq!(decoded.audio.frames, expected);
 }

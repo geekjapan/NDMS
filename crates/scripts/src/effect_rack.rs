@@ -11,7 +11,7 @@ use crate::{
 
 pub(crate) const MAX_RACK_SNAPSHOT_ITEMS: usize = 1024;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct InsertRack {
     pub(crate) id: Option<DeviceId>,
     pub(crate) chains: RackChains,
@@ -21,7 +21,7 @@ pub(crate) struct InsertRack {
     pub(crate) restoration: Option<crate::rack_grouping::Restoration>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RackChains {
     Audio(Vec<bool>),
