@@ -322,10 +322,12 @@ fn physical_scope_uses_log_ratio_strike_amplitude_decay_and_audible_cutoff() {
     assert_eq!(bars.len(), 2); // ratio 5 exceeds the 0.49 × rate limit for this note.
     assert!((bars[1].height() / bars[0].height() - 0.5).abs() < 1e-6);
     assert!((bars[1].center().x - bars[0].center().x - (plot.width() - 16.0) / 3.0).abs() < 1e-4);
+    // PhysicalViews.cs:84
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape,
         egui::Shape::Rect(bar)
-            if bar.rect == bars[1] && bar.fill == theme::INK.gamma_multiply(172.5 / 255.0)
+            if bar.rect == bars[1]
+                && bar.fill == theme::role("VizInk").gamma_multiply(172.5 / 255.0)
     )));
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape,

@@ -21,8 +21,9 @@ fn wave_marks(output: &FullOutput, graph: Rect) -> usize {
         .shapes
         .iter()
         .filter(|clipped| {
+            // ChamberViews.cs:251
             matches!(clipped.shape, Shape::LineSegment { points, stroke }
-                if stroke.color == AMBER && (stroke.width - 1.15).abs() < f32::EPSILON
+                if stroke.color == role("VizInk") && (stroke.width - 1.15).abs() < f32::EPSILON
                     && points[0].x < graph.right() && points[0].x >= graph.left())
         })
         .count()
@@ -441,8 +442,9 @@ fn until_waveform(ctx: &egui::Context, song: &ProjectSession) -> FullOutput {
             .shapes
             .iter()
             .filter(|clipped| {
+                // ChamberViews.cs:238
                 matches!(clipped.shape, Shape::LineSegment { stroke, .. }
-                    if stroke.color == SOLO.gamma_multiply(0.35))
+                    if stroke.color == role("VizInk").gamma_multiply_u8(0x22))
             })
             .count();
         if source > 10 {
@@ -518,8 +520,9 @@ fn chamber_ir_draws_the_320_columns_of_the_reference_view() {
         .shapes
         .iter()
         .filter(|clipped| {
+            // ChamberViews.cs:238
             matches!(clipped.shape, Shape::LineSegment { stroke, .. }
-                if stroke.color == SOLO.gamma_multiply(0.35))
+                if stroke.color == role("VizInk").gamma_multiply_u8(0x22))
         })
         .count();
     assert_eq!(columns, 320);

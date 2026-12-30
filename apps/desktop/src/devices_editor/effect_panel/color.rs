@@ -3,11 +3,11 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use crate::settings::loc;
-use eframe::egui::{self, Align2, FontId, Rect, Stroke, Ui};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, Stroke, Ui};
 
 use super::{Panel, compact::Controls, physical::Dial};
 use crate::devices_editor::{array, track_name};
-use crate::theme::{AMBER, GRID, INK, MUTED, SOLO, WELL};
+use crate::theme::role;
 use ndms_session::{Command, TrackId};
 
 const NOTE_C: usize = 9;
@@ -65,6 +65,12 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     );
 }
 
+/// NotaPalette.cs:472
+fn tuned_ink() -> Color32 {
+    let [r, g, b, _] = role("Accent").to_array();
+    Color32::from_rgb(255 - r, 255 - g, 255 - b)
+}
+
 fn display(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, compact: bool) {
     let rate = panel
         .scope
@@ -107,8 +113,8 @@ fn display(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, compact: boo
         .filter(|mask| (0.0..=4095.0).contains(mask))
         .unwrap_or(0.) as u16;
     ui.horizontal_wrapped(|ui| {
-        ui.colored_label(AMBER, loc("Dry"));
-        ui.colored_label(SOLO, loc("Tuned"));
+        ui.colored_label(role("Accent"), loc("Dry"));
+        ui.colored_label(tuned_ink(), loc("Tuned"));
         if midi_mask != 0 {
             let notes = NOTES
                 .iter()
@@ -227,16 +233,21 @@ fn keyboard(ui: &mut Ui, compact: bool, mask: u16) -> Option<usize> {
                 name,
             )
         });
+        // DeviceCardKit.cs:240-243, ColorDeviceBody.cs:312
         let fill = match (selected, black) {
-            (true, true) => AMBER,
-            (true, false) => SOLO,
-            (false, true) => WELL,
-            (false, false) => GRID,
+            (true, _) => role("AccentSoft"),
+            (false, true) => role("Groove"),
+            (false, false) => role("SurfaceRaised"),
         };
         let p = ui.painter();
         p.rect_filled(rect, 2., fill);
         if response.hovered() || response.has_focus() {
-            p.rect_stroke(rect, 2., Stroke::new(1.5, INK), egui::StrokeKind::Inside);
+            p.rect_stroke(
+                rect,
+                2.,
+                Stroke::new(1.5, role("TextPrimary")),
+                egui::StrokeKind::Inside,
+            );
         }
         if !black || !compact {
             p.text(
@@ -244,7 +255,11 @@ fn keyboard(ui: &mut Ui, compact: bool, mask: u16) -> Option<usize> {
                 Align2::CENTER_BOTTOM,
                 name,
                 FontId::proportional((scale * 9.).max(7.)),
-                if selected { WELL } else { INK },
+                role(if selected {
+                    "AccentBright"
+                } else {
+                    "TextTertiary"
+                }),
             );
         }
         if response.on_hover_text(name).clicked() {
@@ -291,7 +306,7 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, compact: bool, rate: Option<f32>
     }
     let painter = ui.painter_at(plot.rect);
     let columns = ((area.width() / 2.0).ceil() as usize).clamp(1, BANDS);
-    for (offset, ink) in [(2, AMBER), (2 + BANDS, SOLO)] {
+    for (offset, ink) in [(2, role("Accent")), (2 + BANDS, tuned_ink())] {
         let end = (offset + BANDS).min(panel.scope.len());
         let levels = panel.scope.get(offset..end).unwrap_or_default();
         for column in 0..columns {
@@ -318,7 +333,8 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, compact: bool, rate: Option<f32>
     let ceiling = rate.map_or(MAX_HZ, |rate| 0.49 * f64::from(rate));
     let low = hz[0].min(ceiling / 2.0);
     let high = hz[1].max(2.0 * low).min(ceiling);
-    let shade = WELL.gamma_multiply(0.55);
+    // ColorDeviceBody.cs:592-601
+    let shade = role("BgSunken").gamma_multiply_u8(0x50);
     painter.rect_filled(
         Rect::from_min_max(area.min, egui::pos2(x_at(low), area.bottom())),
         0,
@@ -330,10 +346,18 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, compact: bool, rate: Option<f32>
         shade,
     );
     for (index, edge) in hz.into_iter().enumerate() {
-        let ink = if active == Some(index) { AMBER } else { MUTED };
+        let ink = role(if active == Some(index) {
+            "Accent"
+        } else {
+            "TextSecondary"
+        });
         painter.vline(x_at(edge), area.y_range(), Stroke::new(1.0, ink));
     }
-    painter.hline(area.x_range(), area.bottom(), Stroke::new(1.0, GRID));
+    painter.hline(
+        area.x_range(),
+        area.bottom(),
+        Stroke::new(1.0, role("VizGrid")),
+    );
     if area.width() >= 65.0 {
         let axis = [
             (MIN_HZ, "40 Hz", Align2::LEFT_TOP),
@@ -353,7 +377,7 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, compact: bool, rate: Option<f32>
                 align,
                 label,
                 FontId::proportional(10.0),
-                MUTED,
+                role("TextAxis"),
             );
         }
     }

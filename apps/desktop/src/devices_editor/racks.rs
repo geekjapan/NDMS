@@ -24,6 +24,28 @@ use authoring::{ChainControls, ConfirmRackEdit, RackControls, RackEditor};
 
 type LoadResult = Result<RackDetails, String>;
 
+/// A device in a chain of a rack on the track.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RackChild {
+    pub rack: DeviceId,
+    pub chain: usize,
+    pub stage: DeviceKind,
+    pub slot: usize,
+}
+
+/// What is selected inside a rack on the track, as RackCard.Clipboard.cs:34-60 keeps it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RackPlace {
+    /// A chain's instrument card, which takes no selection, or a device that is gone.
+    Nothing,
+    Chain(usize),
+    Device {
+        chain: usize,
+        stage: DeviceKind,
+        slot: usize,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct RackInspector {
     pending: Option<(CacheKey, Receiver<LoadResult>)>,
@@ -32,6 +54,7 @@ pub(super) struct RackInspector {
     confirmation: Option<ConfirmRackEdit>,
     pub(super) pending_custom: Option<crate::custom_devices::Action>,
     mapping: Option<(DeviceId, usize)>,
+    pub(super) place: Option<(DeviceId, RackPlace)>,
 }
 
 pub(super) struct RackSurface<'a> {
@@ -180,11 +203,16 @@ impl RackInspector {
                     .mapping
                     .filter(|(rack, _)| *rack == card.id)
                     .map(|(_, index)| index);
+                let place = self.place.filter(|(rack, _)| *rack == card.id);
+                edit.place = place.map(|(_, place)| place);
                 details.show(ui, &mut edit, None, dock, &mut open);
                 self.mapping = edit.mapping.map(|index| (card.id, index));
+                if let Some(place) = edit.place {
+                    self.place = Some((card.id, place));
+                }
             }
             Some((_, Err(error))) => {
-                ui.label(egui::RichText::new(error).color(theme::WARNING));
+                ui.label(egui::RichText::new(error).color(theme::role("Warning")));
             }
             None => {
                 self.pending_focus = surface
@@ -261,7 +289,7 @@ impl RackInspector {
                 open
             }
             Some((_, Err(error))) => {
-                ui.label(egui::RichText::new(error).color(theme::WARNING));
+                ui.label(egui::RichText::new(error).color(theme::role("Warning")));
                 None
             }
             None => {
@@ -325,7 +353,17 @@ impl RackInspector {
         commands: &mut Vec<Command>,
     ) {
         if let Some(confirmation) = self.confirmation.take() {
+            let first = commands.len();
             self.confirmation = confirmation.show(ctx, session.stamp(), track, commands);
+            for command in &commands[first..] {
+                if let Command::EditRack {
+                    rack,
+                    edit: RackEdit::RemoveChild { .. },
+                } = command
+                {
+                    self.place = Some((*rack, RackPlace::Nothing));
+                }
+            }
         }
     }
 }
@@ -477,6 +515,7 @@ impl RackDetails {
             });
             if clicked {
                 header.toggle();
+                edit.select(RackPlace::Chain(index));
             }
             rename &= edit.mapping.is_none();
             if rename {
@@ -583,7 +622,7 @@ impl RackDetails {
                             });
                         }
                         Err(error) => {
-                            ui.label(egui::RichText::new(error).color(theme::WARNING));
+                            ui.label(egui::RichText::new(error).color(theme::role("Warning")));
                         }
                     }
                     if let Some(nested) = &child.rack {
@@ -591,7 +630,11 @@ impl RackDetails {
                     }
                 };
                 if address.kind == DeviceKind::Instrument {
-                    ui.collapsing(collapse_title(ui, &child.name), |ui| body(ui, edit));
+                    let title = collapse_title(ui, &child.name);
+                    let card = ui.collapsing(title, |ui| body(ui, edit));
+                    if card.header_response.clicked() {
+                        edit.select(RackPlace::Nothing);
+                    }
                 } else {
                     child_interaction::header(
                         ui,
@@ -654,6 +697,11 @@ fn child_actions(
     edit: &mut RackEditor<'_>,
 ) {
     let ChildAddress { kind, slot, count } = address;
+    let place = |slot| RackPlace::Device {
+        chain,
+        stage: kind,
+        slot,
+    };
     ui.horizontal_wrapped(|ui| {
         let mut bypassed = child.bypassed;
         if ui
@@ -688,6 +736,7 @@ fn child_actions(
                     slot,
                     index,
                 });
+                edit.select(place(index));
             }
         }
         if ui
@@ -703,6 +752,7 @@ fn child_actions(
                 slot,
                 index: count,
             });
+            edit.select(place(count));
         }
         if ui.button(crate::settings::loc("Remove device")).clicked() {
             edit.remove(
@@ -735,23 +785,7 @@ fn child_device(
     let stage = address.kind;
     let custom = stage == DeviceKind::Audio && child.kind == 28 && child.plugin_id.is_empty();
     let rack = child.payload.rack();
-    let mut name = if !child.plugin_id.is_empty() {
-        child.plugin_id.clone()
-    } else if let Some(rack) = rack {
-        match rack.kind {
-            RackKind::Instrument => "Instrument Rack",
-            RackKind::Drum => "Drum Rack",
-            RackKind::Audio => "Audio Effect Rack",
-            RackKind::Midi => "MIDI Effect Rack",
-        }
-        .into()
-    } else if custom {
-        "Custom Audio Effect".into()
-    } else if let Some(slug) = registered_slug(stage, child.kind) {
-        device_name(slug)
-    } else {
-        format!("Unrecognized device ({})", child.kind)
-    };
+    let mut name = child_name(child, stage);
     if child.bypassed {
         name.push_str(" · Bypassed");
     }
@@ -830,6 +864,81 @@ fn child_device(
         address,
         parameters,
     }
+}
+
+/// The device's own name, without its state.
+pub(super) fn child_name(child: &Child, stage: DeviceKind) -> String {
+    if !child.plugin_id.is_empty() {
+        child.plugin_id.clone()
+    } else if let Some(rack) = child.payload.rack() {
+        match rack.kind {
+            RackKind::Instrument => "Instrument Rack",
+            RackKind::Drum => "Drum Rack",
+            RackKind::Audio => "Audio Effect Rack",
+            RackKind::Midi => "MIDI Effect Rack",
+        }
+        .into()
+    } else if stage == DeviceKind::Audio && child.kind == 28 {
+        "Custom Audio Effect".into()
+    } else if let Some(slug) = registered_slug(stage, child.kind) {
+        device_name(slug)
+    } else {
+        format!("Unrecognized device ({})", child.kind)
+    }
+}
+
+/// The knobs for a device in a chain, in the order of its card.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(super) fn child_controls(
+    document: &ProjectDocument,
+    state: &RackState,
+    address: RackChild,
+) -> Vec<crate::midi_monitor::DeviceKnob> {
+    let RackChild { stage, slot, .. } = address;
+    let Some((chain, child)) = child_at(state, address.chain, stage, slot) else {
+        return Vec::new();
+    };
+    if !child.plugin_id.is_empty() || child.payload.rack().is_some() {
+        return Vec::new();
+    }
+    let controls = if stage == DeviceKind::Instrument {
+        let row = ChildAddress {
+            kind: stage,
+            slot,
+            count: 1,
+        };
+        let device = child_device(child, row, chain.sampler.as_ref());
+        let mut controls = device.parameters.unwrap_or_default();
+        controls.retain(|parameter| parameter.automatable(child.kind));
+        controls
+    } else {
+        let params = match stage {
+            DeviceKind::Midi => child_midi_values(child).unwrap_or_default(),
+            _ => child.params.clone(),
+        };
+        let node = json!({"kind": child.kind, "builtinKind": child.kind, "params": params});
+        super::parameters::surface_controls(document, stage, &node)
+    };
+    let knobs = controls.into_iter();
+    knobs
+        .map(|parameter| parameter.child_knob(address, child.kind))
+        .collect()
+}
+
+/// A device of a chain, and the chain it is in.
+pub(super) fn child_at(
+    state: &RackState,
+    chain: usize,
+    stage: DeviceKind,
+    slot: usize,
+) -> Option<(&ndms_racks::Chain, &Child)> {
+    let chain = state.chains.get(chain)?;
+    let child = match stage {
+        DeviceKind::Midi => chain.midi.get(slot)?,
+        DeviceKind::Audio => chain.effects.get(slot)?,
+        DeviceKind::Instrument => (slot == 0).then_some(&chain.instrument)?,
+    };
+    Some((chain, child))
 }
 
 pub(super) fn child_midi_values(child: &Child) -> Result<Vec<f32>, String> {

@@ -63,12 +63,12 @@ fn nested_arrangement_lane_edits_each_side_of_a_jump_and_keeps_range_order() {
     let (output, initial_commands): (FullOutput, _) =
         frame(&mut arrangement, &session, vec![], Modifiers::NONE);
     assert!(initial_commands.is_empty());
-    let amber = themed(AMBER);
+    let curve = crate::theme::role("VizInk"); // ArrangementView.AutoEditor.cs:466
     let mut markers: Vec<_> = output
         .shapes
         .iter()
         .filter_map(|shape| match &shape.shape {
-            Shape::Circle(c) if c.fill == amber && c.radius == 3. => Some(c.center),
+            Shape::Circle(c) if c.fill == curve && c.radius == 3. => Some(c.center),
             _ => None,
         })
         .collect();
@@ -87,9 +87,9 @@ fn nested_arrangement_lane_edits_each_side_of_a_jump_and_keeps_range_order() {
     assert!(
         output.shapes.iter().any(|shape| match &shape.shape {
             Shape::LineSegment { points, stroke } =>
-                stroke.color == amber && *points == [incoming, outgoing],
+                stroke.color == curve && *points == [incoming, outgoing],
             Shape::Path(path) =>
-                path.stroke.color == egui::epaint::ColorMode::Solid(amber)
+                path.stroke.color == egui::epaint::ColorMode::Solid(curve)
                     && path.points.first() == Some(&incoming)
                     && path.points.last() == Some(&outgoing)
                     && path.points.iter().all(|p| p.x == incoming.x),
@@ -269,7 +269,10 @@ fn automation_bend_hits_the_rendered_curve_including_utility_steps() {
             .shapes
             .iter()
             .filter_map(|entry| match &entry.shape {
-                Shape::Circle(c) if c.fill == themed(AMBER) && c.radius == 3. => Some(c.center),
+                // ArrangementView.AutoEditor.cs:571
+                Shape::Circle(c) if c.fill == crate::theme::role("VizInk") && c.radius == 3. => {
+                    Some(c.center)
+                }
                 _ => None,
             })
             .collect();

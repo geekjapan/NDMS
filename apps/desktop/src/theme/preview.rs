@@ -100,9 +100,15 @@ impl Radii {
     }
 
     fn pixels(&self, step: RadiusStep, default: u8) -> u8 {
-        self.steps[step as usize]
-            .unwrap_or(f64::from(default) * self.scale)
-            .round() as u8
+        // A skin scales the design value of a step (SkinGeometry.cs:32-61). Without a scale of
+        // its own the controls keep their defaults here.
+        const DESIGN: [f64; 7] = [9.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0];
+        let own = if self.scale == 1.0 {
+            f64::from(default)
+        } else {
+            DESIGN[step as usize] * self.scale
+        };
+        self.steps[step as usize].unwrap_or(own).round() as u8
     }
 }
 
@@ -203,6 +209,25 @@ fn supported_names() -> impl Iterator<Item = (String, Color32)> {
         )
 }
 
+/// The stock constant that names a token in `color`.
+pub(super) fn stock_role(name: &str) -> Option<Color32> {
+    let track = || {
+        let number: usize = name.strip_prefix("Track")?.parse().ok()?;
+        TRACKS.get(number.checked_sub(1)?).copied()
+    };
+    ROLES
+        .iter()
+        .find_map(|&(role, stock)| (role == name).then_some(stock))
+        .or_else(track)
+}
+
+/// A token that a look without a palette paints in its own stock colour.
+pub(super) fn look_role(name: &str, classic: bool) -> Option<Color32> {
+    paint_roles(classic)
+        .into_iter()
+        .find_map(|(role, color)| (role == name).then_some(color))
+}
+
 fn stock_file(look: AppearanceLook) -> ThemeDraft {
     let classic = look == AppearanceLook::Classic;
     let palette = if classic {
@@ -237,6 +262,14 @@ pub(crate) fn templates() -> Arc<ThemeTemplates> {
             Arc::new(ThemeTemplates {
                 studio: stock_file(AppearanceLook::New),
                 classic: stock_file(AppearanceLook::Classic),
+                built_in: ndms_mcp::BuiltInTheme::ALL
+                    .map(|theme| {
+                        [false, true].map(|classic| {
+                            let file = Palette::from(theme).data(classic).clone();
+                            theme_template(file).expect("bundled Nota theme")
+                        })
+                    })
+                    .into(),
             })
         })
         .clone()
@@ -249,6 +282,7 @@ pub(crate) struct SkinPreview {
     previous_preference: egui::ThemePreference,
     previous_typography: Typography,
     previous_patch: Option<PalettePatch>,
+    _tokens: super::tokens::Skin,
     context: egui::Context,
 }
 
@@ -257,8 +291,14 @@ impl SkinPreview {
         &self.id
     }
 
-    pub(crate) fn applicable(look: AppearanceLook, theme: &ThemeDraft) -> bool {
-        prepare(look, theme).is_some()
+    /// Nota wears every valid theme (ThemeAccess.cs:165-171). A font name that could be a path
+    /// is refused here.
+    pub(crate) fn applicable(theme: &ThemeDraft) -> bool {
+        ["family", "values"].iter().all(|key| {
+            theme.data()["font"][key]
+                .as_str()
+                .is_none_or(typography::eligible_name)
+        })
     }
 
     pub(crate) fn apply(
@@ -267,17 +307,18 @@ impl SkinPreview {
         theme: &ThemeDraft,
         theme_accent: bool,
     ) -> Option<Self> {
-        let mut patch = prepare(look, theme)?;
-        MAPPING.with_borrow(|mapping| {
-            if let Some(previous) = mapping.as_ref() {
-                for (&stock, &color) in &previous.colors {
-                    patch.colors.entry(stock).or_insert(color);
-                }
-                for (&role, &color) in &previous.role_colors {
-                    patch.role_colors.entry(role).or_insert(color);
-                }
-            }
-        });
+        if !Self::applicable(theme) {
+            return None;
+        }
+        let mut patch = palette_patch(look, theme)?;
+        let templates = templates();
+        if [&templates.studio, &templates.classic]
+            .iter()
+            .any(|own| own.data()["radius"] == theme.data()["radius"])
+        {
+            // Native controls use their local defaults, even when they share a radius role.
+            patch.radii = Radii::from_theme(&Value::Null);
+        }
         Some(Self::wear(ctx, look, theme, patch, theme_accent))
     }
 
@@ -287,14 +328,7 @@ impl SkinPreview {
         theme: &ThemeDraft,
         theme_accent: bool,
     ) -> Option<Self> {
-        let mut patch = palette_patch(look, theme, |_| true)?;
-        let colors = &theme.data()["colors"];
-        for role in CONTROL_ROLES {
-            patch.role_colors.insert(role, file_color(colors, role)?);
-        }
-        patch
-            .colors
-            .insert(GRID.to_array(), file_color(colors, "GridBeat")?);
+        let patch = palette_patch(look, theme)?;
         Some(Self::wear(ctx, look, theme, patch, theme_accent))
     }
 
@@ -384,6 +418,15 @@ impl SkinPreview {
             previous_preference,
             previous_typography,
             previous_patch,
+            _tokens: super::tokens::Skin::wear(
+                colors,
+                light,
+                if theme_accent {
+                    super::tokens::NO_CHOICE
+                } else {
+                    super::builtin::chosen_accent()
+                },
+            ),
             context: ctx.clone(),
         }
     }
@@ -412,67 +455,17 @@ fn role_names(classic: bool) -> impl Iterator<Item = &'static str> {
         .chain(["WellTrack", "SurfaceDeep", "VizInk", "AccentBright"])
 }
 
-fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
-    let classic = look == AppearanceLook::Classic;
-    let templates = templates();
-    let bases = if classic {
-        [&templates.classic, &templates.studio]
-    } else {
-        [&templates.studio, &templates.classic]
-    };
-    let data = theme.data();
-    if ["family", "values"].iter().any(|key| {
-        data["font"][key]
-            .as_str()
-            .is_some_and(|name| !typography::eligible_name(name))
-    }) {
-        return None;
-    }
-    let supported: BTreeMap<_, _> = supported_names().collect();
-    let theme_colors = data["colors"].as_object()?;
-    let unchanged = |base: &ThemeDraft, name: &str| {
-        matches!(
-            (base.data()["colors"][name].as_str(), theme_colors.get(name).and_then(Value::as_str)),
-            (Some(stock), Some(shade)) if stock.eq_ignore_ascii_case(shade)
-        )
-    };
-    let base = bases.into_iter().find(|base| {
-        theme_colors.keys().all(|name| {
-            supported.contains_key(name)
-                || role_names(classic).any(|role| role == name)
-                || unchanged(base, name)
-        })
-    })?;
-    let mut patch = palette_patch(look, theme, |name| {
-        !unchanged(base, name)
-            || match name {
-                "TextOnAccent" | "AccentBright" => !unchanged(base, "Accent"),
-                "SurfaceActive" => !unchanged(base, "AccentSoft"),
-                _ => false,
-            }
-    })?;
-    if data["radius"] == base.data()["radius"] {
-        // Native controls use their local defaults, even when they share a radius role.
-        patch.radii = Radii::from_theme(&Value::Null);
-    }
-    Some(patch)
-}
-
-fn palette_patch(
-    look: AppearanceLook,
-    theme: &ThemeDraft,
-    include: impl Fn(&str) -> bool,
-) -> Option<PalettePatch> {
+fn palette_patch(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
     let classic = look == AppearanceLook::Classic;
     let data = theme.data();
-    let mut colors = BTreeMap::new();
-    for (name, stock) in supported_names().filter(|(name, _)| include(name)) {
+    let mut colors = BTreeMap::from([(GRID.to_array(), file_color(&data["colors"], "GridBeat")?)]);
+    for (name, stock) in supported_names() {
         let shade = file_color(&data["colors"], &name)?;
         colors.insert(stock.to_array(), shade);
         colors.insert(super::surface(stock, classic).to_array(), shade);
     }
     let role_colors = role_names(classic)
-        .filter(|role| include(role))
+        .chain(CONTROL_ROLES)
         .map(|role| Some((role, file_color(&data["colors"], role)?)))
         .collect::<Option<_>>()?;
     Some(PalettePatch {

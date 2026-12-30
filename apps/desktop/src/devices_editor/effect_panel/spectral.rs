@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use crate::settings::loc;
-use crate::theme::{DANGER, GREEN, WARNING, WELL, color as themed, role_color};
+use crate::theme::{DANGER, GREEN, WARNING, color as themed, role, role_color};
 use eframe::egui::{self, Rect, Sense, Ui};
 
 pub(super) fn meter(ui: &mut Ui, label: &str, levels: Option<[f32; 2]>) {
@@ -38,7 +38,7 @@ pub(super) fn meter(ui: &mut Ui, label: &str, levels: Option<[f32; 2]>) {
             ui.painter().rect_filled(
                 Rect::from_x_y_ranges(rect.x_range(), span.clone()),
                 1,
-                themed(WELL),
+                role("Well"), // MeterBar.cs:86
             );
             for (from, to, color) in zones {
                 if level > from {

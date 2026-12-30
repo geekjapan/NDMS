@@ -16,7 +16,7 @@ mod rows;
 use rows::Rows;
 
 use super::{SelectedClip, array, note_name, number, numeric_edit, source_cursor, source_length};
-use crate::theme::{AMBER, MUTED, SUBTLE, digits, secondary};
+use crate::theme::{digits, ink_on, mix, role, secondary, track_color};
 
 const EPS: f64 = 1e-9;
 const TOLERANCE: f64 = 1.0 / 64.0;
@@ -641,6 +641,7 @@ impl Pattern {
         }
         let mut menu_shown = false;
         let mut all_steps = None;
+        let tone = track_color(target.track.color);
         let grid = scroll.show_rows(ui, height, rows.len(), |ui, visible| {
             ui.spacing_mut().interact_size.y = height.min(ui.spacing().interact_size.y);
             ui.spacing_mut().button_padding = vec2(3.0, 1.0);
@@ -789,6 +790,7 @@ impl Pattern {
                                     &visible,
                                     cursor.is_some_and(|beat| visible.contains(&beat)),
                                     preview,
+                                    tone,
                                 );
                                 grid_left.get_or_insert(response.rect.left());
                                 rects.push(response.rect);
@@ -859,7 +861,7 @@ impl Pattern {
                 ui.painter().with_clip_rect(grid.inner_rect).vline(
                     x,
                     grid.inner_rect.y_range(),
-                    egui::Stroke::new(1., AMBER),
+                    egui::Stroke::new(1., role("Accent")),
                 );
             }
         }
@@ -896,21 +898,23 @@ impl Pattern {
     }
 }
 
+// PatternLane.cs:201,206
 fn velocity_tip(ui: &Ui, (at, velocity): (Pos2, f64)) {
     let painter = ui
         .ctx()
         .layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id()));
     let label = Rect::from_center_size(at - vec2(0., 18.), vec2(85., 18.));
-    painter.rect_filled(label, 3., crate::theme::WELL);
+    painter.rect_filled(label, 3., role("TooltipBg"));
     painter.text(
         label.center(),
         egui::Align2::CENTER_CENTER,
         format!("Velocity {:.0}", (velocity * 127.).round_ties_even()),
         crate::theme::numeric(11.),
-        crate::theme::INK,
+        role("TooltipText"),
     );
 }
 
+// PatternView.Header.cs:149,156,286-311
 fn pattern_ruler(
     ui: &Ui,
     row: Rect,
@@ -927,7 +931,7 @@ fn pattern_ruler(
             egui::Align2::LEFT_CENTER,
             "Drag to paint · Shift-drag for velocity",
             crate::theme::numeric(10.),
-            MUTED,
+            role("TextDisabled"),
         );
     }
     let painter = ui.painter().with_clip_rect(row);
@@ -945,7 +949,7 @@ fn pattern_ruler(
         painter.vline(
             px,
             (row.bottom() - height)..=row.bottom(),
-            egui::Stroke::new(1., SUBTLE),
+            egui::Stroke::new(1., role("GraphBorder")),
         );
         let bar_x = x(bar as f64 * meter.beats_per_bar());
         if beat == 0 || (px >= next_label && bar_x - px > 30.) {
@@ -959,7 +963,11 @@ fn pattern_ruler(
                 egui::Align2::LEFT_CENTER,
                 label,
                 crate::theme::numeric(10.),
-                if beat == 0 { crate::theme::INK } else { MUTED },
+                if beat == 0 {
+                    role("TextSecondary")
+                } else {
+                    role("TextDisabled")
+                },
             );
             next_label = bounds.right() + 2.;
         }
@@ -968,11 +976,15 @@ fn pattern_ruler(
         let at = pos2(x(beat), row.bottom() - 1.);
         painter.add(egui::Shape::convex_polygon(
             vec![at - vec2(4.5, 6.), at + vec2(4.5, -6.), at],
-            AMBER,
+            role("Accent"),
             egui::Stroke::NONE,
         ));
     }
-    painter.hline(row.x_range(), row.bottom(), egui::Stroke::new(1., SUBTLE));
+    painter.hline(
+        row.x_range(),
+        row.bottom(),
+        egui::Stroke::new(1., role("Seam")),
+    );
 }
 
 fn resolution_picker(
@@ -1025,8 +1037,19 @@ fn row_buttons(
         })
     };
     let label = |text| Button::new(text).min_size(vec2(24.0, 0.0));
+    // PatternRowHeader.cs:152-157
+    let key = |text: &str, on: bool, tone| {
+        let (fill, ink) = if on {
+            (tone, ink_on(tone))
+        } else {
+            (role("Well"), role("TextSecondary"))
+        };
+        label(egui::RichText::new(text).color(ink))
+            .selected(on)
+            .fill(fill)
+    };
     if ui
-        .add_enabled(!row.is_empty(), label("M").selected(muted))
+        .add_enabled(!row.is_empty(), key("M", muted, role("Mute")))
         .on_hover_text(format!("Mute {}", note_name(pitch)))
         .clicked()
     {
@@ -1034,7 +1057,7 @@ fn row_buttons(
         out.extend(row.iter().filter_map(|hit| set_mute(hit, !muted)));
     }
     if ui
-        .add_enabled(!row.is_empty(), label("S").selected(solo))
+        .add_enabled(!row.is_empty(), key("S", solo, role("Solo")))
         .on_hover_text(format!("Solo {}", note_name(pitch)))
         .clicked()
     {
@@ -1066,7 +1089,7 @@ fn row_buttons(
         }
     }
     if ui
-        .add_enabled(!row.is_empty(), label("×"))
+        .add_enabled(!row.is_empty(), label("×".into()))
         .on_hover_text(format!("Clear {}", note_name(pitch)))
         .clicked()
     {
@@ -1089,6 +1112,7 @@ impl Cell {
         visible: &std::ops::Range<f64>,
         active: bool,
         preview: Option<(Gesture, f64)>,
+        tone: egui::Color32,
     ) -> egui::Response {
         let has_off_grid = !self.off_grid.is_empty();
         let description = format!(
@@ -1103,12 +1127,17 @@ impl Cell {
         );
         let mut on_grid = self.on_grid;
         let mut fill = on_grid.then_some(self.loudest);
-        let mut color = if self.audible { MUTED } else { SUBTLE };
+        // PatternLane.cs:56,173
+        let mut color = if self.audible || self.notes.is_empty() {
+            tone
+        } else {
+            role("TextDisabled")
+        };
         match preview {
             Some((Gesture::Paint(true), velocity)) if !on_grid => {
                 on_grid = true;
                 fill = Some(velocity);
-                color = AMBER;
+                color = tone;
             }
             Some((Gesture::Paint(false), _)) => {
                 on_grid = false;
@@ -1121,6 +1150,24 @@ impl Cell {
             }
             _ => {}
         }
+        // PatternLane.cs:48-53,162-170
+        let ground = role(if ((start + EPS) as usize).is_multiple_of(2) {
+            "SurfaceInset"
+        } else {
+            "SurfaceDeep"
+        });
+        let ground = if active {
+            mix(ground, role("TextPrimary"), 0.07)
+        } else {
+            ground
+        };
+        let visuals = ui.visuals_mut();
+        visuals.selection.bg_fill = if color == tone {
+            mix(ground, tone, if active { 0.40 } else { 0.22 })
+        } else {
+            mix(role("SurfaceInset"), color, 0.25)
+        };
+        visuals.widgets.inactive.weak_bg_fill = ground;
         let padding = ui.spacing().button_padding.x;
         // The final, partial step can be just wide enough for its two digits.
         ui.spacing_mut().button_padding.x = 0.0;
@@ -1154,14 +1201,14 @@ impl Cell {
                 let fraction = (beat - visible.start) / (visible.end - visible.start);
                 let x = egui::lerp(rect.x_range(), fraction as f32);
                 ui.painter()
-                    .circle_filled(pos2(x, rect.bottom()), 2.0, AMBER);
+                    .circle_filled(pos2(x, rect.bottom()), 2.0, tone);
             }
         }
         if active {
             ui.painter().rect_stroke(
                 response.rect.shrink(1.0),
                 2.0,
-                egui::Stroke::new(1.5, AMBER),
+                egui::Stroke::new(1.5, role("Accent")),
                 egui::StrokeKind::Inside,
             );
         }

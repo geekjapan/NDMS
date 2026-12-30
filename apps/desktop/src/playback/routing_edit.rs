@@ -83,7 +83,9 @@ impl RoutingEdit {
                 fold,
             )
             && same_rows(&before["tracks"], &after["tracks"], |old, next| {
-                same_except(old, next, &track)
+                // An armed instrument takes live input. An armed audio track opens a monitor.
+                let armed: &[_] = if old["type"] == 1 { &["armed"] } else { &[] };
+                same_except(old, next, &[&track, armed].concat())
                     && fold(&old["instrument"], &next["instrument"])
                     && same_rows(&old["devices"], &next["devices"], fold)
                     && same_rows(&old["midiEffects"], &next["midiEffects"], midi_presentation)

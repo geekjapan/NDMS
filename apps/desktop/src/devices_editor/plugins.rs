@@ -1073,7 +1073,7 @@ impl PluginInspector {
                     }
                 }
                 Some(Err(error)) => {
-                    ui.label(egui::RichText::new(error).color(theme::WARNING));
+                    ui.label(egui::RichText::new(error).color(theme::role("Warning")));
                 }
                 None => {}
             }
@@ -1259,7 +1259,7 @@ impl PluginInspector {
 
     fn show_editor_notice(&self, ui: &mut Ui, device: DeviceId) {
         if let Some((_, message)) = self.notice.as_ref().filter(|(id, _)| *id == device) {
-            ui.label(egui::RichText::new(message).color(theme::WARNING));
+            ui.label(egui::RichText::new(message).color(theme::role("Warning")));
         }
     }
 
@@ -1276,7 +1276,7 @@ impl PluginInspector {
         }) else {
             return false;
         };
-        ui.colored_label(theme::WARNING, "Plug-in couldn't load.");
+        ui.colored_label(theme::role("Warning"), "Plug-in couldn't load.");
         ui.label(theme::secondary(&failure.reason));
         if ui
             .add_enabled(
@@ -1325,7 +1325,7 @@ impl PluginInspector {
                     let preparation = editor.preparation.as_mut().expect("loading editor");
                     let now = Instant::now();
                     if now >= preparation.deadline {
-                        ui.colored_label(theme::WARNING, "Plug-in isn't responding.");
+                        ui.colored_label(theme::role("Warning"), "Plug-in isn't responding.");
                         if ui.button(loc("Keep waiting")).clicked() {
                             preparation.deadline = now + LOAD_WAIT;
                             ui.ctx().request_repaint();

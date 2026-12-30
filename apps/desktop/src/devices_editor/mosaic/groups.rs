@@ -375,7 +375,7 @@ fn curve(
         .collect();
     painter.add(egui::Shape::line(
         points,
-        egui::Stroke::new(1.5, theme::color(theme::AMBER)),
+        egui::Stroke::new(1.5, theme::role("VizInk")), // MosaicViews.cs:411
     ));
     if let Some(owner) = owner {
         let initial = quantity.format(original);

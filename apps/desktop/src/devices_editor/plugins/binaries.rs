@@ -718,7 +718,7 @@ impl BinaryInspector {
             ui.spinner();
         }
         if let Some((_, error)) = self.notice.as_ref().filter(|(request, _)| matches(request)) {
-            ui.label(egui::RichText::new(error).color(theme::WARNING));
+            ui.label(egui::RichText::new(error).color(theme::role("Warning")));
         }
     }
 }

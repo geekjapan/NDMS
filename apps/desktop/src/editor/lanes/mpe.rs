@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::edit_grid::PhraseBars;
-use crate::editor::{ClipSet, Editor, RollGeometry, clip_set::RollNote, tools::Tool};
+use crate::editor::{ClipSet, Editor, RollGeometry, clip_set::RollNote, step_ink, tools::Tool};
 use controller::gesture::Controls;
 use eframe::egui::{Event, Key, PointerButton, Response, Shape};
 use std::collections::BTreeSet;
@@ -147,7 +147,8 @@ impl<'a> Lane<'a> {
         let painter = ui.painter().with_clip_rect(self.area);
         painter.rect_filled(self.area, 2., themed(WELL));
         let grid = self.grid;
-        let lines = editor.edit_grid(clips.active.target).lines(
+        let edit_grid = editor.edit_grid(clips.active.target);
+        let lines = edit_grid.lines(
             clips.origin + grid.first,
             clips.origin + grid.beat(self.area.right()),
             PhraseBars::Off,
@@ -156,14 +157,14 @@ impl<'a> Lane<'a> {
             painter.vline(
                 grid.x(beat - clips.origin),
                 self.area.y_range(),
-                Stroke::new(1., themed(GRID)),
+                Stroke::new(1., step_ink(edit_grid.meter, beat)),
             );
         }
         for (_, beat) in lines.bars {
             painter.vline(
                 grid.x(beat - clips.origin),
                 self.area.y_range(),
-                Stroke::new(1., themed(LINE)),
+                Stroke::new(1., role("BorderStrong")),
             );
         }
         let neutral = self.y(if self.dimension == ExpressionDimension::Slide {

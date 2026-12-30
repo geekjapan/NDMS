@@ -46,6 +46,18 @@ impl Renderer {
         }
     }
 
+    /// Like `has_strata` for a graph that plays. A track that renders ahead has lent its
+    /// devices, so it counts as one that may hold a Strata.
+    #[doc(hidden)]
+    pub fn may_hold_strata(&self, effect: EffectId) -> bool {
+        let lent = |track| {
+            self.ahead
+                .as_ref()
+                .is_some_and(|ahead| ahead.is_away(track))
+        };
+        self.has_strata(effect) || matches!(effect.node, NodeId::Track(track) if lent(track))
+    }
+
     /// Whether a note, gate or slot length edit moves this rack here from the old graph.
     pub fn continues_audio_rack(&self, rack: EffectId) -> bool {
         self.effects.continues_audio_rack(rack)

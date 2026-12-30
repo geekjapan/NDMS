@@ -174,7 +174,7 @@ impl Editor {
         let (area, background) = ui.allocate_exact_size(size, Sense::click_and_drag());
         self.board.last_area = Some(area);
         let painter = ui.painter_at(area);
-        painter.rect_filled(area, 4., theme::WELL);
+        painter.rect_filled(area, 4., theme::role("SurfaceDeep"));
         view.center -= background.drag_delta() / view.zoom;
         if background.contains_pointer()
             && let Some(mouse) = ui.input(|i| i.pointer.hover_pos())
@@ -232,33 +232,46 @@ impl Editor {
                     })
             });
             let failed = error.is_some() || self.failed.as_deref() == Some(id);
+            let event = kind.starts_with("event.");
+            let plain = ["logic.", "value.", "list."]
+                .iter()
+                .any(|family| kind.starts_with(family));
+            // PatchBox.cs:169, PatchEditor.cs:372-374, PatchMap.cs:63
             let color = if failed {
-                theme::DANGER
-            } else if selected {
-                theme::AMBER
-            } else if kind.starts_with("event.") {
-                theme::GREEN
+                theme::role("Danger")
+            } else if selected || event {
+                theme::role("Accent")
+            } else if plain {
+                theme::role("TextTertiary")
             } else {
-                theme::SOLO
+                theme::role("Steel")
             };
             if self.board.overview {
+                let color = if failed || selected {
+                    color
+                } else {
+                    theme::role("KnobCap")
+                };
                 boxes.push((Rect::from_min_size(at, ports.size()), color));
             }
             if area.intersects(body) {
                 painter.rect(
                     body,
                     4.,
-                    theme::PANEL,
+                    theme::role("SurfaceRaised"),
                     Stroke::new(if selected || failed { 2. } else { 1. }, color),
                     StrokeKind::Inside,
                 );
                 painter.rect_filled(
                     rect.shrink(2.),
                     3.,
-                    if selected {
-                        theme::SELECTED
+                    // PatchBox.cs:66-71
+                    if event {
+                        theme::role("Accent").gamma_multiply_u8(41)
+                    } else if plain {
+                        theme::role("DeviceHeader")
                     } else {
-                        theme::CONTROL
+                        theme::role("Steel").gamma_multiply_u8(61)
                     },
                 );
                 painter.with_clip_rect(rect.shrink(2.)).text(
@@ -266,7 +279,7 @@ impl Editor {
                     Align2::CENTER_CENTER,
                     &label,
                     FontId::proportional((13. * zoom).max(7.)),
-                    theme::INK,
+                    theme::role("TextPrimary"),
                 );
                 response
                     .on_hover_text(error.cloned().unwrap_or_else(|| format!("{id} · {kind}")))
@@ -285,17 +298,18 @@ impl Editor {
                     if !area.contains(pos) {
                         continue;
                     }
-                    let color = if wire == WireKind::Event {
-                        theme::GREEN
-                    } else {
-                        theme::SOLO
-                    };
+                    let color = theme::role("TextSecondary");
                     let radius = (3.5 * zoom).max(2.);
+                    // PatchBox.cs:340-341
+                    let fill = theme::role("Panel");
+                    let outline = Stroke::new(1.2, color);
                     if wire == WireKind::Event {
-                        painter.rect_filled(
+                        painter.rect(
                             Rect::from_center_size(pos, Vec2::splat(radius * 2.)),
                             0.,
-                            color,
+                            fill,
+                            outline,
+                            StrokeKind::Inside,
                         );
                     } else {
                         painter.add(Shape::convex_polygon(
@@ -305,8 +319,8 @@ impl Editor {
                                 pos + vec2(radius, 0.),
                                 pos + vec2(0., radius),
                             ],
-                            color,
-                            Stroke::NONE,
+                            fill,
+                            outline,
                         ));
                     }
                     let (dir, align, side) = if output {
@@ -338,7 +352,7 @@ impl Editor {
                             name,
                             FontId::proportional(11. * zoom),
                             if response.hovered() {
-                                theme::INK
+                                theme::role("TextPrimary")
                             } else {
                                 color
                             },
@@ -437,7 +451,8 @@ impl Editor {
             {
                 for kind in [WireKind::Event, WireKind::Value] {
                     if let Some(&start) = sockets.get(&(origin.as_str(), *port, kind, true)) {
-                        wires.extend(wire(start, mouse, kind, zoom));
+                        let ink = theme::role("AccentBright");
+                        wires.extend(wire(start, mouse, kind, ink, zoom));
                     }
                 }
             }
@@ -474,14 +489,14 @@ impl View {
             )
         };
         let painter = ui.painter_at(area);
-        painter.rect_filled(area, 4., theme::WELL);
+        painter.rect_filled(area, 4., theme::role("Panel"));
         for &(rect, color) in boxes {
             painter.rect_filled(project(rect), 1.5, color);
         }
         painter.rect_stroke(
             project(viewport),
             0.,
-            Stroke::new(1., theme::INK),
+            Stroke::new(1., theme::role("TextTertiary")),
             StrokeKind::Inside,
         );
         if (response.clicked() || response.dragged())
@@ -528,19 +543,17 @@ fn wire_points(start: Pos2, end: Pos2, zoom: f32) -> [Pos2; 4] {
     [start, start + arm, end - arm, end]
 }
 
-fn wire(start: Pos2, end: Pos2, kind: WireKind, zoom: f32) -> Vec<Shape> {
-    wire_styled(wire_points(start, end, zoom), kind, false)
+fn wire(start: Pos2, end: Pos2, kind: WireKind, ink: egui::Color32, zoom: f32) -> Vec<Shape> {
+    wire_shape(wire_points(start, end, zoom), kind, 1.5, ink)
 }
 
 fn wire_styled(points: [Pos2; 4], kind: WireKind, selected: bool) -> Vec<Shape> {
     let width = if selected { 2.5 } else { 1.5 };
-    let color = if selected {
-        theme::AMBER
-    } else if kind == WireKind::Event {
-        theme::GREEN
-    } else {
-        theme::SOLO
-    };
+    let color = theme::role(if selected { "Accent" } else { "TextTertiary" });
+    wire_shape(points, kind, width, color)
+}
+
+fn wire_shape(points: [Pos2; 4], kind: WireKind, width: f32, color: egui::Color32) -> Vec<Shape> {
     if kind == WireKind::Event {
         let dash = (points[0].distance(points[3]) / 200.).max(4.);
         Shape::dashed_line(&points, Stroke::new(width, color), dash, dash * 0.75)

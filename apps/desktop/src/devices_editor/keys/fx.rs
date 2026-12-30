@@ -116,12 +116,13 @@ impl Panel<'_> {
             let depth = self.value("tremdepth") as f32 * if on { 1.0 } else { 0.15 };
             let mut plot = rect.shrink(4.);
             plot.max.y -= 12.;
+            // KeysViews.cs:280-310
             painter.hline(
                 plot.x_range(),
                 plot.center().y,
-                Stroke::new(1., theme::GRID),
+                Stroke::new(1., theme::role("VizGrid")),
             );
-            let line = |sign, color| {
+            let line = |sign, color: egui::Color32| {
                 let points = samples[..count]
                     .iter()
                     .enumerate()
@@ -132,36 +133,42 @@ impl Panel<'_> {
                         )
                     })
                     .collect();
-                painter.add(Shape::line(points, Stroke::new(1.3, theme::color(color))));
+                painter.add(Shape::line(points, Stroke::new(1.3, color)));
             };
             if stereo {
-                line(-1.0, theme::MUTED);
+                line(
+                    -1.0,
+                    theme::role(if on { "TextTertiary" } else { "BorderStrong" }),
+                );
             }
-            let ink = if on { theme::AMBER } else { theme::MUTED };
-            line(1.0, ink);
+            line(1.0, theme::role(if on { "VizInk" } else { "BorderStrong" }));
             painter.vline(
                 plot.left() + preview.phase * plot.width(),
                 plot.y_range(),
-                Stroke::new(1.0, theme::color(theme::SUBTLE)),
+                Stroke::new(1.0, theme::role("TextAxis")),
             );
             painter.text(
                 plot.min,
                 Align2::LEFT_TOP,
                 if stereo { "L R" } else { "mono" },
                 FontId::proportional(9.),
-                theme::MUTED,
+                theme::role("TextAxis"),
             );
             let bar = Rect::from_center_size(
                 pos2(rect.center().x, rect.bottom() - 8.),
                 vec2(rect.width() - 16., 6.),
             );
-            painter.rect_filled(bar, 3., theme::GRID);
+            painter.rect_filled(bar, 3., theme::role("GraphBorder"));
             let pan = if stereo && on {
                 preview.value * depth
             } else {
                 0.
             };
-            painter.circle_filled(bar.center() + vec2(pan * bar.width() * 0.5, 0.), 3., ink);
+            painter.circle_filled(
+                bar.center() + vec2(pan * bar.width() * 0.5, 0.),
+                3.,
+                theme::role(if on { "VizInk" } else { "TextAxis" }),
+            );
         }
         ui.horizontal_wrapped(|ui| {
             self.choices(ui, "tremmode", &["Mono", "Stereo"]);

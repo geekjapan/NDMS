@@ -14,6 +14,7 @@ use self::codec::{Button, Decoder, StripButton};
 use super::hosted;
 use super::mapping::{Edits, FaderGesture, Parameter, Signal, current, track_name, tracks};
 use super::profiles::{Mode, Pickup, ProfileAction, Runtime, Target};
+use crate::devices_editor::RackChild;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Protocol {
@@ -379,6 +380,7 @@ fn position<'a>(
         | Target::RackGain(..)
         | Target::Device { .. }
         | Target::Macro { .. }
+        | Target::Child { .. }
         | Target::Hosted(_) => None,
         Target::Master => {
             let value = master(session);
@@ -461,6 +463,16 @@ pub(crate) enum DeviceKnob {
         name: String,
         value: f64,
     },
+    Child {
+        child: RackChild,
+        code: i32,
+        index: usize,
+        name: String,
+        value: f64,
+        low: f64,
+        high: f64,
+        levels: u16,
+    },
     Hosted {
         address: hosted::Address,
         name: String,
@@ -500,33 +512,57 @@ impl PendingKnob {
     }
 }
 
+fn snap(normalized: f64, levels: u16) -> f64 {
+    if levels > 1 {
+        let steps = f64::from(levels - 1);
+        (normalized * steps).round_ties_even() / steps
+    } else {
+        normalized
+    }
+}
+
+/// How far an encoder's steps move a control.
+fn travel(steps: i16, range: f64, levels: u16) -> f64 {
+    let detents = if levels > 1 {
+        f64::from(levels - 1)
+    } else {
+        128.0
+    };
+    f64::from(steps) * range / detents
+}
+
 impl DeviceKnob {
-    pub(super) fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Self::Empty => "",
-            Self::Local { name, .. } | Self::Macro { name, .. } | Self::Hosted { name, .. } => name,
+            Self::Local { name, .. }
+            | Self::Macro { name, .. }
+            | Self::Child { name, .. }
+            | Self::Hosted { name, .. } => name,
         }
     }
 
+    /// The device on the track. A device inside a rack belongs to its rack.
     pub(super) fn device(&self) -> Option<DeviceId> {
         match self {
             Self::Empty => None,
             Self::Local { device, .. } | Self::Macro { device, .. } => Some(*device),
+            Self::Child { child, .. } => Some(child.rack),
             Self::Hosted { address, .. } => Some(address.device.id),
         }
     }
 
     pub(super) fn parameter(&self) -> Option<(usize, &str)> {
         match self {
-            Self::Local { index, name, .. } | Self::Macro { index, name, .. } => {
-                Some((*index, name))
-            }
+            Self::Local { index, name, .. }
+            | Self::Macro { index, name, .. }
+            | Self::Child { index, name, .. } => Some((*index, name)),
             Self::Hosted { address, name, .. } => Some((address.parameter as usize, name)),
             Self::Empty => None,
         }
     }
 
-    pub(super) fn normalized(&self) -> Option<f64> {
+    pub(crate) fn normalized(&self) -> Option<f64> {
         self.normalized_at(None)
     }
 
@@ -534,6 +570,9 @@ impl DeviceKnob {
         let value = match *self {
             Self::Empty => return None,
             Self::Local {
+                value, low, high, ..
+            }
+            | Self::Child {
                 value, low, high, ..
             } => (live.unwrap_or(value) - low) / (high - low),
             Self::Macro { value, .. } | Self::Hosted { value, .. } => value,
@@ -549,6 +588,7 @@ impl DeviceKnob {
                 rack: device,
                 index,
             }),
+            Self::Child { child, index, .. } => Some(Target::Child { child, index }),
             Self::Hosted { address, .. } => Some(Target::Hosted(address)),
         }
     }
@@ -568,6 +608,9 @@ impl DeviceKnob {
                         })
                     });
                 self.normalized_at(live)
+            }
+            Self::Child { child, index, .. } => {
+                self.normalized_at(edits.child(child, index).map(|entry| entry.1))
             }
             Self::Macro { device, index, .. } => edits
                 .macros
@@ -594,12 +637,7 @@ impl DeviceKnob {
                 levels,
                 ..
             } => {
-                let normalized = if levels > 1 {
-                    let steps = f64::from(levels - 1);
-                    (normalized * steps).round_ties_even() / steps
-                } else {
-                    normalized
-                };
+                let normalized = snap(normalized, levels);
                 let previous = edits
                     .latched_value(AutomationTarget::Device {
                         device,
@@ -609,6 +647,19 @@ impl DeviceKnob {
                 edits
                     .devices
                     .insert((device, index), (previous, low + normalized * (high - low)));
+                normalized
+            }
+            Self::Child {
+                child,
+                index,
+                value,
+                low,
+                high,
+                levels,
+                ..
+            } => {
+                let normalized = snap(normalized, levels);
+                edits.child_mut(child, index, value).1 = low + normalized * (high - low);
                 normalized
             }
             Self::Macro {
@@ -660,12 +711,19 @@ impl DeviceKnob {
                     .devices
                     .entry((device, index))
                     .or_insert((value, value));
-                let delta = if levels > 1 {
-                    f64::from(steps) * (high - low) / f64::from(levels - 1)
-                } else {
-                    f64::from(steps) * (high - low) / 128.0
-                };
-                entry.1 = (entry.1 + delta).clamp(low, high);
+                entry.1 = (entry.1 + travel(steps, high - low, levels)).clamp(low, high);
+            }
+            Self::Child {
+                child,
+                index,
+                value,
+                low,
+                high,
+                levels,
+                ..
+            } => {
+                let entry = edits.child_mut(child, index, value);
+                entry.1 = (entry.1 + travel(steps, high - low, levels)).clamp(low, high);
             }
             Self::Macro {
                 device,
@@ -1090,6 +1148,7 @@ pub(super) fn send(output: &mut MidiOutput, bytes: &[u8]) -> Result<(), ndms_io:
         [0xf0, .., 0xf7] => output.send_sysex(bytes),
         [status, data, value] => send_short(output, *status, *data, *value),
         [status, data] => send_short(output, *status, *data, 0),
+        [status] => send_short(output, *status, 0, 0),
         _ => Err(ndms_io::IoError::InvalidMidiEvent),
     }
 }
@@ -1100,7 +1159,8 @@ fn send_short(
     data: u8,
     value: u8,
 ) -> Result<(), ndms_io::IoError> {
-    let word = u32::from_be_bytes([0x20, status, data, value]);
+    let kind = if status < 0xf0 { 0x20 } else { 0x10 };
+    let word = u32::from_be_bytes([kind, status, data, value]);
     output.send(MidiEvent::new(0, &[word])?)
 }
 

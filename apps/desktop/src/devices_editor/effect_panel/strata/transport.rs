@@ -5,10 +5,8 @@
 use crate::settings::loc;
 use eframe::egui::{Align, FontSelection, TextStyle, text::LayoutJob};
 
-use super::{
-    AMBER, Button, DANGER, GRID, LAYERS, Loop, Panel, RichText, Sense, Ui, WELL, egui, saved,
-};
-use crate::theme::color as themed;
+use super::{Button, LAYERS, Loop, Panel, RichText, Sense, Ui, egui, saved};
+use crate::theme::{WELL, color as themed, role};
 
 const ACTIONS: [&str; 4] = ["Record", "Overdub", "Play", "Stop"];
 
@@ -89,19 +87,20 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>, small: 
     }
 
     let total = bars.saturating_mul(beats);
+    let caption = role("TextTertiary"); // StrataDeviceBody.cs:182,506
     ui.horizontal_wrapped(|ui| {
         if let Some(s) = scope.filter(|_| counting) {
             ui.strong(format!("−{:.0}", s[30]));
-            ui.label(loc("Count-in"));
+            ui.colored_label(caption, loc("Count-in"));
         } else if mode == 1 {
-            ui.colored_label(themed(DANGER), loc("Recording first loop"));
+            ui.colored_label(caption, loc("Recording first loop"));
         } else if total > 0 {
             let beat = ((phase * total as f32) as u32).min(total - 1);
             ui.strong(format!("{}.{}", beat / beats + 1, beat % beats + 1));
-            ui.weak(format!(
-                "of {bars} {}",
-                if bars == 1 { "bar" } else { "bars" }
-            ));
+            ui.colored_label(
+                caption,
+                format!("of {bars} {}", if bars == 1 { "bar" } else { "bars" }),
+            );
             if let Some(s) = scope {
                 ui.label(format!("{:.1} BPM", s[31]));
             }
@@ -117,6 +116,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>, small: 
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3, themed(WELL));
+    // StrataDeviceBody.cs:505
     for i in 0..ticks {
         let x = rect.left() + rect.width() * (i as f32 + 0.5) / ticks as f32;
         let lit = matches!(mode, 2 | 3) && i <= (phase * ticks as f32) as u32;
@@ -124,7 +124,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>, small: 
         painter.vline(
             x,
             rect.shrink(2.0).y_range(),
-            (width, themed(if lit { AMBER } else { GRID })),
+            (width, role(if lit { "Accent" } else { "BorderStrong" })),
         );
     }
 
@@ -146,20 +146,39 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>, small: 
     for row in [0, 2] {
         ui.columns(2, |columns| {
             for (id, ui) in (row..).zip(columns) {
+                // StrataDeviceBody.cs:210,533-540
+                let on = if counting {
+                    id == 0
+                } else {
+                    [1, 3, 2, 4][id] == mode
+                };
+                let [ink, bright] = if id == 0 {
+                    ["Record"; 2]
+                } else {
+                    ["Accent", "AccentBright"]
+                }
+                .map(role);
                 let mut text = LayoutJob::default();
                 let font = || FontSelection::Style(TextStyle::Button);
-                RichText::new(ACTIONS[id]).append_to(&mut text, ui.style(), font(), Align::Center);
+                let mut name = RichText::new(ACTIONS[id]);
+                if on {
+                    name = name.color(bright);
+                }
+                name.append_to(&mut text, ui.style(), font(), Align::Center);
                 if !captions[id].is_empty() {
                     RichText::new(format!("\n{}", captions[id]))
                         .small()
+                        .color(caption)
                         .append_to(&mut text, ui.style(), font(), Align::Center);
                 }
                 let mut button = Button::new(text)
-                    .selected([1, 3, 2, 4][id] == mode)
+                    .selected(on)
                     .min_size(egui::vec2(ui.available_width(), 24.0))
                     .wrap();
-                if pending == Some(id) {
-                    button = button.stroke((1.0, themed(AMBER)));
+                if on {
+                    button = button.fill(ink.gamma_multiply_u8(0x24)).stroke((1.0, ink));
+                } else if pending == Some(id) {
+                    button = button.stroke((1.0, role("BorderBrass")));
                 }
                 if ui.add_enabled(live && enabled[id], button).clicked() {
                     panel.device_action(id as u32, 0, 0.0);

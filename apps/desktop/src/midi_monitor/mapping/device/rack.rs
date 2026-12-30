@@ -166,6 +166,15 @@ pub(super) fn macros(rack: &RackState, id: DeviceId) -> Vec<Parameter> {
         .collect()
 }
 
+/// What a person reads for a macro: its number, and the name it was given (MacroPanel.cs 165).
+pub(super) fn macro_label(rack: &RackState, index: usize) -> String {
+    let number = format!("Macro {}", index + 1);
+    match rack.macro_names[index].as_str() {
+        "" => number,
+        name => format!("{number} · {name}"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Gain {
@@ -257,7 +266,8 @@ pub(super) fn choices(
             index: knob.index,
             ..host
         };
-        choices.push((target, format!("{} Rack · {}", host_slot + 1, knob.name)));
+        let label = macro_label(root, knob.index);
+        choices.push((target, format!("{} Rack · {label}", host_slot + 1)));
     }
     let nested = root.chains.iter().enumerate().filter_map(|(outer, chain)| {
         let rack = chain.instrument.payload.rack()?;

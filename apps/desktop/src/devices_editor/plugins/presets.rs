@@ -205,7 +205,7 @@ impl crate::Desktop {
                         }
                     }
                     if let Some(reason) = error {
-                        ui.colored_label(theme::WARNING, reason.as_str());
+                        ui.colored_label(theme::role("Warning"), reason.as_str());
                         if self.browser.has_preset(name) {
                             ui.label(loc("The preset with this name would move to Preset Trash."));
                             if ui.button(loc("Replace preset")).clicked() {

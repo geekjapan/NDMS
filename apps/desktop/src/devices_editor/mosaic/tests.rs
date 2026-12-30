@@ -189,9 +189,10 @@ fn selected_tile(output: &FullOutput, plot: Rect) -> Rect {
         .shapes
         .iter()
         .find_map(|shape| match &shape.shape {
+            // MosaicViews.cs:238.
             Shape::Rect(shape)
                 if shape.stroke.width == 1.5
-                    && shape.stroke.color == theme::color(theme::AMBER)
+                    && shape.stroke.color == theme::role("AccentBright")
                     && plot.intersects(shape.rect) =>
             {
                 Some(shape.rect)
@@ -676,8 +677,9 @@ fn mosaic_map_numeric_edit_and_live_scope_reach_the_card() {
 
     let output = h.render();
     let map = plot(&output);
+    // MosaicViews.cs:275.
     assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-        Shape::Rect(rect) if rect.fill == theme::color(theme::AMBER).gamma_multiply(0.9)
+        Shape::Rect(rect) if rect.fill == theme::role("Accent")
             && map.contains_rect(rect.rect))));
     assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
         Shape::Rect(rect) if rect.fill == theme::color(theme::AMBER)
@@ -701,7 +703,7 @@ fn mosaic_map_numeric_edit_and_live_scope_reach_the_card() {
     assert_eq!(edited[1..], initial[1..]);
     let stale = h.render();
     assert!(!stale.shapes.iter().any(|shape| matches!(&shape.shape,
-        Shape::Rect(rect) if rect.fill == theme::color(theme::AMBER).gamma_multiply(0.9)
+        Shape::Rect(rect) if rect.fill == theme::role("Accent")
             && map.contains_rect(rect.rect))));
 
     let view = ndms_instruments::REGISTRATIONS
@@ -753,7 +755,7 @@ fn mosaic_waveform_edits_four_markers_with_undo_and_persistence() {
                 _ => None,
             }) {
                 assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-                    Shape::LineSegment { points, stroke } if stroke.color == theme::color(theme::MUTED)
+                    Shape::LineSegment { points, stroke } if stroke.color == theme::role("VizInk") // SamplerViews.cs:541
                         && rect.contains(points[0]) && points[0].y != points[1].y)));
                 let tree = output.platform_output.accesskit_update.unwrap();
                 for name in ["Sample start", "Sample end", "Loop start", "Loop end"] {
@@ -939,7 +941,7 @@ fn mosaic_waveform_edits_large_stereo_sample_after_reopen() {
         }) {
             assert_eq!(node.numeric_value(), Some(frames as f64));
             assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-                Shape::LineSegment { points, stroke } if stroke.color == theme::color(theme::MUTED)
+                Shape::LineSegment { points, stroke } if stroke.color == theme::role("VizInk") // SamplerViews.cs:541
                     && (points[0].y - points[1].y).abs() > 45.0)));
             break *field;
         }

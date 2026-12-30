@@ -259,10 +259,13 @@ impl Panel<'_> {
                 .iter()
                 .map(|&(x, y)| rect.lerp_inside(egui::vec2(x, y)))
                 .collect();
-            ui.painter().line(
-                path,
-                egui::Stroke::new(1.25, if on { theme::AMBER } else { theme::MUTED }),
-            );
+            // PentadInstrumentCard.cs:154
+            let ink = if on {
+                theme::role("AccentHover")
+            } else {
+                theme::role("TextTertiary")
+            };
+            ui.painter().line(path, egui::Stroke::new(1.25, ink));
         }
         let response = chip.response.on_hover_text(definition(id, false).0);
         self.bind(

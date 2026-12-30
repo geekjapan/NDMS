@@ -411,9 +411,18 @@ fn paint(painter: &Painter, lane: Rect, scale: Scale<'_>, sections: &[Section], 
         if !lane.intersects(rect) {
             return;
         }
-        let color = themed(if warm { AMBER } else { SOLO });
-        painter.rect_filled(rect, 2., color.linear_multiply(0.17));
-        painter.vline(rect.left() + 1., rect.y_range(), Stroke::new(2., color));
+        // ArrangementView.Sections.cs:339-344
+        let (fill, edge, ink) = if warm {
+            ("SurfaceHover", "TextFaint", "TextPrimary")
+        } else {
+            ("SurfaceRaised", "BorderStrong", "TextSecondary")
+        };
+        painter.rect_filled(rect, 2., role(fill));
+        painter.vline(
+            rect.left() + 1.,
+            rect.y_range(),
+            Stroke::new(2., role(edge)),
+        );
         let name = display_name(&sections[i], i);
         title(
             painter.with_clip_rect(rect),
@@ -421,7 +430,7 @@ fn paint(painter: &Painter, lane: Rect, scale: Scale<'_>, sections: &[Section], 
             &name,
             rect.width() - 10.,
             10.,
-            color,
+            role(ink),
         );
     };
     if sections.is_empty() && preview.draft.is_none() {
@@ -430,18 +439,23 @@ fn paint(painter: &Painter, lane: Rect, scale: Scale<'_>, sections: &[Section], 
             Align2::LEFT_CENTER,
             "Drag to mark a section",
             readable(10.),
-            themed(MUTED),
+            role("TextDisabled"),
         );
     }
     let mut order: Vec<_> = (0..sections.len()).collect();
     order.sort_by(|&a, &b| sections[a].start_beat.total_cmp(&sections[b].start_beat));
-    let accent = themed(AMBER);
+    // ArrangementView.Sections.cs:346-351
+    let accent = role("AccentBright");
+    let (landing, frame) = (
+        accent.gamma_multiply_u8(0x28),
+        accent.gamma_multiply_u8(0xC0),
+    );
     for (rank, index) in order.into_iter().enumerate() {
         let s = &sections[index];
         let r = rect(s.start_beat, s.length_beats);
         if preview.ghost.is_some_and(|(i, _)| index == i) {
-            painter.rect_filled(r, 2., accent.linear_multiply(0.08));
-            painter.rect_stroke(r, 2., Stroke::new(1., accent), StrokeKind::Inside);
+            painter.rect_filled(r, 2., landing);
+            painter.rect_stroke(r, 2., Stroke::new(1., frame), StrokeKind::Inside);
             painter.vline(r.left(), lane.y_range(), Stroke::new(2., accent));
         } else {
             draw(painter, r, index, rank % 2 == 0);
@@ -452,11 +466,16 @@ fn paint(painter: &Painter, lane: Rect, scale: Scale<'_>, sections: &[Section], 
         let mut ghost = painter.clone();
         ghost.multiply_opacity(0.8);
         draw(&ghost, r, i, true);
-        ghost.rect_stroke(r, 2., Stroke::new(1., themed(MUTED)), StrokeKind::Inside);
+        ghost.rect_stroke(
+            r,
+            2.,
+            Stroke::new(1., role("BorderStrong")),
+            StrokeKind::Inside,
+        );
     }
     if let Some(span) = preview.draft {
         let r = rect(span.start_beat, span.length_beats);
-        painter.rect_filled(r, 2., accent.linear_multiply(0.1));
-        painter.rect_stroke(r, 2., Stroke::new(1., accent), StrokeKind::Inside);
+        painter.rect_filled(r, 2., landing);
+        painter.rect_stroke(r, 2., Stroke::new(1., frame), StrokeKind::Inside);
     }
 }

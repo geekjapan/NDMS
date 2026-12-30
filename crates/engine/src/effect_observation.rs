@@ -36,6 +36,19 @@ pub enum EffectTarget {
     },
 }
 
+impl EffectTarget {
+    /// The strip that holds the control.
+    pub(crate) fn node(&self) -> NodeId {
+        match *self {
+            Self::Insert(id) | Self::Rack { host: id, .. } => id.node,
+            Self::RackControl { node, .. } => node,
+            Self::Instrument { track }
+            | Self::Midi { track, .. }
+            | Self::RhythmVoice { track, .. } => NodeId::Track(track),
+        }
+    }
+}
+
 pub type EffectTouch = (EffectTarget, u32, f32);
 
 pub struct EffectReadback {
@@ -57,11 +70,13 @@ impl Renderer {
 
     /// Replace a touch by index in the prepared preview controls. None restores playback.
     pub fn set_effect_parameter_preview(&mut self, index: usize, value: Option<f32>) {
+        self.fence_ahead();
         self.effects
             .set_parameter_preview(&mut self.tracks, index, value);
     }
 
     pub fn clear_effect_parameter_previews(&mut self) {
+        self.fence_ahead();
         self.effects.clear_parameter_previews(&mut self.tracks);
     }
 

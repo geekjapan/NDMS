@@ -78,7 +78,7 @@ impl RecordingState {
                 "Delete the previous recording at {0} ({1})? This cannot be undone.",
                 &[&place, &size],
             ))
-            .color(WARNING),
+            .color(role("Warning")),
         );
         ui.horizontal_wrapped(|ui| {
             if ui

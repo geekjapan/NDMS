@@ -504,12 +504,14 @@ impl Sample {
                 color,
             );
         };
-        shade(start, end, theme::color(theme::AMBER).gamma_multiply(0.12));
+        // Nota shows the Sampler wave here (MosaicWaveSection.cs:28, SamplerViews.cs:513-603).
+        let ink = theme::role("VizInk");
+        shade(start, end, ink.gamma_multiply_u8(0x14));
         if looping {
             shade(
                 loop_start,
                 loop_end,
-                theme::color(theme::SOLO).gamma_multiply(0.22),
+                theme::role("Accent").gamma_multiply_u8(0x1C),
             );
             // Only a forward loop has a crossfade, of at most half its length.
             let fade = self.crossfade.min((markers[3] - markers[2]) / 2.0);
@@ -530,7 +532,14 @@ impl Sample {
             let y = |v: f32| plot.center().y - v.clamp(-1.0, 1.0) * plot.height() * 0.5;
             painter.line_segment(
                 [pos2(at, y(low)), pos2(at, y(high))],
-                Stroke::new(1.0, theme::color(theme::MUTED)),
+                Stroke::new(
+                    1.0,
+                    if (start..=end).contains(&at) {
+                        ink
+                    } else {
+                        ink.gamma_multiply_u8(0x40)
+                    },
+                ),
             );
         }
         let handle = |at, y, opposite, color| {
@@ -538,11 +547,12 @@ impl Sample {
             painter.circle_filled(pos2(at, y), 3.0, color);
         };
         for at in [start, end] {
-            handle(at, plot.top(), plot.bottom(), theme::color(theme::AMBER));
+            handle(at, plot.top(), plot.bottom(), theme::role("TextSecondary"));
         }
         if looping {
             for at in [loop_start, loop_end] {
-                handle(at, plot.bottom(), plot.top(), theme::color(theme::SOLO));
+                let color = theme::role("AccentBright").gamma_multiply_u8(0xB0);
+                handle(at, plot.bottom(), plot.top(), color);
             }
         }
     }

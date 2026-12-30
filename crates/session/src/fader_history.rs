@@ -132,7 +132,7 @@ impl ProjectSession {
                 .iter()
                 .rposition(|entry| match entry {
                     History::Fader(edit) => edit.target == target,
-                    History::Snapshot(snapshot, _) => {
+                    History::Snapshot(snapshot, ..) => {
                         target.value(snapshot).ok() != Some(before.as_ref())
                     }
                     History::NoteStarts(_) => false,
@@ -160,7 +160,7 @@ impl ProjectSession {
             }
             // Snapshots newer than this gesture must retain its latest gain on an unrelated undo.
             for (index, entry) in self.undo.iter().enumerate().skip(index + 1) {
-                if let History::Snapshot(snapshot, _) = entry {
+                if let History::Snapshot(snapshot, ..) = entry {
                     updates.push((index, target.replace(snapshot, after.as_ref())?));
                 }
             }
@@ -170,7 +170,7 @@ impl ProjectSession {
             session.commit_preview_with_history(preview, true)
         })?;
         for (index, snapshot) in updates {
-            if let History::Snapshot(previous, _) = &mut self.undo[index] {
+            if let History::Snapshot(previous, ..) = &mut self.undo[index] {
                 *previous = snapshot;
             }
         }

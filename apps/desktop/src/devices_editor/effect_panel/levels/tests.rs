@@ -614,8 +614,9 @@ fn ceiling_observation_draws_real_peak_columns_and_handles_a_short_scope() {
     let has_over = |frame: &FullOutput| {
         let rect = panel_tests::plot(frame);
         frame.shapes.iter().any(|shape| {
+            // CeilingViews.cs:84
             matches!(&shape.shape, Shape::Rect(bar)
-            if bar.fill == DANGER && rect.contains_rect(bar.rect))
+            if bar.fill == role("Danger") && rect.contains_rect(bar.rect))
         })
     };
     assert!(has_over(&full));

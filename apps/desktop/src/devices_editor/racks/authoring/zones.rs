@@ -31,17 +31,15 @@ impl RackControls {
                 self.selector
             } else {
                 let label = ui.label(theme::secondary(crate::settings::loc("Selector")));
+                // RackBars.cs:132
+                let ink = theme::role("VizInk");
                 let bar = bar(
                     ui,
                     edit.stamp,
                     "selector",
                     Bar::Point(self.selector),
                     1.0 / MAX,
-                    if select_mode {
-                        theme::AMBER
-                    } else {
-                        theme::SUBTLE
-                    },
+                    [ink, ink, theme::role("TextPrimary")],
                     Scale::SELECTOR,
                 );
                 bar.hold(edit.held(RackControl::Selector), 0);
@@ -66,11 +64,9 @@ impl RackControls {
             ui.push_id(index, |ui| {
                 ui.add(egui::Label::new(chain.title()).truncate())
                     .on_hover_text(&chain.name);
-                let color = if chain.audible {
-                    theme::TRACKS[index % theme::TRACKS.len()]
-                } else {
-                    theme::SUBTLE
-                };
+                // RackCardView.cs:80
+                let hue = theme::color(theme::TRACKS[index % 8]);
+                let color = (hue, !chain.audible);
                 let (key, velocity, key_edit, velocity_edit) = if has_notes {
                     let (key, key_edit) = zone(ui, edit.stamp, "Key", controls.key, color, probe);
                     let (velocity, velocity_edit) =
@@ -90,7 +86,7 @@ impl RackControls {
                         edit.stamp,
                         "Select",
                         bounds,
-                        if select_mode { color } else { theme::SUBTLE },
+                        (hue, !select_mode || !chain.audible),
                         None,
                     )
                 } else {
@@ -194,17 +190,24 @@ fn zone(
     stamp: Stamp,
     name: &str,
     original: [i32; 2],
-    color: Color32,
+    (hue, dim): (Color32, bool),
     probe: Option<i32>,
 ) -> ([i32; 2], [Option<u8>; 2]) {
     let label = ui.label(theme::secondary(name));
+    // RackBars.cs:140-147
+    let inks = if dim {
+        let off = theme::role("TextDisabled");
+        [hue.gamma_multiply_u8(0x22), off, off]
+    } else {
+        [hue.gamma_multiply_u8(0x4C), hue, theme::role("TextPrimary")]
+    };
     let graph = bar(
         ui,
         stamp,
         name,
         Bar::Ordered(original.map(|v| v as f32 / MAX)),
         1.0 / MAX,
-        color,
+        inks,
         Scale::SELECTOR,
     );
     graph.response.labelled_by(label.id);
@@ -213,7 +216,7 @@ fn zone(
         ui.painter().vline(
             x(graph.axis, note as f32 / MAX),
             graph.axis.y_range(),
-            Stroke::new(1.0, theme::color(theme::SOLO)),
+            Stroke::new(1.0, theme::role("Teal")),
         );
     }
     let committed = std::array::from_fn(|i| {

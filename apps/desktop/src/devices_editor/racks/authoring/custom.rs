@@ -54,7 +54,7 @@ impl RackEditor<'_> {
         let review = match saved {
             Ok(review) => review,
             Err(error) => {
-                ui.colored_label(theme::WARNING, error);
+                ui.colored_label(theme::role("Warning"), error);
                 return;
             }
         };
@@ -70,7 +70,7 @@ impl RackEditor<'_> {
                 *self.custom_action = Some(Action::Revoke { stamp, device });
             }
             if let Some(status) = custom_devices::fault_status(telemetry) {
-                ui.colored_label(theme::WARNING, status.message);
+                ui.colored_label(theme::role("Warning"), status.message);
                 if status.can_clear && ui.button("Clear DSP fault").clicked() {
                     *self.custom_action = Some(Action::ClearFault { stamp, device });
                 }
@@ -98,7 +98,7 @@ impl RackEditor<'_> {
         let program = match &review.validation {
             Ok(program) => program,
             Err(error) => {
-                ui.colored_label(theme::WARNING, error);
+                ui.colored_label(theme::role("Warning"), error);
                 return;
             }
         };

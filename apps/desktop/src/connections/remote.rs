@@ -843,6 +843,7 @@ impl RemotePanel {
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(theme::color(theme::GREEN), format!("Listening · {}", self.hub.host_name()));
+                    ui.visuals_mut().hyperlink_color = theme::role("Accent");
                     ui.hyperlink_to(
                         format!("Open client at {address}"),
                         format!("http://{address}/"),
@@ -930,7 +931,7 @@ impl RemotePanel {
             }
         });
         if let Some(error) = &self.error {
-            ui.colored_label(theme::color(theme::DANGER), error);
+            ui.colored_label(theme::role("Danger"), error);
         }
         if self.running() && !self.capabilities.notes {
             ui.label(theme::secondary(crate::settings::loc(
@@ -1196,7 +1197,7 @@ fn link_line(ui: &mut Ui, client: &Client, session: Option<&ProjectSession>) {
         Some(..=50) => (2, false),
         Some(_) => (1, true),
     };
-    let lit = theme::color(if weak { theme::WARNING } else { theme::GREEN });
+    let lit = theme::role(if weak { "Warning" } else { "SuccessDim" });
     let (area, _) = ui.allocate_exact_size(egui::vec2(13.0, 12.0), egui::Sense::hover());
     for bar in 0..3_u8 {
         let left = area.left() + f32::from(bar) * 5.0;
@@ -1207,7 +1208,7 @@ fn link_line(ui: &mut Ui, client: &Client, session: Option<&ProjectSession>) {
             if bar < bars {
                 lit
             } else {
-                theme::color(theme::LINE)
+                theme::role("BorderStrong")
             },
         );
     }
@@ -1227,7 +1228,11 @@ fn link_line(ui: &mut Ui, client: &Client, session: Option<&ProjectSession>) {
         Some(delay) => crate::settings::loc_format("{0} ms · {1}", &[&delay.to_string(), screen]),
     };
     let link = theme::secondary(link);
-    ui.label(if weak { link.color(lit) } else { link });
+    ui.label(link.color(if weak {
+        lit
+    } else {
+        theme::role("TextTertiary")
+    }));
 
     let track = client.track.zip(session).and_then(|(id, session)| {
         let index = session.track_index(id)?;
@@ -1235,10 +1240,11 @@ fn link_line(ui: &mut Ui, client: &Client, session: Option<&ProjectSession>) {
         let name = tracks[index]["name"].as_str().unwrap_or_default();
         Some((theme::track_color(track_palette_index(tracks, index)), name))
     });
-    let (color, name) = track.unwrap_or((theme::color(theme::LINE), "—"));
+    let (color, name) = track.unwrap_or((theme::role("BorderStrong"), "—"));
     let (area, _) = ui.allocate_exact_size(egui::vec2(4.0, 12.0), egui::Sense::hover());
     ui.painter().rect_filled(area, 1.0, color);
-    ui.add(egui::Label::new(theme::secondary(name)).truncate());
+    let name = theme::secondary(name).color(theme::role("TextSecondary"));
+    ui.add(egui::Label::new(name).truncate());
 }
 
 fn device_row(
@@ -1259,7 +1265,9 @@ fn device_row(
                         if active { "Connected" } else { "Disconnected" },
                     );
                     if !active {
-                        ui.label(theme::secondary(last_connected(trusted)));
+                        // PreferencesWindow.Remote.cs:97
+                        let ink = theme::role("TextTertiary");
+                        ui.label(theme::secondary(last_connected(trusted)).color(ink));
                     }
                 });
                 if let Some(client) = client {

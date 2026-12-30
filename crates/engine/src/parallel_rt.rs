@@ -11,7 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::effects::waves::Mailbox;
 use ndms_clip::Clip;
 use ndms_project::ProjectDocument;
 
@@ -168,11 +167,6 @@ impl Drop for AnticipativeControl {
     }
 }
 
-enum CacheSource {
-    Clips(usize, Vec<Clip>),
-    Instrument(usize, Box<Renderer>),
-}
-
 fn start_lanes(
     lanes: Vec<super::WorkerLane>,
     frame: u64,
@@ -186,22 +180,20 @@ fn start_lanes(
                         let TrackSource::Clips(clips) = source else {
                             unreachable!("anticipative lanes take arrangement clips");
                         };
-                        CacheSource::Clips(track, clips)
+                        (track, clips)
                     })
                     .collect()
             })
             .collect(),
         frame,
-        &[],
     )?;
     control.wait_until_ready(frame, LOOKAHEAD, Duration::from_secs(5))?;
     Ok(control)
 }
 
 fn start_cache_lanes(
-    lanes: Vec<Vec<CacheSource>>,
+    lanes: Vec<Vec<(usize, Vec<Clip>)>>,
     frame: u64,
-    inserts: &[Arc<Mailbox>],
 ) -> Result<AnticipativeControl, RenderError> {
     let shared = Arc::new(Shared::default());
     shared.request.store(frame, Ordering::Relaxed);
@@ -211,32 +203,16 @@ fn start_cache_lanes(
         workers: Vec::with_capacity(lanes.len()),
     };
     for (index, lane) in lanes.into_iter().enumerate() {
-        let mut instruments = Vec::with_capacity(lane.len());
         let tracks = lane
             .into_iter()
-            .map(|source| {
-                let (track, clips, instrument) = match source {
-                    CacheSource::Clips(track, clips) => (track, clips, None),
-                    CacheSource::Instrument(track, renderer) => (track, Vec::new(), Some(renderer)),
-                };
-                instruments.push(instrument);
-                Arc::new(PreparedTrack::new(track, clips))
-            })
+            .map(|(track, clips)| Arc::new(PreparedTrack::new(track, clips)))
             .collect::<Vec<_>>();
         control.tracks.extend(tracks.iter().cloned());
         let state = Arc::clone(&shared);
-        let mailbox = inserts.get(index).cloned();
         let worker = thread::Builder::new()
             .name(format!("ndms-anticipative-{index}"))
-            .spawn(move || {
-                run_worker_with_instruments(&state, &tracks, &mut instruments, mailbox.as_deref())
-            })
+            .spawn(move || run_worker(&state, &tracks))
             .map_err(ParallelRenderError::Spawn)?;
-        if let Some(mail) = inserts.get(index) {
-            mail.worker
-                .set(worker.thread().clone())
-                .expect("one worker per insert mailbox");
-        }
         control.workers.push(worker);
     }
     Ok(control)
@@ -654,17 +630,11 @@ impl LaneBudget {
     }
 }
 
-fn run_worker_with_instruments(
-    shared: &Shared,
-    tracks: &[Arc<PreparedTrack>],
-    instruments: &mut [Option<Box<Renderer>>],
-    mailbox: Option<&Mailbox>,
-) {
+fn run_worker(shared: &Shared, tracks: &[Arc<PreparedTrack>]) {
     shared.active_workers.fetch_add(1, Ordering::Release);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut scratch = Vec::new();
         let mut budget = LaneBudget::default();
-        let mut last_insert = None;
         let reads_disk = tracks.iter().any(|track| track.disk);
         let mut worker = crate::workgroup::Worker::default();
         'running: while !shared.stopped.load(Ordering::Acquire) {
@@ -674,14 +644,11 @@ fn run_worker_with_instruments(
             {
                 worker.follow(device);
             }
-            if mailbox.is_some_and(|mail| mail.assist(&mut last_insert, &shared.stopped)) {
-                continue;
-            }
             let mut worked = shared.callback.assist(shared, tracks);
             let first = page_at(shared.request.load(Ordering::Acquire));
             'pages: for relative in 0..LOOKAHEAD_PAGES {
                 let page = first + relative as u64;
-                for (track, instrument) in tracks.iter().zip(instruments.iter_mut()) {
+                for track in tracks {
                     if shared.stopped.load(Ordering::Relaxed)
                         || first != page_at(shared.request.load(Ordering::Acquire))
                     {
@@ -696,15 +663,7 @@ fn run_worker_with_instruments(
                         break 'pages;
                     }
                     let began = budget.page_clock();
-                    let rendered = if let Some(instrument) = instrument {
-                        track.slot(page).try_publish(page, |pcm| {
-                            instrument.render_hybrid_instrument(
-                                track.index,
-                                page.saturating_mul(MIX_FRAMES as u64),
-                                pcm,
-                            );
-                        })
-                    } else if track.disk {
+                    let rendered = if track.disk {
                         match track.render_page_ahead(page, &mut scratch) {
                             Ok(rendered) => rendered,
                             Err(_) => {
@@ -726,17 +685,7 @@ fn run_worker_with_instruments(
                 }
             }
             if !worked {
-                if let Some(mail) = mailbox {
-                    let active = mail.listening()
-                        && shared.callback.0.load(Ordering::Relaxed) != CallbackPages::INACTIVE;
-                    thread::park_timeout(if active {
-                        Duration::from_micros(40)
-                    } else {
-                        IDLE
-                    });
-                } else {
-                    thread::sleep(IDLE);
-                }
+                thread::sleep(IDLE);
             }
         }
     }));

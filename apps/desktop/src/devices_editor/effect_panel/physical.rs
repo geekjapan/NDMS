@@ -11,7 +11,7 @@ use crate::devices_editor::parameters::{
     graph_entry::{self, Edit, Field},
     units::Quantity,
 };
-use crate::theme::{AMBER, GRID, INK, MUTED, SUBTLE, color as themed, role_color};
+use crate::theme::{INK, color as themed, role};
 
 impl Plot {
     pub(super) fn drag(&self, ui: &Ui) -> Option<super::Gesture> {
@@ -136,7 +136,7 @@ impl Panel<'_> {
 pub(super) struct Dial {
     index: usize,
     label: &'static str,
-    active: bool,
+    active: Option<bool>,
     enabled: bool,
 }
 
@@ -145,13 +145,13 @@ impl Dial {
         Self {
             index,
             label,
-            active: false,
+            active: None,
             enabled: true,
         }
     }
 
     pub(super) fn highlight(mut self, active: bool) -> Self {
-        self.active = active;
+        self.active = Some(active);
         self
     }
 
@@ -208,14 +208,19 @@ impl Panel<'_> {
         };
         let label = self.info[index].name;
         let mut raw = unit.position(self.value(index));
-        let color = themed(if !dial.enabled {
-            MUTED
-        } else if dial.active {
-            AMBER
+        let default = unit.position(f64::from(self.info[index].default));
+        // BeatRepeatDeviceBody.cs:149-150, DeviceCardKit.cs:143-146
+        let [title, ink] = if !dial.enabled {
+            ["TextDisabled"; 2]
+        } else if dial.active.unwrap_or((raw - default).abs() > 1e-4) {
+            ["TextSecondary", "TextPrimary"]
+        } else if dial.active.is_none() {
+            ["TextTertiary", "TextPrimary"]
         } else {
-            INK
-        });
-        let title = ui.colored_label(color, dial.label);
+            ["TextTertiary", "TextSecondary"]
+        }
+        .map(role);
+        let title = ui.colored_label(title, dial.label);
         cv_control(ui, &title, index);
         let (rect, knob) = ui.allocate_exact_size(egui::Vec2::splat(30.0), Sense::click_and_drag());
         let typing = graph_entry::option_clicked(ui, &knob);
@@ -236,14 +241,12 @@ impl Panel<'_> {
                 .map(|i| center + dir(i as f32 / 28.0 * to) * 13.0)
                 .collect()
         };
-        let track = role_color("KnobTrack", themed(GRID));
-        let value = if !dial.enabled {
-            role_color("TextDisabled", themed(MUTED))
-        } else if knob.hovered() || knob.dragged() {
-            themed(AMBER)
+        let track = role("KnobTrack");
+        let value = role(if dial.enabled {
+            "Accent"
         } else {
-            themed(SUBTLE)
-        };
+            "TextDisabled"
+        });
         p.add(Shape::line(arc(1.), Stroke::new(2.5, track)));
         p.add(Shape::line(arc(raw as f32), Stroke::new(2.5, value)));
         p.line_segment(
@@ -255,15 +258,8 @@ impl Panel<'_> {
             .on_hover_text(format!(
                 "{label} · Drag vertically · Option-click to type · Double-click to reset"
             ));
-        ui.visuals_mut().override_text_color = Some(color);
-        let (commit, field, touch) = numbers.field(
-            ui,
-            index,
-            label,
-            unit,
-            raw,
-            unit.position(f64::from(self.info[index].default)),
-        );
+        ui.visuals_mut().override_text_color = Some(ink);
+        let (commit, field, touch) = numbers.field(ui, index, label, unit, raw, default);
         if typing {
             field.request_focus();
         }

@@ -39,10 +39,10 @@ impl Kind {
     /// The inks of Nota.App/Scripting/ScriptsPanel.cs 536-542.
     fn ink(self) -> eframe::egui::Color32 {
         match self {
-            Self::Error => theme::DANGER,
-            Self::Warn => theme::WARNING,
-            Self::Summary => theme::INK,
-            Self::Log | Self::Notice => theme::MUTED,
+            Self::Error => theme::role("Danger"),
+            Self::Warn => theme::role("Warning"),
+            Self::Summary => theme::role("TextPrimary"),
+            Self::Log | Self::Notice => theme::role("TextMuted"),
         }
     }
 }

@@ -39,6 +39,7 @@ struct Channel {
     expression: [f32; 3],
 }
 
+#[derive(Clone)]
 pub struct Mpe {
     channels: [Channel; 16],
     enabled: bool,
@@ -77,6 +78,12 @@ impl Mpe {
 
     pub fn clear_notes(&mut self, channel: u8) -> u128 {
         std::mem::take(&mut self.channels[usize::from(channel)].held)
+    }
+
+    pub fn clear_all_notes(&mut self) {
+        for channel in &mut self.channels {
+            channel.held = 0;
+        }
     }
 
     pub fn message(&mut self, message: ChannelMessage, mut emit: impl FnMut(Performance)) {

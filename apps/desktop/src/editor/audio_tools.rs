@@ -1383,13 +1383,18 @@ impl Frame<'_> {
             self.raw_beat(rect.right()),
             PhraseBars::Off,
         );
-        for beat in lines
+        // AudioClipEditorView.cs:793-794.
+        let steps = lines
             .subdivisions
             .into_iter()
-            .chain(lines.bars.into_iter().map(|(_, beat)| beat))
-        {
+            .map(|beat| (beat, "GridSubBeat"));
+        let bars = lines
+            .bars
+            .into_iter()
+            .map(|(_, beat)| (beat, "BorderDefault"));
+        for (beat, ink) in steps.chain(bars) {
             if beat > 0. && beat < self.material.length {
-                painter.vline(self.x(beat), rect.y_range(), Stroke::new(1., themed(GRID)));
+                painter.vline(self.x(beat), rect.y_range(), Stroke::new(1., role(ink)));
             }
         }
     }

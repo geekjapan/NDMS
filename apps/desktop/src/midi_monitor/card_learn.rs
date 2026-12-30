@@ -3,7 +3,6 @@
 // controls follow MidiLearnOverlay.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use crate::settings::loc;
 use std::{collections::BTreeMap, sync::Arc};
 
 use eframe::egui::{self, Context, Id, Response, Sense, Stroke, StrokeKind, Ui};
@@ -12,6 +11,7 @@ use ndms_session::{DeviceId, DeviceKind, Stamp, TrackId};
 use serde_json::Value;
 
 use super::{cue_learn::Transport, profiles::Target};
+use crate::settings::loc;
 use crate::theme::{AMBER, GREEN, RadiusStep, color, radius, role_color};
 
 const LEARN: &str = "midi-card-learn";

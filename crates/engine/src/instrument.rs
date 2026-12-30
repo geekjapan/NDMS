@@ -2,7 +2,7 @@
 // Instrument bypass transition follows Nota DAW ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{num::NonZeroUsize, ops::Range};
+use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
 use ndms_clip::Clip;
 use ndms_midi::{
@@ -11,6 +11,7 @@ use ndms_midi::{
 };
 use ndms_midi_effects::MAX_BLOCK_NOTES;
 use ndms_mixer::Automation;
+use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 
 use crate::{
@@ -20,6 +21,7 @@ use crate::{
     midi_automation::Sampling,
     rack::{TrackInstrument, TrackMidi},
     session_playback::{SceneError, SessionTransition, scene_error},
+    track_cell::TrackCell,
 };
 
 const PLAYER_EVENTS: usize = 16_384;
@@ -59,6 +61,12 @@ pub(crate) struct PlayedInstrument {
     pub(crate) segment_end: u64,
     /// The first event after the prepared ones, where Nota would call a rack again.
     next_event: u64,
+    /// The look-ahead worker already played the timeline up to this frame.
+    pub(crate) played_until: u64,
+    /// End the notes the worker started beyond a source change.
+    pub(crate) release_ahead: bool,
+    /// The strip was silent from this frame to the playhead.
+    pub(crate) missed_from: Option<u64>,
 }
 
 pub(crate) struct ClipVolume {
@@ -139,12 +147,32 @@ impl PlayedInstrument {
             part_frames: 0,
             segment_end: 0,
             next_event: u64::MAX,
+            played_until: 0,
+            release_ahead: false,
+            missed_from: None,
         }
+    }
+
+    /// Whether the track's own notes and parameters fix its sound. MIDI effects
+    /// hold keys and delayed events that a later route change needs as they are.
+    pub(crate) fn renders_ahead(&self) -> bool {
+        self.instrument.is_native()
+            && !self.instrument.renders_on_audio_thread()
+            && self.chain.is_empty()
+            && self.loading_midi.is_none()
+            && self.rack_parts.is_empty()
+            && !self.automation.active()
+            && !self.dynamic_clock
+    }
+
+    pub(crate) fn has_bypass_fade(&self) -> bool {
+        self.bypass_fade.is_some()
     }
 
     pub(crate) fn fade_from(&mut self, previous: &mut Self) {
         std::mem::swap(&mut self.instrument, &mut previous.instrument);
         std::mem::swap(&mut self.rack_track_panic, &mut previous.rack_track_panic);
+        self.continue_played_from(previous);
         self.bypass_fade = Some(0..0);
     }
 
@@ -218,7 +246,17 @@ impl PlayedInstrument {
         self.instrument.custom_faulted() || self.chain.custom_faulted()
     }
 
+    /// Take over what the continued instrument has played ahead of the playhead.
+    pub(crate) fn continue_played_from(&mut self, previous: &Self) {
+        self.played_until = previous.played_until;
+        self.release_ahead |= previous.release_ahead;
+        self.missed_from = previous.missed_from;
+    }
+
     pub(crate) fn release_for_playback_seek(&mut self) {
+        self.played_until = 0;
+        self.release_ahead = false;
+        self.missed_from = None;
         self.bypass_fade = None;
         self.chain.reset();
         if let Some(wire) = &mut self.wire {
@@ -234,6 +272,9 @@ impl PlayedInstrument {
     }
 
     pub fn reset(&mut self) {
+        self.played_until = 0;
+        self.release_ahead = false;
+        self.missed_from = None;
         self.bypass_fade = None;
         self.chain.reset();
         if let Some(wire) = &mut self.wire {
@@ -466,7 +507,8 @@ enum Seam {
 }
 
 pub(crate) struct MidiRender {
-    pub timeline: MidiTimeline,
+    // Shared with the look-ahead worker while it holds a track.
+    pub timeline: Arc<MidiTimeline>,
     pub player: MidiPlayer,
     mode: Schedule,
     preview_capacity: bool,
@@ -483,12 +525,47 @@ pub(crate) struct MidiRender {
     transitions: Vec<SessionTransition>,
     audio: Vec<(SessionAudioSegment, f32)>,
     articulation_enabled: Vec<bool>,
+    scratch: MidiScratch,
+    pub(crate) live: LiveMidi,
+    routes: Option<MidiRoutes>,
+    // Whether this block records routed MIDI.
+    capturing: bool,
+    pub(crate) routed_capture: TrackCell<RoutedMidiCapture>,
+}
+
+/// Event buffers for one track at a time. Every rendering thread has its own.
+#[derive(Default)]
+pub(crate) struct MidiScratch {
     input: Vec<MidiEvent>,
     output: Vec<MidiEvent>,
     intermediate: Vec<MidiEvent>,
-    pub(crate) live: LiveMidi,
-    routes: Option<MidiRoutes>,
-    pub(crate) routed_capture: RoutedMidiCapture,
+    merged: Vec<MidiEvent>,
+}
+
+impl MidiScratch {
+    fn new(
+        input: usize,
+        output: usize,
+        intermediate: usize,
+        merged: usize,
+    ) -> Result<Self, RenderError> {
+        Ok(Self {
+            input: allocated(input)?,
+            output: allocated(output)?,
+            intermediate: allocated(intermediate)?,
+            merged: allocated(merged)?,
+        })
+    }
+
+    /// Buffers of the same size for another thread.
+    pub fn another(&self) -> Result<Self, RenderError> {
+        Self::new(
+            self.input.capacity(),
+            self.output.capacity(),
+            self.intermediate.capacity(),
+            self.merged.capacity(),
+        )
+    }
 }
 
 pub(crate) fn input_capacity(
@@ -541,8 +618,9 @@ impl MidiRender {
         } else {
             0
         };
+        let routes = MidiRoutes::new(sources, input.max(output), key_sources)?;
         Ok(Self {
-            timeline,
+            timeline: Arc::new(timeline),
             player,
             mode: Schedule::Indexed,
             preview_capacity,
@@ -567,22 +645,108 @@ impl MidiRender {
             transitions: allocated(PLAYER_EVENTS)?,
             audio: allocated(if audio { PLAYER_EVENTS } else { 0 })?,
             articulation_enabled: vec![true; tracks.len()],
-            input: allocated(input)?,
-            output: allocated(output)?,
-            intermediate: allocated(if staged { output } else { 0 })?,
+            scratch: MidiScratch::new(
+                input,
+                output,
+                if staged { output } else { 0 },
+                routes.as_ref().map_or(0, MidiRoutes::merged_capacity),
+            )?,
             live: LiveMidi::new(tracks)?,
-            routes: MidiRoutes::new(sources, input.max(output), key_sources)?,
-            routed_capture: RoutedMidiCapture::default(),
+            routes,
+            capturing: false,
+            routed_capture: TrackCell::new(RoutedMidiCapture::default()),
         })
     }
 
+    /// A renderer for the same tracks on the look-ahead worker, which borrows the
+    /// timeline together with a track.
+    pub(crate) fn ahead(&self, tempo: &TempoMap, rate: f64) -> Result<Self, RenderError> {
+        let empty = MidiTimeline::prepare(&ProjectDocument::new(), tempo, rate)?;
+        let tracks: Vec<_> = (0..self.articulation_enabled.len())
+            .map(|_| TrackSource::Silent)
+            .collect();
+        let none = std::iter::empty();
+        let mut midi = Self::new(
+            empty,
+            false,
+            false,
+            false,
+            &tracks,
+            (Vec::new(), None),
+            none,
+        )?;
+        midi.scratch = self.another_scratch()?;
+        Ok(midi)
+    }
+
+    /// Whether nothing but the prepared timeline plays the track.
+    pub(crate) fn follows_timeline(&self, track: usize) -> bool {
+        self.seam == Seam::None
+            && self.preview_releases.is_empty()
+            && !self.live.plays(track)
+            && (self.mode == Schedule::Indexed
+                || self.mode == Schedule::Session
+                    && self.player.follows_arrangement(track)
+                    && !self.leads_clock())
+    }
+
+    /// Whether Session took the track, or its tempo, from the prepared timeline in
+    /// this block. True when the track's Arrangement notes also end.
+    pub(crate) fn left_timeline(&self, track: usize) -> Option<bool> {
+        if self.mode != Schedule::Session {
+            None
+        } else if !self.player.arrangement_source(track) {
+            Some(true)
+        } else {
+            self.leads_clock().then_some(false)
+        }
+    }
+
+    /// Whether the applied scene sets the tempo or the signature.
+    fn leads_clock(&self) -> bool {
+        self.player.scene_bpm_override().is_some() || self.player.scene_meter().is_some()
+    }
+
+    pub(crate) fn articulation_enabled(&self, track: usize) -> bool {
+        self.articulation_enabled[track]
+    }
+
+    pub(crate) fn set_articulation_enabled(&mut self, track: usize, enabled: bool) {
+        self.articulation_enabled[track] = enabled;
+    }
+
+    /// Another thread's buffers for rendering tracks of this schedule.
+    pub(crate) fn another_scratch(&self) -> Result<MidiScratch, RenderError> {
+        self.scratch.another()
+    }
+
+    /// Move the caller's buffers out for one block. Return them afterwards.
+    pub(crate) fn take_scratch(&mut self) -> MidiScratch {
+        std::mem::take(&mut self.scratch)
+    }
+
+    pub(crate) fn return_scratch(&mut self, scratch: MidiScratch) {
+        self.scratch = scratch;
+    }
+
+    pub(crate) fn captures_routes(&self) -> bool {
+        self.capturing
+    }
+
+    pub(crate) fn is_receiver(&self, track: usize) -> bool {
+        self.routes
+            .as_ref()
+            .is_some_and(|routes| routes.is_receiver(track))
+    }
+
     pub(crate) fn can_swap_preview(&self, prepared: &crate::midi_preview::MidiSchedule) -> bool {
-        !prepared.preview || self.preview_capacity && prepared.input_events <= self.input.capacity()
+        !prepared.preview
+            || self.preview_capacity && prepared.input_events <= self.scratch.input.capacity()
     }
 
     pub(crate) fn reconcile_arrangement(
         &mut self,
-        timeline: &mut MidiTimeline,
+        timeline: &mut Arc<MidiTimeline>,
         player: &mut MidiPlayer,
         frame: u64,
         phase: f64,
@@ -609,6 +773,9 @@ impl MidiRender {
         let clear = !timeline.has_arrangement_notes()
             && self.timeline.has_arrangement_notes()
             && !self.live.has_engaged_input();
+        let Some(timeline) = Arc::get_mut(timeline) else {
+            return false;
+        };
         self.mode == Schedule::Indexed
             && !clear
             && player.reconcile_arrangement(
@@ -666,14 +833,23 @@ impl MidiRender {
     }
 
     /// Exchange the controller lanes under the running notes, wherever they are played from.
-    pub(crate) fn swap_controllers(&mut self, timeline: &mut MidiTimeline, song_beat: f64) {
+    pub(crate) fn swap_controllers(
+        &mut self,
+        timeline: &mut Arc<MidiTimeline>,
+        song_beat: f64,
+    ) -> bool {
         let beat = if self.uses_player() {
             self.player.beat()
         } else {
             song_beat
         };
+        let (Some(current), Some(incoming)) =
+            (Arc::get_mut(&mut self.timeline), Arc::get_mut(timeline))
+        else {
+            return false;
+        };
         let releases = &mut self.preview_releases;
-        self.timeline.swap_controllers(timeline, beat, |event| {
+        current.swap_controllers(incoming, beat, |event| {
             let start = releases.partition_point(|sent| sent.track < event.track);
             let end = releases.partition_point(|sent| sent.track <= event.track);
             if end - start < PREVIEW_RELEASE_EVENTS_PER_TRACK
@@ -682,6 +858,7 @@ impl MidiRender {
                 releases.insert(end, event);
             }
         });
+        true
     }
 
     pub(crate) fn start_session_only(&mut self, frame: u64) {
@@ -760,13 +937,18 @@ impl MidiRender {
     }
 
     pub fn seek(&mut self, frame: u64, phase: f64, preserve_live: bool, release: bool) {
-        self.seam = Seam::None;
-        self.preview_releases.clear();
-        self.player.clear_note_edit();
         self.live.reset(release);
         if let Some(routes) = &mut self.routes {
             routes.reset(preserve_live);
         }
+        self.seek_schedule(frame, phase);
+    }
+
+    /// Move the scheduled notes and leave the live ones alone.
+    pub(crate) fn seek_schedule(&mut self, frame: u64, phase: f64) {
+        self.seam = Seam::None;
+        self.preview_releases.clear();
+        self.player.clear_note_edit();
         if frame == 0 && phase == 0.0 {
             self.player.sync_arrangement(frame);
             self.mode = Schedule::Indexed;
@@ -1145,7 +1327,7 @@ impl MidiRender {
         if !self
             .routes
             .as_mut()
-            .is_none_or(|routes| routes.continue_external_routes(previous.routes.as_ref(), tracks))
+            .is_none_or(|routes| routes.continue_external_routes(previous.routes.as_mut(), tracks))
         {
             return false;
         }
@@ -1162,7 +1344,7 @@ impl MidiRender {
 
     pub(crate) fn stage_local_expression(
         &self,
-        previous: &Self,
+        previous: &mut Self,
         track: usize,
         wire: &mut SourceWire,
     ) {
@@ -1172,7 +1354,7 @@ impl MidiRender {
             .is_some_and(|routes| routes.is_receiver(track))
         {
             wire.local_restores.clear();
-        } else if let Some(routes) = &previous.routes
+        } else if let Some(routes) = &mut previous.routes
             && routes.is_receiver(track)
         {
             wire.local_restores.clear();
@@ -1207,12 +1389,14 @@ impl MidiRender {
     }
 
     pub(crate) fn continue_unchanged_schedule(&mut self, previous: &mut Self) {
-        if previous.seam != Seam::Edited {
-            self.player.inherit_note_edit(
-                &mut self.timeline,
-                &mut previous.player,
-                &mut previous.timeline,
-            );
+        if previous.seam != Seam::Edited
+            && let (Some(next), Some(old)) = (
+                Arc::get_mut(&mut self.timeline),
+                Arc::get_mut(&mut previous.timeline),
+            )
+        {
+            self.player
+                .inherit_note_edit(next, &mut previous.player, old);
         }
         if previous.uses_player() {
             self.continue_session_from(previous);
@@ -1387,18 +1571,63 @@ impl MidiRender {
         }
     }
 
-    fn prepare_events(
-        &mut self,
+    fn prepare_events<'s>(
+        &self,
+        scratch: &'s mut MidiScratch,
         instrument: &mut PlayedInstrument,
-        tempo: &TempoMap,
-        rate: f64,
+        (tempo, rate): (&TempoMap, f64),
         track: usize,
         start: u64,
         (frames, activity): (usize, Option<crate::routing_activity::ActivityBlock<'_>>),
-    ) -> Option<&mut Vec<MidiEvent>> {
+    ) -> Option<&'s mut Vec<MidiEvent>> {
+        let MidiScratch {
+            input,
+            output,
+            intermediate,
+            ..
+        } = scratch;
         let mut overflow = false;
-        self.input.clear();
+        input.clear();
         instrument.next_event = u64::MAX;
+        // Notes that ended while the strip was silent end now. Held ones sound on, and
+        // like in Nota the ones that began there stay out.
+        let mut release = std::mem::take(&mut instrument.release_ahead);
+        if let Some(from) = instrument.missed_from.take()
+            && !release
+        {
+            let from = from.max(instrument.played_until);
+            // A track that has rendered ahead does not need this part of the buffer.
+            let room = MAX_LOADING_REPLAY_EVENTS;
+            self.timeline.arrangement_track_events_with_phase(
+                track,
+                from,
+                u32::try_from(start.saturating_sub(from)).unwrap_or(u32::MAX),
+                tempo.sample_phase(),
+                |mut event| {
+                    if !matches!(event.kind, MidiEventKind::NoteOn { .. }) {
+                        event.frame_offset = 0;
+                        release |= input.len() >= room;
+                        if !release {
+                            input.push(self.timeline.playback_event(event));
+                        }
+                    }
+                },
+            );
+        }
+        if release {
+            input.clear();
+            input.push(MidiEvent {
+                frame_offset: 0,
+                track,
+                role: 0,
+                channel: 0,
+                kind: MidiEventKind::AllNotesOff,
+            });
+        }
+        if instrument.played_until <= start {
+            instrument.played_until = 0;
+        }
+        let played_until = instrument.played_until;
         if self.live.parked.is_none() && !self.preview_releases.is_empty() {
             let first = self
                 .preview_releases
@@ -1407,7 +1636,7 @@ impl MidiRender {
                 .iter()
                 .take_while(|event| event.track == track)
             {
-                overflow |= !push_bounded(&mut self.input, event);
+                overflow |= !push_bounded(input, event);
             }
         }
         if self.live.parked.is_some() {
@@ -1420,11 +1649,14 @@ impl MidiRender {
                 if event.track != track {
                     break;
                 }
-                overflow |= !push_bounded(&mut self.input, self.timeline.playback_event(event));
+                if start + u64::from(event.frame_offset) < played_until {
+                    continue;
+                }
+                overflow |= !push_bounded(input, self.timeline.playback_event(event));
             }
         } else {
             for event in self.player.note_edit_events(track, start) {
-                overflow |= !push_bounded(&mut self.input, event);
+                overflow |= !push_bounded(input, event);
             }
             if self.seam == Seam::Loop
                 && let Some(releases) = &self.loop_releases
@@ -1434,11 +1666,14 @@ impl MidiRender {
                     .iter()
                     .take_while(|event| event.track == track)
                 {
-                    overflow |= !push_bounded(&mut self.input, self.timeline.playback_event(event));
+                    overflow |= !push_bounded(input, self.timeline.playback_event(event));
                 }
             }
             let articulation_enabled = self.articulation_enabled[track];
-            let plays = |event: &MidiEvent| {
+            let plays = |origin: u64, event: &MidiEvent| {
+                if origin.saturating_add(u64::from(event.frame_offset)) < played_until {
+                    return false;
+                }
                 articulation_enabled
                     || !matches!(
                         event.kind,
@@ -1452,9 +1687,8 @@ impl MidiRender {
                 frames as u32,
                 tempo.sample_phase(),
                 |event| {
-                    if plays(&event) {
-                        overflow |=
-                            !push_bounded(&mut self.input, self.timeline.playback_event(event));
+                    if plays(start, &event) {
+                        overflow |= !push_bounded(input, self.timeline.playback_event(event));
                     }
                 },
             );
@@ -1468,7 +1702,7 @@ impl MidiRender {
                     ndms_effects::RAMP_FRAMES as u32,
                     tempo.sample_phase(),
                     |event| {
-                        if plays(&event) {
+                        if plays(end, &event) {
                             let frame = end + u64::from(event.frame_offset);
                             instrument.next_event = instrument.next_event.min(frame);
                         }
@@ -1476,21 +1710,21 @@ impl MidiRender {
                 );
             }
         }
-        if overflow || !self.live.merge(&mut self.input, track, start) {
+        if overflow || !self.live.merge(input, track, start) {
             return None;
         }
         if let Some(activity) = activity
-            && self.input.iter().any(is_activity_event)
+            && input.iter().any(is_activity_event)
         {
             activity.midi(track, false);
         }
         if instrument.chain.is_empty() {
             if let Some(wire) = &mut instrument.wire {
-                wire.remember(&self.input, self.live.pending_at(start));
+                wire.remember(input, self.live.pending_at(start));
             }
-            return Some(&mut self.input);
+            return Some(input);
         }
-        self.output.clear();
+        output.clear();
         let sampling = if let Some(frame) = self.live.parked {
             Sampling::Parked(tempo.frame_to_beat(frame, rate))
         } else if self.active_slot(track).is_some() {
@@ -1510,15 +1744,15 @@ impl MidiRender {
             AutomationClock::Song { tempo, rate },
             start,
             (frames as u32, track, activity, sampling, track_panic),
-            (&mut self.input, &self.live.replayed_notes),
-            (&mut self.output, &mut self.intermediate),
+            (&mut *input, &self.live.replayed_notes),
+            (&mut *output, intermediate),
         ) {
             return None;
         }
         if let Some(wire) = &mut instrument.wire {
-            wire.remember(&self.output, self.live.pending_at(start));
+            wire.remember(output, self.live.pending_at(start));
         }
-        Some(&mut self.output)
+        Some(output)
     }
 
     pub(crate) fn prepare_routed_events(
@@ -1533,6 +1767,8 @@ impl MidiRender {
         let Some(mut routes) = self.routes.take() else {
             return true;
         };
+        let mut scratch = self.take_scratch();
+        let mut capture = std::mem::take(self.routed_capture.get_mut());
         let mut valid = true;
         for (track, own) in routes.wires().iter_mut().enumerate() {
             let (Some(own), crate::TrackSource::Instrument(instrument)) = (own, &mut tracks[track])
@@ -1540,11 +1776,16 @@ impl MidiRender {
                 continue;
             };
             own.clear();
-            if let Some(events) =
-                self.prepare_events(instrument, tempo, rate, track, start, (frames, activity))
-            {
+            if let Some(events) = self.prepare_events(
+                &mut scratch,
+                instrument,
+                (tempo, rate),
+                track,
+                start,
+                (frames, activity),
+            ) {
                 own.extend_from_slice(events);
-                if self.routed_capture.enabled() {
+                if capture.enabled() {
                     for &event in own.iter().filter(|event| {
                         matches!(
                             event.kind,
@@ -1555,10 +1796,10 @@ impl MidiRender {
                         )
                     }) {
                         valid &= push_bounded(
-                            &mut self.routed_capture.events,
+                            &mut capture.events,
                             RoutedMidiEvent::new(
                                 start + u64::from(event.frame_offset),
-                                self.routed_capture.wraps,
+                                capture.wraps,
                                 None,
                                 event,
                             ),
@@ -1570,15 +1811,24 @@ impl MidiRender {
             }
         }
         keys.capture(routes.wires(), frames);
+        keys.capture_scales(tracks, frames);
         self.routes = Some(routes);
+        self.return_scratch(scratch);
+        self.capturing = capture.enabled();
+        *self.routed_capture.get_mut() = capture;
         valid
     }
 
-    pub fn process(
-        &mut self,
+    /// Render one track. Several threads can render different tracks at once.
+    ///
+    /// # Safety
+    /// No other thread may render this track at the same time. While routed
+    /// MIDI is captured, tracks that receive it must render one after another.
+    pub unsafe fn process<'s>(
+        &self,
+        scratch: &'s mut MidiScratch,
         instrument: &mut PlayedInstrument,
-        tempo: &TempoMap,
-        rate: f64,
+        (tempo, rate): (&TempoMap, f64),
         track: usize,
         (start, playing): (u64, bool),
         (frames, keys, activity, cc): (
@@ -1587,43 +1837,42 @@ impl MidiRender {
             Option<crate::routing_activity::ActivityBlock<'_>>,
             &[crate::midi_effects::CcRoute],
         ),
-    ) -> Option<&[MidiEvent]> {
+    ) -> Option<&'s [MidiEvent]> {
         let clip_lengths = matches!(instrument.instrument, TrackInstrument::Rack(..))
             && instrument.chain.preserves_note_lengths()
-            && !self
-                .routes
-                .as_ref()
-                .is_some_and(|routes| routes.is_receiver(track));
+            && !self.is_receiver(track);
         let events = if let Some((pcm, events)) = keys.prepared {
             frames.copy_from_slice(pcm);
-            self.input.clear();
-            self.input.extend_from_slice(events);
-            &mut self.input
+            scratch.input.clear();
+            scratch.input.extend_from_slice(events);
+            &mut scratch.input
         } else {
             instrument.begin_part_block();
-            if self
-                .routes
-                .as_ref()
-                .is_some_and(|routes| routes.participates(track))
+            if let Some(routes) = &self.routes
+                && routes.participates(track)
             {
-                let routes = self.routes.as_mut()?;
-                let capture_controllers =
-                    self.routed_capture.enabled() && routes.is_receiver(track);
-                let events = routes.gather(
-                    track,
-                    self.live.pending_at(start),
-                    instrument.instrument.suppress_midi_note_replays(),
-                    (
-                        matches!(
-                            instrument.instrument,
-                            TrackInstrument::ExternalMidi(Some(_))
+                let capture = self.capturing && routes.is_receiver(track);
+                // SAFETY: the caller renders this track alone.
+                let events = unsafe {
+                    routes.gather(
+                        &mut scratch.merged,
+                        track,
+                        self.live.pending_at(start),
+                        instrument.instrument.suppress_midi_note_replays(),
+                        (
+                            matches!(
+                                instrument.instrument,
+                                TrackInstrument::ExternalMidi(Some(_))
+                            ),
+                            instrument.instrument.output_manages_note_releases(),
+                            instrument.instrument.custom_device().is_some(),
                         ),
-                        instrument.instrument.output_manages_note_releases(),
-                    ),
-                    instrument.instrument.custom_device().is_some(),
-                    Some(&self.timeline),
-                )?;
-                if capture_controllers {
+                        Some(&self.timeline),
+                    )
+                }?;
+                if capture {
+                    // SAFETY: the caller renders receivers one after another.
+                    let capture = unsafe { self.routed_capture.write() };
                     for &event in events.iter().filter(|event| {
                         matches!(
                             event.kind.with_normalized_controller(),
@@ -1631,10 +1880,10 @@ impl MidiRender {
                         )
                     }) {
                         if !push_bounded(
-                            &mut self.routed_capture.events,
+                            &mut capture.events,
                             RoutedMidiEvent::new(
                                 start + u64::from(event.frame_offset),
-                                self.routed_capture.wraps,
+                                capture.wraps,
                                 Some(track),
                                 event,
                             ),
@@ -1645,20 +1894,14 @@ impl MidiRender {
                 }
                 events
             } else {
-                let use_input = instrument.chain.is_empty();
-                self.prepare_events(
+                let events = self.prepare_events(
+                    scratch,
                     instrument,
-                    tempo,
-                    rate,
+                    (tempo, rate),
                     track,
                     start,
                     (frames.len(), activity),
                 )?;
-                let events = if use_input {
-                    &mut self.input
-                } else {
-                    &mut self.output
-                };
                 if instrument.instrument.suppress_midi_note_replays() {
                     events.retain(|&event| {
                         !midi_routes::is_replayed_note(event, self.live.pending_at(start))
@@ -1750,8 +1993,11 @@ impl MidiRender {
                 }
             }
             let sounding = !instrument.bypassed && instrument.instrument.has_device();
-            self.live
-                .observe(track, events, (&instrument.instrument, sounding), frames);
+            // SAFETY: the caller renders this track alone.
+            unsafe {
+                self.live
+                    .observe(track, events, (&instrument.instrument, sounding), frames);
+            }
         }
         Some(events.as_slice())
     }

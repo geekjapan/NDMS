@@ -17,7 +17,9 @@ use ndms_session::{
 use super::{
     Card, Chain, DeviceEditor, card_name,
     clipboard::{self, Action},
-    device_owner, is_plugin, kind, rack_kind, stage_values, track_name,
+    device_owner, is_plugin, kind, rack_kind,
+    racks::RackPlace,
+    stage_values, track_name,
     transfer::{DeviceDrag, HeaderDrag, effect_transfer_commands},
 };
 use crate::theme::menu;
@@ -194,6 +196,13 @@ impl DeviceEditor {
         self.selected = device;
         self.selection.members.clear();
         self.selection.anchor = device;
+        self.racks.place = None;
+    }
+
+    /// One selection serves the track's chain and the racks on it.
+    pub(super) fn select_in_rack(&mut self, rack: DeviceId, place: Option<(DeviceId, RackPlace)>) {
+        self.select_one(Some(rack));
+        self.racks.place = place;
     }
 
     pub(super) fn is_selected(&self, device: DeviceId) -> bool {
@@ -202,6 +211,7 @@ impl DeviceEditor {
 
     pub(super) fn select_card(&mut self, device: DeviceId, chain: Chain<'_>, modifiers: Modifiers) {
         let cards = chain_cards(chain);
+        self.racks.place = None;
         if modifiers.shift {
             let anchor = self.selection.anchor.or(self.selected);
             if let Some(first) = cards.iter().position(|card| Some(card.id) == anchor)

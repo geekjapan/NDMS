@@ -69,8 +69,12 @@ fn press(ui: &mut DesktopWindows, name: &str) {
 
 /// The project has buttons of the same name outside the editor.
 fn finish(ui: &mut DesktopWindows, name: &str) {
-    let title = "Controller pages · Compressor";
-    let (_, window) = find(ui, Role::Window, title).unwrap();
+    finish_dialog(ui, "Compressor", name);
+}
+
+fn finish_dialog(ui: &mut DesktopWindows, device: &str, name: &str) {
+    let title = format!("Controller pages · {device}");
+    let (_, window) = find(ui, Role::Window, &title).unwrap();
     let inside = |(_, node): &&(NodeId, Node)| {
         let Some(bounds) = node.bounds() else {
             return false;
@@ -86,11 +90,16 @@ fn finish(ui: &mut DesktopWindows, name: &str) {
     };
     draw(ui, vec![Event::AccessKitActionRequest(request)]);
     draw(ui, vec![]);
-    assert!(find(ui, Role::Window, title).is_none());
+    assert!(find(ui, Role::Window, &title).is_none());
 }
 
 /// Open the menu on a device card and choose the entry for controller pages.
 fn edit_pages(ui: &mut DesktopWindows, card: &str) {
+    open_menu(ui, card);
+    press(ui, "Edit controller pages…");
+}
+
+fn open_menu(ui: &mut DesktopWindows, card: &str) {
     let (_, rect) = find(ui, Role::Button, card).unwrap_or_else(|| panic!("no card {card}"));
     let pos = rect.center();
     let button = |pressed| Event::PointerButton {
@@ -102,7 +111,6 @@ fn edit_pages(ui: &mut DesktopWindows, card: &str) {
     draw(ui, vec![Event::PointerMoved(pos), button(true)]);
     draw(ui, vec![button(false)]);
     draw(ui, vec![]);
-    press(ui, "Edit controller pages…");
 }
 
 fn pick(ui: &mut DesktopWindows, knob: usize, parameter: &str) {
@@ -167,4 +175,109 @@ fn f1055_a_device_card_edits_the_pages_of_its_type() {
     edit_pages(&mut ui, "Compressor");
     finish(&mut ui, "Reset pages");
     assert_eq!(focus(&mut ui), before);
+}
+
+/// DeviceChainView.Fold.cs:108 opens the same menu on a folded card.
+#[test]
+fn f1055_a_folded_card_also_offers_its_controller_pages() {
+    let mut ui = open(json!({
+        "formatVersion": 39,
+        "tracks": [{"type": 1, "name": "One", "devices": [{"builtinKind": 1, "folded": true}]}],
+    }));
+    let before = ui.app.workspace.as_ref().unwrap().session.stamp();
+    edit_pages(&mut ui, "Compressor");
+    finish(&mut ui, "Cancel");
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), before);
+}
+
+/// MainWindow.Controllers.cs:80 shows it as a dialog of the main window.
+#[test]
+fn f1055_the_page_editor_keeps_the_song_as_it_is_until_it_closes() {
+    let mut ui = open(json!({
+        "formatVersion": 39,
+        "tracks": [{"type": 1, "name": "One", "devices": [{"builtinKind": 1}]}],
+    }));
+    let menu = "Edit controller pages…";
+    edit_pages(&mut ui, "Compressor");
+    assert!(find(&ui, Role::Button, menu).is_none());
+    open_menu(&mut ui, "Compressor");
+    assert!(find(&ui, Role::Button, menu).is_none(), "a card answered");
+    finish(&mut ui, "Cancel");
+    open_menu(&mut ui, "Compressor");
+    assert!(find(&ui, Role::Button, menu).is_some());
+}
+
+/// DeviceChainView.Clipboard.cs:629, FocusedDevice.cs:245-263, DevicePageEditor.cs:36-49,134-164:
+/// an unloaded plug-in card still opens "Edit controller pages…", shows saved missing parameter
+/// references struck through, and lets the user add/rename/save/reset its pages.
+#[test]
+fn f1055_an_unloaded_plugin_card_edits_and_resets_its_controller_pages() {
+    let mut ui = open(json!({
+        "formatVersion": 39,
+        "tracks": [{
+            "type": 1,
+            "name": "One",
+            "devices": [{"pluginId": "VST3-unloaded-demo", "pluginName": "Unloaded FX"}]
+        }],
+    }));
+    edit_pages(&mut ui, "Unloaded FX");
+    act(&mut ui, Role::TextInput, "Page name", AccessAction::Focus);
+    draw(&mut ui, vec![Event::Text(" Main ".into())]);
+    press(&mut ui, "Add page");
+    finish_dialog(&mut ui, "Unloaded FX", "Save");
+
+    edit_pages(&mut ui, "Unloaded FX");
+    assert!(
+        nodes(&ui)
+            .iter()
+            .any(|(_, node)| node.label() == Some("Page 1 — Main"))
+    );
+    finish_dialog(&mut ui, "Unloaded FX", "Reset pages");
+    edit_pages(&mut ui, "Unloaded FX");
+    assert!(
+        !nodes(&ui)
+            .iter()
+            .any(|(_, node)| node.label() == Some("Page 1 — Main"))
+    );
+    finish_dialog(&mut ui, "Unloaded FX", "Cancel");
+}
+
+/// ControllerFocusOverlay.cs:117 / LengthMidiBody.cs:130: non-automatable device parameters
+/// (e.g. Note Length's Gate, index 1) still draw their controller knob number when focused.
+#[test]
+fn f1055_non_automatable_device_parameters_still_draw_controller_knob_numbers() {
+    let mut ui = open(json!({
+        "formatVersion": 39,
+        "tracks": [{
+            "type": 1,
+            "name": "One",
+            "midiEffects": [{"kind": 3}]
+        }],
+    }));
+    {
+        let session = &ui.app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let midi_fx = session
+            .device_id(track, ndms_session::DeviceKind::Midi, 0)
+            .unwrap();
+        ui.app
+            .device_editor
+            .select_palette_device(session.stamp(), track, midi_fx);
+        ui.app
+            .midi_monitor
+            .plug_for_test(session, "X-Touch Mini", &[]);
+    }
+    draw(&mut ui, vec![]);
+    ui.app.poll_midi_controller(&ui.ctx);
+    draw(&mut ui, vec![]);
+    let descriptions: Vec<_> = nodes(&ui)
+        .iter()
+        .filter_map(|(_, node)| node.description())
+        .collect();
+    assert!(
+        descriptions
+            .iter()
+            .any(|text| text.contains("Controller knob 1")),
+        "expected 'Controller knob 1' on Note Length non-automatable Gate, got {descriptions:?}"
+    );
 }

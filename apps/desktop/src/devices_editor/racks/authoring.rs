@@ -16,8 +16,8 @@ use crate::control_automation::Control;
 use crate::settings::plugin_visibility::{Format, Visibility};
 use crate::{control_automation, mixer, theme};
 
-use super::super::{Audition, Card, available_devices, device_name, sidechain};
-use super::ChainDetails;
+use super::super::{Audition, Card, available_devices, device_name, rack_kind, sidechain};
+use super::{ChainDetails, RackChild, RackPlace};
 
 mod custom;
 pub(super) mod drum;
@@ -95,6 +95,9 @@ pub(super) struct RackEditor<'a> {
     address: RackAddress,
     outer_chain: Option<usize>,
     pub(super) mapping: Option<usize>,
+    pub(super) place: Option<RackPlace>,
+    /// A Drum Rack and a rack inside a rack take no selection.
+    pub(super) selectable: bool,
     drum_audition: bool,
     meters: Option<&'a crate::playback::DeviceMeters>,
     #[cfg(any(
@@ -237,8 +240,18 @@ impl<'a> RackEditor<'a> {
         self.rack
     }
 
+    pub(super) fn select(&mut self, place: RackPlace) {
+        if self.selectable {
+            self.place = Some(place);
+        }
+    }
+
+    pub(super) fn is_selected(&self, chain: usize, stage: DeviceKind, slot: usize) -> bool {
+        self.place == Some(RackPlace::Device { chain, stage, slot })
+    }
+
     pub(super) fn audition(&self, chain: usize, kind: DeviceKind, slot: usize) -> Audition {
-        match kind {
+        let held = match kind {
             DeviceKind::Audio => Audition::rack_child(
                 self.session,
                 self.track,
@@ -251,7 +264,16 @@ impl<'a> RackEditor<'a> {
             ),
             DeviceKind::Instrument => self.held(RackControl::Instrument(chain)),
             DeviceKind::Midi => self.held(RackControl::Midi { chain, slot }),
+        };
+        if self.outer_chain.is_some() {
+            return held;
         }
+        held.on_child(RackChild {
+            rack: self.rack,
+            chain,
+            stage: kind,
+            slot,
+        })
     }
 
     /// Where a held rack control is heard before its edit is saved.
@@ -353,6 +375,8 @@ impl<'a> RackEditor<'a> {
             },
             outer_chain: None,
             mapping: None,
+            place: None,
+            selectable: rack_kind(card) != Some(RackKind::Drum),
             drum_audition: surface.drum_audition,
             meters: surface.meters,
             #[cfg(any(
@@ -380,6 +404,8 @@ impl<'a> RackEditor<'a> {
             address: RackAddress::Drum(outer_chain),
             outer_chain: Some(outer_chain),
             mapping: None,
+            place: None,
+            selectable: false,
             drum_audition: false,
             meters: self.meters,
             #[cfg(any(

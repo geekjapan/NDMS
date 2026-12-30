@@ -92,15 +92,18 @@ impl Panel<'_> {
         ui.small(format!("Voices {active}/{limit}"));
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 23.), Sense::hover());
         let stride = rect.width() / 16.;
+        // KeysViews.cs:336
+        let [barred, sounding, tail, free] =
+            ["BgSunken", "Accent", "TextTertiary", "BorderDefault"].map(theme::role);
         for i in 0..64 {
             let color = if i >= limit {
-                theme::WELL
+                barred
             } else if i < held {
-                theme::AMBER
+                sounding
             } else if i < active {
-                theme::MUTED
+                tail
             } else {
-                theme::LINE
+                free
             };
             let pos = rect.min + vec2((i % 16) as f32 * stride, (i / 16) as f32 * 6.);
             ui.painter()

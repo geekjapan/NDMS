@@ -237,6 +237,8 @@ impl super::Monitor {
 
 impl crate::Desktop {
     pub(crate) fn controller_launch_available(&self) -> bool {
+        // MainWindow.Gamepad.cs:77 and MainWindow.Scripts.cs:286: Settings is its own window, so
+        // controller mappings and MIDI tool launches remain available while Settings is open.
         self.workspace.is_some()
             && !self.strata_busy()
             && !self.exit_approved
@@ -244,7 +246,6 @@ impl crate::Desktop {
             && self.modal.is_none()
             && !self.operation_modal_active()
             && self.pending_project_save.is_none()
-            && !self.settings.is_open()
             && self.after_export.is_none()
     }
 

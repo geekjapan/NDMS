@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::sync::{
-    Arc, Mutex, MutexGuard, PoisonError,
-    atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering},
+    Arc,
+    atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
 };
 
-use crate::MidiEffectKind;
+use ndms_transport::Exchange;
 
-/// Set on the shared index while its snapshot has not been read.
-const FRESH: u8 = 4;
+use crate::MidiEffectKind;
 
 struct Snapshot {
     count: AtomicU32,
@@ -17,18 +16,12 @@ struct Snapshot {
     written: Box<[[AtomicU32; 2]]>,
 }
 
-/// The renderer, the readers and `shared` each own one of the three snapshots. An exchange of
-/// indices hands over a complete one, so neither side waits for the other to finish copying.
 struct Readback {
     kind: MidiEffectKind,
     restart: AtomicBool,
     input: AtomicI32,
     output: AtomicI32,
-    snapshots: [Snapshot; 3],
-    writing: AtomicU8,
-    shared: AtomicU8,
-    /// Serializes control-side readers. The renderer never takes this lock.
-    reading: Mutex<u8>,
+    snapshots: Exchange<Snapshot>,
     /// The last write that the project has.
     kept: AtomicU32,
 }
@@ -58,7 +51,7 @@ impl MidiEffectObserver {
             restart: AtomicBool::new(false),
             input: AtomicI32::new(-1),
             output: AtomicI32::new(-1),
-            snapshots: std::array::from_fn(|_| Snapshot {
+            snapshots: Exchange::new(std::array::from_fn(|_| Snapshot {
                 count: AtomicU32::new(0),
                 values: (0..capacity).map(|_| AtomicU32::new(0)).collect(),
                 written: (0..if kind == MidiEffectKind::Scale {
@@ -68,10 +61,7 @@ impl MidiEffectObserver {
                 })
                     .map(|_| Default::default())
                     .collect(),
-            }),
-            writing: AtomicU8::new(0),
-            shared: AtomicU8::new(1),
-            reading: Mutex::new(2),
+            })),
             kept: AtomicU32::new(0),
         }))
     }
@@ -107,54 +97,39 @@ impl MidiEffectObserver {
     ) {
         self.0.input.store(input, Ordering::Relaxed);
         self.0.output.store(output, Ordering::Relaxed);
-        let writing = self.0.writing.load(Ordering::Relaxed);
-        let snapshot = &self.0.snapshots[usize::from(writing)];
-        for (slot, value) in snapshot.values.iter().zip(values) {
-            slot.store(value.to_bits(), Ordering::Relaxed);
-        }
-        snapshot.count.store(values.len() as u32, Ordering::Relaxed);
-        for ([at, slot], (serial, value)) in snapshot.written.iter().zip(written) {
-            at.store(serial, Ordering::Relaxed);
-            slot.store(value.to_bits(), Ordering::Relaxed);
-        }
-        let returned = self.0.shared.swap(writing | FRESH, Ordering::AcqRel);
-        self.0.writing.store(returned & !FRESH, Ordering::Relaxed);
-    }
-
-    /// The newest complete snapshot, even while the renderer writes the next one.
-    fn newest(&self) -> MutexGuard<'_, u8> {
-        let mut reading = self
-            .0
-            .reading
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if self.0.shared.load(Ordering::Relaxed) & FRESH != 0 {
-            *reading = self.0.shared.swap(*reading, Ordering::AcqRel) & !FRESH;
-        }
-        reading
+        self.0.snapshots.publish(|snapshot| {
+            for (slot, value) in snapshot.values.iter().zip(values) {
+                slot.store(value.to_bits(), Ordering::Relaxed);
+            }
+            snapshot.count.store(values.len() as u32, Ordering::Relaxed);
+            for ([at, slot], (serial, value)) in snapshot.written.iter().zip(written) {
+                at.store(serial, Ordering::Relaxed);
+                slot.store(value.to_bits(), Ordering::Relaxed);
+            }
+        });
     }
 
     /// The parameters that the device changed itself since the last [`Self::keep_writes`].
     pub fn writes(&self) -> Option<DeviceWrites> {
-        if self.0.snapshots[0].written.is_empty() {
+        if self.0.kind != MidiEffectKind::Scale {
             return None;
         }
         let kept = self.kept();
-        let reading = self.newest();
-        let written = &self.0.snapshots[usize::from(*reading)].written;
-        let mut writes = DeviceWrites {
-            serial: kept,
-            values: Vec::new(),
-        };
-        for (index, [at, value]) in written.iter().enumerate() {
-            let at = at.load(Ordering::Relaxed);
-            if at > kept {
-                writes.serial = writes.serial.max(at);
-                let value = f32::from_bits(value.load(Ordering::Relaxed));
-                writes.values.push((index, value));
+        self.0.snapshots.read(|snapshot| {
+            let mut writes = DeviceWrites {
+                serial: kept,
+                values: Vec::new(),
+            };
+            for (index, [at, value]) in snapshot.written.iter().enumerate() {
+                let at = at.load(Ordering::Relaxed);
+                if at > kept {
+                    writes.serial = writes.serial.max(at);
+                    let value = f32::from_bits(value.load(Ordering::Relaxed));
+                    writes.values.push((index, value));
+                }
             }
-        }
-        (!writes.values.is_empty()).then_some(writes)
+            (!writes.values.is_empty()).then_some(writes)
+        })
     }
 
     /// The project has these values. A graph prepared from it no longer takes them over.
@@ -170,13 +145,21 @@ impl MidiEffectObserver {
         self.0.kept.fetch_max(serial, Ordering::Relaxed);
     }
 
+    /// Copies the newest complete snapshot, even while the renderer writes the next one.
     pub fn scope(&self, output: &mut [f32]) -> usize {
-        let reading = self.newest();
-        let snapshot = &self.0.snapshots[usize::from(*reading)];
+        let kind = self.0.kind;
+        self.0
+            .snapshots
+            .read(|snapshot| snapshot.scope(kind, output))
+    }
+}
+
+impl Snapshot {
+    fn scope(&self, kind: MidiEffectKind, output: &mut [f32]) -> usize {
         let capacity = output.len();
-        let count = snapshot.count.load(Ordering::Relaxed) as usize;
-        let get = |index: usize| f32::from_bits(snapshot.values[index].load(Ordering::Relaxed));
-        match self.0.kind {
+        let count = self.count.load(Ordering::Relaxed) as usize;
+        let get = |index: usize| f32::from_bits(self.values[index].load(Ordering::Relaxed));
+        match kind {
             MidiEffectKind::Arpeggiator | MidiEffectKind::Chord if capacity < 4 => 0,
             MidiEffectKind::Scale if capacity < 8 => 0,
             MidiEffectKind::Chord if count >= 4 => {

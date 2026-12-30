@@ -1474,7 +1474,7 @@ fn device_row(
     let width = size.x;
     let mut title = RichText::new(&name).size(13.0);
     if row.unreviewed {
-        title = title.color(theme::MUTED);
+        title = title.color(theme::role("TextMuted"));
     }
     let name_width = ui.fonts_mut(|fonts| {
         fonts
@@ -1496,7 +1496,11 @@ fn device_row(
         atoms.push_right(marks);
     }
     if options.type_tags {
-        let tag = |text: &str| results::type_tag(ui, theme::secondary(text).size(11.0), room);
+        let tag = |text: &str| {
+            // NotaTheme.axaml:1505.
+            let text = theme::secondary(text).color(theme::role("TextTertiary"));
+            results::type_tag(ui, text.size(11.0), room)
+        };
         // A plug-in from an earlier scan keeps its warning longer than its format and vendor.
         let tag = tag(&detail)
             .filter(|tag| !row.unreviewed || !tag.elided)

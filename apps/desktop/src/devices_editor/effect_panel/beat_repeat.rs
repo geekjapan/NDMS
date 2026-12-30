@@ -7,7 +7,7 @@ use eframe::egui::{self, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
 
 use super::compact::{Controls, PERCENT, Scale};
 use super::{Panel, physical::Dial, tabs};
-use crate::theme::{GRID, INK, LINE, MUTED, SOLO, WELL};
+use crate::theme::role;
 
 const OFFSET: usize = 1;
 const GATE: usize = 5;
@@ -294,12 +294,21 @@ fn timeline(ui: &mut Ui, panel: &Panel<'_>, bar: f32, interval: f32, grid: f32) 
         return;
     }
     let p = ui.painter().with_clip_rect(rect);
-    p.rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    p.rect(
+        rect,
+        3,
+        role("BgSunken"),
+        Stroke::new(1.0, role("GraphBorder")),
+        StrokeKind::Inside,
+    );
     let area = rect.shrink(4.0);
     let x = |f| egui::lerp(area.x_range(), f);
     let window = 2.0 * interval;
     let steps = (window / grid).round().clamp(1.0, CELLS as f32) as usize;
     if let Some(scope) = panel.scope.get(..SCOPE_LEN) {
+        // BeatRepeatViews.cs:85-87
+        let slice = role("VizInk");
+        let dry = role("TextTertiary").gamma_multiply_u8(0x38);
         for col in 0..steps {
             let a = col * CELLS / steps;
             let b = (col + 1) * CELLS / steps;
@@ -316,9 +325,9 @@ fn timeline(ui: &mut Ui, panel: &Panel<'_>, bar: f32, interval: f32, grid: f32) 
                 .copied()
                 .fold(0.0, f32::max);
             let ink = match kind.round() as u8 {
-                1 => INK,
-                2 => INK.gamma_multiply(0.25 + 0.6 * gain.clamp(0.0, 1.0)),
-                _ => MUTED.gamma_multiply(0.35),
+                1 => slice,
+                2 => slice.gamma_multiply_u8((60.0 + 150.0 * gain.clamp(0.0, 1.0)) as u8),
+                _ => dry,
             };
             let height = (((level + 48.0) / 48.0).clamp(0.0, 1.0) * area.height()).max(2.0);
             let left = x(col as f32 / steps as f32);
@@ -337,12 +346,12 @@ fn timeline(ui: &mut Ui, panel: &Panel<'_>, bar: f32, interval: f32, grid: f32) 
     for n in 1..=(window / bar).floor().clamp(0.0, 64.0) as usize {
         let f = n as f32 * bar / window;
         if f < 1.0 {
-            p.vline(x(f), area.y_range(), Stroke::new(1.0, GRID));
+            p.vline(x(f), area.y_range(), Stroke::new(1.0, role("VizGrid")));
         }
     }
     p.extend(Shape::dashed_line(
         &[area.center_top(), area.center_bottom()],
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, role("BorderStrong")),
         2.0,
         3.0,
     ));
@@ -350,7 +359,7 @@ fn timeline(ui: &mut Ui, panel: &Panel<'_>, bar: f32, interval: f32, grid: f32) 
         p.vline(
             x(base + offset(panel.value(OFFSET)) * 0.5),
             area.top()..=area.top() + 5.0,
-            Stroke::new(1.5, INK),
+            Stroke::new(1.5, role("VizInk")),
         );
     }
     if observed(panel.scope, 24).is_some_and(|playing| playing > 0.5)
@@ -359,7 +368,7 @@ fn timeline(ui: &mut Ui, panel: &Panel<'_>, bar: f32, interval: f32, grid: f32) 
         p.vline(
             x(phase.clamp(0.0, 1.0)),
             area.y_range(),
-            Stroke::new(2.0, SOLO),
+            Stroke::new(2.0, role("AccentBright")),
         );
     }
     ui.label(format!("{window:.2} beats · capture / repeat / dry"));
@@ -404,11 +413,14 @@ fn slices(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
         .filter(|beats| *beats > 0.0);
     let slice = live_slice.unwrap_or(grid) / interval;
     let gate_end = |off: f32, gate: f32| (off + gate.max(slice)).min(1.0);
+    let mut active = None;
     if let Some(g) = plot.drag(ui) {
         let d_off = (g.start.x - x(off)).abs();
         let d_gate = (g.start.x - x(gate_end(off, gate))).abs();
         let f = (g.at.x - rect.left()) / rect.width();
+        active = Some(OFFSET);
         if d_gate <= 8.0 && d_gate < d_off {
+            active = Some(GATE);
             let next = choice(f64::from(f - off), 16);
             gate = panel.edit(g, GATE, next as f64 / 16.0) as f32;
         } else {
@@ -421,39 +433,51 @@ fn slices(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
     p.rect_filled(
         Rect::from_x_y_ranges(x(off)..=x(end), rect.y_range()),
         0,
-        SOLO.gamma_multiply(0.14),
+        role("VizInk").gamma_multiply_u8(0x20),
     );
     let steps = (interval / grid).round().clamp(1.0, 128.0) as usize;
+    let rule = role("VizGrid");
     for step in 1..steps {
         p.vline(
             x(step as f32 / steps as f32),
             rect.y_range(),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, rule),
         );
     }
     let middle = rect.center().y;
-    p.hline(rect.x_range(), middle, Stroke::new(1.0, GRID));
+    p.hline(rect.x_range(), middle, Stroke::new(1.0, rule));
     if let Some(wave) = panel.scope.get(WAVE..SCOPE_LEN) {
+        // BeatRepeatViews.cs:189-190
+        let [input_ink, slice_ink] = [role("TextTertiary"), role("VizInk")];
         for (i, &peak) in wave.iter().enumerate() {
             let f = (i as f32 + 0.5) / wave.len() as f32;
             let h = (peak.clamp(0.0, 1.2) / 1.2).sqrt() * rect.height() * 0.5;
             if h > 0.0 {
                 let ink = if (off..off + slice).contains(&f) {
-                    INK
+                    slice_ink
                 } else {
-                    MUTED
+                    input_ink
                 };
                 p.vline(x(f), middle - h..=middle + h, Stroke::new(1.0, ink));
             }
         }
     }
-    p.vline(x(off), rect.y_range(), Stroke::new(1.5, SOLO));
+    // BeatRepeatViews.cs:204-206
+    let line = |index: usize, rest: &'static str| {
+        let token = if active == Some(index) {
+            "Accent"
+        } else {
+            rest
+        };
+        Stroke::new(1.5, role(token))
+    };
+    p.vline(x(off), rect.y_range(), line(OFFSET, "VizInk"));
     p.extend(Shape::dashed_line(
         &[
             egui::pos2(x(end), rect.top()),
             egui::pos2(x(end), rect.bottom()),
         ],
-        Stroke::new(1.5, INK),
+        line(GATE, "TextSecondary"),
         3.0,
         3.0,
     ));
@@ -530,14 +554,14 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>, later: usize) {
         p.vline(
             egui::lerp(rect.x_range(), t as f32),
             rect.y_range(),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, role("VizGrid")),
         );
     }
     for t in [0.25, 0.5, 0.75] {
         p.hline(
             rect.x_range(),
             egui::lerp(rect.y_range(), t),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, role("VizGrid")),
         );
     }
     let curve = |cutoff, width| {
@@ -551,15 +575,26 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>, later: usize) {
         let later_width = (width * 0.75_f64.powf(decay)).max(0.2);
         p.extend(Shape::dashed_line(
             &curve(later_cutoff, later_width),
-            Stroke::new(1.0, MUTED),
+            Stroke::new(1.0, role("TextSecondary")),
             4.0,
             3.0,
         ));
     }
-    let ink = if enabled { SOLO } else { MUTED };
+    // BeatRepeatViews.cs:326, FilterGraphBase.cs:129
+    let ink = role(if enabled {
+        "AccentBright"
+    } else {
+        "BorderStrong"
+    });
     p.add(Shape::line(curve(cutoff, width), Stroke::new(1.7, ink)));
     if enabled {
-        p.circle_stroke(point(f, cutoff, width), 4.0, Stroke::new(1.5, ink));
+        // FilterGraphBase.cs:136
+        let core = if plot.gesture.is_some() {
+            ink
+        } else {
+            role("BgSunken")
+        };
+        p.circle(point(f, cutoff, width), 4.0, core, Stroke::new(1.5, ink));
     }
     ui.label(format!(
         "{} · {:.0} Hz · {:.2} oct",
