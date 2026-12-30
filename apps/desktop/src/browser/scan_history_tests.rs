@@ -500,6 +500,115 @@ fn f1748_checking_earlier_scans_adds_no_text_to_the_browser() {
     });
 }
 
+/// Nota's lists are virtual. A row outside the view must cost no text layout, but the arrow keys
+/// and a screen reader still reach it.
+#[test]
+fn f1748_a_long_list_lays_out_only_the_rows_in_view() {
+    let root = tempfile::tempdir().unwrap();
+    let mut studio = Studio::open(root.path());
+    let library = root.path().join("many.so");
+    fs::write(&library, b"synthetic").unwrap();
+    let title = |n: u32| format!("Wide {n:03}");
+    let name = |n: u32| format!("{} Review required", title(n));
+    let listed: Vec<_> = (0..300)
+        .map(|n| plugin(PluginId::Vst2(n + 1), &title(n), false, Some("Fx|Reverb")))
+        .collect();
+    studio.record(&staged(BinaryFormat::Vst2, &library), false, &listed);
+    studio.press(REVERB);
+    studio.wait("the long list", |studio| {
+        labels(&studio.frame(Vec::new())).contains(&name(0))
+    });
+    let drawn = |output: &egui::FullOutput| {
+        let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        });
+        texts
+            .filter(|text| text.starts_with("Wide "))
+            .collect::<BTreeSet<_>>()
+    };
+    // The plug-ins follow the built-in effects.
+    let last = |studio: &mut Studio| {
+        let output = studio.frame(Vec::new());
+        let node = control(&output, &name(150), accesskit::Action::Focus).unwrap();
+        studio.frame(vec![Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target: node,
+                data: None,
+            },
+        )]);
+        // The row takes the arrow keys from the frame after it gains the focus.
+        studio.frame(Vec::new());
+        node
+    };
+    let output = studio.frame(Vec::new());
+    assert!(drawn(&output).len() < 60, "{:?}", drawn(&output));
+    let shown = labels(&output);
+    assert!((0..300).all(|n| shown.contains(&name(n))));
+
+    let focused = last(&mut studio);
+    let step = |studio: &mut Studio| {
+        studio.frame(vec![Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        for _ in 0..40 {
+            studio.frame(Vec::new());
+        }
+        studio.frame(Vec::new())
+    };
+    for n in 151..154 {
+        let output = step(&mut studio);
+        assert!(drawn(&output).contains(&title(n)), "{:?}", drawn(&output));
+        assert!(drawn(&output).len() < 60);
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        assert_ne!(tree.focus, focused);
+        let node = control(&output, &name(n), accesskit::Action::Focus);
+        assert_eq!(Some(tree.focus), node, "the arrow key moves the focus");
+    }
+
+    // With no screen reader and no focus, the other rows are not made at all. The rows in view
+    // look the same and keep their ids, so that a click and the keys after it find their row.
+    let focused = |studio: &Studio| studio.ctx.memory(|memory| memory.focused());
+    let row = focused(&studio).unwrap();
+    let before = drawn(&studio.frame(Vec::new()));
+    studio.ctx.memory_mut(|memory| memory.surrender_focus(row));
+    studio.ctx.disable_accesskit();
+    studio.frame(Vec::new());
+    let output = studio.frame(Vec::new());
+    assert_eq!(drawn(&output), before);
+    assert_eq!(focused(&studio), None);
+    let place = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == title(153) => {
+            Some(text.visual_bounding_rect().center())
+        }
+        _ => None,
+    });
+    let place = place.expect("the last row that had the focus");
+    for pressed in [true, false] {
+        studio.frame(vec![
+            Event::PointerMoved(place),
+            Event::PointerButton {
+                pos: place,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    for _ in 0..3 {
+        studio.frame(Vec::new());
+        assert_eq!(focused(&studio), Some(row));
+    }
+    let output = step(&mut studio);
+    assert!(drawn(&output).contains(&title(154)));
+    assert!(focused(&studio).is_some_and(|id| id != row));
+}
+
 /// Prints how long the check and the drawing of a large history take. Set
 /// `NDMS_SCAN_HISTORY` to "files,bytes,classes" for another size.
 #[test]
@@ -519,15 +628,29 @@ fn f1748_time_of_a_large_history() {
     }))
     .unwrap();
     let frames = |studio: &mut Studio, name: &str| {
-        let mut times: Vec<_> = (0..40)
-            .map(|_| {
-                let start = Instant::now();
-                studio.frame(Vec::new());
-                start.elapsed()
-            })
-            .collect();
-        times.sort();
-        println!("{name}: median {:?}, longest {:?}", times[20], times[39]);
+        for reader in [true, false] {
+            // A screen reader needs a node for every row. Without one, no node is made.
+            if reader {
+                studio.ctx.enable_accesskit();
+            } else {
+                studio.ctx.disable_accesskit();
+            }
+            studio.frame(Vec::new());
+            let mut times: Vec<_> = (0..40)
+                .map(|_| {
+                    let start = Instant::now();
+                    studio.frame(Vec::new());
+                    start.elapsed()
+                })
+                .collect();
+            times.sort();
+            let reader = if reader { "with" } else { "without" };
+            println!(
+                "{name}, {reader} a screen reader: median {:?}, longest {:?}",
+                times[20], times[39]
+            );
+        }
+        studio.ctx.enable_accesskit();
     };
     let until = |studio: &mut Studio, name: &str, done: &dyn Fn(&BTreeSet<String>) -> bool| {
         let start = Instant::now();

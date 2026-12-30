@@ -112,7 +112,7 @@ fn settings(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, tab: usize)
         }
     }
     if tab != 2 {
-        key_gain(ui, panel, controls);
+        key_gain(ui, panel);
     }
     ui.separator();
     panel.dials(
@@ -125,8 +125,10 @@ fn settings(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, tab: usize)
     );
 }
 
-fn key_gain(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
-    let Some(track) = controls.track else { return };
+fn key_gain(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let Some(track) = panel.key_owner() else {
+        return;
+    };
     let row = panel.card.value;
     let Some(source) = row["sidechainSource"]
         .as_u64()

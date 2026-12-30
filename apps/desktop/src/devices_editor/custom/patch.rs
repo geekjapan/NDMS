@@ -932,6 +932,8 @@ mod tests {
                         id: session.device_id(track, stage, 0).unwrap(),
                         stage,
                     },
+                    faceplate: Default::default(),
+                    recheck: false,
                     review: None,
                     inspected: false,
                     telemetry: None,

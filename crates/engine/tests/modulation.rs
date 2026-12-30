@@ -259,6 +259,13 @@ fn unresolved_cv_links_are_skipped_without_losing_the_song_or_the_saved_link() {
     for link in &broken {
         let doc = with(vec![link.clone(), working.clone()]);
         assert!(render(&doc) == expected, "{link}");
+        // The listener hears about each one, except a cable whose control was never chosen.
+        let renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let notices = renderer.skipped_controls();
+        assert_eq!(notices.len(), usize::from(link["param"] != -1), "{link}");
+        for notice in notices {
+            assert!(notice.contains("CV cable was skipped"), "{notice}");
+        }
     }
     let mut links = broken.to_vec();
     links.push(working.clone());

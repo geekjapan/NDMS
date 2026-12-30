@@ -716,7 +716,7 @@ fn playable_session(kind: i32) -> ProjectSession {
 fn f1121_live_cards_follow_rendered_notes_then_stop_and_reopen_idle() {
     use crate::devices_editor::{
         DeviceEditor,
-        tests::{frame_with_events_at_height, test_context, text_position},
+        tests::{find_text_position, frame_with_events_at_height, test_context, text_position},
     };
     use ndms_engine::{LiveMidiEvent, Renderer};
     use ndms_midi::{MidiEvent, MidiEventKind};
@@ -750,7 +750,12 @@ fn f1121_live_cards_follow_rendered_notes_then_stop_and_reopen_idle() {
                 assert!(commands.is_empty(), "{kind} {commands:?}");
                 out
             };
-            let initial = draw(vec![]);
+            let mut initial = draw(vec![]);
+            // A sample's waveform arrives from a worker and moves the rows below it.
+            while find_text_position(&initial.shapes, "Loading waveform…").is_some() {
+                std::thread::yield_now();
+                initial = draw(vec![]);
+            }
             if matches!(kind, 1 | 5 | 6 | 7 | 9 | 14 | 15) {
                 // BassInstrumentCard.cs:44 has the pages Signal and Mod, and no Env.
                 let page = if kind == 7 { "Mod" } else { "Env" };

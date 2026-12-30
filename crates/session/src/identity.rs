@@ -62,6 +62,7 @@ pub(crate) struct Identities(
     pub Vec<TrackIdentity>,
     pub(crate) std::collections::HashMap<DeviceId, crate::rack_edit::hosted::Identities>,
     Vec<DeviceId>,
+    pub(crate) crate::rack_edit::children::Layouts,
 );
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,6 +137,7 @@ impl Identities {
                 .iter()
                 .map(|_| DeviceId::new())
                 .collect(),
+            Default::default(),
         )
     }
 

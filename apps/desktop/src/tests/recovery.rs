@@ -1374,6 +1374,25 @@ fn f0109_welcome_arrows_and_return_open_the_selected_project()
 }
 
 #[test]
+fn f0109_welcome_opens_settings_and_leaves_the_projects_keys_alone() {
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+    let document = ndms_project::ProjectDocument::new();
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    app.show_welcome = true;
+    app.modal = None;
+    let before = app.workspace.as_ref().unwrap().session.stamp();
+    let mut press = |key| {
+        desktop_frame(&ctx, &mut app, shortcut(key, egui::Modifiers::COMMAND));
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        assert!(app.show_welcome && stamp == before);
+        app.settings.is_open()
+    };
+    assert!(!press(egui::Key::I), "Insert scene needs the project");
+    assert!(press(egui::Key::Comma), "the Tools menu shows this key");
+}
+
+#[test]
 fn f0112_welcome_dates_use_the_manifest_and_menu_tracks_recent_order()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::time::UNIX_EPOCH;

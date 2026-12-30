@@ -345,6 +345,8 @@ impl Band {
 }
 
 pub(super) struct DynamicEq {
+    /// The track that keys the device, for its text.
+    key_source: Option<i64>,
     rate: f64,
     params: [f32; COUNT],
     bands: [Band; BANDS],
@@ -376,6 +378,7 @@ impl DynamicEq {
             *value = value.clamp(min, max);
         }
         let mut result = Self {
+            key_source: None,
             rate,
             params,
             bands: std::array::from_fn(|b| {
@@ -567,6 +570,10 @@ fn external_key<'a>(context: &ProcessContext<'a>, frames: usize) -> Option<Sidec
 }
 
 impl Processor for DynamicEq {
+    fn set_key_source(&mut self, track: Option<i64>) {
+        self.key_source = track;
+    }
+
     fn is_idle(&self) -> bool {
         self.gate.is_asleep()
     }
@@ -650,6 +657,9 @@ impl Processor for DynamicEq {
             let _ = write!(text, " | solo B{:.0}", p[82].round());
         }
         let _ = write!(text, " | output {:+.1} dB", p[80]);
+        if self.key_source.is_some() {
+            text.push_str(" - sidechain routed");
+        }
         Some(text)
     }
 
@@ -784,7 +794,7 @@ impl Processor for DynamicEq {
         }
         let latency = self.latency_frames();
         if let Some(meter) = &mut self.meter {
-            meter.reset();
+            meter.clear();
             meter.publish(&self.bands, latency, false);
         }
         true

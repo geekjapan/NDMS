@@ -272,6 +272,33 @@ impl RackInspector {
         }
     }
 
+    /// The Custom Audio Effect of a chain in a window of its own, with the same review.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show_detached_custom(
+        &mut self,
+        ui: &mut Ui,
+        chain: Chain<'_>,
+        card: Card<'_>,
+        (outer_chain, index, slot): (Option<usize>, usize, usize),
+        bypassed: bool,
+        commands: &mut Vec<Command>,
+        surface: RackSurface<'_>,
+    ) {
+        let mut root = RackEditor::new(
+            card,
+            chain.session,
+            chain.track,
+            commands,
+            &mut self.confirmation,
+            &mut self.pending_custom,
+            &surface,
+        );
+        match outer_chain {
+            Some(outer) => root.nested(outer).show_custom(ui, index, slot, bypassed),
+            None => root.show_custom(ui, index, slot, bypassed),
+        }
+    }
+
     pub(super) fn request_removal(
         &mut self,
         stamp: Stamp,
@@ -351,7 +378,8 @@ struct ChildDetails {
     may_activate: bool,
     custom: bool,
     plugin: Option<ndms_plugins::PluginId>,
-    sidechain_kind: Option<i32>,
+    /// The device kind and whether its key can be one part of a track.
+    sidechain: Option<(i32, bool)>,
     editor_builtin: Option<i32>,
     can_copy: bool,
 }
@@ -470,7 +498,7 @@ impl RackDetails {
                 self.show_children(ui, index, edit, outer_chain, dock, open);
             });
             let title = row.inner.union(toggle).with_new_rect(row.response.rect);
-            child_interaction::chain_row(ui, &title, self.controls.kind, chain, index, edit);
+            child_interaction::chain_row(ui, &title, self.controls.kind, &self.chains, index, edit);
             if rename {
                 // The row takes the keyboard focus above, so the name asks for it afterwards.
                 authoring::ask_rename(ui.ctx(), authoring::chain_row_id(edit.device(), index));
@@ -522,8 +550,8 @@ impl RackDetails {
                         edit.show_custom(ui, index, address.slot, child.bypassed);
                         return;
                     }
-                    if let Some(kind) = child.sidechain_kind {
-                        edit.sidechain(ui, index, address.slot, kind);
+                    if let Some(key) = child.sidechain {
+                        edit.sidechain(ui, index, address.slot, key);
                     }
                     if let Some(plugin) = child.plugin {
                         let slot = (address.kind == DeviceKind::Audio).then_some(address.slot);
@@ -766,7 +794,7 @@ fn child_device(
                         .iter()
                         .any(|entry| entry.kind == child.kind)
             }
-            _ => parameters.as_ref().is_ok_and(|values| !values.is_empty()),
+            _ => custom || parameters.as_ref().is_ok_and(|values| !values.is_empty()),
         };
     let address = (can_detach
         || stage != DeviceKind::Instrument
@@ -784,10 +812,15 @@ fn child_device(
     ChildDetails {
         name,
         bypassed: child.bypassed,
-        sidechain_kind: (stage == DeviceKind::Audio
+        sidechain: (stage == DeviceKind::Audio
             && child.plugin_id.is_empty()
             && DeviceKind::builtin_sidechain(child.kind))
-        .then_some(child.kind),
+        .then(|| {
+            let parts = DeviceKind::builtin_sidechain_part(child.kind, |index| {
+                child.params.get(index).copied()
+            });
+            (child.kind, parts)
+        }),
         may_activate: may_activate || custom,
         custom,
         plugin,

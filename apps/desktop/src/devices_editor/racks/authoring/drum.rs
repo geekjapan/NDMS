@@ -10,7 +10,10 @@ use super::{RackEditor, chain_limit, edit_name, scalar};
 use crate::devices_editor::factory_kits::{self, Target};
 use crate::devices_editor::racks::{ChainDetails, RackDetails, collapse_title};
 use crate::devices_editor::window::{ChildOpen, DockControls};
-use crate::theme;
+use crate::theme::{
+    self,
+    menu::{self, Glyph},
+};
 
 pub(super) const FIRST_NOTE: u8 = 36;
 const BANK_SIZE: u8 = 16;
@@ -510,7 +513,8 @@ fn pad_menu(
     edit: &mut RackEditor<'_>,
 ) {
     response.context_menu(|ui| {
-        if ui.button("Rename pad").clicked() {
+        menu::header(ui, &chain.name, None, "Pad");
+        if menu::item(ui, Glyph::Edit, "Rename pad", true, "") {
             select(selection, key);
             if selection.view == View::Mixer {
                 selection.view = View::Pads;
@@ -542,14 +546,19 @@ fn pad_menu(
                 }
             }
         });
-        if ui.button(crate::settings::loc("Open chain")).clicked() {
+        if menu::item(
+            ui,
+            Glyph::Arrow,
+            crate::settings::loc("Open chain"),
+            true,
+            "",
+        ) {
             select(selection, key);
             selection.view = View::Chain;
-            ui.close();
         }
-        if ui.button(crate::settings::loc("Remove pad")).clicked() {
+        ui.separator();
+        if menu::danger(ui, crate::settings::loc("Remove pad"), true) {
             edit.remove(chain.name.clone(), RackEdit::RemoveChain { chain: index });
-            ui.close();
         }
     });
 }

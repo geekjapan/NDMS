@@ -10,7 +10,10 @@ use super::{
     Card, Chain,
     parameters::{Parameter, instrument_control, record_touch},
 };
-use crate::theme;
+use crate::theme::{
+    self,
+    menu::{self, Glyph},
+};
 
 mod controls;
 mod lfo_delay;
@@ -133,14 +136,18 @@ impl Jack {
     }
 
     fn description(self, patched: bool) -> String {
-        let (direction, normal) = match self {
-            O(_) => ("output", ""),
-            I(2 | 3 | 13 | 15 | 19) if patched => ("input", " · normal broken"),
-            I(19) => ("input", " · normalled to VCA feedback"),
-            I(2 | 3 | 13 | 15) => ("input", " · normalled"),
-            I(_) => ("input", ""),
-        };
-        format!("{} · {direction}{normal}", self.labels().0)
+        let (side, normal) = self.side(patched);
+        format!("{} · {}{normal}", self.labels().0, side.to_lowercase())
+    }
+
+    fn side(self, patched: bool) -> (&'static str, &'static str) {
+        match self {
+            O(_) => ("Output", ""),
+            I(2 | 3 | 13 | 15 | 19) if patched => ("Input", " · normal broken"),
+            I(19) => ("Input", " · normalled to VCA feedback"),
+            I(2 | 3 | 13 | 15) => ("Input", " · normalled"),
+            I(_) => ("Input", ""),
+        }
     }
 }
 
@@ -1071,8 +1078,11 @@ fn jacks(
                         }
                     }
                     response.context_menu(|ui| {
-                        ui.label(jack.description(plugged.is_some()));
-                        ui.menu_button(
+                        let (side, normal) = jack.side(plugged.is_some());
+                        menu::header(ui, jack.labels().0, None, &format!("{side}{normal}"));
+                        menu::submenu(
+                            ui,
+                            Glyph::Patch,
                             if matches!(jack, O(_)) {
                                 "Patch to"
                             } else {
@@ -1093,21 +1103,16 @@ fn jacks(
                                 }
                             },
                         );
-                        for cable in patch
-                            .cables
-                            .iter()
-                            .filter(|cable| cable.route.touches(jack))
-                        {
-                            if ui
-                                .button(format!(
-                                    "Remove {} · {}",
-                                    cable.route.name(),
-                                    percent(cable.depth)
-                                ))
-                                .clicked()
-                            {
+                        let cables = patch.cables.iter();
+                        let mut mine = cables.filter(|cable| cable.route.touches(jack)).peekable();
+                        if mine.peek().is_some() {
+                            ui.separator();
+                        }
+                        for cable in mine {
+                            let depth = percent(cable.depth);
+                            let label = format!("Remove {} · {depth}", cable.route.name());
+                            if menu::danger(ui, &label, true) {
                                 *edit = Some(Edit::Remove(Remove::Slot(cable.slot)));
-                                ui.close();
                             }
                         }
                     });

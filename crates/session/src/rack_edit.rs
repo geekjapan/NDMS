@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(crate) mod children;
 pub(crate) mod direct;
 pub(crate) mod hosted;
 
@@ -42,23 +43,40 @@ pub(super) fn read_at(
     read_bounded(document, node, position.into(), &mut Default::default())
 }
 
+fn rack_kind(node: &Value, position: Location) -> Option<RackKind> {
+    match (
+        position.kind(),
+        node["kind"].as_i64(),
+        node["builtinKind"].as_i64(),
+    ) {
+        (DeviceKind::Audio, _, Some(5)) => Some(RackKind::Audio),
+        (DeviceKind::Midi, Some(6), _) => Some(RackKind::Midi),
+        (DeviceKind::Instrument, Some(3), _) => Some(RackKind::Instrument),
+        (DeviceKind::Instrument, Some(4), _) => Some(RackKind::Drum),
+        _ => None,
+    }
+}
+
+/// Like [`read`], but `None` for a device that is not a rack.
+pub(crate) fn find(
+    document: &ProjectDocument,
+    ids: &Identities,
+    device: DeviceId,
+) -> Result<Option<RackState>, SessionError> {
+    let position = Location::resolve(ids, device)?;
+    let node = position.node(document.manifest());
+    rack_kind(node, position)
+        .map(|_| read_bounded(document, node, position, &mut Default::default()))
+        .transpose()
+}
+
 pub(crate) fn read_bounded(
     document: &ProjectDocument,
     node: &Value,
     position: Location,
     budget: &mut ndms_racks::RackReadBudget,
 ) -> Result<RackState, SessionError> {
-    let kind = match (
-        position.kind(),
-        node["kind"].as_i64(),
-        node["builtinKind"].as_i64(),
-    ) {
-        (DeviceKind::Audio, _, Some(5)) => RackKind::Audio,
-        (DeviceKind::Midi, Some(6), _) => RackKind::Midi,
-        (DeviceKind::Instrument, Some(3), _) => RackKind::Instrument,
-        (DeviceKind::Instrument, Some(4), _) => RackKind::Drum,
-        _ => return Err(SessionError::InvalidEdit(NOT_A_RACK)),
-    };
+    let kind = rack_kind(node, position).ok_or(SessionError::InvalidEdit(NOT_A_RACK))?;
     let state = node
         .get("state")
         .filter(|state| !state.is_null())
@@ -294,10 +312,8 @@ pub(super) fn apply_operation(
                 }
                 Ok::<_, SessionError>(changed)
             };
-            let (changed, trigger) = match operation {
-                RackEdit::SetDeviceParameter { index, value, .. } => {
-                    (apply(*index, *value)?, matches!(*index, 16 | 24))
-                }
+            let changed = match operation {
+                RackEdit::SetDeviceParameter { index, value, .. } => apply(*index, *value)?,
                 RackEdit::SetDeviceParameters { values, .. } => {
                     let mut seen = [false; 4096];
                     let mut changed = false;
@@ -312,30 +328,10 @@ pub(super) fn apply_operation(
                         }
                         changed |= apply(index, f64::from(value))?;
                     }
-                    (changed, seen[16] || seen[24])
+                    changed
                 }
                 _ => unreachable!(),
             };
-            if changed
-                && trigger
-                && *kind == DeviceKind::Audio
-                && child.kind == 19
-                && !DeviceKind::builtin_sidechain_part(child.kind, |index| {
-                    child.params.get(index).copied()
-                })
-                && links::nested_sidechains(device::bus_mut(manifest, owner))?
-                    .iter()
-                    .any(|route| {
-                        route.host == host
-                            && route.chain == *chain
-                            && usize::try_from(route.slot) == Ok(*slot)
-                            && route.part.is_some()
-                    })
-            {
-                return Err(SessionError::InvalidEdit(
-                    "MIDI sidechain keys require a whole track",
-                ));
-            }
             return Ok(changed);
         }
         _ => unreachable!(),

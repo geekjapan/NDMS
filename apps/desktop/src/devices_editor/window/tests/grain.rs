@@ -63,6 +63,8 @@ fn grain_window(host: Option<i32>) -> DesktopTest {
             test.open_control("Lead grain");
         }
         test.open_control("Grain: Device parameters");
+        // A device of the drum rack's window has its own window beside it.
+        test.until_windows(1 + usize::from(nested));
     } else {
         test.open_control("Grain: Open this device in a separate window");
     }

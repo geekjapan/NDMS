@@ -777,7 +777,12 @@ fn resize_handle(
     handle: ResizeHandle,
 ) -> egui::Response {
     let horizontal = matches!(handle, ResizeHandle::Column);
-    let response = ui.interact(grip, ui.id().with(id), Sense::click_and_drag());
+    let sense = if egui::Popup::is_any_open(ui.ctx()) {
+        Sense::hover()
+    } else {
+        Sense::click_and_drag()
+    };
+    let response = ui.interact(grip, ui.id().with(id), sense);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
     let tooltip = match handle {
         ResizeHandle::Column => {

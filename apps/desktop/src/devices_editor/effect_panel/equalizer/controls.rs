@@ -10,7 +10,7 @@ pub(super) const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
 const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
 
 pub(super) fn sidechain(ui: &mut Ui, panel: &mut Panel<'_>) {
-    if let Some(track) = super::super::compact::Controls::new(panel).track {
+    if let Some(track) = panel.key_owner() {
         let label = ui.label(crate::theme::secondary(loc("Sidechain source")));
         panel
             .commands
@@ -207,7 +207,7 @@ pub(super) fn band(
     });
 }
 
-fn band_key_menu(ui: &mut Ui, panel: &mut Panel<'_>, selected: usize) {
+pub(super) fn band_key_menu(ui: &mut Ui, panel: &mut Panel<'_>, selected: usize) {
     let global_ext = panel.value(81) >= 0.5;
     let old = usize::from(global_ext || panel.value(84 + selected) >= 0.5);
     let mut next = old;

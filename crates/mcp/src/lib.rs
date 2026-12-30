@@ -120,4 +120,6 @@ pub use ndms_session::TransportCommand;
 pub enum ProjectOwnerCommand {
     Transport(TransportCommand),
     DeviceParameters(Box<DeviceParameterEdit>),
+    /// Move the tempo by hand, in BPM. AUTO REC writes the move to the Master's tempo lane.
+    Tempo(f64),
 }

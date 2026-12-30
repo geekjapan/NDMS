@@ -186,6 +186,10 @@ impl DeviceEditor {
         self.selection.owner = owner;
     }
 
+    pub(super) fn shows_track(&self, track: (u64, TrackId)) -> bool {
+        self.selection.owner == Some(track)
+    }
+
     pub(super) fn select_one(&mut self, device: Option<DeviceId>) {
         self.selected = device;
         self.selection.members.clear();

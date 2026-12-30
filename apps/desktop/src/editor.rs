@@ -180,6 +180,7 @@ pub(crate) struct Editor {
     pitch_expression: pitch_expression::Controls,
     floating: bool,
     pub(crate) pressed_pitches: u128,
+    pub(crate) language: crate::settings::Language,
     pub(crate) single_click_adds_note: bool,
     pub(crate) label_all_notes: bool,
     pub(crate) show_time: bool,
@@ -3582,10 +3583,9 @@ impl Editor {
             && audio_split_supported(target.data)
             && (1..length).contains(&split_frame);
         let playback = |ui: &mut Ui, out: &mut Vec<Command>| {
+            let gain = ui.horizontal(|ui| clip_gain(ui, *gain)).inner;
+            out.extend(gain.map(|gain| Command::SetClipGain { clip, gain }));
             ui.horizontal_wrapped(|ui| {
-                if let Some(gain) = numeric_edit(ui, "Gain", *gain, 0.0..=8.0, 0.01) {
-                    out.push(Command::SetClipGain { clip, gain });
-                }
                 clip_pitch(ui, clip, number(&target.data["pitchSemitones"], 0.0), out);
                 let mut reversed = *reverse;
                 if ui
@@ -3673,7 +3673,7 @@ impl Editor {
                                 wave,
                                 source,
                                 material.length,
-                                &mut self.warp_detector,
+                                (&mut self.warp_detector, self.language),
                                 out,
                             );
                         } else {
@@ -3727,7 +3727,7 @@ impl Editor {
                     wave,
                     source,
                     material.length,
-                    &mut self.warp_detector,
+                    (&mut self.warp_detector, self.language),
                     out,
                 );
             }
@@ -3780,6 +3780,7 @@ impl Editor {
                 &mut self.warp_drag,
                 &mut self.audio_tools,
                 (&mut self.adsr_drag, adsr_handles, value_preview),
+                self.language,
                 out,
             );
             return;
@@ -4037,24 +4038,111 @@ fn paint_audio_ruler(
         );
         return;
     }
-    let from = song.bars.bar_at_beat(start);
-    let to = song.bars.bar_at_beat(end);
-    let labels = (ruler.width() / 38.0).max(1.0) as u32;
-    let every = to.saturating_sub(from).div_ceil(labels).max(1);
-    for bar in (from..=to).step_by(every as usize) {
-        let x = x_at_beat(song.bars.beat_at_bar(bar));
-        if !ruler.x_range().contains(x) {
-            continue;
-        }
-        painter.vline(x, ruler.y_range(), Stroke::new(1.0, themed(SUBTLE)));
-        painter.text(
-            pos2(x + 4.0, ruler.top() + 1.0),
-            Align2::LEFT_TOP,
-            bar.saturating_add(1).to_string(),
-            numeric(10.0),
-            themed(MUTED),
-        );
+    let bars = &song.bars;
+    let beat_width = f64::from(x_at_beat(end) - x_at_beat(start)).abs() / (end - start);
+    if !beat_width.is_finite() || beat_width <= 0.0 {
+        return;
     }
+    let from = bars.bar_at_beat(start);
+    let to = bars.bar_at_beat(end);
+    let digits = to.saturating_add(1).to_string().len();
+    let digit_width = f64::from(digit_width(&painter));
+    let bar_beats = bars.at_beat(start).marker.beats_per_bar();
+    let (label, tick) = ruler_steps(beat_width, bar_beats, digits, digit_width);
+    for bar in from..=to {
+        let origin = bars.beat_at_bar(bar);
+        let step = match tick {
+            RulerStep::Bars(every) if bar % every != 0 => continue,
+            RulerStep::Bars(_) => f64::INFINITY,
+            RulerStep::Beats(step) => step,
+        };
+        let length = bars.beat_at_bar(bar.saturating_add(1)) - origin;
+        let visible = |beat: f64| (beat - origin).clamp(0.0, length);
+        let first = (visible(start) / step).floor() as u64;
+        for index in first.. {
+            let beat = if index == 0 { 0.0 } else { index as f64 * step };
+            if beat > visible(end) || beat >= length - 1e-6 {
+                break;
+            }
+            let x = x_at_beat(origin + beat);
+            let labelled = match label {
+                RulerStep::Bars(every) => beat == 0.0 && bar % every == 0,
+                RulerStep::Beats(step) => (beat / step).fract() == 0.0,
+            };
+            let top = if labelled {
+                ruler.top()
+            } else {
+                ruler.bottom() - 6.0
+            };
+            painter.vline(x, top..=ruler.bottom(), Stroke::new(1.0, themed(SUBTLE)));
+            if labelled {
+                painter.text(
+                    pos2(x + 4.0, ruler.top() + 1.0),
+                    Align2::LEFT_TOP,
+                    ruler_label(bar, beat),
+                    numeric(10.0),
+                    themed(MUTED),
+                );
+            }
+        }
+    }
+}
+
+/// The distance between two marks of a ruler.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RulerStep {
+    Beats(f64),
+    Bars(u32),
+}
+
+/// The finest steps with room for a label and for a tick (AudioClipEditorView.cs:2042-2051).
+fn ruler_steps(
+    beat_width: f64,
+    bar_beats: f64,
+    digits: usize,
+    digit_width: f64,
+) -> (RulerStep, RulerStep) {
+    let bars = |least: f64| {
+        let every = (least / (bar_beats * beat_width)).max(1.0).log2().ceil();
+        RulerStep::Bars(1 << every.min(16.0) as u32)
+    };
+    let room = |characters: usize| (digits + characters) as f64 * digit_width + 16.0;
+    // "9.2.3" on a 16th, "9.2" on a beat and "9" on a bar.
+    let label = [(0.25, 4), (0.5, 4), (1.0, 2)]
+        .into_iter()
+        .find(|&(step, characters)| step < bar_beats && step * beat_width >= room(characters))
+        .map_or_else(|| bars(room(0)), |(step, _)| RulerStep::Beats(step));
+    let finest = match label {
+        RulerStep::Beats(step) => step,
+        RulerStep::Bars(_) => bar_beats,
+    };
+    let tick = (-12..2)
+        .map(|power| 2_f64.powi(power))
+        .find(|&step| step < finest && step * beat_width >= 6.0)
+        .map_or_else(
+            || match label {
+                RulerStep::Bars(_) => bars(6.0),
+                beats => beats,
+            },
+            RulerStep::Beats,
+        );
+    (label, tick)
+}
+
+/// Bar, beat and 16th from 1, without the parts that a downbeat or a beat leaves out
+/// (RulerLabels.cs:27).
+fn ruler_label(bar: u32, beat: f64) -> String {
+    let bar = bar.saturating_add(1);
+    let sixteenth = (beat.fract() * 4.0) as u32;
+    match (beat as u32, sixteenth) {
+        (0, 0) => bar.to_string(),
+        (beat, 0) => format!("{bar}.{}", beat + 1),
+        (beat, sixteenth) => format!("{bar}.{}.{}", beat + 1, sixteenth + 1),
+    }
+}
+
+fn digit_width(painter: &egui::Painter) -> f32 {
+    painter.fonts_mut(|fonts| fonts.glyph_width(&numeric(10.0), '0'))
 }
 
 /// The played part of a wave, from edge to edge and six points inside its height
@@ -4107,7 +4195,7 @@ fn edit_waveform_adsr(
 fn source_editable(data: &Value) -> bool {
     data["warpEnabled"].as_i64().unwrap_or(0) == 0
         && data["warpSourceWindow"].is_null()
-        && ndms_session::ClipWarp::edit_bounds(data, 0.).is_some()
+        && ndms_session::ClipWarp::editable(data, 0.)
 }
 
 fn audio_trim(
@@ -4669,6 +4757,52 @@ fn clip_pitch(ui: &mut Ui, clip: ClipId, semitones: f64, out: &mut Vec<Command>)
             }
         }
     });
+}
+
+/// A clip's level from silence to twice as loud, read in dB. A double click plays the source
+/// as it is (AudioClipEditorView.cs:144, 624).
+fn clip_gain(ui: &mut Ui, current: f64) -> Option<f64> {
+    const MAX: f64 = 2.0;
+    let decibels = |gain: f64| match gain {
+        gain if gain <= 0.0011 => "−∞ dB".to_owned(),
+        gain => {
+            let level = format!("{:+.1} dB", 20.0 * gain.log10());
+            match level.as_str() {
+                "+0.0 dB" | "-0.0 dB" => "0.0 dB".to_owned(),
+                _ => level.replace('-', "−"),
+            }
+        }
+    };
+    let id = ui.make_persistent_id("clip-gain");
+    let draft: Option<(f64, f64)> = ui.data(|data| data.get_temp(id));
+    let start = current.clamp(0.0, MAX);
+    let mut value = draft
+        .filter(|(authored, _)| *authored == current)
+        .map_or(start, |(_, value)| value);
+    // A louder clip from another program keeps its reading until this one moves it.
+    let shown = |value: f64| if value == start { current } else { value };
+    let label = ui.label(secondary(crate::settings::loc("Gain")));
+    ui.spacing_mut().slider_width = (ui.available_width() - 64.0).clamp(24.0, 100.0);
+    let response = ui
+        .add(
+            egui::Slider::new(&mut value, 0.0..=MAX)
+                .step_by(0.01)
+                .show_value(false)
+                .update_while_editing(false),
+        )
+        .labelled_by(label.id)
+        .on_hover_text(crate::settings::loc("Double-click for 0 dB"));
+    ui.label(decibels(shown(value)));
+    if response.dragged() {
+        ui.data_mut(|data| data.insert_temp(id, (current, value)));
+        return None;
+    }
+    ui.data_mut(|data| data.remove_temp::<(f64, f64)>(id));
+    if response.double_clicked() {
+        return (current != 1.0).then_some(1.0);
+    }
+    let committed = response.drag_stopped() || response.changed();
+    (committed && value != start).then_some(value)
 }
 
 fn numeric_edit(

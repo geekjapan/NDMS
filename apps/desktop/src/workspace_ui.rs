@@ -355,6 +355,7 @@ impl Desktop {
             workspace
                 .editor
                 .set_lilt_models(self.analysis.lilt_models());
+            workspace.editor.language = self.settings.preview().ui_language();
             workspace.editor.single_click_adds_note =
                 self.settings.current.piano_roll_single_click_adds_note;
             workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
@@ -438,7 +439,7 @@ impl Desktop {
             }
         } else {
             dock::fit_main_window(ctx, false, false);
-            self.device_editor.close_window();
+            self.device_editor.close_windows();
             self.right_dock(ctx, actions);
             self.welcome(ctx, actions);
             self.welcome_edges(ctx, actions);
@@ -616,11 +617,7 @@ impl Desktop {
         } else if host == ViewportId::from_hash_of(MIXER_WINDOW_ID) {
             !(self.detached && self.show_mixer && self.workspace.is_some() && !self.show_welcome)
         } else {
-            host != ViewportId::ROOT
-                && self
-                    .device_editor
-                    .detached_target()
-                    .is_none_or(|(id, _)| id != host)
+            host != ViewportId::ROOT && self.device_editor.window_track(host).is_none()
         };
         if closed {
             self.forget_palette_host();
@@ -1240,6 +1237,7 @@ impl Desktop {
                             &runtime,
                             track_menu,
                             crate::studio::SessionLayout {
+                                clipboard: Some(&workspace.arrangement.clipboard),
                                 orientation: self.settings.current.session_grid,
                                 inspector: self.settings.current.session_inspector,
                                 track_headers: self.settings.preview().dock_placement.track_headers,
@@ -2598,7 +2596,7 @@ impl Desktop {
                     .as_mut()
                     .expect("a mixer requires a workspace");
                 let selected = mixer_selection(workspace);
-                let track = workspace.selected_track();
+                let track = workspace.selected_track_or_master();
                 let mut content = |ui: &mut Ui| {
                     mixer_toolbar(
                         ui,
@@ -2773,7 +2771,7 @@ impl Desktop {
 
     fn floating_device_editor(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         if self.exit_approved {
-            self.device_editor.close_window();
+            self.device_editor.close_windows();
             return;
         }
         let Some(workspace) = &self.workspace else {
@@ -2786,8 +2784,8 @@ impl Desktop {
         let mut commands = Vec::new();
         let mut window_actions = Vec::new();
         let palette_available = self.detached_palette_available();
-        let target = self.device_editor.detached_target();
-        let hosting = target.is_some_and(|(id, _)| self.palette_host == id);
+        let host = self.palette_host;
+        let hosting = self.device_editor.window_track(host).is_some();
         let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
         let contents = (hosting && palette_available && self.palette.is_some())
@@ -2811,7 +2809,7 @@ impl Desktop {
                             self.settings.current.bindings(Shortcut::CommandPalette),
                         )
                     {
-                        toggle = Some(ctx.memory(|memory| memory.focused()));
+                        toggle = Some((ctx.viewport_id(), ctx.memory(|memory| memory.focused())));
                     }
                     detached_keys::transport(
                         ctx,
@@ -2824,7 +2822,8 @@ impl Desktop {
                     if !blocked {
                         detached_keys::edits(ctx, shortcuts, &mut window_actions);
                     }
-                    if let Some(contents) = &contents {
+                    let hosting = hosting && ctx.viewport_id() == host;
+                    if let Some(contents) = contents.as_ref().filter(|_| hosting) {
                         palette_action = contents.show(
                             ctx,
                             workspace,
@@ -2857,12 +2856,12 @@ impl Desktop {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
         actions.extend(window_actions);
-        if target != self.device_editor.detached_target() || !palette_available {
-            if hosting {
-                self.forget_palette_host();
-            }
-        } else if let (Some(focus), Some((host, track))) = (toggle, target) {
-            self.toggle_device_palette(ctx, host, track, focus);
+        if hosting && (!palette_available || self.device_editor.window_track(host).is_none()) {
+            self.forget_palette_host();
+        } else if let Some((window, focus)) = toggle
+            && let Some(track) = self.device_editor.window_track(window)
+        {
+            self.toggle_device_palette(ctx, window, track, focus);
         } else if let Some(action) = palette_action {
             self.finish_palette_action(ctx, action, actions);
         }
@@ -4626,12 +4625,19 @@ fn tap_tempo_button(
     enabled: bool,
     taps: usize,
     translation: &crate::settings::Translation,
-    menu_item: bool,
+    // The tempo beside the entry of the menu, where taps are counted without the bar.
+    menu_tempo: Option<f64>,
 ) -> bool {
     let dots_id = ui.id().with("tap-dots");
     let dots = egui::Atom::custom(dots_id, vec2(22.0, 4.0));
-    let caption = translation.text(if menu_item { "Tap tempo" } else { "TAP" });
-    let button = Button::new((dots, secondary(caption))).min_size(vec2(0.0, 28.0));
+    let caption = translation.text(match menu_tempo {
+        Some(_) => "Tap tempo",
+        None => "TAP",
+    });
+    let mut button = Button::new((dots, secondary(caption))).min_size(vec2(0.0, 28.0));
+    if let Some(bpm) = menu_tempo {
+        button = button.shortcut_text(format!("{} BPM", (bpm * 100.0).round() / 100.0));
+    }
     let drawn = ui.add_enabled_ui(enabled, |ui| button.atom_ui(ui)).inner;
     if let Some(rect) = drawn.rect(dots_id) {
         let lit = taps.checked_sub(1).map_or(0, |count| count % 4 + 1);
@@ -4685,6 +4691,16 @@ fn tap_tempo_button(
 }
 
 const PROJECT_FOCUS: &str = "project-file-control-focus";
+
+/// Whether nothing can reach a row outside the view of a list, so that it needs no widget. A
+/// screen reader reads every row, and the keys go on from the widget that has the focus.
+pub(super) fn rows_rest(ui: &Ui) -> bool {
+    ui.memory(|memory| memory.focused().is_none())
+        && ui
+            .ctx()
+            .accesskit_node_builder(ui.unique_id(), |_| ())
+            .is_none()
+}
 
 pub(super) fn project_focus(ui: &Ui, response: egui::Response) -> egui::Response {
     if response.enabled() && response.has_focus() {

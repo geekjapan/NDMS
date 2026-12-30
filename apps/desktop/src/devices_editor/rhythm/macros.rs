@@ -10,9 +10,12 @@ use ndms_session::{
     RhythmMacroTarget, RhythmState, Stamp,
 };
 
-use super::{Card, Chain, KIT_CONTROLS, VOICE_CONTROLS, VOICES, device_name, normalized_number};
+use super::{Card, KIT_CONTROLS, Machine, VOICE_CONTROLS, VOICES, device_name, normalized_number};
 use crate::devices_editor::range_bar::{Scale, Unit, swept};
 use crate::{mixer, theme};
+
+/// The parameter of the first macro. The others follow it.
+pub(super) const PARAMETER: usize = 85;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Group {
@@ -33,7 +36,7 @@ impl Group {
 
 pub(super) fn show(
     ui: &mut Ui,
-    (card, chain): (Card<'_>, Chain<'_>),
+    (card, chain): (Card<'_>, Machine<'_>),
     state: &RhythmState,
     params: &[ndms_instruments::Parameter],
     sampled: [bool; VOICES.len()],
