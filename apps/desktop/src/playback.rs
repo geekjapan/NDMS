@@ -4485,6 +4485,11 @@ impl Playback {
         if let Some(waiting) = self.waiting_actions.take() {
             actions.extend(waiting.actions);
         }
+        if !actions.is_empty() {
+            for slot in self.slots.values_mut() {
+                slot.current = false;
+            }
+        }
         for action in actions {
             if let Err(error) = self.studio_action(session, action) {
                 self.error = Some(error);
