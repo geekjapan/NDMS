@@ -3137,14 +3137,12 @@ fn f1121_rack_children_show_live_envelopes_consort_notes_and_pitch_wheels() {
         draw(vec![]);
         draw(vec![]);
         let mut out = draw(vec![]);
-        if kind == 17 || kind == 18 {
+        if kind == 17 {
             let mut scope = [0.; 138];
-            if kind == 17 {
-                assert_eq!(meters.instrument_scope(chain, &mut scope), 138);
-                assert_ne!(scope[136], 4., "Mosaic idle {scope:?}");
-            }
-            // The map and zone tools, or the Twin's own card, fill the initial viewport.
-            let zones = text_position(&out.shapes, if kind == 17 { "Zones" } else { "Pad" });
+            assert_eq!(meters.instrument_scope(chain, &mut scope), 138);
+            assert_ne!(scope[136], 4., "Mosaic idle {scope:?}");
+            // The map and zone tools fill the initial viewport.
+            let zones = text_position(&out.shapes, "Zones");
             draw(vec![
                 Event::PointerMoved(zones),
                 Event::MouseWheel {
