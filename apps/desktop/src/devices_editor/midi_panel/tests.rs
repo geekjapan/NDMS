@@ -726,3 +726,106 @@ fn the_dice_show_their_shape_and_range() {
     let even = bars(&shapes, "−12 st");
     assert!(even.iter().all(|height| *height > 15.0), "{even:?}");
 }
+
+#[test]
+fn arp_free_rate_holds_until_release_records_touches_and_opens_menu() {
+    let effect = MidiEffectKind::Arpeggiator;
+    let ctx = test_context();
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetDeviceParameter {
+                    device,
+                    index: 1,
+                    value: 0.0,
+                },
+                Command::SetDeviceParameter {
+                    device,
+                    index: 2,
+                    value: 8.0,
+                },
+            ],
+        )
+        .unwrap();
+
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let field = shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if matches!(text.galley.text(), "125" | "125 ms") => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .expect("free rate field");
+
+    // Dragging sends a held touch to playback/recording without saving until release.
+    let target = field + egui::vec2(24.0, 0.0);
+    let (_, press_commands) = frame(
+        &ctx,
+        &session,
+        effect,
+        None,
+        vec![Event::PointerMoved(field), pointer(field, true)],
+    );
+    assert!(press_commands.is_empty(), "{press_commands:?}");
+    let (_, drag_commands) = frame(
+        &ctx,
+        &session,
+        effect,
+        None,
+        vec![Event::PointerMoved(target)],
+    );
+    assert!(drag_commands.is_empty(), "{drag_commands:?}");
+    let held = crate::record::parameters::take_touches_of(&ctx, device);
+    assert!(
+        held.iter()
+            .any(|&(index, value, released)| index == 2 && !released && (value - 8.0).abs() > 1e-3),
+        "{held:?}"
+    );
+
+    let (_, release_commands) = frame(&ctx, &session, effect, None, vec![pointer(target, false)]);
+    assert_eq!(release_commands.len(), 1, "{release_commands:?}");
+    let saved = match release_commands[0] {
+        Command::SetDeviceParameter {
+            device: id,
+            index: 2,
+            value,
+        } if id == device => value,
+        ref other => panic!("unexpected command: {other:?}"),
+    };
+    let released = crate::record::parameters::take_touches_of(&ctx, device);
+    assert!(
+        released
+            .iter()
+            .any(|&(index, value, done)| { index == 2 && done && (value - saved).abs() < 1e-6 }),
+        "{released:?} vs {saved}"
+    );
+
+    // Right-click opens the automation and reset menu on FreeRate (param 2).
+    let ctx = test_context();
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let field = shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if matches!(text.galley.text(), "125" | "125 ms") => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .expect("free rate field");
+    frame(
+        &ctx,
+        &session,
+        effect,
+        None,
+        alternate(field, PointerButton::Secondary, Modifiers::NONE),
+    );
+    let (menu, _) = frame(&ctx, &session, effect, None, vec![]);
+    text_position(&menu, "Show automation");
+    text_position(&menu, "Reset to default");
+}
