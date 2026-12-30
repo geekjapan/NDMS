@@ -169,7 +169,7 @@ impl LiveMix {
             | Self::Name(track)
             | Self::Color(track)
             | Self::Input(track) => track,
-            Self::Tempo | Self::Meter | Self::Loop | Self::Metronome | Self::CueVolume => {
+            Self::Tempo | Self::Meter | Self::Loop | Self::CueVolume | Self::Metronome => {
                 return Ok(None);
             }
         };

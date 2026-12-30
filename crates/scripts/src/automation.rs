@@ -17,6 +17,8 @@ const MAX_POINTS: usize = 4096;
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct AutomationView {
     owners: BTreeMap<u32, Option<Owner>>,
+    /// Envelopes stay in place when their clip moves.
+    locked: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -475,7 +477,54 @@ impl AutomationView {
                 owner.lanes[index].points = capture_points(points, &mut point_budget);
             }
         }
-        Self { owners }
+        Self {
+            owners,
+            locked: session.automation_locked(),
+        }
+    }
+
+    /// Lift the points under a moved clip and land them with it, as Nota's captureClipAutomation
+    /// and applyClipAutomation do.
+    #[cfg(feature = "worker")]
+    pub(crate) fn follow_clip(&mut self, moved: &crate::arrangement::ClipMove) {
+        if self.locked {
+            return;
+        }
+        let Some(Some(owner)) = self.owners.get_mut(&moved.track) else {
+            return;
+        };
+        if owner.lanes.iter().all(|lane| lane.count == 0) {
+            return;
+        }
+        let Some([from, to]) = moved.spans else {
+            return self.invalidate(moved.track);
+        };
+        if (to[0] - from[0]).abs() <= 1e-9 || from[1] - from[0] <= 1e-6 {
+            return;
+        }
+        let unknown = |lane: &Lane| !lane.concealed && lane.count > 0 && lane.points.is_none();
+        if owner.lanes.iter().any(unknown) {
+            return self.invalidate(moved.track);
+        }
+        let within = |beat: f64, [start, end]: [f64; 2]| beat >= start - 1e-6 && beat <= end + 1e-6;
+        for lane in &mut owner.lanes {
+            let Some(points) = &mut lane.points else {
+                continue;
+            };
+            let mut lifted: Vec<_> = points
+                .extract_if(.., |point| within(point.beat, from))
+                .collect();
+            if lifted.is_empty() {
+                continue;
+            }
+            points.retain(|point| !within(point.beat, to));
+            for point in &mut lifted {
+                point.beat = (to[0] + (point.beat - from[0])).clamp(to[0], to[1]);
+            }
+            points.append(&mut lifted);
+            points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+            lane.count = points.len();
+        }
     }
 }
 

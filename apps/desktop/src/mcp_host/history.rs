@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -62,10 +63,13 @@ enum Destination {
 
 impl Reviews {
     pub(super) fn show_settings(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.share, "Share project version history");
+        ui.checkbox(&mut self.share, loc("Share project version history"));
         if self.share {
-            ui.checkbox(&mut self.allow_requests, "Review project history requests");
-            if ui.button("Refresh shared history").clicked() {
+            ui.checkbox(
+                &mut self.allow_requests,
+                loc("Review project history requests"),
+            );
+            if ui.button(loc("Refresh shared history")).clicked() {
                 self.source = None;
             }
             if self
@@ -73,7 +77,7 @@ impl Reviews {
                 .as_ref()
                 .is_some_and(|source| source.index.is_none())
             {
-                ui.small("The history index could not be read.");
+                ui.small(loc("The history index could not be read."));
             }
         }
     }
@@ -318,15 +322,15 @@ impl Desktop {
         }
         let modal = egui::Modal::new("mcp-history-review".into()).show(ctx, |ui| {
             ui.set_width(430.);
-            ui.heading("Review local MCP version request");
+            ui.heading(loc("Review local MCP version request"));
             ui.label(workspace.title());
             match action {
                 ProjectHistoryAction::Save { note } => {
-                    ui.label(if unrecorded {
+                    ui.label(loc(if unrecorded {
                         "Save the open project. Version recording is off."
                     } else {
                         "Save a version of the open project."
-                    });
+                    }));
                     if let Some(note) = note {
                         ui.label(note);
                     }
@@ -336,9 +340,9 @@ impl Desktop {
                         "Open version {version_id}. Undo history will start fresh."
                     ));
                     if workspace.session.is_dirty() || self.scripts.unsaved_drafts() {
-                        ui.label(
+                        ui.label(loc(
                             "This will discard your unsaved changes from the editing session.",
-                        );
+                        ));
                     }
                 }
                 ProjectHistoryAction::Annotate {
@@ -374,15 +378,17 @@ impl Desktop {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if in_place.is_some() {
                 ui.label(workspace.session.document().root().display().to_string());
-                ui.small(
+                ui.small(loc(
                     "The version history or a copy beside this project keeps its previous files.",
-                );
+                ));
             }
             if !unrecorded && !matches!(action, ProjectHistoryAction::Annotate { .. }) {
-                ui.small("Choose destination… opens a new copy and continues editing there.");
+                ui.small(loc(
+                    "Choose destination… opens a new copy and continues editing there.",
+                ));
             }
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Decline").clicked() {
+                if ui.button(loc("Decline")).clicked() {
                     return Some(Choice::Decline);
                 }
                 #[cfg(any(target_os = "macos", target_os = "linux"))]

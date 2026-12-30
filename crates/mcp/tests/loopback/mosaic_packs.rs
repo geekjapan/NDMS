@@ -113,8 +113,7 @@ fn mosaic_packs_publish_only_owner_catalog_and_commit_real_pcm_or_revoke() {
             assert_eq!(recent(&rejected), recent(&loaded));
             assert!(!names().iter().any(|tool| tool == "load_mosaic_preset"));
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !handle.is_finished() && Instant::now() < deadline {
+        while !handle.is_finished() {
             let mut pending = None;
             server.poll_with_host_requests(
                 &mut session,

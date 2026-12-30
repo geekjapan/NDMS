@@ -834,6 +834,15 @@ pub enum Command {
         clip: ClipId,
         at_beat: f64,
     },
+    MakeAudioLoopOccurrenceUnique {
+        clip: ClipId,
+        at_beat: f64,
+    },
+    /// Names an arrangement clip. A Session slot is named by its slot settings.
+    SetClipName {
+        clip: ClipId,
+        name: String,
+    },
     #[serde(skip)]
     PasteClip {
         track: TrackId,
@@ -897,12 +906,19 @@ pub enum Command {
         index: usize,
         notes: Vec<SessionNote>,
     },
-    /// Move a clip on its track by catalog index (MIDI first), or trim both edges if length is given.
+    /// Trim both edges of a clip on its track by catalog index (MIDI first).
     SetArrangementClipPlacement {
         track: TrackId,
         index: usize,
         start_beat: f64,
-        length_beats: Option<f64>,
+        length_beats: f64,
+    },
+    /// Move a clip on its track by catalog index (MIDI first). It replaces what it covers,
+    /// brings its automation unless envelopes are locked, and becomes the last clip.
+    MoveArrangementClip {
+        track: TrackId,
+        index: usize,
+        start_beat: f64,
     },
     /// Update scoped notes and append new notes or shaped copies as one edit.
     #[serde(skip)]

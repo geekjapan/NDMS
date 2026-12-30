@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -74,7 +75,10 @@ impl AudioTools {
         if panel.adsr_selected() {
             self.kind = Some(Kind::Adsr);
         }
-        if ui.selectable_label(self.kind.is_none(), "Sample").clicked() {
+        if ui
+            .selectable_label(self.kind.is_none(), loc("Sample"))
+            .clicked()
+        {
             self.kind = None;
         }
         if ui
@@ -102,7 +106,7 @@ impl AudioTools {
                     }
                 });
             self.last_kind = Some(*kind);
-            ui.menu_button("Reset", |ui| {
+            ui.menu_button(loc("Reset"), |ui| {
                 for choice in KINDS {
                     if ui
                         .add_enabled(
@@ -119,7 +123,7 @@ impl AudioTools {
                 if ui
                     .add_enabled(
                         KINDS.iter().any(|k| k.active(target.data)),
-                        egui::Button::new("Reset all envelopes"),
+                        egui::Button::new(loc("Reset all envelopes")),
                     )
                     .clicked()
                 {

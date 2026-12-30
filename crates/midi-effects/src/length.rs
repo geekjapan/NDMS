@@ -18,13 +18,16 @@ struct Held {
 #[derive(Clone, Copy)]
 struct Sound {
     note: Note,
-    off: Option<f64>,
+    off: f64,
     started: f64,
 }
 
 pub(crate) struct Length {
     held: Vec<Held>,
-    sounding: Vec<Sound>,
+    /// Live Gate % notes, whose length is known at the key-up.
+    open: Vec<Held>,
+    /// In the order the lengths were set, which decides the last output among equal releases.
+    pending: Vec<Sound>,
     rng: u32,
     last_input: (i32, f32, f32),
     last_output: (i32, f32),
@@ -35,7 +38,8 @@ impl Default for Length {
     fn default() -> Self {
         Self {
             held: Vec::with_capacity(MAX_HELD),
-            sounding: Vec::with_capacity(MAX_PENDING),
+            open: Vec::with_capacity(MAX_PENDING),
+            pending: Vec::with_capacity(MAX_PENDING),
             rng: 0x9e3779b9,
             last_input: (-1, 0.0, -1.0),
             last_output: (-1, 0.0),
@@ -57,34 +61,25 @@ impl Length {
                 held,
                 output as f32,
                 duration,
-                self.sounding.len() as f32,
+                (self.open.len() + self.pending.len()) as f32,
                 self.finished as f32,
             ],
         );
     }
 
-    fn finished(&mut self, sound: Sound, beat: f64) {
-        self.last_output = (
-            i32::from(sound.note.pitch),
-            (beat - sound.started).max(0.0) as f32,
-        );
-        self.finished = self.finished.wrapping_add(1);
-    }
-
     pub(crate) fn reset(&mut self) {
         self.held.clear();
-        self.sounding.clear();
+        self.open.clear();
+        self.pending.clear();
     }
 
     pub(crate) fn time_jump(&mut self, delta: f64) {
-        for held in &mut self.held {
+        for held in self.held.iter_mut().chain(&mut self.open) {
             held.beat += delta;
         }
-        for sounding in &mut self.sounding {
-            sounding.started += delta;
-            if let Some(beat) = &mut sounding.off {
-                *beat += delta;
-            }
+        for sound in &mut self.pending {
+            sound.started += delta;
+            sound.off += delta;
         }
     }
 
@@ -96,8 +91,9 @@ impl Length {
         out: &mut Output<'_>,
     ) {
         if settings.bypassed {
-            for sound in self.sounding.drain(..) {
-                out.push(sound.note.off(0, 0.0));
+            let open = self.open.drain(..).map(|held| held.note);
+            for note in open.chain(self.pending.drain(..).map(|sound| sound.note)) {
+                out.push(note.off(0, 0.0));
             }
             self.held.clear();
             for note in input {
@@ -113,7 +109,7 @@ impl Length {
 
         for note in input {
             let beat = block.beat_at(note.offset);
-            self.flush(beat, false, block, out);
+            self.flush_due(beat, block, out);
             let previous = self.held.iter().position(|held| note.key(held.note));
             if note.on {
                 self.last_input = (i32::from(note.pitch), note.velocity, -1.0);
@@ -136,17 +132,7 @@ impl Length {
                 } else {
                     None
                 };
-                self.start(
-                    Sound {
-                        note,
-                        off,
-                        started: beat,
-                    },
-                    beat,
-                    legato,
-                    block,
-                    out,
-                );
+                self.start(held, off, legato, block, out);
             } else {
                 let held = previous.map(|i| self.held.swap_remove(i));
                 let start = held.map_or(beat, |held| held.beat);
@@ -172,22 +158,9 @@ impl Length {
                     } else {
                         end(beat, self.length(p, on, held_length, mode, block), clip)
                     };
-                    self.start(
-                        Sound {
-                            note: on,
-                            off: Some(off),
-                            started: beat,
-                        },
-                        beat,
-                        legato,
-                        block,
-                        out,
-                    );
+                    self.start(Held { note: on, beat }, Some(off), legato, block, out);
                 } else if let Some(held) = held
-                    && let Some(index) = self
-                        .sounding
-                        .iter()
-                        .position(|s| s.note.key(note) && s.off.is_none())
+                    && let Some(index) = self.open.iter().position(|open| note.key(open.note))
                 {
                     // Live Gate % has no scheduled release yet. Changing mode or
                     // legato during the press must still balance that onset.
@@ -200,49 +173,87 @@ impl Length {
                     } else {
                         beat
                     };
-                    self.sounding[index].off = Some(off.max(beat));
+                    let open = self.open.swap_remove(index);
+                    self.pending.push(Sound {
+                        note: open.note,
+                        off,
+                        started: open.beat,
+                    });
                 }
             }
-            self.flush(beat, true, block, out);
+            // Gate % below 100 learns at the key-up that its length is already over.
+            self.release(|off| (off <= beat).then_some(beat), block, out);
         }
-        self.flush(block.beat_at(block.frames), false, block, out);
+        self.flush_due(block.beat_at(block.frames), block, out);
     }
 
-    fn flush(&mut self, beat: f64, inclusive: bool, block: Block, out: &mut Output<'_>) {
+    fn flush_due(&mut self, until: f64, block: Block, out: &mut Output<'_>) {
+        self.release(
+            |off| (off < until).then_some(off.max(block.beat)),
+            block,
+            out,
+        );
+    }
+
+    fn release(&mut self, at: impl Fn(f64) -> Option<f64>, block: Block, out: &mut Output<'_>) {
         let mut index = 0;
-        while index < self.sounding.len() {
-            if let Some(off) = self.sounding[index].off
-                && (block.sample(off) < block.sample(beat)
-                    || (inclusive && block.sample(off) == block.sample(beat)))
-            {
-                let sound = self.sounding.swap_remove(index);
-                out.push(sound.note.off(block.offset(off), 0.0));
-                self.finished(sound, off.max(block.beat));
+        while index < self.pending.len() {
+            if let Some(beat) = at(self.pending[index].off) {
+                let sound = self.pending.swap_remove(index);
+                self.stop(sound.note, sound.started, beat, block, out);
             } else {
                 index += 1;
             }
         }
     }
 
-    fn start(&mut self, sound: Sound, beat: f64, legato: bool, block: Block, out: &mut Output<'_>) {
+    fn stop(&mut self, note: Note, started: f64, beat: f64, block: Block, out: &mut Output<'_>) {
+        out.push(note.off(block.offset(beat), 0.0));
+        self.last_output = (i32::from(note.pitch), (beat - started).max(0.0) as f32);
+        self.finished = self.finished.wrapping_add(1);
+    }
+
+    fn start(
+        &mut self,
+        Held { note, beat }: Held,
+        off: Option<f64>,
+        legato: bool,
+        block: Block,
+        out: &mut Output<'_>,
+    ) {
+        let cut = |old: Note| legato || old.key(note);
         let mut index = 0;
-        while index < self.sounding.len() {
-            let old = self.sounding[index];
-            if legato || old.note.key(sound.note) {
-                self.sounding.swap_remove(index);
-                out.push(old.note.off(block.offset(beat), 0.0));
-                self.finished(old, beat);
+        while index < self.pending.len() {
+            if cut(self.pending[index].note) {
+                let old = self.pending.swap_remove(index);
+                self.stop(old.note, old.started, beat, block, out);
             } else {
                 index += 1;
             }
         }
-        if self.sounding.len() == MAX_PENDING {
+        let mut index = 0;
+        while index < self.open.len() {
+            if cut(self.open[index].note) {
+                let old = self.open.swap_remove(index);
+                self.stop(old.note, old.beat, beat, block, out);
+            } else {
+                index += 1;
+            }
+        }
+        if self.open.len() + self.pending.len() == MAX_PENDING {
             *out.overflowed = true;
         } else if out.push(Note {
             duration: 0.0,
-            ..sound.note
+            ..note
         }) {
-            self.sounding.push(sound);
+            match off {
+                Some(off) => self.pending.push(Sound {
+                    note,
+                    off,
+                    started: beat,
+                }),
+                None => self.open.push(Held { note, beat }),
+            }
         }
     }
 

@@ -2619,11 +2619,10 @@ impl Edit {
                 track_id,
                 clip_index,
                 new_start_beat,
-            } => Command::SetArrangementClipPlacement {
+            } => Command::MoveArrangementClip {
                 track: track(track_id)?,
                 index: clip_index,
                 start_beat: new_start_beat.max(0.),
-                length_beats: None,
             },
             Self::TrimClip {
                 track_id,
@@ -2634,7 +2633,7 @@ impl Edit {
                 track: track(track_id)?,
                 index: clip_index,
                 start_beat: new_start_beat.max(0.),
-                length_beats: Some(new_length_beats.max(0.25)),
+                length_beats: new_length_beats.max(0.25),
             },
         })
     }

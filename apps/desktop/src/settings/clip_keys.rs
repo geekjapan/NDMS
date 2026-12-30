@@ -28,13 +28,14 @@ pub(super) const KEYS: &[(Shortcut, KeyboardShortcut)] = &[
 ];
 
 /// Commands that object menus list beside a key.
-const MENU_KEYS: [Shortcut; 17] = [
+const MENU_KEYS: [Shortcut; 18] = [
     EditCopy,
     EditCut,
     EditPaste,
     EditPasteLinked,
     EditDuplicate,
     EditDelete,
+    EditSelectAll,
     EditCopyAcross,
     EditSplit,
     EditDuplicateTime,
@@ -48,7 +49,8 @@ const MENU_KEYS: [Shortcut; 17] = [
     InsertScene,
 ];
 
-type MenuBindings = [[Option<KeyboardShortcut>; 2]; MENU_KEYS.len()];
+type Pair = [Option<KeyboardShortcut>; 2];
+type MenuBindings = [Pair; MENU_KEYS.len()];
 
 fn menu_bindings() -> egui::Id {
     egui::Id::new("menu keys")
@@ -67,6 +69,59 @@ pub(crate) fn shown_key(ctx: &Context, id: Shortcut) -> String {
             || default_key(ctx, id),
             |(bindings, index)| shown(ctx, id, bindings[index]),
         )
+}
+
+/// The first of `keys`, all in `MENU_KEYS`, that was pressed as the user bound it, for a view
+/// that has no preferences. Nota's `Keys.OwnedBy`.
+pub(crate) fn pressed(ctx: &Context, keys: &[Shortcut]) -> Option<Shortcut> {
+    let installed = ctx.data(|data| data.get_temp::<MenuBindings>(menu_bindings()));
+    let bindings = |id| -> Pair {
+        installed
+            .zip(MENU_KEYS.iter().position(|&key| key == id))
+            .map_or_else(
+                || Slot::ALL.map(|slot| slot.default_binding(id)),
+                |(bindings, index)| bindings[index],
+            )
+    };
+    ctx.input_mut(|input| {
+        clipboard_event(input, keys, bindings).or_else(|| {
+            keys.iter().copied().find(|&id| {
+                let bindings = bindings(id);
+                let events = input.events.len();
+                input.events.retain(|event| {
+                    !matches!(event, Event::Key { key, modifiers, pressed: true, .. }
+                    if bindings.into_iter().flatten().any(|binding| {
+                        *key == binding.logical_key
+                            && modifiers.matches_exact(binding.modifiers)
+                    }))
+                });
+                input.events.len() < events
+            })
+        })
+    })
+}
+
+/// Takes the system clipboard's events, which stand for the default keys of `keys`.
+fn clipboard_event(
+    input: &mut InputState,
+    keys: &[Shortcut],
+    bindings: impl Fn(Shortcut) -> Pair,
+) -> Option<Shortcut> {
+    let mut pressed = None;
+    input.events.retain(|event| {
+        let id = match event {
+            Event::Cut => EditCut,
+            Event::Copy => EditCopy,
+            Event::Paste(_) => EditPaste,
+            _ => return true,
+        };
+        let ours = keys.contains(&id) && bindings(id).contains(&id.clip_default());
+        if ours {
+            pressed = Some(id);
+        }
+        !ours
+    });
+    pressed
 }
 
 /// The key a menu lists for a command whose keys are fixed.
@@ -163,21 +218,8 @@ impl Preferences {
 
     /// The first of `keys` pressed, with the system clipboard's events read as their default keys.
     pub(crate) fn cell_key(&self, input: &mut InputState, keys: &[Shortcut]) -> Option<Shortcut> {
-        let mut pressed = None;
-        input.events.retain(|event| {
-            let id = match event {
-                Event::Cut => EditCut,
-                Event::Copy => EditCopy,
-                Event::Paste(_) => EditPaste,
-                _ => return true,
-            };
-            let ours = keys.contains(&id) && self.bindings(id).contains(&id.clip_default());
-            if ours {
-                pressed = Some(id);
-            }
-            !ours
-        });
-        pressed.or_else(|| keys.iter().copied().find(|&id| self.consume(input, id)))
+        clipboard_event(input, keys, |id| self.bindings(id))
+            .or_else(|| keys.iter().copied().find(|&id| self.consume(input, id)))
     }
 
     pub(crate) fn discard_replaced_clip_keys(&self, input: &mut InputState) {

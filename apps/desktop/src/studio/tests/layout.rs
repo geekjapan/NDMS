@@ -84,6 +84,8 @@ impl SessionView {
                             orientation: self.preferences.session_grid,
                             inspector: self.preferences.session_inspector,
                             track_headers: self.preferences.dock_placement.track_headers,
+                            assets: None,
+                            mix: None,
                         },
                         &self.cue_output,
                     );
@@ -780,6 +782,77 @@ fn session_inspector_length_drags_in_beats_and_shift_sixteenths_with_one_undo_ea
     assert_eq!(
         view.session.document().manifest()["tracks"][0]["sessionSlots"][0]["lengthBeats"],
         6.
+    );
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(
+        view.session.document().manifest()["tracks"][0]["sessionSlots"][0],
+        original
+    );
+}
+
+#[test]
+fn session_inspector_edits_legato_and_velocity_with_one_undo_each() {
+    let (mut view, track) = length_view();
+    let original = view.session.document().manifest()["tracks"][0]["sessionSlots"][0].clone();
+    let apply = |view: &mut SessionView, input: StudioInput| {
+        let [command] = &input.commands[..] else {
+            panic!("expected one edit, got {:?}", input.commands)
+        };
+        assert!(matches!(command, Command::SetSessionSlot { scene: 0, .. }));
+        let before = view.session.stamp();
+        view.session.apply_manual(before, &input.commands).unwrap();
+        view.studio
+            .keep_selection_after_edit(before, &view.session, &input.commands);
+        assert_eq!(
+            view.studio.session_selection(&view.session),
+            Some(SessionSelection::Slot { track, scene: 0 })
+        );
+    };
+    let toggled = |view: &mut SessionView| {
+        let (_, tree) = view.frame(vec![]);
+        control(&tree, "Legato").1.toggled()
+    };
+    assert_eq!(toggled(&mut view), Some(accesskit::Toggled::False));
+    let input = view.click("Legato");
+    apply(&mut view, input);
+    assert_eq!(toggled(&mut view), Some(accesskit::Toggled::True));
+
+    let from = session_point(&mut view, "Velocity");
+    let none = egui::Modifiers::NONE;
+    let still = [
+        length_pointer(from, true, none),
+        length_pointer(from, false, none),
+    ];
+    for events in still {
+        assert!(view.frame(events).0.commands.is_empty());
+    }
+    view.key(egui::Key::Escape);
+    view.frame(vec![]);
+    assert!(
+        view.frame(length_pointer(from, true, none))
+            .0
+            .commands
+            .is_empty()
+    );
+    let mut to = from;
+    for _ in 0..3 {
+        to.y -= 40.;
+        let input = view.frame(vec![egui::Event::PointerMoved(to)]).0;
+        assert!(input.commands.is_empty());
+    }
+    let input = view.frame(length_pointer(to, false, none)).0;
+    apply(&mut view, input);
+    let slot = &view.session.document().manifest()["tracks"][0]["sessionSlots"][0];
+    let amount = slot["velocityAmount"].as_f64().unwrap();
+    assert!((0.5..=0.7).contains(&amount), "{amount}");
+    assert_eq!(slot["legato"], true);
+
+    view.session.undo(view.session.stamp()).unwrap();
+    let mut legato = original.clone();
+    legato["legato"] = json!(true);
+    assert_eq!(
+        view.session.document().manifest()["tracks"][0]["sessionSlots"][0],
+        legato
     );
     view.session.undo(view.session.stamp()).unwrap();
     assert_eq!(

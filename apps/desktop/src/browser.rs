@@ -16,7 +16,7 @@ pub(crate) mod kit_samples;
 mod library;
 mod modular;
 pub(crate) mod mosaic;
-mod mosaic_packs;
+pub(crate) mod mosaic_packs;
 mod navigation;
 mod presets;
 mod projects;
@@ -38,7 +38,9 @@ mod user_dirs;
 pub(crate) use audition::DEFAULT_RHYTHM_KIT;
 pub(crate) use modular::Insert as ModularInsert;
 pub(crate) use projects::{ProjectAction, ProjectTarget};
-pub(crate) use track::{Controls as TrackInspectorControls, record_input_menu};
+pub(crate) use track::{
+    Controls as TrackInspectorControls, record_input_menu, record_input_picker,
+};
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1375,8 +1377,7 @@ impl BrowserState {
                                 _ => DeviceKind::Midi,
                             };
                             if stage == DeviceKind::Instrument {
-                                let folder = self.sample_pack_folder().cloned();
-                                self.devices.packs.update(ui.ctx(), folder.as_deref());
+                                self.update_packs(ui.ctx());
                             }
                             let (changed, edits, saved) = self.devices.show(
                                 ui,
@@ -2040,7 +2041,7 @@ impl BrowserState {
                         }
                         let sense = if !row.selectable() {
                             Sense::hover()
-                        } else if row.file.is_some() {
+                        } else if row.file.is_some() || self.maps_folder(row.path) {
                             Sense::click_and_drag() - Sense::focusable_noninteractive()
                         } else {
                             Sense::click() - Sense::focusable_noninteractive()
@@ -2160,6 +2161,22 @@ impl BrowserState {
                                     Some(folders::Action::AddShown(row.path.to_owned()));
                                 ui.close();
                             }
+                            if row.file.is_none()
+                                && self.maps_folder(row.path)
+                                && ui
+                                    .button("Create multisample…")
+                                    .on_hover_text("Map the samples of this folder by their names")
+                                    .clicked()
+                            {
+                                crate::multisample::Request {
+                                    stamp: session.stamp(),
+                                    inputs: vec![row.path.to_owned()],
+                                    card: None,
+                                    from_library: true,
+                                }
+                                .queue(ui.ctx());
+                                ui.close();
+                            }
                             if self.preferences.roots.iter().any(|root| root == row.path)
                                 && let Some(action) = self.folder_buttons(ui, row.path)
                             {
@@ -2224,6 +2241,9 @@ impl BrowserState {
                                 file_path.unwrap_or(&entry.path).display()
                             ));
                         } else {
+                            if self.maps_folder(row.path) {
+                                response.dnd_set_drag_payload(mosaic::Folder(row.path.to_owned()));
+                            }
                             if self.files.mode == Mode::Tree && response.double_clicked() {
                                 toggle = Some(row.path.to_owned());
                             }
@@ -2322,7 +2342,9 @@ impl BrowserState {
         }
         if let Some(path) = insert {
             if mosaic::supported(&path) {
-                mosaic::Instrument::new(&path, session.stamp()).queue(ui.ctx());
+                let alt = ui.input(|input| input.modifiers.alt);
+                let target = device_drop::Target::activation(session, selected_track, alt);
+                mosaic::Instrument::new(&path, session.stamp()).place(ui.ctx(), target);
             } else if is_midi(&path) {
                 self.midi_open = Some(path);
             } else {
@@ -3203,6 +3225,39 @@ impl BrowserState {
 
     pub(crate) fn take_factory_kit_track(&mut self) -> Option<TrackId> {
         self.factory_kits.take_revealed_track()
+    }
+
+    /// Names of the files indexed in the user's folders and packs, without the synthesized kits.
+    #[cfg(test)]
+    pub fn library_names(&self) -> Vec<String> {
+        self.library
+            .iter()
+            .map(|entry| {
+                entry
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    /// Block until the requested factory kit is prepared. The next pump loads it.
+    #[cfg(test)]
+    pub(crate) fn wait_for_kit(&mut self) {
+        self.factory_kits.wait_for_worker();
+    }
+
+    /// Add every requested file, however long its worker takes.
+    #[cfg(test)]
+    fn finish_import(&mut self, ctx: &Context, session: &mut ProjectSession, track: TrackId) {
+        while !self.pump(ctx, session, Some(track), 0.).unwrap() {
+            let running = &self.pending.as_ref().expect("a running audio import").job;
+            while !running.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     pub(crate) fn pump(
@@ -5028,6 +5083,7 @@ mod tests {
     }
 
     include!("browser/mosaic_tests.rs");
+    include!("browser/multisample_tests.rs");
 
     #[test]
     fn factory_sound_drag_publishes_one_pad_as_audio_and_sampler_input() {
@@ -5450,11 +5506,7 @@ mod tests {
             session.stamp(),
             AudioImportTarget::Arrangement { track, beat: 0. },
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
-            assert!(Instant::now() < deadline, "sample import timed out");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        browser.finish_import(&ctx, &mut session, track);
         let project = root.join("Song.nota");
         ndms_storage::save_as(session.document(), &project).unwrap();
         let reopened = ProjectDocument::open(&project).unwrap();
@@ -5522,10 +5574,7 @@ mod tests {
                     beat: 4. + i as f64 * 4.,
                 },
             );
-            while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
-                assert!(Instant::now() < deadline, "sample import timed out");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            browser.finish_import(&ctx, &mut session, track);
         }
         let mut app = crate::Desktop::empty(None, Vec::new());
         app.browser.configure(Some(state));
@@ -5648,11 +5697,7 @@ mod tests {
                 before,
                 AudioImportTarget::Arrangement { track, beat: 0. },
             );
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
-                assert!(Instant::now() < deadline, "sample import timed out");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            browser.finish_import(&ctx, &mut session, track);
             assert_eq!(session.stamp().revision, before.revision + 1);
             let path = temp.path().join(format!("song-{case}.nota"));
             ndms_storage::save_as(session.document(), &path).unwrap();
@@ -5962,6 +6007,66 @@ mod tests {
         assert_eq!(session.document().manifest(), &imported);
     }
 
+    /// The wheel steps the demo input of an effect preset. BrowserView.PresetPreview.cs.
+    #[test]
+    fn f2154_wheel_over_the_demo_input_steps_through_the_demos() {
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let mut desktop = crate::Desktop::empty(None, Vec::new());
+        desktop.workspace = Some(crate::Workspace::new(ProjectDocument::new(), &ctx, false));
+        desktop.browser_visible = true;
+        desktop.show_mixer = false;
+        desktop.show_inspector = false;
+        let effect: Vec<_> = ndms_effects::builtin_parameters(4)
+            .unwrap()
+            .iter()
+            .map(|parameter| parameter.default)
+            .collect();
+        desktop.browser.preferences.presets = serde_json::from_value(serde_json::json!([
+            {"name": "Preview utility", "family": "Audio", "kind": 4, "params": effect},
+        ]))
+        .unwrap();
+        assert!(desktop.browser.reveal_manual_tab("ui:browser.tab.presets"));
+        let _ = desktop_frame(&ctx, &mut desktop, vec![]);
+        click_label(&ctx, &mut desktop, "Preview utility");
+        let choices: Vec<_> = audition::Demo::CHOICES
+            .into_iter()
+            .filter(|choice| *choice != audition::Demo::Sample)
+            .collect();
+        let start = desktop.browser.preferences.preset_preview.demo;
+        let first = choices.iter().position(|choice| *choice == start).unwrap();
+        for (notches, step) in [(-1.0, 1), (-1.0, 2), (1.0, 1)] {
+            // Wait until the row with the demo input is drawn.
+            let at = (0..200).find_map(|_| {
+                let frame = desktop_frame(&ctx, &mut desktop, vec![]);
+                let at = frame.shapes.iter().find_map(|paint| match &paint.shape {
+                    egui::Shape::Text(text) if text.galley.text().starts_with("Demo input · ") => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                });
+                if at.is_none() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                at
+            });
+            let at = at.expect("demo input");
+            desktop_frame(&ctx, &mut desktop, vec![egui::Event::PointerMoved(at)]);
+            desktop_frame(
+                &ctx,
+                &mut desktop,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, notches),
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let demo = desktop.browser.preferences.preset_preview.demo;
+            assert_eq!(demo, choices[(first + step) % choices.len()]);
+        }
+        assert!(!desktop.workspace.as_ref().unwrap().session.can_undo());
+    }
+
     #[test]
     fn preset_audition_leaves_the_open_song_and_its_undo_and_redo_unchanged() {
         let ctx = Context::default();
@@ -6042,27 +6147,22 @@ mod tests {
             click_label(&ctx, &mut desktop, "Audition preset");
             let session = &mut desktop.workspace.as_mut().unwrap().session;
             let mut block = None;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while block.is_none() {
-                let changed = desktop
-                    .browser
-                    .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
-                        block = audition.render_prepared()?;
-                        Ok(block.is_none())
-                    })
-                    .unwrap();
-                assert!(!changed);
-                assert_eq!(session.stamp(), stamp);
-                assert_eq!(*session.document().manifest(), expected);
-                assert!(!session.is_dirty());
-                assert!(session.can_undo() && session.can_redo());
-                assert!(
-                    Instant::now() < deadline,
-                    "preset \"{label}\" did not reach the synthetic endpoint"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let pcm = block.unwrap();
+            let changed = desktop
+                .browser
+                .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
+                    audition.wait_until_prepared();
+                    block = audition.render_prepared()?;
+                    Ok(block.is_none())
+                })
+                .unwrap();
+            assert!(!changed);
+            assert_eq!(session.stamp(), stamp);
+            assert_eq!(*session.document().manifest(), expected);
+            assert!(!session.is_dirty());
+            assert!(session.can_undo() && session.can_redo());
+            let pcm = block.unwrap_or_else(|| {
+                panic!("preset \"{label}\" did not reach the synthetic endpoint")
+            });
             assert!(pcm.frames.iter().flatten().all(|sample| sample.is_finite()));
             assert!(
                 pcm.frames

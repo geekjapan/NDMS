@@ -105,7 +105,20 @@ fn edit_clip(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionE
             trim_midi(edit.clip_mut(pos)?, *start_beat, None)?;
         }
         MakeMidiLoopOccurrenceUnique { clip, at_beat } => {
-            make_midi_occurrence_unique(edit, *clip, *at_beat)?;
+            make_occurrence_unique(edit, *clip, ClipKind::Midi, *at_beat)?;
+        }
+        MakeAudioLoopOccurrenceUnique { clip, at_beat } => {
+            make_occurrence_unique(edit, *clip, ClipKind::Audio, *at_beat)?;
+        }
+        SetClipName { clip, name } => {
+            let pos = edit.clip_position(*clip)?;
+            if pos.session {
+                return Err(SessionError::InvalidEdit("expected an arrangement clip"));
+            }
+            let clip = edit.clip_mut(pos)?;
+            if clip["name"].as_str().unwrap_or("") != name {
+                object(clip, "clip")?.insert("name".into(), json!(name));
+            }
         }
         SetAudioClipTrim {
             clip,
@@ -578,13 +591,14 @@ fn set_loop(
     settings: Option<ClipLoop>,
 ) -> Result<(), SessionError> {
     if let Some(settings) = settings {
-        ensure_simple(clip, &["loopTiming"])?;
+        // setArrangementClipLoop (ClipPersistenceOps.cpp:447): any finite offset, and the
+        // timing kept from a cut or a recording stays with the clip.
         validate_span(settings.begin, settings.end - settings.begin)?;
         validate_number(
             settings.offset,
-            0.,
+            f64::MIN,
             f64::MAX,
-            "clip loop offset must be finite and nonnegative",
+            "clip loop offset must be finite",
         )?;
         if let Some(duration) = settings.duration {
             validate_span(0., duration)?;
@@ -607,7 +621,6 @@ fn set_loop(
             object(region, "clip loop")?.remove("duration");
         }
     } else {
-        ensure_simple(clip, &["loopTiming"])?;
         if let Some(region) = clip.get("loop").filter(|region| !region.is_null()) {
             let region = region
                 .as_object()
@@ -622,7 +635,9 @@ fn set_loop(
             }
         }
         if !clip["loop"].is_null() {
-            object(clip, "clip")?.remove("loop");
+            let clip = object(clip, "clip")?;
+            clip.remove("loop");
+            clip.remove("loopTiming");
         }
     }
     Ok(())
@@ -1364,20 +1379,27 @@ fn take_start(edit: &Candidate<'_>, take: &Value) -> Result<Value, SessionError>
     Ok(json!(start))
 }
 
-fn make_midi_occurrence_unique(
+fn make_occurrence_unique(
     edit: &mut Candidate<'_>,
     id: ClipId,
+    kind: ClipKind,
     at: f64,
 ) -> Result<(), SessionError> {
-    let pos = position(edit, id, ClipKind::Midi)?;
+    let pos = position(edit, id, kind)?;
+    if pos.session {
+        return Err(SessionError::InvalidEdit("expected an arrangement clip"));
+    }
     let clip = edit.clip(pos);
-    let start = beat(clip, "startBeat", 0.)?;
-    let duration = beat(clip, "lengthBeats", 0.)?;
-    validate_span(start, duration)?;
     let region = &clip["loop"];
     if region.is_null() {
-        return Err(SessionError::InvalidEdit("MIDI clip has no loop"));
+        return Err(SessionError::InvalidEdit("clip has no loop"));
     }
+    let start = beat(clip, "startBeat", 0.)?;
+    let duration = match kind {
+        ClipKind::Midi => beat(clip, "lengthBeats", 0.)?,
+        ClipKind::Audio => beat(region, "duration", 0.)?,
+    };
+    validate_span(start, duration)?;
     let source_start = beat(region, "begin", 0.)?;
     let period = beat(region, "end", 0.)? - source_start;
     validate_span(source_start, period)?;
@@ -1388,25 +1410,27 @@ fn make_midi_occurrence_unique(
     let source = source_id(clip)?;
     if !before && !after && source.is_none() {
         return Err(SessionError::InvalidEdit(
-            "this MIDI loop occurrence is already independent",
+            "this loop occurrence is already independent",
         ));
     }
 
     let link = source.or_else(|| (before && after).then(|| edit.new_clip_source()));
-    let points = envelope_points(&clip["volumeEnvelope"])?;
+    let points = match kind {
+        ClipKind::Midi => envelope_points(&clip["volumeEnvelope"])?,
+        // An audio piece shapes from the start of the loop it was cut from.
+        ClipKind::Audio => Vec::new(),
+    };
+    let piece = |begin: f64, end: f64, offset: f64, link: Option<u64>| match kind {
+        ClipKind::Midi => midi_loop_piece(clip, &points, start, begin, end, offset, link),
+        ClipKind::Audio => audio_loop_piece(clip, start, begin, end, offset, link),
+    };
     let mut pieces = Vec::with_capacity(3);
     if before {
-        pieces.push(midi_loop_piece(
-            clip, &points, start, 0., begin, offset, link,
-        )?);
+        pieces.push(piece(0., begin, offset, link)?);
     }
-    pieces.push(midi_loop_piece(
-        clip, &points, start, begin, end, phase, None,
-    )?);
+    pieces.push(piece(begin, end, phase, None)?);
     if after {
-        pieces.push(midi_loop_piece(
-            clip, &points, start, end, duration, 0., link,
-        )?);
+        pieces.push(piece(end, duration, 0., link)?);
     }
     // Retain the original identity on the first piece. Every inserted placement and note
     // receives a fresh identity, even if its data remains linked to the original source.
@@ -1414,13 +1438,65 @@ fn make_midi_occurrence_unique(
         .iter()
         .map(ClipIdentity::from_clip)
         .collect::<Vec<_>>();
-    let clips = list(
-        &mut edit.manifest["tracks"][pos.track],
-        ClipKind::Midi.field(),
-    )?;
+    let clips = list(&mut edit.manifest["tracks"][pos.track], kind.field())?;
     clips.splice(pos.index..=pos.index, pieces);
-    let ids = edit.ids.0[pos.track].clips_mut(ClipKind::Midi);
+    let ids = edit.ids.0[pos.track].clips_mut(kind);
     ids.splice(pos.index + 1..pos.index + 1, new_ids);
+    Ok(())
+}
+
+fn audio_loop_piece(
+    original: &Value,
+    original_start: f64,
+    begin: f64,
+    end: f64,
+    offset: f64,
+    link: Option<u64>,
+) -> Result<Value, SessionError> {
+    let mut clip = original.clone();
+    let start = original_start + begin;
+    let length = (original_start + end) - start;
+    validate_span(start, length)?;
+    slice_audio_loop(&mut clip, begin, length)?;
+    set_number(&mut clip, "startBeat", start, 0.)?;
+    set_number(&mut clip["loop"], "offset", offset, 0.)?;
+    let data = object(&mut clip, "audio clip")?;
+    match link {
+        Some(link) => {
+            data.insert("clipSourceId".into(), json!(link));
+        }
+        None => {
+            data.remove("clipSourceId");
+        }
+    }
+    Ok(clip)
+}
+
+/// Keeps `length` beats of the repeats from `begin` on, in beats of the clip, and the fades of
+/// the whole loop (audioSlice, ClipHelpers.h:360).
+pub(crate) fn slice_audio_loop(
+    clip: &mut Value,
+    begin: f64,
+    length: f64,
+) -> Result<(), SessionError> {
+    let edges = clip["joinedEdges"].as_u64().unwrap_or(0);
+    if edges > 3 {
+        return Err(SessionError::MalformedField("joinedEdges"));
+    }
+    let whole = beat(&clip["loop"], "duration", 0.)?;
+    let offset = beat(&clip["loop"], "offset", 0.)?;
+    set_number(&mut clip["loop"], "offset", offset + begin, 0.)?;
+    set_number(&mut clip["loop"], "duration", length, 0.)?;
+    if clip["loopTiming"].is_null() {
+        clip["loopTiming"] = json!({"duration": whole, "fades": (!edges & 3)});
+    }
+    let original = beat(&clip["loopTiming"], "offset", 0.)?;
+    set_number(&mut clip["loopTiming"], "offset", original + begin, 0.)?;
+    // Kept timing says when the clip starts, so a piece that starts later cannot keep it
+    // (retainedGeometryChanged, Track.h:142).
+    if begin > 0. {
+        object(clip, "audio clip")?.remove("retainedTiming");
+    }
     Ok(())
 }
 
@@ -1430,7 +1506,7 @@ fn occurrence(
     period: f64,
     offset: f64,
 ) -> Result<(f64, f64, f64), SessionError> {
-    let invalid = SessionError::InvalidEdit("beat does not select a MIDI loop occurrence");
+    let invalid = SessionError::InvalidEdit("beat does not select a loop occurrence");
     if !(0.0..duration).contains(&beat) {
         return Err(invalid);
     }

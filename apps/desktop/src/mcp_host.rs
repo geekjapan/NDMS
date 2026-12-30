@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -142,13 +143,13 @@ impl Grants {
         if server.has_toolset("scripting") {
             ui.checkbox(
                 &mut self.script_drafts,
-                "Accept MCP JavaScript, tool patch and DSP drafts",
+                loc("Accept MCP JavaScript, tool patch and DSP drafts"),
             );
             ui.checkbox(
                 &mut self.script_catalogs,
-                "Let approved local scripts read shared catalogs for this project",
+                loc("Let approved local scripts read shared catalogs for this project"),
             );
-            ui.small("Only shared presets, plug-ins, downloads, fonts and model status. No installation or state access.");
+            ui.small(loc("Only shared presets, plug-ins, downloads, fonts and model status. No installation or state access."));
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if server.has_toolset("controllers") {
@@ -164,18 +165,18 @@ impl Grants {
         {
             ui.checkbox(
                 &mut self.device_actions,
-                "Allow built-in device commands for this project",
+                loc("Allow built-in device commands for this project"),
             );
         }
         if server.has_toolset("arrangement") {
             ui.checkbox(
                 &mut self.reenable_automation,
-                "Allow resuming overridden automation",
+                loc("Allow resuming overridden automation"),
             );
             if crate::devices_editor::DeviceEditor::MCP_PLUGINS_AVAILABLE {
                 ui.checkbox(
                     &mut self.hosted_automation,
-                    "Share and edit automation for approved running plug-in effects",
+                    loc("Share and edit automation for approved running plug-in effects"),
                 );
                 if server.has_toolset("scripting") {
                     ui.add_enabled(
@@ -189,20 +190,20 @@ impl Grants {
             }
         }
         if server.has_toolset("session") {
-            ui.checkbox(&mut self.session, "Share Session playback positions");
+            ui.checkbox(&mut self.session, loc("Share Session playback positions"));
             ui.checkbox(
                 &mut self.launch,
-                "Allow Session playback commands, including starting the clock",
+                loc("Allow Session playback commands, including starting the clock"),
             );
         }
         if server.has_toolset("core") || server.has_toolset("session") {
             ui.checkbox(
                 &mut self.allow_recorder,
-                "Review recording and scene capture requests",
+                loc("Review recording and scene capture requests"),
             )
-            .on_hover_text(
+            .on_hover_text(loc(
                 "With playback commands allowed, this includes a stop that ends the current take.",
-            );
+            ));
         }
         if server.has_toolset("plugins")
             && crate::devices_editor::DeviceEditor::MCP_PLUGINS_AVAILABLE
@@ -218,7 +219,7 @@ impl Grants {
                         "Let approved local scripts insert and replace bypassed plug-ins for this project",
                     ),
                 )
-                .on_disabled_hover_text("Share the approved plug-in catalog and enable catalog reads for local scripts.");
+                .on_disabled_hover_text(loc("Share the approved plug-in catalog and enable catalog reads for local scripts."));
             }
         }
         if server.has_toolset("library") {
@@ -239,15 +240,17 @@ impl Grants {
         if server.has_toolset("settings") {
             ui.checkbox(
                 &mut self.diagnostics,
-                "Share output rate, dropouts, DSP load, and MIDI effect and instrument activity",
+                loc("Share output rate, dropouts, DSP load, and MIDI effect and instrument activity"),
             );
-            ui.small("Approved local scripts can also read output rate, dropouts and DSP load.");
+            ui.small(loc(
+                "Approved local scripts can also read output rate, dropouts and DSP load.",
+            ));
             self.appearance.controls(ui, server);
             self.preview.controls(ui, server);
         }
         if server.has_toolset("export") {
-            ui.checkbox(&mut self.allow_export, "Review export requests");
-            ui.small("Choose each destination. The picker starts in the last approved export folder for this project.");
+            ui.checkbox(&mut self.allow_export, loc("Review export requests"));
+            ui.small(loc("Choose each destination. The picker starts in the last approved export folder for this project."));
         }
     }
 
@@ -693,10 +696,11 @@ impl Desktop {
                 let action = *action;
                 if recorder::allows_playback(&self.recording, &workspace.session, action) {
                     if self.playback.submit_session(&workspace.session, request)
-                        && !self.recording.busy()
-                        && self.recording.holds_transport()
+                        && (self.recording.only_writing_slot_takes()
+                            || !self.recording.busy() && self.recording.holds_transport())
                     {
-                        // A take may already be saved but still waiting to launch.
+                        // The take has ended. It is being written, or is saved but still
+                        // waiting to launch.
                         self.stop_session_landing(action);
                     }
                 } else if self.mcp.host.allow_recorder
@@ -970,7 +974,7 @@ impl Desktop {
         let draft = export_draft(spec, self.playback.active_render_sample_rate());
         let modal = egui::Modal::new("mcp-export-approval".into()).show(ctx, |ui| {
             ui.set_width(390.0);
-            ui.heading("Review local MCP export");
+            ui.heading(loc("Review local MCP export"));
             ui.label(format!("Project · {}", workspace.title()));
             if draft.mode == ExportMode::Mix {
                 ui.label(format!(
@@ -997,15 +1001,17 @@ impl Desktop {
                     draft.stems_folder
                 ));
             }
-            ui.small(
+            ui.small(loc(
                 "The client only receives a receipt or a file count. It cannot choose a path.",
-            );
+            ));
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Decline").clicked() {
+                if ui.button(loc("Decline")).clicked() {
                     return Some(false);
                 }
-                ui.button("Choose destination…").clicked().then_some(true)
+                ui.button(loc("Choose destination…"))
+                    .clicked()
+                    .then_some(true)
             })
             .inner
         });

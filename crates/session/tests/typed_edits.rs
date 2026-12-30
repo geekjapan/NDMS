@@ -948,7 +948,7 @@ fn joint_midi_trim_preserves_authored_data_and_updates_loop_duration() {
         track,
         index,
         start_beat,
-        length_beats: Some(length),
+        length_beats: length,
     };
 
     assert!(session.apply(original_stamp, &[trim(0, 4.5, 1.)]).is_err());
@@ -1016,7 +1016,7 @@ fn joint_audio_trim_uses_project_tempo_and_pitch_and_preserves_loop_timing() {
         track,
         index,
         start_beat,
-        length_beats: Some(length),
+        length_beats: length,
     };
     let initial = session.stamp();
     assert!(session.apply(initial, &[trim(0, 0., 1.)]).is_err());

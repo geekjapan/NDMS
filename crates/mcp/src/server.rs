@@ -1518,6 +1518,19 @@ impl McpServer {
                 break;
             };
             if !pending.claimed.swap(true, Ordering::AcqRel) && !pending.reply.is_closed() {
+                // Nota runs tools on its UI thread, so an edit that the owner makes before a
+                // call's turn never refuses the call. A call that names no revision acts on the
+                // project as it is now, and its review shows this revision. It stays bound to
+                // the project that was open when it arrived.
+                let now = session.stamp();
+                if let Some(seen) = &mut pending.observed
+                    && seen.generation == now.generation
+                {
+                    *seen = now;
+                }
+                pending
+                    .progress
+                    .accept(pending.call.expected.or(pending.observed));
                 if matches!(
                     recording,
                     Recording::Session | Recording::Loop { open: true }
@@ -2140,7 +2153,6 @@ async fn queue_call(
         let host = &catalogs.host;
         ("stop", host.version, host.enabled("stop"))
     });
-    let expected = call.expected.or(observed);
     let (reply, mut response) = oneshot::channel();
     let claimed = Arc::new(AtomicBool::new(false));
     let progress = Arc::<Progress>::default();
@@ -2167,7 +2179,6 @@ async fn queue_call(
             let host = HostWait {
                 tool,
                 version,
-                observed: expected,
                 approval,
                 progress,
             };
@@ -2185,7 +2196,6 @@ async fn queue_call(
 struct HostWait {
     tool: &'static str,
     version: u64,
-    observed: Option<Stamp>,
     approval: bool,
     progress: Arc<Progress>,
 }
@@ -2197,7 +2207,6 @@ async fn wait_for_host(
     HostWait {
         tool,
         version,
-        observed,
         mut approval,
         progress,
     }: HostWait,
@@ -2223,7 +2232,7 @@ async fn wait_for_host(
             _ = check.tick() => {
                 let current = *state.stamp.lock().expect("MCP stamp lock");
                 let catalogs = state.catalogs.lock().expect("MCP catalog lock");
-                if catalogs.host.version != version || !catalogs.host.enabled(tool) || !progress.applies(observed, current) {
+                if catalogs.host.version != version || !catalogs.host.enabled(tool) || !progress.current(current) {
                     if let Ok(value) = response.try_recv() {
                         return value;
                     }
