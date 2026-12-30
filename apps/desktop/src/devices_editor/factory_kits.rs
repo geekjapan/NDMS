@@ -259,13 +259,22 @@ impl Jobs {
 }
 
 #[cfg(test)]
+impl Jobs {
+    /// Block until the kit's worker has finished. The next pump commits it.
+    pub(crate) fn wait_for_worker(&mut self) {
+        if let Some(job) = &mut self.pending {
+            crate::record::stepped::wait_for_result(&mut job.result);
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn pump_until_changed(jobs: &mut Jobs, ctx: &Context, session: &mut ProjectSession) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !jobs.pump(ctx, session).unwrap() {
+    if !jobs.pump(ctx, session).unwrap() {
+        jobs.wait_for_worker();
         assert!(
-            std::time::Instant::now() < deadline,
+            jobs.pump(ctx, session).unwrap(),
             "factory kit did not commit"
         );
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }

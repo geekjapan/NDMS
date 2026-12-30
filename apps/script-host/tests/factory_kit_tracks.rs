@@ -10,6 +10,10 @@
     )
 ))]
 
+mod common;
+mod refused;
+
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -144,11 +148,11 @@ fn invalid_arguments_read_access_and_kit_budget_reject_the_entire_batch() {
         (read, json!({})),
         (too_many, json!({})),
     ] {
-        let staged = host.prepare(&session, source, arguments).unwrap();
-        assert!(matches!(
-            host.execute(staged, &cancel),
-            Err(ScriptError::Rejected(_))
-        ));
+        refused(source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host.prepare(&session, source, arguments.clone()).unwrap();
+            host.execute(run, &cancel)
+        });
     }
     assert_eq!(session.stamp(), stamp);
     assert!(session.track_id(0).is_none());
@@ -255,11 +259,14 @@ fn published_tools_and_listeners_do_not_offer_factory_kit_changes() {
     assert_eq!(result.result, Value::Bool(true));
 
     let mut listener = host.start_listeners(&session, &review, &inspected).unwrap();
-    let event = listener
-        .prepare_event(&host, &session, "beat", json!({"beat":1}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(event, listener.cancellation()).unwrap();
+    let staged = common::in_time(|| {
+        let event = listener
+            .prepare_event(&host, &session, "beat", json!({"beat":1}))
+            .unwrap()
+            .unwrap();
+        host.execute(event, listener.cancellation())
+    })
+    .unwrap();
     let observed = listener.apply_event(&host, &mut session, staged).unwrap();
     assert_eq!(observed.log, ["true"]);
     assert_eq!(session.stamp(), stamp);
@@ -497,11 +504,6 @@ fn rejects_invalid_replacements_and_loss_of_rack_links_atomically() {
     let linked = json!({"trackId": drum, "kitId": "volta"});
     for (source, args) in [
         (bad, linked.clone()),
-        (bad, json!({"trackId": audio, "kitId": "volta"})),
-        (bad, json!({"trackId": 65535, "kitId": "volta"})),
-        (bad, json!({"trackId": 65535, "kitId": "unknown"})),
-        (bad, json!({"trackId": audio, "kitId": "unknown"})),
-        (bad, json!({"trackId": rhythm, "kitId": 42})),
         (read, json!({"trackId": rhythm})),
         (invalid_index, json!({"trackId": rhythm})),
     ] {
@@ -523,6 +525,19 @@ fn rejects_invalid_replacements_and_loss_of_rack_links_atomically() {
         } else {
             assert!(matches!(err, ScriptError::Rejected(_)), "{err}");
         }
+    }
+    for (track, kit) in [
+        (json!(audio), json!("volta")),
+        (json!(65535), json!("volta")),
+        (json!(65535), json!("unknown")),
+        (json!(audio), json!("unknown")),
+        (json!(rhythm), json!(42)),
+    ] {
+        refused(bad, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let args = json!({"trackId": track, "kitId": kit});
+            host.execute(host.prepare(&session, source, args).unwrap(), &cancel)
+        });
     }
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &before);

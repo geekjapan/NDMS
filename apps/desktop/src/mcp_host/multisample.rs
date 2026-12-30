@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::sync::mpsc;
 
 use eframe::egui::{self, Context};
@@ -137,8 +138,12 @@ impl Reviews {
         };
         let response = egui::Modal::new("mcp-multisample-approval".into()).show(ctx, |ui| {
             ui.set_width(420.);
-            ui.heading("Share a multisample mapping with the local MCP client?");
-            ui.label("The report includes the file names shown below and the estimated notes.");
+            ui.heading(loc(
+                "Share a multisample mapping with the local MCP client?",
+            ));
+            ui.label(loc(
+                "The report includes the file names shown below and the estimated notes.",
+            ));
             if !spec.dry_run {
                 if let Some(track) = spec.track {
                     let name = session
@@ -149,12 +154,14 @@ impl Reviews {
                         .unwrap_or("Unknown track");
                     ui.label(format!("Replace the Mosaic program on {name}."));
                 } else {
-                    ui.label("Add a Mosaic track to the current project.");
+                    ui.label(loc("Add a Mosaic track to the current project."));
                 }
             }
             #[cfg(unix)]
             if let Some(destination) = &destination {
-                ui.label("Save presets and copies of their samples in new library folders.");
+                ui.label(loc(
+                    "Save presets and copies of their samples in new library folders.",
+                ));
                 ui.label(format!(
                     "Samples · {}",
                     destination.samples_path().display()
@@ -163,7 +170,9 @@ impl Reviews {
                     "Mosaic Packs · {}",
                     destination.presets_path().display()
                 ));
-                ui.small("Project undo restores the track and keeps the saved library files.");
+                ui.small(loc(
+                    "Project undo restores the track and keeps the saved library files.",
+                ));
             }
             egui::ScrollArea::vertical()
                 .max_height(200.0)
@@ -180,7 +189,7 @@ impl Reviews {
                 };
                 if ui.button(approval).clicked() {
                     Some(true)
-                } else if ui.button("Decline").clicked() {
+                } else if ui.button(loc("Decline")).clicked() {
                     Some(false)
                 } else {
                     None

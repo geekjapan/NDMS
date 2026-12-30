@@ -475,6 +475,19 @@ track_inspector.midi_from	MIDI from
 track_inspector.name	Track name
 welcome.later	Later
 welcome.no_recent_projects	No recent projects
+welcome.opening	Opening…
 welcome.open_project	Open project…
 welcome.recent_projects	Recent projects
+welcome.show_on_startup	Show on startup
 welcome.whats_new	What's New
+browser.collapse_browser	Collapse browser
+browser.expand_browser	Expand browser
+keys.ui.assign_esc	Assign Esc
+midi_input.all_channels	All channels
+midi_input.all_inputs	All inputs
+midi_input.menu	MIDI input
+midi_input.mpe_warning	MPE controller? Pick All channels
+midi_input.ports.menu	Ports and channels…
+record_input_pick.audio_io_setup	Audio I/O setup…
+record_input_pick.mono_inputs	Mono inputs
+record_input_pick.stereo_pairs	Stereo pairs

@@ -15,15 +15,10 @@ pub(super) struct Catalog {
     pub(super) used: Option<BTreeSet<[u8; 16]>>,
     calls: usize,
     transferred: usize,
-    budget: Option<Rc<ExecutionBudget>>,
 }
 
 impl Catalog {
-    pub(super) fn from_request(
-        tools: Vec<UserTool>,
-        mode: &RunMode,
-        budget: Rc<ExecutionBudget>,
-    ) -> Result<Self, Failure> {
+    pub(super) fn from_request(tools: Vec<UserTool>, mode: &RunMode) -> Result<Self, Failure> {
         if tools.len() > MAX_USER_TOOLS || (!tools.is_empty() && !mode.allows_user_tools()) {
             return Err("invalid user tool catalogue".into());
         }
@@ -42,7 +37,6 @@ impl Catalog {
         Ok(Self {
             used: (!entries.is_empty()).then(BTreeSet::new),
             tools: Rc::new(entries),
-            budget: Some(budget),
             ..Self::default()
         })
     }
@@ -53,6 +47,10 @@ impl Catalog {
         } else if let Some(used) = &mut self.used {
             used.insert(tool.id);
         }
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        !self.active.is_empty()
     }
 
     pub(super) fn invoked(&self) -> bool {
@@ -76,11 +74,11 @@ pub(super) fn invoke<'js>(
     value: Value<'js>,
     check_number: Function<'js>,
 ) -> rquickjs::Result<Value<'js>> {
-    let reject = |reason| state.borrow_mut().reject(&ctx, reason);
+    let deny = |reason| state.borrow_mut().deny(&ctx, reason);
     let catalog = state.borrow().user_tools.tools.clone();
     let tool = catalog
         .get(&name)
-        .ok_or_else(|| reject("user tool is unavailable"))?;
+        .ok_or_else(|| deny("user tool is unavailable"))?;
     {
         let mut state = state.borrow_mut();
         // A getter in the caller's realm can run while encoding a child's arguments.
@@ -88,23 +86,27 @@ pub(super) fn invoke<'js>(
             || (state.accepting_declarations && (!state.local_run || state.declaration.is_some()))
             || (tool.declaration.can == ToolAccess::Change && !state.allow_edits)
         {
-            return Err(state.reject(&ctx, "user tool exceeds the current run capability"));
+            return Err(state.deny(&ctx, "user tool exceeds the current run capability"));
         }
         if tool.root || state.user_tools.active.contains(&tool.id) {
-            return Err(state.reject(&ctx, "recursive user tool call"));
+            return Err(state.deny(&ctx, "recursive user tool call"));
         }
         if state.user_tools.calls >= MAX_CALLS || state.user_tools.active.len() >= MAX_DEPTH {
-            return Err(state.reject(&ctx, "user tool call or depth limit reached"));
+            return Err(state.deny(&ctx, "user tool call or depth limit reached"));
         }
         // Charge before JSON conversion, which can re-enter the bridge through a getter.
         state.user_tools.calls += 1;
         state.user_tools.active.push(tool.id);
         state.user_tools.record_use(tool);
     }
+    let kept = state.borrow().calls.len();
     let result = call(&ctx, state, tool, value, check_number);
-    state.borrow_mut().user_tools.active.pop();
-    if result.is_err() && state.borrow().rejected.is_none() {
-        state.borrow_mut().rejected = Some("user tool call failed");
+    let _paused = state.borrow().operation();
+    let mut state = state.borrow_mut();
+    state.user_tools.active.pop();
+    if result.is_err() && state.calls.len() > kept {
+        // A failed tool takes its own edits back. Its caller may catch the error.
+        super::undo_calls(&ctx, &mut state, kept)?;
     }
     result
 }
@@ -120,6 +122,7 @@ fn call<'js>(
         .json_stringify_replacer(value, check_number)?
         .ok_or_else(|| Exception::throw_type(ctx, "expected user tool arguments object"))?
         .to_string()?;
+    let paused = state.borrow().operation();
     if encoded.len() > MAX_ARGUMENTS {
         return Err(state
             .borrow_mut()
@@ -159,7 +162,9 @@ fn call<'js>(
             std::mem::take(&mut state.listeners),
         )
     };
+    drop(paused);
     let result = run_in_realm(state, tool, arguments);
+    let _paused = state.borrow().operation();
     {
         let mut state = state.borrow_mut();
         (
@@ -170,7 +175,7 @@ fn call<'js>(
             state.listeners,
         ) = parent;
     }
-    let result = result.map_err(|_| Exception::throw_type(ctx, "user tool failed"))?;
+    let result = result.map_err(|message| Exception::throw_type(ctx, &message))?;
     let encoded = serialize(&result)?;
     let mut state = state.borrow_mut();
     state
@@ -181,50 +186,67 @@ fn call<'js>(
     ctx.json_parse(encoded)
 }
 
+const FAILED: &str = "user tool failed";
+
 #[inline(never)]
 fn run_in_realm(
     state: &Rc<RefCell<Staging>>,
     tool: &UserTool,
     arguments: Vec<u8>,
-) -> rquickjs::Result<serde_json::Value> {
+) -> Result<serde_json::Value, String> {
     // Isolate caller globals and intrinsics while charging the same heap and execution budget.
-    let budget = state
-        .borrow()
-        .user_tools
-        .budget
-        .clone()
-        .ok_or(Error::Unknown)?;
+    let budget = state.borrow().budget.clone().ok_or(FAILED)?;
     // Account for the new interpreter's interval before its first interrupt check.
     if budget.charge_poll() {
-        return Err(Error::Unknown);
+        return Err(FAILED.into());
     }
-    let runtime = budget.runtime()?;
-    let context = Context::full(&runtime)?;
+    let started = budget.uncharged(|| {
+        let runtime = budget.runtime()?;
+        Context::full(&runtime).map(|context| (context, runtime))
+    });
+    let (context, runtime) = started.map_err(|error| error.to_string())?;
     let result = context.with(|child| {
-        let finish = install_bridge(&child, state, false, Some(tool.id))?;
-        let mut options = EvalOptions::default();
-        options.filename = Some("user-tool.js".into());
-        let _: Value = child.eval_with_options(strip_export(&tool.source).as_ref(), options)?;
-        {
-            let mut state = state.borrow_mut();
-            if state.declaration.as_ref() != Some(&tool.declaration) {
-                return Err(state.reject(&child, "user tool declaration changed since publication"));
-            }
-            state.accepting_declarations = false;
-            state.allow_edits = tool.declaration.can == ToolAccess::Change;
-        }
-        let value: Value =
-            finish.call((child.json_parse(arguments)?, Option::<Vec<usize>>::None))?;
-        result_json(&child, value).map(|result| {
-            if result.is_null() {
-                "ok".into()
-            } else {
-                result
-            }
+        let reader = budget.uncharged(|| super::syntax::error_reader(&child));
+        let reader = reader.map_err(|error| error.to_string())?;
+        let run = || run_tool(&child, state, tool, arguments);
+        run().map_err(|error| {
+            super::syntax::diagnostic(&child, &reader, error, 0, 512, FAILED)
+                .message()
+                .to_owned()
         })
     });
     if runtime.is_job_pending() {
-        return Err(Error::Unknown);
+        return Err(FAILED.into());
     }
+    budget.uncharged(|| drop((context, runtime)));
     result
+}
+
+fn run_tool<'js>(
+    child: &Ctx<'js>,
+    state: &Rc<RefCell<Staging>>,
+    tool: &UserTool,
+    arguments: Vec<u8>,
+) -> rquickjs::Result<serde_json::Value> {
+    let budget = state.borrow().budget.clone().ok_or(Error::Unknown)?;
+    let finish = budget.uncharged(|| install_bridge(child, state, false, Some(tool.id)))?;
+    let mut options = EvalOptions::default();
+    options.filename = Some("user-tool.js".into());
+    let _: Value = child.eval_with_options(strip_export(&tool.source).as_ref(), options)?;
+    {
+        let mut state = state.borrow_mut();
+        if state.declaration.as_ref() != Some(&tool.declaration) {
+            return Err(state.deny(child, "user tool declaration changed since publication"));
+        }
+        state.accepting_declarations = false;
+        state.allow_edits = tool.declaration.can == ToolAccess::Change;
+    }
+    let value: Value = finish.call((child.json_parse(arguments)?, Option::<Vec<usize>>::None))?;
+    result_json(child, value).map(|result| {
+        if result.is_null() {
+            "ok".into()
+        } else {
+            result
+        }
+    })
 }

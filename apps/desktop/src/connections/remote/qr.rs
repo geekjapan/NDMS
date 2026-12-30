@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::net::SocketAddr;
 
 use eframe::egui::{self, Color32, Mesh, Rect, Ui, Vec2};
@@ -25,7 +26,7 @@ pub(super) fn show(ui: &mut Ui, qr: &QrCode) {
     let unit = pixels / scale;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(width * unit), egui::Sense::hover());
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Image, true, "Scan to pair a phone")
+        egui::WidgetInfo::labeled(egui::WidgetType::Image, true, loc("Scan to pair a phone"))
     });
     let origin = (rect.min * scale).round() / scale;
     let mut mesh = Mesh::default();

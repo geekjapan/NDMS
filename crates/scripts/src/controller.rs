@@ -134,7 +134,7 @@ pub enum MidiControllerAction {
     },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ControlOffer {
     pub uid: String,

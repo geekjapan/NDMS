@@ -73,7 +73,8 @@ fn multitrack_preserves_ppq_channels_fifo_release_and_discrete_controls() {
                 pitch,
                 velocity,
             } => {
-                assert_eq!((event.channel, pitch), (1, 60));
+                // MidiFileReader.cs:103 drops the file's channel.
+                assert_eq!((event.channel, pitch), (0, 60));
                 notes.push((
                     event.frame_offset,
                     true,
@@ -86,7 +87,7 @@ fn multitrack_preserves_ppq_channels_fifo_release_and_discrete_controls() {
                 pitch,
                 velocity,
             } => {
-                assert_eq!((event.channel, pitch), (1, 60));
+                assert_eq!((event.channel, pitch), (0, 60));
                 notes.push((event.frame_offset, false, note_id, velocity));
             }
             _ => {}
@@ -101,7 +102,7 @@ fn multitrack_preserves_ppq_channels_fifo_release_and_discrete_controls() {
     let at = |frame, kind| {
         events.iter().any(|event| {
             event.track == 0
-                && event.channel == 1
+                && event.channel == 0
                 && event.frame_offset == frame
                 && event.kind == kind
         })
@@ -125,7 +126,7 @@ fn multitrack_preserves_ppq_channels_fifo_release_and_discrete_controls() {
     ));
     assert!(events.iter().any(|event| {
         event.track == 1
-            && event.channel == 9
+            && event.channel == 0
             && event.frame_offset == 144_000
             && matches!(event.kind, MidiEventKind::NoteOn { pitch: 36, .. })
     }));
@@ -142,9 +143,9 @@ fn format_zero_splits_channels_and_closes_a_held_note_at_track_end() {
     assert_eq!(tracks.len(), 2);
     assert_eq!(tracks[0]["name"], "Ch 2");
     assert_eq!(tracks[0]["midiClips"][0]["notes"][0]["length"], 0.5);
-    assert_eq!(tracks[0]["midiClips"][0]["notes"][0]["channel"], 2);
+    assert!(tracks[0]["midiClips"][0]["notes"][0]["channel"].is_null());
     assert_eq!(tracks[1]["name"], "Drums");
-    assert_eq!(tracks[1]["midiClips"][0]["notes"][0]["channel"], 10);
+    assert!(tracks[1]["midiClips"][0]["notes"][0]["channel"].is_null());
 }
 
 #[test]
@@ -175,29 +176,120 @@ fn merge_appends_atomically_at_the_requested_beat_and_keeps_transport() {
 
 #[test]
 fn rejects_invalid_files_before_creating_any_project() {
-    let valid = midi(0, 480, &[NOTES]);
-    let mut wrong_count = valid.clone();
-    wrong_count[11] = 2;
-    for file in [
-        vec![],
-        b"not a MIDI file".to_vec(),
-        valid[..valid.len() - 3].to_vec(),
-        wrong_count,
-        midi(0, 480, &[&[0, 0x90, 60, 80]]),
-        midi(0, 480, &[&[0, 0xff, 0x2f, 0, 0, 0xff, 0x2f, 0]]),
-        midi(0, 480, &[&[0, 0xff, 0x2f, 1, 0]]),
-        midi(0, 0, &[NOTES]),
-    ] {
+    for file in [vec![], b"not a MIDI file".to_vec(), b"MThd\0\0".to_vec()] {
         let (_dir, path) = write(&file);
-        assert!(matches!(
-            import_smf(&path),
-            Err(SmfError::Format(_) | SmfError::Parse(_))
-        ));
+        assert!(matches!(import_smf(&path), Err(SmfError::Format(_))));
     }
     let (_dir, path) = write(&midi(0, 0xe728, &[NOTES]));
     assert!(matches!(import_smf(&path), Err(SmfError::Unsupported(_))));
-    let (_dir, path) = write(&midi(0, 480, &[&[0, 0xff, 0x2f, 0]]));
-    assert!(matches!(import_smf(&path), Err(SmfError::Empty)));
+    for file in [
+        midi(0, 480, &[]),
+        midi(0, 480, &[&[0, 0xff, 0x2f, 0]]),
+        midi(0, 480, &[&[0, 0xff, 0x2f, 0, 0, 0xff, 0x2f, 0]]),
+        midi(0, 480, &[&[0, 0xff, 0x2f, 1, 0]]),
+        // A data byte before any status byte ends the track (MidiFileReader.cs:139).
+        midi(0, 480, &[&[0, 60, 80, 0, 0x90, 60, 80]]),
+    ] {
+        let (_dir, path) = write(&file);
+        assert!(matches!(import_smf(&path), Err(SmfError::Empty)));
+    }
+}
+
+/// Every case holds notes that MidiFileReader.cs:60 imports.
+#[test]
+fn damaged_files_keep_their_readable_notes() {
+    let parts = |file: &[u8]| {
+        let (_dir, path) = write(file);
+        ndms_smf::read_clip_parts(&path)
+            .unwrap()
+            .parts
+            .into_iter()
+            .map(|part| {
+                let notes = part.notes.iter();
+                notes
+                    .map(|note| {
+                        (
+                            note["pitch"].as_u64().unwrap(),
+                            note["start"].as_f64().unwrap(),
+                            note["length"].as_f64().unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    const END: [u8; 4] = [0, 0xff, 0x2f, 0];
+    const NOTE: [u8; 8] = [0, 0x90, 60, 80, 0x78, 0x80, 60, 0];
+    const BEAT: (u64, f64, f64) = (60, 0.0, 0.25);
+    let note = [&NOTE[..], &END].concat();
+    let valid = midi(1, 480, &[&note]);
+    let with_count = |count| {
+        let mut file = valid.clone();
+        file[11] = count;
+        file
+    };
+
+    let unterminated = midi(0, 480, &[&NOTE]);
+    assert_eq!(parts(&unterminated), [[BEAT]], "no end-of-track event");
+    let after_end = [&note[..], &[0, 0x90, 62, 80]].concat();
+    assert_eq!(
+        parts(&midi(1, 480, &[&after_end, &note])),
+        [[BEAT], [BEAT]],
+        "data after the end of a track"
+    );
+    assert_eq!(parts(&with_count(9)), [[BEAT]], "missing tracks");
+    let two = midi(1, 480, &[&note, &note]);
+    let mut one = two.clone();
+    one[11] = 1;
+    assert_eq!(parts(&one), [[BEAT]], "undeclared tracks");
+    let mut single = two;
+    single[9] = 0;
+    assert_eq!(parts(&single), [[BEAT], [BEAT]], "format 0 with two tracks");
+
+    // No resolution means 480 ticks per beat. An unreleased note lasts a sixteenth.
+    assert_eq!(parts(&midi(0, 0, &[&note])), [[BEAT]]);
+    assert_eq!(parts(&midi(0, 480, &[&NOTE[..4]])), [[BEAT]]);
+    let truncated = &valid[..valid.len() - 5];
+    assert_eq!(parts(truncated), [[BEAT]], "cut inside the note's release");
+
+    let mut chunks = midi(1, 480, &[&note]);
+    chunks[11] = 2;
+    chunks.splice(14..14, *b"XFIH\0\0\0\x03abc");
+    assert_eq!(parts(&chunks), [[BEAT]], "unknown chunks");
+    let controls = [
+        &[
+            0, 0xff, 0x51, 3, 0, 0, 0, 0, 0xff, 0x58, 1, 4, 0, 0xf0, 2, 1, 0xf7,
+        ][..],
+        &note,
+    ]
+    .concat();
+    assert_eq!(parts(&midi(1, 480, &[&controls])), [[BEAT]], "bad controls");
+}
+
+/// Older versions saved the file's channel in each note. Nota has no such field and plays
+/// those notes on channel 1, so the controls that belonged to them move with them.
+#[test]
+fn songs_saved_with_file_channels_play_on_the_track_channel() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type": 1, "midiClips": [{"lengthBeats": 4, "notes": [
+        {"pitch": 60, "start": 0, "length": 1, "channel": 2},
+        {"pitch": 62, "start": 0, "length": 1, "channel": 3, "mpe": {"bendRoute": [0, 1539]}},
+    ], "events": [
+        {"beat": 0, "channel": 2, "program": 21},
+        {"beat": 0, "channel": 3, "program": 22},
+    ]}]}]);
+    let document = doc.with_manifest(manifest).unwrap();
+    let map = TempoMap::from_manifest(document.manifest()).unwrap();
+    let timeline = MidiTimeline::prepare(&document, &map, 48_000).unwrap();
+    let mut heard = Vec::new();
+    timeline.arrangement_events(0, 1, |event| match event.kind {
+        MidiEventKind::NoteOn { pitch, .. } => heard.push((event.channel, pitch)),
+        MidiEventKind::ProgramChange { program } => heard.push((event.channel, program)),
+        _ => {}
+    });
+    heard.sort_unstable();
+    assert_eq!(heard, [(0, 21), (0, 60), (2, 22), (2, 62)]);
 }
 
 #[test]

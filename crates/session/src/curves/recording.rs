@@ -488,6 +488,21 @@ impl ProjectSession {
         self.current.recordable_parameter(command)
     }
 
+    /// The saved value of the parameter that `command` sets.
+    pub fn saved_parameter(&self, command: &Command) -> Option<f64> {
+        let (target, _) = self.recordable_parameter(command)?;
+        let edit = Candidate::new(
+            &self.current.document,
+            &self.current.ids,
+            self.stamp().generation,
+        );
+        let address = (target != AutomationTarget::MasterVolume)
+            .then(|| LaneAddress::read(&edit, target))
+            .transpose()
+            .ok()?;
+        saved_value(&edit, target, address.as_ref()).ok()
+    }
+
     pub fn check_parameter_recording_start(
         &self,
         target: AutomationTarget,
@@ -743,6 +758,50 @@ impl Snapshot {
     }
 }
 
+/// What a parameter is set to without its lane.
+fn saved_value(
+    edit: &Candidate<'_>,
+    target: AutomationTarget,
+    address: Option<&LaneAddress>,
+) -> Result<f64, SessionError> {
+    use AutomationTarget::*;
+    Ok(match target {
+        Volume { track } => edit.manifest["tracks"][edit.track_index(track)?]["volume"]
+            .as_f64()
+            .unwrap_or(1.0),
+        Pan { track } => edit.manifest["tracks"][edit.track_index(track)?]["pan"]
+            .as_f64()
+            .unwrap_or(0.0),
+        MasterVolume => edit.manifest["transport"]["masterVolume"]
+            .as_f64()
+            .unwrap_or(1.0),
+        MasterPan => edit.manifest["master"]["pan"].as_f64().unwrap_or(0.0),
+        Device { .. } | RackCustom { .. }
+            if let Some(value) = address.and_then(|a| a.custom_before) =>
+        {
+            value
+        }
+        RackMidi { .. } => {
+            address
+                .and_then(|a| a.rack_midi.as_ref())
+                .ok_or(SessionError::InvalidEdit("unknown rack MIDI parameter"))?
+                .before
+        }
+        Device { device, param } => {
+            let position = device::position(edit, device)?;
+            device::parameter_before_recording(edit, position.into(), param)?
+        }
+        MasterDevice { index, param } => {
+            device::parameter_before_recording(edit, device::Location::Master(index), param)?
+        }
+        _ => {
+            return Err(SessionError::InvalidEdit(
+                "unsupported automation recording target",
+            ));
+        }
+    })
+}
+
 fn record(
     edit: &mut Candidate<'_>,
     command: &Command,
@@ -763,35 +822,6 @@ fn record(
         validate_point(Some(AutomationPoint { value, curve }), min, max)?;
     }
     let before = match target {
-        Volume { track } => edit.manifest["tracks"][edit.track_index(track)?]["volume"]
-            .as_f64()
-            .unwrap_or(1.0),
-        Pan { track } => edit.manifest["tracks"][edit.track_index(track)?]["pan"]
-            .as_f64()
-            .unwrap_or(0.0),
-        MasterVolume => edit.manifest["transport"]["masterVolume"]
-            .as_f64()
-            .unwrap_or(1.0),
-        MasterPan => edit.manifest["master"]["pan"].as_f64().unwrap_or(0.0),
-        Device { .. } | RackCustom { .. }
-            if let Some(value) = address.as_ref().and_then(|a| a.custom_before) =>
-        {
-            value
-        }
-        RackMidi { .. } => {
-            address
-                .as_ref()
-                .and_then(|a| a.rack_midi.as_ref())
-                .ok_or(SessionError::InvalidEdit("unknown rack MIDI parameter"))?
-                .before
-        }
-        Device { device, param } => {
-            let position = device::position(edit, device)?;
-            device::parameter_before_recording(edit, position.into(), param)?
-        }
-        MasterDevice { index, param } => {
-            device::parameter_before_recording(edit, device::Location::Master(index), param)?
-        }
         // The value plays in the plug-in and not in the project, so the recorder reports it.
         HostedDevice { .. } => match *command {
             Command::RecordHostedParameter { before, .. } => before.unwrap_or(captured[0].value),
@@ -801,11 +831,7 @@ fn record(
                 ));
             }
         },
-        _ => {
-            return Err(SessionError::InvalidEdit(
-                "unsupported automation recording target",
-            ));
-        }
+        _ => saved_value(edit, target, address.as_ref())?,
     };
     let simplified = if let Some(address) = address {
         let owner = automation_owner(&edit.manifest, address.track);

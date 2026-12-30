@@ -2,6 +2,7 @@
 // Rhythm card behavior follows Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{self, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 use ndms_effects::ParameterInfo;
 use ndms_session::{
@@ -21,7 +22,11 @@ use super::{
     sampler::source,
     window::{ChildAddress, DockControls},
 };
-use crate::{browser, card_actions::rhythm::Source as SampleSource, mixer, theme};
+use crate::{
+    browser::{self, device_drop},
+    card_actions::rhythm::Source as SampleSource,
+    mixer, theme,
+};
 
 mod macros;
 #[cfg(test)]
@@ -41,6 +46,8 @@ const VOICES: [&str; 8] = [
     "Tom",
     "Perc",
 ];
+/// The notes that play the voices, from the General MIDI drum map.
+const NOTES: [u8; VOICES.len()] = [36, 38, 39, 37, 42, 46, 45, 41];
 const VOICE_CONTROLS: [(&str, &str); 9] = [
     ("tune", "Tune"),
     ("decay", "Decay"),
@@ -193,23 +200,44 @@ pub(super) fn show(
         }
         let samples: [_; VOICES.len()] =
             std::array::from_fn(|i| voice_sample(ui, chain, card, i as u8));
+        let sampled = std::array::from_fn(|i| {
+            state.sample_sources[i] && samples[i].is_some_and(|file| !file.missing)
+        });
+        let macros = chain.macro_editor();
+        let effects = |voice: usize| {
+            macros
+                .as_ref()
+                .map_or(&[][..], |editor| editor.effects[voice].as_slice())
+        };
         ui.horizontal_wrapped(|ui| {
             for (index, label) in VOICES.into_iter().enumerate() {
                 let pad = index as u8;
                 let asset = samples[index];
                 let sample = asset.is_some() && state.sample_sources[index];
-                let playing = sample && asset.is_some_and(|file| !file.missing);
+                let playing = sampled[index];
                 let name = asset.filter(|_| playing).map_or(label, |file| file.name);
+                let effects: Vec<_> = effects(index)
+                    .iter()
+                    .map(|fx| {
+                        fx.as_ref()
+                            .and_then(|fx| ndms_effects::builtin_id(fx.kind))
+                            .map_or_else(|| "Effect".into(), device_name)
+                    })
+                    .collect();
                 let mut text = egui::RichText::new(name);
                 if scope.is_some_and(|s| s[5 + index] > 0.1) {
                     text = text.color(theme::color(theme::GREEN));
                 }
-                let response = ui.add(egui::Button::selectable(voice == pad, text).truncate());
+                let mut label_row = egui::Atoms::new(text);
+                if !effects.is_empty() {
+                    label_row.push_right(theme::secondary("fx").size(9.0));
+                }
+                let response = ui.add(egui::Button::selectable(voice == pad, label_row).truncate());
                 sample_drop(ui, &response, chain, pad);
                 response.context_menu(|ui| {
                     let voice = pad;
                     if ui
-                        .add_enabled(chain.takes_samples(), egui::Button::new("Load sample…"))
+                        .add_enabled(chain.takes_samples(), egui::Button::new(loc("Load sample…")))
                         .clicked()
                     {
                         choose_sample(ui, chain, voice);
@@ -246,21 +274,33 @@ pub(super) fn show(
                         edit(RhythmEdit::SelectVoice { voice: pad });
                     }
                 }
-                response.on_hover_text(if chain.takes_samples() {
+                let mut tip = if chain.takes_samples() {
                     format!(
-                        "{label} · {} · Drop audio or right-click to load",
-                        if playing { "Sample" } else { "Synth" }
+                        "{label} · {} · MIDI {} · Click to select and play · Drop audio or right-click to load",
+                        if playing { "Sample" } else { "Synth" },
+                        crate::editor::note_name(NOTES[index])
                     )
                 } else {
-                    format!("{label} · Synth")
-                });
+                    format!(
+                        "{label} · Synth · MIDI {} · Click to select and play",
+                        crate::editor::note_name(NOTES[index])
+                    )
+                };
+                if !effects.is_empty() {
+                    tip += &format!("\nEffects: {}", effects.join(" → "));
+                }
+                response.on_hover_text(tip);
             }
         });
         let tab_id = ui.id().with("tab");
         let mut tab = ui.data(|d| d.get_temp::<Tab>(tab_id)).unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut tab, Tab::Sound, "Sound");
-            ui.selectable_value(&mut tab, Tab::Fx, "FX");
+            let title = match effects(usize::from(voice)).len() {
+                0 => "FX".to_owned(),
+                count => format!("FX {count}"),
+            };
+            ui.selectable_value(&mut tab, Tab::Fx, title);
             ui.selectable_value(&mut tab, Tab::Macros, "Macros");
         });
         ui.data_mut(|d| d.insert_temp(tab_id, tab));
@@ -268,15 +308,44 @@ pub(super) fn show(
         ui.push_id(("voice-controls", voice), |ui| match tab {
             Tab::Sound => sound(
                 ui,
+                (card, chain),
                 samples[usize::from(voice)],
                 &state,
-                chain,
                 live,
                 parameter,
                 &mut edit,
             ),
-            Tab::Fx => open = voice_fx(ui, chain, voice, &mut edit, dock),
-            Tab::Macros => macros::show(ui, chain, &state, registration.parameters, &mut edit),
+            Tab::Fx => {
+                let page = ui.scope(|ui| voice_fx(ui, chain, voice, &mut edit, dock));
+                let mut area = page.response.rect;
+                area.max.x = area.max.x.max(ui.max_rect().right());
+                device_drop::drop_on(
+                    ui,
+                    area,
+                    chain.session,
+                    device_drop::Target::RhythmVoice {
+                        track: chain.track,
+                        voice,
+                    },
+                    Some(DeviceKind::Audio),
+                    None,
+                );
+                open = page.inner;
+            }
+            Tab::Macros => match &macros {
+                Ok(editor) => macros::show(
+                    ui,
+                    (card, chain),
+                    &state,
+                    registration.parameters,
+                    sampled,
+                    editor,
+                    &mut edit,
+                ),
+                Err(error) => {
+                    ui.label(theme::secondary(error.to_string()));
+                }
+            },
         });
         ui.collapsing("Perform", |ui| {
             ui.scope(|ui| {
@@ -284,7 +353,7 @@ pub(super) fn show(
                     if let Some((index, value)) = parameter(id) {
                         let (changed, response, touch) =
                             number_with_touch(ui, stamp, label, value, Scale::Normalized);
-                        super::parameters::cv_control(ui, &response, index);
+                        super::parameters::instrument_control(ui, &response, card, *chain, index);
                         super::parameters::record_touch(
                             ui,
                             card,
@@ -303,7 +372,7 @@ pub(super) fn show(
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.label("Bank");
+            ui.label(loc("Bank"));
             for (bank, label) in BANK_NAMES.into_iter().enumerate() {
                 let mut label = egui::RichText::new(label);
                 if head.is_some_and(|(_, playing)| playing == bank) {
@@ -342,7 +411,7 @@ pub(super) fn show(
                             }
                         }
                     }
-                    if ui.button("Clear bank").clicked() {
+                    if ui.button(loc("Clear bank")).clicked() {
                         edit(RhythmEdit::ClearBank { bank });
                         ui.close();
                     }
@@ -350,7 +419,15 @@ pub(super) fn show(
             }
         });
         let current = state.banks[usize::from(state.current_bank)][usize::from(voice)];
-        ui.label(theme::secondary("Steps and velocity"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::secondary("Steps and velocity"));
+            ui.label(theme::secondary(format!(
+                "{} · {} of {STEPS} · bank {}",
+                VOICES[usize::from(voice)],
+                current.iter().filter(|step| step.on).count(),
+                BANK_NAMES[usize::from(state.current_bank)]
+            )));
+        });
         pattern(
             ui,
             (stamp, state.current_bank, voice),
@@ -398,12 +475,12 @@ fn record_drag(ui: &Ui, chain: Machine<'_>, edit: RhythmEdit, released: bool) {
 
 fn normalized_number(
     ui: &mut Ui,
-    chain: Machine<'_>,
-    label: &str,
+    owner: (Card<'_>, Machine<'_>),
+    parameter: (usize, &str),
     value: f64,
     change: impl Fn(f32) -> RhythmEdit,
 ) -> Option<RhythmEdit> {
-    number(ui, chain, label, value, Scale::Normalized, change)
+    number(ui, owner, parameter, value, Scale::Normalized, change)
 }
 
 #[derive(Clone, Copy)]
@@ -415,13 +492,15 @@ enum Scale {
 
 fn number(
     ui: &mut Ui,
-    chain: Machine<'_>,
-    label: &str,
+    (card, chain): (Card<'_>, Machine<'_>),
+    (index, label): (usize, &str),
     value: f64,
     scale: Scale,
     change: impl Fn(f32) -> RhythmEdit,
 ) -> Option<RhythmEdit> {
-    let (changed, _, touch) = number_with_touch(ui, chain.session.stamp(), label, value, scale);
+    let (changed, response, touch) =
+        number_with_touch(ui, chain.session.stamp(), label, value, scale);
+    super::parameters::instrument_control(ui, &response, card, *chain, index);
     if let Some((value, released)) = touch {
         record_drag(ui, chain, change(value as f32), released);
     }
@@ -632,9 +711,9 @@ fn voice_sample<'a>(
 
 fn sound(
     ui: &mut Ui,
+    (card, chain): (Card<'_>, Machine<'_>),
     asset: Option<VoiceSample<'_>>,
     state: &RhythmState,
-    chain: Machine<'_>,
     live: Live<'_>,
     parameter: impl Fn(&str) -> Option<(usize, f64)>,
     edit: &mut impl FnMut(RhythmEdit),
@@ -654,7 +733,7 @@ fn sound(
         if !chain.takes_samples() {
             return;
         }
-        if ui.selectable_label(sample, "Sample").clicked() {
+        if ui.selectable_label(sample, loc("Sample")).clicked() {
             play_sample(ui, chain, voice, asset, edit);
         }
         let label = asset
@@ -674,7 +753,9 @@ fn sound(
         }
         if sample && let Some((index, value)) = lookup("reverse") {
             let mut reverse = value >= 0.5;
-            if ui.checkbox(&mut reverse, "Reverse").changed() {
+            let response = ui.checkbox(&mut reverse, "Reverse");
+            super::parameters::instrument_control(ui, &response, card, *chain, index);
+            if response.changed() {
                 edit(RhythmEdit::SetParameters {
                     values: vec![(index, if reverse { 1.0 } else { 0.0 })],
                 });
@@ -706,22 +787,23 @@ fn sound(
                         .on_hover_text(error);
                     None
                 }
-                None => {
-                    if region {
-                        ui.spinner();
-                    }
-                    None
-                }
+                None => None,
             };
+            let loading = region && wave.is_none() && !unavailable;
             if let Some(response) = sound_graph(
                 ui,
                 region,
                 wave.as_deref(),
-                live.scope.get(13 + usize::from(voice)).copied(),
-                chain,
+                [5, 13].map(|first| live.scope.get(first + usize::from(voice)).copied()),
+                (chain, voice),
                 lookup,
                 edit,
             ) {
+                if loading {
+                    let place =
+                        Rect::from_center_size(response.rect.center(), egui::Vec2::splat(18.0));
+                    egui::Spinner::new().paint_at(ui, place);
+                }
                 sample_drop(ui, &response, chain, voice);
                 if region && (response.double_clicked() || unavailable && response.clicked()) {
                     choose_sample(ui, chain, voice);
@@ -734,7 +816,7 @@ fn sound(
     } else if sample {
         "Click or drag to edit start and end · Alt-click to type · Double-click to replace · Drop audio to load"
     } else {
-        "Drag to edit hit decay and tune · Alt-click to type"
+        "Drag across for decay, up for tune · Shift for fine · Alt-click to type"
     });
     ui.collapsing("Voice controls", |ui| {
         let mut controls = VOICE_CONTROLS;
@@ -749,11 +831,12 @@ fn sound(
                 (true, _) => Scale::Percent,
             };
             if let Some((index, value)) = lookup(id)
-                && let Some(change) = number(ui, chain, label, value, scale, |value| {
-                    RhythmEdit::SetParameters {
-                        values: vec![(index, value)],
-                    }
-                })
+                && let Some(change) =
+                    number(ui, (card, chain), (index, label), value, scale, |value| {
+                        RhythmEdit::SetParameters {
+                            values: vec![(index, value)],
+                        }
+                    })
             {
                 edit(change);
             }
@@ -775,8 +858,8 @@ fn sound_graph(
     ui: &mut Ui,
     sample: bool,
     waveform: Option<&source::Sample>,
-    position: Option<f32>,
-    chain: Machine<'_>,
+    [flash, position]: [Option<f32>; 2],
+    (chain, voice): (Machine<'_>, u8),
     parameter: impl Fn(&str) -> Option<(usize, f64)>,
     edit: &mut impl FnMut(RhythmEdit),
 ) -> Option<Response> {
@@ -786,7 +869,7 @@ fn sound_graph(
     } else {
         ["decay", "tune"]
     };
-    let [Some((a, x)), Some((b, y))] = ids.map(parameter) else {
+    let [Some((a, x)), Some((b, y))] = ids.map(&parameter) else {
         return None;
     };
     let (rect, response) = ui.allocate_exact_size(
@@ -838,14 +921,16 @@ fn sound_graph(
                 };
             } else {
                 let delta = at - gesture.origin;
-                let fine = if ui.input(|i| i.modifiers.shift) {
-                    0.25
+                let rate = if ui.input(|i| i.modifiers.shift) {
+                    0.25 * CONTOUR_RATE
                 } else {
-                    1.0
+                    CONTOUR_RATE
                 };
+                let across = rate * delta.x / rect.width().max(40.0);
+                let up = -rate * delta.y / rect.height().max(40.0);
                 values = [
-                    (gesture.values[0] + fine * delta.x / rect.width()).clamp(0.0, 1.0),
-                    (gesture.values[1] - fine * delta.y / rect.height()).clamp(0.0, 1.0),
+                    (gesture.values[0] + across).clamp(0.0, 1.0),
+                    (gesture.values[1] + up).clamp(0.0, 1.0),
                 ];
             }
         }
@@ -925,23 +1010,27 @@ fn sound_graph(
                 Stroke::new(1.0, ink),
             );
         }
-        if let Some(wave) = waveform {
-            let duration = wave.frames() as f64 / wave.rate();
-            ui.label(theme::secondary(format!(
-                "{:.3} – {:.3} s",
-                f64::from(values[0]) * duration,
-                f64::from(end(values)) * duration
-            )));
-        }
+        // The line is there before the file is read, so that what follows stays in place.
+        ui.label(theme::secondary(waveform.map_or_else(
+            || "–".to_owned(),
+            |wave| {
+                let duration = wave.frames() as f64 / wave.rate();
+                format!(
+                    "{:.3} – {:.3} s",
+                    f64::from(values[0]) * duration,
+                    f64::from(end(values)) * duration
+                )
+            },
+        )));
     } else {
-        let line = (0..=64)
-            .map(|i| {
-                let t = i as f32 / 64.0;
-                let decay = (0.04 + 0.96 * values[0].powi(2)).max(0.04);
-                rect.lerp_inside(egui::vec2(t, 0.94 - 0.84 * (-2.3 * t / decay).exp()))
-            })
-            .collect();
-        painter.add(egui::Shape::line(line, Stroke::new(1.5, ink)));
+        let punch = parameter("punch").map_or(0.5, |(_, value)| value as f32);
+        let lit = flash.is_some_and(|flash| flash > 0.3);
+        contour(painter, rect, usize::from(voice), values, punch, lit);
+    }
+    if !sample {
+        let half = egui::vec2(0.5 * rect.width(), 0.);
+        super::parameters::cv_control_region(ui, &response, a, rect.with_max_x(rect.center().x));
+        super::parameters::cv_control_region(ui, &response, b, rect.translate(half));
     }
 
     // RhythmInstrumentCard.cs:423-435 and 451-458: the lines and the contour also take typed values.
@@ -1000,6 +1089,113 @@ fn sound_graph(
     Some(response)
 }
 
+/// How far a drag across the whole contour moves decay and tune.
+const CONTOUR_RATE: f32 = 1.2;
+
+fn exponential(value: f32, low: f32, high: f32) -> f32 {
+    low * (high / low).powf(value.clamp(0.0, 1.0))
+}
+
+/// The time that a synth voice takes to fall by 60 dB. RhythmModel.cs DecaySeconds.
+fn decay_seconds(voice: usize, decay: f32, punch: f32) -> f32 {
+    match voice {
+        0 | 6 => exponential(decay, 0.06, 1.2),
+        1 => exponential(decay, 0.05, 0.5) * (0.4 + 0.6 * (1.0 - punch)),
+        2 => exponential(decay, 0.05, 0.4),
+        3 => exponential(decay, 0.02, 0.12),
+        4 => exponential(decay, 0.02, 0.16),
+        5 => exponential(decay, 0.08, 0.7),
+        _ => exponential(decay, 0.05, 0.6),
+    }
+}
+
+/// The pitch drop of Kick and Tom. RhythmModel.cs PitchSeconds.
+fn pitch_seconds(voice: usize, tune: f32) -> Option<f32> {
+    matches!(voice, 0 | 6).then_some(0.03 + 0.05 * tune)
+}
+
+fn seconds(value: f32) -> String {
+    if value < 0.9995 {
+        format!("{:.0}\u{2009}ms", value * 1000.0)
+    } else {
+        format!("{value:.2}\u{2009}s")
+    }
+}
+
+/// The amplitude of a hit over its pitch drop or attack. RhythmViews.cs RhythmHitView.
+fn contour(
+    painter: &egui::Painter,
+    rect: Rect,
+    voice: usize,
+    [decay, tune]: [f32; 2],
+    punch: f32,
+    lit: bool,
+) {
+    const POINTS: usize = 128;
+    let decay = decay_seconds(voice, decay, punch);
+    let pitch = pitch_seconds(voice, tune);
+    let window = (0.8 * decay_seconds(voice, 1.0, 0.0)).max(0.05);
+    let quiet = theme::color(theme::SUBTLE);
+    let plot = Rect::from_min_max(
+        rect.min + egui::vec2(10.0, 8.0),
+        rect.max - egui::vec2(4.0, 8.0),
+    );
+    painter.vline(
+        plot.left() - 2.0,
+        rect.y_range().shrink(1.0),
+        Stroke::new(1.0, quiet),
+    );
+    let curve = |level: &dyn Fn(f32) -> f32| {
+        (0..=POINTS)
+            .map(|i| {
+                let across = i as f32 / POINTS as f32;
+                plot.lerp_inside(egui::vec2(across, 1.0 - level(across * window)))
+            })
+            .collect()
+    };
+    let secondary = Stroke::new(1.2, quiet);
+    if let Some(pitch) = pitch {
+        painter.add(egui::Shape::line(
+            curve(&|time| 0.15 + 0.7 * (-3.45 * time / pitch).exp()),
+            secondary,
+        ));
+    } else if punch > 0.02 {
+        let top = plot.bottom() - plot.height() * (0.25 + 0.6 * punch);
+        painter.vline(plot.left() + 2.0, top..=plot.bottom(), secondary);
+    }
+    let ink = theme::color(if lit { theme::AMBER } else { theme::GREEN });
+    painter.add(egui::Shape::line(
+        curve(&|time| (-2.3 * time / decay).exp()),
+        Stroke::new(1.5, ink),
+    ));
+    let times = match pitch {
+        Some(pitch) => format!("{} · {}", seconds(pitch), seconds(decay)),
+        None => seconds(decay),
+    };
+    let corner = |at, align, text, ink| {
+        painter.text(
+            at,
+            align,
+            text,
+            egui::FontId::monospace(10.0),
+            theme::color(ink),
+        );
+    };
+    let inner = rect.shrink2(egui::vec2(5.0, 2.0));
+    corner(
+        inner.right_top(),
+        egui::Align2::RIGHT_TOP,
+        VOICES[voice].to_owned(),
+        theme::INK,
+    );
+    corner(
+        inner.right_bottom(),
+        egui::Align2::RIGHT_BOTTOM,
+        times,
+        theme::MUTED,
+    );
+}
+
 fn voice_fx(
     ui: &mut Ui,
     chain: Machine<'_>,
@@ -1049,7 +1245,10 @@ fn voice_fx(
                 }
                 ui.horizontal_wrapped(|ui| {
                     let mut bypassed = fx.bypassed;
-                    if ui.checkbox(&mut bypassed, "Bypass").changed() {
+                    if ui
+                        .checkbox(&mut bypassed, crate::settings::loc("Bypass"))
+                        .changed()
+                    {
                         edit(RhythmEdit::SetVoiceFx {
                             voice,
                             index,
@@ -1554,13 +1753,25 @@ fn paint_cell(ui: &Ui, cell: &Cell, index: usize, step: RhythmStep, head: bool) 
     ));
 }
 
+/// The menu's accent keeps the step at least at the normal velocity both ways.
+fn toggle_accent(step: &mut RhythmStep) {
+    *step = RhythmStep {
+        on: true,
+        accent: !(step.on && step.accent),
+        velocity: step.velocity.max(NORMAL),
+    };
+}
+
 fn step_menu(ui: &mut Ui, row: &mut Row, index: usize) -> bool {
     let mut changed = false;
-    if ui.button("Toggle accent").clicked() {
-        row[index] = toggled(row[index], egui::Modifiers::SHIFT);
+    let step = row[index];
+    let accent = step.on && step.accent;
+    if ui.selectable_label(accent, "Accent").clicked() {
+        toggle_accent(&mut row[index]);
         changed = true;
     }
-    if ui.button("Quiet step").clicked() {
+    let quiet = step.on && !step.accent && step.velocity < QUIET_BELOW;
+    if ui.selectable_label(quiet, "Quiet step").clicked() {
         row[index] = RhythmStep {
             on: true,
             velocity: QUIET,
@@ -1570,7 +1781,9 @@ fn step_menu(ui: &mut Ui, row: &mut Row, index: usize) -> bool {
     }
     ui.menu_button("Velocity", |ui| {
         for value in [1.0, 0.75, 0.5, 0.25] {
-            if ui.button(format!("{:.0}%", value * 100.0)).clicked() {
+            let current = step.on && (step.velocity - value).abs() < 0.02;
+            let label = format!("{:.0}%", value * 100.0);
+            if ui.selectable_label(current, label).clicked() {
                 set_velocity(&mut row[index], value);
                 changed = true;
                 ui.close();

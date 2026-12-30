@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{
     borrow::Cow,
     collections::BTreeSet,
@@ -140,6 +141,16 @@ fn includes_sample_pack(plan: &Plan) -> bool {
             .removed()
             .iter()
             .any(|item| item.key.kind == Kind::SamplePack)
+}
+
+#[cfg(test)]
+impl Downloads {
+    /// Block until the running download, install or review has an answer for the next frame.
+    fn wait_for_worker(&mut self) {
+        if let Some(worker) = &mut self.active {
+            crate::record::stepped::wait_for_result(&mut worker.result);
+        }
+    }
 }
 
 struct Worker {
@@ -349,7 +360,7 @@ impl Downloads {
                     } else {
                         ui.spinner();
                     }
-                    if ui.button("Cancel operation").clicked() {
+                    if ui.button(loc("Cancel operation")).clicked() {
                         worker.cancel.cancel();
                     }
                 }
@@ -357,7 +368,11 @@ impl Downloads {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.view, View::Catalog, language.text("Catalog"));
                     if project.is_some() {
-                        ui.selectable_value(&mut self.view, View::ProjectPlugins, "Project VST3");
+                        ui.selectable_value(
+                            &mut self.view,
+                            View::ProjectPlugins,
+                            loc("Project VST3"),
+                        );
                     }
                     ui.selectable_value(
                         &mut self.view,
@@ -370,7 +385,7 @@ impl Downloads {
                         language.text("Built-in skills"),
                     );
                     manage_models = ui
-                        .add_enabled(self.active.is_none(), egui::Button::new("AI models…"))
+                        .add_enabled(self.active.is_none(), egui::Button::new(loc("AI models…")))
                         .clicked();
                 });
                 if self.view == View::BuiltInSkills {
@@ -409,7 +424,7 @@ impl Downloads {
         language: Language,
     ) {
         ui.horizontal(|ui| {
-            if ui.button("Open local index…").clicked()
+            if ui.button(loc("Open local index…")).clicked()
                 && let Some(path) = crate::chooser::FileDialog::new()
                     .add_filter("Catalog", &["json"])
                     .pick_file()
@@ -421,7 +436,7 @@ impl Downloads {
             crate::theme::text_edit(
                 ui,
                 egui::TextEdit::singleline(&mut self.source_input)
-                    .hint_text("http://127.0.0.1:PORT/index.json")
+                    .hint_text(loc("http://127.0.0.1:PORT/index.json"))
                     .char_limit(1024)
                     .desired_width(275.0)
                     .id_salt("downloads-loopback-source"),
@@ -429,7 +444,7 @@ impl Downloads {
             if ui
                 .add_enabled(
                     !self.source_input.trim().is_empty(),
-                    egui::Button::new("Load loopback"),
+                    egui::Button::new(loc("Load loopback")),
                 )
                 .clicked()
             {
@@ -440,7 +455,7 @@ impl Downloads {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Fetch an index from nota-daw.github.io");
+            ui.label(loc("Fetch an index from nota-daw.github.io"));
             for (kind, label) in PUBLIC_CATALOGS {
                 let source = Source::nota(kind);
                 if ui
@@ -465,7 +480,9 @@ impl Downloads {
             }
         }
         let Some(catalog) = &self.catalog else {
-            ui.label("Choose a local or public catalog, or a loopback test server.");
+            ui.label(loc(
+                "Choose a local or public catalog, or a loopback test server.",
+            ));
             return;
         };
         ui.label(catalog.source().description());
@@ -479,7 +496,7 @@ impl Downloads {
             crate::theme::text_edit(
                 ui,
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Search packages")
+                    .hint_text(loc("Search packages"))
                     .char_limit(256),
             );
             if public_kind.is_none() {
@@ -540,7 +557,7 @@ impl Downloads {
         let heading = public_kind == Some(Kind::Plugin) && available < found.len();
         let count = found.len() + usize::from(heading);
         if count == 0 {
-            ui.label("No matching packages.");
+            ui.label(loc("No matching packages."));
         }
         egui::ScrollArea::vertical()
             .id_salt("catalog-results")
@@ -612,7 +629,7 @@ impl Downloads {
         {
             ui.separator();
             show_package(ui, package);
-            if package.key.kind == Kind::Theme && ui.button("Preview theme").clicked() {
+            if package.key.kind == Kind::Theme && ui.button(loc("Preview theme")).clicked() {
                 match package.inline_theme_text() {
                     Ok(data) => {
                         self.preview = Some(Preview::theme(package.name.clone(), data.to_owned()));
@@ -657,7 +674,7 @@ impl Downloads {
     }
 
     fn show_installed(&mut self, ui: &mut Ui, ctx: &Context, store: Store, language: Language) {
-        if ui.button("Refresh installed packages").clicked() {
+        if ui.button(loc("Refresh installed packages")).clicked() {
             self.refresh(ctx);
         }
         let mut preview = None;
@@ -702,7 +719,7 @@ impl Downloads {
                                         if let Some(path) = item.sample_path() {
                                             ui.label(path.display().to_string());
                                         } else {
-                                            ui.label("Stored in the NDMS catalog.");
+                                            ui.label(loc("Stored in the NDMS catalog."));
                                         }
                                     } else if item.key.kind == Kind::Plugin {
                                         ui.label("Choose this bundle from the VST3 picker to review its contents before scanning.");
@@ -837,7 +854,7 @@ impl Downloads {
                 ui.label(format!("Catalog: {}", source.description()));
                 ui.label(format!("Catalog SHA-256 {sha}"));
                 if plan.packages().iter().any(|item| item.key.kind == Kind::Plugin) {
-                    ui.label("VST3 bundles contain executable code. Use a trusted catalog. Installation stores them in NDMS only. Scanning or loading requires a separate approval.");
+                    ui.label(loc("VST3 bundles contain executable code. Use a trusted catalog. Installation stores them in NDMS only. Scanning or loading requires a separate approval."));
                 }
             }
             egui::ScrollArea::vertical()
@@ -859,7 +876,7 @@ impl Downloads {
                             ui.label("Install in");
                             ui.label(path.display().to_string());
                         } else if item.key.kind == Kind::SamplePack {
-                            ui.label("Install in the NDMS catalog.");
+                            ui.label(loc("Install in the NDMS catalog."));
                         }
                         ui.separator();
                     }
@@ -876,7 +893,7 @@ impl Downloads {
                     }
                 });
             if plan.prior_installations().iter().any(|old| plan.sample_path(&old.key).is_some()) {
-                ui.label("The previous pack stays in a hidden .ndms-retired folder in Downloaded. Modified packs cannot be replaced or removed.");
+                ui.label(loc("The previous pack stays in a hidden .ndms-retired folder in Downloaded. Modified packs cannot be replaced or removed."));
             }
             ui.label(format!("Type {confirm} to continue."));
             crate::theme::text_edit(
@@ -894,7 +911,7 @@ impl Downloads {
                         }),
                     )
                     .clicked();
-                let cancel = ui.button("Cancel").clicked();
+                let cancel = ui.button(loc("Cancel")).clicked();
                 (run, cancel)
             })
             .inner
@@ -963,7 +980,7 @@ impl Downloads {
                     }
                     Preview::Theme { draft: Some(draft), .. } => crate::settings::catalog_theme_card(ui, draft),
                     Preview::Theme { draft: None, .. } => {
-                        ui.label("Partial palette. This theme cannot be selected in Appearance.");
+                        ui.label(loc("Partial palette. This theme cannot be selected in Appearance."));
                     }
                 }
                 egui::ScrollArea::vertical()
@@ -1617,8 +1634,7 @@ mod tests {
             )
         };
         let wait = |app: &mut Desktop, label: &str| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
+            for _ in 0..20 {
                 if let Some((id, _)) = frame(app, vec![])
                     .platform_output
                     .accesskit_update
@@ -1629,13 +1645,9 @@ mod tests {
                 {
                     return id;
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "Missing {label} / {:?}",
-                    app.downloads.notice
-                );
-                std::thread::sleep(Duration::from_millis(2));
+                app.downloads.wait_for_worker();
             }
+            panic!("Missing {label} / {:?}", app.downloads.notice);
         };
         let click = |app: &mut Desktop, label| {
             let target = wait(app, label);

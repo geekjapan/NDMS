@@ -12,7 +12,7 @@ use ndms_session::preset::{
 };
 use ndms_session::{
     Command, DeviceId, DeviceKind, FactoryKitRecipe, PreparedFactoryKit,
-    PreparedFactoryMosaicPreset, ProjectSession, RackEdit, Stamp, TrackId, TrackKind,
+    PreparedFactoryMosaicPreset, ProjectSession, RackEdit, RhythmEdit, Stamp, TrackId, TrackKind,
 };
 use serde_json::Value;
 
@@ -42,6 +42,8 @@ pub(crate) enum Source {
     Pack(Arc<PackPreset>),
     /// A factory or pack preset of Mosaic whose samples are being prepared.
     Mosaic(Box<Source>, MosaicLoad),
+    /// An SF2 or SFZ file, read before anything in the project changes (SoundFontInsert.cs).
+    SoundFont(PreparedFactoryMosaicPreset),
     User(PresetPatch, String),
     Whole(WholeDevice),
     SavedInstrument(crate::custom_devices::library::Drag),
@@ -109,13 +111,27 @@ impl Source {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_payload(self, ctx: &Context, stamp: Stamp) {
+        egui::DragAndDrop::set_payload(
+            ctx,
+            Drag {
+                stamp,
+                source: self,
+            },
+        );
+    }
+
     pub(crate) fn queue(self, ctx: &Context, stamp: Stamp, target: Target) {
+        self.on(stamp, target).queue(ctx);
+    }
+
+    pub(crate) fn on(self, stamp: Stamp, target: Target) -> Request {
         Request {
             stamp,
             source: self,
             target,
         }
-        .queue(ctx);
     }
 
     pub(crate) fn stage(&self) -> DeviceKind {
@@ -127,7 +143,9 @@ impl Source {
             Self::Mosaic(preset, _) => preset.stage(),
             Self::User(patch, _) => patch.kind,
             Self::Whole(device) => device.kind(),
-            Self::SavedInstrument(_) | Self::Rhythm(_) | Self::Pack(_) => DeviceKind::Instrument,
+            Self::SavedInstrument(_) | Self::Rhythm(_) | Self::Pack(_) | Self::SoundFont(_) => {
+                DeviceKind::Instrument
+            }
         }
     }
 
@@ -144,12 +162,21 @@ impl Source {
             Self::Builtin(_, kind) => Some(*kind),
             Self::Rhythm(_) => Some(RHYTHM),
             Self::Factory(preset) => Some(preset.builtin_kind),
-            Self::Pack(_) => Some(MOSAIC),
+            Self::Pack(_) | Self::SoundFont(_) => Some(MOSAIC),
             Self::Mosaic(preset, _) => preset.builtin(),
             Self::User(patch, _) => Some(patch.builtin_kind),
             Self::Whole(device) => Some(device.builtin()),
             Self::Plugin(..) | Self::PluginPreset { .. } | Self::SavedInstrument(_) => None,
         }
+    }
+
+    fn voice_effect(&self) -> Option<u32> {
+        let Self::Builtin(DeviceKind::Audio, kind) = self else {
+            return None;
+        };
+        u32::try_from(*kind)
+            .ok()
+            .filter(|kind| ndms_effects::builtin_is_supported(*kind))
     }
 
     fn is_preset(&self) -> bool {
@@ -160,14 +187,15 @@ impl Source {
     }
 
     fn mosaic(&self) -> Result<Option<PreparedFactoryMosaicPreset>, String> {
-        if let Self::Mosaic(_, load) = self {
-            return load
+        match self {
+            Self::Mosaic(_, load) => load
                 .get()
                 .ok_or("Mosaic is still preparing samples.")?
                 .clone()
-                .map(Some);
+                .map(Some),
+            Self::SoundFont(preset) => Ok(Some(preset.clone())),
+            _ => Ok(None),
         }
-        Ok(None)
     }
 
     fn patch(&self) -> Result<Option<TaggedPatch>, String> {
@@ -254,6 +282,10 @@ pub(crate) enum Target {
         track: TrackId,
         rack: RackTarget,
     },
+    RhythmVoice {
+        track: TrackId,
+        voice: u8,
+    },
     Master,
     NewAudioTrack,
     NewTrack {
@@ -287,10 +319,20 @@ impl Target {
     }
 
     pub(super) fn instrument_activation(browser: &super::BrowserTarget<'_>, alt: bool) -> Self {
+        let selected = browser.selected_track.filter(|_| !browser.master_selected);
+        Self::activation(browser.session, selected, alt)
+    }
+
+    /// `DeviceInsertService.ActivationTarget`: the selected track when it plays a plain
+    /// instrument, otherwise a new one.
+    pub(super) fn activation(
+        session: &ProjectSession,
+        selected: Option<TrackId>,
+        alt: bool,
+    ) -> Self {
         if !alt
-            && !browser.master_selected
-            && let Some(track) = browser.selected_track
-            && unfrozen_track_node(browser.session, track).is_some_and(|node| {
+            && let Some(track) = selected
+            && unfrozen_track_node(session, track).is_some_and(|node| {
                 node["type"] == 1 && !matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4))
             })
         {
@@ -336,6 +378,14 @@ impl Target {
             Self::Rack { track, rack } => {
                 (track == TrackId::MASTER || unfrozen_track_node(session, track).is_some())
                     && rack.accepts(source)
+            }
+            // RackCardView.cs DropEffectOnChain with RhythmVoiceAccess, whose HostsPlugins is off.
+            Self::RhythmVoice { track, voice } => {
+                source.voice_effect().is_some()
+                    && unfrozen_track_node(session, track).is_some()
+                    && session
+                        .rhythm_voice_fx(track, voice)
+                        .is_ok_and(|effects| effects.len() < 8)
             }
             Self::Master => {
                 stage == DeviceKind::Audio
@@ -475,6 +525,17 @@ impl Request {
         })
     }
 
+    /// Block until the worker has prepared the queued sound or failed.
+    #[cfg(test)]
+    pub(crate) fn wait_until_ready(ctx: &Context) {
+        let request = ctx.data(|data| data.get_temp::<Option<Self>>(REQUEST.into()).flatten());
+        match request.expect("a queued device").source {
+            Source::Rhythm(kit) => drop(kit.wait()),
+            Source::Mosaic(_, load) => drop(load.wait()),
+            _ => {}
+        }
+    }
+
     pub(crate) fn plugin(&self) -> Option<PluginId> {
         self.source.plugin()
     }
@@ -589,6 +650,13 @@ impl Request {
             Target::Rack { rack, .. } => {
                 self.place_in_rack(session, rack, &mut commands, &mut confirmation)?;
             }
+            Target::RhythmVoice { track, voice } => commands.push(Command::EditRhythm {
+                track,
+                edit: RhythmEdit::AddVoiceFx {
+                    voice,
+                    kind: self.source.voice_effect().expect("accepted voice effect"),
+                },
+            }),
             Target::Track {
                 track, placement, ..
             } => {
@@ -1025,8 +1093,9 @@ pub(crate) fn drop_on(
     stage: Option<DeviceKind>,
     insert_at: Option<f32>,
 ) -> bool {
-    if matches!(target, Target::NewTrack { .. })
-        && super::mosaic::Instrument::drop_to_new_track(ui, rect, session.stamp())
+    if stage.is_none_or(|stage| stage == DeviceKind::Instrument)
+        && target.accepts(session, &Source::Builtin(DeviceKind::Instrument, MOSAIC))
+        && super::mosaic::Instrument::place_on(ui, rect, session.stamp(), target)
     {
         return true;
     }
@@ -1059,7 +1128,25 @@ pub(crate) fn timeline_drop(
     beat: f64,
     place_after: bool,
 ) -> bool {
-    if super::mosaic::Instrument::drop_to_new_track(ui, rect, session.stamp()) {
+    let on_track = Target::Track {
+        track,
+        scene,
+        placement: Placement::End,
+    };
+    let instrument = if track_node(session, track).is_some_and(|node| {
+        node["type"] != 1
+            || (!place_after && matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4)))
+    }) {
+        Target::NewTrack {
+            beat,
+            after: place_after.then_some(track),
+        }
+    } else {
+        on_track
+    };
+    if instrument.accepts(session, &Source::Builtin(DeviceKind::Instrument, MOSAIC))
+        && super::mosaic::Instrument::place_on(ui, rect, session.stamp(), instrument)
+    {
         return true;
     }
     if TrackDrop::drop_on(ui, rect, session, track) {
@@ -1069,21 +1156,10 @@ pub(crate) fn timeline_drop(
     let Some(drag) = hovered(ui, rect, session.stamp()) else {
         return false;
     };
-    let target = if drag.source.stage() == DeviceKind::Instrument
-        && track_node(session, track).is_some_and(|node| {
-            node["type"] != 1
-                || (!place_after && matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4)))
-        }) {
-        Target::NewTrack {
-            beat,
-            after: place_after.then_some(track),
-        }
+    let target = if drag.source.stage() == DeviceKind::Instrument {
+        instrument
     } else {
-        Target::Track {
-            track,
-            scene,
-            placement: Placement::End,
-        }
+        on_track
     };
     drop_on(ui, rect, session, target, None, None)
 }
@@ -1252,14 +1328,8 @@ mod tests {
         session
             .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 90. }])
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        let request = loop {
-            if let Some(request) = Request::take(&ctx) {
-                break request;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
+        Request::wait_until_ready(&ctx);
+        let request = Request::take(&ctx).unwrap();
         assert!(request.plan(&session).is_err());
         assert!(session.track_id(0).is_none());
         assert!(Request::take(&ctx).is_none());

@@ -681,6 +681,84 @@ fn hosted_instrument_mapping_survives_state_changes_saved_to_a_new_location() {
     );
 }
 
+/// PluginCard.cs 448 puts the outline on the knob itself.
+#[test]
+fn f1037_a_click_on_an_outlined_plugin_knob_learns_its_parameter() {
+    use crate::midi_monitor::{card_learn, marks};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = fixture(&tmp.path().join("hosted.nota"));
+    let ctx = Context::default();
+    let info = info();
+    let readings = HashMap::new();
+    let device = device(&session);
+    let address = hosted::Address {
+        device,
+        parameter: PARAMETER,
+    };
+    let surface = hosted::Surface {
+        device,
+        info: &info,
+        readings: &readings,
+    };
+    let mut controller = Controller::default();
+    controller.preferences.source = Some(source());
+    simulate(&mut controller, &session, Some(&surface), None, &[]);
+    let name = &info.parameters[0].name;
+    let place = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(40.0, 40.0));
+    let draw = |controller: &Controller, events| {
+        controller.prepare_midi_cards(&ctx, Some(&session));
+        let mut knob = None;
+        let output = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response =
+                        ui.interact(place, ui.id().with("knob"), egui::Sense::click_and_drag());
+                    marks::hosted(ui, &response, address, name);
+                    knob = Some(response.clicked() || response.dragged());
+                });
+            },
+        );
+        assert_eq!(knob, Some(false), "the knob itself moved");
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape) if shape.rect == place.expand(2.0) => {
+                    Some(shape.stroke.width)
+                }
+                _ => None,
+            })
+    };
+    assert_eq!(draw(&controller, vec![]), None);
+    controller.arm(Some(LearnOrigin::Local));
+    draw(&controller, vec![]);
+    assert_eq!(draw(&controller, vec![]), Some(1.5));
+    let button = |pressed| egui::Event::PointerButton {
+        pos: place.center(),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    draw(&controller, vec![egui::Event::PointerMoved(place.center())]);
+    draw(&controller, vec![button(true)]);
+    draw(&controller, vec![button(false)]);
+    let click = hosted::take_intent(&ctx);
+    assert_eq!(click, Some(hosted::Intent::Learn(address, name.clone())));
+    simulate(&mut controller, &session, Some(&surface), click, &[]);
+    assert_eq!(
+        controller.card_controls(Some(&session)).pending,
+        Some(address)
+    );
+    let _ = card_learn::take(&ctx);
+    draw(&controller, vec![]);
+    assert_eq!(draw(&controller, vec![]), Some(2.5));
+}
+
 #[test]
 fn hosted_card_learn_arms_only_a_readable_parameter_and_cancels_by_address() {
     use eframe::egui::accesskit::{Action, ActionRequest};

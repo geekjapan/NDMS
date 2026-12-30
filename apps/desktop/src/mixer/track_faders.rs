@@ -4,8 +4,6 @@
 
 use std::sync::{Arc, Weak};
 
-use eframe::egui::accesskit::{Action, ActionData};
-
 use ndms_engine::{MixTarget, MixerAutomation, NodeId, prepare_mixer_automation};
 use ndms_project::ProjectDocument;
 use ndms_remote::Fader;
@@ -26,6 +24,11 @@ pub(super) fn take_touch(ctx: &egui::Context, stamp: Stamp) -> Option<(Fader, f6
         .flatten()
         .filter(|(owner, ..)| *owner == stamp)
         .map(|(_, fader, value)| (fader, value))
+}
+
+/// Hold a fader in the running mix until its edit is committed.
+pub(super) fn preview_touch(ui: &Ui, stamp: Stamp, fader: Fader, value: f64) {
+    hold(ui.ctx(), stamp, fader, value);
 }
 
 pub(super) fn automated(
@@ -106,6 +109,23 @@ pub(super) struct Drag {
     pub(super) value: f64,
 }
 
+/// Nota's faders and pan controls take over on the press itself, before any movement
+/// (VFader.cs:50-55, PanBar.cs:62-72, Knob.cs:184-205).
+pub(super) fn pressed(ui: &Ui, rail: &egui::Response) -> bool {
+    rail.is_pointer_button_down_on()
+        && ui.input(|input| input.pointer.primary_pressed() && !input.modifiers.alt)
+}
+
+/// A held rail keeps its value until the pointer first leaves the place it was pressed.
+pub(super) fn resting(ui: &Ui, rail: &egui::Response) -> bool {
+    rail.interact_pointer_pos().is_some()
+        && (!(rail.dragged() || rail.drag_stopped())
+            || ui.input(|input| match input.pointer.press_origin() {
+                Some(origin) => input.pointer.latest_pos() == Some(origin),
+                None => input.pointer.delta() == egui::Vec2::ZERO,
+            }))
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Target {
     Gain,
@@ -165,9 +185,14 @@ impl Target {
             return None;
         }
         let stamp = session.stamp();
-        let released = response.drag_stopped_by(egui::PointerButton::Primary)
+        let released = (response.drag_stopped_by(egui::PointerButton::Primary)
+            || response.clicked_by(egui::PointerButton::Primary))
             && ui.input(|input| input.pointer.primary_released());
-        if !value.is_finite() || (!released && !response.dragged_by(egui::PointerButton::Primary)) {
+        if !value.is_finite()
+            || (!released
+                && !response.dragged_by(egui::PointerButton::Primary)
+                && !response.is_pointer_button_down_on())
+        {
             return None;
         }
         crate::record::parameters::touch(ui.ctx(), stamp, self.command(track, value), released);
@@ -176,7 +201,7 @@ impl Target {
                 Self::Gain => Fader::Volume(track),
                 Self::Pan => Fader::Pan(track),
             };
-            hold(ui.ctx(), stamp, fader, value);
+            preview_touch(ui, stamp, fader, value);
             return None;
         }
         (preview?.start == value
@@ -201,7 +226,7 @@ pub(super) fn slider(
         Target::Pan => (0.0, -1.0..=1.0, numeric::Scale::Pan, "pan"),
     };
     let key = ui.id().with(("track-fader", key));
-    let preview = take_preview(ui, key, stamp);
+    let mut preview = take_preview(ui, key, stamp);
     let start = preview.map_or(reading, |drag| drag.start);
     let mut value = preview.map_or(reading, |drag| drag.value);
     let (rail, field) = slider_widget(
@@ -220,6 +245,15 @@ pub(super) fn slider(
     }
     if numeric::open_on_alt(ui, &rail, &field) {
         return;
+    }
+    if pressed(ui, &rail) {
+        preview = Some(Drag {
+            start: reading,
+            value: reading,
+        });
+    }
+    if preview.is_some_and(|drag| drag.value == drag.start) && resting(ui, &rail) {
+        value = start;
     }
     let reset = numeric::double_click_reset(ui, &rail, stamp);
     let pointer_edit = rail.interact_pointer_pos().is_some();
@@ -268,7 +302,7 @@ pub(super) fn edited(
     if ui.input(|input| !input.focused || input.key_pressed(egui::Key::Escape)) {
         return None;
     }
-    if response.dragged() {
+    if response.dragged() || (preview.is_some() && response.is_pointer_button_down_on()) {
         if ui.input(|input| input.pointer.primary_down())
             && (response.drag_started() || preview.is_some())
         {
@@ -300,7 +334,7 @@ pub(super) fn compact_gain(
     let target = Target::Gain;
     let name = target.name(track);
     let key = ui.id().with("compact-gain");
-    let preview = take_preview(ui, key, stamp);
+    let mut preview = take_preview(ui, key, stamp);
     let start = preview.map_or(gain, |drag| drag.start);
     let mut value = preview.map_or(gain, |drag| drag.value);
     let (area, response) =
@@ -309,18 +343,39 @@ pub(super) fn compact_gain(
         project_focus(ui, response).on_hover_cursor(egui::CursorIcon::ResizeVertical);
     let alt = ui.input(|input| input.modifiers.alt) && response.interact_pointer_pos().is_some();
     let reset = !alt && numeric::double_click_reset(ui, &response, stamp);
+    let (delta, fine, cancelled) = ui.input(|input| {
+        let delta = input
+            .pointer
+            .press_origin()
+            .zip(input.pointer.interact_pos())
+            .map_or(0.0, |(start, at)| start.y - at.y);
+        let fine = input.modifiers.shift || input.modifiers.command || input.modifiers.ctrl;
+        let cancelled = !input.focused || input.key_pressed(egui::Key::Escape);
+        (delta, fine, cancelled)
+    });
+    // Unlike the plain fader, Nota's meter fader waits for two points of travel, however long
+    // it is held (MeterFader.cs:98-107).
+    let waiting = key.with("waiting");
+    let waited = ui.data_mut(|data| {
+        let waited = data.get_temp::<Stamp>(waiting) == Some(stamp);
+        data.remove::<Stamp>(waiting);
+        waited
+    });
+    let still = response.dragged()
+        && delta.abs() < 2.0
+        && !cancelled
+        && (response.drag_started() || waited);
+    if still {
+        ui.data_mut(|data| data.insert_temp(waiting, stamp));
+    } else if waited && response.dragged() && !cancelled {
+        preview = Some(Drag {
+            start: gain,
+            value: gain,
+        });
+    }
     if reset {
         value = 1.0;
     } else if response.dragged() && !alt {
-        let (delta, fine) = ui.input(|input| {
-            let delta = input
-                .pointer
-                .press_origin()
-                .zip(input.pointer.interact_pos())
-                .map_or(0.0, |(start, at)| start.y - at.y);
-            let fine = input.modifiers.shift || input.modifiers.command || input.modifiers.ctrl;
-            (delta, fine)
-        });
         let offset = f64::from(delta * 66.0 / area.height() / if fine { 10.0 } else { 1.0 });
         let db = (20.0 * start.log10()).max(-60.0) + offset;
         value = if delta == 0.0 {
@@ -331,37 +386,7 @@ pub(super) fn compact_gain(
             10.0_f64.powf(db / 20.0).min(1.5)
         };
     } else {
-        let focused = response.has_focus();
-        if focused {
-            ui.memory_mut(|memory| {
-                memory.set_focus_lock_filter(
-                    response.id,
-                    egui::EventFilter {
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        ..Default::default()
-                    },
-                );
-            });
-        }
-        let (steps, typed) = ui.input(|input| {
-            let mut up = input.num_accesskit_action_requests(response.id, Action::Increment);
-            let mut down = input.num_accesskit_action_requests(response.id, Action::Decrement);
-            if focused {
-                up += input.num_presses(egui::Key::ArrowRight)
-                    + input.num_presses(egui::Key::ArrowUp);
-                down += input.num_presses(egui::Key::ArrowLeft)
-                    + input.num_presses(egui::Key::ArrowDown);
-            }
-            let typed = input
-                .accesskit_action_requests(response.id, Action::SetValue)
-                .filter_map(|request| match request.data {
-                    Some(ActionData::NumericValue(value)) if value.is_finite() => Some(value),
-                    _ => None,
-                })
-                .last();
-            (up as f64 - down as f64, typed)
-        });
+        let (steps, typed) = numeric::keyboard_steps(ui, &response);
         if let Some(typed) = typed {
             value = typed.clamp(0.0, 1.5);
             response.mark_changed();
@@ -428,23 +453,12 @@ pub(super) fn compact_gain(
         info.current_text_value = Some(format!("{value:.2} ×\n{readings}"));
         info
     });
-    ui.ctx().accesskit_node_builder(response.id, |node| {
-        node.set_min_numeric_value(0.0);
-        node.set_max_numeric_value(1.5);
-        node.set_numeric_value_step(0.01);
-        node.add_action(Action::SetValue);
-        if value < 1.5 {
-            node.add_action(Action::Increment);
-        }
-        if value > 0.0 {
-            node.add_action(Action::Decrement);
-        }
-    });
+    numeric::describe_steps(ui, &response, value, [0.0, 1.5]);
     let response = response.on_hover_text(format!(
         "Drag to set gain. Double-click to reset.\n{readings}"
     ));
     let pointer_edit = response.interact_pointer_pos().is_some();
-    if alt {
+    if alt || still {
         return;
     }
     let response = response.union(field);

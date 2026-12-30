@@ -503,7 +503,7 @@ fn f1016_followed_effect_uses_the_same_editable_lane_as_the_picker() {
 }
 
 #[cfg(target_os = "linux")]
-mod vst;
+pub(super) mod vst;
 
 #[test]
 fn f1016_master_focus_replaces_tempo_and_respects_hidden_lanes() {

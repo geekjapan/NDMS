@@ -45,7 +45,7 @@ pub(super) fn fixture(source: &[u8]) -> (tempfile::TempDir, PathBuf, ProjectSess
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn local_version_access_is_scoped_to_the_reviewed_script() {
     let (root, _, original) = fixture(
         br#"
@@ -446,7 +446,7 @@ fn patch_review_keeps_original_json_and_shows_validation_errors() {
     assert!(invalid.approval.is_none());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod cancellation;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod midi_controller;
@@ -460,6 +460,7 @@ fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
     let cancel = Cancellation::default();
     let (sender, result) = mpsc::channel();
     panel.pending = Some(Pending {
+        started: std::time::Instant::now(),
         recorder: None,
         stamp: session.stamp(),
         cancel: cancel.clone(),
@@ -503,9 +504,9 @@ fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn desktop_run_reads_transport_at_dispatch() {
     use crate::{Action, Desktop, Workspace};
 
@@ -577,9 +578,9 @@ fn desktop_run_reads_transport_at_dispatch() {
     assert_eq!(outcome.stamp, stamp);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     use std::time::{Duration, Instant};
 
@@ -632,7 +633,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     };
     let wait = |panel: &mut ScriptPanel, session: &mut ProjectSession, playing| {
         let deadline = Instant::now() + Duration::from_secs(3);
-        while panel.pending.is_some() {
+        while panel.handlers_busy() {
             assert!(Instant::now() < deadline, "event worker did not stop");
             panel.poll_with_transport(
                 session,
@@ -644,24 +645,24 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+        if let Some(Err(error)) = &panel.feedback {
+            panic!("{error}");
+        }
     };
     let preview = |panel: &ScriptPanel, session: &ProjectSession| {
-        panel.watch.as_ref().and_then(|watch| {
-            watch.listener.preview(session)?.manifest()["transport"]["bpm"].as_f64()
-        })
+        panel.listener_preview(session)?.manifest()["transport"]["bpm"].as_f64()
     };
-    let stamp = session.stamp();
     let manifest = session.document().manifest().clone();
 
     dispatch(&mut panel, &mut session, Intent::Review(0));
     dispatch(&mut panel, &mut session, Intent::StartWatch);
-    assert!(panel.watch.is_none());
+    assert!(!panel.listens());
     dispatch(&mut panel, &mut session, Intent::Approve);
     wait_for_approval(&mut panel, &mut session, &ctx);
     dispatch(&mut panel, &mut session, Intent::Inspect);
     wait(&mut panel, &mut session, false);
     dispatch(&mut panel, &mut session, Intent::StartWatch);
-    assert!(panel.watch.is_some());
+    assert!(panel.listens());
     panel.poll_with_transport(
         &mut session,
         &ctx,
@@ -670,7 +671,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         None,
         &mut Default::default(),
     );
-    assert!(panel.pending.is_none());
+    assert!(!panel.handlers_busy());
 
     panel.poll_with_transport(
         &mut session,
@@ -680,11 +681,11 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         None,
         &mut Default::default(),
     );
-    assert!(panel.pending.is_some());
+    assert!(panel.handlers_busy());
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(152.0));
     assert!(matches!(
-        panel.feedback.as_ref(),
+        panel.event_feedback(),
         Some(Ok(result)) if result.outcome.log == ["[2,true,2,152,true]"]
     ));
     assert_eq!(
@@ -705,13 +706,14 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         &mut Default::default(),
     );
     assert!(panel.mix_previews(&session).is_empty());
-    assert!(preview(&panel, &session).is_none());
     wait(&mut panel, &mut session, false);
     assert!(matches!(
-        panel.feedback.as_ref(),
+        panel.event_feedback(),
         Some(Ok(result)) if result.outcome.log == ["[4,false,4,120]"]
     ));
-    assert!(preview(&panel, &session).is_none());
+    // The stop puts the start handler's edits back before its own handler sets the tempo:
+    // Nota.Scripting/Runtime/ScriptHost.Listeners.cs 176-191.
+    assert_eq!(preview(&panel, &session), Some(200.0));
 
     panel.poll_with_transport(
         &mut session,
@@ -723,8 +725,10 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     );
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(151.0));
+    // The next start keeps what the stop handler set: ScriptHost.Listeners.cs 189.
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 200.0);
     dispatch(&mut panel, &mut session, Intent::StopWatch);
-    assert!(panel.watch.is_none());
+    assert!(!panel.listens());
     panel.poll_with_transport(
         &mut session,
         &ctx,
@@ -733,7 +737,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         None,
         &mut Default::default(),
     );
-    assert!(panel.pending.is_none());
+    assert!(!panel.handlers_busy());
 
     dispatch(&mut panel, &mut session, Intent::StartWatch);
     panel.poll_with_transport(
@@ -752,14 +756,14 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         None,
         &mut Default::default(),
     );
-    assert!(panel.pending.is_some());
-    // Same call as closing the Scripts panel in the Desktop.
+    assert!(panel.handlers_busy());
+    // Same call as closing the Scripts panel in the Desktop. Nota.App/MainWindow.Scripts.cs
+    // 74-84 leaves the listeners on.
     panel.suspend_interaction();
     wait(&mut panel, &mut session, true);
-    assert!(panel.watch.is_none());
-    assert!(panel.feedback.is_none());
+    assert!(panel.listens());
+    assert_eq!(preview(&panel, &session), Some(150.0));
 
-    dispatch(&mut panel, &mut session, Intent::StartWatch);
     panel.poll_with_transport(
         &mut session,
         &ctx,
@@ -768,6 +772,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         None,
         &mut Default::default(),
     );
+    wait(&mut panel, &mut session, false);
     panel.poll_with_transport(
         &mut session,
         &ctx,
@@ -776,7 +781,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         None,
         &mut Default::default(),
     );
-    assert!(panel.pending.is_some());
+    assert!(panel.handlers_busy());
     panel.poll_with_transport(
         &mut session,
         &ctx,
@@ -796,7 +801,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(159.0));
     assert!(matches!(
-        panel.feedback.as_ref(),
+        panel.event_feedback(),
         Some(Ok(result)) if result.outcome.log == ["[9,true,0,159,true]"]
     ));
 
@@ -808,23 +813,24 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         None,
         &mut Default::default(),
     );
-    assert!(panel.pending.is_some());
+    assert!(panel.handlers_busy());
     dispatch(&mut panel, &mut session, Intent::Revoke);
     wait(&mut panel, &mut session, false);
-    assert!(panel.watch.is_none());
+    assert!(!panel.listens());
     assert!(panel.review.as_ref().unwrap().approval.is_none());
     dispatch(&mut panel, &mut session, Intent::StartWatch);
-    assert!(panel.watch.is_none());
+    assert!(!panel.listens());
 
-    assert_eq!(session.stamp(), stamp);
-    assert_eq!(session.document().manifest(), &manifest);
+    let mut kept = manifest;
+    kept["transport"]["bpm"] = json!(200.0);
+    assert_eq!(session.document().manifest(), &kept);
     assert!(!session.can_undo());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
-fn closing_scripts_dock_stops_watch_and_reopening_leaves_it_stopped() {
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn closing_scripts_dock_keeps_the_watch_on() {
     use std::time::{Duration, Instant};
 
     use crate::{Action, Desktop, Workspace};
@@ -900,7 +906,7 @@ fn closing_scripts_dock_stops_watch_and_reopening_leaves_it_stopped() {
         &ctx,
         ScriptTransport::default(),
     );
-    assert!(desktop.scripts.watch.is_some());
+    assert!(desktop.scripts.listens());
 
     frame(&mut desktop, None);
     let close = frame(&mut desktop, None)
@@ -909,19 +915,20 @@ fn closing_scripts_dock_stops_watch_and_reopening_leaves_it_stopped() {
         .expect("Scripts dock close control");
     frame(&mut desktop, Some(close));
     assert!(!desktop.scripts_visible);
-    assert!(desktop.scripts.watch.is_none());
+    // Nota.App/MainWindow.Scripts.cs 74-84 only saves and hides.
+    assert!(desktop.scripts.listens());
 
     desktop.dispatch(Action::OpenScripts, &ctx);
     let reopened = frame(&mut desktop, None);
     assert!(
         reopened
             .iter()
-            .any(|(_, node)| node.label() == Some("Start event watch"))
+            .any(|(_, node)| node.label() == Some("Stop event watch"))
     );
-    assert!(desktop.scripts.watch.is_none());
+    assert!(desktop.scripts.listens());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod destroy_confirmation;
 mod filled_editor;
 
@@ -1010,9 +1017,9 @@ fn midi_route_batch_rechecks_playback_at_poll_and_confirmation() {
 mod import_and_reopen;
 mod library_workflow;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn desktop_stopped_capture_inserts_one_empty_scene() {
     use crate::{Action, Desktop, Workspace};
 
@@ -1256,7 +1263,7 @@ fn plain_script_reads_only_its_own_source_in_an_explicit_reviewed_run() {
     assert!(run(&mut panel, &mut session, Intent::RunWithSources(None)).is_err());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn f2327_midi_runs_use_defaults_declaration_order_and_one_undo_per_movement() {
@@ -1404,9 +1411,9 @@ fn f2327_midi_runs_use_defaults_declaration_order_and_one_undo_per_movement() {
     assert_eq!(tempo(&session), Some(90.0));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn script_live_reads_require_current_desktop_grants_through_commit() {
     use ndms_mcp::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, MeterView};
 
@@ -1696,10 +1703,12 @@ fn f2310_source_shortcut_stops_the_midi_run_offered_by_the_button() {
     let (_sender, result) = mpsc::channel();
     let cancel = Cancellation::default();
     panel.pending = Some(Pending {
+        started: std::time::Instant::now(),
         recorder: None,
         stamp: session.stamp(),
         cancel: cancel.clone(),
         purpose: Purpose::Midi(midi_runs::Active {
+            id: "synthetic".into(),
             approval,
             movement: None,
         }),
@@ -1779,6 +1788,7 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
             })))
             .unwrap();
         Pending {
+            started: std::time::Instant::now(),
             recorder: None,
             stamp,
             cancel: Cancellation::default(),
@@ -1853,9 +1863,9 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
     }));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn version_annotation_waits_for_owner_and_rejects_a_stale_history_index() {
     let (root, _, original) = fixture(
         br#"
@@ -2016,9 +2026,9 @@ tool({can:"change", run() {
     assert!(!session.can_undo());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn selected_plugin_state_is_only_readable_for_one_approved_local_run() {
     use ndms_mcp::{ApprovedPlugin, PluginPermissions};
     use ndms_session::{DeviceKind, PluginId};
@@ -2348,7 +2358,7 @@ fn script_proposals_only_enter_review_after_an_approved_standalone_run() {
     assert!(!host.is_approved(fingerprint));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl crate::Desktop {
     pub(crate) fn run_script_with_selected_effect(&mut self, ctx: &Context, device: DeviceId) {
         let stamp = self.workspace.as_ref().unwrap().session.stamp();
@@ -3961,6 +3971,7 @@ fn shutdown_waits_for_script_execution_and_verification_without_applying_results
             });
         } else {
             app.scripts.pending = Some(Pending {
+                started: std::time::Instant::now(),
                 recorder: None,
                 multisample: None,
                 mosaic_label: None,

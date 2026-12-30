@@ -60,7 +60,6 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Flanger" => "フランジャー",
         "Phaser" => "フェイザー",
         "Chorus" => "コーラス",
-        "Color" => "カラー",
         "Vocoder" => "ボコーダー",
         "Pitch quantizer" => "ピッチクオンタイザー",
         "Pitch shifter" => "ピッチシフター",

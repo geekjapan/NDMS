@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::DragValue;
 
 use super::*;
@@ -10,7 +11,7 @@ const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
 
 pub(super) fn sidechain(ui: &mut Ui, panel: &mut Panel<'_>) {
     if let Some(track) = super::super::compact::Controls::new(panel).track {
-        let label = ui.label(crate::theme::secondary("Sidechain source"));
+        let label = ui.label(crate::theme::secondary(loc("Sidechain source")));
         panel
             .commands
             .extend(crate::devices_editor::sidechain::effect(
@@ -86,7 +87,7 @@ pub(super) fn routing(
             });
         }
         let solo = choice(panel, layout.solo) == selected + 1;
-        let response = ui.selectable_label(solo, "Listen");
+        let response = ui.selectable_label(solo, loc("Listen"));
         panel.automation(ui, layout.solo, &response);
         if response.clicked() {
             panel.set(layout.solo, if solo { 0. } else { (selected + 1) as f64 });

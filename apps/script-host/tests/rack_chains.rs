@@ -10,6 +10,10 @@
     )
 ))]
 
+mod common;
+mod refused;
+
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -229,9 +233,18 @@ fn invalid_targets_and_kinds_cannot_commit_other_changes() {
         (3, "duplicate_rack_chain", json!({})),
     ] {
         let args = json!({"trackId":session.track_id(index).unwrap(),"operation":operation,"extra":arguments});
-        let run = host.prepare(&session, source, args).unwrap();
+        let stage = |source: &str| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host.prepare(&session, source, args.clone()).unwrap();
+            host.execute(run, &cancel)
+        };
+        if index < 2 {
+            refused(source, stage);
+            continue;
+        }
+        // Here the first call fails, and the script does not handle that error.
         assert!(
-            matches!(host.execute(run, &cancel), Err(ScriptError::Rejected(_))),
+            matches!(stage(source), Err(ScriptError::Rejected(_))),
             "{operation} {index}"
         );
     }
@@ -291,11 +304,14 @@ fn rack_chain_edits_are_run_only_in_patches_and_listeners() {
     let listener = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let run = listener
-        .prepare_event(&host, &session, "bar", json!({"bar":1}))
-        .unwrap()
-        .unwrap();
-    let result = host.execute(run, listener.cancellation()).map(|_| ());
+    let result = common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "bar", json!({"bar":1}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .map(|_| ());
     assert!(
         matches!(result, Err(ScriptError::Rejected(_))),
         "{result:?}"
@@ -325,17 +341,21 @@ fn duplicating_a_chain_cannot_shift_midi_effects_beyond_the_supported_range() {
         }});
     "#;
     host.approve(Fingerprint::of(source).unwrap());
-    let run = host
-        .prepare(
-            &session,
-            source,
-            json!({"trackId":session.track_id(0).unwrap()}),
-        )
-        .unwrap();
-    assert!(matches!(
-        host.execute(run, &cancel),
-        Err(ScriptError::Rejected(reason)) if reason.contains("unsupported MIDI effect placement")
-    ));
+    let refusal = refused(source, |source| {
+        host.approve(Fingerprint::of(source).unwrap());
+        let run = host
+            .prepare(
+                &session,
+                source,
+                json!({"trackId":session.track_id(0).unwrap()}),
+            )
+            .unwrap();
+        host.execute(run, &cancel)
+    });
+    assert!(
+        refusal.contains("unsupported MIDI effect placement"),
+        "{refusal}"
+    );
     assert!(!session.can_undo());
 }
 

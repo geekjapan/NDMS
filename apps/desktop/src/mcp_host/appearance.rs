@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Context};
@@ -31,20 +32,29 @@ impl Reviews {
     pub(super) fn controls(&mut self, ui: &mut egui::Ui, server: &mut McpServer) {
         if ui
             .checkbox(&mut self.share, "Share the current desktop appearance")
-            .on_hover_text(
+            .on_hover_text(loc(
                 "Includes the desktop's loaded themes and their color, font, and radius settings.",
-            )
+            ))
             .changed()
             && !self.share
         {
             server.set_appearance_view(None);
         }
-        ui.checkbox(&mut self.allow_changes, "Review desktop appearance changes");
-        ui.checkbox(&mut self.allow_save, "Review theme saves and replacements");
-        ui.checkbox(&mut self.allow_render, "Allow offscreen theme previews")
-            .on_hover_text(
-                "Use a sample workspace by default. Requests may use the current Appearance look.",
-            );
+        ui.checkbox(
+            &mut self.allow_changes,
+            loc("Review desktop appearance changes"),
+        );
+        ui.checkbox(
+            &mut self.allow_save,
+            loc("Review theme saves and replacements"),
+        );
+        ui.checkbox(
+            &mut self.allow_render,
+            loc("Allow offscreen theme previews"),
+        )
+        .on_hover_text(loc(
+            "Use a sample workspace by default. Requests may use the current Appearance look.",
+        ));
         if self.allow_render {
             if crate::settings::settings_switch(
                 ui,
@@ -56,7 +66,7 @@ impl Reviews {
                 // Invalidate pending replies before publishing the new scope on the next sync.
                 server.set_theme_render_enabled(false);
             }
-            ui.small("Local clients can see track names, searches, file names and paths in images. This permission ends when you change projects.");
+            ui.small(loc("Local clients can see track names, searches, file names and paths in images. This permission ends when you change projects."));
         } else {
             self.revoke_live_preview(server);
         }
@@ -192,19 +202,19 @@ impl Reviews {
         }
         let modal = egui::Modal::new("mcp-appearance-review".into()).show(ctx, |ui| {
             ui.set_width(380.);
-            ui.heading("Review desktop appearance request");
+            ui.heading(loc("Review desktop appearance request"));
             ui.label(message);
             if let Some(file) = &self.replacement {
                 ui.label(file.path.display().to_string());
             }
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Decline").clicked() {
+                if ui.button(loc("Decline")).clicked() {
                     return Some(Choice::Decline);
                 }
                 if matches!(request.action(), HostAction::Theme(ThemeAction::Save(_)))
                     && settings.themes_root().is_some()
                     && !settings.is_open()
-                    && ui.button("Save in Themes").clicked()
+                    && ui.button(loc("Save in Themes")).clicked()
                 {
                     return Some(Choice::Install);
                 }
