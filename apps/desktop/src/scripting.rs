@@ -2084,6 +2084,12 @@ impl ScriptPanel {
         let busy = self.busy();
         let scripts = entries(session.document());
         intent = self.show_item_menu(ui, session, busy).or(intent);
+        let can_run_patch = !busy
+            && self.reviewing_editor()
+            && self
+                .review
+                .as_ref()
+                .is_some_and(|review| review.approval.is_some() && review.run_enabled(scripts));
         if let Some(draft) = &mut self.draft {
             intent = ui
                 .add_enabled_ui(!busy, |ui| {
@@ -2093,6 +2099,7 @@ impl ScriptPanel {
                         session,
                         &self.script_calls,
                         &mut self.source_editor,
+                        can_run_patch,
                     )
                 })
                 .inner

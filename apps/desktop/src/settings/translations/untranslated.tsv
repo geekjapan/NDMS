@@ -166,6 +166,7 @@ open	Clip scope
 open	Close custom device review
 open	Close library
 open	Close pairing
+open	Close patch window
 open	Close the review and keep the draft with your edits.
 open	Closing the old Remote connections…
 open	Closing the panel ends access and temporary try-ons.
@@ -484,6 +485,7 @@ open	Open clips
 open	Open local index…
 open	Open or create a project first.
 open	Open or create a project to connect an output.
+open	Open patch window
 open	Open saved project…
 open	Open script library
 open	Open the project page in the browser.
@@ -629,6 +631,7 @@ open	Revoke model status
 open	Route to Cue
 open	Routes off the grid
 open	Routing unavailable for this endpoint.
+open	Run
 open	Run only. Paths, labels and notes stay private. No MCP access.
 open	Run with reviewed sources
 open	Run with selected plug-in state
@@ -2204,6 +2207,7 @@ raw	To clip
 raw	To save a card picture on X11, close the editor and enable capture before reopening it.
 raw	Toggle 90° stereo phase · Right-click to advance 45°
 raw	Toggle repeat
+raw	Tool patch
 raw	Track {} · device {}. This replaces its saved settings. You can undo the change.
 raw	Transcribe to MIDI
 raw	Transfer curve
