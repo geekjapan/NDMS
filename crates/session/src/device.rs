@@ -1801,7 +1801,14 @@ pub(crate) fn read_native_state_from(
     document: &ndms_project::ProjectDocument,
     instrument: &Value,
 ) -> Result<Option<Vec<u8>>, SessionError> {
-    read_native_state_with_limit(document, instrument, 128 * 1024 * 1024)
+    let rack = matches!(instrument["kind"].as_i64(), Some(3 | 4))
+        || instrument["builtinKind"].as_i64() == Some(5);
+    let limit = if rack {
+        ndms_project::MAX_RACK_STATE_BYTES
+    } else {
+        ndms_project::MAX_STATE_BYTES
+    };
+    read_native_state_with_limit(document, instrument, limit as u64)
 }
 
 pub(crate) fn read_native_state_with_limit(

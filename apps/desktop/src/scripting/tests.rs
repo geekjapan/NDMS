@@ -460,8 +460,8 @@ fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
     let cancel = Cancellation::default();
     let (sender, result) = mpsc::channel();
     panel.pending = Some(Pending {
-        take: None,
         started: std::time::Instant::now(),
+        take: None,
         recorder: None,
         stamp: session.stamp(),
         cancel: cancel.clone(),
@@ -1704,8 +1704,8 @@ fn f2310_source_shortcut_stops_the_midi_run_offered_by_the_button() {
     let (_sender, result) = mpsc::channel();
     let cancel = Cancellation::default();
     panel.pending = Some(Pending {
-        take: None,
         started: std::time::Instant::now(),
+        take: None,
         recorder: None,
         stamp: session.stamp(),
         cancel: cancel.clone(),
@@ -1790,8 +1790,8 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
             })))
             .unwrap();
         Pending {
-            take: None,
             started: std::time::Instant::now(),
+            take: None,
             recorder: None,
             stamp,
             cancel: Cancellation::default(),
@@ -3974,8 +3974,8 @@ fn shutdown_waits_for_script_execution_and_verification_without_applying_results
             });
         } else {
             app.scripts.pending = Some(Pending {
-                take: None,
                 started: std::time::Instant::now(),
+                take: None,
                 recorder: None,
                 multisample: None,
                 mosaic_label: None,

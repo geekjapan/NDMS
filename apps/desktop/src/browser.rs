@@ -28,6 +28,7 @@ mod rail_tests;
 mod result_tests;
 mod results;
 mod sample_index;
+pub(crate) use sample_index::SharedFile;
 mod sample_player;
 mod spectrum;
 pub(crate) mod system_trash;

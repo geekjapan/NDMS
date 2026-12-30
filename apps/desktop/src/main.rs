@@ -643,7 +643,7 @@ impl Default for McpSettings {
         Self {
             visible: false,
             port: 0,
-            toolsets: "core".into(),
+            toolsets: "all".into(),
             allow_transport: false,
             host: Default::default(),
             error: None,
@@ -7235,8 +7235,9 @@ mod tests {
         let mut app = reopen();
         assert!(app.settings.current.classic);
         assert!(app.mcp.server.is_none());
-        // Nota Settings.cs 192 starts with 3900.
-        assert_eq!((app.mcp.port, app.mcp.toolsets.as_str()), (3900, "core"));
+        // Nota Settings.cs 192 starts with 3900. Without a selection the pinned server offers its
+        // whole catalog (McpToolsets.cs:39-43).
+        assert_eq!((app.mcp.port, app.mcp.toolsets.as_str()), (3900, "all"));
 
         let fixed_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
             .local_addr()?

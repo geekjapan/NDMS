@@ -953,6 +953,16 @@ impl TrackMidi {
             .all(|stage| !matches!(stage, MidiStage::Custom(..)))
     }
 
+    pub(crate) fn forget_roll(&mut self) {
+        for stage in &mut self.stages {
+            match stage {
+                MidiStage::Leaf(_, chain) => chain.forget_roll(),
+                MidiStage::Rack(_, rack) => rack.forget_roll(),
+                MidiStage::Custom(..) => {}
+            }
+        }
+    }
+
     pub(crate) fn set_sample_phase(&mut self, phase: f64) {
         for stage in &mut self.stages {
             match stage {

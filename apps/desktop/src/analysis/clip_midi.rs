@@ -13,7 +13,7 @@ use ndms_session::{
 };
 use ndms_transport::TempoMap;
 
-use crate::editor::warp;
+use crate::editor::{audio_tools::RetainedTime, warp};
 
 use super::{
     jobs::{MAX_SECONDS, open_model},
@@ -81,6 +81,8 @@ enum ClipClock {
     Warp {
         markers: Vec<WarpMarker>,
         window: Range<f64>,
+        /// The beats of a clip that kept its clock after a tempo edit, on the song's own beats.
+        kept: Option<Box<(RetainedTime, TempoMap, f64)>>,
     },
 }
 
@@ -92,13 +94,13 @@ impl MidiInput {
         job: &mut Job<'_>,
     ) -> Result<Self, AnalysisError> {
         let clip = source.clip();
-        if (timing == Timing::Playback && !clip["loop"].is_null())
-            || !clip["retainedTiming"].is_null()
-        {
-            return Err(AnalysisError::Audio(
-                "conversion requires an unlooped clip with its own timing",
-            ));
-        }
+        // OnConvertClip spreads the source over the displayed length. A repeated clip has no
+        // single playback time for a source frame, so it always takes that.
+        let timing = if clip["loop"].is_null() {
+            timing
+        } else {
+            Timing::Source
+        };
         let reader = open_clip_audio(source, job).map_err(ClipError::analysis)?;
         let rate = reader.sample_rate();
         let frames = reader.len() as f64;
@@ -125,9 +127,15 @@ impl MidiInput {
             let mapping = warp::read_mapping(clip, range, 0.0, true).ok_or_else(invalid_timing)?;
             let [low, high] = warp::play_window(clip, mapping.beats);
             range = warp::source_at(&mapping.markers, low)..warp::source_at(&mapping.markers, high);
+            let kept = match RetainedTime::read(clip) {
+                Some(time) => Some(Box::new((time, tempo, extent.start))),
+                None if clip["retainedTiming"].is_null() => None,
+                None => return Err(invalid_timing()),
+            };
             ClipClock::Warp {
                 markers: mapping.markers,
                 window: low..high,
+                kept,
             }
         } else {
             let pitch = clip["pitchSemitones"].as_f64().unwrap_or(0.0);
@@ -214,13 +222,20 @@ impl MidiInput {
                 };
                 map.beat_at_seconds(seconds + frames / frames_per_second) - start
             }
-            ClipClock::Warp { markers, window } => {
+            ClipClock::Warp {
+                markers,
+                window,
+                kept,
+            } => {
                 let beat = warp_beat(markers, frame).clamp(window.start, window.end);
-                if self.reverse {
+                let local = if self.reverse {
                     window.end - beat
                 } else {
                     beat - window.start
-                }
+                };
+                kept.as_deref().map_or(local, |(time, project, start)| {
+                    time.song(project, local) - start
+                })
             }
         }
     }

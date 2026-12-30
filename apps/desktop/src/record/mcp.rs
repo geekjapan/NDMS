@@ -175,6 +175,11 @@ impl RecordingState {
         }
     }
 
+    /// An approved stop ends the Strata loop too, so that its reply can say what was stored.
+    pub(crate) fn stops_strata(&self) -> bool {
+        self.mcp_stops.iter().any(|stop| stop.strata)
+    }
+
     pub(crate) fn strata_settled(&mut self) {
         for stop in &mut self.mcp_stops {
             stop.strata = false;

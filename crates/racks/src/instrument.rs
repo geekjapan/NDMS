@@ -465,6 +465,27 @@ impl InstrumentRack {
         })
     }
 
+    /// Whether a chain insert keeps sounding after every voice has ended.
+    pub fn sounds_without_input(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            matches!(&branch.source, Some(Source::Drum(rack)) if rack.sounds_without_input())
+                || (branch.processes_inserts()
+                    && branch.effects.iter().any(AudioChild::sounds_without_input))
+        })
+    }
+
+    /// Visits the running built-in effects of every chain, nested Drum Racks included.
+    pub fn visit_effects_mut(&mut self, visit: &mut dyn FnMut(&mut ndms_effects::Effect)) {
+        for branch in &mut self.branches {
+            if let Some(Source::Drum(rack)) = &mut branch.source {
+                rack.visit_effects_mut(visit);
+            }
+            for child in &mut branch.effects {
+                child.visit_effect_mut(visit);
+            }
+        }
+    }
+
     pub fn continue_grouped_effect(&mut self, slot: usize, previous: &mut ndms_effects::Effect) {
         if let Some(AudioChild::Effect(next)) = self
             .branches
@@ -689,7 +710,7 @@ impl InstrumentRack {
                         "MIDI device placement in instrument rack",
                     ));
                 }
-                Some(prepare_chain(chain, sample_rate, tempo)?)
+                Some(prepare_chain(chain, sample_rate, tempo)?.nested())
             };
             let effects = chain
                 .effects
@@ -853,6 +874,12 @@ impl InstrumentRack {
 
     pub fn has_chain_midi_effects(&self) -> bool {
         self.branches.iter().any(|branch| branch.midi.is_some())
+    }
+
+    pub fn midi_forget_roll(&mut self) {
+        for midi in self.branches.iter_mut().filter_map(|b| b.midi.as_mut()) {
+            midi.forget_roll();
+        }
     }
 
     pub fn midi_set_sample_phase(&mut self, phase: f64) {

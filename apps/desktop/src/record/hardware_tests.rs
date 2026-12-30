@@ -169,10 +169,14 @@ fn f0859_armed_recording_monitors_all_available_lanes_but_keeps_raw_channels() {
                 .sink
                 .mix_live(output.generation, &mut pcm, output.gain)
         );
-        // Nota forwards the hardware input unscaled to the track (RenderSessionAndMonitor.cpp:277-289).
         assert_eq!(
             pcm,
-            [if index == 0 { [0.5, -0.75] } else { [0.125; 2] }; 512]
+            [if index == 0 {
+                // Nota RenderSessionAndMonitor.cpp:277-289 copies monitored input unscaled.
+                [0.5, -0.75]
+            } else {
+                [0.125; 2]
+            }; 512]
         );
     }
     capture.request_stop();

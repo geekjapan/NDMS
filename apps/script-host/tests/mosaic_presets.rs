@@ -170,6 +170,72 @@ fn mosaic_factory_loads_top_level_and_rack_targets_in_one_undo_step() {
     assert!(private_assets.iter().all(|path| path.is_file()));
 }
 
+// The ids follow FactoryPresetCatalog.cs:1063-1080 of Nota at ea4778c2.
+#[test]
+fn factory_preset_ids_apply_mosaic_sounds_with_their_samples() {
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:'change', run() {
+            const sounds = nota.list_factory_presets().filter(row => row.id.startsWith('mosaic/'));
+            const replies = [nota.apply_factory_preset({id:'mosaic/Music Box'})];
+            const trackId = nota.get_overview().tracks.at(-1).id;
+            const device = {track:trackId, chain:'instrument'};
+            const release = () => Math.round(100 * nota.get_device_state({device, raw:true})
+                .parameters.find(row => row.id === 'release').value);
+            const tag = () => nota.read_preset_state({trackId, deviceIndex:-1});
+            const added = [release(), tag().id];
+            replies.push(nota.apply_factory_preset_in_place(
+                {id:'mosaic/Warm Pad', trackId, deviceIndex:-1}));
+            const other = nota.add_instrument_track({kind:2});
+            replies.push(nota.apply_factory_preset_in_place(
+                {id:'mosaic/Warm Pad', trackId:other, deviceIndex:-1}));
+            replies.push(nota.apply_factory_preset({id:'mosaic/Missing'}));
+            const summary = nota.set_mosaic_group({trackId, group:0, name:'Pad'});
+            return {sounds:sounds.length, replies, added, replaced:release(), tag:tag(), summary};
+        }});
+    "#;
+    let run = stage(&host, &session, source, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let result = host.commit(&mut session, run, &cancel).unwrap();
+    let value = &result.result;
+    assert_eq!(value["sounds"], 11);
+    assert_eq!(
+        value["replies"],
+        json!([
+            "",
+            "",
+            "Preset needs a matching built-in device.",
+            "Unknown factory preset."
+        ])
+    );
+    assert_eq!(value["added"], json!([78, ""]));
+    assert_ne!(value["replaced"], 78);
+    assert_eq!(
+        value["tag"],
+        json!({"id":"mosaic/Warm Pad","name":"Warm Pad","modified":false})
+    );
+    let track = &session.document().manifest()["tracks"][0];
+    assert_eq!(track["name"], "mosaic");
+    assert_eq!(track["instrument"]["kind"], 17);
+    let samples = track["instrument"]["mosaicSamples"].as_array().unwrap();
+    assert_eq!(samples.len(), 5);
+    for sample in samples {
+        let path = session
+            .document()
+            .resolve_sample(sample["sample"].as_str().unwrap())
+            .unwrap();
+        assert!(path.is_file());
+    }
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+
+    let direct = "nota.apply_factory_preset({id:'mosaic/Warm Pad'});";
+    assert!(stage(&host, &session, direct, &cancel).is_err());
+}
+
 #[test]
 fn mosaic_factory_errors_cancellation_and_stale_runs_leave_no_partial_edit() {
     let host = host();
