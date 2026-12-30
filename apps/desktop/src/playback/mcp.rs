@@ -509,16 +509,16 @@ mod tests {
         let mut requests =
             std::collections::HashMap::from([(request, Some(StudioRequest::Strata))]);
         let mut error = None;
-        let (_, superseded) = poll_studio(
+        let superseded = poll_studio(
             &mut control,
             &mut session,
             &mut requests,
-            &mut Vec::new(),
             &mut None,
             &mut None,
             &mut BTreeMap::new(),
             &mut error,
-        );
+        )
+        .superseded_strata;
         assert_eq!(superseded, Some(request));
         assert_eq!(error, None);
         assert!(requests.is_empty());
@@ -568,16 +568,16 @@ mod tests {
         }
         audio.process(&mut []);
         let mut error = None;
-        let (launches, _) = poll_studio(
+        let launches = poll_studio(
             &mut control,
             &mut session,
             &mut requests,
-            &mut Vec::new(),
             &mut None,
             &mut None,
             &mut Default::default(),
             &mut error,
-        );
+        )
+        .launches;
         assert!(control.play_after_group_launch(stamp(&session)) && launches.is_empty());
         assert_eq!(replies[0].try_recv().unwrap(), Ok(()));
         assert!(replies[1].try_recv().unwrap().is_err());
@@ -612,16 +612,16 @@ mod tests {
             assert_eq!(result.try_recv(), Err(mpsc::TryRecvError::Disconnected));
             assert!(requests.is_empty());
             audio.process(&mut []);
-            let (launches, _) = poll_studio(
+            let launches = poll_studio(
                 &mut control,
                 &mut session,
                 &mut requests,
-                &mut Vec::new(),
                 &mut None,
                 &mut None,
                 &mut Default::default(),
                 &mut None,
-            );
+            )
+            .launches;
             assert!(launches.is_empty());
             assert!(!control.play_after_group_launch(target));
             assert!(!control.snapshot().playing);
@@ -650,13 +650,12 @@ mod tests {
                 control,
                 session,
                 requests,
-                &mut Vec::new(),
                 &mut None,
                 &mut None,
                 &mut BTreeMap::new(),
                 &mut error,
             )
-            .0
+            .launches
         };
         let first = control.queue_slot(target, 0, 0).unwrap();
         requests.insert(first, Some(StudioRequest::Local(action)));
@@ -745,16 +744,16 @@ mod tests {
                 let mut requests =
                     std::collections::HashMap::from([(id, Some(StudioRequest::Script(reply)))]);
                 audio.process(&mut []);
-                let (launches, _) = poll_studio(
+                let launches = poll_studio(
                     &mut control,
                     &mut session,
                     &mut requests,
-                    &mut Vec::new(),
                     &mut None,
                     &mut None,
                     &mut Default::default(),
                     &mut None,
-                );
+                )
+                .launches;
                 assert!(requests.is_empty() && launches.is_empty());
                 let result = result.try_recv().unwrap();
                 if queued {
@@ -820,7 +819,6 @@ mod tests {
             &mut control,
             &mut session,
             &mut Default::default(),
-            &mut Vec::new(),
             &mut None,
             &mut None,
             &mut slots,

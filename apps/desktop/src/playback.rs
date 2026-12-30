@@ -3892,26 +3892,24 @@ impl Playback {
             session,
             unavailable,
         );
-        let mut stale = Vec::new();
-        let (launches, superseded_strata) = poll_studio(
+        let polled = poll_studio(
             output.control(),
             session,
             &mut self.studio_requests,
-            &mut stale,
             &mut self.device_action,
             &mut self.scene_snapshot,
             &mut self.slots,
             &mut self.error,
         );
-        self.superseded_strata = superseded_strata;
-        for launch in launches {
+        self.superseded_strata = polled.superseded_strata;
+        for launch in polled.launches {
             on_launch(launch);
         }
         if !unavailable && output.control().play_after_group_launch(stamp(session)) {
             self.external_midi.playing(true);
             self.playing = true;
         }
-        self.send_waiting_actions(session, snapshot.stamp, stale);
+        self.send_waiting_actions(session, snapshot.stamp, polled.stale);
         let Some(output) = &mut self.output else {
             return;
         };
@@ -4925,18 +4923,24 @@ fn disconnect_script_requests(
     }
 }
 
+struct PolledStudio {
+    launches: Vec<StudioPlayback>,
+    stale: Vec<StudioPlayback>,
+    superseded_strata: Option<SessionRequestId>,
+}
+
 fn poll_studio(
     control: &mut ndms_realtime::Control,
     session: &mut ProjectSession,
     requests: &mut HashMap<SessionRequestId, Option<StudioRequest>>,
-    stale: &mut Vec<StudioPlayback>,
     device_action: &mut Option<device_actions::Pending>,
     scene_snapshot: &mut Option<scene_capture::Pending>,
     slots: &mut BTreeMap<usize, SlotState>,
     error: &mut Option<String>,
-) -> (Vec<StudioPlayback>, Option<SessionRequestId>) {
+) -> PolledStudio {
     let mut superseded_strata = None;
     let mut launches = Vec::new();
+    let mut stale = Vec::new();
     while let Some(receipt) = control.poll_session_receipt() {
         if device_actions::Pending::finish_if_matched(device_action, session, receipt) {
             continue;
@@ -5061,7 +5065,11 @@ fn poll_studio(
             _ => {}
         }
     }
-    (launches, superseded_strata)
+    PolledStudio {
+        launches,
+        stale,
+        superseded_strata,
+    }
 }
 
 fn update_transport_snapshot(previous: &mut Option<Snapshot>, snapshot: Snapshot) -> bool {
