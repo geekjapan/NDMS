@@ -461,6 +461,8 @@ const _: () = {
 #[derive(Default)]
 pub struct RoutedMidiCapture {
     pub events: Vec<RoutedMidiEvent>,
+    /// `(wrap, frame, track)` for each source whose Session slot changed during the capture.
+    pub slot_resets: Vec<(usize, u64, usize)>,
     pub wraps: usize,
     /// Frames rendered since the events were last taken. Each event's offset counts from there.
     pub frames: u32,
@@ -476,6 +478,16 @@ impl RoutedMidiCapture {
         self.events.capacity() != 0
     }
 
+    pub(crate) fn reserve(&mut self, capacity: usize) -> Result<(), RenderError> {
+        self.events
+            .try_reserve_exact(capacity)
+            .map_err(|_| RenderError::MidiCapacity)?;
+        self.slot_resets
+            .try_reserve_exact(PLAYER_EVENTS)
+            .map_err(|_| RenderError::MidiCapacity)?;
+        Ok(())
+    }
+
     pub(crate) fn follow_source_wires(&mut self) {
         self.source_wires = true;
     }
@@ -483,9 +495,28 @@ impl RoutedMidiCapture {
     /// Forget what was taken and keep the reserved buffer.
     pub fn clear(&mut self) {
         self.events.clear();
+        self.slot_resets.clear();
         self.wraps = 0;
         self.frames = 0;
         self.lost = false;
+    }
+
+    fn push_slot_reset(&mut self, start: u64, frame_offset: u32, track: usize) -> bool {
+        let frame = start.saturating_add(u64::from(frame_offset));
+        let mut kept = push_bounded(&mut self.slot_resets, (self.wraps, frame, track));
+        if self.source_wires {
+            let event = MidiEvent {
+                frame_offset,
+                track,
+                role: 0,
+                channel: 0,
+                kind: MidiEventKind::AllNotesOff,
+            };
+            kept &= self.push(start, None, event);
+        } else {
+            self.lost |= !kept;
+        }
+        kept || self.source_wires
     }
 
     /// Whether a source's own wire carries this event into the capture.
@@ -1223,6 +1254,8 @@ impl MidiRender {
             audio,
             loop_releases,
             seam,
+            routes,
+            routed_capture,
             ..
         } = self;
         ordered.clear();
@@ -1251,16 +1284,28 @@ impl MidiRender {
             },
             |change, capture| {
                 if change.started || change.frame_offset != 0 || !*dispatched_stops {
+                    let frame = start.saturating_add(u64::from(change.frame_offset));
                     transition_overflow |= !push_bounded(
                         transitions,
                         SessionTransition {
                             track: change.track,
                             scene: change.scene,
-                            frame: start.saturating_add(u64::from(change.frame_offset)),
+                            frame,
                             started: change.started,
                             capture,
                         },
                     );
+                    if routed_capture.enabled()
+                        && routes
+                            .as_ref()
+                            .is_some_and(|routes| routes.feeds(change.track, |_| true))
+                    {
+                        transition_overflow |= !routed_capture.push_slot_reset(
+                            start,
+                            change.frame_offset,
+                            change.track,
+                        );
+                    }
                 }
             },
             |clock| {

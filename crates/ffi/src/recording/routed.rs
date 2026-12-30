@@ -85,12 +85,34 @@ pub(crate) fn capture(
     // The same song frame can occur on both sides of a wrap in a single callback.
     let order = |event: &RoutedMidiEvent| (event.wrap, event.frame);
     capture.events.sort_by_key(order);
+    capture
+        .slot_resets
+        .sort_by_key(|&(wrap, frame, track)| (wrap, frame, track));
+    capture.slot_resets.dedup();
     let result = (|| {
         let mut wraps = 0;
+        let mut reset = 0;
         for frame in capture
             .events
             .chunk_by(|left, right| order(left) == order(right))
         {
+            let target = order(&frame[0]);
+            while let Some(&(wrap, at, track)) = capture.slot_resets.get(reset)
+                && (wrap, at) <= target
+            {
+                if let Some(replace) = replace
+                    && wrap > wraps
+                {
+                    super::advance_arrangement(
+                        engine,
+                        ArrangementAdvance::Wraps(wrap - wraps),
+                        replace,
+                    );
+                }
+                wraps = wrap;
+                slot_changed(engine, track, at, playing);
+                reset += 1;
+            }
             if let Some(replace) = replace
                 && frame[0].wrap > wraps
             {
@@ -102,6 +124,19 @@ pub(crate) fn capture(
             }
             wraps = frame[0].wrap;
             capture_frame(engine, frame, playing)?;
+        }
+        for &(wrap, at, track) in &capture.slot_resets[reset..] {
+            if let Some(replace) = replace
+                && wrap > wraps
+            {
+                super::advance_arrangement(
+                    engine,
+                    ArrangementAdvance::Wraps(wrap - wraps),
+                    replace,
+                );
+            }
+            wraps = wrap;
+            slot_changed(engine, track, at, playing);
         }
         if let Some(replace) = replace
             && capture.wraps > wraps
@@ -344,12 +379,59 @@ fn close(
     lane.notes.len() != before
 }
 
-/// A jump of the rolling song ends the keys that somebody holds on a source, like everything
-/// else that the source sent (RenderBlockLoop.cpp:429-445). The renderer ends its clip notes.
+/// Starting, switching or stopping a source track's Session slot resets its routed output,
+/// including any live keys held on it (RenderMidiAndSynth.cpp:595-617).
+pub(crate) fn slot_changed(engine: &mut Engine, track: usize, frame: u64, playing: bool) {
+    let Some(source) = engine.track_id(track) else {
+        return;
+    };
+    let beat = if playing {
+        engine.beat_at_seconds(frame as f64 / engine.sample_rate())
+    } else {
+        crate::transport::record_position(engine)
+    };
+    engine
+        .recording
+        .routed_presses
+        .retain(|press| press.source != source);
+    if let Some(take) = &mut engine.recording.take {
+        for lane in &mut take.midi {
+            take.midi_dirty |= close(
+                lane,
+                take.pass,
+                beat,
+                &mut engine.note_expressions,
+                |note| note.on.source == source,
+            );
+        }
+    }
+}
+
+/// A jump of the rolling song ends the keys that somebody holds on an arrangement source,
+/// leaving sources whose Session slot is playing alone (RenderBlockLoop.cpp:429-445).
 pub(crate) fn jump(engine: &mut Engine, beat: f64) {
     let played = crate::transport::record_position(engine);
     let rolling = engine.playing();
-    clear_presses(&mut engine.recording, !rolling);
+    let active_sources: std::collections::BTreeSet<i32> = if rolling {
+        engine
+            .cached_session_renderer()
+            .map(|renderer| {
+                (0..engine.track_count().max(0) as usize)
+                    .filter(|&index| renderer.active_slot(index).is_some())
+                    .filter_map(|index| engine.track_id(index))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    engine.recording.routed_presses.retain(|press| {
+        if rolling {
+            active_sources.contains(&press.source)
+        } else {
+            press.token >> 63 != 0
+        }
+    });
     if rolling && let Some(take) = &mut engine.recording.take {
         // A slot runs on through the jump.
         let beat = if take.slots.is_empty() { beat } else { played };
@@ -359,7 +441,10 @@ pub(crate) fn jump(engine: &mut Engine, beat: f64) {
                 take.pass,
                 beat,
                 &mut engine.note_expressions,
-                |note| note.token.is_some_and(|token| token >> 63 != 0),
+                |note| {
+                    !active_sources.contains(&note.on.source)
+                        && note.token.is_some_and(|token| token >> 63 != 0)
+                },
             );
         }
     }
@@ -441,6 +526,10 @@ mod tests {
         nota_engine_create, nota_engine_destroy, nota_engine_render_offline_at,
         nota_transport_seek, nota_transport_stop,
         recording::nota_engine_set_recording,
+        session::{
+            nota_session_set_launch_quant,
+            playback::{nota_session_launch_slot, nota_session_track_back_to_arrangement},
+        },
         transport::{nota_transport_set_loop, nota_transport_set_loop_record_mode},
     };
 
@@ -506,6 +595,89 @@ mod tests {
         assert_eq!(held(), 1);
         nota_engine_destroy(handle);
         assert_eq!(recorded, Some((64, 1.0, 3.0)));
+    }
+
+    #[test]
+    fn f0694_a_slot_change_of_the_source_ends_its_live_key() {
+        // RenderMidiAndSynth.cpp:595-617 resets a source's output when its slot starts or stops,
+        // and RenderBlockLoop.cpp:429-437 leaves a source alone during a rolling seek while its
+        // slot plays.
+        let handle = nota_engine_create();
+        let (source, destination) = access(handle, (0, 0), (0, 0), |engine| {
+            engine.set_bpm(120.0).unwrap();
+            let source = engine
+                .add_track_row(json!({
+                    "type": 1, "instrument": {"kind": 0},
+                    "sessionSlots": [
+                        {"scene": 0, "lengthBeats": 4.0, "notes": []},
+                        {"scene": 1, "lengthBeats": 4.0, "notes": []}
+                    ]
+                }))
+                .unwrap();
+            let destination = engine
+                .add_track_row(json!({
+                    "type": 1, "instrument": {"kind": 0}, "armed": true,
+                    "midiFromTracks": [engine.track_index(source).unwrap()]
+                }))
+                .unwrap();
+            (source, destination)
+        });
+        assert_eq!(nota_session_set_launch_quant(handle, 1.0), NotaResult::Ok);
+        let render = |frames| {
+            let mut output = vec![0.0; frames as usize * 2];
+            assert_eq!(
+                unsafe {
+                    nota_engine_render_offline_at(handle, output.as_mut_ptr(), frames, 48_000.0)
+                },
+                NotaResult::Ok
+            );
+        };
+        let held = || access(handle, 0, 0, |engine| engine.recording.routed_presses.len());
+        render(256);
+        assert_eq!(nota_engine_set_recording(handle, 1), NotaResult::Ok);
+        render(24_000);
+        // Key 64 starts at beat 1.0; slot 0 launches at beat 2.0 (inside the next 36_000-frame block).
+        assert_eq!(nota_track_note_on(handle, source, 64, 0.8), NotaResult::Ok);
+        render(12_000);
+        assert_eq!(held(), 1);
+        assert_eq!(nota_session_launch_slot(handle, source, 0), NotaResult::Ok);
+        render(24_000);
+        assert_eq!(held(), 0);
+        assert_eq!(nota_track_note_off(handle, source, 64), NotaResult::Ok);
+        // While slot 0 plays, a rolling seek keeps a live key held on the source.
+        assert_eq!(nota_track_note_on(handle, source, 67, 0.8), NotaResult::Ok);
+        render(12_000);
+        assert_eq!(held(), 1);
+        assert_eq!(nota_transport_seek(handle, 8.0), NotaResult::Ok);
+        assert_eq!(held(), 1);
+        // Returning the source track to the arrangement ends that live key.
+        assert_eq!(
+            nota_session_track_back_to_arrangement(handle, source),
+            NotaResult::Ok
+        );
+        assert_eq!(held(), 0);
+        assert_eq!(nota_track_note_off(handle, source, 67), NotaResult::Ok);
+        render(256);
+        assert_eq!(nota_engine_set_recording(handle, 0), NotaResult::Ok);
+        let mut recorded = Vec::new();
+        assert_eq!(
+            change(handle, |engine| {
+                let index = engine.track_index(destination).unwrap();
+                let clip = &engine.document().manifest()["tracks"][index]["midiClips"][0];
+                let start = clip["startBeat"].as_f64().unwrap_or(0.0);
+                recorded.extend(clip["notes"].as_array().unwrap().iter().map(|note| {
+                    (
+                        note["pitch"].as_i64().unwrap(),
+                        start + note["start"].as_f64().unwrap(),
+                        note["length"].as_f64().unwrap(),
+                    )
+                }));
+                Ok(())
+            }),
+            NotaResult::Ok
+        );
+        nota_engine_destroy(handle);
+        assert_eq!(recorded, [(64, 1.0, 1.0), (67, 2.5, 5.5)]);
     }
 
     #[test]

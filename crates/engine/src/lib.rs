@@ -2003,10 +2003,7 @@ impl Renderer {
         if let Some(midi) = &mut self.midi
             && midi.has_routed_inputs()
         {
-            midi.routed_capture
-                .events
-                .try_reserve_exact(capacity)
-                .map_err(|_| RenderError::MidiCapacity)?;
+            midi.routed_capture.reserve(capacity)?;
         }
         Ok(())
     }
