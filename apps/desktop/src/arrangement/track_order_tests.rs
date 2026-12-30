@@ -768,6 +768,7 @@ fn f1933_track_header_menu_orders_actions_and_deletes_the_captioned_selection() 
         "Vocals · Audio · 3",
         "Track height",
         "Rename track…",
+        // The item names the track's input by its short label (ArrangementView.cs:2931-2957).
         "Record input · In 1/2",
         "Automation lane",
         "Live freeze",

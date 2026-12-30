@@ -48,16 +48,14 @@ fn switches(events: &[(u64, MidiEvent)], key: u8) -> Vec<(u64, bool, u8)> {
     events
         .iter()
         .filter_map(|(frame, event)| match event.kind {
-            MidiEventKind::ArticulationAction(ArticulationAction::KeyOn { pitch, .. })
-                if pitch == key =>
-            {
-                Some((*frame, true, event.channel))
-            }
-            MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch, .. })
-                if pitch == key =>
-            {
-                Some((*frame, false, event.channel))
-            }
+            MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOn { pitch, .. },
+                ..
+            } if pitch == key => Some((*frame, true, event.channel)),
+            MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOff { pitch, .. },
+                ..
+            } if pitch == key => Some((*frame, false, event.channel)),
             _ => None,
         })
         .collect()
@@ -87,18 +85,27 @@ fn overlapping_clips_reselect_latches_and_share_keys_across_articulations() {
     );
     assert!(matches!(
         arrangement[1].1.kind,
-        MidiEventKind::ArticulationAction(ArticulationAction::KeyOn { pitch: 24, .. })
+        MidiEventKind::ArticulationAction {
+            action: ArticulationAction::KeyOn { pitch: 24, .. },
+            ..
+        }
     ));
     assert_eq!(
         arrangement[2].1.kind,
-        MidiEventKind::ArticulationAction(ArticulationAction::Control {
-            controller: 58,
-            value: 81
-        })
+        MidiEventKind::ArticulationAction {
+            action: ArticulationAction::Control {
+                controller: 58,
+                value: 81
+            },
+            addressed: false,
+        }
     );
     assert_eq!(
         arrangement[3].1.kind,
-        MidiEventKind::ArticulationAction(ArticulationAction::Program { program: 12 })
+        MidiEventKind::ArticulationAction {
+            action: ArticulationAction::Program { program: 12 },
+            addressed: false,
+        }
     );
     assert!(matches!(
         arrangement[4].1.kind,
@@ -151,7 +158,10 @@ fn loop_seam_releases_indexed_keys_before_the_new_latch() {
         .position(|(_, event)| {
             matches!(
                 event.kind,
-                MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch: 30, .. })
+                MidiEventKind::ArticulationAction {
+                    action: ArticulationAction::KeyOff { pitch: 30, .. },
+                    ..
+                }
             )
         })
         .unwrap();
@@ -160,7 +170,10 @@ fn loop_seam_releases_indexed_keys_before_the_new_latch() {
         .position(|(_, event)| {
             matches!(
                 event.kind,
-                MidiEventKind::ArticulationAction(ArticulationAction::KeyOn { pitch: 24, .. })
+                MidiEventKind::ArticulationAction {
+                    action: ArticulationAction::KeyOn { pitch: 24, .. },
+                    ..
+                }
             )
         })
         .unwrap();

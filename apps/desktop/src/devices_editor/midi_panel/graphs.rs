@@ -2,7 +2,9 @@
 // Note maps and telemetry graphs follow Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use eframe::egui::{self, Color32, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use eframe::egui::{
+    self, Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
 
 use super::{Panel, note, pitch};
 use crate::theme;
@@ -341,6 +343,57 @@ pub(super) fn random(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
             );
         }
     }
+}
+
+/// How the dice fall, and the notes at the ends of their range.
+pub(super) fn dice(ui: &mut Ui, panel: &Panel<'_>) {
+    let bins = ndms_midi_effects::dice_histogram(panel.i(6), panel.i(10).max(0));
+    let (well, painter) = plot(ui, 34.0, Sense::hover());
+    let r = well.rect.shrink2(vec2(3.0, 2.0));
+    let width = (r.width() - (bins.len() - 1) as f32) / bins.len() as f32;
+    let ink = ui.visuals().strong_text_color();
+    for (index, bin) in bins.into_iter().enumerate() {
+        let left = r.left() + index as f32 * (width + 1.0);
+        let height = (bin * r.height()).max(2.0);
+        let bar = Rect::from_min_max(
+            pos2(left, r.bottom() - height),
+            pos2(left + width.max(1.0), r.bottom()),
+        );
+        let ink = if index == bins.len() / 2 {
+            ink
+        } else {
+            ink.gamma_multiply(0.63)
+        };
+        painter.rect_filled(bar, 1.0, ink);
+    }
+    let range = panel.i(1);
+    well.on_hover_text("The shape of the roll: how often each step comes up");
+    let (axis, painter) =
+        ui.allocate_painter(vec2(ui.available_width().max(1.0), 12.0), Sense::hover());
+    let font = egui::FontId::proportional(10.0);
+    let color = ui.visuals().weak_text_color();
+    for (align, at, text) in [
+        (
+            Align2::LEFT_CENTER,
+            axis.rect.left_center(),
+            format!("−{range} st"),
+        ),
+        (Align2::CENTER_CENTER, axis.rect.center(), "0".to_owned()),
+        (
+            Align2::RIGHT_CENTER,
+            axis.rect.right_center(),
+            format!("+{range} st"),
+        ),
+    ] {
+        painter.text(at, align, text, font.clone(), color);
+    }
+    axis.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Label,
+            true,
+            format!("Dice range −{range} to +{range} semitones"),
+        )
+    });
 }
 
 #[derive(Clone)]

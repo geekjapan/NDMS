@@ -26,9 +26,9 @@ enum Section {
 }
 
 const SECTIONS: [Section; 3] = [Section::Io, Section::Sends, Section::Mixer];
-/// Side by side, a section is this wide and has two lines (SessionView.Axis.cs:69-71).
-const ACROSS_WIDTH: f32 = 128.;
-const LINE_GAP: f32 = 2.;
+/// Side by side, a section is as wide as a track column (SessionView.cs:37, SessionView.Mixer.cs:99).
+const ACROSS_WIDTH: f32 = 124.;
+/// Above each section under the grid (SessionView.Mixer.cs:31).
 const SECTION_TOP: f32 = 6.;
 pub(super) const SEND_ROWS: u8 = 4;
 
@@ -72,7 +72,6 @@ impl Section {
         }
     }
 
-    /// The rows from top to bottom under a column.
     fn rows(self, returns: usize) -> Vec<Row> {
         match self {
             Self::Io => vec![Row::Input, Row::Monitor, Row::Output],
@@ -81,47 +80,19 @@ impl Section {
         }
     }
 
+    /// The height of the rows without the space above them (SessionView.Axis.cs:65-73).
     fn height(self, returns: usize) -> f32 {
-        self.rows(returns)
-            .into_iter()
-            .map(|row| row.height() + LINE_GAP)
-            .sum::<f32>()
-            - LINE_GAP
-            + SECTION_TOP
+        let rows = self.rows(returns);
+        rows.iter().map(|row| row.height() + ROW_GAP).sum::<f32>() - ROW_GAP
     }
 
-    /// The same controls on two lines beside a lane. Its input monitoring stands before them.
-    fn lines(self, area: Rect, returns: usize) -> Vec<(Row, Rect)> {
-        let line = compact::BAR_HEIGHT;
-        let top = area.center().y - line - LINE_GAP / 2.;
-        let at = |x: f32, row: usize, width: f32, height: f32| {
-            let y = top + row as f32 * (line + LINE_GAP) + (line - height) / 2.;
-            Rect::from_min_size(pos2(area.left() + x, y), vec2(width, height))
-        };
-        let full = area.width();
-        let half = (full - 4.) / 2.;
-        match self {
-            Self::Io => vec![
-                (Row::Input, at(0., 0, full, line)),
-                (Row::Output, at(0., 1, full, line)),
-            ],
-            Self::Sends => (0..returns)
-                .map(|send| {
-                    let x = (send % 2) as f32 * (half + 4.);
-                    (Row::Send(send), at(x, send / 2, half, line))
-                })
-                .collect(),
-            Self::Mixer => {
-                let bar = full - compact::PAN_WIDTH - 4.;
-                let keys = 48.;
-                vec![
-                    (Row::Volume, at(0., 0, bar, line)),
-                    (Row::Pan, at(bar + 4., 0, compact::PAN_WIDTH, line)),
-                    (Row::Keys, at(0., 1, keys, line)),
-                    (Row::Meter, at(keys + 4., 1, full - keys - 4., 6.)),
-                ]
-            }
-        }
+    /// The rows from `top` downwards.
+    fn stack(self, returns: usize, mut top: f32) -> impl Iterator<Item = (Row, f32)> {
+        self.rows(returns).into_iter().map(move |row| {
+            let at = top;
+            top += row.height() + ROW_GAP;
+            (row, at)
+        })
     }
 }
 
@@ -129,15 +100,12 @@ impl Section {
 #[derive(Clone, Copy)]
 pub(in crate::studio) struct Sections {
     on: [bool; 3],
-    /// Whether each had room when the grid was last drawn.
-    fit: [bool; 3],
 }
 
 impl Default for Sections {
     fn default() -> Self {
         Self {
             on: [false, true, true],
-            fit: [true; 3],
         }
     }
 }
@@ -147,7 +115,7 @@ impl Sections {
         for (index, section) in SECTIONS.into_iter().enumerate() {
             let on = self.on[index];
             let name = language.text(section.toggle());
-            let mut toggle = ui.selectable_label(on, language.text(section.title()));
+            let toggle = ui.selectable_label(on, language.text(section.title()));
             toggle.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::WidgetType::SelectableLabel,
@@ -156,42 +124,23 @@ impl Sections {
                     name,
                 )
             });
-            toggle = toggle.on_hover_text(name);
-            if on && !self.fit[index] {
-                toggle = toggle.on_hover_text(
-                    language.text("There is no room for this section. Make the view larger."),
-                );
-            }
-            if toggle.clicked() {
+            if toggle.on_hover_text(name).clicked() {
                 self.on[index] = !on;
-                self.fit[index] = true;
             }
         }
     }
 
     pub(super) fn routing(self) -> bool {
-        self.on[0] && self.fit[0]
+        self.on[0]
     }
 
-    /// The sections to draw in `room`. The mixer has the first claim to it, then the sends.
-    fn choose(&mut self, returns: usize, room: f32, size: impl Fn(Section) -> f32) -> Vec<Section> {
-        let mut room = room;
-        let mut drawn = [false; 3];
-        for index in [2, 1, 0] {
-            let section = SECTIONS[index];
-            if !self.on[index] || matches!(section, Section::Sends) && returns == 0 {
-                continue;
-            }
-            let size = size(section);
-            self.fit[index] = size <= room;
-            if self.fit[index] {
-                drawn[index] = true;
-                room -= size;
-            }
-        }
-        (0..3)
-            .filter(|&index| drawn[index])
-            .map(|index| SECTIONS[index])
+    /// The sections that are on. Without a return there are no sends to show.
+    fn shown(self, returns: usize) -> Vec<Section> {
+        SECTIONS
+            .into_iter()
+            .zip(self.on)
+            .filter(|&(section, on)| on && (returns > 0 || !matches!(section, Section::Sends)))
+            .map(|(section, _)| section)
             .collect()
     }
 }
@@ -200,49 +149,43 @@ impl Sections {
 pub(super) struct Drawn<'a> {
     mix: SessionMix<'a>,
     sections: Vec<Section>,
+    returns: usize,
     /// Volume and pan of every track, in the project's order.
     readings: Vec<[f64; 2]>,
-    /// The height under the grid, or the width beside the lanes.
-    pub(super) size: f32,
+}
+
+impl Drawn<'_> {
+    fn heights(&self) -> impl Iterator<Item = f32> {
+        let sections = self.sections.iter();
+        sections.map(|section| section.height(self.returns))
+    }
+
+    /// The height of the strip under the grid.
+    pub(super) fn height(&self) -> f32 {
+        let sections = self.heights().map(|height| SECTION_TOP + height + ROW_GAP);
+        sections.sum::<f32>() - ROW_GAP
+    }
+
+    /// The width of the strip beside the lanes.
+    pub(super) fn width(&self) -> f32 {
+        self.sections.len() as f32 * (ACROSS_WIDTH + ROW_GAP) - ROW_GAP
+    }
+
+    /// A lane is as tall as a slot, or as the tallest section (SessionView.Axis.cs:81).
+    pub(super) fn lane(&self) -> f32 {
+        self.heights().fold(CELL_HEIGHT, f32::max)
+    }
 }
 
 impl<'a> GridControls<'a> {
-    pub(super) fn sections_below(
-        &mut self,
-        grid: &SessionGrid,
-        ui: &Ui,
-        room: f32,
-    ) -> Option<Drawn<'a>> {
-        let returns = grid.returns.len();
-        self.sections(grid, ui, room, |section| section.height(returns))
-    }
-
-    pub(super) fn sections_beside(
-        &mut self,
-        grid: &SessionGrid,
-        ui: &Ui,
-        room: f32,
-    ) -> Option<Drawn<'a>> {
-        let gap = ui.spacing().item_spacing.x;
-        self.sections(grid, ui, room, |_| ACROSS_WIDTH + gap)
-    }
-
-    fn sections(
-        &mut self,
-        grid: &SessionGrid,
-        ui: &Ui,
-        room: f32,
-        size: impl Fn(Section) -> f32,
-    ) -> Option<Drawn<'a>> {
+    pub(super) fn drawn(&self, grid: &SessionGrid, ui: &Ui) -> Option<Drawn<'a>> {
         let mix = self.mix?;
-        let sections = self.sections.choose(grid.returns.len(), room, &size);
-        if sections.is_empty() {
-            return None;
-        }
-        Some(Drawn {
+        let returns = grid.returns.len();
+        let sections = self.sections.shown(returns);
+        (!sections.is_empty()).then(|| Drawn {
             mix,
-            size: sections.iter().map(|&section| size(section)).sum(),
             sections,
+            returns,
             readings: compact::track_readings(ui, self.session, mix.song, mix.beat),
         })
     }
@@ -260,47 +203,27 @@ impl<'a> GridControls<'a> {
         let mut top = 0.;
         for section in &drawn.sections {
             top += SECTION_TOP;
-            for row in section.rows(grid.returns.len()) {
-                rows.push((row, top));
-                top += row.height() + LINE_GAP;
-            }
-            top -= LINE_GAP;
+            rows.extend(section.stack(drawn.returns, top));
+            top += section.height(drawn.returns) + ROW_GAP;
         }
-        let at = |area: Rect, (row, top): (Row, f32)| {
-            Rect::from_min_size(
-                area.min + vec2(4., top),
-                vec2(area.width() - 8., row.height()),
-            )
-        };
-        let language = self.track_menu.language;
+        // A view lower than the strip cuts it at its edge, as the pinned grid does.
+        let height = drawn.height().min(ui.available_height()).max(0.);
         ui.horizontal(|ui| {
-            let (rail, _) =
-                ui.allocate_exact_size(vec2(SCENE_WIDTH, drawn.size), egui::Sense::hover());
+            let (rail, _) = ui.allocate_exact_size(vec2(SCENE_WIDTH, height), egui::Sense::hover());
             for &(row, top) in &rows {
-                let name = match row {
-                    Row::Input => language.text("Input"),
-                    Row::Monitor => language.text("Input monitoring"),
-                    Row::Output => language.text("Output"),
-                    Row::Pan => language.text("Pan"),
-                    Row::Volume => language.text("Volume"),
-                    Row::Send(send) => {
-                        let (bus, name) = &grid.returns[send];
-                        self.rail_label(ui, at(rail, (row, top)), &send_name(*bus, name));
-                        continue;
-                    }
-                    Row::Meter | Row::Keys => continue,
-                };
-                self.rail_label(ui, at(rail, (row, top)), name);
+                if let Some(name) = self.row_name(grid, row) {
+                    self.rail_label(ui, row_rect(rail, row, top), rail, &name);
+                }
             }
             for column in tracks.iter().copied().map(Some).chain([None]) {
-                let (area, _) =
-                    ui.allocate_exact_size(vec2(width, drawn.size), egui::Sense::hover());
+                let (area, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
                 if !ui.is_rect_visible(area) {
                     continue;
                 }
                 let mut cell = column_ui(ui, area, column);
                 for &(row, top) in &rows {
-                    self.section_row(grid, &mut cell, at(area, (row, top)), row, column, drawn);
+                    let rect = row_rect(area, row, top);
+                    self.section_row(grid, &mut cell, rect, row, column, drawn);
                 }
             }
         });
@@ -315,29 +238,62 @@ impl<'a> GridControls<'a> {
         drawn: &Drawn<'_>,
     ) {
         let whole = ui.max_rect();
-        let gap = ui.spacing().item_spacing.x;
         for (index, section) in drawn.sections.iter().enumerate() {
             let area = Rect::from_min_size(
-                whole.min + vec2(index as f32 * (ACROSS_WIDTH + gap), 0.),
+                whole.min + vec2(index as f32 * (ACROSS_WIDTH + ROW_GAP), 0.),
                 vec2(ACROSS_WIDTH, whole.height()),
             );
             let column = match lane {
                 Lane::Heading => {
-                    self.rail_label(ui, area, self.track_menu.language.text(section.title()));
+                    let title = self.track_menu.language.text(section.title());
+                    self.rail_label(ui, area, whole, title);
                     continue;
                 }
                 Lane::Track(track) => Some(track),
                 Lane::Master => None,
             };
             let mut cell = column_ui(ui, whole, column);
-            for (row, rect) in section.lines(area, grid.returns.len()) {
+            let top = (whole.height() - section.height(drawn.returns)) / 2.;
+            for (at, (row, top)) in section.stack(drawn.returns, top).enumerate() {
+                let rect = row_rect(area, row, top);
+                // No rail names the rows here, so a row without a tooltip of its own shows its name
+                // (SessionView.Mixer.cs:134, 160, 280-284).
+                let named = match (row, column) {
+                    (Row::Input, Some(track)) => !track.kind.editable(),
+                    (Row::Send(_), Some(track)) => track.kind != TrackKind::Return,
+                    (Row::Output, _) | (Row::Send(_) | Row::Pan, None) => false,
+                    _ => true,
+                };
                 self.section_row(grid, &mut cell, rect, row, column, drawn);
+                // Above the control, which would keep the pointer from an area below it.
+                if let Some(name) = self.row_name(grid, row).filter(|_| named) {
+                    let id = cell.id().with((index, at));
+                    let row = cell.interact(rect, id, egui::Sense::hover());
+                    row.on_hover_text(name);
+                }
             }
         }
     }
 
-    fn rail_label(&self, ui: &Ui, rect: Rect, text: &str) {
-        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    fn row_name(&self, grid: &SessionGrid, row: Row) -> Option<String> {
+        let name = match row {
+            Row::Input => "Input",
+            Row::Monitor => "Input monitoring",
+            Row::Output => "Output",
+            Row::Pan => "Pan",
+            Row::Volume => "Volume",
+            Row::Send(send) => {
+                let (bus, name) = &grid.returns[send];
+                return Some(send_name(*bus, name));
+            }
+            Row::Meter | Row::Keys => return None,
+        };
+        Some(self.track_menu.language.text(name).to_owned())
+    }
+
+    fn rail_label(&self, ui: &Ui, rect: Rect, shown: Rect, text: &str) {
+        let clip = rect.intersect(shown).intersect(ui.clip_rect());
+        let painter = ui.painter().with_clip_rect(clip);
         painter.text(
             rect.left_center() + vec2(3., 0.),
             Align2::LEFT_CENTER,
@@ -565,6 +521,14 @@ pub(super) enum Lane<'a> {
     Heading,
     Track(&'a TrackColumn),
     Master,
+}
+
+/// One row of a section, four points in from both sides of its column.
+fn row_rect(area: Rect, row: Row, top: f32) -> Rect {
+    Rect::from_min_size(
+        area.min + vec2(4., top),
+        vec2(area.width() - 8., row.height()),
+    )
 }
 
 fn letter(bus: u8) -> char {

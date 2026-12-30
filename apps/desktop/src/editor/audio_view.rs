@@ -9,6 +9,7 @@ use eframe::egui::{
 use ndms_session::{ClipAdsr, ClipId, Stamp};
 use serde_json::Value;
 
+use super::adsr_panel::{curve_text, level_text, time_text};
 use crate::song::Waveform;
 use crate::theme::{AMBER, WaveformStyle, color, role};
 
@@ -225,8 +226,37 @@ fn attack_level(adsr: ClipAdsr) -> f64 {
     if adsr.decay > 0.0 { 1.0 } else { adsr.sustain }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
+/// Stages that overlap give way in the order Nota reads them (ClipAdsrEditing.cs:152-163).
+pub(super) fn fit(mut a: ClipAdsr, length: f64) -> ClipAdsr {
+    a.attack = a.attack.min(length);
+    a.decay = a.decay.min(length - a.attack);
+    a.release = a.release.min(length);
+    a
+}
+
+/// What a double-click or the menu of a handle writes (ClipAdsrKit.cs:140-150).
+pub(super) fn reset(handle: Handle, mut a: ClipAdsr) -> ClipAdsr {
+    if matches!(handle, Handle::Attack | Handle::Shared) {
+        a.attack = 0.0;
+        a.attack_curve = 0.0;
+    }
+    if matches!(handle, Handle::DecaySustain | Handle::Shared) {
+        a.decay = 0.0;
+        a.decay_curve = 0.0;
+        a.sustain = 1.0;
+    }
+    if handle == Handle::Release {
+        a.release = 0.0;
+        a.release_curve = 0.0;
+    }
+    if let Handle::Bend(stage) = handle {
+        *stage.curve(&mut a) = 0.0;
+    }
+    a
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Stage {
     Attack,
     Decay,
     Release,
@@ -249,7 +279,25 @@ impl Stage {
         }
     }
 
-    fn curve(self, a: &mut ClipAdsr) -> &mut f64 {
+    pub(super) fn beats(self, a: &mut ClipAdsr) -> &mut f64 {
+        match self {
+            Self::Attack => &mut a.attack,
+            Self::Decay => &mut a.decay,
+            Self::Release => &mut a.release,
+        }
+    }
+
+    /// The beats the other two stages leave to this one (ClipAdsrKit.cs:120-138).
+    pub(super) fn room(self, a: ClipAdsr, length: f64) -> f64 {
+        let others = match self {
+            Self::Attack => a.decay + a.release,
+            Self::Decay => a.attack + a.release,
+            Self::Release => a.attack + a.decay,
+        };
+        (length - others).max(0.0)
+    }
+
+    pub(super) fn curve(self, a: &mut ClipAdsr) -> &mut f64 {
         match self {
             Self::Attack => &mut a.attack_curve,
             Self::Decay => &mut a.decay_curve,
@@ -303,7 +351,7 @@ impl Stage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Handle {
+pub(super) enum Handle {
     Attack,
     DecaySustain,
     Release,
@@ -320,11 +368,22 @@ pub(crate) struct AdsrFrame {
 impl AdsrFrame {
     pub(crate) const MIN_WIDTH: f32 = 12.0;
 
-    fn fit(self, mut a: ClipAdsr) -> ClipAdsr {
-        a.attack = a.attack.min(self.length);
-        a.decay = a.decay.min(self.length - a.attack);
-        a.release = a.release.min(self.length);
-        a
+    fn fit(self, a: ClipAdsr) -> ClipAdsr {
+        fit(a, self.length)
+    }
+
+    /// The square or the dot under the pointer. The curve lines have no typed value.
+    pub(super) fn handle_at(self, pos: Pos2, a: ClipAdsr) -> Option<Handle> {
+        self.hit(pos, a, false, false)
+    }
+
+    pub(super) fn anchor(self, handle: Handle, a: ClipAdsr) -> Pos2 {
+        let [attack, decay, release] = self.points(self.fit(a));
+        match handle {
+            Handle::Release => release,
+            Handle::DecaySustain => decay,
+            _ => attack,
+        }
     }
 
     fn x(self, beat: f64) -> f32 {
@@ -432,17 +491,14 @@ impl AdsrFrame {
         let level = -f64::from(delta.y / self.rect.height());
         match handle {
             Handle::Attack => {
-                a.attack =
-                    (a.attack + beat).clamp(0.0, (self.length - a.decay - a.release).max(0.0));
+                a.attack = (a.attack + beat).clamp(0.0, Stage::Attack.room(a, self.length));
             }
             Handle::DecaySustain => {
-                a.decay =
-                    (a.decay + beat).clamp(0.0, (self.length - a.attack - a.release).max(0.0));
+                a.decay = (a.decay + beat).clamp(0.0, Stage::Decay.room(a, self.length));
                 a.sustain = (a.sustain + level).clamp(0.0, 1.0);
             }
             Handle::Release => {
-                a.release =
-                    (a.release - beat).clamp(0.0, (self.length - a.attack - a.decay).max(0.0));
+                a.release = (a.release - beat).clamp(0.0, Stage::Release.room(a, self.length));
             }
             Handle::Bend(stage) => return stage.bend(a, self.length, level),
             Handle::Shared => {}
@@ -545,19 +601,18 @@ impl AdsrFrame {
 
 impl Handle {
     fn readout(self, mut adsr: ClipAdsr, bpm: f64) -> String {
-        let ms = |beats: f64| beats * 60_000.0 / bpm.max(1.0);
+        let time = |beats: f64| time_text(beats * 60.0 / bpm.max(1.0));
         match self {
-            Self::Attack => format!("Attack {:.1} ms", ms(adsr.attack)),
-            Self::DecaySustain => {
-                let sustain = if adsr.sustain <= 0.0011 {
-                    "−∞ dB".to_owned()
-                } else {
-                    format!("{:.1} dB", 20.0 * adsr.sustain.log10())
-                };
-                format!("Decay {:.1} ms · Sustain {sustain}", ms(adsr.decay))
+            Self::Attack => format!("Attack {}", time(adsr.attack)),
+            Self::DecaySustain => format!(
+                "Decay {} · Sustain {}",
+                time(adsr.decay),
+                level_text(adsr.sustain)
+            ),
+            Self::Release => format!("Release {}", time(adsr.release)),
+            Self::Bend(stage) => {
+                format!("{stage:?} curve {}", curve_text(*stage.curve(&mut adsr)))
             }
-            Self::Release => format!("Release {:.1} ms", ms(adsr.release)),
-            Self::Bend(stage) => format!("{stage:?} curve {:+.2}", stage.curve(&mut adsr)),
             Self::Shared => String::new(),
         }
     }
@@ -732,23 +787,7 @@ pub(crate) fn adsr_interaction(
     };
     result.hot = pointer.and_then(|pos| frame.hit(pos, a, alt, double));
     if let Some(hot) = result.hot.filter(|_| double) {
-        let mut next = a;
-        if matches!(hot, Handle::Attack | Handle::Shared) {
-            next.attack = 0.0;
-            next.attack_curve = 0.0;
-        }
-        if matches!(hot, Handle::DecaySustain | Handle::Shared) {
-            next.decay = 0.0;
-            next.decay_curve = 0.0;
-            next.sustain = 1.0;
-        }
-        if hot == Handle::Release {
-            next.release = 0.0;
-            next.release_curve = 0.0;
-        }
-        if let Handle::Bend(stage) = hot {
-            *stage.curve(&mut next) = 0.0;
-        }
+        let next = reset(hot, a);
         result.preview = next;
         result.commit = (next != authored).then_some(next);
         result.owns_pointer = true;

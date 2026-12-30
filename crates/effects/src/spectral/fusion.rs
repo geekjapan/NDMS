@@ -584,7 +584,7 @@ impl Processor for Fusion {
             ring: p[11],
             formant_on: p[17] >= 0.5,
             formant_semitones: semitones,
-            transport_playing: true,
+            transport_playing: context.playing,
             beat_pos: context.beat,
             samples_per_beat,
         };

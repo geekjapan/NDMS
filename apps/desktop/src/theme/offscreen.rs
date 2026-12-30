@@ -312,7 +312,6 @@ fn preview_workspace(
         known_instruments: crate::arrangement::add_track::instrument_devices(&session).collect(),
         song: Song::read(&session, &assets),
         session,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         working_copy: None,
         assets,
         arrangement,

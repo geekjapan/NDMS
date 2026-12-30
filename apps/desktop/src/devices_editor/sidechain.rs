@@ -23,7 +23,7 @@ pub(super) struct Route {
 impl Route {
     pub(super) fn track(row: &Value) -> Self {
         Self {
-            instrument_only: row["builtinKind"] == 10,
+            instrument_only: matches!(row["builtinKind"].as_i64(), Some(10 | 30)),
             carrier: false,
             source: row["sidechainSource"]
                 .as_u64()
@@ -31,6 +31,10 @@ impl Route {
             part: row["sidechainPart"].as_i64().unwrap_or(-1),
             pre: row["sidechainTapPre"].as_bool().unwrap_or(false),
         }
+    }
+
+    pub(super) fn source(self) -> Option<usize> {
+        self.source
     }
 
     fn caption(self, tracks: &[Value], internal: &str, info: Option<&Parts>) -> String {
@@ -62,8 +66,8 @@ impl Route {
 
     pub(super) fn rack(row: Option<&Value>, kind: i32) -> Self {
         Self {
-            instrument_only: kind == 10,
-            carrier: false,
+            instrument_only: matches!(kind, 10 | 30),
+            carrier: kind == 26,
             source: row.and_then(|row| usize::try_from(row["source"].as_u64()?).ok()),
             part: row.and_then(|row| row["part"].as_i64()).unwrap_or(-1),
             pre: row.map_or_else(
@@ -139,7 +143,7 @@ pub(crate) struct Nested {
 }
 
 impl Nested {
-    fn route(self, session: &ProjectSession, owner: TrackId) -> Option<Route> {
+    pub(super) fn route(self, session: &ProjectSession, owner: TrackId) -> Option<Route> {
         let manifest = session.document().manifest();
         let bus = if owner == TrackId::MASTER {
             &manifest["master"]
@@ -163,7 +167,10 @@ pub(crate) fn nested(
     label: (Id, &str),
 ) -> Option<RackEdit> {
     let route = at.route(session, owner)?;
-    let change = picker(ui, session, owner, route, label, true, true)?;
+    let audio = u32::try_from(at.kind)
+        .ok()
+        .is_none_or(|kind| !ndms_effects::builtin_accepts_midi_key(kind));
+    let change = picker(ui, session, owner, route, label, audio, audio)?;
     Some(RackEdit::SetSidechain {
         chain: at.chain,
         slot: at.slot,

@@ -881,39 +881,40 @@ fn f2220_mcp_reports_the_effective_preferences_theme_preview() {
             )],
         )
     };
-    let check = |app: &mut Desktop, worn, stored, try_on| {
+    let check = |app: &mut Desktop, worn, single, follow| {
         let response = result(&call(app, &ctx, "list_themes", json!({}), no_review));
         assert_eq!(response["worn"], worn);
-        assert_eq!(response["choice"]["single"], stored);
-        assert_eq!(response["choice"]["followSystem"], false);
-        assert_eq!(response["tryOn"], try_on);
+        assert_eq!(response["choice"]["single"], single);
+        assert_eq!(response["choice"]["followSystem"], follow);
+        assert_eq!(response["tryOn"], false);
     };
 
     use egui::Theme::{Dark, Light};
     check(&mut app, "night-test", "night-test", false);
 
+    // The page keeps each choice as it is made (PreferencesWindow.cs:1008-1015).
     app.settings.open();
     let screen = draw(&mut app, Dark, vec![]);
     let screen = click(&mut app, &screen, "Light", Dark);
-    check(&mut app, "day-test", "night-test", true);
+    check(&mut app, "day-test", "day-test", false);
     click(&mut app, &screen, "Cancel", Dark);
+    check(&mut app, "day-test", "day-test", false);
+
+    app.settings.open();
+    let screen = draw(&mut app, Dark, vec![]);
+    let screen = click(&mut app, &screen, "Dark", Dark);
+    check(&mut app, "night-test", "night-test", false);
+    click(&mut app, &screen, "Apply", Dark);
     check(&mut app, "night-test", "night-test", false);
 
     app.settings.open();
     let screen = draw(&mut app, Dark, vec![]);
-    let screen = click(&mut app, &screen, "Light", Dark);
-    check(&mut app, "day-test", "night-test", true);
-    click(&mut app, &screen, "Apply", Dark);
-    check(&mut app, "day-test", "day-test", false);
-
-    app.settings.open();
-    let screen = draw(&mut app, Dark, vec![]);
     click(&mut app, &screen, "Follow system", Dark);
-    check(&mut app, "night-test", "day-test", true);
+    check(&mut app, "night-test", "night-test", true);
     let screen = draw(&mut app, Light, vec![]);
-    check(&mut app, "day-test", "day-test", false);
+    check(&mut app, "day-test", "night-test", true);
     click(&mut app, &screen, "Cancel", Light);
-    check(&mut app, "day-test", "day-test", false);
+    check(&mut app, "day-test", "night-test", true);
 }
 
 #[test]

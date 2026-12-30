@@ -11,7 +11,9 @@ use ndms_plugins::{
 };
 use ndms_session::{Command, ProjectSession, TrackId};
 
-use super::{POLL, WORKER_TIMEOUT, worker};
+#[cfg(test)]
+use super::WORKER_TIMEOUT;
+use super::{POLL, worker};
 use crate::devices_editor::BinarySelection;
 use crate::settings::{
     Language,
@@ -23,6 +25,9 @@ mod inventory;
 
 #[cfg(all(test, target_os = "linux"))]
 mod rescan_tests;
+
+#[cfg(all(test, unix))]
+mod registered_tests;
 
 use inventory::{Classes, Counts, Event, Job, Outcome, Scan};
 
@@ -88,6 +93,27 @@ impl BinaryInspector {
             self.candidate = None;
             self.notice = None;
         }
+    }
+
+    /// Offers a listed Audio Unit for approval. Nothing is copied, so this needs no wait.
+    pub(super) fn select_registered(
+        &mut self,
+        session: &ProjectSession,
+        unit: ndms_plugins::RegisteredUnit,
+    ) {
+        if !self.can_choose() {
+            return;
+        }
+        let request = BinarySelection {
+            stamp: session.stamp(),
+            track: None,
+            format: BinaryFormat::Au,
+            expected: None,
+            from_settings: true,
+        };
+        self.awaiting = Some(request);
+        let staged = StagedBinary::registered(unit).map_err(|error| error.to_string());
+        self.set_candidate(request, staged, Some(session));
     }
 
     pub(super) fn set_candidate(
@@ -649,22 +675,26 @@ impl BinaryInspector {
             .as_ref()
             .filter(|(request, _)| matches(request))
         {
-            let path = candidate.source_path().display().to_string();
-            ui.label(theme::secondary(
-                "Approve this exact binary before loading its code.",
-            ));
-            ui.add(egui::Label::new(theme::secondary(&path)).truncate())
-                .on_hover_text(path);
-            ui.label(theme::secondary("SHA-256"));
-            let digest = candidate.digest();
-            for bytes in digest.chunks(8) {
-                ui.label(theme::digits(
-                    bytes
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>(),
-                    11.0,
+            if let Some(unit) = candidate.unit() {
+                describe_unit(ui, unit);
+            } else {
+                let path = candidate.source_path().display().to_string();
+                ui.label(theme::secondary(
+                    "Approve this exact binary before loading its code.",
                 ));
+                ui.add(egui::Label::new(theme::secondary(&path)).truncate())
+                    .on_hover_text(path);
+                ui.label(theme::secondary("SHA-256"));
+                let digest = candidate.digest();
+                for bytes in digest.chunks(8) {
+                    ui.label(theme::digits(
+                        bytes
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>(),
+                        11.0,
+                    ));
+                }
             }
             if ui.button("Approve and scan").clicked() {
                 self.confirmed = true;
@@ -692,6 +722,33 @@ impl BinaryInspector {
     }
 }
 
+/// Shows what the user approves when macOS supplies the unit, so there is no file to compare.
+fn describe_unit(ui: &mut Ui, unit: &ndms_plugins::RegisteredUnit) {
+    let tr = crate::settings::Translation::shared(ui.ctx());
+    let plugin = &unit.descriptor;
+    ui.label(theme::secondary(
+        tr.text("Approve this Audio Unit before loading its code."),
+    ));
+    let vendor = plugin
+        .vendor
+        .as_deref()
+        .unwrap_or(tr.text("Unknown vendor"));
+    ui.label(format!("{} · {vendor}", plugin.name));
+    let [major, minor, patch] = [
+        plugin.version >> 16,
+        plugin.version >> 8 & 0xff,
+        plugin.version & 0xff,
+    ];
+    ui.label(theme::secondary(format!(
+        "{} · {} {major}.{minor}.{patch}",
+        plugin.id,
+        tr.text("Version")
+    )));
+    ui.label(theme::secondary(tr.text(
+        crate::settings::plugin_scan::registered::origin(&unit.source),
+    )));
+}
+
 fn matches_selection(session: &ProjectSession, request: BinarySelection) -> bool {
     session.stamp() == request.stamp && owner_exists(session, request)
 }
@@ -714,7 +771,7 @@ fn scan(
     std::thread::Builder::new()
         .name("ndms-approved-plugin-scan".into())
         .spawn(move || {
-            let scanned = ndms_plugins::scan_binary(&path, &binary, WORKER_TIMEOUT);
+            let scanned = ndms_plugins::scan_binary(&path, &binary, inventory::PROBE_TIMEOUT);
             // A missing scanner is not evidence of a broken plug-in.
             let launched = !matches!(
                 scanned,
@@ -1787,7 +1844,8 @@ mod tests {
                 .poll_with_worker(&ctx, Some(session), || Ok(worker.to_owned()));
         };
         let finish = |editor: &mut DeviceEditor, session: &ProjectSession| {
-            let deadline = Instant::now() + WORKER_TIMEOUT * 2;
+            // An unresponsive scanner ends after the 30 seconds of OutOfProcessScanner.h:19.
+            let deadline = Instant::now() + inventory::PROBE_TIMEOUT + WORKER_TIMEOUT;
             while editor.plugins.binaries.scanner.is_some() {
                 assert!(Instant::now() < deadline, "scan did not complete");
                 editor.poll_plugin(&ctx, Some(session));
@@ -1840,6 +1898,105 @@ mod tests {
         assert!(matches!(commands.as_slice(),
             [Command::InsertNamedHostedPlugin { plugin_id, .. }] if *plugin_id == id
         ));
+    }
+
+    #[test]
+    #[ignore = "requires the self-built slow VST2 shell and the NDMS scanner"]
+    fn f1676_one_approval_lists_every_plugin_of_a_vst2_shell_until_the_file_changes() {
+        use crate::devices_editor::{
+            DeviceEditor,
+            tests::{frame, test_context, text_position},
+        };
+        use std::{thread, time::Instant};
+
+        let scanner = PathBuf::from(std::env::var_os("NDMS_TEST_SCANNER").unwrap());
+        let fixture = PathBuf::from(std::env::var_os("NDMS_TEST_VST2_SLOW_SHELL").unwrap());
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join(fixture.file_name().unwrap());
+        std::fs::copy(&fixture, &path).unwrap();
+        let ctx = test_context();
+        let mut editor = DeviceEditor::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Instrument,
+                    name: "Shell".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        editor.poll_plugin(&ctx, Some(&session));
+        let click = |editor: &mut DeviceEditor, session: &ProjectSession, label: &str| {
+            let (shapes, _) = frame(&ctx, editor, session, track, None);
+            let at = text_position(&shapes, label);
+            frame(&ctx, editor, session, track, Some(at)).1
+        };
+        click(&mut editor, &session, "Native plug-ins");
+        let approve = |editor: &mut DeviceEditor| {
+            click(editor, &session, "Choose VST2 plug-in…");
+            let (request, _) = editor.take_binary_selection_request().unwrap();
+            let staged = StagedBinary::stage(request.format, &path).unwrap();
+            editor.set_binary_candidate(request, Ok(staged), Some(&session));
+            click(editor, &session, "Approve and scan");
+        };
+        approve(&mut editor);
+        editor
+            .plugins
+            .binaries
+            .poll_with_worker(&ctx, Some(&session), || Ok(scanner));
+        let deadline = Instant::now() + inventory::PROBE_TIMEOUT;
+        while editor.plugins.binaries.scanner.is_some() {
+            assert!(Instant::now() < deadline, "scan did not complete");
+            editor.poll_plugin(&ctx, Some(&session));
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let note = PluginId::Vst2(u32::from_be_bytes(*b"NDSN"));
+        let gain = PluginId::Vst2(u32::from_be_bytes(*b"NDSG"));
+        let mut listed = editor.browser_plugin_catalog(session.stamp().generation);
+        listed.sort_by(|left, right| left.name.cmp(&right.name));
+        let listed: Vec<_> = listed
+            .iter()
+            .map(|item| (item.id, item.name.as_str(), item.instrument))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (gain, "NDMS Shell Gain", false),
+                (note, "NDMS Shell Note", true),
+            ]
+        );
+        for (label, id) in [
+            ("Add NDMS Shell Gain", gain),
+            ("Use NDMS Shell Note as instrument", note),
+        ] {
+            let commands = click(&mut editor, &session, label);
+            assert!(matches!(commands.as_slice(),
+                [Command::InsertNamedHostedPlugin { plugin_id, .. }] if *plugin_id == id
+            ));
+        }
+
+        // One review covers the file, and another file at the same path ends it for both.
+        let binaries = &editor.plugins.binaries;
+        let approved = binaries.approved(gain).unwrap().clone();
+        assert!(approved.same_approval(binaries.approved(note).unwrap()));
+        approved.validate_for_launch().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.push(0);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(approved.validate_for_launch().is_err());
+        approve(&mut editor);
+        editor
+            .plugins
+            .binaries
+            .poll_with_worker(&ctx, Some(&session), || Err("no scanner".into()));
+        assert!(
+            editor
+                .browser_plugin_catalog(session.stamp().generation)
+                .is_empty()
+        );
     }
 
     #[test]

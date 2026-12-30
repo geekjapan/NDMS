@@ -111,7 +111,7 @@ impl MidiBlock {
             return false;
         }
         let (kind, articulation) = match event.kind.with_wire_controller() {
-            MidiEventKind::ArticulationAction(action) => (action.as_midi(), true),
+            MidiEventKind::ArticulationAction { action, .. } => (action.as_midi(), true),
             MidiEventKind::AddressedPedal { controller, value } => {
                 if !matches!(controller, 64 | 66) {
                     return false;
@@ -235,7 +235,7 @@ impl MidiBlock {
                 }
             }
             MidiEventKind::Articulation { .. }
-            | MidiEventKind::ArticulationAction(_)
+            | MidiEventKind::ArticulationAction { .. }
             | MidiEventKind::Expression { .. } => true,
             MidiEventKind::Controller { .. }
             | MidiEventKind::PitchBend { .. }

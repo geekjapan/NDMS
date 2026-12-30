@@ -696,6 +696,7 @@ impl RemotePanel {
     pub(crate) fn stop(&mut self) {
         self.clear_listening();
         if self.running() {
+            crate::daily_log::info("NDMS Remote stopped");
             self.hub.stop();
             self.drain = true;
         }
@@ -776,6 +777,15 @@ impl RemotePanel {
             self.trust.open(&self.hub, true);
         }
         let started = self.start_or_move(port, start);
+        match &started {
+            Ok(()) => crate::daily_log::info(format_args!(
+                "NDMS Remote listening on port {}",
+                self.last_port.unwrap_or(port)
+            )),
+            Err(error) => {
+                crate::daily_log::error(format_args!("NDMS Remote: {}", error.kind()));
+            }
+        }
         let now = self.hub.address();
         if before.is_some() && (started.is_ok() || now.is_none()) {
             // The clients of the old address are gone. The next tick releases what they held.

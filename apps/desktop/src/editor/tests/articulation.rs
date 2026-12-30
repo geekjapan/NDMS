@@ -39,7 +39,7 @@ fn check_articulation_menu(source: ProjectSession, ctx: Context) {
         clip: Some(0),
     };
     let assets = Assets::load(session.document(), &ctx);
-    let mut editor = Editor::default();
+    let mut editor = Editor::folded();
     let mut tick = 0;
     let mut frame = |session: &ProjectSession, events| {
         tick += 1;

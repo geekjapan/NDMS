@@ -659,7 +659,7 @@ impl Call {
                                 owner(
                                     session,
                                     transport,
-                                    ProjectOwnerCommand::DeviceParameters(edit),
+                                    ProjectOwnerCommand::DeviceParameters(Box::new(edit)),
                                 )
                             },
                         )

@@ -17,7 +17,7 @@ fn write_theme(path: &Path, id: &str, name: &str, kind: &str, panel: &str) {
 }
 
 #[test]
-fn f1916_appearance_discovers_user_themes_and_previews_with_cancel_and_persistence() {
+fn f1916_appearance_discovers_user_themes_and_keeps_each_choice() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
     let themes = root.join("Themes");
@@ -116,16 +116,20 @@ fn f1916_appearance_discovers_user_themes_and_previews_with_cancel_and_persisten
         ctx.style().visuals.window_fill,
         Color32::from_rgb(0x17, 0x25, 0x38)
     );
+    // A choice is kept as it is made (PreferencesWindow.cs:1008-1015).
     click(&mut settings, &page, "Cancel");
-    assert_eq!(ctx.style().visuals.window_fill, builtin);
+    let night = Color32::from_rgb(0x17, 0x25, 0x38);
+    assert_eq!(ctx.style().visuals.window_fill, night);
     assert!(!settings.is_open());
 
     let mut storage = Store::default();
     eframe::set_value(&mut storage, "preferences", &settings.current);
+    // A second launch. The first one takes its theme off.
+    drop(settings);
     let mut settings = Settings::with_state_root(Some(&root));
     settings.current = Preferences::load(Some(&storage));
     settings.apply_stored_appearance(&ctx);
-    assert_eq!(ctx.style().visuals.window_fill, builtin);
+    assert_eq!(ctx.style().visuals.window_fill, night);
 
     settings.open();
     let page = frame(&mut settings, egui::Theme::Dark, vec![]);
@@ -509,13 +513,15 @@ fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview()
             .unwrap()
             .nodes
             .iter()
-            .any(|(_, node)| { node.value() == Some("Choose a colour with more saturation.") })
+            .any(|(_, node)| node.value()
+                == Some("Pick a colour, not a grey — the accent has to read as a colour."))
     );
     assert_eq!(ctx.style().visuals.selection.stroke.color, live);
     let page = draw(&mut settings, vec![key(Key::Escape, Modifiers::NONE)]);
     assert!(settings.is_open());
     assert!(settings.preview().classic);
     assert_eq!(settings.preview().appearance, before);
+    assert_eq!(settings.current.appearance, before);
     assert_eq!(ctx.style().visuals.selection.stroke.color, saved);
     assert_eq!(
         page.platform_output
@@ -528,8 +534,10 @@ fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview()
     click(&mut settings, "Custom colour");
     draw(&mut settings, vec![]);
     type_hex(&mut settings, "#AA33FF");
+    assert_eq!(settings.current.appearance, before, "live, not kept yet");
     draw(&mut settings, vec![key(Key::Enter, Modifiers::NONE)]);
     assert!(!egui::Popup::is_any_open(&ctx));
+    assert_eq!(settings.current.appearance.custom_accent, [170, 51, 255]);
     assert_eq!(ctx.style().visuals.selection.stroke.color, live);
     click(&mut settings, "Apply");
     let mut storage = Store::default();
@@ -571,6 +579,201 @@ fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview()
     draw(&mut settings, vec![key(Key::Enter, Modifiers::NONE)]);
     assert_eq!(settings.preview().appearance.accent, theme::Accent::Custom);
     assert_eq!(ctx.style().visuals.selection.stroke.color, live);
+}
+
+#[test]
+fn f2090_accent_swatches_wear_the_theme_and_name_the_choice() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut settings = Settings::default();
+    settings.current.language = super::Language::English;
+    settings.apply_stored_appearance(&ctx);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    settings.open();
+    // The first frame only measures the window.
+    appearance_frame(&ctx, &mut settings, vec![]);
+    let page = appearance_frame(&ctx, &mut settings, vec![]);
+    let fills = |page: &FullOutput| {
+        page.shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.rect.size() == egui::vec2(14., 14.) => Some(r.fill),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let hex = |rgb: u32| Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+    let reads = |page: &FullOutput, text: &str| {
+        page.shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Text(shape) if shape.galley.text() == text),
+        )
+    };
+    // As Studio Dark wears them, then the chip of a custom colour that was never picked
+    // (PreferencesWindow.Accent.cs:43-44, 86-126).
+    let presets = [
+        0xFF9F1C, 0xA2C854, 0x45D1C2, 0x40C9F6, 0xBEA8FE, 0xF190E9, 0xFE90BD,
+    ];
+    assert_eq!(fills(&page)[..7], presets.map(hex));
+    assert_eq!(fills(&page).len(), 8);
+    assert!(reads(&page, "Orange"));
+    assert!(reads(&page, "New") && !reads(&page, "Current"));
+
+    appearance_frame(&ctx, &mut settings, vec![appearance_click(&page, "Aqua")]);
+    let page = appearance_frame(&ctx, &mut settings, vec![]);
+    assert!(reads(&page, "Aqua") && !reads(&page, "Orange"));
+    assert_eq!(
+        appearance_node(&page, "Aqua").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+
+    settings.draft.as_mut().unwrap().appearance = theme::Appearance {
+        accent: theme::Accent::Custom,
+        custom_accent: [0xAA, 0x33, 0xFF],
+        has_custom_accent: true,
+        light: theme::Palette::EmberPaper,
+        color_mode: theme::ColorMode::Light,
+        ..settings.current.appearance
+    };
+    let page = appearance_frame(&ctx, &mut settings, vec![]);
+    assert!(reads(&page, "Custom · #AA33FF"));
+    assert_ne!(fills(&page)[..7], presets.map(hex), "another theme");
+    settings.draft.as_mut().unwrap().language = super::Language::Japanese;
+    let page = appearance_frame(&ctx, &mut settings, vec![]);
+    assert!(reads(&page, "新しい外観") && !reads(&page, "新着"));
+    assert!(reads(&page, "カスタム · #AA33FF"));
+}
+
+#[test]
+fn f2090_the_picker_names_the_themes_that_turn_a_colour_down() {
+    let english = super::Preferences {
+        language: super::Language::English,
+        ..Preferences::default()
+    }
+    .translation();
+    for (color, note, worn) in [
+        (
+            [0x20, 0x00, 0x40],
+            "No lightness keeps this readable in Studio Dark, Ember Graphite — pick another colour. The accent stays as it was.",
+            false,
+        ),
+        (
+            [0xE0, 0xC8, 0xFF],
+            "No lightness keeps this readable in Studio Light — pick another colour. The accent stays as it was.",
+            false,
+        ),
+        (
+            [0x80, 0x80, 0x80],
+            "Pick a colour, not a grey — the accent has to read as a colour.",
+            false,
+        ),
+        (
+            [0x4C, 0x6F, 0xFF],
+            "Lightness adjusted slightly in every theme so it stays readable.",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            super::appearance::accent_note(color, &english),
+            (note.to_owned(), worn),
+            "{color:02X?}"
+        );
+    }
+    let (note, worn) = super::appearance::accent_note([0x3F, 0xA7, 0xFF], &english);
+    assert!(
+        note.starts_with("Too close to solo in Studio Light"),
+        "{note}"
+    );
+    assert!(!worn);
+}
+
+#[test]
+fn f2090_a_user_theme_shows_its_file_and_writes_its_name_in_its_own_font() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let themes = root.join("Themes");
+    fs::create_dir(&themes).unwrap();
+    for (file, id, name, family) in [
+        ("a.json", "words", "Words Theme", "Example Words"),
+        ("b.json", "missing", "Missing Theme", "Not Installed"),
+    ] {
+        let mut theme = theme::templates().studio.data().clone();
+        theme["id"] = json!(id);
+        theme["name"] = json!(name);
+        theme["formatVersion"] = json!(2);
+        theme["font"] = json!({"family": family});
+        fs::write(themes.join(file), theme.to_string()).unwrap();
+    }
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    theme::mock_fonts(&ctx);
+    theme::install_offscreen(&ctx, false);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut settings = Settings::with_state_root(Some(&root));
+    settings.current.language = super::Language::English;
+    settings.apply_stored_appearance(&ctx);
+    settings.open();
+    let draw = |settings: &mut Settings, events| appearance_frame(&ctx, settings, events);
+    draw(&mut settings, vec![]);
+    let page = draw(&mut settings, vec![]);
+    let family = |page: &FullOutput, text: &str| {
+        page.shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(shape) if shape.galley.text().starts_with(text) => {
+                    Some(shape.galley.job.sections[0].format.font_id.family.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {text}"))
+    };
+    // PreferencesWindow.Skins.cs:43-44: the name only, and only if the font is installed.
+    let words = egui::FontFamily::Name("theme card example words".into());
+    assert_eq!(family(&page, "Words Theme"), words);
+    assert_eq!(family(&page, "User theme"), egui::FontFamily::Proportional);
+    assert_eq!(
+        family(&page, "Missing Theme"),
+        egui::FontFamily::Proportional
+    );
+
+    let reveal = format!("Show in {}", crate::file_reveal::manager_name());
+    for (card, shown) in [("Words Theme", true), ("Studio Dark", false)] {
+        let page = draw(&mut settings, vec![]);
+        draw(&mut settings, vec![focus(&page, card)]);
+        draw(
+            &mut settings,
+            vec![key(egui::Key::F10, egui::Modifiers::SHIFT)],
+        );
+        let menu = draw(&mut settings, vec![]);
+        let labels: Vec<_> = menu
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label())
+            .filter(|label| ["Duplicate", "Submit theme…", &reveal].contains(label))
+            .collect();
+        let expected: &[&str] = if shown {
+            &["Duplicate", &reveal, "Submit theme…"]
+        } else {
+            &["Duplicate"]
+        };
+        assert_eq!(labels, expected, "{card}");
+        draw(
+            &mut settings,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        settings.open();
+    }
+
+    // The fonts go with the page.
+    settings.draft = None;
+    settings.open();
+    let page = draw(&mut settings, vec![]);
+    draw(&mut settings, vec![appearance_click(&page, "Cancel")]);
+    draw(&mut settings, vec![]);
+    ctx.fonts(|fonts| assert!(!fonts.definitions().families.contains_key(&words)));
 }
 
 #[test]
@@ -894,10 +1097,12 @@ fn f2080_catalog_themes_are_copied_only_on_explicit_duplicate_and_survive_remova
     let catalog_color = Color32::from_rgb(0x28, 0x50, 0x67);
     assert_eq!(ctx.style().visuals.window_fill, catalog_color);
     click(&mut settings, &page, "Cancel");
-    assert_eq!(ctx.style().visuals.window_fill, builtin);
+    assert_eq!(ctx.style().visuals.window_fill, catalog_color);
 
     settings.open();
     let page = frame(&mut settings, vec![]);
+    let page = click(&mut settings, &page, "Studio Dark");
+    assert_eq!(ctx.style().visuals.window_fill, builtin);
     let page = click(&mut settings, &page, "Catalog Night");
     click(&mut settings, &page, "Apply");
     let mut storage = Store::default();
@@ -962,6 +1167,14 @@ fn f2080_catalog_themes_are_copied_only_on_explicit_duplicate_and_survive_remova
     assert_eq!(
         reopened.preview().user_dark_theme.as_deref(),
         Some("catalog-night-copy")
+    );
+    // The new card moves the others, so the click waits for the next frame.
+    drop(page);
+    let page = frame(&mut reopened, vec![]);
+    let page = click(&mut reopened, &page, "Catalog Night");
+    assert_eq!(
+        reopened.current.user_dark_theme.as_deref(),
+        Some("catalog:catalog-night")
     );
     click(&mut reopened, &page, "Cancel");
     reopened.open();

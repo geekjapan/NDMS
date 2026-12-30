@@ -258,6 +258,11 @@ impl Sequence {
         }
     }
 
+    /// Take the patterns of `other` where this sequence is. The step under the playhead rings on.
+    pub(super) fn exchange_patterns(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.patterns, &mut other.patterns);
+    }
+
     pub(super) fn press(&mut self, key: Key, velocity: f32, playing: bool, tempo: f64) -> bool {
         let pitch = key.pitch;
         if !self.enabled || tempo <= 1.0 || pitch > 127 {

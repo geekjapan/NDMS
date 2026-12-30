@@ -64,22 +64,44 @@ impl AccentShades {
         })
     }
 
-    /// How a theme wears a choice. A preset keeps the theme's lightness; either kind moves it by
-    /// the smallest step that stays readable. None when the theme keeps its own accent, because
-    /// the choice is Orange or this theme cannot wear it.
+    /// How a theme wears a choice. None when the theme keeps its own accent, because the choice
+    /// is Orange or this theme cannot wear it.
     pub(super) fn worn(colors: &Value, choice: Accent, custom: [u8; 3]) -> Option<Self> {
-        Some(Self::of_theme(colors)?.tint(Self::target(colors, choice, custom)?))
+        let (shades, _) = Self::wear(colors, choice, custom)?.ok()?;
+        Some(shades)
     }
 
-    fn target(colors: &Value, choice: Accent, custom: [u8; 3]) -> Option<OkLch> {
+    /// A preset keeps the theme's lightness; either kind moves it by the smallest step that
+    /// stays readable. Says whether it moved.
+    fn wear(
+        colors: &Value,
+        choice: Accent,
+        custom: [u8; 3],
+    ) -> Option<Result<(Self, bool), Refusal>> {
+        let theme = Self::of_theme(colors)?;
+        let (target, moved) = match Self::target_step(colors, choice, custom)? {
+            Ok(found) => found,
+            Err(refusal) => return Some(Err(refusal)),
+        };
+        Some(Ok((theme.tint(target), moved)))
+    }
+
+    fn target_step(
+        colors: &Value,
+        choice: Accent,
+        custom: [u8; 3],
+    ) -> Option<Result<(OkLch, bool), Refusal>> {
         let theme = Self::of_theme(colors)?;
         let (target, reach) = match choice {
             Accent::Orange => return None,
             Accent::Custom => {
                 let custom = Color32::from_rgb(custom[0], custom[1], custom[2]);
                 let target = oklch(custom);
-                if target[1] < MIN_CHROMA || clashes(colors, custom) {
-                    return None;
+                if target[1] < MIN_CHROMA {
+                    return Some(Err(Refusal::Grey));
+                }
+                if let Some(state) = clash(colors, custom) {
+                    return Some(Err(Refusal::Clash(state)));
                 }
                 (target, 0.12)
             }
@@ -89,20 +111,21 @@ impl AccentShades {
             }
         };
         let steps = (reach / STEP).round() as i32;
-        (0..=steps)
+        let worn = (0..=steps)
             .flat_map(|step| {
                 [step, -step]
                     .into_iter()
                     .take(if step == 0 { 1 } else { 2 })
             })
-            .map(|step| target[0] + f64::from(step) * STEP)
-            .filter(|lightness| *lightness > 0.2 && *lightness < 0.95)
-            .map(|lightness| [lightness, target[1], target[2]])
-            .find(|target| {
+            .map(|step| (step, target[0] + f64::from(step) * STEP))
+            .filter(|(_, lightness)| *lightness > 0.2 && *lightness < 0.95)
+            .map(|(step, lightness)| ([lightness, target[1], target[2]], step != 0))
+            .find(|(target, _)| {
                 theme
                     .tint(*target)
                     .readable(colors, choice != Accent::Custom)
-            })
+            });
+        Some(worn.ok_or(Refusal::Unreadable))
     }
 
     fn tint(&self, target: OkLch) -> Self {
@@ -123,7 +146,7 @@ impl AccentShades {
             .filter_map(theme)
             .all(|ground| contrast(self.bright, ground) >= 2.3)
             && contrast(self.ink, self.accent) >= 4.5
-            && !clashes(colors, self.accent)
+            && clash(colors, self.accent).is_none()
             && (!over_tracks
                 || (1..=9)
                     .filter_map(|track| theme(&format!("Track{track}")))
@@ -137,8 +160,9 @@ pub(super) fn worn_tokens(
     choice: Accent,
     custom: [u8; 3],
 ) -> impl Iterator<Item = (&'static str, Color32)> {
-    let worn = AccentShades::target(colors, choice, custom)
-        .and_then(|target| Some((oklch(opaque(colors, "Accent")?), target)));
+    let worn = AccentShades::target_step(colors, choice, custom)
+        .and_then(Result::ok)
+        .and_then(|(target, _)| Some((oklch(opaque(colors, "Accent")?), target)));
     worn.into_iter().flat_map(move |(accent, target)| {
         SOLID
             .map(|name| (name, true))
@@ -162,21 +186,26 @@ fn shade(own: Color32, from: OkLch, to: OkLch, solid: bool) -> Color32 {
     in_gamut([lightness, chroma, h + (to[2] - from[2])])
 }
 
-/// Why Nota turns a custom accent down: every built-in theme must be able to wear it.
-pub(crate) fn invalid_custom_accent(color: [u8; 3]) -> Option<&'static str> {
-    let accent = Color32::from_rgb(color[0], color[1], color[2]);
-    if oklch(accent)[1] < MIN_CHROMA {
-        return Some("Choose a colour with more saturation.");
-    }
-    BUILT_IN.into_iter().find_map(|palette| {
+/// Why a theme turns a custom accent down (Accent.cs:84-86).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Grey,
+    /// It could be mistaken for this state color.
+    Clash(&'static str),
+    Unreadable,
+}
+
+/// How each built-in theme takes a custom accent: the accent it wears and whether its
+/// lightness moved. Every one of them must be able to wear it.
+pub(crate) type CustomAccent = [(Palette, Result<(Color32, bool), Refusal>); 4];
+
+pub(crate) fn custom_accent(color: [u8; 3]) -> CustomAccent {
+    BUILT_IN.map(|palette| {
         let colors = &palette.data(false)["colors"];
-        if clashes(colors, accent) {
-            Some("This colour is too close to a record, mute, solo or meter colour.")
-        } else if AccentShades::worn(colors, Accent::Custom, color).is_none() {
-            Some("This colour is too dark or too light to read in every theme.")
-        } else {
-            None
-        }
+        let worn = AccentShades::wear(colors, Accent::Custom, color)
+            .expect("a built-in theme has an accent")
+            .map(|(shades, moved)| (shades.accent, moved));
+        (palette, worn)
     })
 }
 
@@ -186,15 +215,14 @@ fn opaque(colors: &Value, name: &str) -> Option<Color32> {
     Some(Color32::from_rgb(r, g, b))
 }
 
-/// Whether a color could be mistaken for one of the theme's state colors, lighter or darker.
-fn clashes(colors: &Value, color: Color32) -> bool {
+/// The theme's state color that a color could be mistaken for, lighter or darker.
+fn clash(colors: &Value, color: Color32) -> Option<&'static str> {
     let [l, a, b] = lab(color);
-    STATES
-        .into_iter()
-        .filter_map(|state| opaque(colors, state).map(lab))
-        .any(|state| {
+    STATES.into_iter().find(|state| {
+        opaque(colors, state).map(lab).is_some_and(|state| {
             distance([l, a, b], state) < 15. || distance([0., a, b], [0., state[1], state[2]]) < 15.
         })
+    })
 }
 
 fn distance(from: [f64; 3], to: [f64; 3]) -> f64 {
@@ -374,21 +402,14 @@ mod tests {
         assert_eq!(worn(Palette::StudioDark, [0x80; 3]), None);
 
         // Studio Dark cannot lift the navy far enough, nor Studio Light darken the pink.
+        let refusal = |color| custom_accent(color).into_iter().find_map(|(_, r)| r.err());
         for unreadable in [[0x00, 0x00, 0x44], [0xFF, 0xD0, 0xF0]] {
-            assert!(
-                invalid_custom_accent(unreadable)
-                    .unwrap()
-                    .contains("too dark")
-            );
+            assert_eq!(refusal(unreadable), Some(Refusal::Unreadable));
         }
-        assert!(invalid_custom_accent(rust).unwrap().contains("too close"));
-        assert!(
-            invalid_custom_accent([0x80; 3])
-                .unwrap()
-                .contains("saturation")
-        );
+        assert_eq!(refusal(rust), Some(Refusal::Clash("Record")));
+        assert_eq!(refusal([0x80; 3]), Some(Refusal::Grey));
         for accepted in [blue, mint, [0xAA, 0x33, 0xFF]] {
-            assert_eq!(invalid_custom_accent(accepted), None);
+            assert_eq!(refusal(accepted), None);
         }
     }
 }

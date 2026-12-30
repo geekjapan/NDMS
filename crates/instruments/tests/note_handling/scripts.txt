@@ -1,0 +1,12408 @@
+play bass overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play bass keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play bass pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play bass wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play bass express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play bass random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play bass random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play bass random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play bass random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play bass overlap1
+set mono 1
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play bass keys1
+set mono 1
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play bass pedal1
+set mono 1
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play bass wheel1
+set mono 1
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play bass express1
+set mono 1
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play bass random-01
+set mono 1
+on 55 52
+off 55 110
+wait 777
+on 55 82
+wait 777
+off 55 110
+wait 300
+on 60 95
+on 48 68
+wait 128
+off 48 110
+wait 1500
+on 60 106
+wait 128
+off 60 0
+wait 777
+cc 64 0
+wait 128
+off 60 0
+wait 300
+on 67 84
+wait 128
+on 72 84
+wait 777
+off 67 110
+wait 128
+off 72 110
+wait 128
+on 64 31
+wait 777
+off 64 0
+wait 1500
+on 64 82
+off 64 110
+wait 128
+on 60 21
+wait 128
+off 60 110
+wait 1500
+on 64 78
+wait 300
+off 64 110
+wait 1500
+on 60 74
+off 60 0
+wait 1500
+on 64 73
+wait 300
+on 64 78
+wait 1500
+on 60 101
+wait 128
+off 64 0
+wait 1500
+cc 64 1
+cc 64 0
+wait 777
+on 60 51
+wait 300
+cc 64 0
+off 64 0
+off 60 0
+off 60 0
+wait 3000
+end
+play bass random-11
+set mono 1
+on 60 89
+wait 300
+off 60 0
+wait 300
+on 60 62
+wait 777
+on 60 40
+off 60 0
+wait 777
+cc 64 0
+wait 777
+off 60 110
+wait 777
+on 55 103
+wait 1500
+off 55 110
+wait 777
+on 55 71
+wait 777
+on 72 47
+wait 1500
+on 48 67
+wait 300
+on 60 24
+wait 777
+on 55 117
+wait 128
+on 64 103
+wait 1500
+off 60 30
+wait 128
+off 55 0
+on 64 88
+wait 777
+cc 64 0
+wait 1500
+off 64 0
+wait 128
+wait 128
+off 64 0
+wait 300
+on 55 27
+wait 1500
+off 55 110
+on 64 31
+wait 300
+wait 300
+off 64 0
+wait 1500
+wait 300
+on 60 103
+wait 128
+on 67 98
+wait 777
+off 72 30
+wait 128
+cc 64 1
+wait 128
+off 60 30
+wait 300
+on 64 71
+wait 777
+cc 64 0
+off 48 0
+off 55 0
+off 67 0
+off 64 0
+wait 3000
+end
+play bass random-21
+set mono 1
+on 64 73
+off 64 110
+wait 1500
+on 72 81
+wait 1500
+off 72 110
+on 60 108
+wait 128
+on 55 50
+wait 1500
+on 60 103
+wait 777
+off 60 0
+wait 777
+off 60 110
+off 55 30
+wait 1500
+on 60 23
+wait 777
+off 60 110
+wait 300
+on 67 37
+wait 128
+off 67 30
+on 64 44
+wait 300
+off 64 110
+wait 777
+on 48 29
+wait 300
+off 48 0
+wait 128
+on 64 82
+wait 777
+on 60 114
+wait 777
+off 60 30
+wait 777
+cc 128 0.954
+wait 128
+off 64 0
+wait 128
+on 64 75
+off 64 0
+wait 300
+on 48 74
+wait 1500
+express 48 0 1.026
+wait 128
+off 48 0
+wait 128
+on 48 85
+wait 1500
+on 60 89
+wait 1500
+on 60 58
+wait 300
+cc 64 1
+wait 128
+cc 64 0
+wait 1500
+on 60 88
+wait 300
+on 64 81
+wait 128
+cc 1 0.776
+cc 64 0
+off 48 0
+off 60 0
+off 60 0
+off 60 0
+off 64 0
+wait 3000
+end
+play bass random-31
+set mono 1
+on 72 89
+wait 777
+off 72 0
+wait 128
+on 60 32
+wait 777
+express 60 2 0.035
+wait 128
+on 64 80
+wait 128
+off 64 0
+cc 1 0.824
+wait 300
+on 64 40
+wait 1500
+off 60 30
+on 60 69
+on 60 116
+wait 777
+off 60 0
+on 67 116
+off 67 0
+wait 300
+off 60 30
+wait 128
+cc 128 0.731
+wait 777
+cc 1 0.463
+on 60 25
+wait 300
+on 60 111
+wait 1500
+off 64 110
+wait 1500
+on 60 61
+wait 300
+on 64 41
+wait 300
+off 64 0
+wait 128
+on 55 105
+wait 1500
+on 48 92
+wait 777
+off 60 30
+wait 777
+off 55 110
+wait 128
+on 60 81
+wait 300
+off 60 0
+wait 1500
+off 60 0
+wait 1500
+cc 64 1
+wait 1500
+on 48 122
+wait 128
+cc 64 0
+wait 1500
+express 48 1 0.343
+on 60 114
+wait 128
+off 48 0
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play bass overlap2
+set mono 1
+set legato 1
+set glide 0.4
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play bass keys2
+set mono 1
+set legato 1
+set glide 0.4
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play bass pedal2
+set mono 1
+set legato 1
+set glide 0.4
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play bass wheel2
+set mono 1
+set legato 1
+set glide 0.4
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play bass express2
+set mono 1
+set legato 1
+set glide 0.4
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play bass random-02
+set mono 1
+set legato 1
+set glide 0.4
+on 48 31
+on 60 114
+wait 300
+on 60 97
+off 48 110
+wait 777
+cc 64 1
+wait 1500
+wait 1500
+on 48 23
+wait 300
+off 60 110
+wait 777
+wait 1500
+on 60 50
+wait 128
+on 64 42
+wait 128
+off 60 0
+wait 777
+cc 64 1
+wait 1500
+on 72 40
+wait 777
+off 72 0
+wait 777
+on 72 84
+wait 1500
+cc 64 1
+wait 777
+wait 777
+on 72 82
+wait 128
+wait 128
+wait 1500
+on 72 59
+wait 300
+wait 1500
+off 72 110
+wait 300
+off 72 30
+wait 1500
+wait 300
+off 48 0
+off 60 30
+wait 1500
+on 55 116
+wait 1500
+on 60 51
+wait 128
+off 64 0
+wait 300
+on 60 106
+on 55 23
+off 72 30
+wait 300
+on 60 114
+wait 128
+cc 64 0
+off 55 0
+off 60 0
+off 60 0
+off 55 0
+off 60 0
+wait 3000
+end
+play bass random-12
+set mono 1
+set legato 1
+set glide 0.4
+on 64 41
+wait 1500
+off 64 110
+wait 300
+on 48 112
+wait 1500
+off 48 110
+wait 777
+on 60 30
+off 60 0
+wait 1500
+on 72 99
+wait 777
+off 72 0
+wait 1500
+on 64 68
+wait 128
+off 64 110
+wait 128
+on 60 66
+wait 128
+on 60 100
+wait 300
+off 60 30
+wait 300
+off 60 110
+wait 1500
+on 67 51
+wait 128
+off 67 30
+wait 1500
+on 55 80
+wait 128
+on 67 112
+wait 300
+on 60 47
+wait 300
+off 60 0
+wait 128
+off 55 0
+wait 1500
+off 67 0
+on 60 39
+on 60 20
+wait 777
+on 60 113
+wait 777
+on 60 75
+wait 128
+off 60 0
+wait 777
+on 72 93
+wait 128
+off 60 30
+wait 777
+off 72 110
+wait 128
+on 60 72
+wait 128
+on 67 109
+wait 128
+off 60 0
+wait 777
+on 60 55
+wait 128
+off 60 0
+wait 128
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play bass random-22
+set mono 1
+set legato 1
+set glide 0.4
+on 72 72
+wait 128
+on 67 27
+wait 777
+off 67 0
+wait 1500
+on 60 83
+wait 1500
+off 72 110
+wait 300
+off 60 110
+on 60 77
+wait 777
+cc 74 0.271
+cc 128 0.738
+on 60 21
+wait 128
+on 60 35
+wait 300
+on 60 108
+wait 128
+off 60 30
+wait 300
+on 60 63
+wait 777
+express 60 0 1.076
+wait 1500
+on 67 70
+wait 1500
+off 60 30
+wait 777
+on 64 64
+express 60 2 0.015
+wait 1500
+on 64 33
+wait 300
+cc 128 -0.496
+wait 1500
+off 64 30
+wait 128
+off 64 110
+wait 128
+off 60 0
+wait 300
+off 60 110
+wait 1500
+on 72 32
+wait 128
+off 60 0
+cc 64 0
+wait 777
+on 64 44
+wait 1500
+off 67 0
+wait 777
+off 72 30
+wait 777
+off 64 110
+wait 1500
+on 60 78
+wait 777
+off 60 0
+wait 1500
+on 48 73
+off 48 110
+wait 1500
+cc 64 0
+wait 3000
+end
+play bass random-32
+set mono 1
+set legato 1
+set glide 0.4
+on 67 80
+wait 128
+cc 64 1
+wait 777
+on 67 63
+off 67 0
+wait 1500
+on 48 106
+wait 1500
+on 64 117
+wait 777
+cc 64 1
+wait 300
+off 48 110
+wait 300
+off 67 0
+wait 300
+on 60 118
+wait 128
+cc 64 1
+wait 128
+on 60 22
+cc 64 1
+off 60 110
+wait 128
+on 72 48
+wait 1500
+express 64 2 0.775
+wait 300
+on 60 81
+wait 1500
+on 48 116
+off 60 0
+wait 300
+express 72 1 0.152
+wait 1500
+off 72 110
+wait 777
+on 60 55
+wait 777
+on 60 78
+wait 128
+off 48 0
+wait 300
+express 60 0 1.505
+off 60 0
+wait 1500
+cc 129 0.938
+wait 777
+on 67 27
+wait 777
+off 67 0
+cc 64 0
+wait 1500
+off 60 30
+wait 1500
+on 48 49
+wait 777
+off 60 0
+wait 300
+cc 64 0
+wait 300
+off 48 0
+wait 128
+on 60 60
+wait 1500
+cc 64 0
+off 64 0
+off 60 0
+wait 3000
+end
+play volt overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play volt keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play volt pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play volt wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play volt express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play volt random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play volt random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play volt random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play volt random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play volt overlap1
+set mono 1
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play volt keys1
+set mono 1
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play volt pedal1
+set mono 1
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play volt wheel1
+set mono 1
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play volt express1
+set mono 1
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play volt random-01
+set mono 1
+on 55 52
+off 55 110
+wait 777
+on 55 82
+wait 777
+off 55 110
+wait 300
+on 60 95
+on 48 68
+wait 128
+off 48 110
+wait 1500
+on 60 106
+wait 128
+off 60 0
+wait 777
+cc 64 0
+wait 128
+off 60 0
+wait 300
+on 67 84
+wait 128
+on 72 84
+wait 777
+off 67 110
+wait 128
+off 72 110
+wait 128
+on 64 31
+wait 777
+off 64 0
+wait 1500
+on 64 82
+off 64 110
+wait 128
+on 60 21
+wait 128
+off 60 110
+wait 1500
+on 64 78
+wait 300
+off 64 110
+wait 1500
+on 60 74
+off 60 0
+wait 1500
+on 64 73
+wait 300
+on 64 78
+wait 1500
+on 60 101
+wait 128
+off 64 0
+wait 1500
+cc 64 1
+cc 64 0
+wait 777
+on 60 51
+wait 300
+cc 64 0
+off 64 0
+off 60 0
+off 60 0
+wait 3000
+end
+play volt random-11
+set mono 1
+on 60 89
+wait 300
+off 60 0
+wait 300
+on 60 62
+wait 777
+on 60 40
+off 60 0
+wait 777
+cc 64 0
+wait 777
+off 60 110
+wait 777
+on 55 103
+wait 1500
+off 55 110
+wait 777
+on 55 71
+wait 777
+on 72 47
+wait 1500
+on 48 67
+wait 300
+on 60 24
+wait 777
+on 55 117
+wait 128
+on 64 103
+wait 1500
+off 60 30
+wait 128
+off 55 0
+on 64 88
+wait 777
+cc 64 0
+wait 1500
+off 64 0
+wait 128
+wait 128
+off 64 0
+wait 300
+on 55 27
+wait 1500
+off 55 110
+on 64 31
+wait 300
+wait 300
+off 64 0
+wait 1500
+wait 300
+on 60 103
+wait 128
+on 67 98
+wait 777
+off 72 30
+wait 128
+cc 64 1
+wait 128
+off 60 30
+wait 300
+on 64 71
+wait 777
+cc 64 0
+off 48 0
+off 55 0
+off 67 0
+off 64 0
+wait 3000
+end
+play volt random-21
+set mono 1
+on 64 73
+off 64 110
+wait 1500
+on 72 81
+wait 1500
+off 72 110
+on 60 108
+wait 128
+on 55 50
+wait 1500
+on 60 103
+wait 777
+off 60 0
+wait 777
+off 60 110
+off 55 30
+wait 1500
+on 60 23
+wait 777
+off 60 110
+wait 300
+on 67 37
+wait 128
+off 67 30
+on 64 44
+wait 300
+off 64 110
+wait 777
+on 48 29
+wait 300
+off 48 0
+wait 128
+on 64 82
+wait 777
+on 60 114
+wait 777
+off 60 30
+wait 777
+cc 128 0.954
+wait 128
+off 64 0
+wait 128
+on 64 75
+off 64 0
+wait 300
+on 48 74
+wait 1500
+express 48 0 1.026
+wait 128
+off 48 0
+wait 128
+on 48 85
+wait 1500
+on 60 89
+wait 1500
+on 60 58
+wait 300
+cc 64 1
+wait 128
+cc 64 0
+wait 1500
+on 60 88
+wait 300
+on 64 81
+wait 128
+cc 1 0.776
+cc 64 0
+off 48 0
+off 60 0
+off 60 0
+off 60 0
+off 64 0
+wait 3000
+end
+play volt random-31
+set mono 1
+on 72 89
+wait 777
+off 72 0
+wait 128
+on 60 32
+wait 777
+express 60 2 0.035
+wait 128
+on 64 80
+wait 128
+off 64 0
+cc 1 0.824
+wait 300
+on 64 40
+wait 1500
+off 60 30
+on 60 69
+on 60 116
+wait 777
+off 60 0
+on 67 116
+off 67 0
+wait 300
+off 60 30
+wait 128
+cc 128 0.731
+wait 777
+cc 1 0.463
+on 60 25
+wait 300
+on 60 111
+wait 1500
+off 64 110
+wait 1500
+on 60 61
+wait 300
+on 64 41
+wait 300
+off 64 0
+wait 128
+on 55 105
+wait 1500
+on 48 92
+wait 777
+off 60 30
+wait 777
+off 55 110
+wait 128
+on 60 81
+wait 300
+off 60 0
+wait 1500
+off 60 0
+wait 1500
+cc 64 1
+wait 1500
+on 48 122
+wait 128
+cc 64 0
+wait 1500
+express 48 1 0.343
+on 60 114
+wait 128
+off 48 0
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play volt overlap2
+set mono 1
+set legato 1
+set glide 0.4
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play volt keys2
+set mono 1
+set legato 1
+set glide 0.4
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play volt pedal2
+set mono 1
+set legato 1
+set glide 0.4
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play volt wheel2
+set mono 1
+set legato 1
+set glide 0.4
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play volt express2
+set mono 1
+set legato 1
+set glide 0.4
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play volt random-02
+set mono 1
+set legato 1
+set glide 0.4
+on 48 31
+on 60 114
+wait 300
+on 60 97
+off 48 110
+wait 777
+cc 64 1
+wait 1500
+wait 1500
+on 48 23
+wait 300
+off 60 110
+wait 777
+wait 1500
+on 60 50
+wait 128
+on 64 42
+wait 128
+off 60 0
+wait 777
+cc 64 1
+wait 1500
+on 72 40
+wait 777
+off 72 0
+wait 777
+on 72 84
+wait 1500
+cc 64 1
+wait 777
+wait 777
+on 72 82
+wait 128
+wait 128
+wait 1500
+on 72 59
+wait 300
+wait 1500
+off 72 110
+wait 300
+off 72 30
+wait 1500
+wait 300
+off 48 0
+off 60 30
+wait 1500
+on 55 116
+wait 1500
+on 60 51
+wait 128
+off 64 0
+wait 300
+on 60 106
+on 55 23
+off 72 30
+wait 300
+on 60 114
+wait 128
+cc 64 0
+off 55 0
+off 60 0
+off 60 0
+off 55 0
+off 60 0
+wait 3000
+end
+play volt random-12
+set mono 1
+set legato 1
+set glide 0.4
+on 64 41
+wait 1500
+off 64 110
+wait 300
+on 48 112
+wait 1500
+off 48 110
+wait 777
+on 60 30
+off 60 0
+wait 1500
+on 72 99
+wait 777
+off 72 0
+wait 1500
+on 64 68
+wait 128
+off 64 110
+wait 128
+on 60 66
+wait 128
+on 60 100
+wait 300
+off 60 30
+wait 300
+off 60 110
+wait 1500
+on 67 51
+wait 128
+off 67 30
+wait 1500
+on 55 80
+wait 128
+on 67 112
+wait 300
+on 60 47
+wait 300
+off 60 0
+wait 128
+off 55 0
+wait 1500
+off 67 0
+on 60 39
+on 60 20
+wait 777
+on 60 113
+wait 777
+on 60 75
+wait 128
+off 60 0
+wait 777
+on 72 93
+wait 128
+off 60 30
+wait 777
+off 72 110
+wait 128
+on 60 72
+wait 128
+on 67 109
+wait 128
+off 60 0
+wait 777
+on 60 55
+wait 128
+off 60 0
+wait 128
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play volt random-22
+set mono 1
+set legato 1
+set glide 0.4
+on 72 72
+wait 128
+on 67 27
+wait 777
+off 67 0
+wait 1500
+on 60 83
+wait 1500
+off 72 110
+wait 300
+off 60 110
+on 60 77
+wait 777
+cc 74 0.271
+cc 128 0.738
+on 60 21
+wait 128
+on 60 35
+wait 300
+on 60 108
+wait 128
+off 60 30
+wait 300
+on 60 63
+wait 777
+express 60 0 1.076
+wait 1500
+on 67 70
+wait 1500
+off 60 30
+wait 777
+on 64 64
+express 60 2 0.015
+wait 1500
+on 64 33
+wait 300
+cc 128 -0.496
+wait 1500
+off 64 30
+wait 128
+off 64 110
+wait 128
+off 60 0
+wait 300
+off 60 110
+wait 1500
+on 72 32
+wait 128
+off 60 0
+cc 64 0
+wait 777
+on 64 44
+wait 1500
+off 67 0
+wait 777
+off 72 30
+wait 777
+off 64 110
+wait 1500
+on 60 78
+wait 777
+off 60 0
+wait 1500
+on 48 73
+off 48 110
+wait 1500
+cc 64 0
+wait 3000
+end
+play volt random-32
+set mono 1
+set legato 1
+set glide 0.4
+on 67 80
+wait 128
+cc 64 1
+wait 777
+on 67 63
+off 67 0
+wait 1500
+on 48 106
+wait 1500
+on 64 117
+wait 777
+cc 64 1
+wait 300
+off 48 110
+wait 300
+off 67 0
+wait 300
+on 60 118
+wait 128
+cc 64 1
+wait 128
+on 60 22
+cc 64 1
+off 60 110
+wait 128
+on 72 48
+wait 1500
+express 64 2 0.775
+wait 300
+on 60 81
+wait 1500
+on 48 116
+off 60 0
+wait 300
+express 72 1 0.152
+wait 1500
+off 72 110
+wait 777
+on 60 55
+wait 777
+on 60 78
+wait 128
+off 48 0
+wait 300
+express 60 0 1.505
+off 60 0
+wait 1500
+cc 129 0.938
+wait 777
+on 67 27
+wait 777
+off 67 0
+cc 64 0
+wait 1500
+off 60 30
+wait 1500
+on 48 49
+wait 777
+off 60 0
+wait 300
+cc 64 0
+wait 300
+off 48 0
+wait 128
+on 60 60
+wait 1500
+cc 64 0
+off 64 0
+off 60 0
+wait 3000
+end
+play synth overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play synth keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play synth pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play synth wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play synth express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play synth random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play synth random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play synth random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play synth random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play synth overlap1
+set voicemode 0.5
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play synth keys1
+set voicemode 0.5
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play synth pedal1
+set voicemode 0.5
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play synth wheel1
+set voicemode 0.5
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play synth express1
+set voicemode 0.5
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play synth random-01
+set voicemode 0.5
+on 55 52
+off 55 110
+wait 777
+on 55 82
+wait 777
+off 55 110
+wait 300
+on 60 95
+on 48 68
+wait 128
+off 48 110
+wait 1500
+on 60 106
+wait 128
+off 60 0
+wait 777
+cc 64 0
+wait 128
+off 60 0
+wait 300
+on 67 84
+wait 128
+on 72 84
+wait 777
+off 67 110
+wait 128
+off 72 110
+wait 128
+on 64 31
+wait 777
+off 64 0
+wait 1500
+on 64 82
+off 64 110
+wait 128
+on 60 21
+wait 128
+off 60 110
+wait 1500
+on 64 78
+wait 300
+off 64 110
+wait 1500
+on 60 74
+off 60 0
+wait 1500
+on 64 73
+wait 300
+on 64 78
+wait 1500
+on 60 101
+wait 128
+off 64 0
+wait 1500
+cc 64 1
+cc 64 0
+wait 777
+on 60 51
+wait 300
+cc 64 0
+off 64 0
+off 60 0
+off 60 0
+wait 3000
+end
+play synth random-11
+set voicemode 0.5
+on 60 89
+wait 300
+off 60 0
+wait 300
+on 60 62
+wait 777
+on 60 40
+off 60 0
+wait 777
+cc 64 0
+wait 777
+off 60 110
+wait 777
+on 55 103
+wait 1500
+off 55 110
+wait 777
+on 55 71
+wait 777
+on 72 47
+wait 1500
+on 48 67
+wait 300
+on 60 24
+wait 777
+on 55 117
+wait 128
+on 64 103
+wait 1500
+off 60 30
+wait 128
+off 55 0
+on 64 88
+wait 777
+cc 64 0
+wait 1500
+off 64 0
+wait 128
+wait 128
+off 64 0
+wait 300
+on 55 27
+wait 1500
+off 55 110
+on 64 31
+wait 300
+wait 300
+off 64 0
+wait 1500
+wait 300
+on 60 103
+wait 128
+on 67 98
+wait 777
+off 72 30
+wait 128
+cc 64 1
+wait 128
+off 60 30
+wait 300
+on 64 71
+wait 777
+cc 64 0
+off 48 0
+off 55 0
+off 67 0
+off 64 0
+wait 3000
+end
+play synth random-21
+set voicemode 0.5
+on 64 73
+off 64 110
+wait 1500
+on 72 81
+wait 1500
+off 72 110
+on 60 108
+wait 128
+on 55 50
+wait 1500
+on 60 103
+wait 777
+off 60 0
+wait 777
+off 60 110
+off 55 30
+wait 1500
+on 60 23
+wait 777
+off 60 110
+wait 300
+on 67 37
+wait 128
+off 67 30
+on 64 44
+wait 300
+off 64 110
+wait 777
+on 48 29
+wait 300
+off 48 0
+wait 128
+on 64 82
+wait 777
+on 60 114
+wait 777
+off 60 30
+wait 777
+cc 128 0.954
+wait 128
+off 64 0
+wait 128
+on 64 75
+off 64 0
+wait 300
+on 48 74
+wait 1500
+express 48 0 1.026
+wait 128
+off 48 0
+wait 128
+on 48 85
+wait 1500
+on 60 89
+wait 1500
+on 60 58
+wait 300
+cc 64 1
+wait 128
+cc 64 0
+wait 1500
+on 60 88
+wait 300
+on 64 81
+wait 128
+cc 1 0.776
+cc 64 0
+off 48 0
+off 60 0
+off 60 0
+off 60 0
+off 64 0
+wait 3000
+end
+play synth random-31
+set voicemode 0.5
+on 72 89
+wait 777
+off 72 0
+wait 128
+on 60 32
+wait 777
+express 60 2 0.035
+wait 128
+on 64 80
+wait 128
+off 64 0
+cc 1 0.824
+wait 300
+on 64 40
+wait 1500
+off 60 30
+on 60 69
+on 60 116
+wait 777
+off 60 0
+on 67 116
+off 67 0
+wait 300
+off 60 30
+wait 128
+cc 128 0.731
+wait 777
+cc 1 0.463
+on 60 25
+wait 300
+on 60 111
+wait 1500
+off 64 110
+wait 1500
+on 60 61
+wait 300
+on 64 41
+wait 300
+off 64 0
+wait 128
+on 55 105
+wait 1500
+on 48 92
+wait 777
+off 60 30
+wait 777
+off 55 110
+wait 128
+on 60 81
+wait 300
+off 60 0
+wait 1500
+off 60 0
+wait 1500
+cc 64 1
+wait 1500
+on 48 122
+wait 128
+cc 64 0
+wait 1500
+express 48 1 0.343
+on 60 114
+wait 128
+off 48 0
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play synth overlap2
+set voicemode 1
+set glide 0.4
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play synth keys2
+set voicemode 1
+set glide 0.4
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play synth pedal2
+set voicemode 1
+set glide 0.4
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play synth wheel2
+set voicemode 1
+set glide 0.4
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play synth express2
+set voicemode 1
+set glide 0.4
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play synth random-02
+set voicemode 1
+set glide 0.4
+on 48 31
+on 60 114
+wait 300
+on 60 97
+off 48 110
+wait 777
+cc 64 1
+wait 1500
+wait 1500
+on 48 23
+wait 300
+off 60 110
+wait 777
+wait 1500
+on 60 50
+wait 128
+on 64 42
+wait 128
+off 60 0
+wait 777
+cc 64 1
+wait 1500
+on 72 40
+wait 777
+off 72 0
+wait 777
+on 72 84
+wait 1500
+cc 64 1
+wait 777
+wait 777
+on 72 82
+wait 128
+wait 128
+wait 1500
+on 72 59
+wait 300
+wait 1500
+off 72 110
+wait 300
+off 72 30
+wait 1500
+wait 300
+off 48 0
+off 60 30
+wait 1500
+on 55 116
+wait 1500
+on 60 51
+wait 128
+off 64 0
+wait 300
+on 60 106
+on 55 23
+off 72 30
+wait 300
+on 60 114
+wait 128
+cc 64 0
+off 55 0
+off 60 0
+off 60 0
+off 55 0
+off 60 0
+wait 3000
+end
+play synth random-12
+set voicemode 1
+set glide 0.4
+on 64 41
+wait 1500
+off 64 110
+wait 300
+on 48 112
+wait 1500
+off 48 110
+wait 777
+on 60 30
+off 60 0
+wait 1500
+on 72 99
+wait 777
+off 72 0
+wait 1500
+on 64 68
+wait 128
+off 64 110
+wait 128
+on 60 66
+wait 128
+on 60 100
+wait 300
+off 60 30
+wait 300
+off 60 110
+wait 1500
+on 67 51
+wait 128
+off 67 30
+wait 1500
+on 55 80
+wait 128
+on 67 112
+wait 300
+on 60 47
+wait 300
+off 60 0
+wait 128
+off 55 0
+wait 1500
+off 67 0
+on 60 39
+on 60 20
+wait 777
+on 60 113
+wait 777
+on 60 75
+wait 128
+off 60 0
+wait 777
+on 72 93
+wait 128
+off 60 30
+wait 777
+off 72 110
+wait 128
+on 60 72
+wait 128
+on 67 109
+wait 128
+off 60 0
+wait 777
+on 60 55
+wait 128
+off 60 0
+wait 128
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play synth random-22
+set voicemode 1
+set glide 0.4
+on 72 72
+wait 128
+on 67 27
+wait 777
+off 67 0
+wait 1500
+on 60 83
+wait 1500
+off 72 110
+wait 300
+off 60 110
+on 60 77
+wait 777
+cc 74 0.271
+cc 128 0.738
+on 60 21
+wait 128
+on 60 35
+wait 300
+on 60 108
+wait 128
+off 60 30
+wait 300
+on 60 63
+wait 777
+express 60 0 1.076
+wait 1500
+on 67 70
+wait 1500
+off 60 30
+wait 777
+on 64 64
+express 60 2 0.015
+wait 1500
+on 64 33
+wait 300
+cc 128 -0.496
+wait 1500
+off 64 30
+wait 128
+off 64 110
+wait 128
+off 60 0
+wait 300
+off 60 110
+wait 1500
+on 72 32
+wait 128
+off 60 0
+cc 64 0
+wait 777
+on 64 44
+wait 1500
+off 67 0
+wait 777
+off 72 30
+wait 777
+off 64 110
+wait 1500
+on 60 78
+wait 777
+off 60 0
+wait 1500
+on 48 73
+off 48 110
+wait 1500
+cc 64 0
+wait 3000
+end
+play synth random-32
+set voicemode 1
+set glide 0.4
+on 67 80
+wait 128
+cc 64 1
+wait 777
+on 67 63
+off 67 0
+wait 1500
+on 48 106
+wait 1500
+on 64 117
+wait 777
+cc 64 1
+wait 300
+off 48 110
+wait 300
+off 67 0
+wait 300
+on 60 118
+wait 128
+cc 64 1
+wait 128
+on 60 22
+cc 64 1
+off 60 110
+wait 128
+on 72 48
+wait 1500
+express 64 2 0.775
+wait 300
+on 60 81
+wait 1500
+on 48 116
+off 60 0
+wait 300
+express 72 1 0.152
+wait 1500
+off 72 110
+wait 777
+on 60 55
+wait 777
+on 60 78
+wait 128
+off 48 0
+wait 300
+express 60 0 1.505
+off 60 0
+wait 1500
+cc 129 0.938
+wait 777
+on 67 27
+wait 777
+off 67 0
+cc 64 0
+wait 1500
+off 60 30
+wait 1500
+on 48 49
+wait 777
+off 60 0
+wait 300
+cc 64 0
+wait 300
+off 48 0
+wait 128
+on 60 60
+wait 1500
+cc 64 0
+off 64 0
+off 60 0
+wait 3000
+end
+play physical overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play physical keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play physical pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play physical wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play physical express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play physical random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play physical random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play physical random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play physical random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play physical overlap1
+set mono 1
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play physical keys1
+set mono 1
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play physical pedal1
+set mono 1
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play physical wheel1
+set mono 1
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play physical express1
+set mono 1
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play physical random-01
+set mono 1
+on 55 52
+off 55 110
+wait 777
+on 55 82
+wait 777
+off 55 110
+wait 300
+on 60 95
+on 48 68
+wait 128
+off 48 110
+wait 1500
+on 60 106
+wait 128
+off 60 0
+wait 777
+cc 64 0
+wait 128
+off 60 0
+wait 300
+on 67 84
+wait 128
+on 72 84
+wait 777
+off 67 110
+wait 128
+off 72 110
+wait 128
+on 64 31
+wait 777
+off 64 0
+wait 1500
+on 64 82
+off 64 110
+wait 128
+on 60 21
+wait 128
+off 60 110
+wait 1500
+on 64 78
+wait 300
+off 64 110
+wait 1500
+on 60 74
+off 60 0
+wait 1500
+on 64 73
+wait 300
+on 64 78
+wait 1500
+on 60 101
+wait 128
+off 64 0
+wait 1500
+cc 64 1
+cc 64 0
+wait 777
+on 60 51
+wait 300
+cc 64 0
+off 64 0
+off 60 0
+off 60 0
+wait 3000
+end
+play physical random-11
+set mono 1
+on 60 89
+wait 300
+off 60 0
+wait 300
+on 60 62
+wait 777
+on 60 40
+off 60 0
+wait 777
+cc 64 0
+wait 777
+off 60 110
+wait 777
+on 55 103
+wait 1500
+off 55 110
+wait 777
+on 55 71
+wait 777
+on 72 47
+wait 1500
+on 48 67
+wait 300
+on 60 24
+wait 777
+on 55 117
+wait 128
+on 64 103
+wait 1500
+off 60 30
+wait 128
+off 55 0
+on 64 88
+wait 777
+cc 64 0
+wait 1500
+off 64 0
+wait 128
+wait 128
+off 64 0
+wait 300
+on 55 27
+wait 1500
+off 55 110
+on 64 31
+wait 300
+wait 300
+off 64 0
+wait 1500
+wait 300
+on 60 103
+wait 128
+on 67 98
+wait 777
+off 72 30
+wait 128
+cc 64 1
+wait 128
+off 60 30
+wait 300
+on 64 71
+wait 777
+cc 64 0
+off 48 0
+off 55 0
+off 67 0
+off 64 0
+wait 3000
+end
+play physical random-21
+set mono 1
+on 64 73
+off 64 110
+wait 1500
+on 72 81
+wait 1500
+off 72 110
+on 60 108
+wait 128
+on 55 50
+wait 1500
+on 60 103
+wait 777
+off 60 0
+wait 777
+off 60 110
+off 55 30
+wait 1500
+on 60 23
+wait 777
+off 60 110
+wait 300
+on 67 37
+wait 128
+off 67 30
+on 64 44
+wait 300
+off 64 110
+wait 777
+on 48 29
+wait 300
+off 48 0
+wait 128
+on 64 82
+wait 777
+on 60 114
+wait 777
+off 60 30
+wait 777
+cc 128 0.954
+wait 128
+off 64 0
+wait 128
+on 64 75
+off 64 0
+wait 300
+on 48 74
+wait 1500
+express 48 0 1.026
+wait 128
+off 48 0
+wait 128
+on 48 85
+wait 1500
+on 60 89
+wait 1500
+on 60 58
+wait 300
+cc 64 1
+wait 128
+cc 64 0
+wait 1500
+on 60 88
+wait 300
+on 64 81
+wait 128
+cc 1 0.776
+cc 64 0
+off 48 0
+off 60 0
+off 60 0
+off 60 0
+off 64 0
+wait 3000
+end
+play physical random-31
+set mono 1
+on 72 89
+wait 777
+off 72 0
+wait 128
+on 60 32
+wait 777
+express 60 2 0.035
+wait 128
+on 64 80
+wait 128
+off 64 0
+cc 1 0.824
+wait 300
+on 64 40
+wait 1500
+off 60 30
+on 60 69
+on 60 116
+wait 777
+off 60 0
+on 67 116
+off 67 0
+wait 300
+off 60 30
+wait 128
+cc 128 0.731
+wait 777
+cc 1 0.463
+on 60 25
+wait 300
+on 60 111
+wait 1500
+off 64 110
+wait 1500
+on 60 61
+wait 300
+on 64 41
+wait 300
+off 64 0
+wait 128
+on 55 105
+wait 1500
+on 48 92
+wait 777
+off 60 30
+wait 777
+off 55 110
+wait 128
+on 60 81
+wait 300
+off 60 0
+wait 1500
+off 60 0
+wait 1500
+cc 64 1
+wait 1500
+on 48 122
+wait 128
+cc 64 0
+wait 1500
+express 48 1 0.343
+on 60 114
+wait 128
+off 48 0
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play flux overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play flux keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play flux pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play flux wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play flux express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play flux random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play flux random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play flux random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play flux random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play flux overlap1
+set glide 0.4
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play flux keys1
+set glide 0.4
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play flux pedal1
+set glide 0.4
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play flux wheel1
+set glide 0.4
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play flux express1
+set glide 0.4
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play flux random-01
+set glide 0.4
+on 55 52
+off 55 110
+wait 777
+on 55 82
+wait 777
+off 55 110
+wait 300
+on 60 95
+on 48 68
+wait 128
+off 48 110
+wait 1500
+on 60 106
+wait 128
+off 60 0
+wait 777
+cc 64 0
+wait 128
+off 60 0
+wait 300
+on 67 84
+wait 128
+on 72 84
+wait 777
+off 67 110
+wait 128
+off 72 110
+wait 128
+on 64 31
+wait 777
+off 64 0
+wait 1500
+on 64 82
+off 64 110
+wait 128
+on 60 21
+wait 128
+off 60 110
+wait 1500
+on 64 78
+wait 300
+off 64 110
+wait 1500
+on 60 74
+off 60 0
+wait 1500
+on 64 73
+wait 300
+on 64 78
+wait 1500
+on 60 101
+wait 128
+off 64 0
+wait 1500
+cc 64 1
+cc 64 0
+wait 777
+on 60 51
+wait 300
+cc 64 0
+off 64 0
+off 60 0
+off 60 0
+wait 3000
+end
+play flux random-11
+set glide 0.4
+on 60 89
+wait 300
+off 60 0
+wait 300
+on 60 62
+wait 777
+on 60 40
+off 60 0
+wait 777
+cc 64 0
+wait 777
+off 60 110
+wait 777
+on 55 103
+wait 1500
+off 55 110
+wait 777
+on 55 71
+wait 777
+on 72 47
+wait 1500
+on 48 67
+wait 300
+on 60 24
+wait 777
+on 55 117
+wait 128
+on 64 103
+wait 1500
+off 60 30
+wait 128
+off 55 0
+on 64 88
+wait 777
+cc 64 0
+wait 1500
+off 64 0
+wait 128
+wait 128
+off 64 0
+wait 300
+on 55 27
+wait 1500
+off 55 110
+on 64 31
+wait 300
+wait 300
+off 64 0
+wait 1500
+wait 300
+on 60 103
+wait 128
+on 67 98
+wait 777
+off 72 30
+wait 128
+cc 64 1
+wait 128
+off 60 30
+wait 300
+on 64 71
+wait 777
+cc 64 0
+off 48 0
+off 55 0
+off 67 0
+off 64 0
+wait 3000
+end
+play flux random-21
+set glide 0.4
+on 64 73
+off 64 110
+wait 1500
+on 72 81
+wait 1500
+off 72 110
+on 60 108
+wait 128
+on 55 50
+wait 1500
+on 60 103
+wait 777
+off 60 0
+wait 777
+off 60 110
+off 55 30
+wait 1500
+on 60 23
+wait 777
+off 60 110
+wait 300
+on 67 37
+wait 128
+off 67 30
+on 64 44
+wait 300
+off 64 110
+wait 777
+on 48 29
+wait 300
+off 48 0
+wait 128
+on 64 82
+wait 777
+on 60 114
+wait 777
+off 60 30
+wait 777
+cc 128 0.954
+wait 128
+off 64 0
+wait 128
+on 64 75
+off 64 0
+wait 300
+on 48 74
+wait 1500
+express 48 0 1.026
+wait 128
+off 48 0
+wait 128
+on 48 85
+wait 1500
+on 60 89
+wait 1500
+on 60 58
+wait 300
+cc 64 1
+wait 128
+cc 64 0
+wait 1500
+on 60 88
+wait 300
+on 64 81
+wait 128
+cc 1 0.776
+cc 64 0
+off 48 0
+off 60 0
+off 60 0
+off 60 0
+off 64 0
+wait 3000
+end
+play flux random-31
+set glide 0.4
+on 72 89
+wait 777
+off 72 0
+wait 128
+on 60 32
+wait 777
+express 60 2 0.035
+wait 128
+on 64 80
+wait 128
+off 64 0
+cc 1 0.824
+wait 300
+on 64 40
+wait 1500
+off 60 30
+on 60 69
+on 60 116
+wait 777
+off 60 0
+on 67 116
+off 67 0
+wait 300
+off 60 30
+wait 128
+cc 128 0.731
+wait 777
+cc 1 0.463
+on 60 25
+wait 300
+on 60 111
+wait 1500
+off 64 110
+wait 1500
+on 60 61
+wait 300
+on 64 41
+wait 300
+off 64 0
+wait 128
+on 55 105
+wait 1500
+on 48 92
+wait 777
+off 60 30
+wait 777
+off 55 110
+wait 128
+on 60 81
+wait 300
+off 60 0
+wait 1500
+off 60 0
+wait 1500
+cc 64 1
+wait 1500
+on 48 122
+wait 128
+cc 64 0
+wait 1500
+express 48 1 0.343
+on 60 114
+wait 128
+off 48 0
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play wavetable overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play wavetable keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play wavetable pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play wavetable wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play wavetable express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play wavetable random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play wavetable random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play wavetable random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play wavetable random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play wavetable overlap1
+set mono 1
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play wavetable keys1
+set mono 1
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play wavetable pedal1
+set mono 1
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play wavetable wheel1
+set mono 1
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play wavetable express1
+set mono 1
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play wavetable random-01
+set mono 1
+on 55 52
+off 55 110
+wait 777
+on 55 82
+wait 777
+off 55 110
+wait 300
+on 60 95
+on 48 68
+wait 128
+off 48 110
+wait 1500
+on 60 106
+wait 128
+off 60 0
+wait 777
+cc 64 0
+wait 128
+off 60 0
+wait 300
+on 67 84
+wait 128
+on 72 84
+wait 777
+off 67 110
+wait 128
+off 72 110
+wait 128
+on 64 31
+wait 777
+off 64 0
+wait 1500
+on 64 82
+off 64 110
+wait 128
+on 60 21
+wait 128
+off 60 110
+wait 1500
+on 64 78
+wait 300
+off 64 110
+wait 1500
+on 60 74
+off 60 0
+wait 1500
+on 64 73
+wait 300
+on 64 78
+wait 1500
+on 60 101
+wait 128
+off 64 0
+wait 1500
+cc 64 1
+cc 64 0
+wait 777
+on 60 51
+wait 300
+cc 64 0
+off 64 0
+off 60 0
+off 60 0
+wait 3000
+end
+play wavetable random-11
+set mono 1
+on 60 89
+wait 300
+off 60 0
+wait 300
+on 60 62
+wait 777
+on 60 40
+off 60 0
+wait 777
+cc 64 0
+wait 777
+off 60 110
+wait 777
+on 55 103
+wait 1500
+off 55 110
+wait 777
+on 55 71
+wait 777
+on 72 47
+wait 1500
+on 48 67
+wait 300
+on 60 24
+wait 777
+on 55 117
+wait 128
+on 64 103
+wait 1500
+off 60 30
+wait 128
+off 55 0
+on 64 88
+wait 777
+cc 64 0
+wait 1500
+off 64 0
+wait 128
+wait 128
+off 64 0
+wait 300
+on 55 27
+wait 1500
+off 55 110
+on 64 31
+wait 300
+wait 300
+off 64 0
+wait 1500
+wait 300
+on 60 103
+wait 128
+on 67 98
+wait 777
+off 72 30
+wait 128
+cc 64 1
+wait 128
+off 60 30
+wait 300
+on 64 71
+wait 777
+cc 64 0
+off 48 0
+off 55 0
+off 67 0
+off 64 0
+wait 3000
+end
+play wavetable random-21
+set mono 1
+on 64 73
+off 64 110
+wait 1500
+on 72 81
+wait 1500
+off 72 110
+on 60 108
+wait 128
+on 55 50
+wait 1500
+on 60 103
+wait 777
+off 60 0
+wait 777
+off 60 110
+off 55 30
+wait 1500
+on 60 23
+wait 777
+off 60 110
+wait 300
+on 67 37
+wait 128
+off 67 30
+on 64 44
+wait 300
+off 64 110
+wait 777
+on 48 29
+wait 300
+off 48 0
+wait 128
+on 64 82
+wait 777
+on 60 114
+wait 777
+off 60 30
+wait 777
+cc 128 0.954
+wait 128
+off 64 0
+wait 128
+on 64 75
+off 64 0
+wait 300
+on 48 74
+wait 1500
+express 48 0 1.026
+wait 128
+off 48 0
+wait 128
+on 48 85
+wait 1500
+on 60 89
+wait 1500
+on 60 58
+wait 300
+cc 64 1
+wait 128
+cc 64 0
+wait 1500
+on 60 88
+wait 300
+on 64 81
+wait 128
+cc 1 0.776
+cc 64 0
+off 48 0
+off 60 0
+off 60 0
+off 60 0
+off 64 0
+wait 3000
+end
+play wavetable random-31
+set mono 1
+on 72 89
+wait 777
+off 72 0
+wait 128
+on 60 32
+wait 777
+express 60 2 0.035
+wait 128
+on 64 80
+wait 128
+off 64 0
+cc 1 0.824
+wait 300
+on 64 40
+wait 1500
+off 60 30
+on 60 69
+on 60 116
+wait 777
+off 60 0
+on 67 116
+off 67 0
+wait 300
+off 60 30
+wait 128
+cc 128 0.731
+wait 777
+cc 1 0.463
+on 60 25
+wait 300
+on 60 111
+wait 1500
+off 64 110
+wait 1500
+on 60 61
+wait 300
+on 64 41
+wait 300
+off 64 0
+wait 128
+on 55 105
+wait 1500
+on 48 92
+wait 777
+off 60 30
+wait 777
+off 55 110
+wait 128
+on 60 81
+wait 300
+off 60 0
+wait 1500
+off 60 0
+wait 1500
+cc 64 1
+wait 1500
+on 48 122
+wait 128
+cc 64 0
+wait 1500
+express 48 1 0.343
+on 60 114
+wait 128
+off 48 0
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play pentad overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play pentad keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play pentad pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play pentad wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play pentad express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play pentad random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play pentad random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play pentad random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play pentad random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play pentad overlap1
+set voicemode 0.5
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play pentad keys1
+set voicemode 0.5
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play pentad pedal1
+set voicemode 0.5
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play pentad wheel1
+set voicemode 0.5
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play pentad express1
+set voicemode 0.5
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play pentad random-01
+set voicemode 0.5
+on 55 52
+off 55 110
+wait 777
+on 55 82
+wait 777
+off 55 110
+wait 300
+on 60 95
+on 48 68
+wait 128
+off 48 110
+wait 1500
+on 60 106
+wait 128
+off 60 0
+wait 777
+cc 64 0
+wait 128
+off 60 0
+wait 300
+on 67 84
+wait 128
+on 72 84
+wait 777
+off 67 110
+wait 128
+off 72 110
+wait 128
+on 64 31
+wait 777
+off 64 0
+wait 1500
+on 64 82
+off 64 110
+wait 128
+on 60 21
+wait 128
+off 60 110
+wait 1500
+on 64 78
+wait 300
+off 64 110
+wait 1500
+on 60 74
+off 60 0
+wait 1500
+on 64 73
+wait 300
+on 64 78
+wait 1500
+on 60 101
+wait 128
+off 64 0
+wait 1500
+cc 64 1
+cc 64 0
+wait 777
+on 60 51
+wait 300
+cc 64 0
+off 64 0
+off 60 0
+off 60 0
+wait 3000
+end
+play pentad random-11
+set voicemode 0.5
+on 60 89
+wait 300
+off 60 0
+wait 300
+on 60 62
+wait 777
+on 60 40
+off 60 0
+wait 777
+cc 64 0
+wait 777
+off 60 110
+wait 777
+on 55 103
+wait 1500
+off 55 110
+wait 777
+on 55 71
+wait 777
+on 72 47
+wait 1500
+on 48 67
+wait 300
+on 60 24
+wait 777
+on 55 117
+wait 128
+on 64 103
+wait 1500
+off 60 30
+wait 128
+off 55 0
+on 64 88
+wait 777
+cc 64 0
+wait 1500
+off 64 0
+wait 128
+wait 128
+off 64 0
+wait 300
+on 55 27
+wait 1500
+off 55 110
+on 64 31
+wait 300
+wait 300
+off 64 0
+wait 1500
+wait 300
+on 60 103
+wait 128
+on 67 98
+wait 777
+off 72 30
+wait 128
+cc 64 1
+wait 128
+off 60 30
+wait 300
+on 64 71
+wait 777
+cc 64 0
+off 48 0
+off 55 0
+off 67 0
+off 64 0
+wait 3000
+end
+play pentad random-21
+set voicemode 0.5
+on 64 73
+off 64 110
+wait 1500
+on 72 81
+wait 1500
+off 72 110
+on 60 108
+wait 128
+on 55 50
+wait 1500
+on 60 103
+wait 777
+off 60 0
+wait 777
+off 60 110
+off 55 30
+wait 1500
+on 60 23
+wait 777
+off 60 110
+wait 300
+on 67 37
+wait 128
+off 67 30
+on 64 44
+wait 300
+off 64 110
+wait 777
+on 48 29
+wait 300
+off 48 0
+wait 128
+on 64 82
+wait 777
+on 60 114
+wait 777
+off 60 30
+wait 777
+cc 128 0.954
+wait 128
+off 64 0
+wait 128
+on 64 75
+off 64 0
+wait 300
+on 48 74
+wait 1500
+express 48 0 1.026
+wait 128
+off 48 0
+wait 128
+on 48 85
+wait 1500
+on 60 89
+wait 1500
+on 60 58
+wait 300
+cc 64 1
+wait 128
+cc 64 0
+wait 1500
+on 60 88
+wait 300
+on 64 81
+wait 128
+cc 1 0.776
+cc 64 0
+off 48 0
+off 60 0
+off 60 0
+off 60 0
+off 64 0
+wait 3000
+end
+play pentad random-31
+set voicemode 0.5
+on 72 89
+wait 777
+off 72 0
+wait 128
+on 60 32
+wait 777
+express 60 2 0.035
+wait 128
+on 64 80
+wait 128
+off 64 0
+cc 1 0.824
+wait 300
+on 64 40
+wait 1500
+off 60 30
+on 60 69
+on 60 116
+wait 777
+off 60 0
+on 67 116
+off 67 0
+wait 300
+off 60 30
+wait 128
+cc 128 0.731
+wait 777
+cc 1 0.463
+on 60 25
+wait 300
+on 60 111
+wait 1500
+off 64 110
+wait 1500
+on 60 61
+wait 300
+on 64 41
+wait 300
+off 64 0
+wait 128
+on 55 105
+wait 1500
+on 48 92
+wait 777
+off 60 30
+wait 777
+off 55 110
+wait 128
+on 60 81
+wait 300
+off 60 0
+wait 1500
+off 60 0
+wait 1500
+cc 64 1
+wait 1500
+on 48 122
+wait 128
+cc 64 0
+wait 1500
+express 48 1 0.343
+on 60 114
+wait 128
+off 48 0
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play pentad overlap2
+set voicemode 1
+set glide 0.4
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play pentad keys2
+set voicemode 1
+set glide 0.4
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play pentad pedal2
+set voicemode 1
+set glide 0.4
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play pentad wheel2
+set voicemode 1
+set glide 0.4
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play pentad express2
+set voicemode 1
+set glide 0.4
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play pentad random-02
+set voicemode 1
+set glide 0.4
+on 48 31
+on 60 114
+wait 300
+on 60 97
+off 48 110
+wait 777
+cc 64 1
+wait 1500
+wait 1500
+on 48 23
+wait 300
+off 60 110
+wait 777
+wait 1500
+on 60 50
+wait 128
+on 64 42
+wait 128
+off 60 0
+wait 777
+cc 64 1
+wait 1500
+on 72 40
+wait 777
+off 72 0
+wait 777
+on 72 84
+wait 1500
+cc 64 1
+wait 777
+wait 777
+on 72 82
+wait 128
+wait 128
+wait 1500
+on 72 59
+wait 300
+wait 1500
+off 72 110
+wait 300
+off 72 30
+wait 1500
+wait 300
+off 48 0
+off 60 30
+wait 1500
+on 55 116
+wait 1500
+on 60 51
+wait 128
+off 64 0
+wait 300
+on 60 106
+on 55 23
+off 72 30
+wait 300
+on 60 114
+wait 128
+cc 64 0
+off 55 0
+off 60 0
+off 60 0
+off 55 0
+off 60 0
+wait 3000
+end
+play pentad random-12
+set voicemode 1
+set glide 0.4
+on 64 41
+wait 1500
+off 64 110
+wait 300
+on 48 112
+wait 1500
+off 48 110
+wait 777
+on 60 30
+off 60 0
+wait 1500
+on 72 99
+wait 777
+off 72 0
+wait 1500
+on 64 68
+wait 128
+off 64 110
+wait 128
+on 60 66
+wait 128
+on 60 100
+wait 300
+off 60 30
+wait 300
+off 60 110
+wait 1500
+on 67 51
+wait 128
+off 67 30
+wait 1500
+on 55 80
+wait 128
+on 67 112
+wait 300
+on 60 47
+wait 300
+off 60 0
+wait 128
+off 55 0
+wait 1500
+off 67 0
+on 60 39
+on 60 20
+wait 777
+on 60 113
+wait 777
+on 60 75
+wait 128
+off 60 0
+wait 777
+on 72 93
+wait 128
+off 60 30
+wait 777
+off 72 110
+wait 128
+on 60 72
+wait 128
+on 67 109
+wait 128
+off 60 0
+wait 777
+on 60 55
+wait 128
+off 60 0
+wait 128
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play pentad random-22
+set voicemode 1
+set glide 0.4
+on 72 72
+wait 128
+on 67 27
+wait 777
+off 67 0
+wait 1500
+on 60 83
+wait 1500
+off 72 110
+wait 300
+off 60 110
+on 60 77
+wait 777
+cc 74 0.271
+cc 128 0.738
+on 60 21
+wait 128
+on 60 35
+wait 300
+on 60 108
+wait 128
+off 60 30
+wait 300
+on 60 63
+wait 777
+express 60 0 1.076
+wait 1500
+on 67 70
+wait 1500
+off 60 30
+wait 777
+on 64 64
+express 60 2 0.015
+wait 1500
+on 64 33
+wait 300
+cc 128 -0.496
+wait 1500
+off 64 30
+wait 128
+off 64 110
+wait 128
+off 60 0
+wait 300
+off 60 110
+wait 1500
+on 72 32
+wait 128
+off 60 0
+cc 64 0
+wait 777
+on 64 44
+wait 1500
+off 67 0
+wait 777
+off 72 30
+wait 777
+off 64 110
+wait 1500
+on 60 78
+wait 777
+off 60 0
+wait 1500
+on 48 73
+off 48 110
+wait 1500
+cc 64 0
+wait 3000
+end
+play pentad random-32
+set voicemode 1
+set glide 0.4
+on 67 80
+wait 128
+cc 64 1
+wait 777
+on 67 63
+off 67 0
+wait 1500
+on 48 106
+wait 1500
+on 64 117
+wait 777
+cc 64 1
+wait 300
+off 48 110
+wait 300
+off 67 0
+wait 300
+on 60 118
+wait 128
+cc 64 1
+wait 128
+on 60 22
+cc 64 1
+off 60 110
+wait 128
+on 72 48
+wait 1500
+express 64 2 0.775
+wait 300
+on 60 81
+wait 1500
+on 48 116
+off 60 0
+wait 300
+express 72 1 0.152
+wait 1500
+off 72 110
+wait 777
+on 60 55
+wait 777
+on 60 78
+wait 128
+off 48 0
+wait 300
+express 60 0 1.505
+off 60 0
+wait 1500
+cc 129 0.938
+wait 777
+on 67 27
+wait 777
+off 67 0
+cc 64 0
+wait 1500
+off 60 30
+wait 1500
+on 48 49
+wait 777
+off 60 0
+wait 300
+cc 64 0
+wait 300
+off 48 0
+wait 128
+on 60 60
+wait 1500
+cc 64 0
+off 64 0
+off 60 0
+wait 3000
+end
+play twin overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play twin keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play twin pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play twin wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play twin express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play twin random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play twin random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play twin random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play twin random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play twin overlap1
+set lo.voicemode 0.3333333
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play twin keys1
+set lo.voicemode 0.3333333
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play twin pedal1
+set lo.voicemode 0.3333333
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play twin wheel1
+set lo.voicemode 0.3333333
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play twin express1
+set lo.voicemode 0.3333333
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play twin random-01
+set lo.voicemode 0.3333333
+on 55 52
+off 55 110
+wait 777
+on 55 82
+wait 777
+off 55 110
+wait 300
+on 60 95
+on 48 68
+wait 128
+off 48 110
+wait 1500
+on 60 106
+wait 128
+off 60 0
+wait 777
+cc 64 0
+wait 128
+off 60 0
+wait 300
+on 67 84
+wait 128
+on 72 84
+wait 777
+off 67 110
+wait 128
+off 72 110
+wait 128
+on 64 31
+wait 777
+off 64 0
+wait 1500
+on 64 82
+off 64 110
+wait 128
+on 60 21
+wait 128
+off 60 110
+wait 1500
+on 64 78
+wait 300
+off 64 110
+wait 1500
+on 60 74
+off 60 0
+wait 1500
+on 64 73
+wait 300
+on 64 78
+wait 1500
+on 60 101
+wait 128
+off 64 0
+wait 1500
+cc 64 1
+cc 64 0
+wait 777
+on 60 51
+wait 300
+cc 64 0
+off 64 0
+off 60 0
+off 60 0
+wait 3000
+end
+play twin random-11
+set lo.voicemode 0.3333333
+on 60 89
+wait 300
+off 60 0
+wait 300
+on 60 62
+wait 777
+on 60 40
+off 60 0
+wait 777
+cc 64 0
+wait 777
+off 60 110
+wait 777
+on 55 103
+wait 1500
+off 55 110
+wait 777
+on 55 71
+wait 777
+on 72 47
+wait 1500
+on 48 67
+wait 300
+on 60 24
+wait 777
+on 55 117
+wait 128
+on 64 103
+wait 1500
+off 60 30
+wait 128
+off 55 0
+on 64 88
+wait 777
+cc 64 0
+wait 1500
+off 64 0
+wait 128
+wait 128
+off 64 0
+wait 300
+on 55 27
+wait 1500
+off 55 110
+on 64 31
+wait 300
+wait 300
+off 64 0
+wait 1500
+wait 300
+on 60 103
+wait 128
+on 67 98
+wait 777
+off 72 30
+wait 128
+cc 64 1
+wait 128
+off 60 30
+wait 300
+on 64 71
+wait 777
+cc 64 0
+off 48 0
+off 55 0
+off 67 0
+off 64 0
+wait 3000
+end
+play twin random-21
+set lo.voicemode 0.3333333
+on 64 73
+off 64 110
+wait 1500
+on 72 81
+wait 1500
+off 72 110
+on 60 108
+wait 128
+on 55 50
+wait 1500
+on 60 103
+wait 777
+off 60 0
+wait 777
+off 60 110
+off 55 30
+wait 1500
+on 60 23
+wait 777
+off 60 110
+wait 300
+on 67 37
+wait 128
+off 67 30
+on 64 44
+wait 300
+off 64 110
+wait 777
+on 48 29
+wait 300
+off 48 0
+wait 128
+on 64 82
+wait 777
+on 60 114
+wait 777
+off 60 30
+wait 777
+cc 128 0.954
+wait 128
+off 64 0
+wait 128
+on 64 75
+off 64 0
+wait 300
+on 48 74
+wait 1500
+express 48 0 1.026
+wait 128
+off 48 0
+wait 128
+on 48 85
+wait 1500
+on 60 89
+wait 1500
+on 60 58
+wait 300
+cc 64 1
+wait 128
+cc 64 0
+wait 1500
+on 60 88
+wait 300
+on 64 81
+wait 128
+cc 1 0.776
+cc 64 0
+off 48 0
+off 60 0
+off 60 0
+off 60 0
+off 64 0
+wait 3000
+end
+play twin random-31
+set lo.voicemode 0.3333333
+on 72 89
+wait 777
+off 72 0
+wait 128
+on 60 32
+wait 777
+express 60 2 0.035
+wait 128
+on 64 80
+wait 128
+off 64 0
+cc 1 0.824
+wait 300
+on 64 40
+wait 1500
+off 60 30
+on 60 69
+on 60 116
+wait 777
+off 60 0
+on 67 116
+off 67 0
+wait 300
+off 60 30
+wait 128
+cc 128 0.731
+wait 777
+cc 1 0.463
+on 60 25
+wait 300
+on 60 111
+wait 1500
+off 64 110
+wait 1500
+on 60 61
+wait 300
+on 64 41
+wait 300
+off 64 0
+wait 128
+on 55 105
+wait 1500
+on 48 92
+wait 777
+off 60 30
+wait 777
+off 55 110
+wait 128
+on 60 81
+wait 300
+off 60 0
+wait 1500
+off 60 0
+wait 1500
+cc 64 1
+wait 1500
+on 48 122
+wait 128
+cc 64 0
+wait 1500
+express 48 1 0.343
+on 60 114
+wait 128
+off 48 0
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play twin overlap2
+set lo.voicemode 0.6666667
+set lo.glide 0.4
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play twin keys2
+set lo.voicemode 0.6666667
+set lo.glide 0.4
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play twin pedal2
+set lo.voicemode 0.6666667
+set lo.glide 0.4
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play twin wheel2
+set lo.voicemode 0.6666667
+set lo.glide 0.4
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play twin express2
+set lo.voicemode 0.6666667
+set lo.glide 0.4
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play twin random-02
+set lo.voicemode 0.6666667
+set lo.glide 0.4
+on 48 31
+on 60 114
+wait 300
+on 60 97
+off 48 110
+wait 777
+cc 64 1
+wait 1500
+wait 1500
+on 48 23
+wait 300
+off 60 110
+wait 777
+wait 1500
+on 60 50
+wait 128
+on 64 42
+wait 128
+off 60 0
+wait 777
+cc 64 1
+wait 1500
+on 72 40
+wait 777
+off 72 0
+wait 777
+on 72 84
+wait 1500
+cc 64 1
+wait 777
+wait 777
+on 72 82
+wait 128
+wait 128
+wait 1500
+on 72 59
+wait 300
+wait 1500
+off 72 110
+wait 300
+off 72 30
+wait 1500
+wait 300
+off 48 0
+off 60 30
+wait 1500
+on 55 116
+wait 1500
+on 60 51
+wait 128
+off 64 0
+wait 300
+on 60 106
+on 55 23
+off 72 30
+wait 300
+on 60 114
+wait 128
+cc 64 0
+off 55 0
+off 60 0
+off 60 0
+off 55 0
+off 60 0
+wait 3000
+end
+play twin random-12
+set lo.voicemode 0.6666667
+set lo.glide 0.4
+on 64 41
+wait 1500
+off 64 110
+wait 300
+on 48 112
+wait 1500
+off 48 110
+wait 777
+on 60 30
+off 60 0
+wait 1500
+on 72 99
+wait 777
+off 72 0
+wait 1500
+on 64 68
+wait 128
+off 64 110
+wait 128
+on 60 66
+wait 128
+on 60 100
+wait 300
+off 60 30
+wait 300
+off 60 110
+wait 1500
+on 67 51
+wait 128
+off 67 30
+wait 1500
+on 55 80
+wait 128
+on 67 112
+wait 300
+on 60 47
+wait 300
+off 60 0
+wait 128
+off 55 0
+wait 1500
+off 67 0
+on 60 39
+on 60 20
+wait 777
+on 60 113
+wait 777
+on 60 75
+wait 128
+off 60 0
+wait 777
+on 72 93
+wait 128
+off 60 30
+wait 777
+off 72 110
+wait 128
+on 60 72
+wait 128
+on 67 109
+wait 128
+off 60 0
+wait 777
+on 60 55
+wait 128
+off 60 0
+wait 128
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play twin random-22
+set lo.voicemode 0.6666667
+set lo.glide 0.4
+on 72 72
+wait 128
+on 67 27
+wait 777
+off 67 0
+wait 1500
+on 60 83
+wait 1500
+off 72 110
+wait 300
+off 60 110
+on 60 77
+wait 777
+cc 74 0.271
+cc 128 0.738
+on 60 21
+wait 128
+on 60 35
+wait 300
+on 60 108
+wait 128
+off 60 30
+wait 300
+on 60 63
+wait 777
+express 60 0 1.076
+wait 1500
+on 67 70
+wait 1500
+off 60 30
+wait 777
+on 64 64
+express 60 2 0.015
+wait 1500
+on 64 33
+wait 300
+cc 128 -0.496
+wait 1500
+off 64 30
+wait 128
+off 64 110
+wait 128
+off 60 0
+wait 300
+off 60 110
+wait 1500
+on 72 32
+wait 128
+off 60 0
+cc 64 0
+wait 777
+on 64 44
+wait 1500
+off 67 0
+wait 777
+off 72 30
+wait 777
+off 64 110
+wait 1500
+on 60 78
+wait 777
+off 60 0
+wait 1500
+on 48 73
+off 48 110
+wait 1500
+cc 64 0
+wait 3000
+end
+play twin random-32
+set lo.voicemode 0.6666667
+set lo.glide 0.4
+on 67 80
+wait 128
+cc 64 1
+wait 777
+on 67 63
+off 67 0
+wait 1500
+on 48 106
+wait 1500
+on 64 117
+wait 777
+cc 64 1
+wait 300
+off 48 110
+wait 300
+off 67 0
+wait 300
+on 60 118
+wait 128
+cc 64 1
+wait 128
+on 60 22
+cc 64 1
+off 60 110
+wait 128
+on 72 48
+wait 1500
+express 64 2 0.775
+wait 300
+on 60 81
+wait 1500
+on 48 116
+off 60 0
+wait 300
+express 72 1 0.152
+wait 1500
+off 72 110
+wait 777
+on 60 55
+wait 777
+on 60 78
+wait 128
+off 48 0
+wait 300
+express 60 0 1.505
+off 60 0
+wait 1500
+cc 129 0.938
+wait 777
+on 67 27
+wait 777
+off 67 0
+cc 64 0
+wait 1500
+off 60 30
+wait 1500
+on 48 49
+wait 777
+off 60 0
+wait 300
+cc 64 0
+wait 300
+off 48 0
+wait 128
+on 60 60
+wait 1500
+cc 64 0
+off 64 0
+off 60 0
+wait 3000
+end
+play twin overlap3
+set lo.voicemode 1
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play twin keys3
+set lo.voicemode 1
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play twin pedal3
+set lo.voicemode 1
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play twin wheel3
+set lo.voicemode 1
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play twin express3
+set lo.voicemode 1
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play twin random-03
+set lo.voicemode 1
+on 60 67
+wait 1500
+off 60 0
+wait 777
+on 60 44
+wait 777
+off 60 110
+wait 128
+on 60 86
+wait 777
+off 60 0
+wait 1500
+on 48 125
+wait 300
+off 48 110
+wait 777
+on 72 37
+wait 300
+on 60 83
+wait 128
+on 67 119
+wait 300
+off 60 30
+wait 1500
+off 72 30
+cc 64 0
+wait 300
+wait 1500
+off 67 30
+wait 300
+on 72 101
+wait 777
+on 55 72
+wait 128
+on 67 118
+wait 777
+off 72 110
+wait 1500
+on 60 84
+wait 128
+wait 300
+on 55 96
+wait 1500
+on 60 72
+wait 300
+off 67 0
+wait 300
+on 60 68
+wait 777
+off 60 110
+wait 1500
+off 55 30
+wait 777
+off 60 0
+wait 300
+off 55 30
+wait 1500
+on 67 94
+wait 300
+on 60 27
+wait 300
+off 60 30
+wait 1500
+off 67 0
+wait 1500
+on 48 67
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+wait 3000
+end
+play twin random-13
+set lo.voicemode 1
+on 72 112
+wait 128
+off 72 110
+wait 777
+on 55 82
+on 48 25
+wait 128
+wait 128
+off 48 0
+wait 777
+wait 1500
+off 55 0
+wait 1500
+on 60 31
+wait 300
+on 60 108
+wait 1500
+off 60 30
+wait 128
+off 60 0
+wait 1500
+on 72 126
+wait 128
+on 60 32
+wait 777
+cc 64 0
+wait 300
+off 72 0
+wait 777
+on 72 96
+wait 1500
+on 72 53
+on 48 61
+wait 300
+wait 1500
+on 60 99
+wait 128
+on 67 39
+wait 1500
+on 67 23
+wait 777
+off 60 0
+on 60 88
+wait 300
+on 60 43
+wait 300
+on 48 109
+wait 1500
+off 60 30
+wait 128
+on 55 23
+wait 1500
+wait 128
+on 60 118
+wait 300
+off 55 30
+wait 777
+on 48 71
+wait 1500
+off 60 0
+wait 128
+cc 64 0
+off 72 0
+off 72 0
+off 48 0
+off 60 0
+off 67 0
+off 67 0
+off 48 0
+off 60 0
+off 48 0
+wait 3000
+end
+play twin random-23
+set lo.voicemode 1
+on 72 96
+wait 128
+on 60 98
+wait 128
+off 72 30
+off 60 0
+on 64 93
+wait 300
+off 64 0
+wait 777
+on 60 29
+wait 777
+off 60 0
+on 67 123
+wait 1500
+on 64 28
+wait 777
+on 67 119
+wait 300
+off 67 0
+wait 128
+off 64 0
+off 67 0
+wait 777
+on 60 120
+wait 300
+off 60 0
+wait 128
+on 48 81
+wait 1500
+cc 64 0
+wait 300
+express 48 1 0.716
+wait 128
+off 48 110
+wait 300
+on 72 56
+on 72 114
+off 72 110
+on 60 48
+wait 1500
+on 48 91
+wait 128
+on 67 29
+wait 300
+express 72 2 0.078
+wait 128
+on 60 109
+wait 777
+on 60 75
+on 48 29
+wait 777
+cc 129 0.323
+on 60 48
+wait 128
+on 60 38
+off 60 0
+express 60 0 0.516
+wait 1500
+off 60 110
+wait 1500
+cc 64 0
+off 72 0
+off 60 0
+off 48 0
+off 67 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play twin random-33
+set lo.voicemode 1
+on 60 31
+wait 1500
+express 60 1 0.158
+wait 777
+cc 64 0
+wait 300
+off 60 0
+wait 777
+on 60 20
+wait 1500
+off 60 0
+wait 128
+on 60 40
+wait 128
+off 60 0
+wait 1500
+on 60 87
+wait 128
+express 60 2 0.884
+wait 300
+cc 64 0
+wait 300
+on 72 41
+wait 300
+express 60 0 1.363
+wait 128
+off 60 110
+on 60 41
+off 72 0
+wait 300
+on 60 44
+off 60 30
+wait 1500
+off 60 30
+wait 128
+on 60 106
+wait 777
+on 60 93
+wait 128
+off 60 0
+wait 777
+on 60 86
+wait 777
+off 60 30
+off 60 110
+on 60 70
+wait 777
+on 72 84
+wait 128
+cc 74 0.538
+on 60 39
+wait 300
+cc 64 1
+wait 128
+express 72 1 0.044
+wait 300
+on 60 85
+wait 128
+off 60 30
+wait 777
+off 60 0
+off 72 30
+wait 300
+off 60 110
+wait 128
+cc 64 0
+wait 3000
+end
+play operator overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play operator keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play operator pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play operator wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play operator express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play operator random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play operator random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play operator random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play operator random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play operator overlap1
+set mono 1
+set glide 0.4
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play operator keys1
+set mono 1
+set glide 0.4
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play operator pedal1
+set mono 1
+set glide 0.4
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play operator wheel1
+set mono 1
+set glide 0.4
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play operator express1
+set mono 1
+set glide 0.4
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play operator random-01
+set mono 1
+set glide 0.4
+on 55 52
+off 55 110
+wait 777
+on 55 82
+wait 777
+off 55 110
+wait 300
+on 60 95
+on 48 68
+wait 128
+off 48 110
+wait 1500
+on 60 106
+wait 128
+off 60 0
+wait 777
+cc 64 0
+wait 128
+off 60 0
+wait 300
+on 67 84
+wait 128
+on 72 84
+wait 777
+off 67 110
+wait 128
+off 72 110
+wait 128
+on 64 31
+wait 777
+off 64 0
+wait 1500
+on 64 82
+off 64 110
+wait 128
+on 60 21
+wait 128
+off 60 110
+wait 1500
+on 64 78
+wait 300
+off 64 110
+wait 1500
+on 60 74
+off 60 0
+wait 1500
+on 64 73
+wait 300
+on 64 78
+wait 1500
+on 60 101
+wait 128
+off 64 0
+wait 1500
+cc 64 1
+cc 64 0
+wait 777
+on 60 51
+wait 300
+cc 64 0
+off 64 0
+off 60 0
+off 60 0
+wait 3000
+end
+play operator random-11
+set mono 1
+set glide 0.4
+on 60 89
+wait 300
+off 60 0
+wait 300
+on 60 62
+wait 777
+on 60 40
+off 60 0
+wait 777
+cc 64 0
+wait 777
+off 60 110
+wait 777
+on 55 103
+wait 1500
+off 55 110
+wait 777
+on 55 71
+wait 777
+on 72 47
+wait 1500
+on 48 67
+wait 300
+on 60 24
+wait 777
+on 55 117
+wait 128
+on 64 103
+wait 1500
+off 60 30
+wait 128
+off 55 0
+on 64 88
+wait 777
+cc 64 0
+wait 1500
+off 64 0
+wait 128
+wait 128
+off 64 0
+wait 300
+on 55 27
+wait 1500
+off 55 110
+on 64 31
+wait 300
+wait 300
+off 64 0
+wait 1500
+wait 300
+on 60 103
+wait 128
+on 67 98
+wait 777
+off 72 30
+wait 128
+cc 64 1
+wait 128
+off 60 30
+wait 300
+on 64 71
+wait 777
+cc 64 0
+off 48 0
+off 55 0
+off 67 0
+off 64 0
+wait 3000
+end
+play operator random-21
+set mono 1
+set glide 0.4
+on 64 73
+off 64 110
+wait 1500
+on 72 81
+wait 1500
+off 72 110
+on 60 108
+wait 128
+on 55 50
+wait 1500
+on 60 103
+wait 777
+off 60 0
+wait 777
+off 60 110
+off 55 30
+wait 1500
+on 60 23
+wait 777
+off 60 110
+wait 300
+on 67 37
+wait 128
+off 67 30
+on 64 44
+wait 300
+off 64 110
+wait 777
+on 48 29
+wait 300
+off 48 0
+wait 128
+on 64 82
+wait 777
+on 60 114
+wait 777
+off 60 30
+wait 777
+cc 128 0.954
+wait 128
+off 64 0
+wait 128
+on 64 75
+off 64 0
+wait 300
+on 48 74
+wait 1500
+express 48 0 1.026
+wait 128
+off 48 0
+wait 128
+on 48 85
+wait 1500
+on 60 89
+wait 1500
+on 60 58
+wait 300
+cc 64 1
+wait 128
+cc 64 0
+wait 1500
+on 60 88
+wait 300
+on 64 81
+wait 128
+cc 1 0.776
+cc 64 0
+off 48 0
+off 60 0
+off 60 0
+off 60 0
+off 64 0
+wait 3000
+end
+play operator random-31
+set mono 1
+set glide 0.4
+on 72 89
+wait 777
+off 72 0
+wait 128
+on 60 32
+wait 777
+express 60 2 0.035
+wait 128
+on 64 80
+wait 128
+off 64 0
+cc 1 0.824
+wait 300
+on 64 40
+wait 1500
+off 60 30
+on 60 69
+on 60 116
+wait 777
+off 60 0
+on 67 116
+off 67 0
+wait 300
+off 60 30
+wait 128
+cc 128 0.731
+wait 777
+cc 1 0.463
+on 60 25
+wait 300
+on 60 111
+wait 1500
+off 64 110
+wait 1500
+on 60 61
+wait 300
+on 64 41
+wait 300
+off 64 0
+wait 128
+on 55 105
+wait 1500
+on 48 92
+wait 777
+off 60 30
+wait 777
+off 55 110
+wait 128
+on 60 81
+wait 300
+off 60 0
+wait 1500
+off 60 0
+wait 1500
+cc 64 1
+wait 1500
+on 48 122
+wait 128
+cc 64 0
+wait 1500
+express 48 1 0.343
+on 60 114
+wait 128
+off 48 0
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play monolith overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play monolith keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play monolith pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play monolith wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play monolith express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play monolith random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play monolith random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play monolith random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play monolith random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play monolith overlap1
+set legato 1
+set glideon 1
+set glide 0.4
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play monolith keys1
+set legato 1
+set glideon 1
+set glide 0.4
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play monolith pedal1
+set legato 1
+set glideon 1
+set glide 0.4
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play monolith wheel1
+set legato 1
+set glideon 1
+set glide 0.4
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play monolith express1
+set legato 1
+set glideon 1
+set glide 0.4
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play monolith random-01
+set legato 1
+set glideon 1
+set glide 0.4
+on 55 52
+off 55 110
+wait 777
+on 55 82
+wait 777
+off 55 110
+wait 300
+on 60 95
+on 48 68
+wait 128
+off 48 110
+wait 1500
+on 60 106
+wait 128
+off 60 0
+wait 777
+cc 64 0
+wait 128
+off 60 0
+wait 300
+on 67 84
+wait 128
+on 72 84
+wait 777
+off 67 110
+wait 128
+off 72 110
+wait 128
+on 64 31
+wait 777
+off 64 0
+wait 1500
+on 64 82
+off 64 110
+wait 128
+on 60 21
+wait 128
+off 60 110
+wait 1500
+on 64 78
+wait 300
+off 64 110
+wait 1500
+on 60 74
+off 60 0
+wait 1500
+on 64 73
+wait 300
+on 64 78
+wait 1500
+on 60 101
+wait 128
+off 64 0
+wait 1500
+cc 64 1
+cc 64 0
+wait 777
+on 60 51
+wait 300
+cc 64 0
+off 64 0
+off 60 0
+off 60 0
+wait 3000
+end
+play monolith random-11
+set legato 1
+set glideon 1
+set glide 0.4
+on 60 89
+wait 300
+off 60 0
+wait 300
+on 60 62
+wait 777
+on 60 40
+off 60 0
+wait 777
+cc 64 0
+wait 777
+off 60 110
+wait 777
+on 55 103
+wait 1500
+off 55 110
+wait 777
+on 55 71
+wait 777
+on 72 47
+wait 1500
+on 48 67
+wait 300
+on 60 24
+wait 777
+on 55 117
+wait 128
+on 64 103
+wait 1500
+off 60 30
+wait 128
+off 55 0
+on 64 88
+wait 777
+cc 64 0
+wait 1500
+off 64 0
+wait 128
+wait 128
+off 64 0
+wait 300
+on 55 27
+wait 1500
+off 55 110
+on 64 31
+wait 300
+wait 300
+off 64 0
+wait 1500
+wait 300
+on 60 103
+wait 128
+on 67 98
+wait 777
+off 72 30
+wait 128
+cc 64 1
+wait 128
+off 60 30
+wait 300
+on 64 71
+wait 777
+cc 64 0
+off 48 0
+off 55 0
+off 67 0
+off 64 0
+wait 3000
+end
+play monolith random-21
+set legato 1
+set glideon 1
+set glide 0.4
+on 64 73
+off 64 110
+wait 1500
+on 72 81
+wait 1500
+off 72 110
+on 60 108
+wait 128
+on 55 50
+wait 1500
+on 60 103
+wait 777
+off 60 0
+wait 777
+off 60 110
+off 55 30
+wait 1500
+on 60 23
+wait 777
+off 60 110
+wait 300
+on 67 37
+wait 128
+off 67 30
+on 64 44
+wait 300
+off 64 110
+wait 777
+on 48 29
+wait 300
+off 48 0
+wait 128
+on 64 82
+wait 777
+on 60 114
+wait 777
+off 60 30
+wait 777
+cc 128 0.954
+wait 128
+off 64 0
+wait 128
+on 64 75
+off 64 0
+wait 300
+on 48 74
+wait 1500
+express 48 0 1.026
+wait 128
+off 48 0
+wait 128
+on 48 85
+wait 1500
+on 60 89
+wait 1500
+on 60 58
+wait 300
+cc 64 1
+wait 128
+cc 64 0
+wait 1500
+on 60 88
+wait 300
+on 64 81
+wait 128
+cc 1 0.776
+cc 64 0
+off 48 0
+off 60 0
+off 60 0
+off 60 0
+off 64 0
+wait 3000
+end
+play monolith random-31
+set legato 1
+set glideon 1
+set glide 0.4
+on 72 89
+wait 777
+off 72 0
+wait 128
+on 60 32
+wait 777
+express 60 2 0.035
+wait 128
+on 64 80
+wait 128
+off 64 0
+cc 1 0.824
+wait 300
+on 64 40
+wait 1500
+off 60 30
+on 60 69
+on 60 116
+wait 777
+off 60 0
+on 67 116
+off 67 0
+wait 300
+off 60 30
+wait 128
+cc 128 0.731
+wait 777
+cc 1 0.463
+on 60 25
+wait 300
+on 60 111
+wait 1500
+off 64 110
+wait 1500
+on 60 61
+wait 300
+on 64 41
+wait 300
+off 64 0
+wait 128
+on 55 105
+wait 1500
+on 48 92
+wait 777
+off 60 30
+wait 777
+off 55 110
+wait 128
+on 60 81
+wait 300
+off 60 0
+wait 1500
+off 60 0
+wait 1500
+cc 64 1
+wait 1500
+on 48 122
+wait 128
+cc 64 0
+wait 1500
+express 48 1 0.343
+on 60 114
+wait 128
+off 48 0
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play monolith overlap2
+set priority 0.5
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play monolith keys2
+set priority 0.5
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play monolith pedal2
+set priority 0.5
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play monolith wheel2
+set priority 0.5
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play monolith express2
+set priority 0.5
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play monolith random-02
+set priority 0.5
+on 48 31
+on 60 114
+wait 300
+on 60 97
+off 48 110
+wait 777
+cc 64 1
+wait 1500
+wait 1500
+on 48 23
+wait 300
+off 60 110
+wait 777
+wait 1500
+on 60 50
+wait 128
+on 64 42
+wait 128
+off 60 0
+wait 777
+cc 64 1
+wait 1500
+on 72 40
+wait 777
+off 72 0
+wait 777
+on 72 84
+wait 1500
+cc 64 1
+wait 777
+wait 777
+on 72 82
+wait 128
+wait 128
+wait 1500
+on 72 59
+wait 300
+wait 1500
+off 72 110
+wait 300
+off 72 30
+wait 1500
+wait 300
+off 48 0
+off 60 30
+wait 1500
+on 55 116
+wait 1500
+on 60 51
+wait 128
+off 64 0
+wait 300
+on 60 106
+on 55 23
+off 72 30
+wait 300
+on 60 114
+wait 128
+cc 64 0
+off 55 0
+off 60 0
+off 60 0
+off 55 0
+off 60 0
+wait 3000
+end
+play monolith random-12
+set priority 0.5
+on 64 41
+wait 1500
+off 64 110
+wait 300
+on 48 112
+wait 1500
+off 48 110
+wait 777
+on 60 30
+off 60 0
+wait 1500
+on 72 99
+wait 777
+off 72 0
+wait 1500
+on 64 68
+wait 128
+off 64 110
+wait 128
+on 60 66
+wait 128
+on 60 100
+wait 300
+off 60 30
+wait 300
+off 60 110
+wait 1500
+on 67 51
+wait 128
+off 67 30
+wait 1500
+on 55 80
+wait 128
+on 67 112
+wait 300
+on 60 47
+wait 300
+off 60 0
+wait 128
+off 55 0
+wait 1500
+off 67 0
+on 60 39
+on 60 20
+wait 777
+on 60 113
+wait 777
+on 60 75
+wait 128
+off 60 0
+wait 777
+on 72 93
+wait 128
+off 60 30
+wait 777
+off 72 110
+wait 128
+on 60 72
+wait 128
+on 67 109
+wait 128
+off 60 0
+wait 777
+on 60 55
+wait 128
+off 60 0
+wait 128
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play monolith random-22
+set priority 0.5
+on 72 72
+wait 128
+on 67 27
+wait 777
+off 67 0
+wait 1500
+on 60 83
+wait 1500
+off 72 110
+wait 300
+off 60 110
+on 60 77
+wait 777
+cc 74 0.271
+cc 128 0.738
+on 60 21
+wait 128
+on 60 35
+wait 300
+on 60 108
+wait 128
+off 60 30
+wait 300
+on 60 63
+wait 777
+express 60 0 1.076
+wait 1500
+on 67 70
+wait 1500
+off 60 30
+wait 777
+on 64 64
+express 60 2 0.015
+wait 1500
+on 64 33
+wait 300
+cc 128 -0.496
+wait 1500
+off 64 30
+wait 128
+off 64 110
+wait 128
+off 60 0
+wait 300
+off 60 110
+wait 1500
+on 72 32
+wait 128
+off 60 0
+cc 64 0
+wait 777
+on 64 44
+wait 1500
+off 67 0
+wait 777
+off 72 30
+wait 777
+off 64 110
+wait 1500
+on 60 78
+wait 777
+off 60 0
+wait 1500
+on 48 73
+off 48 110
+wait 1500
+cc 64 0
+wait 3000
+end
+play monolith random-32
+set priority 0.5
+on 67 80
+wait 128
+cc 64 1
+wait 777
+on 67 63
+off 67 0
+wait 1500
+on 48 106
+wait 1500
+on 64 117
+wait 777
+cc 64 1
+wait 300
+off 48 110
+wait 300
+off 67 0
+wait 300
+on 60 118
+wait 128
+cc 64 1
+wait 128
+on 60 22
+cc 64 1
+off 60 110
+wait 128
+on 72 48
+wait 1500
+express 64 2 0.775
+wait 300
+on 60 81
+wait 1500
+on 48 116
+off 60 0
+wait 300
+express 72 1 0.152
+wait 1500
+off 72 110
+wait 777
+on 60 55
+wait 777
+on 60 78
+wait 128
+off 48 0
+wait 300
+express 60 0 1.505
+off 60 0
+wait 1500
+cc 129 0.938
+wait 777
+on 67 27
+wait 777
+off 67 0
+cc 64 0
+wait 1500
+off 60 30
+wait 1500
+on 48 49
+wait 777
+off 60 0
+wait 300
+cc 64 0
+wait 300
+off 48 0
+wait 128
+on 60 60
+wait 1500
+cc 64 0
+off 64 0
+off 60 0
+wait 3000
+end
+play monolith overlap3
+set priority 1
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play monolith keys3
+set priority 1
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play monolith pedal3
+set priority 1
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play monolith wheel3
+set priority 1
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play monolith express3
+set priority 1
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play monolith random-03
+set priority 1
+on 60 67
+wait 1500
+off 60 0
+wait 777
+on 60 44
+wait 777
+off 60 110
+wait 128
+on 60 86
+wait 777
+off 60 0
+wait 1500
+on 48 125
+wait 300
+off 48 110
+wait 777
+on 72 37
+wait 300
+on 60 83
+wait 128
+on 67 119
+wait 300
+off 60 30
+wait 1500
+off 72 30
+cc 64 0
+wait 300
+wait 1500
+off 67 30
+wait 300
+on 72 101
+wait 777
+on 55 72
+wait 128
+on 67 118
+wait 777
+off 72 110
+wait 1500
+on 60 84
+wait 128
+wait 300
+on 55 96
+wait 1500
+on 60 72
+wait 300
+off 67 0
+wait 300
+on 60 68
+wait 777
+off 60 110
+wait 1500
+off 55 30
+wait 777
+off 60 0
+wait 300
+off 55 30
+wait 1500
+on 67 94
+wait 300
+on 60 27
+wait 300
+off 60 30
+wait 1500
+off 67 0
+wait 1500
+on 48 67
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+wait 3000
+end
+play monolith random-13
+set priority 1
+on 72 112
+wait 128
+off 72 110
+wait 777
+on 55 82
+on 48 25
+wait 128
+wait 128
+off 48 0
+wait 777
+wait 1500
+off 55 0
+wait 1500
+on 60 31
+wait 300
+on 60 108
+wait 1500
+off 60 30
+wait 128
+off 60 0
+wait 1500
+on 72 126
+wait 128
+on 60 32
+wait 777
+cc 64 0
+wait 300
+off 72 0
+wait 777
+on 72 96
+wait 1500
+on 72 53
+on 48 61
+wait 300
+wait 1500
+on 60 99
+wait 128
+on 67 39
+wait 1500
+on 67 23
+wait 777
+off 60 0
+on 60 88
+wait 300
+on 60 43
+wait 300
+on 48 109
+wait 1500
+off 60 30
+wait 128
+on 55 23
+wait 1500
+wait 128
+on 60 118
+wait 300
+off 55 30
+wait 777
+on 48 71
+wait 1500
+off 60 0
+wait 128
+cc 64 0
+off 72 0
+off 72 0
+off 48 0
+off 60 0
+off 67 0
+off 67 0
+off 48 0
+off 60 0
+off 48 0
+wait 3000
+end
+play monolith random-23
+set priority 1
+on 72 96
+wait 128
+on 60 98
+wait 128
+off 72 30
+off 60 0
+on 64 93
+wait 300
+off 64 0
+wait 777
+on 60 29
+wait 777
+off 60 0
+on 67 123
+wait 1500
+on 64 28
+wait 777
+on 67 119
+wait 300
+off 67 0
+wait 128
+off 64 0
+off 67 0
+wait 777
+on 60 120
+wait 300
+off 60 0
+wait 128
+on 48 81
+wait 1500
+cc 64 0
+wait 300
+express 48 1 0.716
+wait 128
+off 48 110
+wait 300
+on 72 56
+on 72 114
+off 72 110
+on 60 48
+wait 1500
+on 48 91
+wait 128
+on 67 29
+wait 300
+express 72 2 0.078
+wait 128
+on 60 109
+wait 777
+on 60 75
+on 48 29
+wait 777
+cc 129 0.323
+on 60 48
+wait 128
+on 60 38
+off 60 0
+express 60 0 0.516
+wait 1500
+off 60 110
+wait 1500
+cc 64 0
+off 72 0
+off 60 0
+off 48 0
+off 67 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play monolith random-33
+set priority 1
+on 60 31
+wait 1500
+express 60 1 0.158
+wait 777
+cc 64 0
+wait 300
+off 60 0
+wait 777
+on 60 20
+wait 1500
+off 60 0
+wait 128
+on 60 40
+wait 128
+off 60 0
+wait 1500
+on 60 87
+wait 128
+express 60 2 0.884
+wait 300
+cc 64 0
+wait 300
+on 72 41
+wait 300
+express 60 0 1.363
+wait 128
+off 60 110
+on 60 41
+off 72 0
+wait 300
+on 60 44
+off 60 30
+wait 1500
+off 60 30
+wait 128
+on 60 106
+wait 777
+on 60 93
+wait 128
+off 60 0
+wait 777
+on 60 86
+wait 777
+off 60 30
+off 60 110
+on 60 70
+wait 777
+on 72 84
+wait 128
+cc 74 0.538
+on 60 39
+wait 300
+cc 64 1
+wait 128
+express 72 1 0.044
+wait 300
+on 60 85
+wait 128
+off 60 30
+wait 777
+off 60 0
+off 72 30
+wait 300
+off 60 110
+wait 128
+cc 64 0
+wait 3000
+end
+play keys overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play keys keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play keys pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play keys wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play keys express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play keys random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play keys random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play keys random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play keys random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play pendulum overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play pendulum keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play pendulum pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play pendulum wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play pendulum express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play pendulum random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play pendulum random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play pendulum random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play pendulum random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play pendulum overlap1
+set hold 1
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play pendulum keys1
+set hold 1
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play pendulum pedal1
+set hold 1
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play pendulum wheel1
+set hold 1
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play pendulum express1
+set hold 1
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play pendulum random-01
+set hold 1
+on 55 52
+off 55 110
+wait 777
+on 55 82
+wait 777
+off 55 110
+wait 300
+on 60 95
+on 48 68
+wait 128
+off 48 110
+wait 1500
+on 60 106
+wait 128
+off 60 0
+wait 777
+cc 64 0
+wait 128
+off 60 0
+wait 300
+on 67 84
+wait 128
+on 72 84
+wait 777
+off 67 110
+wait 128
+off 72 110
+wait 128
+on 64 31
+wait 777
+off 64 0
+wait 1500
+on 64 82
+off 64 110
+wait 128
+on 60 21
+wait 128
+off 60 110
+wait 1500
+on 64 78
+wait 300
+off 64 110
+wait 1500
+on 60 74
+off 60 0
+wait 1500
+on 64 73
+wait 300
+on 64 78
+wait 1500
+on 60 101
+wait 128
+off 64 0
+wait 1500
+cc 64 1
+cc 64 0
+wait 777
+on 60 51
+wait 300
+cc 64 0
+off 64 0
+off 60 0
+off 60 0
+wait 3000
+end
+play pendulum random-11
+set hold 1
+on 60 89
+wait 300
+off 60 0
+wait 300
+on 60 62
+wait 777
+on 60 40
+off 60 0
+wait 777
+cc 64 0
+wait 777
+off 60 110
+wait 777
+on 55 103
+wait 1500
+off 55 110
+wait 777
+on 55 71
+wait 777
+on 72 47
+wait 1500
+on 48 67
+wait 300
+on 60 24
+wait 777
+on 55 117
+wait 128
+on 64 103
+wait 1500
+off 60 30
+wait 128
+off 55 0
+on 64 88
+wait 777
+cc 64 0
+wait 1500
+off 64 0
+wait 128
+wait 128
+off 64 0
+wait 300
+on 55 27
+wait 1500
+off 55 110
+on 64 31
+wait 300
+wait 300
+off 64 0
+wait 1500
+wait 300
+on 60 103
+wait 128
+on 67 98
+wait 777
+off 72 30
+wait 128
+cc 64 1
+wait 128
+off 60 30
+wait 300
+on 64 71
+wait 777
+cc 64 0
+off 48 0
+off 55 0
+off 67 0
+off 64 0
+wait 3000
+end
+play pendulum random-21
+set hold 1
+on 64 73
+off 64 110
+wait 1500
+on 72 81
+wait 1500
+off 72 110
+on 60 108
+wait 128
+on 55 50
+wait 1500
+on 60 103
+wait 777
+off 60 0
+wait 777
+off 60 110
+off 55 30
+wait 1500
+on 60 23
+wait 777
+off 60 110
+wait 300
+on 67 37
+wait 128
+off 67 30
+on 64 44
+wait 300
+off 64 110
+wait 777
+on 48 29
+wait 300
+off 48 0
+wait 128
+on 64 82
+wait 777
+on 60 114
+wait 777
+off 60 30
+wait 777
+cc 128 0.954
+wait 128
+off 64 0
+wait 128
+on 64 75
+off 64 0
+wait 300
+on 48 74
+wait 1500
+express 48 0 1.026
+wait 128
+off 48 0
+wait 128
+on 48 85
+wait 1500
+on 60 89
+wait 1500
+on 60 58
+wait 300
+cc 64 1
+wait 128
+cc 64 0
+wait 1500
+on 60 88
+wait 300
+on 64 81
+wait 128
+cc 1 0.776
+cc 64 0
+off 48 0
+off 60 0
+off 60 0
+off 60 0
+off 64 0
+wait 3000
+end
+play pendulum random-31
+set hold 1
+on 72 89
+wait 777
+off 72 0
+wait 128
+on 60 32
+wait 777
+express 60 2 0.035
+wait 128
+on 64 80
+wait 128
+off 64 0
+cc 1 0.824
+wait 300
+on 64 40
+wait 1500
+off 60 30
+on 60 69
+on 60 116
+wait 777
+off 60 0
+on 67 116
+off 67 0
+wait 300
+off 60 30
+wait 128
+cc 128 0.731
+wait 777
+cc 1 0.463
+on 60 25
+wait 300
+on 60 111
+wait 1500
+off 64 110
+wait 1500
+on 60 61
+wait 300
+on 64 41
+wait 300
+off 64 0
+wait 128
+on 55 105
+wait 1500
+on 48 92
+wait 777
+off 60 30
+wait 777
+off 55 110
+wait 128
+on 60 81
+wait 300
+off 60 0
+wait 1500
+off 60 0
+wait 1500
+cc 64 1
+wait 1500
+on 48 122
+wait 128
+cc 64 0
+wait 1500
+express 48 1 0.343
+on 60 114
+wait 128
+off 48 0
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play consort overlap0
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play consort keys0
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play consort pedal0
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play consort wheel0
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play consort express0
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play consort random-00
+on 67 25
+wait 300
+wait 777
+on 60 81
+wait 300
+off 67 0
+wait 300
+on 55 99
+wait 300
+wait 1500
+wait 1500
+wait 300
+on 55 107
+wait 300
+off 60 30
+wait 777
+on 60 90
+wait 777
+off 60 30
+cc 64 0
+off 55 0
+wait 1500
+off 55 0
+wait 300
+on 55 44
+wait 1500
+on 60 122
+wait 1500
+off 55 30
+wait 1500
+wait 777
+on 60 110
+off 60 30
+wait 777
+on 67 60
+wait 1500
+on 60 44
+wait 128
+on 60 80
+on 60 39
+cc 64 1
+wait 1500
+on 60 47
+wait 1500
+cc 64 1
+wait 1500
+on 72 104
+wait 300
+on 55 82
+wait 1500
+off 60 0
+off 60 0
+wait 300
+cc 64 1
+wait 777
+cc 64 0
+wait 128
+cc 64 0
+cc 64 0
+cc 64 0
+off 67 0
+off 60 0
+off 60 0
+off 60 0
+off 72 0
+off 55 0
+wait 3000
+end
+play consort random-10
+on 72 118
+wait 128
+off 72 110
+wait 1500
+on 55 30
+wait 777
+on 60 62
+wait 128
+on 60 42
+wait 128
+on 64 67
+wait 777
+wait 128
+on 72 91
+wait 300
+wait 777
+on 55 43
+off 60 0
+wait 128
+on 48 105
+wait 128
+wait 777
+on 48 97
+wait 128
+off 48 30
+wait 1500
+on 64 89
+wait 300
+wait 777
+off 64 0
+wait 300
+off 64 0
+wait 777
+off 48 110
+wait 1500
+on 48 106
+wait 1500
+wait 128
+on 60 110
+off 48 0
+wait 300
+off 60 30
+wait 300
+off 55 110
+wait 128
+cc 64 0
+wait 1500
+on 67 112
+on 60 99
+wait 777
+off 55 0
+wait 777
+wait 128
+on 48 37
+wait 128
+off 72 30
+off 48 0
+wait 1500
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play consort random-20
+on 60 114
+on 60 21
+wait 777
+off 60 110
+wait 300
+off 60 0
+on 67 64
+off 67 110
+wait 300
+on 55 114
+wait 128
+cc 74 0.492
+wait 128
+on 55 92
+wait 128
+off 55 0
+wait 128
+cc 128 0.254
+off 55 0
+wait 777
+on 60 56
+wait 128
+on 64 52
+wait 1500
+cc 64 0
+wait 300
+off 64 0
+wait 128
+off 60 0
+on 64 35
+wait 300
+on 48 117
+wait 300
+off 48 30
+on 67 47
+wait 777
+express 64 0 -1.202
+wait 777
+cc 129 0.731
+on 60 99
+on 60 77
+cc 74 0.187
+wait 777
+on 72 93
+wait 1500
+off 67 0
+on 72 26
+off 64 0
+wait 1500
+off 60 110
+wait 777
+on 55 101
+wait 128
+express 72 2 0.712
+wait 128
+on 72 106
+wait 128
+off 72 110
+wait 128
+on 48 25
+cc 64 0
+off 60 0
+off 72 0
+off 55 0
+off 72 0
+off 48 0
+wait 3000
+end
+play consort random-30
+on 64 20
+wait 777
+on 67 93
+wait 1500
+on 55 74
+wait 300
+on 60 100
+wait 128
+cc 1 0.69
+wait 300
+on 55 85
+wait 300
+off 64 0
+off 55 30
+off 67 0
+wait 777
+off 60 0
+wait 777
+on 67 44
+wait 300
+on 64 78
+wait 777
+on 67 39
+cc 64 0
+wait 300
+off 67 0
+wait 300
+off 55 0
+wait 300
+cc 64 0
+wait 128
+cc 129 0.517
+wait 1500
+on 67 106
+off 67 110
+express 64 2 0.186
+off 64 0
+on 48 82
+wait 777
+on 64 88
+wait 777
+cc 74 0.342
+wait 1500
+cc 74 0.293
+wait 1500
+off 67 110
+wait 300
+express 48 1 0.512
+wait 300
+off 48 0
+wait 128
+cc 64 1
+wait 128
+off 64 30
+wait 1500
+on 60 64
+wait 1500
+on 64 63
+express 64 1 0.418
+wait 1500
+on 60 45
+wait 128
+cc 1 0.611
+cc 64 0
+off 60 0
+off 64 0
+off 60 0
+wait 3000
+end
+play consort overlap1
+set voicemode 0.5
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play consort keys1
+set voicemode 0.5
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play consort pedal1
+set voicemode 0.5
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play consort wheel1
+set voicemode 0.5
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play consort express1
+set voicemode 0.5
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play consort random-01
+set voicemode 0.5
+on 55 52
+off 55 110
+wait 777
+on 55 82
+wait 777
+off 55 110
+wait 300
+on 60 95
+on 48 68
+wait 128
+off 48 110
+wait 1500
+on 60 106
+wait 128
+off 60 0
+wait 777
+cc 64 0
+wait 128
+off 60 0
+wait 300
+on 67 84
+wait 128
+on 72 84
+wait 777
+off 67 110
+wait 128
+off 72 110
+wait 128
+on 64 31
+wait 777
+off 64 0
+wait 1500
+on 64 82
+off 64 110
+wait 128
+on 60 21
+wait 128
+off 60 110
+wait 1500
+on 64 78
+wait 300
+off 64 110
+wait 1500
+on 60 74
+off 60 0
+wait 1500
+on 64 73
+wait 300
+on 64 78
+wait 1500
+on 60 101
+wait 128
+off 64 0
+wait 1500
+cc 64 1
+cc 64 0
+wait 777
+on 60 51
+wait 300
+cc 64 0
+off 64 0
+off 60 0
+off 60 0
+wait 3000
+end
+play consort random-11
+set voicemode 0.5
+on 60 89
+wait 300
+off 60 0
+wait 300
+on 60 62
+wait 777
+on 60 40
+off 60 0
+wait 777
+cc 64 0
+wait 777
+off 60 110
+wait 777
+on 55 103
+wait 1500
+off 55 110
+wait 777
+on 55 71
+wait 777
+on 72 47
+wait 1500
+on 48 67
+wait 300
+on 60 24
+wait 777
+on 55 117
+wait 128
+on 64 103
+wait 1500
+off 60 30
+wait 128
+off 55 0
+on 64 88
+wait 777
+cc 64 0
+wait 1500
+off 64 0
+wait 128
+wait 128
+off 64 0
+wait 300
+on 55 27
+wait 1500
+off 55 110
+on 64 31
+wait 300
+wait 300
+off 64 0
+wait 1500
+wait 300
+on 60 103
+wait 128
+on 67 98
+wait 777
+off 72 30
+wait 128
+cc 64 1
+wait 128
+off 60 30
+wait 300
+on 64 71
+wait 777
+cc 64 0
+off 48 0
+off 55 0
+off 67 0
+off 64 0
+wait 3000
+end
+play consort random-21
+set voicemode 0.5
+on 64 73
+off 64 110
+wait 1500
+on 72 81
+wait 1500
+off 72 110
+on 60 108
+wait 128
+on 55 50
+wait 1500
+on 60 103
+wait 777
+off 60 0
+wait 777
+off 60 110
+off 55 30
+wait 1500
+on 60 23
+wait 777
+off 60 110
+wait 300
+on 67 37
+wait 128
+off 67 30
+on 64 44
+wait 300
+off 64 110
+wait 777
+on 48 29
+wait 300
+off 48 0
+wait 128
+on 64 82
+wait 777
+on 60 114
+wait 777
+off 60 30
+wait 777
+cc 128 0.954
+wait 128
+off 64 0
+wait 128
+on 64 75
+off 64 0
+wait 300
+on 48 74
+wait 1500
+express 48 0 1.026
+wait 128
+off 48 0
+wait 128
+on 48 85
+wait 1500
+on 60 89
+wait 1500
+on 60 58
+wait 300
+cc 64 1
+wait 128
+cc 64 0
+wait 1500
+on 60 88
+wait 300
+on 64 81
+wait 128
+cc 1 0.776
+cc 64 0
+off 48 0
+off 60 0
+off 60 0
+off 60 0
+off 64 0
+wait 3000
+end
+play consort random-31
+set voicemode 0.5
+on 72 89
+wait 777
+off 72 0
+wait 128
+on 60 32
+wait 777
+express 60 2 0.035
+wait 128
+on 64 80
+wait 128
+off 64 0
+cc 1 0.824
+wait 300
+on 64 40
+wait 1500
+off 60 30
+on 60 69
+on 60 116
+wait 777
+off 60 0
+on 67 116
+off 67 0
+wait 300
+off 60 30
+wait 128
+cc 128 0.731
+wait 777
+cc 1 0.463
+on 60 25
+wait 300
+on 60 111
+wait 1500
+off 64 110
+wait 1500
+on 60 61
+wait 300
+on 64 41
+wait 300
+off 64 0
+wait 128
+on 55 105
+wait 1500
+on 48 92
+wait 777
+off 60 30
+wait 777
+off 55 110
+wait 128
+on 60 81
+wait 300
+off 60 0
+wait 1500
+off 60 0
+wait 1500
+cc 64 1
+wait 1500
+on 48 122
+wait 128
+cc 64 0
+wait 1500
+express 48 1 0.343
+on 60 114
+wait 128
+off 48 0
+wait 300
+cc 64 0
+off 60 0
+off 48 0
+off 60 0
+wait 3000
+end
+play consort overlap2
+set voicemode 1
+set glide 0.4
+on 60 90
+wait 1024
+on 60 60
+wait 1024
+off 60 0
+wait 4096
+off 60 64
+wait 4096
+end
+play consort keys2
+set voicemode 1
+set glide 0.4
+on 60 90
+wait 768
+on 64 70
+wait 768
+on 60 100
+wait 768
+off 60 0
+wait 1536
+off 64 0
+wait 1536
+off 60 0
+wait 2560
+end
+play consort pedal2
+set voicemode 1
+set glide 0.4
+cc 64 1
+on 60 90
+wait 512
+off 60 40
+wait 512
+on 60 80
+wait 512
+on 67 80
+wait 512
+off 67 0
+off 60 90
+wait 1024
+cc 64 0
+wait 4096
+end
+play consort wheel2
+set voicemode 1
+set glide 0.4
+on 57 90
+wait 1024
+cc 128 0.5
+wait 2048
+cc 128 -1
+wait 2048
+cc 128 0
+wait 1024
+cc 1 0.8
+wait 2048
+cc 129 0.7
+wait 2048
+cc 74 0.9
+wait 2048
+off 57 0
+wait 2048
+end
+play consort express2
+set voicemode 1
+set glide 0.4
+on 57 90
+on 64 90
+wait 512
+on 57 50
+wait 512
+express 57 0 2
+wait 1024
+express 57 1 0.8
+wait 1024
+express 64 2 0.4
+wait 1024
+off 57 0
+express 57 0 -2
+wait 1536
+off 57 0
+off 64 0
+wait 1536
+end
+play consort random-02
+set voicemode 1
+set glide 0.4
+on 48 31
+on 60 114
+wait 300
+on 60 97
+off 48 110
+wait 777
+cc 64 1
+wait 1500
+wait 1500
+on 48 23
+wait 300
+off 60 110
+wait 777
+wait 1500
+on 60 50
+wait 128
+on 64 42
+wait 128
+off 60 0
+wait 777
+cc 64 1
+wait 1500
+on 72 40
+wait 777
+off 72 0
+wait 777
+on 72 84
+wait 1500
+cc 64 1
+wait 777
+wait 777
+on 72 82
+wait 128
+wait 128
+wait 1500
+on 72 59
+wait 300
+wait 1500
+off 72 110
+wait 300
+off 72 30
+wait 1500
+wait 300
+off 48 0
+off 60 30
+wait 1500
+on 55 116
+wait 1500
+on 60 51
+wait 128
+off 64 0
+wait 300
+on 60 106
+on 55 23
+off 72 30
+wait 300
+on 60 114
+wait 128
+cc 64 0
+off 55 0
+off 60 0
+off 60 0
+off 55 0
+off 60 0
+wait 3000
+end
+play consort random-12
+set voicemode 1
+set glide 0.4
+on 64 41
+wait 1500
+off 64 110
+wait 300
+on 48 112
+wait 1500
+off 48 110
+wait 777
+on 60 30
+off 60 0
+wait 1500
+on 72 99
+wait 777
+off 72 0
+wait 1500
+on 64 68
+wait 128
+off 64 110
+wait 128
+on 60 66
+wait 128
+on 60 100
+wait 300
+off 60 30
+wait 300
+off 60 110
+wait 1500
+on 67 51
+wait 128
+off 67 30
+wait 1500
+on 55 80
+wait 128
+on 67 112
+wait 300
+on 60 47
+wait 300
+off 60 0
+wait 128
+off 55 0
+wait 1500
+off 67 0
+on 60 39
+on 60 20
+wait 777
+on 60 113
+wait 777
+on 60 75
+wait 128
+off 60 0
+wait 777
+on 72 93
+wait 128
+off 60 30
+wait 777
+off 72 110
+wait 128
+on 60 72
+wait 128
+on 67 109
+wait 128
+off 60 0
+wait 777
+on 60 55
+wait 128
+off 60 0
+wait 128
+cc 64 0
+off 60 0
+off 67 0
+off 60 0
+wait 3000
+end
+play consort random-22
+set voicemode 1
+set glide 0.4
+on 72 72
+wait 128
+on 67 27
+wait 777
+off 67 0
+wait 1500
+on 60 83
+wait 1500
+off 72 110
+wait 300
+off 60 110
+on 60 77
+wait 777
+cc 74 0.271
+cc 128 0.738
+on 60 21
+wait 128
+on 60 35
+wait 300
+on 60 108
+wait 128
+off 60 30
+wait 300
+on 60 63
+wait 777
+express 60 0 1.076
+wait 1500
+on 67 70
+wait 1500
+off 60 30
+wait 777
+on 64 64
+express 60 2 0.015
+wait 1500
+on 64 33
+wait 300
+cc 128 -0.496
+wait 1500
+off 64 30
+wait 128
+off 64 110
+wait 128
+off 60 0
+wait 300
+off 60 110
+wait 1500
+on 72 32
+wait 128
+off 60 0
+cc 64 0
+wait 777
+on 64 44
+wait 1500
+off 67 0
+wait 777
+off 72 30
+wait 777
+off 64 110
+wait 1500
+on 60 78
+wait 777
+off 60 0
+wait 1500
+on 48 73
+off 48 110
+wait 1500
+cc 64 0
+wait 3000
+end
+play consort random-32
+set voicemode 1
+set glide 0.4
+on 67 80
+wait 128
+cc 64 1
+wait 777
+on 67 63
+off 67 0
+wait 1500
+on 48 106
+wait 1500
+on 64 117
+wait 777
+cc 64 1
+wait 300
+off 48 110
+wait 300
+off 67 0
+wait 300
+on 60 118
+wait 128
+cc 64 1
+wait 128
+on 60 22
+cc 64 1
+off 60 110
+wait 128
+on 72 48
+wait 1500
+express 64 2 0.775
+wait 300
+on 60 81
+wait 1500
+on 48 116
+off 60 0
+wait 300
+express 72 1 0.152
+wait 1500
+off 72 110
+wait 777
+on 60 55
+wait 777
+on 60 78
+wait 128
+off 48 0
+wait 300
+express 60 0 1.505
+off 60 0
+wait 1500
+cc 129 0.938
+wait 777
+on 67 27
+wait 777
+off 67 0
+cc 64 0
+wait 1500
+off 60 30
+wait 1500
+on 48 49
+wait 777
+off 60 0
+wait 300
+cc 64 0
+wait 300
+off 48 0
+wait 128
+on 60 60
+wait 1500
+cc 64 0
+off 64 0
+off 60 0
+wait 3000
+end

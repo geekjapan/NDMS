@@ -25,9 +25,11 @@ const BUILT_IN_IDS: [&str; 4] = [
     "ember-paper",
 ];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct UserThemes {
     pub(crate) choices: Arc<[ThemeDraft]>,
+    /// The file of each choice, in the same order.
+    pub(crate) files: Arc<[OsString]>,
     pub(crate) problems: Vec<(String, String)>,
     pub(crate) shared_problems: Arc<[&'static str]>,
 }
@@ -47,6 +49,7 @@ impl UserThemes {
         names.sort_unstable();
         let mut ids = BTreeSet::from(BUILT_IN_IDS.map(str::to_owned));
         let mut choices = Vec::new();
+        let mut files = Vec::new();
         let mut shared_problems = Vec::new();
         for name in names {
             if !Path::new(&name)
@@ -59,6 +62,7 @@ impl UserThemes {
                 match open(&name).map_err(|e| e.to_string()).and_then(parse) {
                     Ok(theme) if ids.insert(theme.id().to_owned()) => {
                         choices.push(theme);
+                        files.push(name);
                         continue;
                     }
                     Ok(theme) => (
@@ -78,6 +82,7 @@ impl UserThemes {
             name.to_lowercase()
         });
         catalog.choices = choices.into();
+        catalog.files = files.into();
         catalog.shared_problems = shared_problems.into();
         catalog
     }

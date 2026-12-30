@@ -400,7 +400,7 @@ impl ScriptPanel {
             {
                 let outcome = &completion.outcome;
                 self.console
-                    .record(&outcome.log, &outcome.result.to_string(), false);
+                    .record_run(outcome.into(), &outcome.result.to_string());
             }
             Some(Err(error)) => {
                 let end = error.floor_char_boundary(error.len().min(OUTPUT_LIMIT));
@@ -426,6 +426,7 @@ impl ScriptPanel {
         if self.busy() || self.draft.is_some() {
             return;
         }
+        let runtime = self.session_runtime.clone();
         let pending = (|| {
             let review = self.verified_review(session)?;
             if !review.run_enabled(entries(session.document())) {
@@ -443,6 +444,7 @@ impl ScriptPanel {
             let run = host
                 .prepare_bundle(session, &review.bundle, arguments)
                 .and_then(|run| run.with_transport(session, transport))
+                .and_then(|run| super::with_runtime(run, runtime.as_ref(), session))
                 .and_then(|run| run.with_active_recorder_controls(session, snapshot.epoch))
                 .map_err(|error| error.to_string())?;
             Pending::spawn(

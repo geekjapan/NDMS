@@ -398,3 +398,227 @@ fn f1547_carrier_menu_omits_ancestors_and_rejected_routes_leave_no_partial_edit(
     assert_eq!(song.document().manifest(), &initial);
     assert!(!song.can_undo());
 }
+
+#[test]
+fn f1547_and_f1526_rack_vocoder_and_shifter_route_tracks_in_inspector_and_child_window() {
+    use crate::devices_editor::{
+        DeviceEditor,
+        effect_panel::color::tests::click,
+        tests::{frame_at_height, frame_with_events},
+    };
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    use ndms_session::{DeviceKind, ProjectSession};
+    use serde_json::json;
+
+    let mut rack = RackState::empty(RackKind::Audio);
+    let mut shifter = Child {
+        kind: 30,
+        ..Child::default()
+    };
+    shifter.params = vec![0.0; 37];
+    shifter.params[33] = 1.0; // MIDI control enabled
+    let vocoder = Child {
+        kind: 26,
+        ..Child::default()
+    };
+    rack.chains = vec![Chain {
+        effects: vec![vocoder, shifter],
+        ..Chain::default()
+    }];
+    let (doc, state) = ndms_project::ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let doc = doc
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [
+                {"type": 0, "name": "Voice", "devices": [{"builtinKind": 5, "state": state}]},
+                {"type": 0, "name": "SynthPad"},
+                {"type": 1, "name": "MidiLead", "instrument": {"kind": 0}}
+            ]
+        }))
+        .unwrap();
+
+    let ctx = test_context();
+    let mut song = ProjectSession::new(doc);
+    let track = song.track_id(0).unwrap();
+    let rack_id = song.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let mut editor = DeviceEditor::default();
+    editor.select_one(Some(rack_id));
+
+    // 1. Wait for the rack inspector's async decode to finish, expand Chain 1 + Vocoder,
+    // pick "SynthPad" from Vocoder's Carrier track picker, and verify nestedSidechains + Carrier=Track.
+    for _ in 0..200 {
+        let (shapes, _) = frame_at_height(&ctx, &mut editor, &song, track, None, 2000.);
+        if find_text_position(&shapes, "Chain 1").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for title in ["Chain 1", "Vocoder"] {
+        let (shapes, _) = frame_at_height(&ctx, &mut editor, &song, track, None, 2000.);
+        let pos = text_position(&shapes, title);
+        frame_at_height(&ctx, &mut editor, &song, track, Some(pos), 2000.);
+    }
+    let (shapes, _) = frame_at_height(&ctx, &mut editor, &song, track, None, 2000.);
+    text_position(&shapes, "Carrier track");
+
+    // Pick "SynthPad" from the rack inspector's Carrier track picker for Vocoder (slot 0).
+    let before_vocoder = song.document().manifest().clone();
+    let none_pos = text_position(&shapes, "None");
+    let _ = frame_at_height(&ctx, &mut editor, &song, track, Some(none_pos), 2000.);
+    let (menu_shapes, _) = frame_at_height(&ctx, &mut editor, &song, track, None, 2000.);
+    let synth_pad = text_position(&menu_shapes, "SynthPad");
+    let (_, edits) = frame_at_height(&ctx, &mut editor, &song, track, Some(synth_pad), 2000.);
+    song.apply(song.stamp(), &edits).unwrap();
+    let after_vocoder = song.document().manifest().clone();
+    assert_eq!(
+        after_vocoder["tracks"][0]["nestedSidechains"][0]["source"],
+        1
+    );
+    let loaded_rack = ndms_racks::read_state(
+        song.document(),
+        RackKind::Audio,
+        after_vocoder["tracks"][0]["devices"][0]["state"].as_str(),
+    )
+    .unwrap();
+    assert_eq!(
+        loaded_rack.chains[0].effects[0].params[8], 1.0,
+        "picking a carrier track for rack Vocoder must switch Carrier to Track"
+    );
+
+    // 1b. Expand Shifter (slot 1) in the rack inspector, verify "MIDI source" only offers
+    // instrument tracks ("MidiLead" shown, audio track "SynthPad" hidden), and pick "MidiLead".
+    for _ in 0..200 {
+        let (shapes, _) = frame_at_height(&ctx, &mut editor, &song, track, None, 2000.);
+        if find_text_position(&shapes, "Shifter").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (shapes, _) = frame_at_height(&ctx, &mut editor, &song, track, None, 2000.);
+    let shifter_pos = text_position(&shapes, "Shifter");
+    frame_at_height(&ctx, &mut editor, &song, track, Some(shifter_pos), 2000.);
+    let (shapes, _) = frame_at_height(&ctx, &mut editor, &song, track, None, 2000.);
+    text_position(&shapes, "MIDI source");
+    let shifter_none = text_position(&shapes, "None");
+    let _ = frame_at_height(&ctx, &mut editor, &song, track, Some(shifter_none), 2000.);
+    let (shifter_menu, _) = frame_at_height(&ctx, &mut editor, &song, track, None, 2000.);
+    let midi_lead = text_position(&shifter_menu, "MidiLead");
+    let (_, shifter_edits) =
+        frame_at_height(&ctx, &mut editor, &song, track, Some(midi_lead), 2000.);
+    let before_shifter = song.document().manifest().clone();
+    song.apply(song.stamp(), &shifter_edits).unwrap();
+    assert!(
+        song.document().manifest()["tracks"][0]["nestedSidechains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["slot"] == 1 && row["source"] == 2 && row["part"] == -1),
+        "Shifter nested MIDI source should point to MidiLead (track 2)"
+    );
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), before_shifter);
+
+    // 2. Render rack Vocoder panel directly with Rack Audition (as child window does):
+    // "Track" button is enabled, "SynthPad" is reflected, and pass-through warning is gone.
+    let child_card = crate::devices_editor::Card {
+        id: serde_json::from_value(json!(0)).unwrap(),
+        stage: DeviceKind::Audio,
+        slot: 0,
+        value: &json!({
+            "builtinKind": 26,
+            "params": loaded_rack.chains[0].effects[0].params
+        }),
+    };
+    let child_params =
+        crate::devices_editor::parameters::parameters(DeviceKind::Audio, child_card.value, None)
+            .unwrap();
+    let child_audition = crate::devices_editor::effect_panel::preview::Audition::rack_child(
+        &song,
+        track,
+        rack_id,
+        ndms_racks::HostedEffectAddress {
+            drum: None,
+            chain: 0,
+            slot: 0,
+        },
+    );
+    let mut child_commands = Vec::new();
+    let vocoder_panel = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            time: Some(ctx.input(|i| i.time) + 0.08),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::devices_editor::effect_panel::show(
+                    ui,
+                    child_card,
+                    &song,
+                    &child_params,
+                    &mut child_commands,
+                    None,
+                    Some(crate::devices_editor::effect_panel::View::Child(
+                        child_audition,
+                    )),
+                );
+            });
+        },
+    );
+    text_position(&vocoder_panel.shapes, "SynthPad");
+    assert!(
+        find_text_position(
+            &vocoder_panel.shapes,
+            "Choose a carrier track · audio passes through"
+        )
+        .is_none()
+    );
+    let saw_pos = text_position(&vocoder_panel.shapes, "Saw");
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            time: Some(ctx.input(|i| i.time) + 0.08),
+            events: click(saw_pos),
+            ..Default::default()
+        },
+        |ctx| {
+            child_commands.clear();
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::devices_editor::effect_panel::show(
+                    ui,
+                    child_card,
+                    &song,
+                    &child_params,
+                    &mut child_commands,
+                    None,
+                    Some(crate::devices_editor::effect_panel::View::Child(
+                        child_audition,
+                    )),
+                );
+            });
+        },
+    );
+    assert!(child_commands.iter().any(
+        |c| matches!(c, Command::SetDeviceParameter { index: 8, value, .. } if *value == 0.0)
+    ));
+
+    // Save / reload + Undo / Redo for Vocoder rack carrier edit.
+    let reopened = crate::devices_editor::effect_panel::tests::reopen(&song);
+    assert_eq!(
+        reopened.document().manifest()["tracks"][0]["nestedSidechains"],
+        after_vocoder["tracks"][0]["nestedSidechains"]
+    );
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), before_vocoder);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), after_vocoder);
+    let _ = frame_with_events;
+}

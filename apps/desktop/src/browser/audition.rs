@@ -1537,6 +1537,29 @@ mod tests {
     }
 
     #[test]
+    fn a_twin_sequence_row_plays_its_own_notes() {
+        let preset = ndms_session::preset::browser_factory_catalog()
+            .find(|preset| preset.id == "twin/Morph Sequence")
+            .unwrap();
+        // The patch that the row previews.
+        let patch = preset.patch(false).unwrap();
+        let peak = |patch| {
+            let excerpt = preset_excerpt(patch).unwrap();
+            let mut renderer = ndms_engine::Renderer::prepare(&excerpt.document, 48_000).unwrap();
+            let rendered = renderer.render(48_000, 128).unwrap().frames;
+            rendered
+                .iter()
+                .flatten()
+                .fold(0.0_f32, |a, b| a.max(b.abs()))
+        };
+        assert!(peak(patch.clone()) > 0.01);
+        // The sequencer runs in both. Without the notes of the preset it has nothing to play.
+        let blank = ndms_instruments::twin_authoring::TwinProgram::read(None).unwrap();
+        let blank = patch.with_twin_patterns(blank.preset_patterns().unwrap());
+        assert!(peak(blank.unwrap()) < 1e-6);
+    }
+
+    #[test]
     fn mosaic_row_preview_matches_the_preset_loaded_on_a_track() {
         let cancelled = AtomicBool::new(false);
         let row = ndms_session::preset::browser_factory_catalog()

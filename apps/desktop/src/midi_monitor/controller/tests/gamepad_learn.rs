@@ -19,7 +19,7 @@ pub(super) fn pad(token: usize, pressed: &[usize], axes: [f32; AXES]) -> Sample<
 }
 
 pub(super) struct Input {
-    source: Gamepad,
+    pub(super) source: Gamepad,
     ticks_per_ms: u64,
     now: u64,
 }
@@ -39,12 +39,6 @@ impl Input {
     pub(super) fn learn(&self, controller: &mut Controller, target: LearnTarget) {
         controller.learn_target(target);
         controller.learn_since = self.now;
-    }
-
-    /// Learning starts at the real time of `learn_target`, which passes this clock on a busy
-    /// machine. Input from before that start is not learned.
-    pub(super) fn follow_learning(&mut self, controller: &Controller) {
-        self.now = self.now.max(controller.learn_since);
     }
 
     pub(super) fn sample(&mut self, elapsed_ms: u64, samples: &[Sample<'_>]) {
@@ -84,7 +78,6 @@ impl Input {
         ms: u64,
         samples: &[Sample<'_>],
     ) -> GamepadActivity {
-        self.follow_learning(controller);
         self.sample(ms, samples);
         self.apply(controller, session, (true, true))
     }

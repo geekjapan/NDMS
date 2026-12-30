@@ -18,11 +18,27 @@ pub(super) struct Board {
     overview: bool,
     pub(super) moving: Option<(String, Vec2)>,
     pub(super) reveal: bool,
+    pub(super) last_area: Option<Rect>,
 }
 
 struct View {
     center: Pos2,
     zoom: f32,
+}
+
+impl Board {
+    pub(super) fn center(&self) -> Pos2 {
+        self.view.as_ref().map_or(Pos2::ZERO, |view| view.center)
+    }
+
+    pub(super) fn screen_to_board(&self, pos: Pos2) -> Option<Pos2> {
+        let area = self.last_area?;
+        if !area.contains(pos) {
+            return None;
+        }
+        let view = self.view.as_ref()?;
+        Some(view.center + (pos - area.center()) / view.zoom)
+    }
 }
 
 impl Graph {
@@ -107,9 +123,27 @@ impl Editor {
             .collect();
         if cards.is_empty() {
             self.board.view = None;
+            let height = if self.window_open {
+                ui.available_height().max(232.)
+            } else {
+                232.
+            };
+            let size = vec2(ui.available_width().max(1.), height);
+            let (area, _) = ui.allocate_exact_size(size, Sense::click_and_drag());
+            ui.painter_at(area).rect_filled(area, 4., theme::WELL);
+            self.board.last_area = Some(area);
+            self.board.view = Some(View {
+                center: Pos2::ZERO,
+                zoom: 1.,
+            });
             return false;
         }
-        let size = vec2(ui.available_width().max(1.), 232.);
+        let height = if self.window_open {
+            ui.available_height().max(232.)
+        } else {
+            232.
+        };
+        let size = vec2(ui.available_width().max(1.), height);
         let fit = || View {
             center: bounds.center(),
             zoom: (size / bounds.expand(20.).size()).min_elem().clamp(0.3, 1.),
@@ -138,6 +172,7 @@ impl Editor {
             ui.label(format!("{:.0}%", view.zoom * 100.));
         });
         let (area, background) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        self.board.last_area = Some(area);
         let painter = ui.painter_at(area);
         painter.rect_filled(area, 4., theme::role("SurfaceDeep"));
         view.center -= background.drag_delta() / view.zoom;
@@ -172,6 +207,7 @@ impl Editor {
                     self.field = None;
                 }
                 self.selected = Some(id.into());
+                self.selected_wire = None;
             }
             if let Some(delta) = response.total_drag_delta() {
                 self.board.moving = Some((id.into(), delta / zoom));
@@ -187,13 +223,14 @@ impl Editor {
             }
             let body = Rect::from_min_size(rect.min, ports.size() * zoom);
             let selected = self.selected.as_deref() == Some(id);
-            let error = self
-                .preview
-                .as_ref()
-                .and_then(|check| check.as_ref().err())
-                .filter(|reason| {
-                    reason.starts_with(&format!("script rejected: patch block {id:?}:"))
-                });
+            let error = self.block_errors.get(id).or_else(|| {
+                self.preview
+                    .as_ref()
+                    .and_then(|check| check.as_ref().err())
+                    .filter(|reason| {
+                        reason.starts_with(&format!("script rejected: patch block {id:?}:"))
+                    })
+            });
             let failed = error.is_some() || self.failed.as_deref() == Some(id);
             let event = kind.starts_with("event.");
             let plain = ["logic.", "value.", "list."]
@@ -357,13 +394,42 @@ impl Editor {
                 }
             }
         }
+        let mut wire_hits = Vec::new();
         for (from, to, kind) in graph.connections() {
             let Some(kind) = kind else { continue };
             if let (Some(&a), Some(&b)) = (
                 sockets.get(&(from.0, from.1, kind, true)),
                 sockets.get(&(to.0, to.1, kind, false)),
             ) {
-                wires.extend(wire(a, b, kind, theme::role("TextTertiary"), zoom));
+                let id = (
+                    from.0.to_owned(),
+                    from.1.to_owned(),
+                    to.0.to_owned(),
+                    to.1.to_owned(),
+                );
+                let selected = self.selected_wire.as_ref() == Some(&id);
+                let points = wire_points(a, b, zoom);
+                wire_hits.push((id, points));
+                wires.extend(wire_styled(points, kind, selected));
+            }
+        }
+        // Nota.App/Scripting/PatchBoard.cs 268-281: clicking within 5 px of a wire selects it.
+        if background.clicked()
+            && let Some(click) = background.interact_pointer_pos()
+        {
+            if let Some((hit, _)) = wire_hits
+                .into_iter()
+                .filter_map(|(id, points)| {
+                    let distance = polyline_distance(&points, click);
+                    (distance < 5.0).then_some((id, distance))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+            {
+                self.selected = None;
+                self.field = None;
+                self.selected_wire = Some(hit);
+            } else {
+                self.selected_wire = None;
             }
         }
         if let Some((origin, port)) = &self.output {
@@ -472,13 +538,43 @@ impl<'a> Ports<'a> {
     }
 }
 
-fn wire(start: Pos2, end: Pos2, kind: WireKind, ink: egui::Color32, zoom: f32) -> Vec<Shape> {
+fn wire_points(start: Pos2, end: Pos2, zoom: f32) -> [Pos2; 4] {
     let arm = vec2(10. * zoom, 0.);
-    let points = [start, start + arm, end - arm, end];
+    [start, start + arm, end - arm, end]
+}
+
+fn wire(start: Pos2, end: Pos2, kind: WireKind, ink: egui::Color32, zoom: f32) -> Vec<Shape> {
+    wire_shape(wire_points(start, end, zoom), kind, 1.5, ink)
+}
+
+fn wire_styled(points: [Pos2; 4], kind: WireKind, selected: bool) -> Vec<Shape> {
+    let width = if selected { 2.5 } else { 1.5 };
+    let color = theme::role(if selected { "Accent" } else { "TextTertiary" });
+    wire_shape(points, kind, width, color)
+}
+
+fn wire_shape(points: [Pos2; 4], kind: WireKind, width: f32, color: egui::Color32) -> Vec<Shape> {
     if kind == WireKind::Event {
-        let dash = (start.distance(end) / 200.).max(4.);
-        Shape::dashed_line(&points, Stroke::new(1.5, ink), dash, dash * 0.75)
+        let dash = (points[0].distance(points[3]) / 200.).max(4.);
+        Shape::dashed_line(&points, Stroke::new(width, color), dash, dash * 0.75)
     } else {
-        vec![Shape::line(points.to_vec(), Stroke::new(1.5, ink))]
+        vec![Shape::line(points.to_vec(), Stroke::new(width, color))]
     }
+}
+
+fn polyline_distance(points: &[Pos2], p: Pos2) -> f32 {
+    points
+        .windows(2)
+        .map(|seg| segment_distance(seg[0], seg[1], p))
+        .fold(f32::INFINITY, f32::min)
+}
+
+fn segment_distance(a: Pos2, b: Pos2, p: Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq <= f32::EPSILON {
+        return a.distance(p);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    (a + ab * t).distance(p)
 }

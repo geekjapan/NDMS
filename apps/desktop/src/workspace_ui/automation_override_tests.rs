@@ -378,7 +378,8 @@ fn automation_override_group_picker_resumes_one_lane_beside_link_control() {
     let picker_bounds = bounds(&open, picker);
     let link_bounds = bounds(&open, link);
     assert!(
-        picker_bounds.y0 >= link_bounds.y1 || picker_bounds.x1 <= link_bounds.x0,
+        // It is on the lane, right of the header (ArrangementView.AutoEditor.cs:96).
+        picker_bounds.x0 >= link_bounds.x1,
         "picker {picker_bounds:?} overlaps Link {link_bounds:?}"
     );
 

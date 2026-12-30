@@ -195,6 +195,10 @@ pub(crate) fn read_latches(ctx: &Context, stamp: Stamp) -> Vec<(AutomationTarget
 }
 
 pub(crate) fn touch(ctx: &Context, stamp: Stamp, command: Command, released: bool) {
+    // A recorded gesture is heard through its pass instead.
+    if !released && !graph_recording(ctx, stamp) {
+        crate::devices_editor::audition(ctx, stamp, command.clone());
+    }
     ctx.data_mut(|data| {
         let id = Id::new(TOUCHES);
         let mut touches = data
@@ -285,6 +289,24 @@ impl ParameterRecording {
             .iter()
             .chain(&self.latched)
             .any(|pass| pass.stamp.generation == stamp.generation && pass.target == target)
+    }
+
+    /// A new lane starts from the value the plug-in had, which it reports after the first move.
+    pub(crate) fn fill_hosted_origins(
+        &mut self,
+        origin: impl Fn(ndms_session::DeviceId, u32) -> Option<f64>,
+    ) {
+        for pass in &mut self.latched {
+            if let Command::RecordHostedParameter {
+                device,
+                parameter,
+                before: before @ None,
+                ..
+            } = &mut pass.command
+            {
+                *before = origin(*device, *parameter);
+            }
+        }
     }
 
     pub(crate) fn follow_revision(&mut self, session: &ProjectSession) -> bool {
@@ -869,6 +891,19 @@ impl Desktop {
                     ctx,
                 );
             }
+        }
+    }
+
+    /// Send mapped plug-in moves to their lanes while automation records.
+    pub(crate) fn follow_hosted_recording(&mut self) {
+        let writing = self.parameter_write_available();
+        self.device_editor.follow_automation_recording(writing);
+    }
+
+    pub(crate) fn record_hosted_moves(&mut self) {
+        let commands = self.device_editor.take_recorded_moves();
+        if !commands.is_empty() {
+            self.controller_parameter_commands(commands);
         }
     }
 

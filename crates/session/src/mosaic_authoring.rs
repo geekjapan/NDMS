@@ -712,6 +712,37 @@ impl MosaicEdit {
         *snapshot = next;
         Ok(summary)
     }
+
+    /// Stage adding a new zone against a path-free script snapshot (Nota MosaicTools.cs 148-174).
+    #[doc(hidden)]
+    pub fn stage_script_add_zone(
+        snapshot: &mut String,
+        detected_root: u8,
+        changes: &MosaicZoneEdit,
+    ) -> Result<String, SessionError> {
+        let mut records = ProgramLines::read(snapshot);
+        let files = records.count("file");
+        if files >= MAX_PROGRAM_FILES || records.count("zone") >= MAX_PROGRAM_FILES {
+            return Err(SessionError::InvalidEdit(
+                "Mosaic program exceeds its record limit",
+            ));
+        }
+        if records.count("group") == 0 {
+            records.lines.push("group name=Group%201".into());
+        }
+        let mut fields = RecordFields::default();
+        fields.set("f", files);
+        fields.set("root", detected_root.min(127));
+        fields.set("klo", detected_root.min(127));
+        fields.set("khi", detected_root.min(127));
+        fields.zone(changes, records.count("group"))?;
+        records.lines.push("file x".into());
+        records.replace_or_add("zone", records.count("zone"), fields);
+        let next = records.lines.join("\n") + "\n";
+        let summary = ndms_instruments::mosaic_program_summary(&next)?;
+        *snapshot = next;
+        Ok(summary)
+    }
 }
 
 pub(crate) fn apply(

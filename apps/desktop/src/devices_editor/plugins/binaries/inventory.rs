@@ -19,7 +19,8 @@ use super::worker;
 use crate::settings::plugin_scan::{Roots, Store};
 
 const MAX_WORKERS: usize = 4;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// For one binary, as OutOfProcessScanner.h:19. A VST2 shell creates every plug-in it lists.
+pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const SOLO_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
@@ -129,7 +130,7 @@ impl Scan {
         Self::start_with(jobs, roots, log_dir, store, || worker("ndms-plugin-scan"))
     }
 
-    fn start_with(
+    pub(super) fn start_with(
         jobs: Vec<Job>,
         roots: Roots,
         log_dir: Option<PathBuf>,
@@ -152,7 +153,7 @@ impl Scan {
                 let counts_for_log = &counts;
                 let run = |job: &Job, cancellation: &OpenCancellation, timeout: Duration| {
                     let approval = &job.approval;
-                    if job.from_settings {
+                    if job.from_settings && approval.unit().is_none() {
                         match roots.contains(approval.format(), approval.source_path()) {
                             Some(true) => {}
                             Some(false) => return Outcome::OutOfScope,
@@ -175,6 +176,7 @@ impl Scan {
                         Ok(descriptors) => Outcome::Found(descriptors),
                         Err(_) if running.cancelled() => Outcome::Failed,
                         Err(_) if approval.validate_for_launch().is_err() => Outcome::Expired,
+                        Err(_) if removed(&scanner, approval, timeout) => Outcome::Expired,
                         Err(PluginError::Io(_) | PluginError::InvalidRequest(_)) => {
                             Outcome::Unavailable
                         }
@@ -236,6 +238,15 @@ impl Scan {
     pub(super) fn cancel(&self) {
         self.control.cancel();
     }
+}
+
+/// True when macOS no longer lists the approved Audio Unit in the version that the user saw.
+fn removed(scanner: &Result<PathBuf, String>, approval: &ApprovedBinary, wait: Duration) -> bool {
+    let (Ok(scanner), Some(approved)) = (scanner, approval.unit()) else {
+        return false;
+    };
+    ndms_plugins::registered_units(scanner, wait)
+        .is_ok_and(|units| !units.iter().any(|unit| unit == approved))
 }
 
 fn run_jobs(
