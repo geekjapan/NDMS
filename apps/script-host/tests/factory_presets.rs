@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -187,19 +190,16 @@ fn factory_batch_rejects_invalid_cancelled_and_stale_runs_atomically() {
             try { nota.apply_factory_preset({id: 'synth/Warm Pad'}); } catch {}
         }});"#,
     ] {
-        assert!(matches!(
-            stage(&host, &session, source, &cancel),
-            Err(ScriptError::Rejected(_))
-        ));
+        refused(source, |source| stage(&host, &session, source, &cancel));
     }
     let invalid_commit = r#"tool({can: 'change', run() {
         nota.apply_factory_preset({id: 'synth/Warm Pad'});
         nota.set_loop({enabled: true, startBeat: 5, endBeat: 4});
     }});"#;
-    let staged = stage(&host, &session, invalid_commit, &cancel).unwrap();
+    // The script can handle this error (CatalogBridge.cs 176-186).
     assert!(matches!(
-        host.commit(&mut session, staged, &cancel),
-        Err(ScriptError::Session(_))
+        stage(&host, &session, invalid_commit, &cancel),
+        Err(ScriptError::Rejected(_))
     ));
     let cancelled = Cancellation::default();
     let staged = stage(&host, &session, CREATE, &cancelled).unwrap();

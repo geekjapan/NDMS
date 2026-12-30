@@ -178,6 +178,21 @@ impl BundleScript {
         Ok(None)
     }
 
+    /// The same script after its open project was written, possibly under another name. The
+    /// session, the complete entry and the source must be unchanged.
+    pub fn after_save(&self, session: &ProjectSession) -> Result<Self, ScriptError> {
+        let moved = Self {
+            root: session.document().root().into(),
+            ..self.clone()
+        };
+        match moved.project_index() {
+            // A disabled script is still the same script.
+            Some(index) if review_session_script(session, index)? == moved => Ok(moved),
+            Some(_) => Err(ScriptError::Input("bundle script changed after review")),
+            None => moved.verify_session(session).map(|()| moved),
+        }
+    }
+
     fn verify_current(
         &self,
         document: &ProjectDocument,

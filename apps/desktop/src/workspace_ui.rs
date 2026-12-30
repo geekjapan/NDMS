@@ -1,24 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::{
     self, Align, Button, Context, Key, Layout, Rect, RichText, Sense, Stroke, Ui, ViewportBuilder,
     ViewportClass, ViewportId, pos2, vec2,
 };
 use ndms_session::{Command, TrackId};
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use crate::edit_grid::{GridScale, GridTarget};
 use crate::midi_monitor::cue_learn::{Transport, transport_menu};
 use crate::palette::DetachedOrigin;
-use crate::record::live_midi::MidiTake;
+use crate::record::{input_setup::SharedInputs, live_midi::MidiTake};
 use crate::settings::{
-    ConnectionPage, Language, Preferences, SessionGridOrientation, Shortcut, Translation,
+    ConnectionPage, Language, Page, Preferences, SessionGridOrientation, Shortcut, Translation,
 };
 use crate::song::ClipContent;
 use crate::theme::*;
 use crate::{
     Action, Desktop, Inspector, Modal, Transition, View, Workspace, control_automation, files,
-    mixer,
+    mixer, settings,
 };
 
 pub(super) mod app_menu;
@@ -26,6 +30,7 @@ pub(super) mod app_menu;
 mod automation_override_tests;
 #[cfg(test)]
 mod clip_maximized_tests;
+mod command_keys;
 pub(crate) mod detached_keys;
 mod detail;
 pub(crate) mod dock;
@@ -41,6 +46,8 @@ mod project_key;
 #[cfg(test)]
 mod quit_dialog_tests;
 mod recent_projects;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod system_menu;
 pub(crate) use recent_projects::RecentProjects;
 mod right_dock;
 pub(crate) use right_dock::review_custom_source;
@@ -341,6 +348,10 @@ impl Desktop {
                 .or_else(|| workspace.assets.mosaic.active());
             self.device_editor
                 .set_mosaic_progress(&workspace.session, progress);
+            if self.device_editor.lists_mosaic_sounds() {
+                self.device_editor
+                    .set_mosaic_packs(self.browser.pack_presets(ctx));
+            }
             workspace
                 .editor
                 .set_lilt_models(self.analysis.lilt_models());
@@ -472,7 +483,7 @@ impl Desktop {
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let surface_meters = false;
         self.playback
-            .show_mixer_meters(mixer_visible || surface_meters);
+            .show_mixer_meters(mixer_visible || surface_meters || self.view != View::Modular);
         self.playback
             .show_stereo_meter(mixer_visible && mixer::map_selected(ctx));
         if !mixer_visible {
@@ -529,11 +540,15 @@ impl Desktop {
                     .is_some_and(|w| w.session.stamp() == source.stamp)
             {
                 self.browser.stop_sample_player();
-                self.mosaic_import
-                    .open_local(source.stamp, source.path, source.from_library);
+                let (stamp, path, library) = (source.stamp, source.path, source.from_library);
+                match source.target {
+                    Some(target) => self.mosaic_import.place_local(stamp, path, library, target),
+                    None => self.mosaic_import.open_local(stamp, path, library),
+                }
             }
             if self.pending_project_save.is_none()
                 && !self.settings.is_open()
+                && !self.multisample_window(ctx)
                 && !self.mosaic_import_window(ctx)
             {
                 self.mcp_reviews(ctx);
@@ -758,11 +773,13 @@ impl Desktop {
                 ui.horizontal_centered(|ui| {
                     let compact_title = ui.available_width() < 1000.0;
                     mark(ui, 29.0);
-                    ui.label(strong("NDMS", 17.0));
+                    ui.label(strong(crate::settings::loc("NDMS"), 17.0));
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(3.0);
-                    if !self.collapsed_app_menu(ctx) {
+                    if self.in_system_menu_bar() {
+                        // Nota draws no menus in the window there (MainWindow.MenuKeys.cs:47).
+                    } else if !self.collapsed_app_menu(ctx) {
                         self.app_menus(ui, actions, false, None);
                     } else if self.show_welcome || self.workspace.is_none() {
                         self.menu_key(ui, actions);
@@ -894,6 +911,8 @@ impl Desktop {
     fn transport(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         self.metronome
             .poll_sounds(ctx, &mut self.settings.current, &mut self.playback);
+        // The recording setup changes the count-in as well.
+        self.settings.current.count_in_bars = self.recording.count_in_bars();
         let Some(workspace) = &self.workspace else {
             return;
         };
@@ -992,7 +1011,7 @@ impl Desktop {
             ))
             .on_disabled_hover_text(tr("Play needs a supported audio arrangement"));
         crate::connections::assistant_manual::outline(ui, &play_button, "ui:transport.play");
-        transport_menu(&play_button, Transport::Play);
+        transport_menu(ui, &play_button, Transport::Play);
         if play_button.clicked() {
             actions.push(if playing {
                 Action::PlayPause
@@ -1008,7 +1027,7 @@ impl Desktop {
                 self.settings.current.label(ctx, Shortcut::Stop)
             ));
         crate::connections::assistant_manual::outline(ui, &stop_button, "ui:transport.stop");
-        transport_menu(&stop_button, Transport::Stop);
+        transport_menu(ui, &stop_button, Transport::Stop);
         if stop_button.clicked() {
             actions.push(Action::Stop);
         }
@@ -1045,7 +1064,7 @@ impl Desktop {
                 tr("Record"),
             )
         });
-        transport_menu(&record, Transport::Record);
+        transport_menu(ui, &record, Transport::Record);
         crate::connections::assistant_manual::outline(ui, &record, "ui:transport.record");
         if record.clicked() {
             actions.push(Action::Recording(crate::record::RecordingAction::Toggle));
@@ -1063,7 +1082,7 @@ impl Desktop {
             if field.inner.is_some() || self.tempo_recording.in_progress() {
                 actions.push(Action::TempoGesture(stamp, field.inner));
             }
-            ui.label(secondary("BPM"));
+            ui.label(secondary(loc("BPM")));
         });
     }
 
@@ -1096,6 +1115,16 @@ impl Desktop {
                     .flatten()
             },
         );
+        if SharedInputs::share(
+            ctx,
+            self.recording
+                .input_layout(self.playback.asio_input(), &self.settings.current),
+        ) {
+            actions.push(Action::OpenPaletteSettings(
+                Page::Connection(ConnectionPage::Inputs),
+                egui::ViewportId::ROOT,
+            ));
+        }
         let track_menu = crate::arrangement::add_track::TrackMenu {
             language,
             recent: &recent,
@@ -1202,6 +1231,16 @@ impl Desktop {
                                 orientation: self.settings.current.session_grid,
                                 inspector: self.settings.current.session_inspector,
                                 track_headers: self.settings.preview().dock_placement.track_headers,
+                                assets: Some(&workspace.assets),
+                                mix: Some(crate::studio::SessionMix {
+                                    song: &workspace.song,
+                                    levels: mixer::compact::Readout::of(
+                                        &self.playback,
+                                        &workspace.session,
+                                    ),
+                                    beat: self.playback.beat,
+                                    playing: self.playback.playing,
+                                }),
                             },
                             &mixer::CueOutput::read(&self.playback),
                         )
@@ -1450,6 +1489,7 @@ impl Desktop {
                         recording: &self.live_midi_takes,
                         session_recording: &session_recording,
                         pending_audio_track: Some(audio_imports),
+                        mixer: mixer::compact::Readout::of(&self.playback, &workspace.session),
                     },
                     track_menu,
                     &mixer::CueOutput::read(&self.playback),
@@ -1600,11 +1640,16 @@ impl Desktop {
         let edge = dock::Edge::Browser(side);
         let area = ctx.available_rect();
         let inspector_width = if self.show_inspector { 254.0 } else { 0.0 };
-        let width = edge.size(
-            ctx,
-            &mut self.settings.current.dock_sizes.browser,
-            (area.width() - inspector_width - 360.0).max(area.width().min(190.0)),
-        );
+        let folded = self.browser.folded();
+        let width = if folded {
+            crate::browser::FOLDED_WIDTH
+        } else {
+            edge.size(
+                ctx,
+                &mut self.settings.current.dock_sizes.browser,
+                (area.width() - inspector_width - 360.0).max(area.width().min(190.0)),
+            )
+        };
         let browser_panel = match side {
             dock::BrowserSide::Left => egui::SidePanel::left("sample-browser"),
             dock::BrowserSide::Right => egui::SidePanel::right("sample-browser"),
@@ -1652,15 +1697,17 @@ impl Desktop {
                     &content.response(),
                     "ui:browser",
                 );
-                edge.show(
-                    ui,
-                    area,
-                    width,
-                    self.settings
-                        .preview()
-                        .ui_language()
-                        .text("Reset browser width"),
-                );
+                if !folded {
+                    edge.show(
+                        ui,
+                        area,
+                        width,
+                        self.settings
+                            .preview()
+                            .ui_language()
+                            .text("Reset browser width"),
+                    );
+                }
                 commands
             })
             .inner;
@@ -3024,6 +3071,8 @@ impl Desktop {
                         (tr("Preparing the audio graph…").into(), MUTED)
                     } else if let Some(message) = dropout {
                         (message, WARNING)
+                    } else if let Some(message) = self.playback.silent_clips() {
+                        (message, WARNING)
                     } else if self.playback.playing
                         && self.workspace.as_ref().is_some_and(|workspace| {
                             self.playback.hosted_graph_ready(&workspace.session)
@@ -3079,6 +3128,10 @@ impl Desktop {
 
     fn welcome(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         self.recent.poll(ctx);
+        let opening = self.recent.poll_opening(ctx);
+        if let Some(path) = &opening {
+            actions.push(Action::Transition(Transition::Open(path.clone())));
+        }
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         egui::CentralPanel::default()
@@ -3092,13 +3145,8 @@ impl Desktop {
                 let width = frame.width().min(1000.0);
                 let offset = (frame.width() - width) * 0.5;
                 let body = frame.shrink2(vec2(offset + 28.0, 0.0));
-                let split = self.recent.available().next().is_some();
                 let top = frame.top() + (frame.height() * 0.24).clamp(55.0, 190.0);
-                let left_width = if split {
-                    body.width() * 0.57
-                } else {
-                    body.width()
-                };
+                let left_width = body.width() * 0.57;
                 let left = Rect::from_min_max(
                     pos2(body.left(), top),
                     pos2(body.left() + left_width - 25.0, body.bottom()),
@@ -3146,35 +3194,45 @@ impl Desktop {
                             if project_focus(ui, docs).clicked() {
                                 documentation::Page::FirstTrack.open(ctx);
                             }
+                            let settings = ui.link(tr("Settings"));
+                            if project_focus(ui, settings).clicked() {
+                                self.settings.open();
+                            }
                             help::welcome_notes(ui, &translation, actions);
                         });
+                        ui.add_space(6.0);
+                        settings::settings_switch(
+                            ui,
+                            &mut self.settings.current.show_welcome_on_startup,
+                            tr("Show on startup"),
+                        );
                     })
                     .response
                     .rect;
-                let mut content = left;
-                if split {
-                    let right = Rect::from_min_max(
-                        pos2(body.left() + left_width + 13.0, top + 3.0),
-                        body.max,
-                    );
-                    ui.painter().vline(
-                        right.left() - 19.0,
-                        right.y_range(),
-                        Stroke::new(1.0, LINE),
-                    );
-                    let list = ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
+                let right =
+                    Rect::from_min_max(pos2(body.left() + left_width + 13.0, top + 3.0), body.max);
+                ui.painter()
+                    .vline(right.left() - 19.0, right.y_range(), Stroke::new(1.0, LINE));
+                let list = ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
+                    let count = self.recent.available().count();
+                    ui.horizontal(|ui| {
                         ui.label(strong(tr("Recent projects"), 19.0));
-                        ui.add_space(12.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("recent-projects")
-                            .animated(false)
-                            .max_height((right.height() - 54.0).max(64.0))
-                            .show(ui, |ui| {
-                                self.welcome_recent_projects(ui, actions);
-                            });
+                        ui.label(secondary(count.to_string()).monospace());
                     });
-                    content = content.union(list.response.rect);
-                }
+                    ui.add_space(12.0);
+                    if count == 0 {
+                        ui.label(secondary(tr("No recent projects")));
+                        return;
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("recent-projects")
+                        .animated(false)
+                        .max_height((right.height() - 54.0).max(64.0))
+                        .show(ui, |ui| {
+                            self.welcome_recent_projects(ui, tr("Opening…"), opening.as_deref());
+                        });
+                });
+                let content = left.union(list.response.rect);
                 if self.show_welcome
                     && self.modal.is_none()
                     && self.palette.is_none()
@@ -3195,10 +3253,19 @@ impl Desktop {
             });
     }
 
-    fn welcome_recent_projects(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    /// `opening` is the project that this frame opens. The list takes no input from the choice on.
+    fn welcome_recent_projects(
+        &mut self,
+        ui: &mut Ui,
+        opening_label: &str,
+        opening: Option<&Path>,
+    ) {
         let ctx = ui.ctx();
-        let interactive =
-            self.modal.is_none() && !self.settings.is_open() && !egui::Popup::is_any_open(ctx);
+        let opening = opening.or(self.recent.opening()).map(Path::to_path_buf);
+        let interactive = opening.is_none()
+            && self.modal.is_none()
+            && !self.settings.is_open()
+            && !egui::Popup::is_any_open(ctx);
         let projects: Vec<_> = self.recent.available().collect();
         let row_id =
             |index: usize| egui::Id::new(("welcome-recent-project", &projects[index].path));
@@ -3243,17 +3310,20 @@ impl Desktop {
             .iter()
             .enumerate()
             .map(|(index, project)| {
-                egui::AtomLayout::new((
-                    strong(&project.title, 14.0),
-                    egui::Atom::grow(),
-                    secondary(project.modified()).monospace(),
-                ))
-                .id(row_id(index))
-                .sense(Sense::click())
-                .wrap_mode(egui::TextWrapMode::Truncate)
-                .min_size(vec2(ui.available_width(), 28.0))
-                .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0)))
-                .allocate(ui)
+                let state = if opening.as_ref() == Some(&project.path) {
+                    RichText::new(opening_label)
+                        .color(role_color("AccentHover", color(AMBER)))
+                        .monospace()
+                } else {
+                    secondary(project.modified()).monospace()
+                };
+                egui::AtomLayout::new((strong(&project.title, 14.0), egui::Atom::grow(), state))
+                    .id(row_id(index))
+                    .sense(Sense::click())
+                    .wrap_mode(egui::TextWrapMode::Truncate)
+                    .min_size(vec2(ui.available_width(), 28.0))
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0)))
+                    .allocate(ui)
             })
             .collect();
         if interactive {
@@ -3310,13 +3380,13 @@ impl Desktop {
             project_focus(ui, response);
         }
 
-        if let Some(index) = open {
-            actions.push(Action::Transition(Transition::Open(
-                projects[index].path.clone(),
-            )));
+        let open = open.map(|index| projects[index].path.clone());
+        let chosen = chosen.map(|index| projects[index].path.clone());
+        if let Some(path) = open {
+            self.recent.begin_opening(path);
+            ui.ctx().request_repaint();
         }
-        if let Some(index) = chosen {
-            let path = projects[index].path.clone();
+        if let Some(path) = chosen {
             self.recent.select(path);
         }
     }
@@ -3439,7 +3509,7 @@ impl Desktop {
         }
         let language = self.settings.preview().ui_language();
         let [kept, _] = self.settings.current.kept_listeners();
-        egui::Window::new("Local MCP")
+        egui::Window::new(loc("Local MCP"))
             .open(&mut visible)
             .default_width(445.0)
             .vscroll(true)
@@ -3450,7 +3520,7 @@ impl Desktop {
                     .show(ui, can_start, kept.is_some(), language, actions);
                 if let Some(server) = self.mcp.server.as_mut() {
                     ui.separator();
-                    ui.strong("Optional access for this connection");
+                    ui.strong(loc("Optional access for this connection"));
                     self.mcp.host.show(
                         ui,
                         server,
@@ -3565,12 +3635,9 @@ impl Desktop {
                 ui.label(secondary(detail).monospace());
             });
             if self.device_editor.has_plugin_editor() {
-                ui.label(secondary(match language {
-                    Language::English => "The open plug-in editor may have unsaved settings.",
-                    Language::Japanese => {
-                        "開いているプラグインエディターに未保存の設定がある場合があります。"
-                    }
-                }));
+                ui.label(secondary(
+                    language.text("The open plug-in editor may have unsaved settings."),
+                ));
             }
             ui.add_space(9.0);
             ui.separator();
@@ -3867,14 +3934,9 @@ impl Desktop {
                         }));
                     }
                     if self.device_editor.has_plugin_editor() {
-                        ui.label(secondary(match language {
-                            Language::English => {
-                                "The open plug-in editor may have unsaved settings."
-                            }
-                            Language::Japanese => {
-                                "開いているプラグインエディターに未保存の設定がある場合があります。"
-                            }
-                        }));
+                        ui.label(secondary(
+                            language.text("The open plug-in editor may have unsaved settings."),
+                        ));
                     }
                     ui.add_space(9.0);
                     ui.horizontal(|ui| {
@@ -4167,6 +4229,37 @@ impl Desktop {
             "Export needs a supported audio arrangement"
         }
     }
+}
+
+/// Whether a primary press is the second of a double-click, known as it goes down
+/// (Avalonia's ClickCount == 2). Call it once for every press on the widget.
+pub(crate) fn pointer_double_press(response: &egui::Response, position: egui::Pos2) -> bool {
+    let ctx = &response.ctx;
+    let (time, since_click) =
+        ctx.input(|input| (input.time, f64::from(input.pointer.time_since_last_click())));
+    let (delay, distance) = ctx.options(|options| {
+        (
+            options.input_options.max_double_click_delay,
+            options.input_options.max_click_dist,
+        )
+    });
+    let key = egui::Id::new("ndms.press-count");
+    ctx.data_mut(|data| {
+        let count = data
+            .get_temp::<(egui::Id, egui::Pos2, f64, u32)>(key)
+            .filter(|(widget, origin, pressed, _)| {
+                let elapsed = time - pressed;
+                *widget == response.id
+                    && position.distance(*origin) <= distance
+                    // The first press ended as a click, not a drag, and egui times from its release.
+                    && since_click <= elapsed
+                    && since_click < delay
+                    && elapsed < 2. * delay
+            })
+            .map_or(1, |(.., count)| count + 1);
+        data.insert_temp(key, (response.id, position, time, count));
+        count == 2
+    })
 }
 
 pub(crate) fn pointer_double_click(response: &egui::Response) -> bool {
@@ -4579,8 +4672,8 @@ impl crate::McpSettings {
             }
             ui.horizontal(|ui| {
                 ui.label(digits(&endpoint, 12.0))
-                    .on_hover_text("Streamable HTTP endpoint on IPv4 loopback");
-                if ui.add(quiet_button("Copy endpoint")).clicked() {
+                    .on_hover_text(loc("Streamable HTTP endpoint on IPv4 loopback"));
+                if ui.add(quiet_button(loc("Copy endpoint"))).clicked() {
                     ui.ctx().copy_text(endpoint.clone());
                 }
             });
@@ -4604,7 +4697,7 @@ impl crate::McpSettings {
                 }
             });
             ui.add_space(8.0);
-            if ui.add(quiet_button("Stop local server")).clicked() {
+            if ui.add(quiet_button(loc("Stop local server"))).clicked() {
                 actions.push(Action::StopMcp);
             }
             Some(endpoint)
@@ -4621,23 +4714,23 @@ impl crate::McpSettings {
                 .num_columns(2)
                 .spacing([15.0, 8.0])
                 .show(ui, |ui| {
-                    let label = ui.label(secondary("Port"));
+                    let label = ui.label(secondary(loc("Port")));
                     ui.add(egui::DragValue::new(&mut self.port))
                         .labelled_by(label.id)
-                        .on_hover_text("Leave at 0 to choose an available port.");
+                        .on_hover_text(loc("Leave at 0 to choose an available port."));
                     ui.end_row();
-                    let label = ui.label(secondary("Toolsets"));
+                    let label = ui.label(secondary(loc("Toolsets")));
                     ui.horizontal(|ui| {
                         crate::theme::text_edit(
                             ui,
                             egui::TextEdit::singleline(&mut self.toolsets).desired_width(145.0),
                         )
                         .labelled_by(label.id)
-                        .on_hover_text("Enter a comma-separated list of toolsets.");
+                        .on_hover_text(loc("Enter a comma-separated list of toolsets."));
                         if ui.small_button("core").clicked() {
                             self.toolsets = "core".into();
                         }
-                        if ui.small_button("all").clicked() {
+                        if ui.small_button(crate::settings::loc("all")).clicked() {
                             self.toolsets = "all".into();
                         }
                     });
@@ -4650,7 +4743,7 @@ impl crate::McpSettings {
             )));
             if ui
                 .add_enabled(can_start, primary_button("Start local server"))
-                .on_disabled_hover_text("Open or create a project first.")
+                .on_disabled_hover_text(loc("Open or create a project first."))
                 .clicked()
             {
                 actions.push(Action::StartMcp);

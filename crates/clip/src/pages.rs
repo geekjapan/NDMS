@@ -100,7 +100,8 @@ pub struct ClipPages {
     sample_rate: u32,
     frames: usize,
     slots: Box<[Page]>,
-    head: OnceLock<(usize, Box<[Page]>)>,
+    /// Where playback jumps to: the start of a song loop, of a clip loop or of a slot.
+    heads: [OnceLock<(usize, Box<[Page]>)>; 2],
     access: AtomicU64,
     request: AtomicU64,
     settled: AtomicU64,
@@ -115,7 +116,7 @@ impl ClipPages {
             sample_rate,
             frames,
             slots: (0..slots).map(|_| Page::new()).collect(),
-            head: OnceLock::new(),
+            heads: Default::default(),
             access: AtomicU64::new(1),
             request: AtomicU64::new(0),
             settled: AtomicU64::new(0),
@@ -141,7 +142,13 @@ impl ClipPages {
     }
 
     pub fn keep_head(&self, window: PageWindow) {
-        self.head.get_or_init(|| {
+        if (window.first..=window.last).all(|page| self.pinned(page).is_some()) {
+            return;
+        }
+        let Some(head) = self.heads.iter().find(|head| head.get().is_none()) else {
+            return;
+        };
+        head.get_or_init(|| {
             let count = window.last - window.first + 1;
             self.observer.0.cache_bytes.fetch_add(
                 (count * PAGE_FRAMES * size_of::<AtomicU64>()) as u64,
@@ -152,8 +159,10 @@ impl ClipPages {
     }
 
     fn pinned(&self, page: usize) -> Option<&Page> {
-        let (first, head) = self.head.get()?;
-        head.get(page.checked_sub(*first)?)
+        self.heads
+            .iter()
+            .filter_map(OnceLock::get)
+            .find_map(|(first, head)| head.get(page.checked_sub(*first)?))
     }
 
     fn candidates(&self, page: usize) -> &[Page] {
@@ -299,6 +308,22 @@ impl ClipPages {
         fills.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn read(&self, frame: usize) -> Option<[f32; 2]> {
+        if frame >= self.frames {
+            return Some([0.0; 2]);
+        }
+        let page = frame / PAGE_FRAMES;
+        self.slot(page)?.read(page, frame % PAGE_FRAMES)
+    }
+
+    /// One stored frame, or silence while its page is still on the way.
+    pub(crate) fn frame(&self, frame: usize) -> [f32; 2] {
+        self.read(frame).unwrap_or_else(|| {
+            self.observer.0.misses.fetch_add(1, Ordering::Relaxed);
+            [0.0; 2]
+        })
+    }
+
     pub(crate) fn interpolate(&self, source: f64) -> [f32; 2] {
         self.interpolate_with_limit(source, i64::MAX)
     }
@@ -306,16 +331,9 @@ impl ClipPages {
     pub(crate) fn interpolate_with_limit(&self, source: f64, last: i64) -> [f32; 2] {
         let frame = source.floor() as usize;
         let fraction = source - frame as f64;
-        let read = |frame| {
-            if frame >= self.frames {
-                return Some([0.0; 2]);
-            }
-            let page = frame / PAGE_FRAMES;
-            self.slot(page)?.read(page, frame % PAGE_FRAMES)
-        };
         match (
-            read(frame),
-            read(frame.saturating_add(1).min(last as usize)),
+            self.read(frame),
+            self.read(frame.saturating_add(1).min(last as usize)),
         ) {
             (Some(left), Some(right)) => std::array::from_fn(|ch| {
                 (f64::from(left[ch]) + f64::from(right[ch] - left[ch]) * fraction) as f32

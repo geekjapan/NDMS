@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::Context;
 use ndms_session::{Command, ProjectSession, TrackId};
 
@@ -46,9 +47,29 @@ mod remote_focus;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod surface;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) use controller::page_menu;
+pub(crate) use controller::{EditedPages, page_menu};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use surface::DeviceKnob;
+
+/// The name and the parameter of each knob on a page that the musician arranged.
+pub(crate) type EditedPage = (Option<String>, Vec<Option<usize>>);
+
+/// Without controllers nobody arranges device pages.
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct EditedPages;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+impl EditedPages {
+    pub(crate) fn of(
+        &self,
+        _session: &ProjectSession,
+        _device: ndms_session::DeviceId,
+        _params: &[(usize, String)],
+    ) -> Option<Vec<EditedPage>> {
+        None
+    }
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const COMPANION_STORAGE: (&str, &str) = (
@@ -98,6 +119,14 @@ pub struct Monitor {
 }
 
 impl Monitor {
+    /// The device pages arranged on this computer. A phone shows the same ones.
+    pub(crate) fn edited_pages(&self) -> EditedPages {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        return self.controller.edited_pages();
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        EditedPages
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) const PACKET_LIMIT: usize = controller::PACKET_LIMIT;
 
@@ -118,6 +147,13 @@ impl Monitor {
                     .take()
                     .map(|(action, timestamp)| (action, timestamp, true))
             })
+    }
+
+    pub(crate) fn take_reveal_mappings(&mut self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        return std::mem::take(&mut self.controller.reveal_mappings);
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        false
     }
 
     pub(crate) fn end_automation_pass(&mut self) {
@@ -214,7 +250,7 @@ impl Monitor {
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             let _ = (session, selected);
-            ui.label("MIDI Learn is unavailable on this platform.");
+            ui.label(loc("MIDI Learn is unavailable on this platform."));
         }
     }
 
@@ -232,22 +268,22 @@ impl Monitor {
         self.controller
             .show(ui, primary_inventory.as_ref(), session, selected);
         self.refresh_controller_profile(&primary_inventory.as_ref().inputs);
-        ui.collapsing("Controller profiles", |ui| {
+        ui.collapsing(loc("Controller profiles"), |ui| {
             let mut picked = None;
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Choose profile JSON files…").clicked() {
+                if ui.button(loc("Choose profile JSON files…")).clicked() {
                     picked = crate::chooser::FileDialog::new()
                         .set_title("Choose controller profile files")
                         .add_filter("Controller profiles", &["json"])
                         .pick_files();
                 }
                 if (self.profile_folder.is_some() || self.profile_files.count() > 0)
-                    && ui.button("Reload profiles").clicked()
+                    && ui.button(loc("Reload profiles")).clicked()
                 {
                     self.reload_local_profiles();
                 }
                 if self.profile_files.count() > 0 {
-                    if ui.button("Clear selected files").clicked() {
+                    if ui.button(loc("Clear selected files")).clicked() {
                         picked = Some(Vec::new());
                     }
                     ui.label(format!("{} selected", self.profile_files.count()));
@@ -355,7 +391,7 @@ impl Monitor {
             id: candidate.id,
             name: candidate.name,
         }];
-        ui.collapsing("MiniLab 3 transport port", |ui| {
+        ui.collapsing(loc("MiniLab 3 transport port"), |ui| {
             ui.push_id("minilab-companion", |ui| {
                 self.companion.show(ui, &available, session, selected);
                 self.companion.rematch_profile(&self.profiles);

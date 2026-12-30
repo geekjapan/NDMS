@@ -2,6 +2,7 @@
 // Plot, stereo clouds and gestures adapted from Nota's StereoMapView.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{
     self, Align2, Color32, Context, Id, Painter, PointerButton, Pos2, Rect, Sense, Stroke, Ui,
     Vec2, pos2, vec2,
@@ -358,8 +359,10 @@ pub(super) fn show(
             } else if response.clicked_by(PointerButton::Primary) {
                 type_value = ui.input(|input| input.modifiers.alt);
             }
+            // Nota opens the gesture on the press and an Option press types (StereoMapView.cs:467-494).
             if !cancel_drag
-                && response.drag_started_by(PointerButton::Primary)
+                && (track_faders::pressed(ui, &response)
+                    || gesture.is_none() && response.drag_started_by(PointerButton::Primary))
                 && let Some(origin) = ui.input(|input| input.pointer.press_origin())
             {
                 gesture = Some(Gesture {
@@ -390,17 +393,20 @@ pub(super) fn show(
                         .moved(plot, (pointer - drag.origin) * scale, shift);
                 }
                 position = drag.current;
-                if response.drag_stopped_by(PointerButton::Primary) {
-                    drag.current.write(drag.held(), track, input);
-                    gesture = None;
-                }
+            }
+            if (response.drag_stopped_by(PointerButton::Primary)
+                || response.clicked_by(PointerButton::Primary))
+                && let Some(drag) = gesture.take_if(|drag| drag.track == track)
+                && !response.double_clicked_by(PointerButton::Primary)
+            {
+                drag.current.write(drag.held(), track, input);
             }
             response.context_menu(|ui| {
                 if ui.button("Type value…").clicked() {
                     type_value = true;
                     ui.close();
                 }
-                if ui.button("Center pan").clicked() {
+                if ui.button(loc("Center pan")).clicked() {
                     item.position.commit(
                         Position {
                             pan: 0.0,
@@ -411,7 +417,7 @@ pub(super) fn show(
                     );
                     ui.close();
                 }
-                if ui.button("Reset volume to 0 dB").clicked() {
+                if ui.button(loc("Reset volume to 0 dB")).clicked() {
                     item.position.commit(
                         Position {
                             volume: 1.0,
@@ -550,7 +556,7 @@ fn typed_position(
             let edit = pan
                 .zip(volume)
                 .map(|(pan, volume)| Position { pan, volume });
-            let apply = ui.add_enabled(edit.is_some(), egui::Button::new("Apply"));
+            let apply = ui.add_enabled(edit.is_some(), egui::Button::new(loc("Apply")));
             let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
             if (apply.clicked() || enter) && edit.is_some() {
                 result = edit;
@@ -619,7 +625,7 @@ fn correlation(ui: &mut Ui, correlation: f32) {
     ui.horizontal(|ui| {
         let label = format!("Master correlation {correlation:+.2}");
         ui.label(digits(label, 10.0).color(if negative { DANGER } else { MUTED }))
-            .on_hover_text("Master phase correlation ranges from −1 to +1.");
+            .on_hover_text(loc("Master phase correlation ranges from −1 to +1."));
         let (rail, _) =
             ui.allocate_exact_size(vec2(ui.available_width().min(180.0), 6.0), Sense::hover());
         let painter = ui.painter();

@@ -2,6 +2,7 @@
 // Valve and shared harmonic views follow Nota ValveViews/VintageViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::sync::Arc;
 
 use eframe::egui::{self, Align2, FontId, Painter, Rect, Shape, Stroke, Ui};
@@ -93,7 +94,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                     noise_gate(ui, panel, &controls);
                 }
                 _ => {
-                    ui.strong("Tone");
+                    ui.strong(loc("Tone"));
                     if let Some(&alias) = panel.scope.get(15).filter(|db| db.is_finite()) {
                         ui.label(if alias <= -119. {
                             "Aliasing < −120 dBc".to_owned()

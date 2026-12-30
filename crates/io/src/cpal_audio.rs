@@ -5,7 +5,7 @@ use crate::{
     OutputSettings, backend_error,
     cpal_startup::{Startup, try_layouts},
     output_channels::{MAX_OUTPUT_CHANNELS, cpal_layouts},
-    verify_setting, write_output,
+    write_output,
 };
 use cpal::{
     BufferSize, DeviceId, ErrorKind, FromSample, I24, Sample, SampleFormat, SizedSample,
@@ -151,9 +151,48 @@ pub(crate) fn enumerate() -> Result<Vec<AudioDeviceInfo>, IoError> {
     Ok(result)
 }
 
+/// The buffers to try, as miniaudio treats `periodSizeInFrames` (MiniaudioDriver.cpp:96): ask for
+/// a size near the chosen one, then let the device choose. The Windows mixer reports only its own
+/// period, and accepts any larger buffer.
+fn buffer_requests(
+    requested: Option<u32>,
+    supported: &SupportedBufferSize,
+    mixer_period: bool,
+) -> impl Iterator<Item = BufferSize> + use<> {
+    let nearest = requested.map(|frames| match *supported {
+        SupportedBufferSize::Range { min, max } if !mixer_period => {
+            frames.clamp(min.max(1), max.max(min).max(1))
+        }
+        _ => frames,
+    });
+    nearest
+        .map(BufferSize::Fixed)
+        .into_iter()
+        .chain([BufferSize::Default])
+}
+
+/// The largest callback to expect, for the plug-in queues. The Windows client can hand over its
+/// whole ring at once: two mixer periods and a margin, or the requested buffer if that is larger.
+fn prepared_frames(
+    requested: Option<u32>,
+    supported: &SupportedBufferSize,
+    mixer_period: bool,
+) -> Option<u32> {
+    match *supported {
+        SupportedBufferSize::Range { min: period, .. } if mixer_period => {
+            Some(requested.unwrap_or(0).max(period.saturating_mul(3)))
+        }
+        _ => match buffer_requests(requested, supported, mixer_period).next() {
+            Some(BufferSize::Fixed(frames)) => Some(frames),
+            _ => None,
+        },
+    }
+}
+
 pub(crate) struct Device {
     native: cpal::Device,
     layouts: Vec<SupportedStreamConfig>,
+    requested_buffer: Option<u32>,
 }
 
 // Allocate once at startup so retries and the callback handoff only move a pointer.
@@ -206,14 +245,6 @@ impl Device {
             allows_pcm(config.channels(), config.sample_format())
                 && config.sample_rate() == sample_rate
                 && settings.stream_pairs(config.channels()).is_ok()
-                && settings
-                    .buffer_frames
-                    .is_none_or(|requested| match config.buffer_size() {
-                        SupportedBufferSize::Range { min, max } => {
-                            (*min..=*max).contains(&requested)
-                        }
-                        SupportedBufferSize::Unknown => true,
-                    })
         };
         let default = supports(&preferred).then_some(preferred);
         let formats = match native.supported_output_configs() {
@@ -249,7 +280,11 @@ impl Device {
         };
         let (pair, cue_pair) = settings.stream_pairs(widest.channels())?;
         Ok((
-            Self { native, layouts },
+            Self {
+                native,
+                layouts,
+                requested_buffer: settings.buffer_frames,
+            },
             OutputConfig {
                 device_id: id.to_string(),
                 device_name,
@@ -257,7 +292,11 @@ impl Device {
                 channels: widest.channels(),
                 pair,
                 cue_pair,
-                buffer_frames: settings.buffer_frames,
+                buffer_frames: prepared_frames(
+                    settings.buffer_frames,
+                    widest.buffer_size(),
+                    cfg!(windows),
+                ),
                 latency_frames: None,
                 sample_format: widest.sample_format().to_string(),
             },
@@ -271,15 +310,26 @@ impl Device {
         counters: &mut Arc<Counters>,
         monitor: MonitorEndpoint,
     ) -> Result<(Stream, OutputConfig), (IoError, Option<Render>)> {
-        let start = |format, counters, renderer| {
-            let (mut stream, config) = match self.open(&config, format, counters) {
+        let requested = self.requested_buffer;
+        #[cfg(target_os = "linux")]
+        let requested = requested.or_else(|| pulse_buffer(&config.device_id));
+        let layouts = self
+            .layouts
+            .iter()
+            .flat_map(|&format| {
+                buffer_requests(requested, format.buffer_size(), cfg!(windows))
+                    .map(move |buffer| (format, buffer))
+            })
+            .collect::<Vec<_>>();
+        let start = |(format, buffer), counters, renderer| {
+            let (mut stream, config) = match self.open(&config, format, buffer, counters) {
                 Ok(result) => result,
                 Err(error) => return Err((error, Some(renderer))),
             };
             stream.startup.attach(renderer)?;
             Ok((stream, config))
         };
-        let (stream, config) = try_layouts(&self.layouts, Box::new((endpoint, monitor)), start)?;
+        let (stream, config) = try_layouts(&layouts, Box::new((endpoint, monitor)), start)?;
         *counters = Arc::clone(&stream.startup.counters);
         Ok((stream, config))
     }
@@ -288,6 +338,7 @@ impl Device {
         &self,
         config: &OutputConfig,
         format: SupportedStreamConfig,
+        buffer: BufferSize,
         counters: Arc<Counters>,
     ) -> Result<(Stream, OutputConfig), IoError> {
         let mut config = config.clone();
@@ -296,12 +347,7 @@ impl Device {
         config.cue_pair = config.cue_pair.map(|pair| pair.at_width(config.channels));
         config.sample_format = format.sample_format().to_string();
         let mut stream_config = format.config();
-        let requested = config.buffer_frames;
-        #[cfg(target_os = "linux")]
-        let requested = requested.or_else(|| pulse_buffer(&config.device_id));
-        if let Some(frames) = requested {
-            stream_config.buffer_size = BufferSize::Fixed(frames);
-        }
+        stream_config.buffer_size = buffer;
 
         // A failed open must leave the endpoint available for the fallback.
         let (startup, render) = Startup::new(counters);
@@ -333,11 +379,7 @@ impl Device {
         }
         .map_err(|error| backend_error("open output", error))?;
 
-        let actual = stream.buffer_size().ok().filter(|frames| *frames != 0);
-        if let Some(requested) = config.buffer_frames {
-            verify_setting("buffer frames", Some(requested), actual)?;
-        }
-        config.buffer_frames = actual;
+        config.buffer_frames = stream.buffer_size().ok().filter(|frames| *frames != 0);
         stream
             .play()
             .map_err(|error| backend_error("start output", error))?;
@@ -482,6 +524,42 @@ mod tests {
             output_channel_limit(&alsa_plug, Some(2), Some(8), Some(&explicit)),
             8
         );
+    }
+
+    // MiniaudioDriver.cpp:96 passes the size as `periodSizeInFrames`, and :141 reports the period
+    // that the device then uses.
+    #[test]
+    fn f0035_f0038_requested_buffer_never_rules_out_a_device() {
+        let mixer = SupportedBufferSize::Range { min: 480, max: 480 };
+        let requests = |requested, supported: &_, mixer_period| {
+            buffer_requests(requested, supported, mixer_period).collect::<Vec<_>>()
+        };
+        for frames in [64, 256, 2048] {
+            assert_eq!(
+                requests(Some(frames), &mixer, true),
+                [BufferSize::Fixed(frames), BufferSize::Default]
+            );
+        }
+        assert_eq!(requests(None, &mixer, true), [BufferSize::Default]);
+        assert_eq!(prepared_frames(None, &mixer, true), Some(1440));
+        assert_eq!(prepared_frames(Some(64), &mixer, true), Some(1440));
+        assert_eq!(prepared_frames(Some(2048), &mixer, true), Some(2048));
+
+        let card = SupportedBufferSize::Range { min: 96, max: 1024 };
+        for (requested, nearest) in [(64, 96), (256, 256), (2048, 1024)] {
+            assert_eq!(
+                requests(Some(requested), &card, false),
+                [BufferSize::Fixed(nearest), BufferSize::Default]
+            );
+            assert_eq!(
+                prepared_frames(Some(requested), &card, false),
+                Some(nearest)
+            );
+        }
+        assert_eq!(prepared_frames(None, &card, false), None);
+        let unknown = SupportedBufferSize::Unknown;
+        assert_eq!(prepared_frames(Some(256), &unknown, false), Some(256));
+        assert_eq!(prepared_frames(None, &unknown, true), None);
     }
 
     #[test]

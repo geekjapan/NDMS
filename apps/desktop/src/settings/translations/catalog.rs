@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Catalog format adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use super::{ENGLISH, MAX_FILE_BYTES, Pack, Packs, Translation, valid_code};
+use super::{MAX_FILE_BYTES, Pack, Packs, Translation, references, valid_code};
 use crate::settings::Preferences;
 use eframe::egui;
+use ndms_network::Network;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -52,8 +53,7 @@ struct Index {
 }
 
 static KEY_SET: LazyLock<String> = LazyLock::new(|| {
-    let mut lines = ENGLISH
-        .iter()
+    let mut lines = references()
         .map(|reference| {
             let kind = if reference.counted { "plural" } else { "text" };
             let indices = (0..=9)
@@ -230,16 +230,19 @@ impl Request {
 }
 
 fn fetch(path: &str, limit: u64) -> Result<Vec<u8>, &'static str> {
-    let agent = ureq::Agent::config_builder()
+    fetch_through(&Network::default(), path, limit)
+}
+
+fn fetch_through(network: &Network, path: &str, limit: u64) -> Result<Vec<u8>, &'static str> {
+    let url = format!("{BASE}/{path}");
+    let config = ureq::Agent::config_builder()
         .https_only(true)
-        .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(TIMEOUT))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
-    let mut response = agent
-        .get(format!("{BASE}/{path}"))
+        .http_status_as_error(false);
+    let mut response = network
+        .agent(&url, config)
+        .get(&url)
         .header("User-Agent", "NDMS-translation-catalog")
         .call()
         .map_err(|_| UNREACHABLE)?;

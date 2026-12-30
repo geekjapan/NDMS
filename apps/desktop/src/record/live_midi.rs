@@ -814,6 +814,7 @@ pub(super) mod tests {
                         recording: takes,
                         session_recording: &[],
                         pending_audio_track: None,
+                        mixer: Default::default(),
                     },
                     TRACK_MENU,
                     &mixer::CueOutput::Disabled,

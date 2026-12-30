@@ -10,7 +10,7 @@ use ndms_session::{ExternalMidiDestination, MidiInputRouting};
 
 use crate::{project_view::ProjectView, wire::Edit};
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) enum MidiRouteInput {
     All(u16),
     Ports(Vec<u16>),
@@ -27,7 +27,7 @@ impl From<MidiInputRouting> for MidiRouteInput {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct ExternalMidi {
     channel: Option<u8>,
     configured: bool,

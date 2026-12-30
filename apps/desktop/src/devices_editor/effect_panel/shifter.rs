@@ -2,6 +2,7 @@
 // Shifter controls follow Nota ShifterDeviceBody and ShifterWave at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, ComboBox, FontId, Shape, Stroke, Ui};
 use ndms_effects::{ShifterReadback, shifter_lfo_preview};
 
@@ -49,7 +50,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     let readback = ShifterReadback::from_scope(panel.scope);
     let compact = panel.value(VIEW) >= 0.5;
     ui.horizontal_wrapped(|ui| {
-        if ui.selectable_label(compact, "Compact").clicked() {
+        if ui.selectable_label(compact, loc("Compact")).clicked() {
             panel.set(VIEW, if compact { 0.0 } else { 1.0 });
         }
         for (i, label) in ["Pitch", "Freq", "Ring"].into_iter().enumerate() {
@@ -221,14 +222,14 @@ fn wave_controls(ui: &mut Ui, panel: &mut Panel<'_>, shape: usize) {
             });
         panel.automation(ui, WAVE, &waves.response);
         let mut sync = panel.value(SYNC) >= 0.5;
-        let button = ui.checkbox(&mut sync, "Sync");
+        let button = ui.checkbox(&mut sync, loc("Sync"));
         panel.automation(ui, SYNC, &button);
         if button.changed() {
             panel.set(SYNC, f64::from(u8::from(sync)));
         }
         if shape < 8 {
             let mut spin = panel.value(SPIN_MODE) >= 0.5;
-            let button = ui.checkbox(&mut spin, "Spin");
+            let button = ui.checkbox(&mut spin, loc("Spin"));
             panel.automation(ui, SPIN_MODE, &button);
             if button.changed() {
                 panel.set(SPIN_MODE, f64::from(u8::from(spin)));

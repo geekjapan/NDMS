@@ -26,6 +26,7 @@ pub(crate) struct SessionClipPreview {
     pub(crate) span: ndms_recording::SessionSpan,
 }
 
+use crate::settings::loc;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -398,6 +399,14 @@ impl RecordingState {
         Some((selected, channels))
     }
 
+    pub(crate) fn count_in_bars(&self) -> u8 {
+        self.settings.count_in_bars
+    }
+
+    pub(crate) fn restore_count_in(&mut self, preferences: &Preferences) {
+        self.settings.count_in_bars = preferences.count_in_bars;
+    }
+
     /// End the open capture and leave its take waiting for review.
     #[cfg(test)]
     pub(crate) fn test_take_awaiting_review(&mut self) {
@@ -416,17 +425,6 @@ impl RecordingState {
     #[cfg(test)]
     pub(crate) fn set_test_count_in(&mut self, bars: u8) {
         self.settings.count_in_bars = bars;
-    }
-
-    pub(crate) fn restore_count_in(&mut self, storage: Option<&dyn eframe::Storage>) {
-        self.settings.count_in_bars = storage
-            .and_then(|storage| eframe::get_value::<i32>(storage, "count_in_bars"))
-            .unwrap_or_default()
-            .clamp(0, 4) as u8;
-    }
-
-    pub(crate) fn count_in_bars(&self) -> u8 {
-        self.settings.count_in_bars
     }
 
     pub(crate) fn show_count_in(&mut self, ui: &mut Ui, language: Language) {
@@ -677,7 +675,7 @@ impl RecordingState {
                 || ui.ctx().content_rect().center(),
                 |bar| bar.rect.left_bottom() + egui::vec2(16.0, 16.0),
             );
-        egui::Window::new("Recording")
+        egui::Window::new(loc("Recording"))
             .id(egui::Id::new("ndms recording"))
             .open(&mut open)
             .default_pos(position)
@@ -965,7 +963,10 @@ impl Desktop {
         if listener_faders {
             self.playback.clear_mix_previews();
         }
-        self.scripts.stop_event_watch();
+        // The take keeps the saved clock and revision, so the listeners wait for its end.
+        if let Some(workspace) = &self.workspace {
+            self.scripts.pause_listeners(&workspace.session);
+        }
         let receive = if hardware {
             self.request_recording_permission(ctx)?
         } else if self.playback.listener_restore_pending() {
@@ -1244,6 +1245,7 @@ impl Desktop {
         self.tick_slot_landing();
         self.check_mcp_recording_authorization();
         self.poll_slot_join_authorization();
+        self.place_launched_slots();
         self.tick_joined_slots(ctx, &mut finalize);
         if let Phase::Preparing(expected, intent) = self.recording.phase {
             let readiness = self
@@ -1303,7 +1305,7 @@ impl Desktop {
         }
         self.poll_session_capture();
         self.poll_take_tempo();
-        self.poll_slot_recording(open_slot);
+        self.poll_slot_recording();
         let awaiting_slot_retry = self.recording.awaiting_slot_retry();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
             capture.poll_arrangement_count_in(&mut self.playback);
@@ -1707,7 +1709,7 @@ impl RecordingState {
                         actions.push(Action::Recording(RecordingAction::Stop));
                     }
                 } else {
-                    ui.label("Finalizing recorded takes…");
+                    ui.label(loc("Finalizing recorded takes…"));
                 }
             }
             Phase::Idle => {
@@ -1721,7 +1723,7 @@ impl RecordingState {
                 } else {
                     "Preparing recording…"
                 });
-                if ui.add(quiet_button("Cancel recording")).clicked() {
+                if ui.add(quiet_button(loc("Cancel recording"))).clicked() {
                     actions.push(Action::Recording(RecordingAction::Stop));
                 }
             }
@@ -1769,7 +1771,7 @@ impl RecordingState {
                 }
                 if (self.active_slot.is_some() || capture.arrangement_beat().is_some())
                     && ui
-                        .add_enabled(self.can_retry_take(), quiet_button("Retry take"))
+                        .add_enabled(self.can_retry_take(), quiet_button(loc("Retry take")))
                         .clicked()
                 {
                     actions.push(Action::Recording(RecordingAction::RetryTake));
@@ -1778,14 +1780,14 @@ impl RecordingState {
             Phase::Finishing(..) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Finalizing recorded takes…");
+                    ui.label(loc("Finalizing recorded takes…"));
                 });
             }
             Phase::Review(review) => Self::draw_review(ui, review, actions),
             Phase::Saving(..) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Saving to a new project…");
+                    ui.label(loc("Saving to a new project…"));
                 });
             }
         }
@@ -1807,11 +1809,11 @@ impl RecordingState {
         ui.checkbox(&mut self.settings.session_slots, "Record Session launches");
         if self.settings.session_slots {
             ui.label(secondary(
-                "Captures Session launches activated by playback and places them in the Arrangement.",
+                loc("Captures Session launches activated by playback and places them in the Arrangement."),
             ));
             if ui
                 .add_enabled(playing, primary_button("Record Session"))
-                .on_disabled_hover_text("Start playback, then record before launching slots.")
+                .on_disabled_hover_text(loc("Start playback, then record before launching slots."))
                 .clicked()
             {
                 actions.push(Action::Recording(RecordingAction::Start));
@@ -1820,18 +1822,18 @@ impl RecordingState {
         }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.label(strong("Input devices", 16.0));
-            if ui.add(quiet_button("Refresh devices")).clicked() {
+            ui.label(strong(loc("Input devices"), 16.0));
+            if ui.add(quiet_button(loc("Refresh devices"))).clicked() {
                 actions.push(Action::Recording(RecordingAction::Refresh));
             }
         });
         let asio = playback.asio_input();
         self.draw_devices(ui, asio, settings, actions);
         ui.separator();
-        ui.label(strong("Track arming", 16.0));
-        ui.checkbox(&mut self.settings.multi_audio_routes, "Record multiple audio routes")
+        ui.label(strong(loc("Track arming"), 16.0));
+        ui.checkbox(&mut self.settings.multi_audio_routes, loc("Record multiple audio routes"))
             .on_hover_text(
-                "Allow physical inputs and one internal bus in the same take, with more than one destination. By default, the first armed audio track chooses the input mode.",
+                loc("Allow physical inputs and one internal bus in the same take, with more than one destination. By default, the first armed audio track chooses the input mode."),
             );
         let available = self.input_layout(asio, preferences);
         let has_input_device = available.is_some();
@@ -1894,14 +1896,14 @@ impl RecordingState {
                             self.draw_armed_input_level(ui, index, workspace.session.stamp());
                         }
                         if armed && !selection.includes(index, data) {
-                            ui.label(secondary("Skipped for this take"))
-                                .on_hover_text("The first armed audio track chooses the input mode.");
+                            ui.label(secondary(loc("Skipped for this take")))
+                                .on_hover_text(loc("The first armed audio track chooses the input mode."));
                         } else if armed {
                             if let (Some(AudioSource::Physical(first, width)), Some(layout)) =
                                 (source, available)
                                 && !layout.allows(first, width)
                             {
-                                ui.label(secondary("Skipped for this take"));
+                                ui.label(secondary(loc("Skipped for this take")));
                                 disabled_armed = true;
                             } else {
                                 audio_armed = true;
@@ -1925,27 +1927,27 @@ impl RecordingState {
             } else {
                 "Play the computer keyboard to record on armed MIDI tracks with All inputs and channel 1 enabled. See Settings for the note keys."
             }));
-            ui.label(secondary(
+            ui.label(secondary(loc(
                 "Paired Remote players use the MIDI input of their target track.",
-            ));
+            )));
         }
         if physical_armed {
-            ui.collapsing("Physical latency correction", |ui| {
+            ui.collapsing(loc("Physical latency correction"), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Calibrated input frames");
+                    ui.label(loc("Calibrated input frames"));
                     ui.add(egui::DragValue::new(&mut self.settings.delay_in).range(0..=96_000));
-                    ui.label("Output frames");
+                    ui.label(loc("Output frames"));
                     ui.add(egui::DragValue::new(&mut self.settings.delay_out).range(0..=96_000));
                 });
-                ui.label(secondary("Enter the remaining delay in frames at the current sample rate. Zero turns off manual correction."));
+                ui.label(secondary(loc("Enter the remaining delay in frames at the current sample rate. Zero turns off manual correction.")));
                 if self.settings.audio_device.as_deref().is_some_and(|id| id.starts_with("asio:")) {
-                    ui.label(secondary("ASIO timing already includes the latencies reported by the driver. If you previously entered the full round trip, recalibrate from zero."));
+                    ui.label(secondary(loc("ASIO timing already includes the latencies reported by the driver. If you previously entered the full round trip, recalibrate from zero.")));
                 }
             });
         }
-        ui.collapsing("Punch and loop", |ui| {
+        ui.collapsing(loc("Punch and loop"), |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.settings.punch_enabled, "Punch");
+                ui.checkbox(&mut self.settings.punch_enabled, loc("Punch"));
                 ui.add_enabled(
                     self.settings.punch_enabled,
                     egui::DragValue::new(&mut self.settings.punch_in)
@@ -1964,7 +1966,7 @@ impl RecordingState {
                 );
             });
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.settings.loop_enabled, "Loop takes");
+                ui.checkbox(&mut self.settings.loop_enabled, loc("Loop takes"));
                 ui.add_enabled(
                     self.settings.loop_enabled,
                     egui::DragValue::new(&mut self.settings.loop_beats)
@@ -1973,7 +1975,9 @@ impl RecordingState {
                         .suffix(" beats per take"),
                 );
             });
-            ui.label(secondary("Punch offsets are measured from the playhead."));
+            ui.label(secondary(loc(
+                "Punch offsets are measured from the playhead.",
+            )));
         });
 
         let playing_session = playback.listener_session_clock().is_some();
@@ -2040,9 +2044,9 @@ impl RecordingState {
         let language = preferences.ui_language();
         let tr = |label| language.text(label);
         if inventory.is_none() {
-            ui.label(secondary(
+            ui.label(secondary(loc(
                 "Refresh devices to list system inputs and MIDI sources.",
-            ));
+            )));
         }
         ui.horizontal_wrapped(|ui| {
             let mut devices = devices(inventory, asio);
@@ -2110,7 +2114,7 @@ impl RecordingState {
                         ui.selectable_value(
                             &mut self.settings.midi_channel,
                             0,
-                            "All MIDI channels",
+                            loc("All MIDI channels"),
                         );
                         for channel in 1..=16 {
                             ui.selectable_value(
@@ -2128,8 +2132,8 @@ impl RecordingState {
                     "Overdub"
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.settings.midi_replace, false, "Overdub");
-                    ui.selectable_value(&mut self.settings.midi_replace, true, "Replace");
+                    ui.selectable_value(&mut self.settings.midi_replace, false, loc("Overdub"));
+                    ui.selectable_value(&mut self.settings.midi_replace, true, loc("Replace"));
                 });
         });
     }
@@ -2138,15 +2142,15 @@ impl RecordingState {
         let recording = &review.recording;
         let takes = recording.takes();
         if takes.is_empty() {
-            ui.label(strong("No take to save", 16.0));
+            ui.label(strong(loc("No take to save"), 16.0));
         } else {
-            ui.label(strong("Recorded takes", 16.0).color(GREEN));
+            ui.label(strong(loc("Recorded takes"), 16.0).color(GREEN));
         }
         if recording.stats().dropped_session_events > 0 {
             ui.label(
-                RichText::new(
+                RichText::new(loc(
                     "Session transitions were lost. This take contains the recorded inputs.",
-                )
+                ))
                 .color(WARNING),
             );
         }
@@ -2229,13 +2233,13 @@ impl RecordingState {
                 actions.push(Action::Recording(RecordingAction::Save));
             }
             if ui
-                .add_enabled(!takes.is_empty(), quiet_button("Exclude latest take"))
+                .add_enabled(!takes.is_empty(), quiet_button(loc("Exclude latest take")))
                 .clicked()
             {
                 actions.push(Action::Recording(RecordingAction::DiscardLatest));
             }
             if ui
-                .add(quiet_button("Keep journal and close review"))
+                .add(quiet_button(loc("Keep journal and close review")))
                 .clicked()
             {
                 actions.push(Action::Recording(RecordingAction::KeepJournal));
@@ -2272,7 +2276,7 @@ fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
     if let Some(note) = &report.monitor_note {
         ui.label(RichText::new(note).color(WARNING));
     } else if live {
-        ui.label(secondary("Input monitoring is active."));
+        ui.label(secondary(loc("Input monitoring is active.")));
     }
     if report.monitor_dropped > 0 {
         ui.label(secondary(format!(
@@ -2343,29 +2347,36 @@ fn draw_channels(
                         }
                     } else {
                         let physical = matches!(current, Some(AudioSource::Physical(..)));
-                        if ui.selectable_label(physical, "Hardware channels").clicked() && !physical
+                        if ui
+                            .selectable_label(physical, loc("Hardware channels"))
+                            .clicked()
+                            && !physical
                         {
                             actions.push(Action::Commands(vec![Command::SetTrackRecordInput {
                                 track,
                                 input: RecordInput::SavedHardware,
                             }]));
                         }
-                        ui.label(secondary("Select a device to choose physical channels."));
+                        ui.label(secondary(loc(
+                            "Select a device to choose physical channels.",
+                        )));
                     }
                     ui.separator();
                     ui.selectable_value(
                         &mut selected,
                         Some(AudioSource::Bus(NodeId::Master)),
-                        "Master output",
+                        loc("Master output"),
                     )
-                    .on_hover_text("Capture Master after its fader, before device monitoring.");
+                    .on_hover_text(loc(
+                        "Capture Master after its fader, before device monitoring.",
+                    ));
                     for source in tracks.iter().filter(|source| source.id != track) {
                         ui.selectable_value(
                             &mut selected,
                             Some(AudioSource::Bus(NodeId::Track(source.number - 1))),
                             &source.title,
                         )
-                        .on_hover_text("Capture this track after its fader.");
+                        .on_hover_text(loc("Capture this track after its fader."));
                     }
                 });
         });

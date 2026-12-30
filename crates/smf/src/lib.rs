@@ -7,7 +7,6 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use midly::{Format, MetaMessage, MidiMessage, Timing, TrackEventKind};
 use ndms_project::{ProjectDocument, ProjectError};
 use ndms_transport::{MeterMap, TempoMap, TimeError};
 use serde_json::{Value, json};
@@ -18,6 +17,8 @@ const MAX_EVENTS: usize = 200_000;
 const MAX_BEAT: f64 = 100_000_000.0;
 const MIN_NOTE: f64 = 1.0 / 64.0;
 const DEFAULT_TEMPO: u32 = 500_000;
+/// Ticks per beat for a file that declares none (MidiFileReader.cs:70).
+const DEFAULT_PPQ: u16 = 480;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SmfError {
@@ -25,8 +26,6 @@ pub enum SmfError {
     Io { path: PathBuf, source: io::Error },
     #[error("malformed Standard MIDI File: {0}")]
     Format(&'static str),
-    #[error("malformed Standard MIDI File: {0}")]
-    Parse(#[from] midly::Error),
     #[error("unsupported MIDI file: {0}")]
     Unsupported(&'static str),
     #[error("MIDI file exceeds the import limit: {0}")]
@@ -157,6 +156,8 @@ struct Note {
     start: u64,
     end: u64,
     pitch: u8,
+    /// Separates drums and format 0 parts. Notes play on the track's own channel, as in
+    /// MidiFileReader.cs:103, so it is not stored.
     channel: u8,
     velocity: u8,
     release_velocity: u8,
@@ -172,7 +173,6 @@ impl Note {
             "start": self.start as f64 / ppq,
             "length": self.duration(ppq),
             "pitch": self.pitch,
-            "channel": self.channel + 1,
             "velocity": f32::from(self.velocity) / 127.0,
             "releaseVelocity": f32::from(self.release_velocity) / 127.0,
         })
@@ -182,30 +182,27 @@ impl Note {
 struct Discrete {
     tick: u64,
     channel: u8,
-    event: MidiMessage,
+    kind: u8,
+    data: [u8; 2],
 }
 
 impl Discrete {
+    /// A control reaches the same channel as the imported notes, channel 1.
     fn value(&self, ppq: f64) -> Value {
-        let mut value = json!({"beat": self.tick as f64 / ppq, "channel": self.channel + 1});
-        match self.event {
-            MidiMessage::Controller {
-                controller,
-                value: data,
-            } => {
-                value["controller"] = json!(controller.as_int());
-                value["value"] = json!(data.as_int());
+        let mut value = json!({"beat": self.tick as f64 / ppq, "channel": 1});
+        let [a, b] = self.data;
+        match self.kind {
+            0xa0 => {
+                value["pitch"] = json!(a);
+                value["pressure"] = json!(b);
             }
-            MidiMessage::ProgramChange { program } => value["program"] = json!(program.as_int()),
-            MidiMessage::Aftertouch { key, vel } => {
-                value["pitch"] = json!(key.as_int());
-                value["pressure"] = json!(vel.as_int());
+            0xb0 => {
+                value["controller"] = json!(a);
+                value["value"] = json!(b);
             }
-            MidiMessage::ChannelAftertouch { vel } => {
-                value["channelPressure"] = json!(vel.as_int())
-            }
-            MidiMessage::PitchBend { bend } => value["pitchBend"] = json!(bend.0.as_int()),
-            MidiMessage::NoteOn { .. } | MidiMessage::NoteOff { .. } => unreachable!(),
+            0xc0 => value["program"] = json!(a),
+            0xd0 => value["channelPressure"] = json!(a),
+            _ => value["pitchBend"] = json!(u16::from(a) | u16::from(b) << 7),
         }
         value
     }
@@ -276,38 +273,43 @@ struct Score {
 }
 
 impl Score {
+    /// Reads what a file holds, like MidiFileReader.cs:60: a wrong track count, a truncated or
+    /// unterminated track and data after its end leave the readable notes.
     fn parse(data: &[u8]) -> Result<Self, SmfError> {
-        if !data.starts_with(b"MThd") {
+        if data.len() < 14 || !data.starts_with(b"MThd") {
             return Err(SmfError::Format("missing MThd header"));
         }
-        let (header, tracks) = midly::parse(data)?;
-        let ppq = match header.timing {
-            Timing::Metrical(ppq) if ppq.as_int() > 0 => ppq.as_int(),
-            Timing::Metrical(_) => return Err(SmfError::Format("zero ticks per beat")),
-            Timing::Timecode(..) => return Err(SmfError::Unsupported("SMPTE time division")),
-        };
-        let (declared, _) = tracks.size_hint();
-        if declared == 0 || (header.format == Format::SingleTrack && declared != 1) {
-            return Err(SmfError::Format("invalid header track count"));
+        let word = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]);
+        let (format, declared, division) = (word(8), word(10), word(12));
+        if division & 0x8000 != 0 {
+            return Err(SmfError::Unsupported("SMPTE time division"));
         }
-        if declared > MAX_TRACKS {
-            return Err(SmfError::Limit("track count"));
-        }
+        let ppq = if division == 0 { DEFAULT_PPQ } else { division };
         let mut score = Self {
             parts: Vec::new(),
             conductor: Conductor::default(),
             ppq,
             independent_conductors: false,
         };
+        let mut rest = Reader(&data[4..]);
+        rest.chunk();
         let mut seen = 0;
         let mut work = 0;
-        for events in tracks {
-            seen += 1;
-            if seen > declared {
-                return Err(SmfError::Format("more tracks than declared"));
+        for _ in 0..declared {
+            if rest.0.len() < 8 {
+                break;
             }
-            let (part, mut conductor) = read_track(events?, ppq, &mut work)?;
-            if header.format == Format::Sequential {
+            let id = rest.take(4);
+            let events = rest.chunk();
+            if id != b"MTrk" {
+                continue;
+            }
+            seen += 1;
+            if seen > MAX_TRACKS {
+                return Err(SmfError::Limit("track count"));
+            }
+            let (part, mut conductor) = read_track(Reader(events), ppq, &mut work)?;
+            if format == 2 {
                 conductor.normalize();
                 if seen == 1 {
                     score.conductor = conductor;
@@ -318,14 +320,11 @@ impl Score {
                 score.conductor.tempos.extend(conductor.tempos);
                 score.conductor.meters.extend(conductor.meters);
             }
-            if header.format == Format::SingleTrack {
+            if format == 0 {
                 split_channels(part, &mut score.parts);
             } else if !part.notes.is_empty() || !part.events.is_empty() {
                 score.parts.push(part);
             }
-        }
-        if seen != declared {
-            return Err(SmfError::Format("fewer tracks than declared"));
         }
         if score.parts.iter().all(|part| part.notes.is_empty()) {
             return Err(SmfError::Empty);
@@ -381,8 +380,45 @@ impl Score {
     }
 }
 
+/// Unread bytes of a file or a track. Reading past the end yields what is left.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, count: usize) -> &'a [u8] {
+        let (head, rest) = self.0.split_at(count.min(self.0.len()));
+        self.0 = rest;
+        head
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        self.take(1).first().copied()
+    }
+
+    /// A chunk body behind its 32-bit length.
+    fn chunk(&mut self) -> &'a [u8] {
+        let length = self
+            .take(4)
+            .iter()
+            .fold(0, |n, byte| n << 8 | usize::from(*byte));
+        self.take(length)
+    }
+
+    /// A variable-length quantity of at most four bytes.
+    fn quantity(&mut self) -> usize {
+        let mut value = 0;
+        for _ in 0..4 {
+            let Some(byte) = self.byte() else { break };
+            value = value << 7 | usize::from(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        value
+    }
+}
+
 fn read_track(
-    events: midly::EventIter<'_>,
+    mut track: Reader<'_>,
     ppq: u16,
     work: &mut usize,
 ) -> Result<(Part, Conductor), SmfError> {
@@ -390,63 +426,76 @@ fn read_track(
     let mut conductor = Conductor::default();
     let mut open = BTreeMap::<(u8, u8), VecDeque<(u64, u8)>>::new();
     let mut tick = 0_u64;
-    let mut ended = false;
+    let mut running = 0;
 
-    for event in events.bytemapped() {
+    while !track.0.is_empty() {
+        tick += track.quantity() as u64;
+        let Some(&status) = track.0.first() else {
+            break;
+        };
         *work += 1;
         if *work > MAX_EVENTS {
             return Err(SmfError::Limit("event count"));
         }
-        let (encoded, event) = event?;
-        if ended {
-            return Err(SmfError::Format("data after end-of-track event"));
-        }
-        tick = tick
-            .checked_add(u64::from(event.delta.as_int()))
-            .ok_or(SmfError::Limit("tick position"))?;
         if tick as f64 / f64::from(ppq) > MAX_BEAT {
             return Err(SmfError::Limit("song duration"));
         }
-        let fixed_length = match encoded {
-            [0xff, 0x2f, ..] => Some(0),
-            [0xff, 0x51, ..] => Some(3),
-            [0xff, 0x58, ..] => Some(4),
-            _ => None,
-        };
-        if let Some(expected) = fixed_length {
-            let bytes = &encoded[2..];
-            let actual = bytes
-                .iter()
-                .position(|byte| *byte < 0x80)
-                .map(|end| bytes.len() - end - 1);
-            if actual != Some(expected) {
-                return Err(SmfError::Format(
-                    "invalid length of a fixed-size meta event",
-                ));
+        if status == 0xff {
+            track.byte();
+            let Some(kind) = track.byte() else { break };
+            let length = track.quantity();
+            let whole = length <= track.0.len();
+            match (kind, track.take(length)) {
+                (0x2f, _) => break,
+                (0x03, name) if whole && part.name.is_empty() => {
+                    part.name = name
+                        .iter()
+                        .copied()
+                        .map(char::from)
+                        .collect::<String>()
+                        .trim_matches(['\0', ' '])
+                        .to_owned();
+                }
+                (0x51, &[a, b, c]) if [a, b, c] != [0; 3] => {
+                    let tempo = u32::from_be_bytes([0, a, b, c]);
+                    conductor.tempos.insert(tick, tempo);
+                }
+                (0x58, &[n, d, _, _]) if n > 0 && d <= 30 => {
+                    conductor.meters.insert(tick, (n, d));
+                }
+                _ => {}
             }
+            continue;
         }
-        match event.kind {
-            TrackEventKind::Midi { channel, message } => {
-                let channel = channel.as_int();
-                let (key, release_velocity) = match message {
-                    MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
-                        open.entry((channel, key.as_int()))
-                            .or_default()
-                            .push_back((tick, vel.as_int()));
-                        continue;
-                    }
-                    MidiMessage::NoteOn { key, vel } | MidiMessage::NoteOff { key, vel } => {
-                        (key.as_int(), vel.as_int())
-                    }
-                    _ => {
-                        part.events.push(Discrete {
-                            tick,
-                            channel,
-                            event: message,
-                        });
-                        continue;
-                    }
-                };
+        if matches!(status, 0xf0 | 0xf7) {
+            track.byte();
+            let length = track.quantity();
+            track.take(length);
+            continue;
+        }
+        if status & 0x80 != 0 {
+            running = status;
+            track.byte();
+        } else if running == 0 {
+            break;
+        }
+        let (kind, channel) = (running & 0xf0, running & 0x0f);
+        let [a, b] = if matches!(kind, 0xc0 | 0xd0) {
+            let &[a] = track.take(1) else { break };
+            [a, 0]
+        } else {
+            let &[a, b] = track.take(2) else { break };
+            [a, b]
+        };
+        // Corrupt files can carry a status bit in their data bytes.
+        let data = [a & 0x7f, b.min(127)];
+        let key = data[0];
+        match kind {
+            0x90 if b > 0 => open
+                .entry((channel, key))
+                .or_default()
+                .push_back((tick, data[1])),
+            0x80 | 0x90 => {
                 if let Some((start, velocity)) =
                     open.get_mut(&(channel, key)).and_then(VecDeque::pop_front)
                 {
@@ -456,38 +505,18 @@ fn read_track(
                         pitch: key,
                         channel,
                         velocity,
-                        release_velocity,
+                        release_velocity: data[1],
                     });
                 }
             }
-            TrackEventKind::Meta(MetaMessage::TrackName(name)) if part.name.is_empty() => {
-                part.name = name
-                    .iter()
-                    .copied()
-                    .map(char::from)
-                    .collect::<String>()
-                    .trim_matches(['\0', ' '])
-                    .to_owned();
-            }
-            TrackEventKind::Meta(MetaMessage::Tempo(tempo)) => {
-                let tempo = tempo.as_int();
-                if tempo == 0 {
-                    return Err(SmfError::Format("zero microseconds per beat"));
-                }
-                conductor.tempos.insert(tick, tempo);
-            }
-            TrackEventKind::Meta(MetaMessage::TimeSignature(n, d, _, _)) => {
-                if n == 0 || d > 30 {
-                    return Err(SmfError::Format("invalid time signature"));
-                }
-                conductor.meters.insert(tick, (n, d));
-            }
-            TrackEventKind::Meta(MetaMessage::EndOfTrack) => ended = true,
-            _ => {}
+            0xf0 => {}
+            _ => part.events.push(Discrete {
+                tick,
+                channel,
+                kind,
+                data,
+            }),
         }
-    }
-    if !ended {
-        return Err(SmfError::Format("missing end-of-track event"));
     }
     for ((channel, pitch), held) in open {
         for (start, velocity) in held {

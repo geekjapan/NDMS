@@ -512,8 +512,7 @@ mod tests {
         let (_, superseded) = poll_studio(
             &mut control,
             &mut session,
-            &mut requests,
-            &mut Vec::new(),
+            (&mut requests, &mut Vec::new()),
             &mut None,
             &mut None,
             &mut BTreeMap::new(),
@@ -571,8 +570,7 @@ mod tests {
         let (launches, _) = poll_studio(
             &mut control,
             &mut session,
-            &mut requests,
-            &mut Vec::new(),
+            (&mut requests, &mut Vec::new()),
             &mut None,
             &mut None,
             &mut Default::default(),
@@ -615,8 +613,7 @@ mod tests {
             let (launches, _) = poll_studio(
                 &mut control,
                 &mut session,
-                &mut requests,
-                &mut Vec::new(),
+                (&mut requests, &mut Vec::new()),
                 &mut None,
                 &mut None,
                 &mut Default::default(),
@@ -649,8 +646,7 @@ mod tests {
             poll_studio(
                 control,
                 session,
-                requests,
-                &mut Vec::new(),
+                (requests, &mut Vec::new()),
                 &mut None,
                 &mut None,
                 &mut BTreeMap::new(),
@@ -748,8 +744,7 @@ mod tests {
                 let (launches, _) = poll_studio(
                     &mut control,
                     &mut session,
-                    &mut requests,
-                    &mut Vec::new(),
+                    (&mut requests, &mut Vec::new()),
                     &mut None,
                     &mut None,
                     &mut Default::default(),
@@ -819,8 +814,7 @@ mod tests {
         super::super::poll_studio(
             &mut control,
             &mut session,
-            &mut Default::default(),
-            &mut Vec::new(),
+            (&mut Default::default(), &mut Vec::new()),
             &mut None,
             &mut None,
             &mut slots,
@@ -852,6 +846,22 @@ mod tests {
                 was_pending: true
             }
         );
+        // Frames of the interface that pass while the callback is late leave room for requests.
+        let mut cursor = 0;
+        let slots = std::collections::BTreeMap::new();
+        for _ in 0..100 {
+            let snapshot = control.snapshot();
+            super::super::request_slot_state(&mut control, &session, snapshot, &slots, &mut cursor);
+        }
+        let requested = enqueue(&mut control, &session, launch).unwrap();
+        audio.process(&mut []);
+        let receipts: Vec<_> = std::iter::from_fn(|| control.poll_session_receipt()).collect();
+        assert!(
+            receipts
+                .iter()
+                .any(|r| matches!(r.outcome, SessionOutcome::SlotState { track: 0, .. }))
+        );
+        assert_eq!(receipts.last().unwrap().id, requested);
         session
             .apply(session.stamp(), &[Command::SetVolume { track, value: 0.4 }])
             .unwrap();

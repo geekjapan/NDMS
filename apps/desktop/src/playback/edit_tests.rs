@@ -345,7 +345,8 @@ fn edits_of_a_launched_slot_leave_its_notes_sounding() {
     };
     let mut plain = launched();
     plain.play(3 * AFTER);
-    let edits: Vec<(&str, fn(TrackId) -> Vec<Action>)> = vec![
+    type SlotActions = fn(TrackId) -> Vec<Action>;
+    let edits: [(&str, SlotActions); 7] = [
         ("follow enabled", |_| {
             vec![
                 Action::Commands(vec![Command::SetSessionFollowEnabled { enabled: false }]),

@@ -250,7 +250,7 @@ impl View {
 
 impl Spectrum {
     fn update(&mut self, wave: &LayerWaves, rate: f64, nyquist: f64) {
-        let now = Instant::now();
+        let now = crate::observation::clock::meter_now();
         let elapsed = self
             .time_mark
             .map_or(0.0, |before| now.duration_since(before).as_secs_f64());
