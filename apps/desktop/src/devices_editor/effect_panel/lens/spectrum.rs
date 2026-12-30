@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use super::{CURVE, Panel, choice, mark, message, note, on, read, sample, text, x_at, x_fraction};
-use crate::theme::{AMBER, GRID, INK, MUTED, WELL};
+use crate::theme::role;
 
 const GRID_HZ: [f32; 9] = [
     50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 20_000.0,
@@ -59,12 +59,30 @@ fn frequency_label(hz: f32) -> String {
 }
 
 fn frequency_grid(painter: &Painter, rect: Rect, axis: Axis, note_grid: bool, vertical: bool) {
+    // LensViews.cs:220-229, 713-725.
+    let [octave, decade, other] = if vertical {
+        let line = role("GridBeat").gamma_multiply_u8(0x88);
+        [role("TextTertiary").gamma_multiply_u8(0x50), line, line]
+    } else {
+        [
+            role("TextTertiary").gamma_multiply_u8(0x40),
+            role("WellGrid"),
+            role("GridBeat"),
+        ]
+    };
     let frequency = |hz: f32, label: bool| {
         if hz > axis.max || hz < 20.0 {
             return;
         }
         let at = axis.position(hz);
-        let stroke = Stroke::new(1.0, GRID);
+        let ink = if note_grid && !label {
+            octave
+        } else if [100.0, 1_000.0, 10_000.0].contains(&hz) {
+            decade
+        } else {
+            other
+        };
+        let stroke = Stroke::new(1.0, ink);
         if vertical {
             let y = egui::lerp(rect.y_range(), 1.0 - at);
             painter.hline(rect.x_range(), y, stroke);
@@ -123,7 +141,7 @@ pub(super) fn show(ui: &mut Ui, panel: &Panel<'_>, height: f32) {
     for i in 0..4 {
         let at = i as f32 / 4.0;
         let y = egui::lerp(rect.y_range(), at);
-        painter.hline(rect.x_range(), y, Stroke::new(1.0, GRID));
+        painter.hline(rect.x_range(), y, Stroke::new(1.0, role("GridBeat")));
         text(
             &painter,
             egui::pos2(rect.left() + 3.0, y),
@@ -155,10 +173,10 @@ pub(super) fn show(ui: &mut Ui, panel: &Panel<'_>, height: f32) {
     if on(panel, 11) {
         let mut peak = [0.0; CURVE];
         if read(panel, 1, &mut peak) == CURVE {
-            draw(&peak, 1.0, MUTED.gamma_multiply(0.7));
+            draw(&peak, 1.0, role("TextTertiary"));
         }
     }
-    draw(&curve, 1.6, INK);
+    draw(&curve, 1.6, role("VizInk"));
     let scope = panel.scope;
     ui.small(format!(
         "FFT {:.0} · {:.2} ms · {:.2} Hz/bin",
@@ -173,14 +191,16 @@ pub(super) fn show(ui: &mut Ui, panel: &Panel<'_>, height: f32) {
         .pointer_hover_pos()
         .filter(|&pos| rect.contains(pos))
     {
-        mark(&painter, rect, pos.x);
+        mark(&painter, rect, pos.x, 0x99);
         let hz = axis.hz(x_fraction(rect, pos.x));
         let bin = if scope[13] > 0. { hz / scope[13] } else { 0. };
-        ui.label(format!(
+        // LensViews.cs:286
+        let reading = format!(
             "{hz:.1} Hz · {} · {:.1} dB · bin {bin:.1}",
             note(hz),
             sample(&curve, axis.curve(hz))
-        ));
+        );
+        ui.colored_label(role("AccentBright"), reading);
     }
 }
 
@@ -202,6 +222,7 @@ struct Waterfall {
     next: Option<f64>,
     texture: TextureHandle,
     log: bool,
+    inks: [egui::Color32; 4],
 }
 
 impl Waterfall {
@@ -237,14 +258,27 @@ impl Waterfall {
     }
 
     fn image(&self, axis: Axis) -> ColorImage {
-        let mut pixels = vec![WELL; HISTORY * BINS];
+        let [ground, low, high, peak] = self.inks;
+        // LensViews.cs:656-667.
+        let ramp: [_; 256] = std::array::from_fn(|i| {
+            let at = i as f32 / 255.0;
+            if at < 0.45 {
+                ground.lerp_to_gamma(low, at / 0.45)
+            } else if at < 0.8 {
+                low.lerp_to_gamma(high, (at - 0.45) / 0.35)
+            } else {
+                high.lerp_to_gamma(peak, (at - 0.8) / 0.2)
+            }
+        });
+        let mut pixels = vec![ground; HISTORY * BINS];
         for y in 0..BINS {
             let hz = axis.hz(1.0 - y as f32 / (BINS - 1) as f32);
             let bin = (axis.curve(hz) * (BINS - 1) as f32).round() as usize;
             for age in 0..HISTORY {
                 let column = (age as f64 * self.duration / (HISTORY as f64 * self.period)) as usize;
                 if let Some(Some(row)) = self.columns.get(column) {
-                    pixels[y * HISTORY + HISTORY - 1 - age] = WELL.lerp_to_gamma(INK, row[bin]);
+                    pixels[y * HISTORY + HISTORY - 1 - age] =
+                        ramp[((row[bin] * 255.0) as usize).min(255)];
                 }
             }
         }
@@ -275,6 +309,7 @@ pub(super) fn waterfall(ui: &mut Ui, panel: &Panel<'_>, id: Id, height: f32) {
         panel.scope[1]
     ));
     let instance = panel.scope[21].to_bits();
+    let inks = ["BgSunken", "TextTertiary", "VizInk", "TextHeading"].map(role);
     let mut state = ui
         .data_mut(|data| data.remove_temp::<Option<Waterfall>>(id).flatten())
         .filter(|state| {
@@ -289,10 +324,11 @@ pub(super) fn waterfall(ui: &mut Ui, panel: &Panel<'_>, id: Id, height: f32) {
             next: None,
             texture: ui.ctx().load_texture(
                 "Lens waterfall",
-                ColorImage::filled([HISTORY, BINS], WELL),
+                ColorImage::filled([HISTORY, BINS], inks[0]),
                 TextureOptions::NEAREST,
             ),
             log: axis.log,
+            inks,
         });
     let now = ui.input(|input| input.time);
     let overlap = [0.0, 0.5, 0.75, 0.875][choice(panel, 33, 4)];
@@ -305,8 +341,9 @@ pub(super) fn waterfall(ui: &mut Ui, panel: &Panel<'_>, id: Id, height: f32) {
         ));
         state.observe(now, overlap, row)
     };
-    if changed || state.log != axis.log {
+    if changed || state.log != axis.log || state.inks != inks {
         state.log = axis.log;
+        state.inks = inks;
         let image = state.image(axis);
         state.texture.set(image, TextureOptions::NEAREST);
     }
@@ -337,8 +374,9 @@ pub(super) fn waterfall(ui: &mut Ui, panel: &Panel<'_>, id: Id, height: f32) {
         .pointer_hover_pos()
         .filter(|&pos| rect.contains(pos))
     {
-        mark(&painter, rect, pos.x);
-        painter.hline(rect.x_range(), pos.y, Stroke::new(1.0, AMBER));
+        mark(&painter, rect, pos.x, 0x99);
+        let ink = role("AccentBright").gamma_multiply_u8(0x99);
+        painter.hline(rect.x_range(), pos.y, Stroke::new(1.0, ink));
         let hz = axis.hz(1.0 - (pos.y - rect.top()) / rect.height());
         let age = duration * (1.0 - f64::from(x_fraction(rect, pos.x)));
         ui.label(format!("{hz:.1} Hz · {} · {age:.2} s ago", note(hz)));

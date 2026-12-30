@@ -562,6 +562,9 @@ impl Renderer {
             } else if native_chain && continued_voice {
                 next.chain.continue_midi_routing_from(&mut old.chain);
             }
+            if continued_voice {
+                next.continue_played_from(old);
+            }
             if continued_voice || joins_from_loading || replaces_custom {
                 // Keep the wire's accepted presses and their later release ownership.
                 std::mem::swap(&mut next.wire, &mut old.wire);

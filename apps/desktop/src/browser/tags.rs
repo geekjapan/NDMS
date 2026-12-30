@@ -87,7 +87,9 @@ impl Library {
         tags.sort_by_cached_key(|tag| tag.order());
         tags.into_iter().map(|tag| {
             let [r, g, b] = tag.color;
-            (tag.title.as_str(), Color32::from_rgb(r, g, b))
+            // BrowserView.cs:1135.
+            let color = theme::ink(u32::from_be_bytes([0, r, g, b]));
+            (tag.title.as_str(), color)
         })
     }
 
@@ -323,7 +325,9 @@ fn tag_button(ui: &mut Ui, label: &str, color: Option<[u8; 3]>, selected: bool) 
         .frame_when_inactive(color.is_some() || selected)
         .truncate();
     if let Some([r, g, b]) = color {
-        button = button.stroke(Stroke::new(1.0, Color32::from_rgb(r, g, b)));
+        // TagEditorWindow.cs:111.
+        let ink = theme::ink(u32::from_be_bytes([0, r, g, b]));
+        button = button.stroke(Stroke::new(1.0, ink));
     }
     let response = ui.add(button).on_hover_text(label);
     response.widget_info(|| {
@@ -430,7 +434,7 @@ impl Editor {
                     }
                 });
                 if let Some(error) = draft.error {
-                    ui.label(RichText::new(tr.text(error)).color(theme::WARNING));
+                    ui.label(RichText::new(tr.text(error)).color(theme::role("Warning")));
                 }
                 let mut finish = false;
                 ui.horizontal_wrapped(|ui| {

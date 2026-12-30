@@ -946,11 +946,11 @@ impl Bar<'_> {
                 }
                 if let Some(count) = phones.filter(|_| !menu_item) {
                     let tone = if count == 0 {
-                        role_color("BorderStrong", color(SUBTLE))
+                        role("BorderStrong")
                     } else if self.app.remote.hears_a_phone() {
-                        color(AMBER)
+                        role("AccentBright") // MainWindow.Remote.cs:82
                     } else {
-                        color(GREEN)
+                        role("Success")
                     };
                     ui.painter().circle_filled(
                         remote.rect.right_top() + vec2(-5.0, 5.0),

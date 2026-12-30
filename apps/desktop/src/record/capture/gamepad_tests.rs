@@ -117,10 +117,14 @@ fn gamepad_only_arrangement_take_records_unplug_at_its_sample_frame_on_the_armed
     let session = &app.workspace.as_ref().unwrap().session;
     let (adopted, _) = take.prepare_for_adoption(session, stamp).unwrap();
     let tracks = adopted.manifest()["tracks"].as_array().unwrap();
-    let notes = tracks[0]["midiClips"][0]["notes"].as_array().unwrap();
-    assert_eq!(notes.len(), 1);
-    assert_note(&notes[0], 60, 110, 0.25, 0.25);
-    assert!(tracks[1..].iter().all(|track| track["midiClips"].is_null()));
+    // MidiInputFilter.h:33: All-Inputs passes gamepad input regardless of channel mask, so track 1
+    // (midiInputChannel: 2) also records; tracks 2 (port list) and 3 (disarmed) stay empty.
+    for i in [0, 1] {
+        let notes = tracks[i]["midiClips"][0]["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_note(&notes[0], 60, 110, 0.25, 0.25);
+    }
+    assert!(tracks[2..].iter().all(|track| track["midiClips"].is_null()));
 }
 
 #[test]

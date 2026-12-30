@@ -765,6 +765,7 @@ impl Desktop {
                 .flatten(),
             Target::Slot(plan, Some(clock), slot_bus),
         )?;
+        capture.hold(&self.playback.held_presses());
         let quantized = plan.kind == SessionTakeKind::Midi;
         let active = launch_slot(&mut self.playback, session, plan, &mut capture, quantized)
             .map_err(|error| with_journal(&error, &capture))?;
@@ -1022,6 +1023,8 @@ impl Desktop {
             self.playback.record_monitor_rate(),
             Target::Slot(plan, input_clock.clone(), slot_bus),
         )?;
+        let held = self.playback.held_presses();
+        capture.hold(&held);
         let mut joined = Vec::new();
         let mut monitor_lane = None;
         let launched = match (count_in.zip(clock.clone()), retry) {
@@ -1035,7 +1038,7 @@ impl Desktop {
             (None, Some(retry)) => {
                 let mut slots = vec![(plan.track_index, plan.scene)];
                 for lane in retry.others {
-                    let (capture, output) = open(
+                    let (mut capture, output) = open(
                         &root,
                         Origin::from_session(session),
                         session,
@@ -1047,6 +1050,7 @@ impl Desktop {
                         },
                         Target::Slot(lane, input_clock.clone(), None),
                     )?;
+                    capture.hold(&held);
                     if output.is_some() {
                         monitor = output;
                         monitor_lane = Some(joined.len());

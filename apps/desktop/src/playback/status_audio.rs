@@ -255,7 +255,10 @@ impl AudioStatus {
                 Language::English => format!("{} dropouts", self.dropouts),
             };
             if ui
-                .add(Button::new(digits(label, 11.0).color(DANGER)).frame(false))
+                .add(
+                    Button::new(digits(label, 11.0).color(crate::theme::role("Danger")))
+                        .frame(false),
+                )
                 .on_hover_text(tr(
                     "Audio dropouts since the device started. Click to reset.",
                 ))

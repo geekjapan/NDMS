@@ -20,23 +20,24 @@ fn x_fraction(hz: f32) -> f32 {
 
 pub(super) fn draw(ui: &Ui, plot: Rect, voice: Option<&SamplePreview>) {
     let tr = &Translation::shared(ui.ctx());
+    // PreviewPlayer.cs:1068-1146.
     let painter = ui.painter_at(plot);
     for (hz, label) in [(100., "100"), (1000., "1k"), (10_000., "10k")] {
         let x = plot.left() + plot.width() * x_fraction(hz);
-        painter.vline(x, plot.y_range(), Stroke::new(0.5, theme::LINE));
+        painter.vline(x, plot.y_range(), Stroke::new(0.5, theme::role("VizGrid")));
         painter.text(
             pos2(x + 2., plot.bottom()),
             egui::Align2::LEFT_BOTTOM,
             label,
             egui::FontId::proportional(9.),
-            theme::MUTED,
+            theme::role("TextAxis"),
         );
     }
     let mut samples = [0.; WINDOW];
     if let Some(rate) = voice.and_then(|voice| voice.read_scope(&mut samples)) {
         painter.add(egui::Shape::line(
             curve(&samples, rate, plot),
-            Stroke::new(1.5, theme::AMBER),
+            Stroke::new(1.5, theme::role("VizInk")),
         ));
     } else {
         painter.text(
@@ -44,7 +45,7 @@ pub(super) fn draw(ui: &Ui, plot: Rect, voice: Option<&SamplePreview>) {
             egui::Align2::CENTER_CENTER,
             tr.text("Play to see the spectrum"),
             egui::TextStyle::Small.resolve(ui.style()),
-            theme::MUTED,
+            theme::role("TextTertiary"),
         );
     }
 }

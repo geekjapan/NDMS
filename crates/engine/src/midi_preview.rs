@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Transport preview follows Nota's PianoRollView.ShowPreview, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::mem::swap;
+use std::{mem::swap, sync::Arc};
 
 use ndms_clip::ClipEnvelopes;
 use ndms_midi::{MidiEvent, MidiPlayer, MidiTimeline};
@@ -65,7 +65,7 @@ enum DeviceTarget {
 }
 
 pub(crate) struct MidiSchedule {
-    pub(crate) timeline: MidiTimeline,
+    pub(crate) timeline: Arc<MidiTimeline>,
     pub(crate) player: MidiPlayer,
     pub(crate) loop_releases: Option<Vec<MidiEvent>>,
     pub(crate) input_events: usize,
@@ -149,7 +149,7 @@ impl MidiPreview {
         };
         Ok(Self {
             edit: PreviewEdit::Midi(Box::new(MidiSchedule {
-                timeline,
+                timeline: Arc::new(timeline),
                 player,
                 loop_releases,
                 input_events,
@@ -511,11 +511,12 @@ impl Renderer {
         if prepared.sample_rate != self.sample_rate || prepared.tracks != self.tracks.len() {
             return false;
         }
+        self.fence_ahead();
         match &mut prepared.edit {
-            PreviewEdit::Slot(notes) => self
-                .midi
-                .as_mut()
-                .is_some_and(|midi| midi.player.swap_slot_notes(&mut midi.timeline, notes)),
+            PreviewEdit::Slot(notes) => self.midi.as_mut().is_some_and(|midi| {
+                Arc::get_mut(&mut midi.timeline)
+                    .is_some_and(|timeline| midi.player.swap_slot_notes(timeline, notes))
+            }),
             PreviewEdit::Midi(prepared) => {
                 let Some(midi) = &mut self.midi else {
                     return false;
@@ -537,7 +538,9 @@ impl Renderer {
                     return false;
                 }
                 let beat = self.tempo.frame_to_beat(self.position, self.sample_rate);
-                midi.swap_controllers(&mut prepared.timeline, beat);
+                if !midi.swap_controllers(&mut prepared.timeline, beat) {
+                    return false;
+                }
                 swap(&mut self.midi_preview, &mut prepared.preview);
                 true
             }
@@ -567,10 +570,13 @@ impl Renderer {
                 if !clip.is_some_and(|clip| clip.swap_envelopes(curves)) {
                     return false;
                 }
-                if let WarpClipId::Arrangement { track, .. } = *target
-                    && let Some(hybrid) = &mut self.hybrid
-                {
-                    hybrid.swap_clip_preview(track, preview);
+                if let WarpClipId::Arrangement { track, .. } = *target {
+                    if let Some(hybrid) = &mut self.hybrid {
+                        hybrid.swap_clip_preview(track, preview);
+                    }
+                    if let Some(ahead) = &mut self.ahead {
+                        ahead.swap_clip_preview(track, preview);
+                    }
                 }
                 true
             }

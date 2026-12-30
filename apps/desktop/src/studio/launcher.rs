@@ -13,7 +13,7 @@ use crate::mixer::group_link::{self, GroupLinks};
 use crate::settings::{Language, SessionGridOrientation, Shortcut, Translation, loc, shown_key};
 use crate::song::{Assets, array, track_palette_index};
 use crate::theme::menu::{self, Glyph};
-use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNING, WELL};
+use crate::theme::{self, MUTED, PANEL};
 use crate::workspace_ui::dock::TrackHeadersSide;
 
 use super::{
@@ -322,6 +322,17 @@ enum LaunchState {
     Ready,
     Queued,
     Active,
+}
+
+impl LaunchState {
+    // SessionView.Grid.cs:619-620
+    fn edge(self, ready: egui::Color32) -> egui::Color32 {
+        match self {
+            Self::Ready => ready,
+            Self::Queued => theme::role("Warning"),
+            Self::Active => theme::role("Success"),
+        }
+    }
 }
 
 impl SessionGrid {
@@ -847,9 +858,9 @@ impl SessionGrid {
                 }
             }
             if let Err(error) = &runtime.launch {
-                ui.label(theme::secondary(language.text(error)).color(WARNING));
+                ui.label(theme::secondary(language.text(error)).color(theme::role("Warning")));
             } else if let Some(error) = launch.and_then(|launch| launch.scene_error.as_deref()) {
-                ui.label(theme::secondary(error).color(WARNING));
+                ui.label(theme::secondary(error).color(theme::role("Warning")));
             }
         });
 
@@ -1276,11 +1287,12 @@ impl SessionGrid {
             );
             queued |= cell == LaunchState::Queued;
             active |= cell == LaunchState::Active;
+            // SessionView.Grid.cs:620, 838
             colors.push(match cell {
-                LaunchState::Queued => theme::color(AMBER),
-                LaunchState::Active => theme::color(GREEN),
+                LaunchState::Queued => theme::role("Warning"),
+                LaunchState::Active => theme::role("Success"),
                 LaunchState::Ready if has_clip => theme::track_color(member.effective_color),
-                LaunchState::Ready => theme::color(theme::LINE),
+                LaunchState::Ready => theme::role("BorderDefault"),
             });
         }
         let (state, suffix) = if queued {
@@ -1303,11 +1315,23 @@ impl SessionGrid {
                 && controls
                     .launch
                     .is_some_and(|runtime| self.can_play_group(track, runtime));
+        // SessionView.Grid.cs:823, 829
+        let fill = if filled == 0 {
+            theme::role("Well")
+        } else {
+            let tint = if active { 0x2E } else { 0x17 };
+            theme::track_color(track.effective_color).gamma_multiply_u8(tint)
+        };
+        let edge = if state == LaunchState::Active {
+            theme::role("Success").gamma_multiply_u8(0x80)
+        } else {
+            state.edge(theme::role("BorderDefault"))
+        };
         let (response, learning) = launch_button(
             ui,
             [EDIT_WIDTH, controls.row],
             if stops { "■" } else { "▶" }.into(),
-            state,
+            (state, fill, edge),
             can_play || queued,
             &tooltip,
             (
@@ -1488,7 +1512,11 @@ impl SessionGrid {
             ui,
             [EDIT_WIDTH, row],
             "▶".into(),
-            state,
+            (
+                state,
+                theme::role("BgSunken"), // SessionView.Grid.cs:987
+                state.edge(theme::role("BorderDefault")),
+            ),
             can_launch || queued,
             &tooltip,
             (stamp, ndms_session::LaunchTarget::Scene(scene), &title),
@@ -2203,8 +2231,12 @@ impl GridControls<'_> {
             egui::DragAndDrop::clear_payload(ui.ctx());
         } else {
             ui.ctx().set_cursor_icon(cursor);
-            ui.painter()
-                .rect_stroke(rect, 4., Stroke::new(2., AMBER), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(
+                rect,
+                4.,
+                Stroke::new(2., theme::role("Accent")),
+                egui::StrokeKind::Inside,
+            );
             egui::Tooltip::always_open(
                 ui.ctx().clone(),
                 ui.layer_id(),
@@ -2232,7 +2264,7 @@ impl GridControls<'_> {
             ui.painter().rect_stroke(
                 rect.expand(1.0),
                 4.0,
-                Stroke::new(1.0, AMBER),
+                Stroke::new(1.0, theme::role("TextPrimary")), // SessionView.Grid.cs:168
                 egui::StrokeKind::Outside,
             );
         }
@@ -2298,6 +2330,7 @@ impl GridControls<'_> {
             self.track_menu.language.text("Master"),
             "Out 1/2",
         );
+        mark(ui, &header, theme::role("Master")); // SessionView.Grid.cs:251
         if !self.runtime.session_recording
             && crate::devices_editor::TrackDrop::drop_on(
                 ui,
@@ -2415,9 +2448,9 @@ impl GridControls<'_> {
                 Button::new(
                     theme::secondary(loc("ARR"))
                         .size(9.0)
-                        .color(theme::color(AMBER)),
+                        .color(theme::role("Accent")),
                 )
-                .stroke(Stroke::new(1.0, theme::color(AMBER)))
+                .stroke(Stroke::new(1.0, theme::role("Accent")))
                 .truncate(),
             )
             .on_hover_text(name);
@@ -2647,7 +2680,8 @@ fn scroll_to_row(ui: &Ui, offset: f32, height: f32) {
 
 fn blank_cell(ui: &mut Ui, size: [f32; 2]) {
     let (rect, _) = ui.allocate_exact_size(size.into(), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 3., theme::color(WELL));
+    ui.painter()
+        .rect_filled(rect, 3., theme::role("SurfaceDeep")); // SessionView.Grid.cs:365
 }
 
 /// The parts of one cell, over the whole height of its row.
@@ -2732,11 +2766,18 @@ fn show_slot(
             launch.slots.is_some()
                 && (!another_recording || launch.joinable_tracks.contains(&track.id))
         });
+        // SessionView.Grid.cs:579, 694
+        let (fill, edge) = if recording.is_some() {
+            let record = theme::role("Record");
+            (record.gamma_multiply_u8(0x33), record)
+        } else {
+            (theme::role("Well"), theme::role("BorderDefault"))
+        };
         let (response, learning) = launch_button(
             ui,
             size,
             label.to_owned(),
-            button_state,
+            (button_state, fill, edge),
             recording.is_some() || able,
             "Record into this armed slot at the Session launch boundary.",
             (
@@ -2803,7 +2844,7 @@ fn show_slot(
         None => {
             return ui.add_sized(
                 size,
-                Label::new(theme::secondary(loc("Empty")).color(MUTED)),
+                Label::new(theme::secondary(loc("Empty")).color(theme::role("TextMuted"))),
             );
         }
     };
@@ -2834,6 +2875,21 @@ fn show_slot(
         LaunchState::Ready if reason.is_some() => " · Unavailable",
         LaunchState::Ready => "",
     };
+    // SessionView.Grid.cs:587, 617-621
+    let (fill, ready) = if let Some(slot) = slot {
+        let color = slot
+            .color
+            .map_or(track.effective_color, |color| color as usize);
+        let hue = theme::track_color(color);
+        let tint = if slot_state == LaunchState::Active {
+            0x45
+        } else {
+            0x33
+        };
+        (hue.gamma_multiply_u8(tint), hue.gamma_multiply_u8(0x55))
+    } else {
+        (theme::role("Well"), theme::role("BorderDefault"))
+    };
     // The triangle comes back while another clip waits to take over this track.
     let played = slot
         .filter(|_| {
@@ -2849,7 +2905,7 @@ fn show_slot(
         } else {
             format!("{title}{suffix}")
         },
-        slot_state,
+        (slot_state, fill, slot_state.edge(ready)),
         can_launch && (reason.is_none() || queued),
         &tooltip,
         (
@@ -3155,6 +3211,10 @@ fn queue_time(launch: &StudioLaunch) -> Option<f64> {
 }
 
 fn mark_color(ui: &Ui, response: &Response, index: usize) {
+    mark(ui, response, theme::track_color(index));
+}
+
+fn mark(ui: &Ui, response: &Response, ink: egui::Color32) {
     let rect = response.rect;
     if rect.width() >= 12.0 {
         ui.painter().rect_filled(
@@ -3163,7 +3223,7 @@ fn mark_color(ui: &Ui, response: &Response, index: usize) {
                 egui::vec2(rect.width() - 8.0, 2.0),
             ),
             1.0,
-            theme::track_color(index),
+            ink,
         );
     }
 }
@@ -3172,7 +3232,7 @@ fn launch_button(
     ui: &mut Ui,
     size: [f32; 2],
     text: String,
-    state: LaunchState,
+    (state, mut fill, mut stroke): (LaunchState, egui::Color32, egui::Color32),
     enabled: bool,
     tooltip: &str,
     learn: (Stamp, ndms_session::LaunchTarget, &str),
@@ -3191,14 +3251,9 @@ fn launch_button(
     } else {
         tooltip
     };
-    let (mut fill, mut stroke) = match state {
-        LaunchState::Ready => (CONTROL, theme::LINE),
-        LaunchState::Queued => (AMBER_WELL, AMBER),
-        LaunchState::Active => (theme::mix(WELL, GREEN, 0.12), GREEN),
-    };
     if learning {
-        fill = AMBER_WELL;
-        stroke = AMBER;
+        fill = theme::role("AccentSoft");
+        stroke = theme::role("Accent");
     }
     // A delayed click must still target the same project revision and action.
     let response = ui

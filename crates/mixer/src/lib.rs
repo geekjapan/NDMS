@@ -94,6 +94,19 @@ pub struct Sidechain<'a> {
     pub mix: f32,
 }
 
+impl<'a> Sidechain<'a> {
+    /// What an insert without a key receives.
+    pub fn unconnected(silent: &'a [Frame]) -> Self {
+        Self {
+            frames: silent,
+            part: None,
+            connected: false,
+            gain_db: 0.0,
+            mix: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AuxInput<'a> {
     pub main: Option<&'a [Frame]>,
@@ -145,52 +158,288 @@ pub enum InstrumentKey<'a> {
     },
 }
 
-/// Independent inserts whose compensated main and detector buffers are ready.
-/// The next wave cannot read these outputs until the batch callback returns.
-pub struct InsertBatch<'a> {
-    stages: &'a mut [Stage],
-    steps: &'a [graph::Step],
-    beats: &'a [f64],
-    silent: &'a [Frame],
+/// The sources and inserts around a prepared mixer graph.
+pub trait Processors {
+    /// Render one track into a cleared buffer.
+    fn source(
+        &mut self,
+        track: usize,
+        start: u64,
+        frames: &mut [Frame],
+        key: Option<InstrumentKey<'_>>,
+        rack_keys: RackKeyBlock<'_>,
+    );
+
+    fn effect(
+        &mut self,
+        id: EffectId,
+        start: u64,
+        frames: &mut [Frame],
+        key: Sidechain<'_>,
+        params: ParameterBlock<'_>,
+    );
+
+    /// A strip's summed input, before its inserts.
+    fn boundary(&mut self, _node: NodeId, _frames: &[Frame]) {}
+
+    /// Render strands that do not depend on each other, each exactly once.
+    fn wave(&mut self, start: u64, mut wave: Wave<'_>)
+    where
+        Self: Sized,
+    {
+        for index in 0..wave.len() {
+            wave.run(index, start, false, self);
+        }
+    }
 }
 
-impl InsertBatch<'_> {
+/// Independent strands, each one strip's consecutive source and inserts, whose
+/// inputs and detectors are complete. The next step waits for all of them.
+pub struct Wave<'a> {
+    stages: graph::Stages<'a>,
+    strands: &'a [graph::Strand],
+    members: &'a [usize],
+    block: Block<'a>,
+}
+
+// SAFETY: run_shared is the only way to reach a stage through a shared Wave,
+// and its contract keeps every stage on one thread at a time.
+unsafe impl Sync for Wave<'_> {}
+
+impl Wave<'_> {
     pub fn len(&self) -> usize {
-        self.steps.len()
+        self.strands.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.steps.is_empty()
+        self.strands.is_empty()
     }
 
-    pub fn get(
+    pub fn frames(&self) -> usize {
+        self.block.beats.len()
+    }
+
+    pub fn node(&self, index: usize) -> NodeId {
+        self.strands[index].node
+    }
+
+    /// The track whose source this strand asks for. None for a strand that
+    /// starts after its source or takes its input from another track.
+    pub fn source(&mut self, index: usize) -> Option<usize> {
+        // SAFETY: the exclusive borrow of the wave covers all of its stages.
+        let stage = unsafe { self.stages.stage(self.first(index)) };
+        match stage.operation {
+            graph::Operation::Source(Some(track), _)
+                if !self.block.monitors.is_some_and(|m| m.replaces(track)) =>
+            {
+                Some(track)
+            }
+            _ => None,
+        }
+    }
+
+    /// Offer a cleared source buffer. When fill returns true, run the strand
+    /// with `filled` to keep its samples in place of the track's own.
+    pub fn fill_source(&mut self, index: usize, fill: impl FnOnce(&mut [Frame]) -> bool) -> bool {
+        // SAFETY: the exclusive borrow of the wave covers all of its stages.
+        let stage = unsafe { self.stages.stage(self.first(index)) };
+        let buffer = &mut stage.buffer[..self.block.beats.len()];
+        buffer.fill([0.0; 2]);
+        fill(buffer)
+    }
+
+    /// Render one strand here. With `filled`, keep the samples of fill_source.
+    pub fn run(
         &mut self,
         index: usize,
-    ) -> (EffectId, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>) {
-        let stage = &mut self.stages[self.steps[index].index];
-        let graph::Operation::Effect { id, lanes } = &stage.operation else {
-            unreachable!("prepared insert")
-        };
-        let key = stage.key.as_ref().map_or(
-            Sidechain {
-                frames: self.silent,
-                part: None,
-                connected: false,
-                gain_db: 0.0,
-                mix: 1.0,
-            },
-            |key| key.sidechain(self.beats.len()),
-        );
-        (
-            *id,
-            &mut stage.buffer[..self.beats.len()],
+        start: u64,
+        filled: bool,
+        processors: &mut impl Processors,
+    ) {
+        // SAFETY: the exclusive borrow of the wave covers all of its stages.
+        unsafe { self.run_shared(index, start, filled, processors) };
+    }
+
+    /// Render one strand on any thread.
+    ///
+    /// # Safety
+    /// No other call may render the same index of this wave, before or after
+    /// this one.
+    pub unsafe fn run_shared(
+        &self,
+        index: usize,
+        start: u64,
+        filled: bool,
+        processors: &mut impl Processors,
+    ) {
+        for &stage in &self.members[self.strands[index].stages.clone()] {
+            // SAFETY: strands of a wave are disjoint and only read stages that
+            // finished in an earlier step or earlier in this strand.
+            unsafe {
+                self.block
+                    .render(self.stages, stage, start, filled, (None, None), processors);
+            }
+        }
+    }
+
+    fn first(&self, index: usize) -> usize {
+        self.members[self.strands[index].stages.start]
+    }
+}
+
+/// What every stage of one contiguous block shares.
+#[derive(Clone, Copy)]
+struct Block<'a> {
+    beats: &'a [f64],
+    silent: &'a [Frame],
+    history_offset: usize,
+    monitors: Option<&'a graph::TrackMonitor>,
+}
+
+impl Block<'_> {
+    /// Sum a stage's inputs and run its source or insert. The caller applies faders.
+    ///
+    /// # Safety
+    /// The caller must hold this stage alone. The stages it reads must have
+    /// rendered this block, with no writer until this call returns.
+    unsafe fn render(
+        &self,
+        stages: graph::Stages<'_>,
+        index: usize,
+        start: u64,
+        filled: bool,
+        (aux, gain): (Option<&[Frame]>, Option<&[f32]>),
+        processors: &mut impl Processors,
+    ) {
+        let frames = self.beats.len();
+        // SAFETY: the caller holds this stage alone.
+        let Stage {
+            operation,
+            inputs,
+            buffer,
             key,
-            ParameterBlock {
-                lanes,
-                beats: self.beats,
-                rack_keys: &stage.rack_keys,
-            },
-        )
+            rack_keys,
+            own_delay,
+            ..
+        } = unsafe { stages.stage(index) };
+        let buffer = &mut buffer[..frames];
+        let mut consumed = 0;
+        if let graph::Operation::Source(Some(track), _) = operation {
+            if !filled {
+                buffer.fill([0.0; 2]);
+            }
+            // SAFETY: the caller guarantees finished keying stages.
+            let input = key
+                .as_mut()
+                .map(|key| unsafe { key.instrument_key(stages, frames, self.history_offset) });
+            for (_, key) in rack_keys.iter_mut() {
+                if key.part().is_none() {
+                    // SAFETY: as above.
+                    unsafe { key.render(stages, frames, self.history_offset) };
+                }
+            }
+            if !filled && !self.monitors.is_some_and(|m| m.read(*track, buffer)) {
+                let keys = RackKeyBlock {
+                    keys: rack_keys,
+                    frames,
+                };
+                processors.source(*track, start, buffer, input, keys);
+            }
+            if !own_delay.is_empty() {
+                for frame in buffer.iter_mut() {
+                    *frame = own_delay.push(*frame);
+                }
+            }
+        } else if let Some(first) = inputs.first()
+            // SAFETY: the caller guarantees finished input stages.
+            && first.initialize_unity(unsafe { stages.output(first.from, frames) }, buffer)
+        {
+            consumed = 1;
+        } else {
+            buffer.fill([0.0; 2]);
+        }
+        for input in &mut inputs[consumed..] {
+            // SAFETY: as above.
+            input.add(unsafe { stages.output(input.from, frames) }, buffer);
+        }
+        if let Some(aux) = aux {
+            for (frame, value) in buffer.iter_mut().zip(aux) {
+                frame[0] += value[0];
+                frame[1] += value[1];
+            }
+        }
+        if let Some(gain) = gain {
+            for (frame, gain) in buffer.iter_mut().zip(gain) {
+                *frame = frame.map(|sample| sample * gain);
+            }
+        }
+        match operation {
+            graph::Operation::Source(_, node) => processors.boundary(*node, buffer),
+            graph::Operation::Effect { id, lanes } => {
+                if let Some(key) = key {
+                    // SAFETY: the caller guarantees finished keying stages.
+                    unsafe { key.render(stages, frames, self.history_offset) };
+                }
+                for (_, key) in rack_keys.iter_mut() {
+                    // SAFETY: as above.
+                    unsafe { key.render(stages, frames, self.history_offset) };
+                }
+                let key = key
+                    .as_ref()
+                    .map_or(Sidechain::unconnected(self.silent), |key| {
+                        key.sidechain(frames)
+                    });
+                let params = ParameterBlock {
+                    lanes,
+                    beats: self.beats,
+                    rack_keys,
+                };
+                processors.effect(*id, start, buffer, key, params);
+            }
+            // The input delay produced a compensation buffer.
+            graph::Operation::Compensation | graph::Operation::Fader(_) => {}
+        }
+    }
+}
+
+struct Closures<'a, S: ?Sized, F, G, H> {
+    sources: &'a mut S,
+    source: F,
+    effects: G,
+    boundary: H,
+}
+
+impl<S, F, G, H> Processors for Closures<'_, S, F, G, H>
+where
+    S: ?Sized,
+    F: FnMut(&mut S, usize, u64, &mut [Frame], Option<InstrumentKey<'_>>, RackKeyBlock<'_>),
+    G: FnMut(&S, EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+    H: FnMut(NodeId, &[Frame]),
+{
+    fn source(
+        &mut self,
+        track: usize,
+        start: u64,
+        frames: &mut [Frame],
+        key: Option<InstrumentKey<'_>>,
+        rack_keys: RackKeyBlock<'_>,
+    ) {
+        (self.source)(self.sources, track, start, frames, key, rack_keys);
+    }
+
+    fn effect(
+        &mut self,
+        id: EffectId,
+        start: u64,
+        frames: &mut [Frame],
+        key: Sidechain<'_>,
+        params: ParameterBlock<'_>,
+    ) {
+        (self.effects)(self.sources, id, start, frames, key, params);
+    }
+
+    fn boundary(&mut self, node: NodeId, frames: &[Frame]) {
+        (self.boundary)(node, frames);
     }
 }
 
@@ -443,6 +692,13 @@ impl Mixer {
             })
     }
 
+    /// Whether only the track's own source and inserts shape its signal up to the
+    /// fader. Incoming audio, a key in either direction, latency compensation and
+    /// insert automation all tie the strip to the current block.
+    pub fn is_independent_strip(&self, track: usize) -> bool {
+        self.graph.is_independent_strip(track)
+    }
+
     /// Whether the prepared graph has a track or return routed to Cue.
     pub fn has_cue_input(&self) -> bool {
         !self.graph.stages[self.graph.cue].inputs.is_empty()
@@ -482,47 +738,52 @@ impl Mixer {
             &mut S,
             impl FnMut(&mut S, usize, u64, &mut [Frame], Option<InstrumentKey<'_>>, RackKeyBlock<'_>),
         ),
-        mut effects: impl FnMut(&S, EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+        effects: impl FnMut(&S, EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
         (before, after, boundary): (
             impl FnMut(NodeId, u64, &[Frame]),
             impl FnMut(NodeId, u64, &[Frame]),
             impl FnMut(NodeId, &[Frame]),
         ),
     ) {
-        self.process_insert_waves(
+        let mut processors = Closures {
+            sources,
+            source,
+            effects,
+            boundary,
+        };
+        self.process_waves(
             start_frame,
             main,
             (cue, aux),
-            (sources, source),
-            |sources, start, mut batch| {
-                for i in 0..batch.len() {
-                    let (id, buffer, key, params) = batch.get(i);
-                    effects(sources, id, start, buffer, key, params);
-                }
-            },
-            (before, after, boundary),
+            &mut processors,
+            (before, after),
         );
     }
 
-    /// Build the dependency schedule on the control thread. Returns the widest batch.
-    pub fn prepare_insert_waves(&mut self, eligible: impl FnMut(EffectId) -> bool) -> usize {
-        self.graph.prepare_waves(eligible)
+    /// Build the dependency schedule on the control thread from the sources and
+    /// inserts that may leave the calling thread. Returns the widest wave.
+    /// Below `narrowest`, the graph keeps its plain order. Two spreads tracks. One also
+    /// hands out a track that renders alone.
+    pub fn prepare_waves(
+        &mut self,
+        source: impl FnMut(usize) -> bool,
+        effect: impl FnMut(EffectId) -> bool,
+        narrowest: usize,
+    ) -> usize {
+        self.graph.prepare_waves(source, effect, narrowest)
     }
 
-    pub fn process_insert_waves<S: ?Sized>(
+    /// Overwrite Main and the optional Cue output, handing independent strands
+    /// to `Processors::wave` once prepare_waves has scheduled them.
+    pub fn process_waves(
         &mut self,
         start_frame: u64,
         main: &mut [Frame],
         (mut cue, aux): (Option<&mut [Frame]>, Option<AuxInput<'_>>),
-        (sources, mut source): (
-            &mut S,
-            impl FnMut(&mut S, usize, u64, &mut [Frame], Option<InstrumentKey<'_>>, RackKeyBlock<'_>),
-        ),
-        mut effects: impl FnMut(&S, u64, InsertBatch<'_>),
-        (mut before, mut after, mut boundary): (
+        processors: &mut impl Processors,
+        (mut before, mut after): (
             impl FnMut(NodeId, u64, &[Frame]),
             impl FnMut(NodeId, u64, &[Frame]),
-            impl FnMut(NodeId, &[Frame]),
         ),
     ) {
         if let Some(output) = cue.as_ref() {
@@ -584,138 +845,70 @@ impl Mixer {
                 elapsed: (pan_elapsed + offset) as f64 + 1.0,
                 duration: pan_len as f64,
             });
-            let waves = &self.graph.waves;
-            for position in 0..self.graph.stages.len() {
-                let step = waves.get(position).copied().unwrap_or(graph::Step {
-                    index: position,
-                    count: 1,
-                });
-                let i = step.index;
+            let graph::Waves {
+                steps,
+                strands,
+                members,
+            } = &self.graph.waves;
+            let plain = if steps.is_empty() {
+                self.graph.stages.len()
+            } else {
+                0
+            };
+            let stages = graph::Stages::new(&mut self.graph.stages);
+            for step in (0..plain)
+                .map(graph::Step::Stage)
+                .chain(steps.iter().cloned())
+            {
+                let mixed = Block {
+                    beats,
+                    silent,
+                    history_offset,
+                    monitors: self.graph.monitors.as_deref(),
+                };
+                let i = match step {
+                    graph::Step::Stage(i) => i,
+                    graph::Step::Wave(range) => {
+                        let wave = Wave {
+                            stages,
+                            strands: &strands[range],
+                            members,
+                            block: mixed,
+                        };
+                        processors.wave(start, wave);
+                        continue;
+                    }
+                };
                 if i == self.graph.cue && !cue_active {
                     continue;
                 }
-                let (ready, rest) = self.graph.stages.split_at_mut(i);
-                let Stage {
-                    operation,
-                    inputs,
-                    buffer,
-                    key,
-                    rack_keys,
-                    own_delay,
-                    ..
-                } = &mut rest[0];
-                let buffer = &mut buffer[..block.len()];
-                let mut consumed = 0;
-                if let graph::Operation::Source(Some(track), _) = operation {
-                    buffer.fill([0.0; 2]);
-                    let input = key
-                        .as_mut()
-                        .map(|key| key.instrument_key(ready, block.len(), history_offset));
-                    for (_, key) in rack_keys.iter_mut() {
-                        if key.part().is_none() {
-                            key.instrument_key(ready, block.len(), history_offset);
-                        }
+                let (add, gain) = match aux {
+                    Some(aux) if i == self.graph.main_input => (aux.main, aux.main_gain),
+                    Some(aux) if i == self.graph.cue => (aux.cue, None),
+                    _ => (None, None),
+                };
+                let aux = (
+                    add.map(|add| &add[offset..end]),
+                    gain.map(|gain| &gain[offset..end]),
+                );
+                // SAFETY: steps run one at a time on this thread, after the
+                // stages they read.
+                unsafe { mixed.render(stages, i, start, false, aux, processors) };
+                // SAFETY: render has returned its borrow of this stage.
+                let stage = unsafe { stages.stage(i) };
+                if let graph::Operation::Fader(fader) = &stage.operation {
+                    let buffer = &mut stage.buffer[..beats.len()];
+                    if let Some(id) = fader.id {
+                        before(id, start, buffer);
                     }
-                    if !self
-                        .graph
-                        .monitors
-                        .as_ref()
-                        .is_some_and(|m| m.read(*track, buffer))
-                    {
-                        source(
-                            sources,
-                            *track,
-                            start,
-                            buffer,
-                            input,
-                            RackKeyBlock {
-                                keys: rack_keys,
-                                frames: block.len(),
-                            },
-                        );
-                    }
-                    if !own_delay.is_empty() {
-                        for frame in buffer.iter_mut() {
-                            *frame = own_delay.push(*frame);
-                        }
-                    }
-                } else if let Some(first) = inputs.first()
-                    && first.initialize_unity(&ready[first.from].buffer[..block.len()], buffer)
-                {
-                    consumed = 1;
-                } else {
-                    buffer.fill([0.0; 2]);
-                }
-                for input in &mut inputs[consumed..] {
-                    input.add(&ready[input.from].buffer[..block.len()], buffer);
-                }
-                if let Some(aux) = aux {
-                    let add = if i == self.graph.main_input {
-                        aux.main
-                    } else if i == self.graph.cue {
-                        aux.cue
-                    } else {
-                        None
-                    };
-                    if let Some(add) = add {
-                        for (frame, value) in
-                            buffer.iter_mut().zip(&add[offset..offset + block.len()])
+                    fader.apply(beats, buffer, law, (self.fade, master_fade));
+                    if let Some(id) = fader.id {
+                        if let NodeId::Track(track) = id
+                            && let Some(monitors) = &mut self.graph.monitors
                         {
-                            frame[0] += value[0];
-                            frame[1] += value[1];
+                            monitors.write(track, buffer);
                         }
-                    }
-                    if i == self.graph.main_input
-                        && let Some(gain) = aux.main_gain
-                    {
-                        for (frame, gain) in
-                            buffer.iter_mut().zip(&gain[offset..offset + block.len()])
-                        {
-                            *frame = frame.map(|sample| sample * gain);
-                        }
-                    }
-                }
-                match operation {
-                    graph::Operation::Source(_, node) => boundary(*node, buffer),
-                    graph::Operation::Compensation => {} // The input delay produced this buffer.
-                    graph::Operation::Effect { .. } => {
-                        if let Some(key) = key {
-                            key.render(ready, block.len(), history_offset);
-                        }
-                        for (_, key) in rack_keys.iter_mut() {
-                            key.render(ready, block.len(), history_offset);
-                        }
-                        if step.count > 0 {
-                            let steps = if step.count == 1 {
-                                std::slice::from_ref(&step)
-                            } else {
-                                &waves[position + 1 - step.count..=position]
-                            };
-                            effects(
-                                sources,
-                                start,
-                                InsertBatch {
-                                    stages: &mut self.graph.stages,
-                                    steps,
-                                    beats,
-                                    silent,
-                                },
-                            );
-                        }
-                    }
-                    graph::Operation::Fader(fader) => {
-                        if let Some(id) = fader.id {
-                            before(id, start, buffer);
-                        }
-                        fader.apply(beats, buffer, law, (self.fade, master_fade));
-                        if let Some(id) = fader.id {
-                            if let NodeId::Track(track) = id
-                                && let Some(monitors) = &mut self.graph.monitors
-                            {
-                                monitors.write(track, buffer);
-                            }
-                            after(id, start, if fader.meter_audible { buffer } else { silent });
-                        }
+                        after(id, start, if fader.meter_audible { buffer } else { silent });
                     }
                 }
             }
@@ -1095,7 +1288,7 @@ impl<'a> RackKeyBlock<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct ParameterBlock<'a> {
     lanes: &'a [automation::ParameterLane],
     beats: &'a [f64],

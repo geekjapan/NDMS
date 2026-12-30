@@ -118,7 +118,7 @@ impl LoopRegion {
             return;
         }
         // ArrangementView.cs:3681-3688.
-        let live = role_color("AccentBright", themed(AMBER));
+        let live = role("AccentBright");
         let (color, fill, edge) = match (self.enabled, ruler) {
             (true, true) => (live, 0x66, 0xA0),
             (true, false) => (live, 0x14, 0xA0),

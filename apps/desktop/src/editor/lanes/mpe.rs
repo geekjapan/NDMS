@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::edit_grid::PhraseBars;
-use crate::editor::{ClipSet, Editor, RollGeometry, clip_set::RollNote, tools::Tool};
+use crate::editor::{ClipSet, Editor, RollGeometry, clip_set::RollNote, step_ink, tools::Tool};
 use controller::gesture::Controls;
 use eframe::egui::{Event, Key, PointerButton, Response, Shape};
 use std::collections::BTreeSet;
@@ -156,14 +156,14 @@ impl<'a> Lane<'a> {
             painter.vline(
                 grid.x(beat - clips.origin),
                 self.area.y_range(),
-                Stroke::new(1., themed(GRID)),
+                Stroke::new(1., step_ink(&clips.active.target.song.bars, beat)),
             );
         }
         for (_, beat) in lines.bars {
             painter.vline(
                 grid.x(beat - clips.origin),
                 self.area.y_range(),
-                Stroke::new(1., themed(LINE)),
+                Stroke::new(1., role("BorderStrong")),
             );
         }
         let neutral = self.y(if self.dimension == ExpressionDimension::Slide {

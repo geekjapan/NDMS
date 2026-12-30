@@ -11,7 +11,7 @@ use super::{
     modulation::{Lfo, sections},
     physical::Dial,
 };
-use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, numeric};
+use crate::theme::{numeric, role};
 
 const AMOUNT: usize = 1;
 const PHASE: usize = 4;
@@ -95,7 +95,8 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             let hz = ORBIT.hz(panel);
             ui.label(format!("{hz:.2} Hz · Period {:.0} ms", 1000. / hz));
             let scope = live_scope(panel);
-            for (i, channel, color) in [(0, "L", SOLO), (1, "R", AMBER)] {
+            // AutoPanDeviceBody.cs:265-266, as a wash under the label
+            for (i, channel, color) in [(0, "L", role("VizInk")), (1, "R", role("TextSecondary"))] {
                 let peak = scope.map_or(-120., |s| s[i + 1]);
                 let gain = scope.map_or(1., |s| s[i + 3]);
                 let db = if gain < 0.001 {
@@ -113,7 +114,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 ui.add(
                     ProgressBar::new((peak + 60.) / 60.)
                         .desired_width(ui.available_width())
-                        .fill(color)
+                        .fill(color.gamma_multiply_u8(0x4C))
                         .text(label),
                 )
                 .on_hover_text(format!("Peak {peak:.1} dBFS"));
@@ -189,23 +190,35 @@ fn motion(ui: &mut Ui, panel: &mut Panel<'_>) {
         let p = ui.painter().with_clip_rect(plot.rect);
         let x = |cycles: f32| egui::lerp(rect.x_range(), cycles * 0.5);
         let y = |gain: f32| egui::lerp(rect.y_range(), 1.0 - gain.clamp(0.0, 1.0));
+        // OrbitViews.cs:119-152,177-181, AutoPanDeviceBody.cs:183-184
         for gain in [0.25, 0.5, 0.75] {
-            p.hline(rect.x_range(), y(gain), Stroke::new(1.0, GRID));
+            p.hline(rect.x_range(), y(gain), Stroke::new(1.0, role("VizGrid")));
         }
-        p.vline(x(1.0), rect.y_range(), Stroke::new(1.0, GRID));
+        p.vline(
+            x(1.0),
+            rect.y_range(),
+            Stroke::new(1.0, role("GraphBorder")),
+        );
         let floor = 1.0 - (mix * amount) as f32;
-        p.hline(rect.x_range(), y(floor), Stroke::new(1.0, LINE));
-        for (gains, color) in [(&right, AMBER), (&left, SOLO)] {
+        p.hline(
+            rect.x_range(),
+            y(floor),
+            Stroke::new(1.0, role("BorderStrong")),
+        );
+        let on = panel.card.value["bypassed"] != true;
+        for (gains, ink) in [(&right, "TextTertiary"), (&left, "VizInk")] {
             let points = gains.iter().enumerate().map(|(i, &gain)| {
                 egui::pos2(x(2.0 * i as f32 / (gains.len() - 1) as f32), y(gain))
             });
-            p.add(Shape::line(points.collect(), Stroke::new(1.5, color)));
+            let ink = role(if on { ink } else { "TextDisabled" });
+            p.add(Shape::line(points.collect(), Stroke::new(1.5, ink)));
         }
         if let (Some(at), Some(s)) = (cursor.filter(|_| panel.lfo.is_some()), scope) {
             let x = x(at);
-            p.vline(x, rect.y_range(), Stroke::new(1.0, MUTED));
-            p.circle_filled(egui::pos2(x, y(s[4])), 3.0, AMBER);
-            p.circle_filled(egui::pos2(x, y(s[3])), 3.0, SOLO);
+            let grey = role("TextTertiary");
+            p.vline(x, rect.y_range(), Stroke::new(1.0, grey));
+            p.circle_filled(egui::pos2(x, y(s[4])), 3.0, grey);
+            p.circle_filled(egui::pos2(x, y(s[3])), 3.0, role("Accent"));
         }
         if rect.width() >= 120.0 {
             p.text(
@@ -213,7 +226,7 @@ fn motion(ui: &mut Ui, panel: &mut Panel<'_>) {
                 Align2::LEFT_TOP,
                 "0 dB",
                 numeric(9.0),
-                MUTED,
+                role("TextAxis"),
             );
             for (cycle, label) in [(0.0, "0°"), (1.0, "360°"), (2.0, "720°")] {
                 let pos = egui::pos2(x(cycle), rect.bottom());
@@ -222,7 +235,7 @@ fn motion(ui: &mut Ui, panel: &mut Panel<'_>) {
                     Align2::CENTER_BOTTOM,
                     Align2::RIGHT_BOTTOM,
                 ][cycle as usize];
-                p.text(pos, align, label, numeric(9.0), MUTED);
+                p.text(pos, align, label, numeric(9.0), role("TextAxis"));
             }
         }
         let floor = if floor < 0.001 {
@@ -236,16 +249,24 @@ fn motion(ui: &mut Ui, panel: &mut Panel<'_>) {
 
     let (pan, lo, hi) = live_scope(panel).map_or((0., 0., 0.), |s| (s[5], s[16], s[17]));
     ui.horizontal(|ui| {
-        ui.colored_label(SOLO, "L");
+        ui.colored_label(role("VizInk"), "L");
         let (_, rect) = ui.allocate_space(egui::vec2((ui.available_width() - 62.).max(1.), 14.));
         if ui.is_rect_visible(rect) {
             let p = ui.painter_at(rect);
             let x = |v: f32| egui::lerp(rect.x_range(), (v.clamp(-1., 1.) + 1.) * 0.5);
-            p.hline(rect.x_range(), rect.center().y, Stroke::new(1., LINE));
-            p.hline(x(lo)..=x(hi), rect.center().y, Stroke::new(3., MUTED));
-            p.circle_filled(egui::pos2(x(pan), rect.center().y), 3., SOLO);
+            p.hline(
+                rect.x_range(),
+                rect.center().y,
+                Stroke::new(1., role("BorderDefault")),
+            );
+            p.hline(
+                x(lo)..=x(hi),
+                rect.center().y,
+                Stroke::new(3., role("TextTertiary")),
+            );
+            p.circle_filled(egui::pos2(x(pan), rect.center().y), 3., role("Accent"));
         }
-        ui.colored_label(AMBER, "R");
+        ui.colored_label(role("TextSecondary"), "R");
         ui.label(if pan.abs() < 0.02 {
             "C".into()
         } else {

@@ -490,17 +490,7 @@ impl ProjectSession {
 
     /// The saved value of the parameter that `command` sets.
     pub fn saved_parameter(&self, command: &Command) -> Option<f64> {
-        let (target, _) = self.recordable_parameter(command)?;
-        let edit = Candidate::new(
-            &self.current.document,
-            &self.current.ids,
-            self.stamp().generation,
-        );
-        let address = (target != AutomationTarget::MasterVolume)
-            .then(|| LaneAddress::read(&edit, target))
-            .transpose()
-            .ok()?;
-        saved_value(&edit, target, address.as_ref()).ok()
+        self.current.saved_parameter(command)
     }
 
     pub fn check_parameter_recording_start(
@@ -602,6 +592,17 @@ impl CommandSnapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn saved_parameter(&self, command: &Command) -> Option<f64> {
+        let (target, _) = self.recordable_parameter(command)?;
+        // Reading makes no identity, so the generation does not matter.
+        let edit = Candidate::new(&self.document, &self.ids, 0);
+        let address = (target != AutomationTarget::MasterVolume)
+            .then(|| LaneAddress::read(&edit, target))
+            .transpose()
+            .ok()?;
+        saved_value(&edit, command, target, address.as_ref()).ok()
+    }
+
     fn recordable_parameter(&self, command: &Command) -> Option<(AutomationTarget, f64)> {
         if let Some((rack, control, value)) = command.custom_rack_parameter() {
             LaneAddress::rack_custom(
@@ -669,6 +670,9 @@ impl Snapshot {
         if let AutomationTarget::HostedDevice { device, plugin, .. } = target {
             crate::hosted::automation_at(self.document.manifest(), &self.ids, device, plugin)
                 .filter(|(_, _, node)| node["bypassed"] != true)?;
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return None;
+            }
         }
         if let AutomationTarget::Device { device, param } = target {
             let location = device::Location::resolve(&self.ids, device).ok()?;
@@ -766,6 +770,7 @@ impl Snapshot {
 /// What a parameter is set to without its lane.
 fn saved_value(
     edit: &Candidate<'_>,
+    command: &Command,
     target: AutomationTarget,
     address: Option<&LaneAddress>,
 ) -> Result<f64, SessionError> {
@@ -799,6 +804,14 @@ fn saved_value(
         MasterDevice { index, param } => {
             device::parameter_before_recording(edit, device::Location::Master(index), param)?
         }
+        HostedDevice { .. } => match *command {
+            Command::RecordHostedParameter { value, .. } => value,
+            _ => {
+                return Err(SessionError::InvalidEdit(
+                    "unsupported automation recording target",
+                ));
+            }
+        },
         _ => {
             return Err(SessionError::InvalidEdit(
                 "unsupported automation recording target",
@@ -837,7 +850,7 @@ fn record(
             }
         }
     } else {
-        saved_value(edit, target, address.as_ref())?
+        saved_value(edit, command, target, address.as_ref())?
     };
     let simplified = if let Some(address) = address {
         let owner = automation_owner(&edit.manifest, address.track);

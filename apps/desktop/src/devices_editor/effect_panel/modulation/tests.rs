@@ -196,7 +196,8 @@ fn narrow_two_cycle_graphs_publish_live_markers_from_the_dsp() {
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    Shape::Rect(r) if r.fill == WELL => Some(r.rect),
+                    // NotaGraph.cs:36
+                    Shape::Rect(r) if r.fill == role("BgSunken") => Some(r.rect),
                     _ => None,
                 })
                 .nth(usize::from(kind != 25))
@@ -220,7 +221,13 @@ fn narrow_two_cycle_graphs_publish_live_markers_from_the_dsp() {
         let observed = render(Some((96_000.0, &observer)), false);
         let rect = timeline_rect(&observed);
         let area = rect.shrink2(egui::vec2(4.0, 8.0));
-        for (voice, ink) in VOICE_INK.iter().enumerate().take(voices) {
+        // FlangerViews.cs:264-265, PhaserViews.cs:270-271, ChorusViews.cs:47,180
+        let inks = match kind {
+            23 => ["VizInk", "TextTertiary", "TextTertiary"],
+            24 => ["Accent", "TextTertiary", "TextTertiary"],
+            _ => ["Accent", "TextSecondary", "TextTertiary"],
+        };
+        for (voice, ink) in inks.map(role).iter().enumerate().take(voices) {
             let reading = f64::from(samples[3 + voice]);
             let normalized = match kind {
                 23 => reading / 5.009_577_9,

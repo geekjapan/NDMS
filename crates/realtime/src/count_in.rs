@@ -292,6 +292,11 @@ impl Control {
 }
 
 impl Audio {
+    /// Whether sync keeps the running state.
+    pub(crate) fn is_synced(&self, version: u64) -> bool {
+        self.version == version
+    }
+
     pub(crate) fn sync(&mut self, version: u64, enabled: bool) {
         if self.version != version || !enabled {
             self.cancel();

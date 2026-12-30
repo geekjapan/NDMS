@@ -3,7 +3,6 @@
 mod input;
 
 pub(super) use input::Input;
-pub(crate) use input::PHONE_NOTES;
 
 use ndms_engine::{MixTarget, NodeId};
 use ndms_realtime::Control;
@@ -11,6 +10,7 @@ use ndms_remote::{Fader, HostCapabilities, RemoteEvent};
 use ndms_session::{ProjectSession, TrackId};
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::held_keys::Live;
 use super::{Playback, array, stamp};
 
 impl Playback {
@@ -120,19 +120,25 @@ impl Playback {
         event: &RemoteEvent,
         recording: &mut crate::record::RecordingState,
     ) {
-        let control = self.output.as_mut().map(|output| output.control());
+        let host_time = event.host_time.unwrap_or_else(super::typing::host_time);
+        let mut live = self.output.as_mut().map(|output| Live {
+            control: output.control(),
+            keys: &mut self.held_keys,
+        });
+        if let Some(live) = &mut live {
+            live.follow(session);
+        }
         let result = input::route(
             &mut self.remote_input,
-            control,
-            |wire| {
-                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            live,
+            |input, wire| {
                 if recording.capturing() {
-                    let time = event.host_time.unwrap_or_else(ndms_io::midi_host_time);
-                    recording.record_virtual_midi(time, wire);
+                    recording.record_virtual_midi(host_time, input, wire);
                 }
             },
             session,
             event,
+            host_time,
         );
         if let Err(error) = result {
             self.error = Some(format!("Remote MIDI input was dropped. {error}"));
@@ -186,6 +192,7 @@ pub(crate) fn preview_mix(
 
 #[cfg(test)]
 mod tests {
+    use super::super::held_keys::HeldKeys;
     use super::*;
     use ndms_engine::{LIVE_MIDI_CAPACITY, Renderer};
     use ndms_project::ProjectDocument;
@@ -194,12 +201,12 @@ mod tests {
     use serde_json::json;
 
     fn enqueue(
-        input: &mut Input,
+        (input, held): &mut (Input, HeldKeys),
         control: &mut Control,
         session: &ProjectSession,
         event: &RemoteEvent,
     ) -> Result<(), LiveMidiSubmitError> {
-        input::route(input, Some(control), |_| {}, session, event)
+        input::route(input, Some(held.on(control)), |_, _| {}, session, event, 0)
     }
 
     fn setup() -> (ProjectSession, Control, AudioEndpoint) {
@@ -228,7 +235,7 @@ mod tests {
     #[test]
     fn remote_fader_touches_change_live_audio_without_editing_the_song() {
         let (session, mut control, mut audio) = setup();
-        let mut input = Input::default();
+        let mut input = <(Input, HeldKeys)>::default();
         let track = session.track_id(0).unwrap();
         enqueue(
             &mut input,
@@ -279,7 +286,7 @@ mod tests {
     #[test]
     fn remote_pad_retrigger_and_final_release_can_share_audio_blocks() {
         let (session, mut control, mut audio) = setup();
-        let mut input = Input::default();
+        let mut input = <(Input, HeldKeys)>::default();
         let track = session.track_id(0).unwrap();
         let on = HostAction::NoteOn {
             track,
@@ -317,7 +324,7 @@ mod tests {
     #[test]
     fn same_pitch_release_expression_and_sustain_follow_client_ownership() {
         let (session, mut control, mut audio) = setup();
-        let mut input = Input::default();
+        let mut input = <(Input, HeldKeys)>::default();
         let track = session.track_id(0).unwrap();
         let mut send = |control: &mut Control, connection, action| {
             enqueue(
@@ -397,7 +404,7 @@ mod tests {
         );
         control.queue_scene(initial, 0).unwrap();
         control.play();
-        let mut input = Input::default();
+        let mut input = <(Input, HeldKeys)>::default();
         let event = |action| RemoteEvent {
             host_time: None,
             connection: 1,
@@ -462,7 +469,7 @@ mod tests {
     #[test]
     fn stale_or_saturated_input_does_not_strand_a_voice() {
         let (session, mut control, mut audio) = setup();
-        let mut input = Input::default();
+        let mut input = <(Input, HeldKeys)>::default();
         let track = session.track_id(0).unwrap();
         let mut event = RemoteEvent {
             host_time: None,

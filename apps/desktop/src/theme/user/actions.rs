@@ -7,14 +7,11 @@ use std::{io, path::Path, process::Command};
 use serde_json::Value;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
-use super::{BUILT_IN_IDS, MAX_ENTRIES, directory, parse};
+use super::{BUILT_IN_IDS, directory, parse};
 
 pub(crate) fn duplicate(path: &Path, mut data: Value, copy_name: &str) -> io::Result<String> {
     let save = writable(path)?;
     let (entries, open) = directory(path)?;
-    if entries.len() == MAX_ENTRIES {
-        return Err(io::Error::other("Themes folder exceeds 128 entries"));
-    }
 
     let mut units = 0;
     let name: String = copy_name
@@ -48,7 +45,7 @@ pub(crate) fn duplicate(path: &Path, mut data: Value, copy_name: &str) -> io::Re
         .filter_map(|name| parse(open(name).ok()?).ok())
         .collect();
     data["name"] = Value::from(name.trim_end());
-    for index in 1..=2 * MAX_ENTRIES + 1 {
+    for index in 1_usize.. {
         let id = if index == 1 {
             slug.to_owned()
         } else {

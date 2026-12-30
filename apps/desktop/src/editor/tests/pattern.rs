@@ -742,11 +742,15 @@ fn pattern_off_grid_only_shows_a_mark_until_a_hit_is_painted() {
     let original = editor.notes()[0].clone();
     let cell = editor.text("01", Some("C4"));
     let output = editor.draw(Vec::new(), Modifiers::NONE).0;
+    // PatternView.cs:178, PatternLane.cs:173,178
+    let solid = track_color(Song::read(&editor.session, &editor.assets).tracks[0].color);
     assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
-        if c.fill == AMBER && (c.center.x - cell.x).abs() < 10. && c.center.y > cell.y && c.center.y < cell.y + 18.)));
+        if c.fill == solid && (c.center.x - cell.x).abs() < 10. && c.center.y > cell.y && c.center.y < cell.y + 18.)));
     let filled = |output: &egui::FullOutput| {
-        output.shapes.iter().any(|s| matches!(&s.shape,
-        Shape::Rect(r) if r.fill == crate::theme::MUTED.gamma_multiply(0.28) && r.rect.contains(cell)))
+        output.shapes.iter().any(|s| {
+            matches!(&s.shape,
+        Shape::Rect(r) if r.fill == solid.gamma_multiply(0.28) && r.rect.contains(cell))
+        })
     };
     assert!(!filled(&output));
     let commands = editor.click(cell, Modifiers::NONE);
@@ -932,7 +936,7 @@ fn pattern_resizes_in_whole_meter_bars_without_retiming_a_split_step() {
     let fragment = editor.text("01", Some("E4"));
     let output = editor.draw(Vec::new(), Modifiers::NONE).0;
     assert!(output.shapes.iter().any(|shape| {
-        matches!(&shape.shape, Shape::Rect(rect) if rect.stroke.color == AMBER
+        matches!(&shape.shape, Shape::Rect(rect) if rect.stroke.color == role("Accent")
             && rect.stroke.width == 1.5 && rect.rect.contains(fragment))
     }));
 
@@ -965,7 +969,8 @@ fn pattern_ruler_follows_the_visible_page_and_source_playhead_without_editing_no
     assert!(edits.is_empty());
     let head = |output: &egui::FullOutput| {
         output.shapes.iter().find_map(|shape| match &shape.shape {
-            Shape::Path(path) if path.fill == AMBER && path.points.len() == 3 => {
+            // PatternView.Header.cs:311
+            Shape::Path(path) if path.fill == role("Accent") && path.points.len() == 3 => {
                 Some(path.points[2])
             }
             _ => None,
@@ -974,9 +979,10 @@ fn pattern_ruler_follows_the_visible_page_and_source_playhead_without_editing_no
     let position = head(&output).expect("the beat ruler points at the sounding step");
     assert!((position.x - second.x).abs() < 2.);
     assert!(position.y < second.y && position.y > label.y);
+    // PatternLane.cs:187
     let line = |output: &egui::FullOutput| {
         output.shapes.iter().any(|s| matches!(&s.shape,
-        Shape::LineSegment {points: [a,b], stroke} if stroke.color == AMBER
+        Shape::LineSegment {points: [a,b], stroke} if stroke.color == role("Accent")
             && (a.x - position.x).abs() < 1. && a.x == b.x && a.y < second.y && b.y > second.y
     ))
     };
@@ -1007,7 +1013,7 @@ fn pattern_highlights_the_source_step_at_the_repeated_clip_cursor() {
     let cell = editor.text("07", Some("C4"));
     let indicated = |output: egui::FullOutput| {
         output.shapes.into_iter().any(|shape| {
-            matches!(shape.shape, Shape::Rect(rect) if rect.stroke.color == AMBER
+            matches!(shape.shape, Shape::Rect(rect) if rect.stroke.color == role("Accent")
                 && rect.stroke.width == 1.5 && rect.rect.contains(cell))
         })
     };
@@ -1343,7 +1349,7 @@ fn pattern_can_jump_to_a_bar_and_edit_it_while_playback_moves_elsewhere() {
     let step = editor.text("02", Some("C4"));
     let indicated = |output: egui::FullOutput| {
         output.shapes.into_iter().any(|shape| {
-            matches!(shape.shape, Shape::Rect(rect) if rect.stroke.color == AMBER
+            matches!(shape.shape, Shape::Rect(rect) if rect.stroke.color == role("Accent")
                 && rect.stroke.width == 1.5 && rect.rect.contains(step))
         })
     };

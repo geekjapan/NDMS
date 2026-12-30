@@ -270,7 +270,10 @@ impl Editor {
             ui.small("Also enabled in MCP");
         }
         if status.dropped > 0 {
-            ui.colored_label(WARNING, format!("Dropped events · {}", status.dropped));
+            ui.colored_label(
+                theme::role("Warning"),
+                format!("Dropped events · {}", status.dropped),
+            );
         }
     }
 }

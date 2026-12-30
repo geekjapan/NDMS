@@ -103,13 +103,14 @@ fn assert_outline(output: &egui::FullOutput, name: &str, bounds: egui::accesskit
         ((bounds.x0 + bounds.x1) / 2.0) as f32,
         ((bounds.y0 + bounds.y1) / 2.0) as f32,
     );
+    // NotaTheme.axaml:1205.
     assert!(
         output.shapes.iter().any(|item| {
             matches!(&item.shape, Shape::Rect(rect)
                 if item.clip_rect.contains(center)
                 && rect.rect.center().distance(center) <= 1.0
                 && rect.stroke.width >= 2.0
-                && rect.stroke.color == INK)
+                && rect.stroke.color == role("Accent"))
         }),
         "no visible focus outline for {name} at {center:?}"
     );

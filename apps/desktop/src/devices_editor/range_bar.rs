@@ -135,13 +135,18 @@ pub(super) fn swept(
     now: impl FnOnce([f32; 2]) -> f32,
 ) -> (egui::Response, Option<[f32; 2]>) {
     let original = bounds.map(|value| scale.fraction(value));
+    // RackBars.cs:296-300
     let bar = bar(
         ui,
         stamp,
         name,
         Bar::Range(original),
         0.001,
-        theme::SOLO,
+        [
+            theme::role("Teal").gamma_multiply_u8(0x55),
+            theme::role("TealBright"),
+            theme::role("TextPrimary"),
+        ],
         scale,
     );
     // A handle that stays put keeps its stored value, even one outside the bar.
@@ -178,6 +183,7 @@ struct Drag {
     edge: usize,
     values: [f32; 2],
     moved: bool,
+    canceled: bool,
 }
 
 pub(super) struct BarResponse {
@@ -205,7 +211,7 @@ pub(super) fn bar(
     name: &str,
     bar: Bar,
     step: f32,
-    ink: Color32,
+    [wash, ink, text]: [Color32; 3],
     scale: Scale,
 ) -> BarResponse {
     let (rect, response) = ui.allocate_exact_size(
@@ -226,8 +232,21 @@ pub(super) fn bar(
         drag
     });
     let canceled = ui.input(|i| !i.focused || i.key_pressed(Key::Escape));
-    let mut drag =
-        previous.filter(|d| !canceled && d.stamp == stamp && frame.saturating_sub(d.frame) <= 1);
+    let mut drag = previous.filter(|d| d.stamp == stamp && frame.saturating_sub(d.frame) <= 1);
+    if canceled {
+        if let Some(active) = &mut drag {
+            active.canceled = true;
+        } else if response.is_pointer_button_down_on() {
+            drag = Some(Drag {
+                stamp,
+                frame,
+                edge: 0,
+                values: original,
+                moved: false,
+                canceled: true,
+            });
+        }
+    }
     let choose = |raw: f32| {
         if point {
             0
@@ -238,6 +257,7 @@ pub(super) fn bar(
         }
     };
     if !canceled
+        && drag.is_none()
         && response.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
     {
@@ -247,6 +267,7 @@ pub(super) fn bar(
             edge: choose(at(axis, origin.x)),
             values: original,
             moved: false,
+            canceled: false,
         });
     }
     let update = |values: &mut [f32; 2], edge, raw: f32| {
@@ -265,20 +286,27 @@ pub(super) fn bar(
     let mut values = original;
     let mut committed = None;
     let mut released = None;
-    if let Some(mut drag) = drag
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        update(&mut drag.values, drag.edge, at(axis, pos.x));
-        values = drag.values;
-        if response.dragged_by(egui::PointerButton::Primary) {
-            drag.frame = frame;
-            // A long press on the saved value has not moved it.
-            drag.moved |= values != original;
-            released = drag.moved.then_some(false);
-            ui.data_mut(|data| data.insert_temp(key, drag));
-        } else if response.drag_stopped_by(egui::PointerButton::Primary) {
-            released = drag.moved.then_some(true);
-            committed = (values != original).then_some(values);
+    if let Some(mut drag) = drag {
+        if drag.canceled {
+            if response.is_pointer_button_down_on()
+                || response.dragged_by(egui::PointerButton::Primary)
+            {
+                drag.frame = frame;
+                ui.data_mut(|data| data.insert_temp(key, drag));
+            }
+        } else if let Some(pos) = response.interact_pointer_pos() {
+            update(&mut drag.values, drag.edge, at(axis, pos.x));
+            values = drag.values;
+            if response.dragged_by(egui::PointerButton::Primary) {
+                drag.frame = frame;
+                // A long press on the saved value has not moved it.
+                drag.moved |= values != original;
+                released = drag.moved.then_some(false);
+                ui.data_mut(|data| data.insert_temp(key, drag));
+            } else if response.drag_stopped_by(egui::PointerButton::Primary) {
+                released = drag.moved.then_some(true);
+                committed = (values != original).then_some(values);
+            }
         }
     } else if !canceled
         && response.clicked_by(egui::PointerButton::Primary)
@@ -301,11 +329,16 @@ pub(super) fn bar(
             committed = (values != original).then_some(values);
         }
     }
-    let ink = theme::color(ink);
+    // RackBars.cs:132
+    let ink = if point && released == Some(false) {
+        theme::role("Accent")
+    } else {
+        ink
+    };
     let [a, b] = values.map(|v| x(axis, v));
     let line = Rect::from_x_y_ranges(a.min(b)..=a.max(b), rect.top() + 2.0..=rect.bottom() - 2.0);
     ui.painter().rect_filled(rect, 3, theme::color(theme::WELL));
-    ui.painter().rect_filled(line, 2, ink.gamma_multiply(0.4));
+    ui.painter().rect_filled(line, 2, wash);
     for edge in [a, b].into_iter().take(if point { 1 } else { 2 }) {
         ui.painter()
             .vline(edge, line.y_range(), Stroke::new(3.0, ink));
@@ -325,7 +358,7 @@ pub(super) fn bar(
             egui::Align2::RIGHT_CENTER,
             &value,
             egui::FontId::monospace(10.0),
-            theme::color(theme::INK),
+            text,
         );
     }
     let summary = format!("{name}: {value}");
