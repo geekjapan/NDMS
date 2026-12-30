@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use ndms_midi::{MidiEvent, MidiEventKind};
-use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain, MidiEffectKind, MidiTail};
+use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiCall, MidiChain, MidiEffectKind, MidiTail};
 use ndms_transport::TempoMap;
 use serde_json::json;
 
@@ -329,6 +329,20 @@ impl MidiRack {
         self.held.fill(Held::default());
         for branch in &mut self.branches {
             branch.reset();
+        }
+    }
+
+    /// The host's call around the next frames, for every effect in the rack.
+    pub fn set_call(&mut self, call: Option<MidiCall>) {
+        for branch in &mut self.branches {
+            branch.effects.set_call(call);
+        }
+    }
+
+    /// The part of the call between two splits of one effect's own automation.
+    pub fn set_child_call(&mut self, chain: usize, slot: usize, call: MidiCall) {
+        if let Some(branch) = self.branches.get_mut(chain) {
+            branch.effects.set_device_call(slot, call);
         }
     }
 

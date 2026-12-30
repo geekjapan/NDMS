@@ -882,7 +882,7 @@ pub(crate) fn self_test() -> Result<bool, NotaResult> {
                 .is_some_and(|asset| asset.frame_count() == 4_410)
     });
     let mut output = [[0.0; 2]; 2_048];
-    engine.render_arrangement(&mut output, None, false)?;
+    engine.render_arrangement(&mut output, None, false, None)?;
     let power = output.iter().map(|frame| frame[0] * frame[0]).sum::<f32>() / output.len() as f32;
     Ok(materialized && power.sqrt() > 0.01)
 }
@@ -913,7 +913,7 @@ mod tests {
         assert_eq!(provisional_length(&engine, track, 0), Some(4.0));
         assert!(session::slot(&engine, track, 0).is_none());
         engine
-            .render_arrangement(&mut [[0.0; 2]; 128], None, false)
+            .render_arrangement(&mut [[0.0; 2]; 128], None, false, None)
             .unwrap();
         stop(&mut engine, None, true).unwrap();
         let clip = session::slot(&engine, track, 0).unwrap();
@@ -976,11 +976,15 @@ mod tests {
             .queue_slot_immediate(index, 1)
             .unwrap();
         let mut block = [[0.0; 2]; 128];
-        engine.render_arrangement(&mut block, None, false).unwrap();
+        engine
+            .render_arrangement(&mut block, None, false, None)
+            .unwrap();
         let mut render_through = |engine: &mut Engine, boundary| {
             let blocks = (boundary - engine.frame()) / block.len() as u64 + 1;
             for _ in 0..blocks {
-                engine.render_arrangement(&mut block, None, false).unwrap();
+                engine
+                    .render_arrangement(&mut block, None, false, None)
+                    .unwrap();
             }
             assert!(engine.frame() > boundary);
         };
@@ -1038,7 +1042,9 @@ mod tests {
             assert!(start(&mut engine, track, 0).unwrap());
         }
         let mut block = [[0.0; 2]; 128];
-        engine.render_arrangement(&mut block, None, false).unwrap();
+        engine
+            .render_arrangement(&mut block, None, false, None)
+            .unwrap();
         queue_input(&mut engine, &[0.75; 256], 2).unwrap();
         drain_queued(&mut engine).unwrap();
         let old = engine.recording.take.take().unwrap();
@@ -1049,7 +1055,9 @@ mod tests {
         input.extend([0.25, -0.5].repeat(512));
         queue_input(&mut engine, &input, 2).unwrap();
         for _ in 0..(skip + 512).div_ceil(block.len()) {
-            engine.render_arrangement(&mut block, None, false).unwrap();
+            engine
+                .render_arrangement(&mut block, None, false, None)
+                .unwrap();
         }
         stop(&mut engine, None, false).unwrap();
         let verify = |engine: &Engine| {
@@ -1099,7 +1107,7 @@ mod tests {
             .unwrap();
         let block = |engine: &mut Engine| {
             engine
-                .render_arrangement(&mut [[0.0; 2]; 128], None, false)
+                .render_arrangement(&mut [[0.0; 2]; 128], None, false, None)
                 .unwrap();
         };
         let capture = |engine: &mut Engine, tracks: &[i32], pitch: u8, value: u8| {
@@ -1189,7 +1197,7 @@ mod tests {
         let roll = |engine: &mut Engine, beat: f64| {
             while (engine.frame() as f64) < beat * 24_000.0 {
                 engine
-                    .render_arrangement(&mut [[0.0; 2]; BLOCK], None, false)
+                    .render_arrangement(&mut [[0.0; 2]; BLOCK], None, false, None)
                     .unwrap();
             }
         };

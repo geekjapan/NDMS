@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 use super::{
     Biquad, Delay, Param, PeakWindow, Ramp, follow, initial, param, parameter_index, retain,
 };
+use crate::fast_math::tanh;
 use crate::idle::{DeviceCall, QuietFrames};
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
 
@@ -264,7 +265,7 @@ impl Processor for Ceiling {
                 };
                 let mut output = dry[c] * gain.min(safe);
                 if soft {
-                    let clipped = ceiling * tanh_precise(output / ceiling.max(1e-6));
+                    let clipped = ceiling * tanh(output / ceiling.max(1e-6));
                     output += 0.6 * (clipped - output);
                 }
                 output
@@ -480,13 +481,4 @@ impl Processor for Ceiling {
             delay
         }
     }
-}
-
-fn tanh_precise(x: f32) -> f32 {
-    if x.abs() >= 4.2 {
-        return x.signum();
-    }
-    let x2 = x * x;
-    x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)))
-        / (135135.0 + x2 * (62370.0 + x2 * (3150.0 + 28.0 * x2)))
 }

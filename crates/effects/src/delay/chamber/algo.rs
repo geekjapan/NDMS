@@ -4,7 +4,7 @@
 
 use super::super::{Ring, exp_map, sin_phase};
 use super::{cubic, flush, ir::Rng, one_pole};
-use crate::Frame;
+use crate::{Frame, Fused};
 
 const LINES: usize = 8;
 const ALLPASS_MS: [f32; LINES] = [3.1, 4.7, 6.3, 7.9, 3.9, 5.5, 7.1, 8.7];
@@ -101,7 +101,7 @@ impl Control {
             self.decay.max(0.1),
             (self.decay * self.high_decay).max(0.05),
         ]
-        .map(|rt| rt * (1.0 + 0.028 * rt.min(20.0)))
+        .map(|rt| rt * 0.028_f32.fma(rt.min(20.0), 1.0))
     }
 
     pub(super) fn preview_seconds(&self) -> f64 {
@@ -147,9 +147,9 @@ impl Pitch {
         let other = (self.phase + 0.5).fract();
         let weight = sin_phase(self.phase * 0.5).powi(2);
         let length = (self.window - 4) as f32;
-        let a = self.line.linear(self.phase.mul_add(length, 1.0));
-        let b = self.line.linear(other.mul_add(length, 1.0));
-        a.mul_add(weight, b * (1.0 - weight))
+        let a = self.line.linear(self.phase.fma(length, 1.0));
+        let b = self.line.linear(other.fma(length, 1.0));
+        a.fma(weight, b * (1.0 - weight))
     }
 }
 
@@ -206,7 +206,7 @@ impl Algo {
                 std::array::from_fn(|i| Diffuser {
                     ring: Ring::power_of_two((0.085 * rate) as usize + 8),
                     delay: 0.0,
-                    fraction: (i as f32 + 0.15 + 0.7 * rng.unit()) / LINES as f32,
+                    fraction: 0.7_f32.fma(rng.unit(), i as f32 + 0.15) / LINES as f32,
                     sign: if rng.unit() < 0.5 { -1.0 } else { 1.0 },
                 })
             }),
@@ -250,7 +250,7 @@ impl Algo {
     /// Keep the LFO on the unit circle.
     pub fn end_chunk(&mut self) {
         let magnitude = self.phase[0]
-            .mul_add(self.phase[0], self.phase[1] * self.phase[1])
+            .fma(self.phase[0], self.phase[1] * self.phase[1])
             .sqrt();
         if magnitude > 1.0e-6 {
             self.phase = self.phase.map(|value| value / magnitude);
@@ -287,8 +287,8 @@ impl Algo {
         let gains = *self.gains.get_or_insert_with(|| {
             let decay = c.decay_bands();
             std::array::from_fn(|i| {
-                let loop_seconds =
-                    (f64::from(voices[i].delay) + f64::from(ALLPASS_MS[i]) * 0.001 * rate) / rate;
+                let allpass = f64::from(ALLPASS_MS[i]) * 0.001;
+                let loop_seconds = allpass.fma(rate, f64::from(voices[i].delay)) / rate;
                 decay.map(|rt| {
                     if c.freeze {
                         1.0
@@ -300,7 +300,7 @@ impl Algo {
         });
         let low_c = one_pole(250.0, rate);
         let mid_c = one_pole(f64::from(c.damping.max(600.0)), rate);
-        let ap_gain = mode.allpass * 0.65_f32.mul_add(c.diffuse, 0.35);
+        let ap_gain = mode.allpass * 0.65_f32.fma(c.diffuse, 0.35);
         let mix = c.diffuse * if c.mode == 2 { 0.6 } else { 1.0 };
         let glide = (1.0 - (-1.0 / (0.12 * rate)).exp()) as f32;
         let depth = c.depth * (0.0011 * rate) as f32 * if c.vintage { 2.0 } else { 1.0 };
@@ -328,8 +328,8 @@ impl Algo {
             let mut input = *frame;
             if c.vintage {
                 for (value, filter) in input.iter_mut().zip(&mut self.vintage) {
-                    filter[0] = vintage_c.mul_add(*value - filter[0], filter[0]);
-                    filter[1] = vintage_c.mul_add(filter[0] - filter[1], filter[1]);
+                    filter[0] = vintage_c.fma(*value - filter[0], filter[0]);
+                    filter[1] = vintage_c.fma(filter[0] - filter[1], filter[1]);
                     *value = filter[1];
                 }
             }
@@ -339,7 +339,7 @@ impl Algo {
             for (stage_idx, stage) in self.diffusion.iter_mut().enumerate() {
                 for (line, tap) in stage.iter_mut().zip(&mut taps) {
                     let target = stage_lengths[stage_idx] * line.fraction;
-                    line.delay = glide.mul_add(target - line.delay, line.delay);
+                    line.delay = glide.fma(target - line.delay, line.delay);
                     line.ring.push(*tap);
                     *tap = line.ring.linear(line.delay);
                 }
@@ -355,15 +355,15 @@ impl Algo {
                 }
             }
             let [cos, sin] = self.phase;
-            let cos_next = cos.mul_add(rot_cos, -sin * rot_sin);
-            let sin_next = sin.mul_add(rot_cos, cos * rot_sin);
+            let cos_next = cos.fma(rot_cos, -sin * rot_sin);
+            let sin_next = sin.fma(rot_cos, cos * rot_sin);
             self.phase = [cos_next, sin_next];
             let mut filtered = [0.0; LINES];
             let mut sum = 0.0;
             for (i, voice) in self.voices.iter_mut().enumerate() {
-                voice.delay = glide.mul_add(target[i] - voice.delay, voice.delay);
-                let modulation = sin_next.mul_add(voice.lfo[0], cos_next * voice.lfo[1]);
-                let delay = depth.mul_add(modulation, voice.delay).max(2.0) - 1.0;
+                voice.delay = glide.fma(target[i] - voice.delay, voice.delay);
+                let modulation = sin_next.fma(voice.lfo[0], cos_next * voice.lfo[1]);
+                let delay = depth.fma(modulation, voice.delay).max(2.0) - 1.0;
                 let tap = if c.cubic {
                     let k = delay as isize;
                     cubic(
@@ -377,25 +377,25 @@ impl Algo {
                     voice.line.linear(delay)
                 };
                 let old = voice.allpass.tap(allpass[i] as isize - 1);
-                let new = ap_gain.mul_add(old, tap);
+                let new = ap_gain.fma(old, tap);
                 voice.allpass.push(flush(new));
-                let tap = (-ap_gain).mul_add(new, old);
-                voice.low = low_c.mul_add(tap - voice.low, voice.low);
-                voice.mid = mid_c.mul_add(tap - voice.mid, voice.mid);
+                let tap = (-ap_gain).fma(new, old);
+                voice.low = low_c.fma(tap - voice.low, voice.low);
+                voice.mid = mid_c.fma(tap - voice.mid, voice.mid);
                 let [low, mid, high] = gains[i];
-                let out = high.mul_add(
+                let out = high.fma(
                     tap - voice.mid,
-                    mid.mul_add(voice.mid - voice.low, low * voice.low),
+                    low.fma(voice.low, mid * (voice.mid - voice.low)),
                 );
                 filtered[i] = out;
                 sum += out;
             }
             let householder = sum * (2.0 / LINES as f32);
             for (i, voice) in self.voices.iter_mut().enumerate() {
-                let mixed = (taps[i] - direct[i]).mul_add(mix, direct[i]);
-                let mut value = mixed.mul_add(0.42, filtered[i] - householder) + voice.feedback;
+                let mixed = (taps[i] - direct[i]).fma(mix, direct[i]);
+                let mut value = mixed.fma(0.42, filtered[i] - householder) + voice.feedback;
                 if c.vintage {
-                    value = value.mul_add(8192.0, 0.5).floor() / 8192.0;
+                    value = value.fma(8192.0, 0.5).floor() / 8192.0;
                 }
                 if value.abs() > 2.0 {
                     value = (2.0 + (value.abs() - 2.0).tanh()).copysign(value);
@@ -404,8 +404,8 @@ impl Algo {
             }
             let mut output = [0.0; 2];
             for (i, sample) in filtered.into_iter().enumerate() {
-                output[0] = sample.mul_add(LEFT[i], output[0]);
-                output[1] = sample.mul_add(RIGHT[i], output[1]);
+                output[0] = sample.fma(LEFT[i], output[0]);
+                output[1] = sample.fma(RIGHT[i], output[1]);
             }
             output = output.map(|sample| sample * out_gain);
             let mut shifted = [0.0; 2];
@@ -413,18 +413,17 @@ impl Algo {
                 for channel in 0..2 {
                     let sample = self.pitch[channel].tick(output[channel], c.ratio);
                     self.pitch_lp[channel] =
-                        pitch_lp.mul_add(sample - self.pitch_lp[channel], self.pitch_lp[channel]);
-                    self.pitch_hp[channel] = pitch_hp.mul_add(
+                        pitch_lp.fma(sample - self.pitch_lp[channel], self.pitch_lp[channel]);
+                    self.pitch_hp[channel] = pitch_hp.fma(
                         self.pitch_lp[channel] - self.pitch_hp[channel],
                         self.pitch_hp[channel],
                     );
                     shifted[channel] = self.pitch_lp[channel] - self.pitch_hp[channel];
-                    let gain = if feedback {
-                        c.shimmer * 0.35
+                    output[channel] = if feedback {
+                        (shifted[channel] * c.shimmer).fma(0.35, output[channel])
                     } else {
-                        c.shimmer
+                        shifted[channel].fma(c.shimmer, output[channel])
                     };
-                    output[channel] = shifted[channel].mul_add(gain, output[channel]);
                 }
             }
             let gain = if shimmer && feedback {
@@ -436,9 +435,8 @@ impl Algo {
                 voice.feedback = shifted[i & 1] * gain * INPUT[i];
             }
             for channel in 0..2 {
-                output[channel] = early[channel].mul_add(early_gain, output[channel]);
-                self.hf[channel] =
-                    hf_c.mul_add(output[channel] - self.hf[channel], self.hf[channel]);
+                output[channel] = early[channel].fma(early_gain, output[channel]);
+                self.hf[channel] = hf_c.fma(output[channel] - self.hf[channel], self.hf[channel]);
             }
             *frame = self.hf;
         }

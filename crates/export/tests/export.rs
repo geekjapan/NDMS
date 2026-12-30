@@ -180,7 +180,7 @@ fn chamber_switches_at_the_same_sample_in_serial_and_parallel_exports() {
 }
 
 #[test]
-fn adjacent_ranges_rejoin_full_stateful_render_across_block_sizes() {
+fn adjacent_ranges_each_start_from_a_seek_across_block_sizes() {
     let root = TempDir::new().unwrap();
     let doc = tones(root.path(), 1, FRAMES);
     let mut manifest = doc.manifest().clone();
@@ -209,17 +209,13 @@ fn adjacent_ranges_rejoin_full_stateful_render_across_block_sizes() {
         Audio::read(&output).unwrap().frames
     };
     let full = write("full.wav", 0..FRAMES as u64, 127);
-    let mut joined = write("lead.wav", 0..2501, 64);
-    assert_eq!(joined.len(), 2501);
-    joined.extend(write("rest.wav", 2501..FRAMES as u64, 317));
-    assert_eq!(joined.len(), full.len());
-    assert_eq!(
-        joined
-            .iter()
-            .zip(&full)
-            .position(|(left, right)| left != right),
-        None
-    );
+    assert_eq!(write("lead.wav", 0..2501, 64), full[..2501]);
+    // AudioExporter.cs 173-175 seeks, so the compressor starts at rest.
+    let mut fresh = Renderer::prepare(&wet, RATE).unwrap();
+    fresh.seek(2501);
+    let fresh = fresh.render(FRAMES - 2501, 127).unwrap().frames;
+    assert_eq!(write("rest.wav", 2501..FRAMES as u64, 317), fresh);
+    assert_ne!(fresh, full[2501..]);
     assert_ne!(full, plain.frames);
 }
 
@@ -276,10 +272,11 @@ fn exports_and_freezes_default_to_the_native_call_length() {
         assert_eq!(first, Some(743), "block {block}");
     }
 
-    // A range starts its own calls after the rendered lead, and its last call is short.
-    for (range, block) in [(700..701, 700), (700..900, 700), (8000..20_000, 8000)] {
+    // A range starts its own calls after a seek (AudioExporter.cs 173-175), and its last call
+    // is short.
+    for range in [700..701, 700..900, 8000..20_000] {
         let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
-        renderer.render(range.start, block).unwrap();
+        renderer.seek(range.start as u64);
         let expected = renderer.render(range.len(), 8192).unwrap().frames;
         let range = range.start as u64..range.end as u64;
         assert_eq!(
@@ -358,12 +355,19 @@ fn modulated_flux_arp_matches_playback_in_export_freeze_and_bounce() {
     }]);
     let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
     let range = 4079..15791;
-    let mut playback = Renderer::prepare(&doc, RATE).unwrap();
-    let mut main = vec![[0.0; 2]; range.end];
-    let mut tap = main.clone();
-    for (out, pre_fader) in main.chunks_mut(193).zip(tap.chunks_mut(193)) {
-        playback.process_track_tap(out, 0, pre_fader).unwrap();
-    }
+    let play = |start: usize| {
+        let mut playback = Renderer::prepare(&doc, RATE).unwrap();
+        playback.seek(start as u64);
+        let mut main = vec![[0.0; 2]; range.end - start];
+        let mut tap = main.clone();
+        for (out, pre_fader) in main.chunks_mut(193).zip(tap.chunks_mut(193)) {
+            playback.process_track_tap(out, 0, pre_fader).unwrap();
+        }
+        (main, tap)
+    };
+    let (main, tap) = play(0);
+    // A range export and a bounce seek to their start (AudioExporter.cs 173-175).
+    let (range_main, range_tap) = play(range.start);
     let mut manifest = doc.manifest().clone();
     manifest["tracks"][0]["midiClips"][0]["notes"] = json!([]);
     let no_notes = doc.with_manifest(manifest).unwrap();
@@ -408,7 +412,7 @@ fn modulated_flux_arp_matches_playback_in_export_freeze_and_bounce() {
         .unwrap();
         assert_pcm(
             &Audio::read(&out).unwrap().frames,
-            &main[range.clone()],
+            &range_main,
             ExportFormat::WavF32,
             "mix",
         );
@@ -422,7 +426,7 @@ fn modulated_flux_arp_matches_playback_in_export_freeze_and_bounce() {
     );
     let bounce =
         bounce_range(&doc, 0, range.start as u64..range.end as u64, RATE, &cancel).unwrap();
-    assert_pcm(&bounce.frames, &tap[range], ExportFormat::WavF32, "bounce");
+    assert_pcm(&bounce.frames, &range_tap, ExportFormat::WavF32, "bounce");
 }
 
 /// One LFO drives a synth control, the pitch of an arpeggio that Hold keeps without an end and
@@ -477,7 +481,15 @@ fn cables_into_a_synth_and_midi_effects_export_as_they_play_with_a_held_arpeggio
     };
     export_mix(&doc, &out, &options, &cancel).unwrap();
     let mixed = Audio::read(&out).unwrap().frames;
-    assert_pcm(&mixed, &main[range.clone()], ExportFormat::WavF32, "mix");
+    // A range export and a bounce seek to their start (AudioExporter.cs 173-175,
+    // TrackFreezer.cs 107-112).
+    playback.seek(range.start as u64);
+    let mut sought = vec![[0.0; 2]; range.len()];
+    let mut sought_tap = sought.clone();
+    for (out, pre_fader) in sought.chunks_mut(193).zip(sought_tap.chunks_mut(193)) {
+        playback.process_track_tap(out, 0, pre_fader).unwrap();
+    }
+    assert_pcm(&mixed, &sought, ExportFormat::WavF32, "mix");
     let frozen = freeze_track(&doc, 0, range.end as u64, RATE, &cancel).unwrap();
     assert_pcm(
         &frozen.audio().frames[..range.end],
@@ -487,7 +499,7 @@ fn cables_into_a_synth_and_midi_effects_export_as_they_play_with_a_held_arpeggio
     );
     let bounce =
         bounce_range(&doc, 0, range.start as u64..range.end as u64, RATE, &cancel).unwrap();
-    assert_pcm(&bounce.frames, &tap[range], ExportFormat::WavF32, "bounce");
+    assert_pcm(&bounce.frames, &sought_tap, ExportFormat::WavF32, "bounce");
 }
 
 #[test]
@@ -1237,8 +1249,98 @@ fn stems_sum_to_normalized_mix_and_tail_uses_the_base_numerator() {
     }
 }
 
+/// The pinned engine renders this range after `nota_transport_seek`, as AudioExporter.cs 173-175
+/// does: the Delay is empty and the clip starts between two samples.
 #[test]
-fn normalization_matches_nota_native_meter_through_the_last_frame() {
+fn a_range_starts_from_a_seek_like_nota() {
+    let root = TempDir::new().unwrap();
+    let doc = project_with_audio(root.path(), 1, 98_304, |_, i| {
+        let sample = |step, range| ((i * step % range) as f32 - (range / 2) as f32) / 256.0;
+        match i {
+            300..5000 | 51_000..53_000 | 60_123..60_200 | 75_001..98_304 => {
+                [sample(17, 113), sample(13, 97)]
+            }
+            _ => [0.0; 2],
+        }
+    });
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["bpm"] = json!(117);
+    manifest["mixer"]["panLaw"] = json!("balance");
+    manifest["tracks"][0]["volume"] = json!(1);
+    manifest["tracks"][0]["pan"] = json!(0);
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind":3}]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let output = root.path().join("range.wav");
+    // Beat 0.1015 at 117 BPM is sample 2498.4615.
+    let start = 0.1015 * 60.0 / 117.0 * f64::from(RATE);
+    export_mix(
+        &doc,
+        &output,
+        &ExportOptions {
+            range: Some(2498..42_498),
+            start_phase: start - 2498.0,
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let pcm = Audio::read(&output).unwrap().frames;
+    for (frame, expected) in [
+        (0, [0.082_843_57, 0.065_739_42]),
+        (1, [0.014_873_172, 0.004_313_220_3]),
+        (2, [-0.069_903_91, -0.071_539_97]),
+        (1200, [-0.019_632_587, 0.032_869_71]),
+        (2501, [-0.051_014_982, 0.047_891_617]),
+        // Playback from the song start still hears an echo here.
+        (12_000, [0.0, 0.0]),
+        (25_001, [0.008_425_428, 0.001_701_723_8]),
+        (26_001, [-0.011055544, 0.002_527_370_4]),
+        (39_000, [0.001_170_785_7, 0.002_642_423_8]),
+    ] {
+        let actual: [f32; 2] = pcm[frame];
+        assert!(
+            (0..2).all(|c| (actual[c] - expected[c]).abs() <= 2e-6),
+            "{frame}: {actual:?} vs {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn wav_headers_match_nota_at_every_depth() {
+    let root = TempDir::new().unwrap();
+    let doc = impulses(root.path(), 1, FRAMES);
+    for (format, code, bits) in [
+        (ExportFormat::Wav16, 1_u8, 16_u8),
+        (ExportFormat::Wav24, 1, 24),
+        (ExportFormat::WavF32, 3, 32),
+    ] {
+        let path = root.path().join(format!("{bits}.wav"));
+        let options = ExportOptions {
+            format,
+            range: Some(0..100),
+            ..Default::default()
+        };
+        export_mix(&doc, &path, &options, &AtomicBool::new(false)).unwrap();
+        let file = fs::read(path).unwrap();
+        let align = bits / 4;
+        let data = 100 * u32::from(align);
+        // WavWriter.cs 64-88 and 151-156.
+        let mut header = b"RIFF".to_vec();
+        header.extend((36 + data).to_le_bytes());
+        header.extend(b"WAVEfmt \x10\0\0\0");
+        header.extend([code, 0, 2, 0]);
+        header.extend(RATE.to_le_bytes());
+        header.extend((RATE * u32::from(align)).to_le_bytes());
+        header.extend([align, 0, bits, 0]);
+        header.extend(b"data");
+        header.extend(data.to_le_bytes());
+        assert_eq!(file[..44], header, "{bits}");
+        assert_eq!(file.len() as u32, 44 + data, "{bits}");
+    }
+}
+
+#[test]
+fn normalization_matches_nota_scanner_through_the_last_frame() {
     let root = TempDir::new().unwrap();
     let doc = project_with_audio(root.path(), 1, 1024, |_, frame| {
         if (254..256).contains(&frame) {
@@ -1247,28 +1349,34 @@ fn normalization_matches_nota_native_meter_through_the_last_frame() {
             [0.0; 2]
         }
     });
-    let path = root.path().join("normalized.wav");
-    export_mix(
-        &doc,
-        &path,
-        &ExportOptions {
+    let normalized = |end: u64, block_size| {
+        let path = root
+            .path()
+            .join(format!("normalized-{end}-{block_size}.wav"));
+        let options = ExportOptions {
             normalize: true,
-            range: Some(0..256),
-            block_size: 255,
+            range: Some(0..end),
+            block_size,
             ..Default::default()
-        },
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-
-    let frames = Audio::read(&path).unwrap().frames;
-    assert_eq!(frames.len(), 256);
-    assert_eq!(frames[254], frames[255]);
-    assert!(frames[..254].iter().all(|frame| *frame == [0.0; 2]));
-    assert!(frames[255][1].abs() > frames[255][0].abs());
-    // Pinned Nota native 4× FIR measured a 0.631176293 peak for a two-sample 0.5 pulse.
-    let peak = frames[255][1].abs() * (0.631_176_3 / 0.5);
-    assert!((20.0 * peak.log10() + 1.0).abs() <= 0.1);
+        };
+        export_mix(&doc, &path, &options, &AtomicBool::new(false)).unwrap();
+        let frames = Audio::read(&path).unwrap().frames;
+        assert_eq!(frames.len() as u64, end);
+        assert_eq!(frames[254], frames[255]);
+        assert!(frames[..254].iter().all(|frame| *frame == [0.0; 2]));
+        assert!(frames[255][1].abs() > frames[255][0].abs());
+        frames[255][1]
+    };
+    // A segment counts once the sample after it is known (TruePeakScanner.cs 41-46), and the
+    // interpolated peak between two samples of 0.5 is 0.5625.
+    for (end, block_size, peak) in [(256, 255, 0.5), (257, 255, 0.5625), (257, 256, 0.5625)] {
+        let expected = -0.891_250_9 * 0.5 / peak;
+        let actual = normalized(end, block_size);
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "{end}: {actual} vs {expected}"
+        );
+    }
 }
 
 #[test]
@@ -2616,11 +2724,11 @@ fn export_progress_counts_rendered_and_encoded_frames_and_stops_on_cancel() {
     assert_eq!(progress[0], Preparing);
     assert!(progress.contains(&Rendering {
         completed: 128,
-        total: 2_440
+        total: 2_120
     }));
     assert!(progress.contains(&Rendering {
-        completed: 2_440,
-        total: 2_440
+        completed: 2_120,
+        total: 2_120
     }));
     assert!(progress.contains(&Encoding {
         completed: 128,
@@ -2636,13 +2744,60 @@ fn export_progress_counts_rendered_and_encoded_frames_and_stops_on_cancel() {
     assert_eq!(progress.last(), Some(&Publishing));
     assert!(mix.is_file());
 
+    // One bar covers the whole export: the render of a normalized mix takes 70 % of it, and the
+    // peak of normalized stems 15 % (AudioExporter.cs 47-48, 97-114).
+    let bar = |progress: &[ndms_export::ExportProgress], normalize| {
+        let bar: Vec<_> = progress
+            .iter()
+            .filter_map(|update| update.overall(normalize))
+            .collect();
+        assert_eq!((bar[0], bar[bar.len() - 1]), (0.0, 1.0));
+        assert!(bar.is_sorted());
+        bar
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-12;
+    let half = |total: u64| (total / 2, total);
+    bar(&progress, true);
+    let (completed, total) = half(2_120);
+    assert!(near(
+        Rendering { completed, total }.overall(true).unwrap(),
+        0.35
+    ));
+    assert!(near(
+        Rendering { completed, total }.overall(false).unwrap(),
+        0.5
+    ));
+    assert!(near(
+        Encoding { completed, total }.overall(true).unwrap(),
+        0.85
+    ));
+    assert_eq!(Preparing.overall(true), None);
+    for normalize in [false, true] {
+        let folder = root.path().join(format!("stems-{normalize}"));
+        let mut progress = Vec::new();
+        let options = ExportOptions {
+            normalize,
+            ..options.clone()
+        };
+        export_stems_with_progress(&doc, &folder, &options, &cancel, prepare, |update| {
+            progress.push(update);
+        })
+        .unwrap();
+        let bar = bar(&progress, normalize);
+        let base = if normalize { 0.15 } else { 0.0 };
+        assert!(
+            bar.iter()
+                .any(|&value| near(value, base + (1.0 - base) / 2.0))
+        );
+    }
+
     let stems = root.path().join("observed-stems");
     let error = export_stems_with_progress(&doc, &stems, &options, &cancel, prepare, |update| {
         if let Stem {
             number: 2,
             count: 2,
             completed: 128,
-            total: 2_440,
+            total: 2_120,
         } = update
         {
             cancel.store(true, Ordering::Release);

@@ -313,8 +313,9 @@ pub(super) fn renderer(
                 ));
             }
             staged_midi |= chain.uses_intermediate();
-            let dynamic_clock = tempo.has_tempo_lane()
-                && (track["instrument"]["kind"].as_i64() == Some(1) || instrument.follows_tempo());
+            // Nota has no custom instruments. Theirs keep the exact tempo of each frame.
+            let dynamic_clock =
+                tempo.has_tempo_lane() && matches!(instrument, TrackInstrument::Custom(_));
             let mut instrument = PlayedInstrument::new(
                 instrument,
                 chain,
@@ -569,7 +570,7 @@ pub(super) fn renderer(
             session_audio = Some(by_track);
         }
         let timeline_end = timeline.duration_frames();
-        let max_note_beats = tempo.frame_to_beat(timeline_end, sample_rate);
+        let max_note_beats = tempo.beat_at_sample(timeline_end as f64, sample_rate);
         let input_tail = ndms_midi_effects::MidiTail::new(max_note_beats);
         let note_tails = prepared
             .iter()
@@ -751,6 +752,7 @@ pub(super) fn renderer(
         modulation,
         metronome,
         click_sounds: Default::default(),
+        stopped_click: crate::metronome::StoppedClick::with_room(),
         tempo,
         tempo_lead: super::TempoLead::Project,
         midi,
@@ -787,6 +789,14 @@ pub(super) struct LoopWindow {
 impl LoopWindow {
     pub(super) fn end_frame(&self, phase: f64) -> u64 {
         ((self.end_sample - phase).round() as u64).max(self.frames.start + 1)
+    }
+
+    /// Whether playback from `position` starts at the loop start. A render segment that would
+    /// start half a frame short of the end wraps too, one frame before `end_frame`
+    /// (RenderBlockLoop.cpp 541-542).
+    pub(super) fn wraps(&self, position: u64, phase: f64, segment_ended: bool) -> bool {
+        position == self.end_frame(phase)
+            || (segment_ended && position as f64 + phase >= self.end_sample - 0.5)
     }
 }
 

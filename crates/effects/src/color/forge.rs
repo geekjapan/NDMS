@@ -3,9 +3,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::oversample::Oversampler;
-use super::{Ramp, exp_map, parameter_index, tanh};
+use super::{Ramp, exp_map, parameter_index};
+use crate::fast_math::tanh;
 use crate::song_clock::SongClock;
-use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
+use crate::{DeviceState, EffectError, Frame, Fused, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
 mod observation;
@@ -61,7 +62,7 @@ fn shape(kind: u8, x: f32, bias: f32) -> f32 {
     match kind {
         0 => tanh(value) - tanh(bias),
         1 => tanh(value * if value >= 0.0 { 1.3 } else { 0.55 }),
-        2 => tanh(x + bias * 0.4),
+        2 => tanh(bias.fma(0.4, x)),
         3 => tanh(value / (1.0 + value.abs()) * 3.0),
         4 => value.clamp(-1.0, 1.0),
         _ => (value * 0.9).sin(),

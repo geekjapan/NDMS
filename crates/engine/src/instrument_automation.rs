@@ -6,13 +6,16 @@ use ndms_instruments::{
     AutomationBounds, Instrument, REGISTRATIONS, named_automation_parameter,
     twin_authoring::{twin_automation_parameter_supported, twin_parameter_index},
 };
+use ndms_midi_effects::MidiCall;
 use ndms_mixer::{Automation, NodeId, Point};
 use ndms_project::ProjectDocument;
 use ndms_racks::{InstrumentRack, MacroMapping, RackKind, RackState};
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
-use crate::{RenderError, TrackSource, rack::TrackInstrument};
+use crate::{
+    RenderError, TrackSource, host_call::HostCall, instrument::ClockPoint, rack::TrackInstrument,
+};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Address {
@@ -597,30 +600,22 @@ impl InstrumentAutomation {
             }
             return ramp;
         }
-        let phase = match clock {
-            AutomationClock::Song { tempo, .. } => tempo.sample_phase(),
-            AutomationClock::Session { .. } => 0.0,
+        let beat = match clock {
+            AutomationClock::Song { tempo, .. } if tempo.has_tempo_lane() => clock.beat(frame),
+            _ => beat,
         };
-        // Nota's AutomationPieceTime floors the phased sample with a 1e-7 tolerance.
-        let grid_offset = u64::from(phase < -1e-7);
-        if frame < grid_offset {
+        let grid = Grid::new(clock, frame);
+        if frame < grid.offset {
             *span = 1;
         }
-        let grid_frame = frame.saturating_sub(grid_offset);
-        let grid_at = |grid| match clock {
-            AutomationClock::Song { tempo, rate } => {
-                tempo.beat_at_sample(grid as f64 - phase, rate)
-            }
-            AutomationClock::Session { .. } => clock.beat(grid),
-        };
         let mut grid_beat = None;
         for lane in &mut self.lanes {
             let mut piece = host_span;
             let value = lane.curve.sample_piece(
-                grid_frame,
+                grid.frame,
                 beat,
-                |grid| *grid_beat.get_or_insert_with(|| grid_at(grid)),
-                |beat| clock.sample(beat) - (frame - grid_frame) as f64,
+                |frame| *grid_beat.get_or_insert_with(|| grid.beat(frame)),
+                |beat| grid.sample(beat),
                 &mut piece,
             );
             *span = (*span).min(piece);
@@ -1038,18 +1033,97 @@ pub(crate) enum AutomationClock<'a> {
     },
 }
 
+/// Nota samples ramps on every 64th sample of the song (AutomationPieceTime). A loop wrap or a
+/// seek can leave the playhead between two samples, which moves frames against that grid.
+#[derive(Clone, Copy)]
+pub(crate) struct Grid<'a> {
+    clock: AutomationClock<'a>,
+    phase: f64,
+    offset: u64,
+    pub frame: u64,
+}
+
+impl<'a> Grid<'a> {
+    pub(crate) fn new(clock: AutomationClock<'a>, frame: u64) -> Self {
+        let phase = match clock {
+            AutomationClock::Song { tempo, .. } => tempo.sample_phase(),
+            AutomationClock::Session { .. } => 0.0,
+        };
+        // Nota floors the phased sample with a 1e-7 tolerance.
+        let offset = u64::from(phase < -1e-7);
+        Self {
+            clock,
+            phase,
+            offset,
+            frame: frame.saturating_sub(offset),
+        }
+    }
+
+    pub(crate) fn beat(self, frame: u64) -> f64 {
+        match self.clock {
+            AutomationClock::Song { tempo, rate } => {
+                tempo.beat_at_sample(frame as f64 - self.phase, rate)
+            }
+            AutomationClock::Session { .. } => self.clock.beat(frame),
+        }
+    }
+
+    pub(crate) fn sample(self, beat: f64) -> f64 {
+        self.clock.sample(beat) - self.offset as f64
+    }
+
+    /// The song frame that plays `frame` of the grid.
+    pub(crate) fn song_frame(self, frame: u64) -> u64 {
+        frame + self.offset
+    }
+}
+
 impl AutomationClock<'_> {
-    pub(crate) fn segment_span(self, end: u64, frame: u64, frames: usize) -> usize {
-        let tempo = match self {
+    /// The call Nota makes into the instrument around `frame`.
+    pub(crate) fn call(self, segment: HostCall, frame: u64, frames: usize) -> HostCall {
+        let lane = match self {
             Self::Song { tempo, rate } => Some((tempo, rate)),
             Self::Session { .. } => None,
         };
-        crate::effects::segment_span(end, tempo, frame, frames)
+        segment.around(lane, frame, frames)
+    }
+
+    /// The Session clock from `point`, which starts at `start`.
+    pub(crate) fn session(self, start: u64, point: &ClockPoint) -> Self {
+        let (Self::Song { rate, .. } | Self::Session { rate, .. }) = self;
+        Self::Session {
+            start,
+            beat: point.beat,
+            bpm: point.bpm,
+            rate,
+        }
+    }
+
+    /// The clock that Nota passes to a MIDI effect for `call`.
+    pub(crate) fn midi_call(self, call: HostCall) -> MidiCall {
+        let (beat, samples_per_beat) = match self {
+            Self::Song { tempo, rate } => call.line(tempo, rate),
+            Self::Session { bpm, rate, .. } => (self.beat(call.start), 60.0 * rate / bpm),
+        };
+        MidiCall {
+            start: call.start,
+            end: call.end,
+            beat,
+            samples_per_beat,
+        }
+    }
+
+    /// Beat and tempo the instrument reads at `frame` of `call`.
+    pub(crate) fn at(self, call: HostCall, frame: u64) -> (f64, f64) {
+        match self {
+            Self::Song { tempo, rate } => call.clock(tempo, rate, frame),
+            Self::Session { bpm, .. } => (self.beat(frame), bpm),
+        }
     }
 
     pub(crate) fn beat(self, frame: u64) -> f64 {
         match self {
-            Self::Song { tempo, rate } => tempo.frame_to_beat(frame, rate),
+            Self::Song { tempo, rate } => tempo.beat_at_sample(frame as f64, rate),
             Self::Session {
                 start,
                 beat,

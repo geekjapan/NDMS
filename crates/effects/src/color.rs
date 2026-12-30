@@ -13,7 +13,7 @@ mod notes;
 pub(crate) mod oversample;
 mod vintage;
 
-use crate::{DeviceState, DspPrepareSpec, EffectError, Fused, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, Fused, Processor};
 use std::f64::consts::TAU;
 
 pub(crate) fn prepare(
@@ -34,24 +34,6 @@ pub(crate) fn prepare(
 
 fn exp_map(value: f32, lo: f64, hi: f64) -> f64 {
     lo * (hi / lo).powf(f64::from(value))
-}
-
-fn tanh(value: f32) -> f32 {
-    tanh_with(value, |a, b, c| a * b + c)
-}
-
-fn tanh_fused(value: f32) -> f32 {
-    tanh_with(value, f32::fma)
-}
-
-fn tanh_with(value: f32, mul_add: impl Fn(f32, f32, f32) -> f32) -> f32 {
-    if value.abs() >= 4.2 {
-        return value.signum();
-    }
-    let x = value * value;
-    let num = value * mul_add(x, mul_add(x, 378.0 + x, 17_325.0), 135_135.0);
-    let den = mul_add(x, mul_add(x, mul_add(28.0, x, 3150.0), 62_370.0), 135_135.0);
-    num / den
 }
 
 fn parameter_index(names: &[&str], key: &str) -> Option<u32> {
@@ -186,15 +168,8 @@ impl Coeff {
 struct Biquad([f32; 2]);
 
 impl Biquad {
+    // Nota's filters round the feedforward products with their sums.
     fn run(&mut self, x: f32, coef: Coeff) -> f32 {
-        let [b0, b1, b2, a1, a2] = coef.0;
-        let y = b0 * x + self.0[0];
-        self.0 = [b1 * x - a1 * y + self.0[1], b2 * x - a2 * y];
-        y
-    }
-
-    // Amp and Vintage's reference filters round the feedforward products with their sums.
-    fn run_fused(&mut self, x: f32, coef: Coeff) -> f32 {
         let [b0, b1, b2, a1, a2] = coef.0;
         let y = b0.fma(x, self.0[0]);
         self.0 = [b1.fma(x, -(a1 * y)) + self.0[1], b2.fma(x, -(a2 * y))];
@@ -210,9 +185,20 @@ struct DcBlock {
 
 impl DcBlock {
     fn run(&mut self, input: f32, pole: f32) -> f32 {
-        self.output = input - self.input + pole * self.output;
+        self.output = pole.fma(self.output, input - self.input);
         self.input = input;
         self.output
+    }
+}
+
+/// Follow the dry and wet loudness, and glide the gain that matches them.
+fn match_loudness(power: &mut [f64; 2], gain: &mut f32, frames: [Frame; 2], rms: f64, glide: f32) {
+    for (power, [l, r]) in power.iter_mut().zip(frames) {
+        *power = power.fma(rms, (1.0 - rms) * 0.5 * f64::from(l.fma(l, r * r)));
+    }
+    if power[0] > 1e-8 && power[1] > 1e-10 {
+        let target = (power[0] / power[1]).sqrt().clamp(0.125, 8.0) as f32;
+        *gain = (*gain - target).fma(glide, target);
     }
 }
 

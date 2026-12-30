@@ -3,7 +3,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::oversample::Oversampler;
-use super::{Biquad, Coeff, DcBlock, Ramp, exp_map, parameter_index, tanh_fused};
+use super::{Biquad, Coeff, DcBlock, Ramp, exp_map, match_loudness, parameter_index};
+use crate::fast_math::tanh;
+use crate::idle::{SleepGate, replay};
 use crate::{DeviceState, EffectError, Frame, Fused, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
@@ -127,12 +129,12 @@ fn shaper(p: [f32; 24], model: &'static Model) -> (impl Fn(f32) -> f32 + Copy, f
     let shape = move |input| {
         if even {
             let pre = input * drive * 0.5;
-            let harmonic = (tanh_fused(pre + 0.6) + tanh_fused(0.6 - pre)).fma(0.5, -0.537_049_6);
+            let harmonic = (tanh(pre + 0.6) + tanh(0.6 - pre)).fma(0.5, -0.537_049_6);
             (-harmonic).fma(even_amount, input)
         } else {
-            let mut sample = tanh_fused(input.fma(drive, model.bias));
+            let mut sample = tanh(input.fma(drive, model.bias));
             for _ in 1..model.stages {
-                sample = tanh_fused(sample * 2.0);
+                sample = tanh(sample * 2.0);
             }
             sample - bias_dc
         }
@@ -157,10 +159,8 @@ pub(super) struct Amp {
     power: [f64; 2],
     compensation: f32,
     output: Ramp,
-    ramp_frames: usize,
+    gate: SleepGate,
     mix: Ramp,
-    quiet_frames: usize,
-    feed_peak: f32,
     meter: Option<Meter>,
 }
 
@@ -185,10 +185,8 @@ impl Amp {
             power: [0.0; 2],
             compensation: 1.0,
             output: Default::default(),
-            ramp_frames: 0,
+            gate: SleepGate::default(),
             mix: Default::default(),
-            quiet_frames: 0,
-            feed_peak: 0.0,
             meter: None,
         }
     }
@@ -271,7 +269,7 @@ impl Amp {
 
 impl Processor for Amp {
     fn is_idle(&self) -> bool {
-        self.quiet_frames > 16_384 + 512
+        self.gate.is_asleep()
     }
 
     fn reset(&mut self) {
@@ -435,26 +433,49 @@ impl Processor for Amp {
         if let Some(meter) = &self.meter {
             meter.set_parameter(i, self.params[i]);
         }
-        self.quiet_frames = 0;
-        self.feed_peak = 0.0;
+        self.gate.edited();
     }
 
     fn set_ramp_frames(&mut self, frames: usize) {
-        self.ramp_frames = frames;
+        self.gate.call.announce(frames);
     }
 
-    fn process(&mut self, frames: &mut [Frame], _: ProcessContext<'_>) {
-        let ramp = crate::take_ramp_frames(&mut self.ramp_frames, frames.len());
-        let silent = frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
-        if silent && self.is_idle() {
+    fn skip_silence(&mut self, frames: usize) {
+        self.gate.skip(frames);
+    }
+
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if frames.is_empty() {
             return;
         }
+        let remaining = self.gate.enter(frames.len());
+        let silent = crate::quiet_audio(frames);
+        if silent && self.gate.sleeps() {
+            self.gate.sleep();
+            return;
+        }
+        let slept = self.gate.wake();
+        if slept > 0 {
+            let meter = self.meter.take();
+            replay(slept, remaining, context, |silence, _, left| {
+                self.run(silence, left);
+            });
+            self.meter = meter;
+        }
+        let (peak, feed) = self.run(frames, remaining);
+        self.gate.observe_tail(silent && peak <= 1e-5, feed, 512);
+    }
+}
+
+impl Amp {
+    /// Returns the peaks of the output and of the wet path.
+    fn run(&mut self, frames: &mut [Frame], ramp: usize) -> (f32, f32) {
         let p = self.params;
         let model = &MODELS[p[0].round() as usize];
         let coefficients = Self::coefficients(p, self.rate, model).filters;
         let (shape, makeup, _) = shaper(p, model);
         let threshold = if p[12] > 0.001 {
-            db_gain(-75.0 + p[12] * 55.0)
+            db_gain(p[12].fma(55.0, -75.0))
         } else {
             0.0
         };
@@ -471,8 +492,8 @@ impl Processor for Amp {
         for frame in frames.iter_mut() {
             let dry = *frame;
             let pre = std::array::from_fn(|c| {
-                let high = self.filters[c][0].run_fused(dry[c], coefficients[0]);
-                self.filters[c][1].run_fused(high, coefficients[1])
+                let high = self.filters[c][0].run(dry[c], coefficients[0]);
+                self.filters[c][1].run(high, coefficients[1])
             });
             let mut wet = self.os.run(pre, |samples| samples.map(shape));
             for (c, sample) in wet.iter_mut().enumerate() {
@@ -483,39 +504,41 @@ impl Processor for Amp {
                 dc.output = *sample;
                 for (i, coefficient) in coefficients.iter().copied().enumerate().skip(2) {
                     if p[8] >= 0.5 || !(7..14).contains(&i) {
-                        *sample = self.filters[c][i].run_fused(*sample, coefficient);
+                        *sample = self.filters[c][i].run(*sample, coefficient);
                     }
                 }
                 *sample *= makeup;
                 feed = feed.max(sample.abs());
             }
             if p[20] >= 0.5 {
-                for (power, [l, r]) in self.power.iter_mut().zip([dry, wet]) {
-                    *power = *power * rms + (1.0 - rms) * 0.5 * f64::from(l * l + r * r);
-                }
-                if self.power[0] > 1e-8 && self.power[1] > 1e-10 {
-                    let target = (self.power[0] / self.power[1]).sqrt().clamp(0.125, 8.0) as f32;
-                    self.compensation = target + (self.compensation - target) * comp;
-                }
+                match_loudness(
+                    &mut self.power,
+                    &mut self.compensation,
+                    [dry, wet],
+                    rms,
+                    comp,
+                );
             } else if self.compensation != 1.0 {
                 self.compensation = 1.0;
                 self.power = [0.0; 2];
             }
-            let gains = self.compensation * self.output.next();
+            let output = self.output.next();
             let mix = self.mix.next();
             for c in 0..2 {
                 if threshold > 0.0 {
                     let level = dry[c].abs();
                     let envelope = &mut self.gate_envelope[c];
-                    *envelope +=
-                        (level - *envelope) * if level > *envelope { 0.30 } else { 0.0015 };
+                    let rate = if level > *envelope { 0.30 } else { 0.0015 };
+                    *envelope = (level - *envelope).fma(rate, *envelope);
                     let gate = &mut self.gate_gain[c];
                     let target = if *envelope > threshold { 1.0 } else { 0.0 };
-                    *gate += (target - *gate) * if target > *gate { 0.30 } else { 0.02 };
+                    let rate = if target > *gate { 0.30 } else { 0.02 };
+                    *gate = (target - *gate).fma(rate, *gate);
                 } else {
                     self.gate_gain[c] = 1.0;
                 }
-                frame[c] = dry[c] * (1.0 - mix) + wet[c] * gains * self.gate_gain[c] * mix;
+                let wet = wet[c] * self.compensation * output * self.gate_gain[c];
+                frame[c] = dry[c].fma(1.0 - mix, wet * mix);
                 peak = peak.max(frame[c].abs());
             }
             if self.meter.is_some() {
@@ -523,9 +546,7 @@ impl Processor for Amp {
                 gate_sum += 0.5 * (self.gate_gain[0] + self.gate_gain[1]);
             }
         }
-        if let Some(meter) = &mut self.meter
-            && !frames.is_empty()
-        {
+        if let Some(meter) = &mut self.meter {
             meter.end(
                 frames.len(),
                 [input_peak, peak],
@@ -533,15 +554,6 @@ impl Processor for Amp {
                 gate_sum / frames.len() as f32,
             );
         }
-        self.feed_peak = if feed > self.feed_peak {
-            feed
-        } else {
-            self.feed_peak * 0.90
-        };
-        self.quiet_frames = if silent && peak <= 1e-5 && self.feed_peak <= 1e-5 {
-            self.quiet_frames.saturating_add(frames.len())
-        } else {
-            0
-        };
+        (peak, feed)
     }
 }

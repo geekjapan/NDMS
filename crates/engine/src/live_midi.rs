@@ -1104,7 +1104,8 @@ impl Renderer {
                 self.mixer.hold_automation_at(Some(self.position));
             }
         }
-        let audible = monitor.is_some() || self.has_audible_preview();
+        let audible =
+            monitor.is_some() || !self.stopped_click.is_empty() || self.has_audible_preview();
         if (!audible && !self.needs_stopped_idle_render())
             || cue.as_ref().is_some_and(|cue| cue.len() != main.len())
         {

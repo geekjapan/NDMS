@@ -2,7 +2,9 @@
 // Adapted from Nota's Crush.cpp and Crush.h.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use super::{Biquad, Coeff, DcBlock, Ramp, exp_map, parameter_index, random, tanh};
+use super::{Biquad, Coeff, DcBlock, Ramp, exp_map, parameter_index, random};
+use crate::fast_math::tanh;
+use crate::idle::{SleepGate, replay};
 use crate::{DeviceState, EffectError, Frame, Fused, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
@@ -41,10 +43,8 @@ pub(super) struct Crush {
     power: [f64; 2],
     compensation: f32,
     output: Ramp,
-    ramp_frames: usize,
+    gate: SleepGate,
     seed: u32,
-    quiet_frames: usize,
-    feed_peak: f32,
     meter: Option<Meter>,
 }
 
@@ -69,10 +69,8 @@ impl Crush {
             power: [0.0; 2],
             compensation: 1.0,
             output: Default::default(),
-            ramp_frames: 0,
+            gate: SleepGate::default(),
             seed: 0xDEAD_BEEF,
-            quiet_frames: 0,
-            feed_peak: 0.0,
             meter: None,
         }
     }
@@ -95,7 +93,7 @@ fn shape(value: f32, mode: u8) -> f32 {
 
 impl Processor for Crush {
     fn is_idle(&self) -> bool {
-        self.quiet_frames > 16_384 + 4096
+        self.gate.is_asleep()
     }
 
     fn reset(&mut self) {
@@ -143,7 +141,7 @@ impl Processor for Crush {
         if let Some(meter) = &mut self.meter {
             meter.reset(false);
         }
-        self.quiet_frames = 0;
+        self.gate.stay_awake();
         true
     }
 
@@ -240,16 +238,46 @@ impl Processor for Crush {
         if let Some(meter) = &self.meter {
             meter.set_parameter(index as usize, self.params[index as usize]);
         }
-        self.quiet_frames = 0;
-        self.feed_peak = 0.0;
+        self.gate.edited();
     }
 
     fn set_ramp_frames(&mut self, frames: usize) {
-        self.ramp_frames = frames;
+        self.gate.call.announce(frames);
     }
 
-    fn process(&mut self, frames: &mut [Frame], _: ProcessContext<'_>) {
-        let ramp = crate::take_ramp_frames(&mut self.ramp_frames, frames.len());
+    fn skip_silence(&mut self, frames: usize) {
+        self.gate.skip(frames);
+    }
+
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if frames.is_empty() {
+            return;
+        }
+        let remaining = self.gate.enter(frames.len());
+        let silent = crate::quiet_audio(frames);
+        // Every noise source draws from the generator, so the device sleeps only without one.
+        let steady = self.params[3..6] == [0.0; 3];
+        if silent && steady && self.gate.sleeps() {
+            self.gate.sleep();
+            return;
+        }
+        let slept = self.gate.wake();
+        if slept > 0 {
+            let meter = self.meter.take();
+            replay(slept, remaining, context, |silence, _, left| {
+                self.run(silence, left);
+            });
+            self.meter = meter;
+        }
+        let (peak, feed) = self.run(frames, remaining);
+        let quiet = silent && steady && peak <= 1e-5;
+        self.gate.observe_silent_tail(!silent, quiet, feed, 4096);
+    }
+}
+
+impl Crush {
+    /// Returns the peaks of the output and of the crushed path.
+    fn run(&mut self, frames: &mut [Frame], ramp: usize) -> (f32, f32) {
         let [
             bit_knob,
             rate_knob,
@@ -266,12 +294,8 @@ impl Processor for Crush {
             dc,
             _,
         ] = self.params;
-        let silent = frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
-        let idle_rng = dither == 0.0 && jitter == 0.0 && noise == 0.0;
-        if silent && idle_rng && self.is_idle() {
-            return;
-        }
-        let scale = 2.0_f32.powf(1.0 + bit_knob * 23.0) - 1.0;
+        // One rounding here moves every quantisation step at high bit depths.
+        let scale = 2.0_f32.powf(bit_knob.fma(23.0, 1.0)) - 1.0;
         let inverse = scale.recip();
         let target = exp_map(rate_knob, 500.0, self.rate * 0.48);
         let increment = target / self.rate;
@@ -317,33 +341,32 @@ impl Processor for Crush {
             let mut value = self.hold;
             if dith > 0.0 {
                 for sample in &mut value {
-                    *sample += (random(&mut self.seed) - random(&mut self.seed)) * dith;
+                    let noise = random(&mut self.seed) - random(&mut self.seed);
+                    *sample = noise.fma(dith, *sample);
                 }
             }
             for (c, sample) in value.iter_mut().enumerate() {
                 *sample = (shape(*sample, mode) * scale).round() * inverse;
                 if noise > 0.0 {
-                    *sample += (random(&mut self.seed) * 2.0 - 1.0) * noise;
+                    *sample = (random(&mut self.seed) * 2.0 - 1.0).fma(noise, *sample);
                 }
-                self.lowpass[c] += filt * (*sample - self.lowpass[c]);
+                self.lowpass[c] = filt.fma(*sample - self.lowpass[c], self.lowpass[c]);
                 *sample = self.lowpass[c];
                 if dc >= 0.5 {
                     *sample = self.dc[c].run(*sample, dc_pole);
                 }
-                if silent {
-                    feed = feed.max(sample.abs());
-                }
+                feed = feed.max(sample.abs());
             }
             if let Some(meter) = &mut self.meter {
                 meter.sample(dry, drive_gain, value);
             }
             for (sample, dry) in value.iter_mut().zip(dry) {
-                *sample = dry * (1.0 - wet) + *sample * wet;
+                *sample = dry.fma(1.0 - wet, *sample * wet);
             }
             for (power, [left, right]) in self.power.iter_mut().zip([dry, value]) {
                 let squares =
                     f64::from(left) * f64::from(left) + f64::from(right) * f64::from(right);
-                *power += rms * (0.5 * squares - *power);
+                *power = rms.fma(0.5 * squares - *power, *power);
             }
             let desired = if auto < 0.5 {
                 1.0
@@ -352,7 +375,7 @@ impl Processor for Crush {
             } else {
                 self.compensation
             };
-            self.compensation += slew * (desired - self.compensation);
+            self.compensation = slew.fma(desired - self.compensation, self.compensation);
             let output = self.compensation * self.output.next();
             *frame = value.map(|sample| {
                 let sample = sample * output;
@@ -369,15 +392,6 @@ impl Processor for Crush {
                 self.compensation,
             );
         }
-        self.feed_peak = if feed > self.feed_peak {
-            feed
-        } else {
-            self.feed_peak * 0.90
-        };
-        self.quiet_frames = if silent && idle_rng && peak <= 1e-5 && self.feed_peak <= 1e-5 {
-            self.quiet_frames.saturating_add(frames.len())
-        } else {
-            0
-        };
+        (peak, feed)
     }
 }

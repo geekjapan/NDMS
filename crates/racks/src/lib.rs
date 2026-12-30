@@ -17,7 +17,9 @@ mod observation;
 mod preview;
 mod state;
 
-pub use audio::{AudioRack, MACRO_IDS, SkippedMacro, continue_builtin_effect, control_name};
+pub use audio::{
+    AudioRack, CallClock, MACRO_IDS, SkippedMacro, continue_builtin_effect, control_name,
+};
 pub use grain::grain_row;
 pub use hosted::{
     CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects, HostedInstrument,

@@ -682,7 +682,9 @@ mod tests {
             }
             _ => {}
         });
-        assert_eq!(notes, [(2, 23, true, 61), (2, 141, false, 61)]);
+        // The recorded start is 0.005749999999999922 beats after the clip. Nota plays it on
+        // sample 4022.9999999999995, truncated (RenderMidiAndSynth.cpp 126-153).
+        assert_eq!(notes, [(2, 22, true, 61), (2, 141, false, 61)]);
     }
 
     #[test]

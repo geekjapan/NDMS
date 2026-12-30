@@ -724,7 +724,7 @@ impl Processor for Color {
                 ) - values.mix * output.muted[c];
                 *sample = clean(values.gain * mix);
             }
-            self.quiet = if input == [0.0; 2] && frame[0].abs().max(frame[1].abs()) < 3.162_277_6e-5
+            self.quiet = if input == [0.0; 2] && frame[0].abs().max(frame[1].abs()) < 3.162_277_8e-5
             {
                 self.quiet + 1
             } else {

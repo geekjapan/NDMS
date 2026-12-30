@@ -1989,7 +1989,7 @@ fn an_eighteen_db_bell_uses_two_stages() {
     ] {
         for (sample, expected) in pcm[frame].into_iter().zip::<Frame>(expected) {
             assert!(
-                (sample - expected).abs() < 2e-5,
+                (sample - expected).abs() < 5e-6,
                 "frame {frame}: {sample} != {expected}"
             );
         }

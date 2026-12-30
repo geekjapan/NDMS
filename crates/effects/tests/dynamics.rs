@@ -350,10 +350,13 @@ fn delay_is_audible_and_only_dynamic_eq_rejects_latency_modulation() {
         let fixed = device["builtinKind"] == 13;
         assert_eq!(effect.supports_parameter(latency_parameter), !fixed);
         effect.set_parameter(latency_parameter, 0.0);
-        assert_eq!(effect.latency_frames(), if fixed { latency } else { 0 });
+        let playing = if fixed { latency } else { 0 };
+        assert_eq!(effect.playing_latency_frames(), playing);
+        // The song keeps its compensation until an edit (EngineDeviceParams.cpp:126-131).
+        assert_eq!(effect.latency_frames(), latency);
         let authored = device["params"][latency_parameter as usize].as_f64();
         effect.set_parameter(latency_parameter, authored.unwrap_or(1.0) as f32);
-        assert_eq!(effect.latency_frames(), latency);
+        assert_eq!(effect.playing_latency_frames(), latency);
         let mut audio = vec![[0.0; 2]; 1300];
         audio[0] = [0.025, -0.025];
         render(&mut effect, &mut audio, None, 127);

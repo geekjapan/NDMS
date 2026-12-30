@@ -212,10 +212,11 @@ fn fractional_seek_and_loop_restore_the_bend_at_the_song_phase() {
     manifest["tracks"][0]["automation"][0]["points"] = json!([
         {"beat":0, "value":0}, {"beat":0.16, "value":1}
     ]);
-    let exact = ndms_transport::TempoMap::from_manifest(&manifest).unwrap();
+    // Nota converts the loop points with its table (Transport.h 90-91, TempoMap.h 111-130).
+    let tempo = ndms_transport::TempoMap::from_manifest(&manifest).unwrap();
     manifest["transport"]["loopOn"] = json!(true);
-    manifest["transport"]["loopStart"] = json!(exact.beat_at_sample(874.375, rate));
-    manifest["transport"]["loopEnd"] = json!(exact.beat_at_sample(3548.51, rate));
+    manifest["transport"]["loopStart"] = json!(tempo.beat_at_sample(874.375, rate));
+    manifest["transport"]["loopEnd"] = json!(tempo.beat_at_sample(3548.51, rate));
     let doc = doc.with_manifest(manifest).unwrap();
     let mut renderer = Renderer::prepare(&doc, rate).unwrap();
     for (phase, beat) in [

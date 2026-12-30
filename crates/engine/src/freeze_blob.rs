@@ -363,17 +363,17 @@ impl Frozen {
         let frames = self.audio.frames.len() as f64;
         let origin = source_clock
             .as_ref()
-            .map_or(0.0, |clock| clock.seconds_at(start));
+            .map_or(0.0, |clock| clock.sample_at(start, 1.0));
         let end_beat = source_clock.as_ref().map_or_else(
             || start + frames / self.samples_per_beat,
-            |clock| clock.beat_at_seconds(origin + frames / capture_rate),
+            |clock| clock.beat_at_sample(origin + frames / capture_rate, 1.0),
         );
-        let length = (playback_clock.seconds_at(end_beat) * rate).ceil();
+        let length = (playback_clock.sample_at(end_beat, 1.0) * rate).ceil();
         let output = map_frames(&self.audio.frames, length, max_frames, |frame| {
-            let beat = playback_clock.frame_to_beat(frame, rate);
+            let beat = playback_clock.beat_at_sample(frame as f64, rate);
             source_clock.as_ref().map_or_else(
                 || (beat - start) * self.samples_per_beat,
-                |clock| (clock.seconds_at(beat) - origin) * capture_rate,
+                |clock| (clock.sample_at(beat, 1.0) - origin) * capture_rate,
             )
         })?;
         Ok(Arc::new(Audio {

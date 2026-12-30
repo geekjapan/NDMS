@@ -6,7 +6,7 @@ use ndms_effects::{Frame, PrepareSpec, ProcessContext, Sidechain};
 use ndms_instruments::{Helpers, Instrument};
 use ndms_media::Audio;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, MidiTimeline};
-use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
+use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiCall, MidiChain};
 use ndms_project::{ProjectDocument, RackGrainAddress};
 use ndms_transport::{MeterMarker, TempoMap};
 use serde_json::json;
@@ -216,6 +216,8 @@ pub struct NoteTimelines<'a> {
 
 pub struct InstrumentRack {
     branches: Vec<Branch>,
+    /// Start and samples per beat of the host's call, for clip note lengths.
+    midi_call: Option<(u64, f64)>,
     scratch: Vec<Frame>,
     fan_out: fan_out::FanOut,
     pad_groups: [u128; 128],
@@ -904,6 +906,7 @@ impl InstrumentRack {
         }
         Ok(Self {
             branches,
+            midi_call: None,
             scratch: vec![[0.0; 2]; max_block],
             fan_out: fan_out::FanOut::default(),
             pad_groups,
@@ -1011,6 +1014,19 @@ impl InstrumentRack {
 
     pub fn has_chain_midi_effects(&self) -> bool {
         self.branches.iter().any(|branch| branch.midi.is_some())
+    }
+
+    /// The host's call around the next frames, for the MIDI effects in every chain.
+    pub fn set_midi_call(&mut self, call: Option<MidiCall>) {
+        self.midi_call = call.map(|call| (call.start, call.samples_per_beat));
+        for branch in &mut self.branches {
+            if let Some(midi) = &mut branch.midi {
+                midi.set_call(call);
+            }
+            if let Some(Source::Drum(rack)) = &mut branch.source {
+                rack.set_midi_call(call);
+            }
+        }
     }
 
     pub fn midi_forget_roll(&mut self) {
@@ -1522,6 +1538,7 @@ impl InstrumentRack {
         });
         let routing = BlockRouting {
             timeline: timeline.lengths,
+            midi_call: self.midi_call,
             events,
             plain_events,
             pads: &self.pad_groups,
@@ -1588,6 +1605,7 @@ impl InstrumentRack {
 
 struct BlockRouting<'a> {
     timeline: Option<&'a MidiTimeline>,
+    midi_call: Option<(u64, f64)>,
     events: &'a [MidiEvent],
     plain_events: &'a [MidiEvent],
     pads: &'a [u128; 128],
@@ -1652,7 +1670,7 @@ impl BlockRouting<'_> {
                 routed,
                 ndms_midi_effects::MAX_BLOCK_NOTES,
                 (
-                    |id| self.timeline?.arrangement_note_length_beats(id),
+                    |id| self.timeline?.note_length_beats(id, self.midi_call),
                     |_| false,
                 ),
                 |event, _| {

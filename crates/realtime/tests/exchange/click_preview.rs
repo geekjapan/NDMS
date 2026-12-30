@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{FIRST, RATE, connect, memory_operations, silent};
+use super::{FIRST, RATE, connect, json, memory_operations, silent};
 use ndms_engine::{ClickDestination, Renderer};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{ClickPreview, GraphStamp};
@@ -159,5 +159,68 @@ fn f0418_mono_cue_meter_keeps_callback_heap_free_and_rejects_invalid_outputs() {
         assert!(peak > 0.2);
         assert_eq!(meter.cue_level().unwrap().peak, [peak; 2]);
         assert_eq!(control.snapshot().position, 0);
+    }
+}
+
+// RenderBlockLoop.cpp 645-649 and 676-740: both clicks run ahead of the Main devices and fader.
+#[test]
+fn stopped_clicks_run_through_the_main_devices_and_fader() {
+    let project = |devices: serde_json::Value, volume: f64| {
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["master"]["devices"] = devices;
+        manifest["transport"]["masterVolume"] = json!(volume);
+        Renderer::prepare(
+            &ProjectDocument::new().with_manifest(manifest).unwrap(),
+            RATE,
+        )
+        .unwrap()
+    };
+    // Utility with Invert L.
+    let utility = [0.0, 0.0, 100.0, 0.0, 120.0, 0.0, 0.0, 1.0];
+    let main = (json!([{"builtinKind":4, "params":utility}]), 0.5);
+    let run = |(devices, volume): &(serde_json::Value, f64),
+               start: &dyn Fn(&mut ndms_realtime::Control)| {
+        let (mut control, mut callback) = connect(project(devices.clone(), *volume), FIRST);
+        control.set_click_output(ClickDestination::Both, 0.8);
+        start(&mut control);
+        let mut device = [f32::NAN; 4 * 512];
+        assert_eq!(
+            memory_operations(|| {
+                callback.process_interleaved_with_cue(
+                    &mut device,
+                    4,
+                    [0, 1, 2, 3],
+                    |sample| sample,
+                    |_, _, _, _| {},
+                );
+            }),
+            (0, 0)
+        );
+        assert_eq!(control.snapshot().position, 0);
+        device
+    };
+    let preview = |control: &mut ndms_realtime::Control| {
+        assert!(control.preview_click(FIRST.generation, Some(pattern())));
+    };
+    let count_in = |control: &mut ndms_realtime::Control| {
+        let mix = Box::new(|main: &mut [[f32; 2]], _: Option<&mut [[f32; 2]]>| {
+            main.fill([0.5, -0.25]);
+        });
+        control
+            .play_after_arrangement_count_in(FIRST, 0, 1024, mix)
+            .unwrap();
+    };
+    for start in [&preview as &dyn Fn(&mut _), &count_in] {
+        let plain = run(&(json!([]), 1.0), start);
+        assert!(plain.iter().any(|sample| sample.abs() > 0.1));
+        for (plain, played) in plain.chunks_exact(4).zip(run(&main, start).chunks_exact(4)) {
+            for (played, expected) in
+                played
+                    .iter()
+                    .zip([-0.5 * plain[0], 0.5 * plain[1], plain[2], plain[3]])
+            {
+                assert!((played - expected).abs() < 1e-6, "{played} vs {expected}");
+            }
+        }
     }
 }

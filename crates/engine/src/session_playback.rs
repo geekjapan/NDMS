@@ -481,7 +481,8 @@ impl Renderer {
         {
             return midi.player.beat();
         }
-        self.tempo.frame_to_beat(self.position, self.sample_rate)
+        self.tempo
+            .beat_at_sample(self.position as f64, self.sample_rate)
     }
 
     /// Carry insert tails and compensation across a gate update with unchanged routing and inserts.
@@ -885,12 +886,6 @@ impl Renderer {
     /// Read the last applied scene clock change once, including automatic follows.
     pub fn take_scene_clock_change(&mut self) -> Option<SceneClockChange> {
         self.midi.as_mut()?.player.take_scene_clock_change()
-    }
-
-    pub fn has_session_clock(&self) -> bool {
-        self.midi
-            .as_ref()
-            .is_some_and(|midi| midi.uses_player() || midi.player.scene_meter().is_some())
     }
 
     /// Reserve readback for the next span on the control thread. Rendering appends

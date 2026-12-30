@@ -74,7 +74,11 @@ pub struct ExportOptions {
     pub format: ExportFormat,
     pub sample_rate: u32,
     /// Half-open range in frames at the export rate. Defaults to the full arrangement.
+    /// A range starts from silence: effects hear nothing from before it, and notes that are
+    /// already down are struck again (AudioExporter.cs 173-175 at ea4778c2).
     pub range: Option<Range<u64>>,
+    /// Signed distance in frames from the range's first frame to the song position there.
+    pub start_phase: f64,
     pub one_bar_tail: bool,
     pub stem_routing: StemRouting,
     pub stem_destination: StemDestination,
@@ -92,6 +96,7 @@ impl Default for ExportOptions {
             format: ExportFormat::WavF32,
             sample_rate: 48_000,
             range: None,
+            start_phase: 0.0,
             one_bar_tail: false,
             stem_routing: StemRouting::Nota,
             stem_destination: StemDestination::NewFolder,
@@ -133,6 +138,34 @@ pub enum ExportProgress {
         total: u64,
     },
     Publishing,
+}
+
+impl ExportProgress {
+    /// The share of the whole export that is done, or `None` while a renderer is prepared.
+    /// A normalized mix spends 70 % on its render, and normalized stems 15 % on the peak of the
+    /// mix (AudioExporter.cs 47-48, 97-114).
+    pub fn overall(self, normalize: bool) -> Option<f64> {
+        let part = |completed: u64, total: u64| completed as f64 / total.max(1) as f64;
+        Some(match self {
+            Self::Preparing => return None,
+            Self::Rendering { completed, total } => {
+                part(completed, total) * if normalize { 0.7 } else { 1.0 }
+            }
+            Self::Encoding { completed, total } => 0.7 + 0.3 * part(completed, total),
+            Self::MeasuringPeak { completed, total } => 0.15 * part(completed, total),
+            Self::Stem {
+                number,
+                count,
+                completed,
+                total,
+            } => {
+                let base = if normalize { 0.15 } else { 0.0 };
+                let stems = number.saturating_sub(1) as f64 + part(completed, total);
+                base + (1.0 - base) * stems / count.max(1) as f64
+            }
+            Self::Publishing => 1.0,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -193,28 +226,46 @@ pub fn export_mix_with_progress<R: ExportRenderer>(
     destination: &Path,
     options: &ExportOptions,
     cancel: &AtomicBool,
+    prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+    progress: impl FnMut(ExportProgress),
+) -> Result<ExportReport, ExportError> {
+    let parent = publish::destination_parent(destination, cancel)?;
+    let mut stage = NamedTempFile::new_in(parent)?;
+    let file = stage.as_file_mut();
+    let report =
+        write_mix_with_progress(doc, file, destination, options, cancel, prepare, progress)?;
+    stage
+        .into_temp_path()
+        .persist_noclobber(destination)
+        .map_err(|error| publish::destination_error(destination, error.error))?;
+    Ok(report)
+}
+
+/// Write a finished mix for `destination` to `file` and leave the destination alone.
+/// The caller moves the file there, and answers for whatever the move replaces.
+pub fn write_mix_with_progress<R: ExportRenderer>(
+    doc: &ProjectDocument,
+    file: &mut File,
+    destination: &Path,
+    options: &ExportOptions,
+    cancel: &AtomicBool,
     mut prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
     mut progress: impl FnMut(ExportProgress),
 ) -> Result<ExportReport, ExportError> {
-    let parent = publish::destination_parent(destination, cancel)?;
+    let parent = publish::output_parent(destination, cancel)?;
     progress(ExportProgress::Preparing);
     let mut render = Offline::with_renderer(doc, options, cancel, &mut prepare)?;
-    let mut stage = NamedTempFile::new_in(parent)?;
     let gain = if options.normalize {
-        render.normalized(stage.as_file_mut(), parent, &mut progress)?
+        render.normalized(file, parent, &mut progress)?
     } else {
-        render.encode(stage.as_file_mut(), 1.0, |completed, total| {
+        render.encode(file, 1.0, |completed, total| {
             progress(ExportProgress::Rendering { completed, total });
         })?;
         1.0
     };
     progress(ExportProgress::Publishing);
-    stage.as_file().sync_all()?;
+    file.sync_all()?;
     check_cancel(cancel)?;
-    stage
-        .into_temp_path()
-        .persist_noclobber(destination)
-        .map_err(|error| publish::destination_error(destination, error.error))?;
     Ok(ExportReport {
         frames: render.len(),
         gain,
@@ -499,17 +550,19 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
         mut progress: impl FnMut(u64, u64),
         mut process: impl FnMut(&mut R, &mut [Frame]) -> Result<(), ExportError>,
     ) -> Result<(), ExportError> {
-        progress(0, self.range.end);
-        // MIDI voices and DSP state must be the same as playback through the range start.
-        while self.renderer.position() < self.range.start {
-            self.render_next(self.range.start, |renderer, frames| {
-                Ok(renderer.render_block(frames)?)
-            })?;
-            progress(self.renderer.position(), self.range.end);
+        let (start, len) = (self.range.start, self.len());
+        progress(0, len);
+        if start != 0 || self.options.start_phase != 0.0 {
+            self.renderer.seek(start, self.options.start_phase)?;
+            if self.renderer.position() != start {
+                return Err(ExportError::Invalid(
+                    "offline renderer could not start at the range",
+                ));
+            }
         }
         while self.renderer.position() < self.range.end {
             self.render_next(self.range.end, &mut process)?;
-            progress(self.renderer.position(), self.range.end);
+            progress(self.renderer.position() - start, len);
         }
         check_cancel(self.cancel)
     }

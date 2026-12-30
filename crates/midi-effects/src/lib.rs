@@ -166,9 +166,45 @@ impl Output<'_> {
     }
 }
 
+/// One call that Nota makes into a MIDI effect. The song clock is a straight line through it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MidiCall {
+    pub start: u64,
+    pub end: u64,
+    /// Song position of `start`.
+    pub beat: f64,
+    pub samples_per_beat: f64,
+}
+
+impl MidiCall {
+    fn beat_at(self, frame: u64) -> f64 {
+        self.beat + (frame as f64 - self.start as f64) / self.samples_per_beat
+    }
+
+    /// Nota rounds both ends on the song's sample axis (Arpeggiator.h 193).
+    fn sample(self, beat: f64) -> i64 {
+        let nearest = |beat: f64| (beat * self.samples_per_beat + 0.5).floor() as i64;
+        nearest(beat) - nearest(self.beat) + self.start as i64
+    }
+
+    /// Nota rounds the distance from the start of the call and keeps a release that is due
+    /// inside the call off the next one (MidiNoteLength.h 134-139).
+    fn release_sample(self, beat: f64) -> i64 {
+        let distance = ((beat - self.beat) * self.samples_per_beat + 0.5).floor() as i64;
+        let sample = self.start as i64 + distance;
+        let end = self.end as i64;
+        if beat < self.beat_at(self.end) {
+            sample.min(end - 1)
+        } else {
+            sample.max(end)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Block<'a> {
     tempo: &'a TempoMap,
+    call: Option<MidiCall>,
     frame: u64,
     clock: u64,
     frames: u32,
@@ -186,16 +222,20 @@ impl Block<'_> {
     }
 
     fn beat_at(self, offset: u32) -> f64 {
+        let frame = self.frame.saturating_add(u64::from(offset));
+        if let Some(call) = self.call {
+            return call.beat_at(frame);
+        }
         if self.fixed {
             return self.beat + f64::from(offset) / self.spb;
         }
-        self.tempo.frame_to_beat(
-            self.frame.saturating_add(u64::from(offset)),
-            self.sample_rate,
-        )
+        self.tempo.frame_to_beat(frame, self.sample_rate)
     }
 
     fn sample(self, beat: f64) -> i64 {
+        if let Some(call) = self.call {
+            return call.sample(beat);
+        }
         let sample = if self.fixed {
             beat * self.spb
         } else {
@@ -204,8 +244,30 @@ impl Block<'_> {
         (sample + 0.5).floor() as i64
     }
 
+    /// `sample` of the beat at `offset`, without its rounding.
+    fn sample_at(self, offset: u32) -> i64 {
+        if self.call.is_some() {
+            self.frame.saturating_add(u64::from(offset)) as i64
+        } else {
+            self.sample(self.beat_at(offset))
+        }
+    }
+
+    /// The beat one sample after `beat`.
+    fn next_sample(self, beat: f64) -> f64 {
+        self.call.map_or_else(
+            || {
+                self.tempo
+                    .beat_at_sample(self.sample(beat) as f64 + 1., self.sample_rate)
+            },
+            |call| beat + 1. / call.samples_per_beat,
+        )
+    }
+
     fn offset(self, beat: f64) -> u32 {
-        let offset = if self.fixed {
+        let offset = if let Some(call) = self.call {
+            call.release_sample(beat).saturating_sub(self.frame as i64)
+        } else if self.fixed {
             ((beat - self.beat) * self.spb + 0.5).floor() as i64
         } else {
             self.sample(beat).saturating_sub(self.frame as i64)
@@ -214,7 +276,10 @@ impl Block<'_> {
     }
 
     fn spb_at(self, beat: f64) -> f64 {
-        self.sample_rate * 60. / self.tempo.clock_bpm(beat)
+        self.call.map_or_else(
+            || self.sample_rate * 60. / self.tempo.clock_bpm(beat),
+            |call| call.samples_per_beat,
+        )
     }
 
     fn frame_offset(self, frame: u64) -> u32 {
@@ -287,6 +352,7 @@ struct Device {
     /// Controls an editor holds and the values playback last gave them.
     held: Vec<(usize, f32)>,
     effect: Effect,
+    call: Option<MidiCall>,
     observer: Option<MidiEffectObserver>,
     restart_pending: bool,
 }
@@ -297,6 +363,7 @@ impl Device {
             effect: Effect::new(settings.kind),
             held: Vec::with_capacity(settings.params.len()),
             settings,
+            call: None,
             observer: None,
             restart_pending: false,
         }
@@ -364,7 +431,17 @@ impl Device {
         }
     }
 
-    fn process(&mut self, block: Block, input: impl Iterator<Item = Note>, out: &mut Output<'_>) {
+    fn process(
+        &mut self,
+        mut block: Block,
+        input: impl Iterator<Item = Note>,
+        out: &mut Output<'_>,
+    ) {
+        if let Some(call) = self.call {
+            block.beat = call.beat_at(block.frame);
+            block.spb = call.samples_per_beat;
+            block.call = Some(call);
+        }
         if let Effect::Arp(arp) = &mut self.effect
             && !self.settings.bypassed
             && (std::mem::take(&mut self.restart_pending)
@@ -826,6 +903,20 @@ impl MidiChain {
         self.tempo.set_sample_phase(phase);
     }
 
+    /// The host's call around the next frames. Without one every span follows the tempo map.
+    pub fn set_call(&mut self, call: Option<MidiCall>) {
+        for device in &mut self.devices {
+            device.call = call;
+        }
+    }
+
+    /// The part of the call between two splits of this device's own automation.
+    pub fn set_device_call(&mut self, slot: usize, call: MidiCall) {
+        if let Some(device) = self.devices.get_mut(slot) {
+            device.call = Some(call);
+        }
+    }
+
     /// A transport loop wrap shifts beat-clock state but preserves the pending real-time events.
     pub fn time_jump(&mut self, delta_beats: f64) {
         if delta_beats.is_finite() {
@@ -987,6 +1078,7 @@ impl MidiChain {
         };
         let block = Block {
             tempo: &self.tempo,
+            call: None,
             frame,
             clock: self.clock,
             frames,

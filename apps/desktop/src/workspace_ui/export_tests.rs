@@ -154,6 +154,14 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
     let mut renderer = Renderer::prepare(&document, RATE).unwrap();
     assert_eq!(renderer.duration_frames(), 240_000);
     let full_pcm = renderer.render(240_000, 257).unwrap().frames;
+    // A range starts from a seek (AudioExporter.cs 173-175).
+    let mut played_from = |start: u64, phase| {
+        renderer.seek_with_phase(start, phase, false);
+        renderer
+            .render(240_000 - start as usize, 257)
+            .unwrap()
+            .frames
+    };
     let mut workspace = Workspace::new(document, &ctx, false);
     load_arrangement(&mut workspace);
     let mut form = ExportForm::new(&workspace);
@@ -189,10 +197,9 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
         click(&ctx, &mut form, &tree, "Choose destination…"),
         Some(true)
     );
-    assert_eq!(
-        write(&form, Some(84_000..156_000), 72_000),
-        full_pcm[84_000..156_000]
-    );
+    let looped = write(&form, Some(84_000..156_000), 72_000);
+    assert_eq!(looped, played_from(84_000, 0.0)[..72_000]);
+    assert_eq!(looped, full_pcm[84_000..156_000]);
 
     click(&ctx, &mut form, &tree, "Full song");
     let tree = frame(&ctx, &mut form, vec![]).0;
@@ -229,7 +236,9 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
         Some(true)
     );
     let custom = write(&form, Some(84_002..336_000), 251_998);
-    assert_eq!(custom[..155_998], full_pcm[84_002..]);
+    let options = form.draft.options_at(&workspace.song.tempo);
+    assert!((options.start_phase - 0.4).abs() < 1e-9);
+    assert_eq!(custom[..155_998], played_from(84_002, options.start_phase));
     assert!(custom[155_998..].iter().all(|&frame| frame == [0.0; 2]));
 
     click(&ctx, &mut form, &tree, "Track stems");

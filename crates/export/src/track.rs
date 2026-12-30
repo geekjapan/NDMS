@@ -38,27 +38,16 @@ pub fn bounce_range_with_progress<R: FreezeRenderer>(
     sample_rate: u32,
     cancel: &AtomicBool,
     mut prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
-    mut progress: impl FnMut(u64, u64),
+    progress: impl FnMut(u64, u64),
 ) -> Result<Audio, ExportError> {
-    let start = range.start;
     let options = capture_options(doc, track, range, sample_rate, cancel)?;
     let mut render = Offline::with_renderer(doc, &options, cancel, &mut prepare)?;
     render.renderer.prepare_freeze(track)?;
     let pipeline = render.renderer.pipeline_frames(track);
     render.range.end += pipeline as u64;
-    if start != 0 {
-        render.renderer.seek_capture(start)?;
-    }
-    if render.renderer.position() != start {
-        return Err(ExportError::Invalid(
-            "could not seek to the bounce selection",
-        ));
-    }
-    let mut audio = capture(
-        render,
-        |done, end| progress(done.saturating_sub(start), end - start),
-        |renderer, output, tap| renderer.freeze_block(output, track, tap),
-    )?;
+    let mut audio = capture(render, progress, |renderer, output, tap| {
+        renderer.freeze_block(output, track, tap)
+    })?;
     audio.frames.drain(..pipeline);
     Ok(audio)
 }
@@ -234,13 +223,6 @@ fn capture<R: ExportRenderer>(
 
 /// A fresh offline graph with a pre-fader tap that ignores the track's mute/solo suppression.
 pub trait FreezeRenderer: ExportRenderer {
-    fn seek_capture(&mut self, _start: u64) -> Result<(), RenderError> {
-        Err(RenderError::Unsupported {
-            location: "Track capture".into(),
-            feature: "seeking to a bounce selection".into(),
-        })
-    }
-
     /// Returns the latency of the captured track.
     fn prepare_freeze(&mut self, track: usize) -> Result<usize, RenderError>;
 
@@ -258,11 +240,6 @@ pub trait FreezeRenderer: ExportRenderer {
 }
 
 impl FreezeRenderer for Renderer {
-    fn seek_capture(&mut self, start: u64) -> Result<(), RenderError> {
-        self.seek(start);
-        Ok(())
-    }
-
     fn prepare_freeze(&mut self, track: usize) -> Result<usize, RenderError> {
         self.prepare_track_capture(track)?;
         self.track_tap_latency(track)
@@ -284,10 +261,6 @@ impl FreezeRenderer for Renderer {
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 impl FreezeRenderer for ndms_engine::HostedOfflineRenderer {
-    fn seek_capture(&mut self, start: u64) -> Result<(), RenderError> {
-        self.seek(start)
-    }
-
     fn prepare_freeze(&mut self, track: usize) -> Result<usize, RenderError> {
         self.prepare_track_capture(track)
     }

@@ -13,6 +13,7 @@ mod device_actions;
 pub use device_actions::{BuiltinDeviceAction, BuiltinDeviceOutcome};
 pub use ndms_effects::DeviceAction;
 mod external_midi;
+mod host_call;
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -41,7 +42,7 @@ pub use ndms_midi_effects::{DeviceWrites, MIDI_SCOPE_CAPACITY, MidiEffectObserve
 mod loop_fade;
 mod metronome;
 mod modulation;
-pub use metronome::{ClickDestination, ClickSounds, ClickVoice};
+pub use metronome::{ClickDestination, ClickSounds, ClickVoice, HostClick};
 pub use modulation::CvParameterObserver;
 pub use ndms_transport::ClickAccent;
 pub mod system_usage;
@@ -332,6 +333,7 @@ pub struct Renderer {
     modulation: Option<Modulation>,
     metronome: Option<Box<metronome::Metronome>>,
     click_sounds: ClickSounds,
+    stopped_click: metronome::StoppedClick,
     tempo: ndms_transport::TempoMap,
     tempo_lead: TempoLead,
     midi: Option<MidiRender>,
@@ -1115,7 +1117,7 @@ impl Renderer {
             if !preview
                 && let Some(window) = &self.loop_window
                 && self.loop_armed
-                && self.position == window.end_frame(self.tempo.sample_phase())
+                && window.wraps(self.position, self.tempo.sample_phase(), frames == control)
             {
                 if let Some(midi) = &mut self.midi
                     && let capture = midi.routed_capture.get_mut()
@@ -1145,10 +1147,10 @@ impl Renderer {
 
     fn begin_segment(&mut self, frames: usize, control: usize) {
         self.effects.begin_segment(self.position, frames, control);
-        let end = self.effects.track_segment_end();
+        let segment = self.effects.track_segment();
         for track in &mut self.tracks {
             if let TrackSource::Instrument(instrument) = track {
-                instrument.segment_end = end;
+                instrument.segment = segment;
             }
         }
     }
@@ -1168,7 +1170,9 @@ impl Renderer {
         self.loop_armed = true;
         let start = window.frames.start;
         let start_beat = window.beats[0];
-        let old_beat = self.tempo.frame_to_beat(self.position, self.sample_rate);
+        let old_beat = self
+            .tempo
+            .beat_at_sample(self.position as f64, self.sample_rate);
         let phase = window.start_phase;
         if self.midi.as_mut().is_some_and(|midi| {
             midi.wrap_session(start, phase) || midi.retain_midi_on_wrap(start, phase, self.position)
@@ -1248,6 +1252,7 @@ impl Renderer {
                 loop_armed,
                 loop_fade,
                 click_sounds,
+                stopped_click,
                 stereo,
                 track_peaks,
                 mixer_meter,
@@ -1305,10 +1310,10 @@ impl Renderer {
             if let Some(clock) = hosted_clock {
                 clock.set_scene_meter(session_meter);
             }
-            let click = (!preview)
-                .then_some(metronome.as_mut())
-                .flatten()
-                .map(|metronome| {
+            let click = if preview {
+                stopped_click.take(output.len())
+            } else {
+                metronome.as_mut().map(|metronome| {
                     metronome.render(
                         start,
                         output.len(),
@@ -1317,16 +1322,20 @@ impl Renderer {
                         session_meter,
                         click_sounds,
                     )
-                });
+                })
+            };
             let until_wrap = loop_window
                 .as_ref()
                 .filter(|_| *loop_armed)
                 .map(|window| window.end_frame(tempo.sample_phase()).saturating_sub(start));
-            let fade = (!preview)
-                .then(|| loop_fade.gains(output.len(), until_wrap))
-                .flatten();
-            let aux = (click.is_some() || fade.is_some()).then(|| AuxInput {
-                main_gain: fade,
+            let fades = if preview {
+                [None; 2]
+            } else {
+                loop_fade.gains(output.len(), until_wrap)
+            };
+            let faded = fades.iter().any(Option::is_some);
+            let aux = (click.is_some() || faded).then(|| AuxInput {
+                main_gains: fades,
                 ..click.unwrap_or_default()
             });
             if let Some(midi) = midi.as_mut() {
@@ -1612,6 +1621,33 @@ impl Renderer {
         self.swap_click_sounds(&mut previous.click_sounds);
     }
 
+    /// Lend the host's click to this graph, or take it back after the block. The click then runs
+    /// ahead of the loop fade and the Main devices like Nota's (RenderBlockLoop.cpp 645-661).
+    pub fn swap_host_click(&mut self, click: &mut HostClick) {
+        click.swap(
+            &mut self.metronome,
+            &mut self.click_sounds,
+            &mut self.stopped_click,
+        );
+    }
+
+    /// Hand over the click of the next stopped frames, for a device that counts in or previews a
+    /// meter. It runs ahead of the Main devices and fader like Nota's (RenderBlockLoop.cpp
+    /// 644-649). Up to [`MIX_FRAMES`] frames take no allocation.
+    pub fn queue_stopped_click(&mut self, destination: ClickDestination, click: &[Frame]) {
+        match destination {
+            ClickDestination::Main => self.queue_stopped_buses(click, &[]),
+            ClickDestination::Cue => self.queue_stopped_buses(&[], click),
+            ClickDestination::Both => self.queue_stopped_buses(click, click),
+        }
+    }
+
+    /// Like [`Self::queue_stopped_click`], with the Main and Cue parts apart. The Cue part comes
+    /// before the Cue level.
+    pub fn queue_stopped_buses(&mut self, main: &[Frame], cue: &[Frame]) {
+        self.stopped_click.fill(main, cue);
+    }
+
     pub fn click_sounds(&self) -> &ClickSounds {
         &self.click_sounds
     }
@@ -1792,7 +1828,7 @@ impl Renderer {
         }
         if let Some(metronome) = &mut self.metronome {
             metronome.seek(
-                self.tempo.frame_to_beat(frame, self.sample_rate),
+                self.tempo.beat_at_sample(frame as f64, self.sample_rate),
                 self.midi
                     .as_ref()
                     .and_then(|midi| midi.player.scene_meter()),
@@ -2696,7 +2732,7 @@ impl Renderer {
 
     /// Reports whether the prepared graph can produce Cue samples without a caller-supplied input.
     pub fn has_cue_audio(&self) -> bool {
-        self.mixer.has_cue_input() || self.metronome.is_some()
+        self.mixer.has_cue_input() || self.metronome.is_some() || !self.stopped_click.is_empty()
     }
 
     /// Replace selected raw track sources for an offline render. Return true from

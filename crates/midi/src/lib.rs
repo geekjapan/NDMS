@@ -468,6 +468,8 @@ pub struct MidiTimeline {
     has_articulations: bool,
     arrangement_tracks: Vec<Vec<usize>>,
     arrangement_notes: Vec<Option<NoteIndex>>,
+    /// Beats of each Session note, zero for the others.
+    session_lengths: Vec<f32>,
     bend_routes: Vec<Option<BendRoute>>,
     edit: player::EditIndex,
     duration: u64,
@@ -497,6 +499,11 @@ impl MidiTimeline {
         let clock = clip::Clock::new(tempo, sample_rate);
         let mut arrangement = Vec::new();
         for (track_index, track) in timeline.tracks.iter().enumerate() {
+            for clip in track.slots.iter().filter_map(Slot::midi) {
+                for note in &clip.notes {
+                    timeline.session_lengths[note.id as usize] = note.length as f32;
+                }
+            }
             track.schedule_loop_resets(
                 &clock,
                 &mut clip::Sink::new(&mut arrangement, MAX_EVENTS, 0..u64::MAX),
@@ -656,6 +663,17 @@ impl MidiTimeline {
         }
     }
 
+    /// The render position of `sample` when the song started `phase` samples off the grid.
+    /// Only positions read from a tempo lane carry the rounding of its table.
+    pub(crate) fn displaced(&self, sample: f64, phase: f64) -> f64 {
+        let sample = sample - phase;
+        if self.tempo_lane {
+            clip::snap_sample(sample)
+        } else {
+            sample
+        }
+    }
+
     /// Play prepared events against an origin displaced from `start_frame` by up to half a sample.
     pub fn arrangement_track_events_with_phase(
         &self,
@@ -684,7 +702,7 @@ impl MidiTimeline {
             .filter_map(|mut entry| {
                 let original_frame = entry.frame;
                 if entry.sample.is_finite() {
-                    let sample = clip::snap_sample(entry.sample - phase);
+                    let sample = self.displaced(entry.sample, phase);
                     if sample < 0.0 {
                         return None;
                     }
@@ -860,12 +878,26 @@ impl MidiTimeline {
         self.bend_routes.get(source as usize).copied().flatten()
     }
 
-    pub fn arrangement_note_length_beats(&self, note_id: u64) -> Option<f64> {
+    /// The length that Nota hands to a MIDI effect with a clip note's onset. `call` is the first
+    /// frame and the samples per beat of the host's call.
+    pub fn note_length_beats(&self, note_id: u64, call: Option<(u64, f64)>) -> Option<f64> {
         let note_id = self.edit.source(note_id);
         let source = (note_id >> 32) as usize;
-        let index = self.arrangement_notes.get(source).copied().flatten()?;
+        let Some(index) = self.arrangement_notes.get(source).copied().flatten() else {
+            // Session notes carry their beats (RenderSessionAndMonitor.cpp 98-101).
+            let length = *self.session_lengths.get(source)?;
+            return (length > 0.0).then_some(f64::from(length));
+        };
         let clip = &self.tracks[index.track].arrangements[index.clip];
-        clip.note_length(&clip.notes[index.note], note_id as u32)
+        let note = &clip.notes[index.note];
+        let Some((start, samples_per_beat)) = call else {
+            return clip.note_length(note, note_id as u32);
+        };
+        // Arrangement notes carry their samples over the call's tempo. A note chased into the call
+        // has no length until its release (RenderMidiAndSynth.cpp 132-151).
+        let clock = clip::Clock::new(&self.tempo, self.sample_rate);
+        let (on, off) = clip.note_span(note, note_id as u32, &clock)?;
+        (on >= start as f64 - 0.5).then_some((off - on) / samples_per_beat)
     }
 
     /// Release channels on this snapshot's destinations before switching graphs or bindings.

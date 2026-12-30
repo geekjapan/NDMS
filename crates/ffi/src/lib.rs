@@ -675,6 +675,8 @@ unsafe fn render(
             None
         };
         const BLOCK: usize = 512;
+        // The most frames that a device of Nota sees at once (RenderTypes.h 42).
+        const CALL: usize = 16_384;
         let frames = frames as usize;
         // The monitor delay follows the host period, not the offline scratch size.
         let large_monitor = frames > BLOCK
@@ -704,6 +706,9 @@ unsafe fn render(
         for start in (0..frames).step_by(size) {
             let chunk = &mut block[..(frames - start).min(size)];
             let cue_chunk = (!cue.is_null()).then(|| &mut cue_block[..chunk.len()]);
+            if start % CALL == 0 {
+                engine.call = Some((frames - start).min(CALL));
+            }
             let (beat, count_in) = if device_block {
                 engine.render_device(chunk, cue_chunk)?
             } else {

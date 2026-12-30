@@ -6,7 +6,6 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 flacenc = { version = "0.5.1", default-features = false }
-hound = "3.5.1"
 mp3lame-encoder = { version = "0.3.0", features = ["std"] }
 ndms-effects = { path = "../effects" }
 ndms-engine = { path = "../engine" }
@@ -24,6 +23,7 @@ rustix = { version = "1.1", features = ["fs"] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+hound = "3.5.1"
 ndms-custom = { path = "../custom" }
 ndms-import = { path = "../import" }
 

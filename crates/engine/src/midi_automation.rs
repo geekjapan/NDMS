@@ -8,7 +8,11 @@ use ndms_project::ProjectDocument;
 use ndms_racks::{RackKind, RackState};
 use serde_json::Value;
 
-use crate::{RenderError, instrument_automation::AutomationClock};
+use crate::{
+    RenderError,
+    host_call::HostCall,
+    instrument_automation::{AutomationClock, Grid},
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Sampling {
@@ -298,6 +302,38 @@ impl MidiAutomation {
         }
     }
 
+    /// The pieces of `call` that Nota renders around `frame`: one for every macro lane together
+    /// and, inside it, one for each child with lanes of its own.
+    pub(crate) fn pieces(
+        &self,
+        clock: AutomationClock<'_>,
+        (frame, beat): (u64, f64),
+        mut call: HostCall,
+        mut set: impl FnMut(Option<(usize, usize)>, HostCall),
+    ) {
+        let lanes = || self.lanes.iter().filter(|lane| !lane.driven_by_cv);
+        let grid = Grid::new(clock, frame);
+        let split = |mut piece: HostCall, child| {
+            for lane in lanes().filter(|lane| lane.child == child) {
+                let mut span = piece.left(frame);
+                let sample = |beat| grid.sample(beat);
+                lane.curve
+                    .sample_piece(grid.frame, beat, |_| beat, sample, &mut span);
+                let start = lane.curve.piece_start(grid.frame, beat, sample);
+                piece = HostCall {
+                    start: piece.start.max(grid.song_frame(start)),
+                    end: frame.saturating_add(span as u64),
+                };
+            }
+            piece
+        };
+        call = split(call, None);
+        set(None, call);
+        for lane in lanes().filter(|lane| lane.child.is_some()) {
+            set(lane.child, split(call, lane.child));
+        }
+    }
+
     pub(crate) fn apply(
         &self,
         (clock, sampling): (AutomationClock<'_>, Sampling),
@@ -306,15 +342,16 @@ impl MidiAutomation {
         span: &mut usize,
         mut set: impl FnMut(Option<(usize, usize)>, usize, f32),
     ) {
+        let grid = Grid::new(clock, frame);
         for lane in self.lanes.iter().filter(|lane| !lane.driven_by_cv) {
             let value = match sampling {
                 Sampling::Parked(beat) => lane.curve.value_at(beat),
                 Sampling::BlockStart => lane.curve.value_at(beat),
                 Sampling::SongGrid => lane.curve.sample_piece(
-                    frame,
+                    grid.frame,
                     beat,
-                    |frame| clock.beat(frame),
-                    |beat| clock.sample(beat),
+                    |frame| grid.beat(frame),
+                    |beat| grid.sample(beat),
                     span,
                 ),
             };

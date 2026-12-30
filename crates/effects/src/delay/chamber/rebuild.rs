@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{ChamberWaves, EffectError, Frame, build, ir, kernel::Kernel};
+use super::{ChamberWaves, EffectError, Frame, Fused, build, ir, kernel::Kernel};
 
 const CROSSFADE: usize = 1536;
 const RAMP: usize = 1024;
@@ -404,7 +404,7 @@ impl Convolution {
             if self.morph_pos >= CROSSFADE as isize {
                 self.retire_morph();
             }
-            std::array::from_fn(|i| current[i] * new_gain + previous[i] * old_gain)
+            std::array::from_fn(|i| current[i].fma(new_gain, previous[i] * old_gain))
         } else {
             self.current.kernel.tick(input)
         };
@@ -418,7 +418,7 @@ impl Convolution {
         if let Some(old) = &mut self.ramp {
             let previous = old.kernel.tick([0.0; 2]);
             let gain = 1.0 - self.ramp_pos as f32 / RAMP as f32;
-            out = std::array::from_fn(|i| out[i] + previous[i] * gain);
+            out = std::array::from_fn(|i| previous[i].fma(gain, out[i]));
             self.ramp_pos += 1;
             if self.ramp_pos >= RAMP {
                 self.shared.retire(self.ramp.take().unwrap());
@@ -515,7 +515,8 @@ mod tests {
                 } else if i < 2048 + CROSSFADE {
                     let phase = (i - 2048) as f32 / CROSSFADE as f32;
                     let (wet, dry) = (phase * std::f32::consts::FRAC_PI_2).sin_cos();
-                    std::array::from_fn(|ch| b[ch] * wet + a[ch] * dry)
+                    // Chamber.cpp 303-307 adds the new kernel to the faded old one.
+                    std::array::from_fn(|ch| b[ch].fma(wet, a[ch] * dry))
                 } else {
                     b
                 };

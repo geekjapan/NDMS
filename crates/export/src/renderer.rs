@@ -13,6 +13,14 @@ pub trait ExportRenderer {
         Ok(())
     }
 
+    /// Start from silence at a frame and its signed distance from the song position.
+    fn seek(&mut self, _frame: u64, _phase: f64) -> Result<(), RenderError> {
+        Err(RenderError::Unsupported {
+            location: "Offline output".into(),
+            feature: "a range that starts after the song's first frame".into(),
+        })
+    }
+
     /// Advance by the exact output frame count. Processing failures must be reported.
     fn render_block(&mut self, output: &mut [[f32; 2]]) -> Result<(), RenderError>;
 }
@@ -28,6 +36,11 @@ impl ExportRenderer for Renderer {
 
     fn duration_frames(&self) -> u64 {
         Renderer::duration_frames(self)
+    }
+
+    fn seek(&mut self, frame: u64, phase: f64) -> Result<(), RenderError> {
+        self.seek_with_phase(frame, phase, false);
+        Ok(())
     }
 
     fn validate_for_export(&self) -> Result<(), RenderError> {
@@ -62,6 +75,11 @@ impl ExportRenderer for ParallelOfflineRenderer {
         self.duration_frames()
     }
 
+    fn seek(&mut self, frame: u64, phase: f64) -> Result<(), RenderError> {
+        self.seek_with_phase(frame, phase);
+        Ok(())
+    }
+
     fn render_block(&mut self, output: &mut [[f32; 2]]) -> Result<(), RenderError> {
         self.process(output)
     }
@@ -82,6 +100,10 @@ impl ExportRenderer for ndms_engine::HostedOfflineRenderer {
 
     fn duration_frames(&self) -> u64 {
         ndms_engine::HostedOfflineRenderer::duration_frames(self)
+    }
+
+    fn seek(&mut self, frame: u64, phase: f64) -> Result<(), RenderError> {
+        self.seek_with_phase(frame, phase)
     }
 
     fn render_block(&mut self, output: &mut [[f32; 2]]) -> Result<(), RenderError> {

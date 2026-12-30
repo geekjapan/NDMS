@@ -58,28 +58,17 @@ impl Desktop {
         let Some(export) = &self.export else { return };
         let language = self.settings.preview().ui_language();
         let tr = |label: &'static str| language.text(label);
-        let (label, progress) = match export.progress() {
-            ExportProgress::Preparing => (tr("Preparing export…").into(), None),
-            ExportProgress::Rendering { completed, total } => {
-                (tr("Rendering audio…").into(), fraction(completed, total))
+        // One bar runs through every step, as in Nota (MainWindow.Files.cs 128-131).
+        let (step, progress) = export.progress();
+        let label = match step {
+            ExportProgress::Preparing => tr("Preparing export…").into(),
+            ExportProgress::Rendering { .. } => tr("Rendering audio…").into(),
+            ExportProgress::MeasuringPeak { .. } => tr("Measuring audio peaks…").into(),
+            ExportProgress::Encoding { .. } => tr("Encoding audio…").into(),
+            ExportProgress::Stem { number, count, .. } => {
+                format!("{} {number}/{count}", tr("Rendering stem"))
             }
-            ExportProgress::MeasuringPeak { completed, total } => (
-                tr("Measuring audio peaks…").into(),
-                fraction(completed, total),
-            ),
-            ExportProgress::Encoding { completed, total } => {
-                (tr("Encoding audio…").into(), fraction(completed, total))
-            }
-            ExportProgress::Stem {
-                number,
-                count,
-                completed,
-                total,
-            } => (
-                format!("{} {number}/{count}", tr("Rendering stem")),
-                fraction(completed, total),
-            ),
-            ExportProgress::Publishing => (tr("Finishing export…").into(), None),
+            ExportProgress::Publishing => tr("Finishing export…").into(),
         };
         let title = tr(match export.mode {
             ExportMode::Mix => "Exporting audio…",

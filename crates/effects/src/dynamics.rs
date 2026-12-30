@@ -75,21 +75,6 @@ fn follow(value: f32, target: f32, retain: f64) -> f32 {
     (retain * f64::from(value) + (1.0 - retain) * f64::from(target)) as f32
 }
 
-fn fast_gain(db: f32) -> f32 {
-    fast_exp2(db * 0.166_096_4)
-}
-
-fn fast_exp2(x: f32) -> f32 {
-    let x = x.clamp(-60.0, 60.0);
-    let whole = x.floor();
-    let f = x - whole;
-    let p = 1.0
-        + f * (std::f32::consts::LN_2
-            + f * (0.240_226_5
-                + f * (0.055_504_11 + f * (0.009_618_13 + f * (0.001_333_36 + f * 0.000_154_04)))));
-    p * f32::from_bits(((whole as i32 + 127) as u32) << 23)
-}
-
 struct Delay {
     frames: Vec<Frame>,
     write: usize,

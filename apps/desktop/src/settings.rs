@@ -2756,6 +2756,7 @@ impl Language {
                 "このプラットフォームではプラグインのオフラインレンダリングができません。"
             }
             "Cancel export" => "書き出しをキャンセル",
+            "Replace existing file?" => "既存のファイルを置き換えますか？",
             "Preparing export…" => "書き出しを準備中…",
             "Rendering audio…" => "音声をレンダリング中…",
             "Measuring audio peaks…" => "音声のピークを測定中…",

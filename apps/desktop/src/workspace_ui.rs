@@ -11,6 +11,7 @@ use std::{
     time::Instant,
 };
 
+use crate::custom_devices::export::Confirmation;
 use crate::edit_grid::{GridScale, GridTarget};
 use crate::midi_monitor::cue_learn::{Transport, transport_menu};
 use crate::palette::DetachedOrigin;
@@ -3888,20 +3889,35 @@ impl Desktop {
                 }
             }
             Modal::Export(mut form) => {
-                let result = egui::Modal::new("export-audio".into())
-                    .show(ctx, |ui| form.show(ui, &translation));
-                match result.inner {
-                    Some(true) => match self.begin_export(&form.draft, ctx, None) {
+                let mut destination = None;
+                let result = egui::Modal::new("export-audio".into()).show(ctx, |ui| {
+                    let choice = form.show(ui, &translation);
+                    destination = Confirmation::show(&mut form.replacement, ui);
+                    choice
+                });
+                if result.inner == Some(true)
+                    && let Some(path) = self.choose_export(&form.draft, None)
+                {
+                    destination = match form.draft.mode {
+                        // The dialog can confirm another name than the one with the extension,
+                        // and some portals do not ask at all.
+                        files::ExportMode::Mix => {
+                            Confirmation::select(&mut form.replacement, path, ())
+                        }
+                        files::ExportMode::Stems => Some((path.into(), ())),
+                    };
+                }
+                if let Some((destination, ())) = destination {
+                    match self.start_export(&form.draft, destination, ctx, None) {
                         Ok(true) => self.export_form = Some(form),
                         Ok(false) => self.modal = Some(Modal::Export(form)),
                         Err(error) => {
                             self.error("Could not start export", error);
                             self.modal = Some(Modal::Export(form));
                         }
-                    },
-                    Some(false) => {}
-                    None if result.should_close() => {}
-                    None => self.modal = Some(Modal::Export(form)),
+                    }
+                } else if result.inner != Some(false) && !result.should_close() {
+                    self.modal = Some(Modal::Export(form));
                 }
             }
             Modal::ExportFailed { form, error } => {

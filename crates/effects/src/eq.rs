@@ -10,8 +10,9 @@ mod linear;
 pub(crate) mod natural;
 mod observation;
 
+use crate::fast_math::{db_to_linear, exp2, log2};
 use crate::idle::DeviceCall;
-use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor, db_gain};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, Fused, ProcessContext, Processor};
 use filter::{Coefficients, STAGES, Shape};
 use linear::Linear;
 use natural::Natural;
@@ -77,6 +78,7 @@ pub(crate) fn prepare(
         target: bands,
         bands: Default::default(),
         solo: Default::default(),
+        soloed: None,
         auto_target: 1.0,
         output_target: 1.0,
         gains: None,
@@ -90,6 +92,7 @@ pub(crate) fn prepare(
         call: DeviceCall::default(),
         kernel_changed: true,
         kernel_solo: false,
+        heard: false,
     });
     eq.update_kernel(0);
     Ok(eq)
@@ -154,6 +157,16 @@ struct Band {
     controls: [f64; 3],
 }
 
+impl Band {
+    fn frequency(&self) -> f64 {
+        frequency_of(self.controls)
+    }
+}
+
+fn frequency_of(controls: [f64; 3]) -> f64 {
+    f64::from(exp2(controls[0] as f32))
+}
+
 fn target_band(params: &[f32; PARAMS], band: usize, rate: f64) -> Band {
     let base = band * 5;
     let route = [
@@ -169,20 +182,11 @@ fn target_band(params: &[f32; PARAMS], band: usize, rate: f64) -> Band {
         slope: params[40 + band].round() as usize,
         route,
         controls: [
-            f64::from(native_log2(params[base + 2].min((rate * 0.49) as f32))),
+            f64::from(log2(params[base + 2].min((rate * 0.49) as f32))),
             f64::from(params[base + 3]) * (f64::from(params[SCALE]) * 0.01),
-            f64::from(native_log2(params[base + 4])),
+            f64::from(log2(params[base + 4])),
         ],
     }
-}
-
-pub(crate) fn native_log2(value: f32) -> f32 {
-    let bits = value.to_bits();
-    let exponent = ((bits >> 23) as i32 - 127) as f32;
-    let m = f32::from_bits(bits & 0x007f_ffff | 0x3f80_0000) - 1.0;
-    exponent
-        + m * (1.441_740_3
-            + m * (-0.707_770_17 + m * (0.412_344_22 + m * (-0.190_319_03 + m * 0.044_004_69))))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -193,26 +197,30 @@ struct Cascade {
 
 impl Cascade {
     fn from_band(band: Band, rate: f64, adaptive: bool) -> Self {
-        let mut output = Self::default();
-        if band.enabled {
-            let frequency = f64::from((band.controls[0] as f32).exp2());
-            let gain = band.controls[1];
-            let q = f64::from((band.controls[2] as f32).exp2());
-            let q = if adaptive && band.shape == Shape::Bell {
-                q * (1.0 + 0.045 * gain.abs())
-            } else {
-                q
-            };
-            output.len = filter::build(
-                &mut output.coefficients,
-                band.shape,
-                band.slope,
-                rate,
-                frequency,
-                gain,
-                q,
-            );
+        if !band.enabled {
+            return Self::default();
         }
+        let [_, gain, q] = band.controls;
+        let q = f64::from(exp2(q as f32));
+        let q = if adaptive && band.shape == Shape::Bell {
+            q * (1.0 + 0.045 * gain.abs())
+        } else {
+            q
+        };
+        Self::build(band.shape, band.slope, rate, [band.frequency(), gain, q])
+    }
+
+    fn build(shape: Shape, slope: usize, rate: f64, [frequency, gain, q]: [f64; 3]) -> Self {
+        let mut output = Self::default();
+        output.len = filter::build(
+            &mut output.coefficients,
+            shape,
+            slope,
+            rate,
+            frequency,
+            gain,
+            q,
+        );
         output
     }
 
@@ -306,12 +314,15 @@ impl BandDsp {
         } else {
             band.controls = *self.controls.get_or_insert(band.controls);
         }
-        let cascade = Cascade::from_band(band, rate, adaptive);
-        if self.cascade.len != cascade.len || self.route != band.route {
+        self.install(Cascade::from_band(band, rate, adaptive), band.route);
+    }
+
+    fn install(&mut self, cascade: Cascade, route: Route) {
+        if self.cascade.len != cascade.len || self.route != route {
             self.history = Default::default();
         }
         self.cascade = cascade;
-        self.route = band.route;
+        self.route = route;
     }
 
     fn glide(&mut self, band: Band, ratio: f64, rate: f64, adaptive: bool) {
@@ -384,6 +395,7 @@ struct Eq {
     target: [Band; BANDS],
     bands: [BandDsp; BANDS],
     solo: BandDsp,
+    soloed: Option<(usize, Shape)>,
     auto_target: f64,
     output_target: f64,
     gains: Option<[f64; 2]>,
@@ -397,6 +409,8 @@ struct Eq {
     call: DeviceCall,
     kernel_changed: bool,
     kernel_solo: bool,
+    /// The linear-phase filter has played a call since it was prepared or reset.
+    heard: bool,
 }
 
 impl Eq {
@@ -410,33 +424,8 @@ impl Eq {
                 state.refresh(band, rate, adaptive);
             }
         }
-        if let Some(index) = (self.params[SOLO].round() as usize).checked_sub(1) {
-            let mut solo = self.target[index];
-            solo.enabled = true;
-            solo.controls[1] = 0.0;
-            use Shape::*;
-            let mut direct = false;
-            match solo.shape {
-                LowCut | HighCut | BandPass => {}
-                LowShelf | HighShelf => {
-                    solo.shape = if solo.shape == LowShelf {
-                        HighCut
-                    } else {
-                        LowCut
-                    };
-                    solo.controls[2] = FRAC_1_SQRT_2.log2();
-                    solo.slope = 0;
-                }
-                Bell | Notch | AllPass => solo.shape = BandPass,
-                TiltShelf | FlatTilt => direct = true,
-            }
-            self.solo.controls = Some(solo.controls);
-            self.solo.refresh(solo, self.rate, false);
-            if direct {
-                self.solo.cascade.len = 0;
-            }
-        }
-        self.output_target = f64::from(db_gain(self.params[OUTPUT]));
+        self.update_solo();
+        self.output_target = f64::from(db_to_linear(self.params[OUTPUT]));
         self.auto_target = if self.params[AUTO_GAIN] >= 0.5 {
             let cascades = build_bands(self.target, self.rate, adaptive);
             let ratio = 20_000_f64.min(0.45 * self.rate) / 20.0;
@@ -464,10 +453,42 @@ impl Eq {
                 })
                 .sum::<f64>()
                 / 48.0;
-            f64::from(db_gain((-db).clamp(-12.0, 12.0) as f32))
+            f64::from(db_to_linear((-db).clamp(-12.0, 12.0) as f32))
         } else {
             1.0
         };
+    }
+
+    /// Audition one band. Nota reads its authored frequency and Q here, not the
+    /// glided logarithms, and clears the filter whenever another band is chosen.
+    fn update_solo(&mut self) {
+        use Shape::*;
+        let Some(index) = (self.params[SOLO].round() as usize).checked_sub(1) else {
+            self.soloed = None;
+            return;
+        };
+        let band = self.target[index];
+        let key = Some((index, band.shape));
+        if self.soloed != key {
+            self.soloed = key;
+            self.solo.history = Default::default();
+        }
+        let frequency = f64::from(self.params[index * 5 + 2]).min(self.rate * 0.49);
+        let q = f64::from(self.params[index * 5 + 4]);
+        let (shape, slope, q) = match band.shape {
+            LowCut | HighCut | BandPass => (band.shape, band.slope, q),
+            LowShelf => (HighCut, 0, FRAC_1_SQRT_2),
+            HighShelf => (LowCut, 0, FRAC_1_SQRT_2),
+            Bell | Notch | AllPass => (BandPass, 0, q),
+            TiltShelf | FlatTilt => {
+                self.solo.install(Cascade::default(), band.route);
+                return;
+            }
+        };
+        self.solo.install(
+            Cascade::build(shape, slope, self.rate, [frequency, 0.0, q]),
+            band.route,
+        );
     }
 }
 
@@ -570,6 +591,7 @@ impl Processor for Eq {
                 .all(|(state, band)| state.arrived(band));
         self.bands = Default::default();
         self.solo = Default::default();
+        self.soloed = None;
         self.gains = None;
         self.dc = [0.0; 2];
         self.control_remaining = 0;
@@ -580,6 +602,7 @@ impl Processor for Eq {
         }
         match &mut self.phase {
             Phase::Linear(linear) => {
+                self.heard = false;
                 linear.reset(settled);
                 if settled {
                     let adaptive = self.params[ADAPTIVE_Q] >= 0.5;
@@ -698,7 +721,7 @@ impl Processor for Eq {
         let sidechain = context
             .sidechain
             .filter(|key| key.frames.len() >= frames.len());
-        let key_gain = sidechain.map_or(0.0, |key| db_gain(key.gain_db));
+        let key_gain = sidechain.map_or(0.0, |key| db_to_linear(key.gain_db));
         let key_frame = |index: usize| {
             sidechain.map_or([0.0; 2], |key| key.frames[index].map(|x| x * key_gain))
         };
@@ -725,6 +748,15 @@ impl Processor for Eq {
         let dc_alpha = (TAU * 10.0 / self.rate).clamp(1e-5, 0.05) as f32;
         let targets = [self.auto_target, self.output_target];
         let gains = self.gains.get_or_insert(targets);
+        // Nota scales in single precision once both gains have arrived.
+        let steady = gains
+            .iter()
+            .zip(targets)
+            .all(|(current, target)| (target - current).abs() < 1.0e-12)
+            .then(|| {
+                *gains = targets;
+                (targets[0] * targets[1]) as f32
+            });
         let rate = self.phase.rate(self.rate);
         let active = self.target.iter().any(|band| band.enabled);
         if matches!(self.phase, Phase::Zero)
@@ -808,17 +840,23 @@ impl Processor for Eq {
                     .run(frame.map(f64::from), true)
                     .map(|sample| sample as f32);
             }
-            for (current, target) in gains.iter_mut().zip(targets) {
-                *current += self.ratio * (target - *current);
+            if steady.is_none() {
+                for (current, target) in gains.iter_mut().zip(targets) {
+                    *current += self.ratio * (target - *current);
+                }
             }
             for (channel, sample) in frame.iter_mut().enumerate() {
                 if warm {
                     let input = sample.clamp(-2.0, 2.0);
-                    let shaped = input - 0.002 * input * input * input + 0.0012 * input * input;
-                    self.dc[channel] += dc_alpha * (shaped - self.dc[channel]);
+                    let cubed = 0.002 * input * input;
+                    let shaped = (0.0012 * input).fma(input, (-cubed).fma(input, input));
+                    self.dc[channel] = dc_alpha.fma(shaped - self.dc[channel], self.dc[channel]);
                     *sample = shaped - self.dc[channel];
                 }
-                *sample = (f64::from(*sample) * gains[0] * gains[1]) as f32;
+                *sample = match steady {
+                    Some(gain) => *sample * gain,
+                    None => (f64::from(*sample) * (gains[0] * gains[1])) as f32,
+                };
                 peak = peak.max(sample.abs());
             }
             if let Some(meter) = &mut self.meter {
@@ -849,6 +887,14 @@ impl Eq {
             return;
         }
         self.kernel_solo = solo;
+        // The first call starts at the settings that it finds, not at the prepared ones
+        // (`fresh` in EqDsp.cpp 156-162).
+        if remaining > 0 && !std::mem::replace(&mut self.heard, true) && write {
+            linear.reset(false);
+            for state in &mut self.bands {
+                state.controls = None;
+            }
+        }
         let adaptive = self.params[ADAPTIVE_Q] >= 0.5;
         if write {
             for (state, &band) in self.bands.iter_mut().zip(&self.target) {
@@ -896,7 +942,7 @@ fn linear_response(
         let h = if band.slope == 8 && matches!(band.shape, Shape::LowCut | Shape::HighCut) {
             brickwall_gain(
                 frequency,
-                state.controls.unwrap_or(band.controls)[0].exp2(),
+                frequency_of(state.controls.unwrap_or(band.controls)),
                 step,
                 band.shape == Shape::LowCut,
             )

@@ -2,9 +2,8 @@
 // Adapted from Nota's effects/compressor/Compressor.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use super::{
-    Delay, Param, Ramp, Svf, SvfState, fast_gain, follow, initial, param, parameter_index, retain,
-};
+use super::{Delay, Param, Ramp, Svf, SvfState, follow, initial, param, parameter_index, retain};
+use crate::fast_math::db_to_linear;
 use crate::{
     CompressorObserver, DeviceState, EffectError, Frame, ProcessContext, Processor, Sidechain,
     compressor_observer::Telemetry,
@@ -252,11 +251,11 @@ impl Compressor {
             *frame = if listen {
                 filtered
             } else if linked {
-                let gain = (1.0 - mix) + mix * fast_gain(makeup - reduction[0]);
+                let gain = (1.0 - mix) + mix * db_to_linear(makeup - reduction[0]);
                 dry.map(|sample| sample * gain)
             } else {
                 std::array::from_fn(|c| {
-                    dry[c] * ((1.0 - mix) + mix * fast_gain(makeup - reduction[c]))
+                    dry[c] * ((1.0 - mix) + mix * db_to_linear(makeup - reduction[c]))
                 })
             };
             if let Some(telemetry) = &mut self.telemetry {

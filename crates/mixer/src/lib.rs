@@ -111,8 +111,9 @@ impl<'a> Sidechain<'a> {
 pub struct AuxInput<'a> {
     pub main: Option<&'a [Frame]>,
     pub cue: Option<&'a [Frame]>,
-    /// Gain for each frame of the Main mix, `main` included, ahead of its devices and fader.
-    pub main_gain: Option<&'a [f32]>,
+    /// Gains for each frame of the Main mix, `main` included, ahead of its devices and fader.
+    /// They multiply the mix one after the other.
+    pub main_gains: [Option<&'a [f32]>; 2],
 }
 
 #[derive(Debug, Error)]
@@ -276,8 +277,14 @@ impl Wave<'_> {
             // SAFETY: strands of a wave are disjoint and only read stages that
             // finished in an earlier step or earlier in this strand.
             unsafe {
-                self.block
-                    .render(self.stages, stage, start, filled, (None, None), processors);
+                self.block.render(
+                    self.stages,
+                    stage,
+                    start,
+                    filled,
+                    (None, [None; 2]),
+                    processors,
+                );
             }
         }
     }
@@ -308,7 +315,7 @@ impl Block<'_> {
         index: usize,
         start: u64,
         filled: bool,
-        (aux, gain): (Option<&[Frame]>, Option<&[f32]>),
+        (aux, gains): (Option<&[Frame]>, [Option<&[f32]>; 2]),
         processors: &mut impl Processors,
     ) {
         let frames = self.beats.len();
@@ -368,7 +375,7 @@ impl Block<'_> {
                 frame[1] += value[1];
             }
         }
-        if let Some(gain) = gain {
+        for gain in gains.into_iter().flatten() {
             for (frame, gain) in buffer.iter_mut().zip(gain) {
                 *frame = frame.map(|sample| sample * gain);
             }
@@ -793,7 +800,7 @@ impl Mixer {
             for input in [aux.main, aux.cue].into_iter().flatten() {
                 assert_eq!(input.len(), main.len());
             }
-            if let Some(gain) = aux.main_gain {
+            for gain in aux.main_gains.into_iter().flatten() {
                 assert_eq!(gain.len(), main.len());
             }
         }
@@ -834,9 +841,10 @@ impl Mixer {
                 beats.fill(beat);
             } else if self.graph.automated {
                 for (offset, beat) in beats.iter_mut().enumerate() {
-                    *beat = self
-                        .tempo
-                        .frame_to_beat(start.saturating_add(offset as u64), self.sample_rate);
+                    *beat = self.tempo.beat_at_sample(
+                        start.saturating_add(offset as u64) as f64,
+                        self.sample_rate,
+                    );
                 }
             }
             let silent = &self.silent[..block.len()];
@@ -882,14 +890,14 @@ impl Mixer {
                 if i == self.graph.cue && !cue_active {
                     continue;
                 }
-                let (add, gain) = match aux {
-                    Some(aux) if i == self.graph.main_input => (aux.main, aux.main_gain),
-                    Some(aux) if i == self.graph.cue => (aux.cue, None),
-                    _ => (None, None),
+                let (add, gains) = match aux {
+                    Some(aux) if i == self.graph.main_input => (aux.main, aux.main_gains),
+                    Some(aux) if i == self.graph.cue => (aux.cue, [None; 2]),
+                    _ => (None, [None; 2]),
                 };
                 let aux = (
                     add.map(|add| &add[offset..end]),
-                    gain.map(|gain| &gain[offset..end]),
+                    gains.map(|gain| gain.map(|gain| &gain[offset..end])),
                 );
                 // SAFETY: steps run one at a time on this thread, after the
                 // stages they read.
@@ -986,7 +994,8 @@ impl Mixer {
     }
 
     pub fn hold_automation_at(&mut self, frame: Option<u64>) {
-        self.held_beat = frame.map(|frame| self.tempo.frame_to_beat(frame, self.sample_rate));
+        self.held_beat =
+            frame.map(|frame| self.tempo.beat_at_sample(frame as f64, self.sample_rate));
         if let Some(beat) = self.held_beat {
             self.last_beat = beat;
             self.has_processed = true;

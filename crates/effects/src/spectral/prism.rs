@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::parameter_index;
+use crate::fast_math::{db_to_linear, exp2, linear_to_db, log2};
 use crate::idle::{SleepGate, replay};
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 use std::f32::consts::SQRT_2;
@@ -208,8 +209,8 @@ struct BandConfig {
 
 impl BandConfig {
     fn new(params: &[f32], amount: f32, auto_makeup: bool, rate: f64) -> Self {
-        let attack_ms = |value: f32| 0.1 * f64::from(fast_exp2(value * fast_log2(3000.0)));
-        let release_ms = |value: f32| 5.0 * f64::from(fast_exp2(value * fast_log2(600.0)));
+        let attack_ms = |value: f32| 0.1 * f64::from(exp2(value * log2(3000.0)));
+        let release_ms = |value: f32| 5.0 * f64::from(exp2(value * log2(600.0)));
         let coefficient = |ms: f64| (-1.0 / (ms * 0.001 * rate)).exp() as f32;
         let threshold = (-60.0 + 60.0 * f64::from(params[0])) as f32;
         let slope = params[1] * amount;
@@ -277,31 +278,6 @@ fn knee(level: f32, width: f32) -> f32 {
     }
 }
 
-fn fast_exp2(x: f32) -> f32 {
-    let x = x.clamp(-60.0, 60.0);
-    let integer = x.floor();
-    let f = x - integer;
-    let p = 1.0
-        + f * (std::f32::consts::LN_2
-            + f * (0.240_226_5
-                + f * (0.055_504_11 + f * (0.009_618_13 + f * (0.001_333_36 + f * 0.000_154_04)))));
-    p * f32::from_bits(((integer as i32 + 127) as u32) << 23)
-}
-
-fn fast_log2(x: f32) -> f32 {
-    let bits = x.to_bits();
-    let exponent = (bits >> 23) as i32 - 127;
-    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000) - 1.0;
-    let p = m
-        * (1.441_740_3
-            + m * (-0.707_770_17 + m * (0.412_344_22 + m * (-0.190_319_03 + m * 0.044_004_69))));
-    exponent as f32 + p
-}
-
-fn gain(db: f32) -> f32 {
-    fast_exp2(db * 0.166_096_4)
-}
-
 impl Band {
     fn update(
         &mut self,
@@ -346,20 +322,20 @@ impl Band {
         self.below_threshold += smooth * (config.below.threshold - self.below_threshold);
         self.below_slope += smooth * (config.below.slope - self.below_slope);
         self.gain += smooth * (config.gain - self.gain);
-        let level = 6.020_6 * fast_log2(self.above_envelope.max(self.slow_envelope).max(1.0e-6));
+        let level = linear_to_db(self.above_envelope.max(self.slow_envelope).max(1.0e-6));
         self.level = level;
         let mut dynamic_gain = -self.above_slope * knee(level - self.above_threshold, config.knee);
         if config.below_on || self.below_slope.abs() > 1.0e-5 {
-            let level = 6.020_6 * fast_log2(self.below_envelope.max(1.0e-6));
+            let level = linear_to_db(self.below_envelope.max(1.0e-6));
             let below = -self.below_slope * knee(self.below_threshold - level, config.knee);
             dynamic_gain += below.clamp(-config.floor, config.floor);
         }
-        (gain(dynamic_gain + self.gain), dynamic_gain)
+        (db_to_linear(dynamic_gain + self.gain), dynamic_gain)
     }
 }
 
 fn crossover_hz(param: f32) -> f64 {
-    20.0 * f64::from(fast_exp2(param * fast_log2(1000.0)))
+    20.0 * f64::from(exp2(param * log2(1000.0)))
 }
 
 struct Prism {
@@ -472,7 +448,7 @@ impl Prism {
         let smooth = (1.0 - (-1.0 / (0.015 * self.rate)).exp()) as f32;
         let x_smooth = (1.0 - (-16.0 / (0.020 * self.rate)).exp()) as f32;
         let rms = (p[5] >= 0.5).then(|| (-1.0 / (0.010 * self.rate)).exp() as f32);
-        let output = gain((p[1] - 0.5) * 48.0);
+        let output = db_to_linear((p[1] - 0.5) * 48.0);
         let mut low = (crossover_hz(p[3]) as f32).clamp(30.0, 12_000.0);
         let mut high = (crossover_hz(p[4]) as f32).clamp(40.0, 16_000.0);
         if high < low * 1.26 {

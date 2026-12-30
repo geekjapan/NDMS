@@ -443,6 +443,11 @@ impl HostedOfflineRenderer {
         self.renderer.has_cue_audio()
     }
 
+    /// See [`Renderer::swap_host_click`].
+    pub fn swap_host_click(&mut self, click: &mut crate::HostClick) {
+        self.renderer.swap_host_click(click);
+    }
+
     pub fn process_observed(
         &mut self,
         output: &mut [Frame],
