@@ -380,16 +380,22 @@ fn a_point_beyond_the_event_budget_preserves_the_last_playable_curve() {
     panel.filter("Channel", "Gain");
     panel.select("Gain · 11");
     let at = panel.find("Channel automation · Gain");
+    panel.double_click(at);
+    let beat = panel.ui.session().document().manifest()["tracks"][0]["automation"][0]["points"][0]
+        ["beat"]
+        .as_f64()
+        .unwrap();
+    panel.ui.app.dispatch(Action::Undo, &panel.ui.ctx);
     let target = AutomationTarget::HostedEffect {
         effect: HostedEffect::Track(panel.device()),
         plugin: PLUGIN,
         parameter: 11,
     };
-    // One lane needs two events per block, so 62 breakpoints fill the 64 events beside beat 8.5.
+    // One lane needs two events per block, so 62 breakpoints fill the 64 events beside `beat`.
     let points: Vec<_> = (1..=62)
         .map(|frame| Command::SetAutomationPoint {
             target,
-            beat: 8.5 + f64::from(frame) / 24_000.0,
+            beat: beat + f64::from(frame) / 24_000.0,
             point: Some(AutomationPoint {
                 value: 0.0,
                 curve: 0.0,
