@@ -18,6 +18,8 @@ mod cpal_audio;
 #[cfg(any(test, not(target_os = "macos")))]
 mod cpal_startup;
 pub mod gamepad;
+#[cfg(any(target_os = "macos", test))]
+mod hardware_buffer;
 mod input;
 mod midi;
 mod monitor;
@@ -164,6 +166,28 @@ pub enum IoError {
     InvalidMidiEvent,
 }
 
+impl IoError {
+    /// The output failed or is too narrow, so another device or the silent clock can take over.
+    /// Invalid settings and unusable projects would fail there too.
+    pub fn is_output_failure(&self) -> bool {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if matches!(self, Self::WasapiCleanupPending) {
+            return true;
+        }
+        matches!(
+            self,
+            Self::NoDefaultOutput
+                | Self::ChannelOutOfRange { .. }
+                | Self::AudioDeviceUnavailable(_)
+                | Self::InvalidAudioDeviceId(_)
+                | Self::SettingMismatch { .. }
+                | Self::UnknownSetting(_)
+                | Self::UnsupportedOutputConfig
+                | Self::AudioBackend { .. }
+        )
+    }
+}
+
 fn backend_error(operation: &'static str, error: impl std::fmt::Display) -> IoError {
     IoError::AudioBackend {
         operation,
@@ -250,6 +274,43 @@ pub struct OutputSettings {
 }
 
 impl OutputSettings {
+    /// What playback asks for after these settings failed. As in Nota, a missing device becomes
+    /// the system default (CoreAudioDriver_mac.mm:528, MiniaudioDriver.cpp:78) and any other
+    /// failure the system default in its own format (MiniaudioDriver.cpp:114). Nota resamples
+    /// for a device without the chosen rate, so such a device stays and runs at its own rate.
+    /// None means that only a silent output is left.
+    pub fn after_failure(&self, error: &IoError) -> Option<Self> {
+        if !error.is_output_failure() {
+            return None;
+        }
+        if self.device_id.is_some()
+            && self.sample_rate.is_some()
+            && matches!(error, IoError::UnsupportedOutputConfig)
+        {
+            return Some(Self {
+                sample_rate: None,
+                ..self.clone()
+            });
+        }
+        let missing = self.device_id.is_some()
+            && matches!(
+                error,
+                IoError::AudioDeviceUnavailable(_) | IoError::InvalidAudioDeviceId(_)
+            );
+        let mut next = Self {
+            device_id: None,
+            sample_rate: self.sample_rate.filter(|_| missing),
+            buffer_frames: self.buffer_frames.filter(|_| missing),
+            ..self.clone()
+        };
+        // The channels were chosen for the device that failed.
+        if self.device_id.is_some() || matches!(error, IoError::ChannelOutOfRange { .. }) {
+            next.pair = ChannelPair::default();
+            next.cue_pair = None;
+        }
+        (next != *self).then_some(next)
+    }
+
     pub fn validate_channels(&self, channels: u16) -> Result<(), IoError> {
         self.stream_pairs(channels).map(drop)
     }
@@ -281,6 +342,20 @@ impl OutputSettings {
             });
         }
         Ok(())
+    }
+}
+
+/// Negotiate the saved settings, then those that each failure falls back to.
+fn try_fallbacks(
+    settings: &OutputSettings,
+    mut negotiate: impl FnMut(&OutputSettings) -> Result<OutputNegotiation, IoError>,
+) -> Result<OutputNegotiation, IoError> {
+    let mut attempt = settings.clone();
+    loop {
+        match negotiate(&attempt) {
+            Ok(negotiation) => return Ok(negotiation),
+            Err(error) => attempt = attempt.after_failure(&error).ok_or(error)?,
+        }
     }
 }
 
@@ -604,13 +679,26 @@ impl Output {
         Ok(OutputNegotiation { device, config })
     }
 
-    /// Negotiate project playback, allowing a software clock if Linux has no usable default PCM output.
-    /// Explicit device selections still require the selected native output.
+    /// Negotiate a saved output for playback. On macOS, the start also sets the saved buffer and
+    /// accepts the size that the device keeps.
+    pub fn negotiate_saved(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
+        #[cfg(target_os = "macos")]
+        {
+            settings.validate()?;
+            let (device, config) =
+                audio::Device::prepare_buffer(settings, hardware_buffer::Intent::Prefer)?;
+            Ok(OutputNegotiation { device, config })
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self::negotiate(settings)
+    }
+
+    /// Negotiate the saved output, then the system default. Linux ends with a silent clock.
     pub fn negotiate_playback(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
         #[cfg(target_os = "linux")]
-        return audio::playback(settings, Self::negotiate);
+        return audio::playback(settings, Self::negotiate_saved);
         #[cfg(not(target_os = "linux"))]
-        Self::negotiate(settings)
+        try_fallbacks(settings, Self::negotiate_saved)
     }
 
     /// Prepare an explicit buffer change without writing device properties until stream start.
@@ -620,11 +708,9 @@ impl Output {
         #[cfg(target_os = "macos")]
         {
             settings.validate()?;
-            let (device, config) = core_audio::Device::prepare_buffer_change(settings)?;
-            Ok(OutputNegotiation {
-                device: audio::Device::Native(Box::new(device)),
-                config,
-            })
+            let (device, config) =
+                audio::Device::prepare_buffer(settings, hardware_buffer::Intent::Change)?;
+            Ok(OutputNegotiation { device, config })
         }
         #[cfg(not(target_os = "macos"))]
         Self::negotiate(settings)
@@ -985,6 +1071,7 @@ fn verify_renderer_rate(output_rate: u32, renderer_rate: f64) -> Result<(), IoEr
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn verify_setting(
     setting: &'static str,
     requested: Option<u32>,

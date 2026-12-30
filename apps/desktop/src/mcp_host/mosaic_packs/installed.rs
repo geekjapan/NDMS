@@ -39,6 +39,10 @@ impl Instrument {
         &self.entry.row.folder
     }
 
+    pub(crate) fn sfz(&self) -> bool {
+        self.entry.row.kind == ndms_mcp::MosaicPresetKind::Sfz
+    }
+
     pub(crate) fn controls(&self) -> Option<PresetPatch> {
         let named = self.entry.preset.plan().ok()?.overrides();
         let named = named.into_iter().map(|(id, value)| (id.into(), value));

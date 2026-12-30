@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // MIDI controller target selection adapted from Nota DAW Team and contributors (2026).
 
+use crate::settings::loc;
 use eframe::egui::{
     Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
 };
@@ -16,7 +17,7 @@ mod bend;
 pub(super) mod controller;
 mod expression;
 mod mpe;
-mod range_move;
+pub(super) mod range_move;
 pub(super) mod rows;
 mod segment;
 use range_move::{AutomationLane, Interaction, RangeGesture};
@@ -221,9 +222,9 @@ impl Lanes {
         } else {
             self.graph_drag = None;
             ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
-                ui.label(secondary(
+                ui.label(secondary(loc(
                     "Select a note in the piano roll to edit per-note expression.",
-                ));
+                )));
             });
         }
     }
@@ -244,9 +245,13 @@ impl Lanes {
             ui.selectable_value(
                 &mut self.automation_control,
                 AutomationControl::Volume,
-                "Volume",
+                loc("Volume"),
             );
-            ui.selectable_value(&mut self.automation_control, AutomationControl::Pan, "Pan");
+            ui.selectable_value(
+                &mut self.automation_control,
+                AutomationControl::Pan,
+                loc("Pan"),
+            );
             if target.track_data["type"] == 1 {
                 let selected = match self.automation_control {
                     AutomationControl::MidiController(cc) => controller::label(cc),
@@ -287,7 +292,7 @@ impl Lanes {
                             }
                         }
                         ui.separator();
-                        ui.label("Other CC");
+                        ui.label(loc("Other CC"));
                         for cc in 0..128 {
                             if controller::valid(cc)
                                 && !existing.contains(&cc)
@@ -379,7 +384,10 @@ impl Lanes {
         };
         let moving = self.shift != 0.0 && points.iter().any(selected);
         if ui
-            .add_enabled(moving, eframe::egui::Button::new("Move automation range"))
+            .add_enabled(
+                moving,
+                eframe::egui::Button::new(loc("Move automation range")),
+            )
             .clicked()
         {
             self.collision = !shift_automation(&points, range, self.shift)

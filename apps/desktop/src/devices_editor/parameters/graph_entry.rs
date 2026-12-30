@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::{Card, Chain, focus};
+use crate::{control_automation::Control, settings::loc};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Response, Ui};
 use ndms_session::{DeviceId, Stamp};
 
@@ -69,6 +70,32 @@ pub(in crate::devices_editor) fn show(
     show_with_menu(ui, response, owner, rect, fields, Menu::Handle(hit), apply)
 }
 
+/// A graph whose handles are parameters with lanes. Each handle's menu has the lane items.
+pub(in crate::devices_editor) fn show_automated(
+    ui: &mut Ui,
+    response: &Response,
+    owner: (DeviceId, Stamp),
+    rect: Rect,
+    fields: &[Field],
+    (hit, lanes): (Option<usize>, &[Option<Control<'_>>]),
+    apply: impl FnMut(usize, Edit<'_>) -> bool,
+) -> Option<Stamp> {
+    let lane = |handle: usize| lanes.get(handle).and_then(Option::as_ref);
+    if let [Some(control)] = lanes {
+        control.mark(ui, response);
+    }
+    if let Some(control) = hit.and_then(lane) {
+        control.follow(ui, response);
+    }
+    let mut items = |ui: &mut Ui, handle| {
+        if let Some(control) = lane(handle) {
+            control.items(ui);
+        }
+    };
+    let menu = Menu::WithActions(hit, &mut items);
+    show_with_menu(ui, response, owner, rect, fields, menu, apply)
+}
+
 pub(in crate::devices_editor) enum Menu<'a> {
     WithActions(Option<usize>, &'a mut dyn FnMut(&mut Ui, usize)),
     Handle(Option<usize>),
@@ -115,7 +142,7 @@ pub(in crate::devices_editor) fn show_with_menu(
             draw(ui, handle);
         }
         ui.label(field.label);
-        if ui.button("Type value…").clicked() {
+        if ui.button(loc("Type value…")).clicked() {
             open = Some(handle);
             ui.close();
         }

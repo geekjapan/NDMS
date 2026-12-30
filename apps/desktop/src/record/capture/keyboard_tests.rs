@@ -44,12 +44,7 @@ fn frame(app: &mut Desktop, ctx: &Context, events: Vec<Event>) {
 
 fn finish(mut app: Desktop, ctx: &Context) -> Value {
     app.dispatch(Action::Recording(RecordingAction::Stop), ctx);
-    let until = Instant::now() + Duration::from_secs(5);
-    while app.recording.capturing() {
-        app.recording_tick(ctx);
-        assert!(Instant::now() < until);
-        std::thread::yield_now();
-    }
+    app.finish_take(ctx);
     let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
         panic!("missing take: {:?}", app.recording.message);
     };
@@ -416,7 +411,7 @@ fn f0691_session_slot_receives_a_held_key_through_count_in_on_its_own_track() {
         SessionTakePlan::from_stop(session, session.track_id(1).unwrap(), 0, 48000, 100, 240)
             .unwrap();
     let clock = ndms_io::RecordingClock::default();
-    let (capture, _) = Capture::start(
+    let (mut capture, _) = Capture::start(
         root.path(),
         Origin::from_session(session),
         session,
@@ -425,6 +420,7 @@ fn f0691_session_slot_receives_a_held_key_through_count_in_on_its_own_track() {
         Target::Slot(plan, Some(clock.clone())),
     )
     .unwrap();
+    capture.place_slot(&plan);
     clock.start(ndms_io::midi_host_time());
     app.recording.phase = Phase::Capturing(Box::new(capture));
     frame(&mut app, &ctx, vec![]);
@@ -506,7 +502,9 @@ fn f0120_auto_arm_keeps_a_held_key_through_the_graph_change_and_allows_cancel() 
         let (ctx, mut app, _root) = fixture(json!([{"type":1,"instrument":{"kind":0}}]));
         let session = &app.workspace.as_ref().unwrap().session;
         let track = session.track_id(0).unwrap();
-        let before = session.document().manifest().clone();
+        // The arm outlives the cancelled take and is no step (EngineRecordingInputs.cpp:36-45).
+        let mut armed = session.document().manifest().clone();
+        armed["tracks"][0]["armed"] = json!(true);
         app.playback.connect_recording_test_clock(session);
         until_audio(&mut app, &ctx, |app| {
             app.playback
@@ -523,15 +521,9 @@ fn f0120_auto_arm_keeps_a_held_key_through_the_graph_change_and_allows_cancel() 
             });
             assert!(!app.recording.busy());
             app.dispatch(Action::Undo, &ctx);
-            assert_eq!(
-                app.workspace
-                    .as_ref()
-                    .unwrap()
-                    .session
-                    .document()
-                    .manifest(),
-                &before
-            );
+            let session = &app.workspace.as_ref().unwrap().session;
+            assert!(!session.can_undo());
+            assert_eq!(session.document().manifest(), &armed);
             continue;
         }
         frame(&mut app, &ctx, vec![]);
@@ -543,6 +535,12 @@ fn f0120_auto_arm_keeps_a_held_key_through_the_graph_change_and_allows_cancel() 
                 .pressed_pitches(&app.workspace.as_ref().unwrap().session, track)
                 == Some(1 << 60)
         });
+        // A stop cancels the take until the transport is seen playing.
+        until_audio(
+            &mut app,
+            &ctx,
+            |app| matches!(&app.recording.phase, Phase::Capturing(capture) if !capture.count_in_waiting()),
+        );
         frame(&mut app, &ctx, vec![key(Key::A, false)]);
         let saved = finish(app, &ctx);
         let notes = saved["tracks"][0]["midiClips"][0]["notes"]

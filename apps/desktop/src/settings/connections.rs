@@ -8,6 +8,7 @@ mod tests;
 pub(crate) mod vault;
 
 use super::Translation;
+use crate::settings::loc;
 use eframe::egui;
 use github::Http;
 use std::{
@@ -280,7 +281,7 @@ impl Connections {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, translation: &Translation) {
         self.poll(ui.ctx());
         let tr = |s: &'static str| translation.text(s);
-        ui.strong("GitHub");
+        ui.strong(loc("GitHub"));
         if self.client.is_none() {
             ui.label(tr("Set NDMS_GITHUB_CLIENT_ID to your OAuth app’s client ID and restart NDMS. Enable Device Flow in the app."));
             ui.add_enabled(false, egui::Button::new(tr("Connect to GitHub")));

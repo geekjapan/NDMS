@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Step gestures follow Nota TwinViews.cs and TwinInstrumentCard.cs at ea4778c2.
 
+use crate::settings::loc;
 use eframe::egui::{self, ComboBox, PointerButton, Sense, Ui};
 use ndms_session::{
     Stamp,
@@ -29,7 +30,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
                 ui.label("Plays");
                 controls.choice(ui, "seq.target", &["Lower", "Upper", "Both"]);
             }
-            ui.label("Rate");
+            ui.label(loc("Rate"));
             controls.choice(ui, "seq.rate", RATES);
             controls.number(ui, "seq.swing", "Swing");
             arp
@@ -48,7 +49,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
                 "arp.mode",
                 &["Up", "Down", "Up/down", "Random", "As played", "Chord"],
             );
-            ui.label("Octaves");
+            ui.label(loc("Octaves"));
             controls.choice(ui, "arp.oct", &["1", "2", "3", "4"]);
             controls.toggle(ui, "arp.hold", "Hold");
             controls.number(ui, "arp.gate", "Gate");
@@ -181,7 +182,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
             for &pitch in &row.notes {
                 if ui
                     .small_button(format!("{} ×", note_name(pitch)))
-                    .on_hover_text("Remove note")
+                    .on_hover_text(loc("Remove note"))
                     .clicked()
                 {
                     edit(Edit::RemoveNote { step, pitch });
@@ -203,14 +204,14 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
                 edit(Edit::AddNote { step, pitch });
             }
             if ui
-                .add_enabled(!row.notes.is_empty(), egui::Button::new("Rest"))
+                .add_enabled(!row.notes.is_empty(), egui::Button::new(loc("Rest")))
                 .clicked()
             {
                 edit(Edit::Rest(step));
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Velocity");
+            ui.label(loc("Velocity"));
             if let Some(v) =
                 mixer::number_response(ui, f64::from(row.velocity), 1.0..=127., 1., 0, "Velocity").0
             {
@@ -222,7 +223,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
             if ui.available_size_before_wrap().x < 118. {
                 ui.end_row();
             }
-            ui.label("Gate %");
+            ui.label(loc("Gate %"));
             if let Some(v) =
                 mixer::number_response(ui, f64::from(row.gate.min(100)), 1.0..=100., 1., 0, "Gate")
                     .0

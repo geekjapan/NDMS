@@ -3,6 +3,7 @@
 // Control groupings and selector positions from TwinInstrumentCard at ea4778c2.
 use super::{Controls, Tab, TwinPart, TwinSide, views};
 use crate::devices_editor::fields::dimmed;
+use crate::settings::loc;
 use crate::theme;
 use eframe::egui::{Sense, Shape, Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2};
 use ndms_instruments::LfoPlayback;
@@ -171,7 +172,7 @@ pub(super) fn show(
                         controls.number(ui, &id("mmmode"), "Mode");
                         ui.weak("LP · BP · HP · notch");
                     } else {
-                        ui.label("Slope");
+                        ui.label(loc("Slope"));
                         controls.choice(ui, &id("ldslope"), &["12 dB", "24 dB"]);
                     }
                 });

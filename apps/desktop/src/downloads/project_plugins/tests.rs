@@ -173,14 +173,13 @@ fn click(app: &mut Desktop, ctx: &Context, label: &str) {
 }
 
 fn settle(app: &mut Desktop, ctx: &Context) {
-    let until = Instant::now() + Duration::from_secs(5);
     loop {
         frame(app, ctx, None);
         if app.downloads.active.is_none() {
             return;
         }
-        assert!(Instant::now() < until);
-        std::thread::yield_now();
+        // The worker always answers or disconnects, and the next frame takes that answer.
+        app.downloads.wait_for_worker();
     }
 }
 
@@ -564,9 +563,8 @@ fn f1687_package_is_scanned_restored_played_and_reviewed_again_after_reopening()
     let level = |app: &Desktop| {
         let plan = app.playback.hosted_plan(session(app)).unwrap();
         plan.is_active().then(|| {
-            let cancel = std::sync::atomic::AtomicBool::new(false);
             let mut frames = vec![[0.0; 2]; 1024];
-            plan.prepare_offline(session(app).document(), 48_000, &cancel)
+            plan.prepare_offline(session(app).document(), 48_000, &Default::default())
                 .unwrap()
                 .process(&mut frames)
                 .unwrap();

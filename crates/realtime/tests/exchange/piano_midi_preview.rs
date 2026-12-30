@@ -551,7 +551,7 @@ fn editing_at_the_wrap_releases_the_outgoing_chord_and_preserves_live_input() {
 fn unisons_keep_their_own_expression_when_a_shorter_voice_is_deleted() {
     let short = json!({"pitch":60,"start":0.0,"length":0.2,"mpe":{"bend":[0,3]}});
     let long = json!({"pitch":60,"start":0.0,"length":0.5,"mpe":{"bend":[0,-2,0.4,0]}});
-    let other = json!({"pitch":60,"start":0.0,"channel":2,"length":0.25});
+    let other = json!({"pitch":60,"start":0.0,"length":0.25,"mpe":{"bendRoute":[0,66]}});
     let base = chord(json!([short, long, other]), false);
     let edited = chord(json!([other, long]), false);
     let reference = chord(
@@ -587,7 +587,8 @@ fn shifting_4096_held_ids_keeps_their_sound_and_frees_a_slot_for_an_overlapping_
     let mut notes: Vec<_> = (0..4096)
         .map(|n| {
             json!({
-                "pitch":48+n%16, "channel":1+(n/16)%16, "start":0, "length":0.375
+                "pitch":48+n%16, "start":0, "length":0.375,
+                "mpe":{"bendRoute":[0,65+(n/16)%16]}
             })
         })
         .collect();

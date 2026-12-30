@@ -186,7 +186,7 @@ impl Job {
         if let Ok(file) = File::open(path)
             && let Ok(copy) = file.try_clone()
             && let Ok(wav) = WavReader::open(copy)
-            && decoded_bytes(wav.len(), wav.channels()) > DEFAULT_THRESHOLD as u64
+            && decoded_bytes(wav.len(), wav.source_channels()) > DEFAULT_THRESHOLD as u64
         {
             let total = wav.len();
             if total > MAX_FRAMES {
@@ -199,6 +199,7 @@ impl Job {
                 frames: Some(total as u64),
                 sample_rate: wav.sample_rate(),
                 channels: wav.channels(),
+                source_channels: wav.source_channels(),
             };
             return Some(Self {
                 source: None,
@@ -513,7 +514,7 @@ pub unsafe extern "C" fn nota_audio_import_info(
     with_job(job, NotaResult::InvalidArg, |job| {
         unsafe {
             out.write(NotaAudioImportInfo {
-                channels: i32::from(job.metadata.channels),
+                channels: i32::from(job.metadata.source_channels),
                 sample_rate: f64::from(job.metadata.sample_rate),
                 total_frames: job.source_frames() as i64,
                 decoded_frames: job.decoded_frames() as i64,
@@ -729,14 +730,18 @@ pub unsafe extern "C" fn nota_file_decode_mono(
         let Ok(path) = (unsafe { CStr::from_ptr(path) }).to_str() else {
             return 0;
         };
-        let Some((audio, _, _)) = head(Path::new(path), max_seconds) else {
+        let limit = |rate| frame_limit(rate, max_seconds).min(MAX_FRAMES + 1);
+        let Ok((samples, rate)) = ndms_import::decode_mono(Path::new(path), limit) else {
             return 0;
         };
+        if samples.len() > MAX_FRAMES {
+            return 0;
+        }
         if !sample_rate.is_null() {
-            unsafe { sample_rate.write(f64::from(audio.sample_rate)) };
+            unsafe { sample_rate.write(f64::from(rate)) };
         }
         if out.is_null() {
-            return audio.frames.len() as i64;
+            return samples.len() as i64;
         }
         let Ok(cap) = usize::try_from(cap) else {
             return 0;
@@ -744,10 +749,8 @@ pub unsafe extern "C" fn nota_file_decode_mono(
         if !valid(out, cap) {
             return 0;
         }
-        let count = cap.min(audio.frames.len());
-        for (index, &frame) in audio.frames[..count].iter().enumerate() {
-            unsafe { out.add(index).write(mix(frame)) };
-        }
+        let count = cap.min(samples.len());
+        unsafe { out.copy_from_nonoverlapping(samples.as_ptr(), count) };
         count as i64
     })
 }
@@ -841,6 +844,51 @@ mod tests {
             assert_eq!(nota_audio_import_step(empty, 48_000), -1);
             assert!(completed_import(empty).is_none());
             nota_audio_import_close(empty);
+        }
+    }
+
+    // nota_engine_import.cpp:54,94,154
+    #[test]
+    fn f0903_the_c_abi_reports_and_averages_every_channel_of_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("three.wav");
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x03\0".to_vec();
+        wav.extend(48_000_u32.to_le_bytes());
+        wav.extend((48_000_u32 * 6).to_le_bytes());
+        wav.extend(b"\x06\0\x10\0data");
+        wav.extend((4_800_u32 * 6).to_le_bytes());
+        for frame in 0..4_800_i16 {
+            // The third channel is the only one that changes the mean.
+            for sample in [frame, -frame, 3 * frame] {
+                wav.extend(sample.to_le_bytes());
+            }
+        }
+        let size = wav.len() as u32 - 8;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        fs::write(&path, wav).unwrap();
+        let name = CString::new(path.to_str().unwrap()).unwrap();
+
+        let job = unsafe { nota_audio_import_open(name.as_ptr()) };
+        assert_eq!(nota_audio_import_step(job, 48_000), 0);
+        let mut info = MaybeUninit::uninit();
+        unsafe { nota_audio_import_info(job, info.as_mut_ptr()) };
+        assert_eq!(unsafe { info.assume_init() }.channels, 3);
+        nota_audio_import_close(job);
+        let mut analysis = MaybeUninit::uninit();
+        let status =
+            unsafe { nota_sample_analyze_file(name.as_ptr(), 60.0, analysis.as_mut_ptr()) };
+        assert_eq!(status, NotaResult::Ok);
+        assert_eq!(unsafe { analysis.assume_init() }.channels, 3);
+
+        let (mut mono, mut rate) = (vec![0.; 4_800], 0.);
+        let mut read = |seconds, cap| unsafe {
+            nota_file_decode_mono(name.as_ptr(), seconds, mono.as_mut_ptr(), cap, &mut rate)
+        };
+        assert_eq!(read(0.05, 4_800), 2_400);
+        assert_eq!(read(0., 4_800), 4_800);
+        assert_eq!(rate, 48_000.);
+        for (frame, sample) in mono.into_iter().enumerate() {
+            assert!((sample - frame as f32 / 32_768.).abs() < 1e-6);
         }
     }
 

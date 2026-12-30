@@ -52,12 +52,20 @@ impl RecentProject {
     }
 }
 
+/// A project that the start window opens after a frame has shown its row as opening. Opening
+/// blocks the window, so the row could not say so later.
+struct Opening {
+    path: PathBuf,
+    drawn: bool,
+}
+
 /// The saved recent list, newest first. Projects whose folder is missing stay in it unseen, so
 /// they return with their folder.
 #[derive(Default)]
 pub(crate) struct RecentProjects {
     projects: Vec<RecentProject>,
     selected: Option<PathBuf>,
+    opening: Option<Opening>,
     check: Option<Receiver<Vec<RecentProject>>>,
     due: bool,
 }
@@ -108,6 +116,28 @@ impl RecentProjects {
 
     pub(super) fn select(&mut self, path: PathBuf) {
         self.selected = Some(path);
+    }
+
+    pub(super) fn begin_opening(&mut self, path: PathBuf) {
+        self.opening = Some(Opening { path, drawn: false });
+    }
+
+    /// Call once for each frame of the start window. Returns the project to open now.
+    pub(super) fn poll_opening(&mut self, ctx: &Context) -> Option<PathBuf> {
+        let opening = self.opening.as_mut()?;
+        if !std::mem::replace(&mut opening.drawn, true) {
+            ctx.request_repaint();
+            return None;
+        }
+        self.opening.take().map(|opening| opening.path)
+    }
+
+    pub(crate) fn opening(&self) -> Option<&Path> {
+        self.opening.as_ref().map(|opening| opening.path.as_path())
+    }
+
+    pub(crate) fn cancel_opening(&mut self) {
+        self.opening = None;
     }
 
     pub(crate) fn record(&mut self, path: PathBuf) {

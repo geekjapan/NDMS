@@ -912,8 +912,9 @@ fn f0170_stopped_click_seeks_on_grid_and_splits_without_opening_export() {
 fn f0357_alt_after_select_all_narrows_to_one_clip_and_its_duplicate_stays_isolated() {
     let mut ui = linked();
     let first = ui.frame(vec![]);
-    let p = bounds(control(&first, "Source").1).center();
     click_control(&mut ui, &first, "Outside");
+    // The outer group gets slim when another track is selected (ArrangementView.cs:126).
+    let p = bounds(control(&ui.frame(vec![]), "Source").1).center();
     ui.chord(Modifiers::COMMAND, Key::A);
     assert_eq!(ui.selected_titles().len(), 4);
     clip_press(&mut ui, p, Modifiers::ALT);
@@ -932,13 +933,16 @@ fn f0357_alt_after_select_all_narrows_to_one_clip_and_its_duplicate_stays_isolat
 fn f0357_linked_track_marker_remains_visible_at_compact_height() {
     let mut ui = Harness::with_tracks(json!([
         {"type":3,"name":"Bus","editLink":true},
-        {"type":1,"name":"Part","groupId":0}
+        {"type":1,"name":"Part","groupId":0},
+        {"type":1,"name":"Double","groupId":0}
     ]));
     let w = ui.app.workspace.as_mut().unwrap();
     w.arrangement
         .sizing
         .set_heights(&[w.session.track_id(1).unwrap()], 42.);
     let frame = ui.frame(vec![]);
+    let lane = bounds(control(&frame, "Part arrangement lane").1);
+    // The mixer strip has the same mark, and the order of the nodes is not fixed.
     let marker = frame
         .platform_output
         .accesskit_update
@@ -946,18 +950,12 @@ fn f0357_linked_track_marker_remains_visible_at_compact_height() {
         .unwrap()
         .nodes
         .iter()
-        .find_map(|(_, node)| {
-            (node.value() == Some("Linked track Part") || node.label() == Some("Linked track Part"))
-                .then(|| bounds(node))
-        })
+        .filter(|(_, node)| [node.value(), node.label()].contains(&Some("Linked track Part")))
+        .map(|(_, node)| bounds(node))
+        .find(|mark| lane.y_range().contains(mark.center().y))
         .unwrap();
     assert!(marker.is_positive());
     assert!(paints_text(&frame, "🔗", marker));
-    assert!(
-        bounds(control(&frame, "Part arrangement lane").1)
-            .y_range()
-            .contains(marker.center().y)
-    );
 }
 
 #[test]
@@ -1203,3 +1201,15 @@ fn f0170_shift_after_select_all_limits_edits_to_the_new_rectangle() {
     assert_eq!(spans(&ui, 2), [(1., 6.)]);
     ui.history_and_save(&before);
 }
+
+#[path = "clip_loop_tests.rs"]
+mod clip_loop_tests;
+
+#[path = "header_levels_tests.rs"]
+mod header_levels_tests;
+
+#[path = "footer_tests.rs"]
+mod footer_tests;
+
+#[path = "drag_scroll_tests.rs"]
+mod drag_scroll_tests;

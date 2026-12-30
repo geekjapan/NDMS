@@ -151,6 +151,21 @@ fn child_parameters(id: DeviceId, stage: DeviceKind, child: &Child) -> Vec<Param
         .collect()
 }
 
+/// A macro goes by its number, whatever the musician calls it.
+pub(super) fn macros(rack: &RackState, id: DeviceId) -> Vec<Parameter> {
+    let values = rack.macro_values.iter().enumerate();
+    values
+        .map(|(index, &value)| Parameter {
+            id,
+            index,
+            name: format!("Macro {}", index + 1),
+            current: value.into(),
+            min: 0.0,
+            max: 1.0,
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Gain {
@@ -232,6 +247,14 @@ pub(super) fn choices(
                 layout: layout(row, None),
             });
         }
+    }
+    for knob in macros(root, host.id) {
+        let target = Target {
+            child: Some(ChildPath::Macros),
+            index: knob.index,
+            ..host
+        };
+        choices.push((target, format!("{} Rack · {}", host_slot + 1, knob.name)));
     }
     let nested = root.chains.iter().enumerate().filter_map(|(outer, chain)| {
         let rack = chain.instrument.payload.rack()?;

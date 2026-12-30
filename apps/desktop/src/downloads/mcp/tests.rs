@@ -243,11 +243,7 @@ fn assert_pack_browser(
             .iter()
             .all(|label| !label.starts_with("Scanning folders"))
         {
-            let count = match expected.len() {
-                1 => "1 file".to_owned(),
-                count => format!("{count} files"),
-            };
-            assert!(labels.contains(&count.as_str()));
+            assert_eq!(desktop.browser.library_names(), expected);
             break labels
                 .into_iter()
                 .filter(|label| label.ends_with(".wav"))

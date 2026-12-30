@@ -747,7 +747,7 @@ fn trim(session: &mut ProjectSession, start_beat: f64, length_beats: f64) -> Val
         track: session.track_id(0).unwrap(),
         index: 0,
         start_beat,
-        length_beats: Some(length_beats),
+        length_beats,
     };
     session.apply(session.stamp(), &[command]).unwrap();
     clips(session)[0].clone()

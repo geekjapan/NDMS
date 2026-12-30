@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::settings::loc;
 
 use ndms_engine::ClickDestination;
 
@@ -30,19 +31,27 @@ impl ClickOutput {
             ClickDestination::Both => "Both",
         };
         ui.horizontal_wrapped(|ui| {
-            let click = ui.label(secondary("Click"));
+            let click = ui.label(secondary(loc("Click")));
             egui::ComboBox::from_id_salt("output-click")
                 .selected_text(text(self.destination))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.destination, ClickDestination::Main, "Main");
+                    ui.selectable_value(&mut self.destination, ClickDestination::Main, loc("Main"));
                     ui.add_enabled_ui(has_cue, |ui| {
-                        ui.selectable_value(&mut self.destination, ClickDestination::Cue, "Cue");
-                        ui.selectable_value(&mut self.destination, ClickDestination::Both, "Both");
+                        ui.selectable_value(
+                            &mut self.destination,
+                            ClickDestination::Cue,
+                            loc("Cue"),
+                        );
+                        ui.selectable_value(
+                            &mut self.destination,
+                            ClickDestination::Both,
+                            loc("Both"),
+                        );
                     });
                 })
                 .response
                 .labelled_by(click.id);
-            let level = ui.label(secondary("Click level"));
+            let level = ui.label(secondary(loc("Click level")));
             let db_label = |db| {
                 if db <= -60 {
                     "Off".into()
@@ -110,6 +119,36 @@ impl OutputPairs {
     }
 }
 
+/// The master strip's output line (Nota MixerView.Cue.cs:39-48).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum MainOutput {
+    #[default]
+    First,
+    Moved(ChannelPair),
+    /// The device lacks the chosen pair, so Main plays on its first one.
+    FellBack(ChannelPair),
+}
+
+impl MainOutput {
+    fn new(chosen: ChannelPair, live: Option<ChannelPair>) -> Self {
+        if live.is_some_and(|live| live != chosen) {
+            Self::FellBack(chosen)
+        } else if chosen == ChannelPair::default() {
+            Self::First
+        } else {
+            Self::Moved(chosen)
+        }
+    }
+
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::First => "Output".into(),
+            Self::Moved(pair) => format!("→ {}", pair_label(pair, &[])),
+            Self::FellBack(pair) => format!("{} unavailable", channel_label(pair)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CueMonitor {
     pub click: bool,
@@ -118,6 +157,18 @@ pub(crate) struct CueMonitor {
 }
 
 impl Playback {
+    pub(crate) fn main_output(&self) -> MainOutput {
+        let chosen = self
+            .output_device_id()
+            .and_then(|id| self.output_pairs.get(id))
+            .map_or(self.route.settings.pair, |pairs| pairs.main);
+        let live = self.output.as_ref().map(Output::config);
+        MainOutput::new(
+            chosen,
+            live.filter(|live| !live.is_silent()).map(|live| live.pair),
+        )
+    }
+
     pub(crate) fn cue_monitor(&self, session: &ProjectSession) -> CueMonitor {
         let click = self.configured_cue_pair().is_some()
             && self
@@ -196,7 +247,7 @@ impl Playback {
         previous: OutputPairs,
         pairs: OutputPairs,
     ) {
-        pairs.write(&mut self.route.settings);
+        pairs.write(self.route.in_use_mut());
         if let Some(mapped_session::ApprovedOutput::Device(route)) = &mut self.mapped_output
             && route.settings.device_id.as_deref() == Some(device)
         {
@@ -231,7 +282,7 @@ impl Playback {
         }
     }
 
-    fn restore_device_pairs<'a>(
+    pub(super) fn restore_device_pairs<'a>(
         &self,
         settings: &mut OutputSettings,
         devices: &'a [AudioDeviceInfo],
@@ -259,7 +310,7 @@ impl Playback {
             return None;
         }
         let devices = ndms_io::enumerate_audio().ok()?;
-        self.restore_device_pairs(&mut route.settings, &devices)
+        self.restore_device_pairs(route.in_use_mut(), &devices)
             .map(str::to_owned)
     }
 
@@ -267,16 +318,13 @@ impl Playback {
         &self,
         mut route: OutputRoute,
     ) -> Result<(OutputRoute, OutputNegotiation), String> {
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(test)]
         if self.test_silent_route {
             return Err("Synthetic playback uses only its test output.".into());
         }
         let pairs_device = self.restore_output_pairs(&mut route);
         let negotiated =
-            Output::negotiate_playback(&route.settings).map_err(|error| error.to_string())?;
-        if negotiated.config().is_silent() {
-            return Err("No audio output detected.".into());
-        }
+            Output::negotiate_saved(&route.settings).map_err(|error| error.to_string())?;
         Self::verify_pairs_device(pairs_device.as_deref(), &negotiated)?;
         Ok((route, negotiated))
     }
@@ -442,7 +490,7 @@ pub(super) fn asio_output_pairs(
     };
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(main_choices.clone().next().is_some(), |ui| {
-            let main = ui.label(secondary("Main"));
+            let main = ui.label(secondary(loc("Main")));
             egui::ComboBox::from_id_salt("asio-main")
                 .selected_text(label(setup.main))
                 .show_ui(ui, |ui| {
@@ -461,11 +509,15 @@ pub(super) fn asio_output_pairs(
             if narrow && setup.cue.is_none() {
                 return;
             }
-            let cue = ui.label(secondary("Cue"));
+            let cue = ui.label(secondary(crate::settings::loc("Cue")));
             egui::ComboBox::from_id_salt("asio-cue")
                 .selected_text(setup.cue.map_or_else(|| "No cue output".into(), label))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut setup.cue, None, "No cue output");
+                    ui.selectable_value(
+                        &mut setup.cue,
+                        None,
+                        crate::settings::loc("No cue output"),
+                    );
                     for pair in asio_choices(supported, Some(setup.main)).filter(|_| !narrow) {
                         ui.selectable_value(&mut setup.cue, Some(pair), label(pair));
                     }
@@ -502,6 +554,30 @@ mod tests {
             self.0.insert(key.to_owned(), value);
         }
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn f0383_main_output_names_a_moved_pair_and_one_the_device_lacks() {
+        let first = ChannelPair::default();
+        let moved = ChannelPair { left: 2, right: 3 };
+        for (chosen, live, label) in [
+            (first, None, "Output"),
+            (first, Some(first), "Output"),
+            (moved, None, "→ Output 3/4"),
+            (moved, Some(moved), "→ Output 3/4"),
+            (moved, Some(first), "3/4 unavailable"),
+        ] {
+            assert_eq!(MainOutput::new(chosen, live).label(), label);
+        }
+        let mut playback = Playback::default();
+        playback.route.settings.device_id = Some("test:quad".into());
+        assert_eq!(playback.main_output(), MainOutput::First);
+        let pairs = OutputPairs {
+            main: moved,
+            cue: None,
+        };
+        playback.output_pairs.insert("test:quad".into(), pairs);
+        assert_eq!(playback.main_output(), MainOutput::Moved(moved));
     }
 
     #[test]
@@ -1501,6 +1577,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn f0038_silent_playback_retries_a_virtual_default_on_next_play() {
+    use sample_rate_tests::write_config;
     const CHILD: &str = "NDMS_VIRTUAL_OUTPUT_TEST";
     if std::env::var_os(CHILD).is_none() {
         let dir = tempfile::tempdir().unwrap();
@@ -1538,6 +1615,7 @@ fn f0038_silent_playback_retries_a_virtual_default_on_next_play() {
         std::fs::read_to_string(&config).unwrap(),
         "# No default PCM\n"
     );
+    asio::startup_tests::host::use_virtual_devices();
     let ctx = Context::default();
     let mut session = ProjectSession::new(ProjectDocument::new());
     let original = session.document().manifest().clone();
@@ -1605,26 +1683,40 @@ fn f0038_silent_playback_retries_a_virtual_default_on_next_play() {
     playback.stop();
     drop(playback);
 
-    // A saved, now unplugged device must not redirect Main to a different default.
+    // The default replaces a saved, now unplugged device (MiniaudioDriver.cpp:78, 114-118).
     let selected = "alsa:ndms_virtual".to_owned();
     let mut restored = Playback::default();
     restored.route.settings.device_id = Some(selected.clone());
     restored.preferred = device_settings::Preference::native(&restored.route);
-    assert!(Output::negotiate_playback(&restored.route.settings).is_err());
+    let default = Output::negotiate_playback(&restored.route.settings).unwrap();
+    let default = default.config().device_id.clone();
+    assert!(default != selected && default.starts_with("alsa:"));
+    restored.play(&ctx, &session, &tempo, 0.0).unwrap();
+    wait(&mut restored);
+    assert_eq!(restored.silent_output_message(), None);
+    assert_eq!(
+        restored.output.as_ref().unwrap().config().device_id,
+        default
+    );
+    assert_eq!(restored.preferred.device_id.as_ref(), Some(&selected));
+
+    // Without a default either, playback stays silent until a device returns.
+    restored.disconnect_output();
+    write_config(&config, "# No default PCM\n", 1);
     restored.play(&ctx, &session, &tempo, 0.0).unwrap();
     wait(&mut restored);
     assert!(restored.silent_output_message().is_some());
     assert_eq!(restored.preferred.device_id.as_ref(), Some(&selected));
     restored.pause(&tempo);
     // CPAL resolves selected IDs through ALSA hints, even for a null PCM.
-    std::fs::write(
+    write_config(
         &config,
         r#"
         pcm.!default { type null }
         pcm.ndms_virtual { type null hint { show on description "Synthetic device" } }
     "#,
-    )
-    .unwrap();
+        2,
+    );
     restored.play(&ctx, &session, &tempo, 0.0).unwrap();
     wait(&mut restored);
     assert_eq!(
