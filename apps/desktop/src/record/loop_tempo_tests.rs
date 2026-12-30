@@ -182,6 +182,84 @@ fn number(value: &Value) -> f64 {
 }
 
 #[test]
+fn f0889_a_bus_take_started_before_the_loop_is_a_loop_take() {
+    // Nota ea4778c2 loops a take from every start before the loop end (EngineRuntime.h 739).
+    // What sounds before the loop fills its end, so that the loop start opens the next take
+    // (recording/EngineRecording.cpp 201-222).
+    for rolling in [false, true] {
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let source = noise(tmp.path());
+        let document = bus_project(tmp.path(), source.len(), 240.0, json!([]));
+        let mut project = document.manifest().clone();
+        project["transport"] =
+            json!({"bpm":240.0,"loopOn":true,"loopStart":LOOP[0],"loopEnd":LOOP[1]});
+        let mut app = open(document.with_manifest(project).unwrap(), &ctx, tmp.path());
+        let original = manifest(&app).clone();
+        let mut clock = if rolling {
+            let mut clock = SteppedClock::connect(&mut app);
+            app.playback.seek(2.0);
+            app.playback.play_recording_test_clock();
+            play_until(&mut app, &ctx, &mut clock, 2.0);
+            app.recording_action(RecordingAction::Start, &ctx);
+            clock.run_until(&mut app, "the take", |app| {
+                tick(app, &ctx);
+                !capture(app).rolling_waiting()
+            });
+            clock
+        } else {
+            let clock = SteppedClock::connect(&mut app);
+            app.playback.seek(2.0);
+            app.recording_action(RecordingAction::Start, &ctx);
+            assert!(app.recording.capturing(), "{:?}", app.recording.message);
+            clock
+        };
+        for beat in [5.0, 7.0, 5.0, 7.0, 5.0] {
+            play_until(&mut app, &ctx, &mut clock, beat);
+        }
+        stop_take(&mut app, &ctx);
+
+        let taken = review(&app);
+        assert!(taken.report.problem.is_none(), "{:?}", taken.report.problem);
+        assert_eq!(taken.report.bus_dropped, 0);
+        let takes = taken.recording.takes();
+        let begin = takes[0].start_frame;
+        if !rolling {
+            assert_eq!(begin, frames(6.0, 240.0));
+        }
+        let lengths = (takes.iter())
+            .map(|take| (take.start_frame, take.frame_count))
+            .collect::<Vec<_>>();
+        let [first, whole @ .., last] = lengths.as_slice() else {
+            panic!("{lengths:?}")
+        };
+        assert_eq!(first.0 + first.1, frames(LOOP[1], 240.0));
+        assert_eq!(whole, [(48_000, 48_000); 2]);
+        assert_eq!(last.0, 48_000);
+        let recorded = (takes.iter())
+            .flat_map(|take| {
+                assert_eq!(take.audio[0].missing_frames, 0);
+                Audio::read(&take.audio[0].path).unwrap().frames
+            })
+            .collect::<Vec<_>>();
+        // The transport was one loop length earlier than the first take's place in the loop.
+        let (positions, laps) = transport(begin - 48_000, recorded.len(), 240.0, &[]);
+        for (frame, (heard, &position)) in recorded.iter().zip(&positions).enumerate() {
+            let at = begin - 48_000 + frame as u64;
+            let expected = source[position as usize][0] * CENTRE;
+            // The engine fades over 72 frames on each side of a seam and of a start.
+            assert!(
+                laps.iter().any(|&lap| lap.abs_diff(at) <= 72)
+                    || (heard[0] - expected).abs() < 1e-4,
+                "frame {at} at {position}: {heard:?}, expected {expected}"
+            );
+        }
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(manifest(&app), &original);
+    }
+}
+
+#[test]
 fn f0148_a_loop_take_counted_in_at_another_tempo_starts_and_wraps_there() {
     // The beat where Record is pressed at 240 BPM, the tapped tempos, and where the take starts.
     for (beat, tempos, landing) in [

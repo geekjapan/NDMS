@@ -122,6 +122,54 @@ impl BusCapture {
         self.dropped
     }
 
+    /// Skip any leading dropped frames, then copy the next contiguous run of present frames.
+    /// Returns `(dropped, present)`. Both are 0 when no published frames remain.
+    pub fn read_run(&mut self, dst: &mut [Frame]) -> (usize, usize) {
+        let available = self.available_frames();
+        if available == 0 {
+            return (0, 0);
+        }
+        let end = self.consumed + available as u64;
+        let slots = self.samples.slots().min(available);
+        if slots == 0 {
+            self.consumed = end;
+            self.dropped += available as u64;
+            return (available, 0);
+        }
+        let chunk = self.samples.read_chunk(slots).expect("available bus slots");
+        let (first, second) = chunk.as_slices();
+        let mut iter = first.iter().chain(second);
+        let Some(head) = iter.next().filter(|sample| sample.index < end) else {
+            chunk.commit(0);
+            self.consumed = end;
+            self.dropped += available as u64;
+            return (available, 0);
+        };
+        let dropped = (head.index - self.consumed) as usize;
+        let head_index = head.index;
+        if dst.is_empty() {
+            chunk.commit(0);
+            self.consumed = head_index;
+            self.dropped += dropped as u64;
+            return (dropped, 0);
+        }
+        dst[0] = head.pcm;
+        let mut copied = 1;
+        let mut expected = head_index + 1;
+        for sample in iter {
+            if copied == dst.len() || sample.index >= end || sample.index != expected {
+                break;
+            }
+            dst[copied] = sample.pcm;
+            copied += 1;
+            expected += 1;
+        }
+        chunk.commit(copied);
+        self.consumed = expected;
+        self.dropped += dropped as u64;
+        (dropped, copied)
+    }
+
     /// Copy the available prefix, filling dropped frames with silence. The rest of `dst` is unchanged.
     pub fn read(&mut self, dst: &mut [Frame]) -> usize {
         let count = self.available_frames().min(dst.len());
@@ -684,5 +732,37 @@ mod tests {
         assert_eq!(capture.read(&mut rejected), 1);
         assert_eq!(rejected, [[0.5; 2]]);
         assert_eq!(capture.read(&mut rejected), 0);
+    }
+
+    #[test]
+    fn read_run_reports_dropped_spans_separately_from_present_frames() {
+        let stamp = GraphStamp {
+            generation: 1,
+            revision: 0,
+        };
+        let (control, _endpoint) = crate::connect(
+            Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap(),
+            stamp,
+        );
+        let (mut commands, mut audio) = connect();
+        let mut capture = commands
+            .start(&control.shared, stamp, Some((NodeId::Master, 4)), None)
+            .unwrap()
+            .unwrap();
+        audio.refresh(stamp, control.intent, true);
+        let writer = audio.writer(stamp, 0, false, |_| unreachable!()).unwrap();
+
+        writer.stage(0, &[[0.25; 2]]);
+        writer.stage(3, &[[0.5; 2], [0.75; 2]]);
+        writer.publication.publish(6, 0);
+
+        let mut pcm = [[0.0; 2]; 4];
+        assert_eq!(capture.read_run(&mut pcm), (0, 1));
+        assert_eq!(pcm[..1], [[0.25; 2]]);
+        assert_eq!(capture.read_run(&mut pcm), (2, 2));
+        assert_eq!(pcm[..2], [[0.5; 2], [0.75; 2]]);
+        assert_eq!(capture.read_run(&mut pcm), (1, 0));
+        assert_eq!(capture.read_run(&mut pcm), (0, 0));
+        assert_eq!(capture.dropped_frames(), 3);
     }
 }

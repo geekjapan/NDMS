@@ -258,7 +258,6 @@ pub(super) fn audio_source(
 pub(super) fn arrangement_bus(
     session: &ProjectSession,
     settings: &Settings,
-    beat: f64,
 ) -> Result<Option<NodeId>, &'static str> {
     let manifest = session.document().manifest();
     let tracks = manifest["tracks"]
@@ -277,21 +276,11 @@ pub(super) fn arrangement_bus(
             bus = Some(source);
         }
     }
-    let transport = &manifest["transport"];
-    if bus.is_some() && transport["loopOn"] == true {
-        if settings.punch_enabled || settings.loop_enabled {
-            return Err(
-                "Turn off the project loop to use Punch or Loop takes with an internal bus.",
-            );
-        }
-        if transport["loopStart"]
-            .as_f64()
-            .is_some_and(|start| beat < start)
-        {
-            return Err(
-                "Move the playhead to the project loop or turn it off before recording an internal bus.",
-            );
-        }
+    if bus.is_some()
+        && manifest["transport"]["loopOn"] == true
+        && (settings.punch_enabled || settings.loop_enabled)
+    {
+        return Err("Turn off the project loop to use Punch or Loop takes with an internal bus.");
     }
     Ok(bus)
 }
@@ -594,24 +583,25 @@ impl BusInput {
 
     fn pump(&mut self, generation: u64) {
         let mut samples = [[0.0; 2]; 1024];
-        let mut remaining = self.capture.available_frames();
-        while remaining != 0 {
+        while self.capture.available_frames() != 0 {
             let writable = self
                 .routes
                 .iter()
                 .map(|route| route.available_frames())
                 .min()
                 .unwrap_or(0);
-            let capacity = remaining.min(writable).min(samples.len());
-            let count = self.capture.read(&mut samples[..capacity]);
-            if count == 0 {
+            let capacity = writable.min(samples.len());
+            let (dropped, count) = self.capture.read_run(&mut samples[..capacity]);
+            self.next_frame += dropped as u64;
+            if count != 0 {
+                for route in &mut self.routes {
+                    route.push(generation, self.next_frame, &samples[..count]);
+                }
+                self.next_frame += count as u64;
+            }
+            if dropped == 0 && count == 0 {
                 break;
             }
-            for route in &mut self.routes {
-                route.push(generation, self.next_frame, &samples[..count]);
-            }
-            self.next_frame += count as u64;
-            remaining -= count;
         }
     }
 }
@@ -3583,7 +3573,7 @@ mod tests {
                 ..Settings::default()
             };
             assert!(!has_armed_hardware(&session, &settings));
-            let node = arrangement_bus(&session, &settings, 0.1).unwrap().unwrap();
+            let node = arrangement_bus(&session, &settings).unwrap().unwrap();
             let tap = control.start_bus_capture(stamp, node, 256).unwrap();
             let (mut capture, monitor) = Capture::start(
                 scratch.path(),
@@ -4016,7 +4006,7 @@ mod tests {
             ..Settings::default()
         };
         assert!(has_armed_hardware(session, &settings));
-        let node = arrangement_bus(session, &settings, 0.05).unwrap().unwrap();
+        let node = arrangement_bus(session, &settings).unwrap().unwrap();
         let tracks = session.document().manifest()["tracks"].as_array().unwrap();
         let config = RecordingConfig {
             generation: stamp.generation,
@@ -4240,7 +4230,7 @@ mod tests {
         );
         let settings = Settings::default();
         assert!(has_armed_hardware(&session, &settings));
-        assert_eq!(arrangement_bus(&session, &settings, 0.0), Ok(None));
+        assert_eq!(arrangement_bus(&session, &settings), Ok(None));
 
         let settings = Settings {
             disabled_inputs: [0].into(),
@@ -4284,7 +4274,7 @@ mod tests {
         let primary = Settings::default();
         assert!(!has_armed_hardware(&session, &primary));
         assert_eq!(
-            arrangement_bus(&session, &primary, 0.0),
+            arrangement_bus(&session, &primary),
             Ok(Some(NodeId::Master))
         );
         let multi = Settings {
@@ -4293,7 +4283,7 @@ mod tests {
         };
         assert!(has_armed_hardware(&session, &multi));
         assert_eq!(
-            arrangement_bus(&session, &multi, 0.0),
+            arrangement_bus(&session, &multi),
             Err("A take can record only one distinct internal bus.")
         );
         assert!(audio_source(&json!({"recordInput":2}), 0, 3).is_err());
@@ -4333,20 +4323,9 @@ mod tests {
                     .contains("Turn off the project loop"),
             );
         }
-        app.recording.settings = Settings::default();
-        app.playback.beat = 2.0;
-        app.recording_action(RecordingAction::Start, &ctx);
-        assert!(matches!(app.recording.phase, Phase::Idle));
-        assert!(
-            app.recording
-                .message
-                .as_deref()
-                .unwrap()
-                .contains("Move the playhead")
-        );
         let session = &app.workspace.as_ref().unwrap().session;
         assert_eq!(
-            arrangement_bus(session, &Settings::default(), 6.0),
+            arrangement_bus(session, &Settings::default()),
             Ok(Some(NodeId::Master))
         );
     }

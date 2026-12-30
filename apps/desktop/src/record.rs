@@ -980,11 +980,7 @@ impl Desktop {
                 if self.recording.settings.session_slots {
                     false
                 } else {
-                    capture::arrangement_bus(
-                        &workspace.session,
-                        &self.recording.settings,
-                        self.playback.beat,
-                    )?;
+                    capture::arrangement_bus(&workspace.session, &self.recording.settings)?;
                     capture::has_armed_hardware(
                         &workspace.session,
                         &self.recording.input_settings(&self.settings.current),
@@ -1130,7 +1126,7 @@ impl Desktop {
             let (target, bus) = if performance_only {
                 (capture::Target::Performance(plan), None)
             } else {
-                let bus = capture::arrangement_bus(&workspace.session, &input_settings, beat)?;
+                let bus = capture::arrangement_bus(&workspace.session, &input_settings)?;
                 (
                     capture::Target::Rolling {
                         plan,
@@ -1156,7 +1152,7 @@ impl Desktop {
             (capture, bus)
         } else {
             let bars = self.recording.settings.count_in_bars;
-            let source = capture::arrangement_bus(&workspace.session, &input_settings, beat)?;
+            let source = capture::arrangement_bus(&workspace.session, &input_settings)?;
             // A zero-bar lead-in still starts all inputs on the first rendered sample.
             let count_in = (bars != 0 || follow_session || source.is_some())
                 .then(|| {
@@ -2081,9 +2077,7 @@ impl RecordingState {
         {
             Some("Select a MIDI source.")
         } else {
-            error.or_else(|| {
-                capture::arrangement_bus(&workspace.session, &self.settings, playback.beat).err()
-            })
+            error.or_else(|| capture::arrangement_bus(&workspace.session, &self.settings).err())
         };
         ui.horizontal_wrapped(|ui| {
             let hint = preferences
