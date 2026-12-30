@@ -156,7 +156,7 @@ impl Approvals {
         let (row, current) = resolve(session, target).ok_or("This custom device was replaced.")?;
         let expected = kind(device.stage, current).ok_or("Apply requires a Custom device.")?;
         // A MIDI effect without an approval only lets notes pass. It can start as after a review.
-        let live = live && !(expected == Kind::Midi && !self.active.contains_key(&target.key()));
+        let live = live && (expected != Kind::Midi || self.active.contains_key(&target.key()));
         let (outgoing, mode) = if live {
             let grant = self.replacement_outgoing(session, target)?;
             (

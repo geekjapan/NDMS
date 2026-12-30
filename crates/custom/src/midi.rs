@@ -530,15 +530,16 @@ impl Default for PassedNotes {
 
 impl PassedNotes {
     pub fn pass(&mut self, event: MidiEvent, track_panic: bool) {
+        if is_on(event) {
+            if self.0.len() < MAX_SOUNDING {
+                self.0.push(event);
+            }
+            return;
+        }
         match event.kind {
             MidiEventKind::AllNotesOff => self
                 .0
                 .retain(|note| !track_panic && note.channel != event.channel),
-            _ if is_on(event) => {
-                if self.0.len() < MAX_SOUNDING {
-                    self.0.push(event);
-                }
-            }
             MidiEventKind::NoteOn { .. } | MidiEventKind::NoteOff { .. } => {
                 if let Some(index) = find(&self.0, event, false) {
                     self.0.remove(index);

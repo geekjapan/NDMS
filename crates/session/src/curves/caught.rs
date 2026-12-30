@@ -229,9 +229,9 @@ mod tests {
             .unwrap();
         assert!(session.can_undo());
 
-        let caught = Command::SetVolume { track, value: 0.25 };
+        let caught = [Command::SetVolume { track, value: 0.25 }];
         session
-            .apply_manual_from(session.stamp(), &[caught.clone()], &[caught])
+            .apply_manual_from(session.stamp(), &caught, &caught)
             .unwrap();
         assert!(session.has_automation_overrides());
         assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.25);
