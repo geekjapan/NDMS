@@ -28,7 +28,7 @@ const MAX_PRESETS: usize = 4096;
 pub(crate) struct Sources {
     /// The folder that `samples:` stands for.
     pub(crate) samples: Option<PathBuf>,
-    pub(crate) presets: Option<PathBuf>,
+    pub(crate) presets: Vec<PathBuf>,
     pub(crate) approved: Vec<PathBuf>,
 }
 
@@ -91,22 +91,27 @@ impl Document {
     }
 }
 
-/// The presets one folder below `sources.presets`. What is no Mosaic preset is left out, and
-/// links are not followed.
+/// The presets one folder below each root in `sources.presets`. What is no Mosaic preset is left
+/// out, and links are not followed.
 pub(crate) fn list(sources: &Sources, cancelled: &dyn Fn() -> bool) -> Vec<Saved> {
     let entries = |folder: &Path| {
         let entries = fs::read_dir(folder).into_iter().flatten().flatten();
         entries.filter_map(|entry| Some((entry.path(), entry.file_type().ok()?)))
     };
-    let Some(root) = sources
-        .presets
-        .as_ref()
-        .and_then(|root| root.canonicalize().ok())
-    else {
-        return Vec::new();
-    };
-    let folders = entries(&root).filter(|(_, kind)| kind.is_dir());
-    let files = folders.flat_map(|(folder, _)| entries(&folder));
+    let mut seen_roots = std::collections::BTreeSet::new();
+    let mut roots = Vec::new();
+    for candidate in &sources.presets {
+        if let Ok(root) = candidate.canonicalize()
+            && seen_roots.insert(root.clone())
+        {
+            roots.push(root);
+        }
+    }
+    let files = roots.into_iter().flat_map(move |root| {
+        entries(&root)
+            .filter(|(_, kind)| kind.is_dir())
+            .flat_map(move |(folder, _)| entries(&folder))
+    });
     files
         .take_while(|_| !cancelled())
         .filter(|(path, kind)| {

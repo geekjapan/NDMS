@@ -420,6 +420,7 @@ pub(crate) struct BrowserState {
     folders: folders::Folders,
     system_trash: system_trash::SystemTrash,
     pack_roots: Vec<PathBuf>,
+    extra_mosaic_packs: Option<PathBuf>,
     settings_error: Option<String>,
     dirty: bool,
     library: Vec<Entry>,

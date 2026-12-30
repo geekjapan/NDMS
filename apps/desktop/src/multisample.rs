@@ -22,6 +22,7 @@ use crate::browser::device_drop::{
     Placement, RackPlacement, RackTarget, Source, Target, unfrozen_track_node,
 };
 use crate::devices_editor::show_mosaic_mapping;
+use crate::settings::{Translation, loc};
 use crate::{Desktop, theme};
 
 mod files;
@@ -127,7 +128,7 @@ impl Request {
         };
         let name = folder.map(files::name).unwrap_or_default();
         if name.trim().is_empty() {
-            return "Multisamples".into();
+            return loc("Multisamples").into();
         }
         name
     }
@@ -269,17 +270,32 @@ impl Window {
         Some((drafts.collect(), load))
     }
 
-    fn create(&mut self, ctx: &Context, presets: Option<PathBuf>, samples: Option<PathBuf>) {
+    fn create(
+        &mut self,
+        ctx: &Context,
+        presets: Option<PathBuf>,
+        samples: Option<PathBuf>,
+        session: &ProjectSession,
+        track: Option<TrackId>,
+    ) {
         let Some((drafts, load)) = self.drafts(samples.as_deref()) else {
             return;
         };
         let Some(presets) = presets else {
-            self.phase = Phase::Failed("The preset folder is not available.".into());
+            self.phase = Phase::Failed(loc("The preset folder is not available.").into());
             return;
         };
+        let track_name = drafts
+            .first()
+            .map(|draft| draft.name.as_str())
+            .unwrap_or("Mosaic");
+        let target = session
+            .prepare_mosaic_preset(session.stamp(), track, None, track_name)
+            .ok()
+            .flatten();
         let folder = presets.join(PRESETS).join(files::file_name(&self.folder));
         let job = Job::start(ctx, move |progress| {
-            files::create(&folder, &drafts, &load, progress)
+            files::create(&folder, &drafts, &load, target, progress)
         });
         self.phase = job.map_or_else(Phase::Failed, Phase::Creating);
     }
@@ -288,18 +304,24 @@ impl Window {
         let screen = ctx.content_rect().size();
         let size = vec2(860.0, 520.0).min(screen - vec2(40.0, 60.0));
         let mut outcome = Outcome::Open;
+        let tr = Translation::shared(ctx);
         let modal = egui::Modal::new("create-multisample".into()).show(ctx, |ui| {
             ui.set_width(size.x);
             ui.horizontal(|ui| {
-                ui.label(theme::strong("Create multisample", 14.0));
+                ui.label(theme::strong(loc("Create multisample"), 14.0));
                 ui.label(theme::secondary(&self.folder));
                 if let Some(samples) = &self.samples {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(theme::secondary(format!(
-                            "{} · {}",
-                            count(samples.names.len(), "file"),
-                            bytes(samples.bytes)
-                        )));
+                        let size_text = bytes(samples.bytes);
+                        let summary = if samples.names.len() == 1 {
+                            tr.format("1 file · {0}", &[&size_text])
+                        } else {
+                            tr.format(
+                                "{0} files · {1}",
+                                &[&samples.names.len().to_string(), &size_text],
+                            )
+                        };
+                        ui.label(theme::secondary(summary));
                     });
                 }
             });
@@ -342,15 +364,19 @@ impl Window {
     }
 
     fn show_reading(&self, ui: &mut Ui) {
+        let tr = Translation::shared(ui.ctx());
         ui.vertical_centered(|ui| match &self.phase {
             Phase::Reading(job) => {
                 let (done, total) = job.progress.counts();
                 ui.add_space(ui.available_height() * 0.4);
                 ui.spinner();
                 ui.label(match total {
-                    0 if done == 0 => "Reading the files…".to_owned(),
-                    0 => format!("Reading the files… {done}"),
-                    _ => format!("Finding notes in the samples… {done} / {total}"),
+                    0 if done == 0 => loc("Reading the files…").to_owned(),
+                    0 => format!("{} {done}", loc("Reading the files…")),
+                    _ => tr.format(
+                        "Finding notes in the samples… {0} / {1}",
+                        &[&done.to_string(), &total.to_string()],
+                    ),
                 });
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
@@ -365,14 +391,14 @@ impl Window {
 
     fn show_choices(&mut self, ui: &mut Ui, height: f32) {
         ui.spacing_mut().item_spacing.y = 4.0;
-        heading(ui, "Instruments", "by name stem");
+        heading(ui, loc("Instruments"), loc("by name stem"));
         let Some(sheet) = &self.sheet else {
             return;
         };
         if sheet.instruments.is_empty() {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "There are no audio files here. Use WAV, AIFF, FLAC or MP3 samples.",
-            ));
+            )));
         }
         let mut selected = self.selected;
         ScrollArea::vertical()
@@ -411,7 +437,7 @@ impl Window {
         let mut options = self.options;
 
         ui.add_space(6.0);
-        heading(ui, "Octave", "");
+        heading(ui, loc("Octave"), "");
         ui.horizontal(|ui| {
             for (label, octave) in [("C4 = 60", 0), ("C3 = 60", 12)] {
                 let chosen = (options.octave == Some(12)) == (octave == 12);
@@ -422,15 +448,15 @@ impl Window {
         });
         let (octave, note) = &self.verdict;
         let note = if note.is_empty() || options.octave != Some(*octave) {
-            "The names are taken as they are written."
+            loc("The names are taken as written (C4 = 60).")
         } else {
             note
         };
         ui.label(theme::secondary(note).size(11.0));
 
         ui.add_space(6.0);
-        heading(ui, "Mapping", "");
-        pair(ui, "Edge zone stretch", |ui| {
+        heading(ui, loc("Mapping"), "");
+        pair(ui, loc("Edge zone stretch"), |ui| {
             if ui.small_button("+").clicked() {
                 options.edge = (options.edge + 1).min(48);
             }
@@ -440,9 +466,9 @@ impl Window {
             }
         });
         let layers = found.map_or(&[][..], |found| &found.layers);
-        pair(ui, "Velocity layers", |ui| {
+        pair(ui, loc("Velocity layers"), |ui| {
             let text = match layers {
-                [] | [_] => "one layer".to_owned(),
+                [] | [_] => loc("one layer").to_owned(),
                 layers => {
                     let layers: Vec<_> = layers
                         .iter()
@@ -454,12 +480,12 @@ impl Window {
             ui.add(egui::Label::new(theme::digits(&text, 11.0)).truncate())
                 .on_hover_text(text);
         });
-        pair(ui, "Release samples", |ui| {
+        pair(ui, loc("Release samples"), |ui| {
             let releases = found.map_or(0, |found| found.releases);
             ui.label(theme::digits(releases.to_string(), 11.0));
         });
-        pair(ui, "Round robin", |ui| {
-            for (label, mode) in [("No repeat", 2), ("Rnd", 1), ("Seq", 0)] {
+        pair(ui, loc("Round-robin"), |ui| {
+            for (label, mode) in [(loc("No repeat"), 2), (loc("Rnd"), 1), (loc("Seq"), 0)] {
                 ui.selectable_value(&mut options.round_robin, mode, label);
             }
         });
@@ -470,8 +496,9 @@ impl Window {
     }
 
     fn show_instrument(&self, ui: &mut Ui, height: f32) {
+        let tr = Translation::shared(ui.ctx());
         let Some(found) = self.instruments().get(self.selected) else {
-            ui.label(theme::secondary("Nothing to map."));
+            ui.label(theme::secondary(loc("nothing to map")));
             return;
         };
         let zones: Vec<_> = found
@@ -483,13 +510,13 @@ impl Window {
         ui.horizontal(|ui| {
             ui.label(theme::strong(&found.stem, 12.0));
             let [low, high] = found.keys.map(multisample_note_name);
-            let zones = count(found.samples().len(), "zone");
+            let zones = tr.count("{0} zones", "{0} zone", found.samples().len());
             ui.label(theme::secondary(format!("{low} – {high} · {zones}")).size(11.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 for (label, color) in [
-                    ("low confidence", theme::WARNING),
-                    ("next to gap", theme::DANGER),
-                    ("stretched", theme::MUTED),
+                    (loc("low confidence"), theme::WARNING),
+                    (loc("next to gap"), theme::DANGER),
+                    (loc("stretched"), theme::MUTED),
                 ] {
                     ui.label(RichText::new(label).size(10.0).color(theme::color(color)));
                 }
@@ -498,7 +525,7 @@ impl Window {
         let map = vec2(ui.available_width(), (height * 0.36).clamp(90.0, 150.0));
         show_mosaic_mapping(ui, map, &zones, found.gaps.clone());
         ui.horizontal_wrapped(|ui| {
-            for (text, color) in notices(found) {
+            for (text, color) in notices(&tr, found) {
                 ui.label(RichText::new(text).size(11.0).color(theme::color(color)));
             }
         });
@@ -514,22 +541,27 @@ impl Window {
             .auto_shrink([false, false])
             .show_rows(ui, ROW, found.files.len(), |ui, rows| {
                 for file in &found.files[rows] {
-                    table_row(ui, &cells(file), file.duplicate);
+                    table_row(ui, &cells(&tr, file), file.duplicate);
                 }
             });
     }
 
     fn show_footer(&mut self, ui: &mut Ui, destination: &str) -> Outcome {
+        let tr = Translation::shared(ui.ctx());
         let mut outcome = Outcome::Open;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let ready = matches!(self.phase, Phase::Mapped);
             let presets = self.chosen().count();
-            let create = format!("Create {}", count(presets, "preset"));
+            let create = if presets == 1 {
+                loc("Create 1 preset").to_owned()
+            } else {
+                tr.format("Create {0} presets", &[&presets.to_string()])
+            };
             let create = theme::primary_button(create);
             if ui.add_enabled(ready && presets > 0, create).clicked() {
                 outcome = Outcome::Create;
             }
-            if ui.add(theme::quiet_button("Cancel")).clicked() {
+            if ui.add(theme::quiet_button(loc("Cancel"))).clicked() {
                 outcome = self.cancel();
             }
             ui.with_layout(
@@ -539,9 +571,9 @@ impl Window {
                         let (done, total) = job.progress.counts();
                         let part = done as f32 / total.max(1) as f32;
                         ui.add(egui::ProgressBar::new(part).desired_width(220.0));
-                        ui.label(theme::secondary(
+                        ui.label(theme::secondary(loc(
                             "Saving the presets and loading the samples…",
-                        ));
+                        )));
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(100));
                     }
@@ -549,10 +581,11 @@ impl Window {
                         ui.colored_label(theme::color(theme::WARNING), error);
                     }
                     _ => {
-                        ui.label(theme::secondary(format!(
-                            "Presets will appear in Nota Mosaic → Packs → {}. {destination}",
-                            self.folder
-                        )));
+                        let where_to = tr.format(
+                            "Presets will appear in Nota Mosaic → Packs → {0}",
+                            &[&self.folder],
+                        );
+                        ui.label(theme::secondary(format!("{where_to}. {destination}")));
                     }
                 },
             );
@@ -689,28 +722,43 @@ fn tint(file: &SheetFile) -> Color32 {
 }
 
 /// What needs a look before the preset is made.
-fn notices(found: &SheetInstrument) -> Vec<(String, Color32)> {
+fn notices(tr: &Translation, found: &SheetInstrument) -> Vec<(String, Color32)> {
     let mut notices: Vec<_> = found
         .gaps
         .iter()
         .map(|key| {
             let key = multisample_note_name(*key);
-            (format!("Gap at {key}, neighbours stretched"), theme::DANGER)
+            (
+                tr.format("Gap at {0} — neighbours stretched", &[&key]),
+                theme::DANGER,
+            )
         })
         .collect();
     let files = |wanted: fn(&SheetFile) -> bool| found.files.iter().filter(|f| wanted(f)).count();
     let duplicates = files(|file| file.duplicate);
     if duplicates > 0 {
-        notices.push((count(duplicates, "duplicate"), theme::DANGER));
+        notices.push((
+            tr.count("{0} duplicates", "{0} duplicate", duplicates),
+            theme::DANGER,
+        ));
     }
     let heard = files(|file| file.origin == NoteOrigin::Analysis);
     if heard > 0 {
-        let notes = count(heard, "note");
-        notices.push((format!("{notes} from sample analysis"), theme::WARNING));
+        notices.push((
+            tr.count(
+                "{0} notes from sample analysis",
+                "{0} note from sample analysis",
+                heard,
+            ),
+            theme::WARNING,
+        ));
     }
     let silent = files(|file| file.note.is_none());
     if silent > 0 {
-        notices.push((format!("{silent} without a note, left out"), theme::SUBTLE));
+        notices.push((
+            tr.format("{0} without a note — left out", &[&silent.to_string()]),
+            theme::SUBTLE,
+        ));
     }
     notices
 }
@@ -725,16 +773,16 @@ const COLUMNS: [(&str, f32); 7] = [
     ("", 62.0),
 ];
 
-fn cells(file: &SheetFile) -> [(String, Color32); 7] {
+fn cells(tr: &Translation, file: &SheetFile) -> [(String, Color32); 7] {
     let dash = || "—".to_owned();
     let note = file.note.map_or_else(dash, |note| {
         let name = multisample_note_name(note);
         match file.origin {
-            NoteOrigin::Analysis => format!("{name} analysis"),
+            NoteOrigin::Analysis => tr.format("{0} · analysis", &[&name]),
             _ if file.named.is_some_and(|named| named != note) => {
                 format!("{} → {name}", multisample_note_name(file.named.unwrap()))
             }
-            NoteOrigin::Number => format!("{name} MIDI"),
+            NoteOrigin::Number => tr.format("{0} · MIDI", &[&name]),
             NoteOrigin::Name | NoteOrigin::None => name,
         }
     });
@@ -842,16 +890,19 @@ impl Desktop {
         let track = window.request.card.and_then(|card| card.track(session));
         let mut outcome = window.poll();
         if matches!(outcome, Outcome::Open) {
-            let destination = track.and_then(|track| session.track_index(track)).map_or(
-                "The first one opens on a new track.".to_owned(),
-                |index| {
-                    let name = &session.document().manifest()["tracks"][index]["name"];
-                    format!(
-                        "The first one replaces the program on {}.",
-                        name.as_str().unwrap_or("its track")
-                    )
-                },
-            );
+            let tr = Translation::shared(ctx);
+            let destination = track
+                .and_then(|track| session.track_index(track))
+                .map_or_else(
+                    || loc("The first one opens on a new track.").to_owned(),
+                    |index| {
+                        let name = &session.document().manifest()["tracks"][index]["name"];
+                        tr.format(
+                            "The first one replaces the program on {0}.",
+                            &[name.as_str().unwrap_or("its track")],
+                        )
+                    },
+                );
             outcome = window.show(ctx, &destination);
         }
         match outcome {
@@ -860,7 +911,7 @@ impl Desktop {
             Outcome::Create => {
                 let presets = self.browser.preset_storage();
                 let samples = self.browser.sample_pack_folder().cloned();
-                window.create(ctx, presets, samples);
+                window.create(ctx, presets, samples, session, track);
                 ctx.request_repaint();
             }
             Outcome::Sfz(path) => {
@@ -889,6 +940,7 @@ impl Desktop {
             count: presets,
             name,
             preset,
+            preview,
         } = created;
         let made = if presets == 1 {
             format!("Created the preset {name}")
@@ -900,7 +952,19 @@ impl Desktop {
             Ok(_) => return self.status(format!("{made}. It was not loaded.")),
             Err(error) => return self.status(format!("{made}. It was not loaded: {error}")),
         };
-        if self.load_multisample(ctx, preset, track) {
+        let committed = if let Some((preview, affected)) = preview
+            && let Some(workspace) = &mut self.workspace
+            && workspace.session.commit_preview(preview).is_ok()
+        {
+            self.revision_changed(ctx);
+            if let Some(workspace) = &mut self.workspace {
+                workspace.arrangement.select(affected);
+            }
+            true
+        } else {
+            self.load_multisample(ctx, preset, track)
+        };
+        if committed {
             self.status(if presets == 1 {
                 format!("{made}.")
             } else {

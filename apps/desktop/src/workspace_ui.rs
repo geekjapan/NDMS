@@ -528,6 +528,12 @@ impl Desktop {
                 self.settings.refresh_catalog_themes(ctx);
             }
             self.mcp_window(ctx, actions);
+            self.browser.set_extra_mosaic_packs_folder(
+                self.mcp.host.mosaic_packs_folder().map(Path::to_path_buf),
+            );
+            if self.mcp.host.take_mosaic_packs_changed() {
+                self.browser.rescan_packs();
+            }
             if let Err(error) = self.sync_mcp_grants() {
                 self.stop_mcp();
                 self.mcp.error = Some(error.to_string());

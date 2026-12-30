@@ -14,7 +14,9 @@ use std::sync::{Arc, mpsc};
 use eframe::egui::Context;
 use ndms_instruments::mosaic_sfz;
 use ndms_mcp::{SfzSamples, multisample_pitch, multisample_pitches_wanted};
-use ndms_session::PreparedFactoryMosaicPreset;
+use ndms_session::{
+    EditPreview, MosaicSample, PreparedFactoryMosaicPreset, PreparedMosaicPresetProgram, TrackId,
+};
 
 use crate::devices_editor::open_sample;
 
@@ -301,6 +303,7 @@ pub(super) struct Created {
     pub(super) count: usize,
     pub(super) name: String,
     pub(super) preset: Result<PreparedFactoryMosaicPreset, String>,
+    pub(super) preview: Option<(EditPreview, TrackId)>,
 }
 
 /// Write the presets as Nota does. A preset of the same name is replaced (PresetService.Save).
@@ -308,6 +311,7 @@ pub(super) fn create(
     folder: &Path,
     drafts: &[Draft],
     load: &Load,
+    target: Option<PreparedMosaicPresetProgram>,
     progress: &Progress,
 ) -> Result<Created, String> {
     let failed = |error: std::io::Error| format!("Could not save the presets: {error}");
@@ -317,13 +321,19 @@ pub(super) fn create(
         save(folder, draft).map_err(failed)?;
         progress.step();
     }
+    let (preset, preview) =
+        match prepare_with_preview(&load.program, &load.samples, target, progress) {
+            Ok((preset, preview)) => (Ok(preset), preview),
+            Err(error) => (Err(error), None),
+        };
     Ok(Created {
         count: drafts.len(),
         name: drafts
             .first()
             .map(|draft| draft.name.clone())
             .unwrap_or_default(),
-        preset: prepare(&load.program, &load.samples, progress),
+        preset,
+        preview,
     })
 }
 
@@ -399,12 +409,14 @@ pub(super) fn reference(path: &Path, samples: Option<&Path>) -> String {
 }
 
 /// Convert the samples one at a time, so that a large instrument does not fill the memory. The
-/// zones of a file that cannot be read are left out and counted.
-pub(super) fn prepare(
+/// zones of a file that cannot be read are left out and counted. When `target` is given, also
+/// build the session `EditPreview` on this background thread so the UI thread only commits.
+fn prepare_with_preview(
     program: &str,
     paths: &[PathBuf],
+    target: Option<PreparedMosaicPresetProgram>,
     progress: &Progress,
-) -> Result<PreparedFactoryMosaicPreset, String> {
+) -> Result<(PreparedFactoryMosaicPreset, Option<(EditPreview, TrackId)>), String> {
     let mut samples = SfzSamples::default();
     let mut slots = Vec::with_capacity(paths.len());
     let mut next = 0..;
@@ -427,8 +439,20 @@ pub(super) fn prepare(
     } else {
         program
     };
-    PreparedFactoryMosaicPreset::from_import(program, samples.into_files(), Vec::new())
-        .map_err(|error| error.to_string())
+    let files: Vec<MosaicSample> = samples.into_files().into_iter().map(Into::into).collect();
+    let preview = target.and_then(|target| target.prepare(Some(&program), files.clone(), &[]).ok());
+    let preset = PreparedFactoryMosaicPreset::from_import(program, files, Vec::new())
+        .map_err(|error| error.to_string())?;
+    Ok((preset, preview))
+}
+
+#[cfg(test)]
+pub(super) fn prepare(
+    program: &str,
+    paths: &[PathBuf],
+    progress: &Progress,
+) -> Result<PreparedFactoryMosaicPreset, String> {
+    prepare_with_preview(program, paths, None, progress).map(|(preset, _)| preset)
 }
 
 /// One sample across the whole keyboard, at the note its name gives (MosaicProgram.Single).

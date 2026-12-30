@@ -128,6 +128,26 @@ impl Grants {
         self.midi.sharing
     }
 
+    #[cfg(unix)]
+    pub(crate) fn mosaic_packs_folder(&self) -> Option<&Path> {
+        self.mosaic.presets_path()
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn mosaic_packs_folder(&self) -> Option<&Path> {
+        None
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn take_mosaic_packs_changed(&mut self) -> bool {
+        self.mosaic.take_packs_changed()
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn take_mosaic_packs_changed(&mut self) -> bool {
+        false
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,

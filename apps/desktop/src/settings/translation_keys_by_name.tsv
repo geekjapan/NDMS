@@ -542,7 +542,33 @@ monitor.reset	Reset
 monitor.resume	Resume
 monitor.settings	Settings
 monitor.unavailable	Unavailable
+mosaic_create.analysis	{0} · analysis
+mosaic_create.by_name_stem	by name stem
+mosaic_create.create_1_preset	Create 1 preset
+mosaic_create.create_multisample	Create multisample
+mosaic_create.create_presets_n	Create {0} presets
+mosaic_create.duplicates	{0} duplicates	plural
+mosaic_create.edge_zone_stretch	Edge zone stretch
+mosaic_create.files	{0} files · {1}
+mosaic_create.gap_at_neighbours_stretched	Gap at {0} — neighbours stretched
+mosaic_create.low_confidence	low confidence
+mosaic_create.mapping	Mapping
+mosaic_create.midi_caps	{0} · MIDI
+mosaic_create.multisamples	Multisamples
+mosaic_create.next_to_gap	next to gap
+mosaic_create.no_repeat	No repeat
+mosaic_create.notes_from_sample_analysis	{0} notes from sample analysis	plural
+mosaic_create.nothing_to_map	nothing to map
 mosaic_create.octave	Octave
+mosaic_create.one_layer	one layer
+mosaic_create.presets_will_appear_in_nota	Presets will appear in Nota Mosaic → Packs → {0}
+mosaic_create.reading_the_files	Reading the files…
+mosaic_create.rnd	Rnd
+mosaic_create.round_robin	Round-robin
+mosaic_create.seq	Seq
+mosaic_create.stretched	stretched
+mosaic_create.the_names_are_taken_as	The names are taken as written (C4 = 60).
+mosaic_create.without_a_note_left_out	{0} without a note — left out
 palette.search.actions	Actions
 palette.targets.instrument	Instrument
 pattern.all_rows	All rows

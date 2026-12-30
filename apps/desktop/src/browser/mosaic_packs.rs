@@ -2,7 +2,7 @@
 // The Packs folder of Nota Mosaic is adapted from Nota BrowserViewModel.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 
@@ -230,11 +230,22 @@ impl Packs {
 }
 
 impl super::BrowserState {
+    pub(crate) fn set_extra_mosaic_packs_folder(&mut self, folder: Option<PathBuf>) {
+        self.extra_mosaic_packs = folder;
+    }
+
     /// Follows the folders of the packs. Presets that were found since the last call are listed.
     pub(super) fn update_packs(&mut self, ctx: &Context) {
+        let mut presets = Vec::new();
+        if let Some(root) = self.preset_storage() {
+            presets.push(root.join(PRESETS));
+        }
+        if let Some(extra) = &self.extra_mosaic_packs {
+            presets.push(extra.clone());
+        }
         let sources = Sources {
             samples: self.sample_pack_folder().cloned(),
-            presets: self.preset_storage().map(|root| root.join(PRESETS)),
+            presets,
             approved: self.approved_folders(),
         };
         self.devices.packs.update(ctx, sources);
