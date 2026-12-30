@@ -1785,6 +1785,9 @@ impl Renderer {
         if !session_seek && let Some(midi) = &mut self.midi {
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
+        if self.preview_frame.is_some() {
+            self.forget_roll();
+        }
         self.mixer.reset();
         self.bypass_fade_track = None;
         if keep_effects {
@@ -1862,6 +1865,18 @@ impl Renderer {
         for track in &mut self.tracks {
             if let TrackSource::Instrument(source) = track {
                 source.reset();
+            }
+        }
+    }
+
+    /// The last blocks ran the MIDI effects on a stopped transport.
+    fn forget_roll(&mut self) {
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(source) = track {
+                source.chain.forget_roll();
+                if let rack::TrackInstrument::Rack(rack, _) = &mut source.instrument {
+                    rack.midi_forget_roll();
+                }
             }
         }
     }

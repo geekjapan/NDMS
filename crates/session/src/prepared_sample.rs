@@ -255,6 +255,7 @@ pub(crate) fn info(
     document: &ProjectDocument,
     track: usize,
     kind: SampleInstrumentKind,
+    read: Option<&PreparedAudio>,
 ) -> Result<Option<PreparedSampleInfo>, SessionError> {
     let track = &document.manifest()["tracks"][track];
     if track["type"].as_u64() != Some(1) {
@@ -274,15 +275,20 @@ pub(crate) fn info(
         Value::String(reference) => reference,
         _ => return Err(SessionError::MalformedField("sampler.sample")),
     };
-    if sampler[SAMPLE_METADATA].is_null() {
-        return Err(SessionError::InvalidEdit(
-            "existing sample has no prepared asset receipt",
-        ));
-    }
-    let receipt: Receipt = serde_json::from_value(sampler[SAMPLE_METADATA].clone())
-        .map_err(|_| SessionError::MalformedField("sampler.ndmsPreparedSample"))?;
+    let receipt = match (&sampler[SAMPLE_METADATA], read) {
+        (Value::Null, Some(audio)) => Receipt::new("Sample 1", audio.info(), None),
+        (Value::Null, None) => {
+            return Err(SessionError::InvalidEdit(
+                "existing sample has no prepared asset receipt",
+            ));
+        }
+        (receipt, _) => Receipt::deserialize(receipt)
+            .map_err(|_| SessionError::MalformedField("sampler.ndmsPreparedSample"))?,
+    };
     let actual = if let Some(asset) = document.prepared_audio(Path::new(reference)) {
         asset.info()
+    } else if let Some(audio) = read {
+        audio.info()
     } else {
         if reference.as_str() != ndms_project::sample_reference(&receipt.digest)
             || !(1..=2).contains(&receipt.channels)

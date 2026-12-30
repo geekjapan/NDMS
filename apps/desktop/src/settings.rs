@@ -2677,11 +2677,12 @@ pub(crate) struct McpListenerPreferences {
 }
 
 impl Default for McpListenerPreferences {
-    /// The port and the closed state of Nota `Settings.McpPort`.
+    /// The port and the closed state of Nota `Settings.McpPort`, and the whole catalog that its
+    /// server offers without a selection (McpToolsets.cs:39-43).
     fn default() -> Self {
         Self {
             port: 3900,
-            toolsets: "core".into(),
+            toolsets: "all".into(),
             keep_on: None,
         }
     }

@@ -571,7 +571,7 @@ impl EditPreview {
             .ids
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
-        prepared_sample::info(self.document(), index, kind)
+        prepared_sample::info(self.document(), index, kind, None)
     }
 
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
@@ -841,7 +841,21 @@ impl ProjectSession {
         let index = self
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
-        prepared_sample::info(self.document(), index, kind)
+        prepared_sample::info(self.document(), index, kind, None)
+    }
+
+    /// Like `sample_instrument_info`, for `audio` that the caller read from the song's own sample.
+    /// The sample needs no receipt, so songs from Nota work too.
+    pub fn read_sample_info(
+        &self,
+        track: TrackId,
+        kind: SampleInstrumentKind,
+        audio: &PreparedAudio,
+    ) -> Result<Option<PreparedSampleInfo>, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        prepared_sample::info(self.document(), index, kind, Some(audio))
     }
 
     /// Capture the current revision for an off-thread sample assignment.

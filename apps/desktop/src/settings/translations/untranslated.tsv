@@ -33,8 +33,8 @@ open	After approval, new Mosaic presets are written outside project undo. Existi
 open	All MIDI channels
 open	All messages and tools to send
 open	Allow MIDI Learn and controller changes
-open	Allow MIDI input edits while stopped
-open	Allow MIDI output role edits while stopped
+open	Allow MIDI input edits
+open	Allow MIDI output role edits
 open	Allow Session playback commands, including starting the clock
 open	Allow built-in device commands for this project
 open	Allow offscreen theme previews
@@ -709,7 +709,7 @@ open	Share and edit automation for approved running plug-in effects
 open	Share and restore saved plug-in state
 open	Share audio analysis with local MCP clients
 open	Share candidates
-open	Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Audio and full paths stay private.
+open	Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Full paths stay private, and audio is used only by the loads that you approve.
 open	Share installed font families
 open	Share live track and master levels
 open	Share metadata for approved instrument samples, including detected root notes
@@ -722,7 +722,7 @@ open	Share saved MIDI routes
 open	Share the approved plug-in catalog
 open	Share the approved plug-in catalog and enable catalog reads for local scripts.
 open	Share the channels here and allow live input monitoring in Recording.
-open	Share the current sample\'s duration, format and sound boundaries. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.
+open	Share the current sample\'s duration, format, sound boundaries and the root note in its name. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.
 open	Share the names of all MIDI controller ports, including ports connected later
 open	Share this controller input, loaded profile information, and the Session and device selections
 open	Share this output with approved local scripts

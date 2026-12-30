@@ -710,7 +710,7 @@ impl InstrumentRack {
                         "MIDI device placement in instrument rack",
                     ));
                 }
-                Some(prepare_chain(chain, sample_rate, tempo)?)
+                Some(prepare_chain(chain, sample_rate, tempo)?.nested())
             };
             let effects = chain
                 .effects
@@ -874,6 +874,12 @@ impl InstrumentRack {
 
     pub fn has_chain_midi_effects(&self) -> bool {
         self.branches.iter().any(|branch| branch.midi.is_some())
+    }
+
+    pub fn midi_forget_roll(&mut self) {
+        for midi in self.branches.iter_mut().filter_map(|b| b.midi.as_mut()) {
+            midi.forget_roll();
+        }
     }
 
     pub fn midi_set_sample_phase(&mut self, phase: f64) {

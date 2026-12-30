@@ -28,7 +28,7 @@ pub(super) fn read() -> SystemUsage {
     }
 }
 
-fn process_cpu_seconds() -> Option<f64> {
+pub(super) fn process_cpu_seconds() -> Option<f64> {
     let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
     // SAFETY: Current-process pseudo-handle and four distinct writable timestamps.
     if unsafe {
