@@ -922,7 +922,7 @@ impl Desktop {
         };
         let session = &mut workspace.session;
         let edit = Command::SetArmed { track, value: true };
-        match session.apply(session.stamp(), &[edit]) {
+        match session.apply_manual(session.stamp(), &[edit]) {
             Ok(_) => self.revision_changed(ctx),
             Err(error) => return self.error("Could not arm the track", error),
         }

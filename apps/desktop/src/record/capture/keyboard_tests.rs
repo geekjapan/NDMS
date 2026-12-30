@@ -269,13 +269,10 @@ fn f0120_record_without_an_audio_input_arms_the_row_and_says_why() {
         app.recording.settings.audio_device = None;
         app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
         assert!(!app.recording.busy());
-        let tracks = &app
-            .workspace
-            .as_ref()
-            .unwrap()
-            .session
-            .document()
-            .manifest()["tracks"];
+        let session = &app.workspace.as_ref().unwrap().session;
+        // Nota arms without an undo step (EngineRecordingInputs.cpp 36-46).
+        assert!(!session.can_undo());
+        let tracks = &session.document().manifest()["tracks"];
         for index in 0..2 {
             assert_eq!(tracks[index]["armed"] == true, index == expected);
         }
