@@ -727,7 +727,6 @@ impl StudioState {
         self.held.take()?.release(session.stamp())
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "linux"))]
     pub(crate) fn routing_layout_changed(&self) -> bool {
         self.routing.layout_changed()
     }

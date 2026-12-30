@@ -727,7 +727,6 @@ impl Preferences {
         });
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn invalidate_device_locations(&mut self, session: &ProjectSession) {
         for binding in &mut self.bindings {
             if let Scope::Device { location, .. } = &mut binding.scope

@@ -622,8 +622,9 @@ fn custom_button(
 
 /// What the picker says about a colour (PreferencesWindow.Accent.cs:306-345).
 pub(super) fn accent_note(color: [u8; 3], translation: &Translation) -> (String, bool) {
+    type AccentOutcome = Result<(egui::Color32, bool), theme::Refusal>;
     let results = theme::custom_accent(color);
-    let names = |keep: &dyn Fn(&Result<(egui::Color32, bool), theme::Refusal>) -> bool| {
+    let names = |keep: &dyn Fn(&AccentOutcome) -> bool| {
         let named = results.iter().filter(|(_, result)| keep(result));
         named
             .map(|(palette, _)| palette.label())

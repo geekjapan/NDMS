@@ -154,7 +154,6 @@ impl Editor {
         self.front = Some(node);
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "linux"))]
     pub(in crate::studio) fn layout_changed(&self) -> bool {
         self.layout.as_ref().is_some_and(|layout| layout.changed)
     }
