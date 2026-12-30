@@ -27,6 +27,8 @@ mod rhythm;
 pub use rhythm::{render_rhythm_voice, rhythm_voice_row};
 mod root_name;
 pub use root_name::detect_root;
+mod sample_edges;
+pub use sample_edges::{snap_to_zero, snap_to_zero_with, trim_silence, trim_silence_with};
 mod sampler;
 mod sampler_program;
 mod synth;
@@ -52,9 +54,9 @@ pub use mosaic::{
     MosaicFontRange, MosaicGroupLayout, MosaicLayout, MosaicLoader, MosaicProgress, MosaicReadback,
     MosaicSoundFont, MosaicSourceKey, MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout,
     MosaicZoneSample, map_mosaic_files, mosaic_bundle_sample_index, mosaic_escape_field,
-    mosaic_program_lines, mosaic_program_summary, mosaic_program_text, mosaic_program_with_samples,
-    mosaic_zone_layout, read_mosaic_program, read_mosaic_program_samples, read_mosaic_zone_sample,
-    with_mosaic_program,
+    mosaic_program_lines, mosaic_program_summary, mosaic_program_text,
+    mosaic_program_with_named_roots, mosaic_program_with_samples, mosaic_zone_layout,
+    read_mosaic_program, read_mosaic_program_samples, read_mosaic_zone_sample, with_mosaic_program,
 };
 pub use pendulum::{
     PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumBar, PendulumSnapshot,
@@ -229,6 +231,9 @@ pub(crate) trait VoiceEngine: Send {
         None
     }
     fn rhythm_mut(&mut self) -> Option<&mut rhythm::Rhythm> {
+        None
+    }
+    fn mosaic_mut(&mut self) -> Option<&mut mosaic::Mosaic> {
         None
     }
     fn twin_mut(&mut self) -> Option<&mut twin::Twin> {
@@ -794,8 +799,24 @@ impl Instrument {
         true
     }
 
-    /// Preserve a Sampler's voice cursors when replacing its prepared program.
+    /// Preserve the voices of a Sampler or Mosaic when replacing its prepared program.
     pub fn continue_sampler_from(&mut self, previous: &mut Self) -> bool {
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::mosaic_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::mosaic_mut),
+        ) {
+            if let Some(actions) = &mut previous.actions {
+                actions.drain(|action| old.apply_action(action));
+            }
+            let continued = next.continue_from(old);
+            if continued {
+                std::mem::swap(&mut self.pedals, &mut previous.pedals);
+            }
+            return continued;
+        }
         let (Some(next), Some(old)) = (
             self.device
                 .as_deref_mut()
@@ -853,6 +874,15 @@ impl Instrument {
                 .and_then(VoiceEngine::rhythm_mut),
         ) {
             next.exchange_insert_readback(old);
+        }
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::mosaic_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::mosaic_mut),
+        ) {
+            old.release_orphans_to(next);
         }
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);

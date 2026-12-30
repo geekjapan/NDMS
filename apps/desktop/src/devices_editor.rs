@@ -49,7 +49,7 @@ mod midi_panel;
 mod mosaic;
 pub(crate) use mosaic::{
     FileImport as MosaicFileImport, open as open_sample, show_mapping as show_mosaic_mapping,
-    take_audition as take_mosaic_audition,
+    take_audition as take_mosaic_audition, take_pack_install as take_mosaic_pack_install,
 };
 mod operator;
 mod pendulum;
