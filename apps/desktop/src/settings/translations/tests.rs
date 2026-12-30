@@ -559,7 +559,7 @@ fn f2138_restart_guidance_tracks_pending_language_until_relaunch() {
 
 #[test]
 fn f2138_language_page_renders_valid_patterns_after_reload_without_replacing_arguments_twice() {
-    let file = serde_json::json!({
+    let mut file = serde_json::json!({
         "formatVersion": 2, "code": "fr", "name": "Test {1}", "plural": "one_is_0_1",
         "strings": {
             "preferences.language.loaded_file": "{{{2}}} ignorée · {1} pour {0} · {1}",
@@ -570,6 +570,14 @@ fn f2138_language_page_renders_valid_patterns_after_reload_without_replacing_arg
             "common.close": "Fermer {2}"
         }
     });
+    // Fills 1% of the table.
+    for (key, label) in REFERENCE_BY_NAME
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .take(10)
+    {
+        file["strings"][key] = label.into();
+    }
     let mut prefs = Preferences::default();
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("test.json");
@@ -647,6 +655,50 @@ fn f2138_bad_fields_only_fall_back_for_the_broken_entry() {
         tr.format(english, &["Test", "50%", "1"]),
         "Test · 50% translated · 1 unused"
     );
+}
+
+#[test]
+fn f2138_the_names_of_devices_have_no_translation() {
+    let names: Vec<_> = (0..200)
+        .filter_map(ndms_effects::builtin_id)
+        .map(crate::devices_editor::device_name)
+        .collect();
+    assert!(names.len() > 20);
+    // A script device shows the name that its author gave it. The Browser also writes the category
+    // and the kind of a device, which Nota translates (DeviceCategories.cs, BuiltinDeviceCatalog.cs).
+    for name in names.into_iter().filter(|name| name != "Custom") {
+        let keys: Vec<_> = references()
+            .filter(|entry| entry.label == name)
+            .map(|entry| entry.key)
+            .collect();
+        assert!(
+            keys.iter().all(|key| key.starts_with("palette.")),
+            "{keys:?}"
+        );
+        assert!(
+            !keys.is_empty() || Language::Japanese.builtin_text(&name) == name,
+            "{name}"
+        );
+    }
+}
+
+/// Later sessions add rows by hand, so check what the loader relies on.
+#[test]
+fn f2138_the_table_holds_each_key_once_with_one_form_per_label() {
+    let mut keys = BTreeSet::new();
+    let mut forms = BTreeMap::new();
+    for entry in references() {
+        assert!(valid_key(entry.key), "{}", entry.key);
+        assert!(keys.insert(entry.key), "{}", entry.key);
+        assert_eq!(
+            *forms.entry(entry.label).or_insert(entry.counted),
+            entry.counted,
+            "{}",
+            entry.label
+        );
+    }
+    let rows = REFERENCE.lines().chain(REFERENCE_BY_NAME.lines());
+    assert_eq!(rows.filter(|row| !row.starts_with('#')).count(), keys.len());
 }
 
 #[test]

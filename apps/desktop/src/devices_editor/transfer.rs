@@ -2,6 +2,7 @@
 // Instrument transfer interaction adapted from Nota DAW at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{
     self, Button, Context, Event, Id, InputState, Modifiers, PointerButton, Pos2, Rect, ScrollArea,
     Ui,
@@ -417,7 +418,7 @@ impl InstrumentTransfer {
                 ui.label("Related routing can change. You can undo this edit.");
             }
             ui.horizontal(|ui| {
-                let cancel = ui.button("Cancel").clicked();
+                let cancel = ui.button(loc("Cancel")).clicked();
                 let button = Button::new(format!("Confirm {}", verb.to_lowercase()));
                 confirm = ui.add_enabled(selected.is_some(), button).clicked();
                 cancel

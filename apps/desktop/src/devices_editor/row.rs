@@ -615,7 +615,7 @@ impl DeviceEditor {
                     }
                 }
             }
-            if ui.button("Remove").clicked() {
+            if ui.button(crate::settings::loc("Remove")).clicked() {
                 self.remove_cards(chain, &[card], commands);
             }
         });

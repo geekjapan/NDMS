@@ -6,6 +6,7 @@ use super::{
     Control, ControlKind, Curve, GRID, HEIGHT, Parameter, Rect, Sense, TYPES, Ui, Value, WIDTH,
     egui, json, pos2, project_focus, vec2,
 };
+use crate::settings::loc;
 
 pub(super) fn show(
     ui: &mut Ui,
@@ -100,7 +101,7 @@ pub(super) fn show(
             }
         });
         if parameters.iter().any(|p| matches(&p.name)) {
-            ui.label("Parameters");
+            ui.label(loc("Parameters"));
             egui::ScrollArea::vertical()
                 .max_height(100.0)
                 .show(ui, |ui| {

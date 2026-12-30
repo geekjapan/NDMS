@@ -2,6 +2,7 @@
 // Selection gestures follow Nota's DeviceSelection.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::{collections::HashSet, sync::Weak};
 
 use ndms_project::ProjectDocument;
@@ -433,7 +434,9 @@ impl DeviceEditor {
             .any(|clip| takes_snapshot(chain, &[], &snapshots, clip));
         let mut paste = matches!(clipboard::key(ui, response), Some(Action::Paste));
         response.context_menu(|ui| {
-            paste |= ui.add_enabled(can_paste, Button::new("Paste")).clicked();
+            paste |= ui
+                .add_enabled(can_paste, Button::new(loc("Paste")))
+                .clicked();
             if paste {
                 ui.close();
             }
@@ -738,7 +741,7 @@ impl DeviceEditor {
                 )
             )
         {
-            if ui.button("Ungroup rack").clicked() {
+            if ui.button(loc("Ungroup rack")).clicked() {
                 self.ungroup_card(ui, chain, commands, rack.id);
                 ui.close();
             }
@@ -769,7 +772,7 @@ impl DeviceEditor {
             .find(|member| member.stage == DeviceKind::Instrument)
         {
             for (label, copy) in [("Move to track", false), ("Copy to track…", true)] {
-                if ui.button(label).clicked() {
+                if ui.button(loc(label)).clicked() {
                     self.begin_instrument_transfer(*instrument, chain, copy);
                     ui.close();
                 }
@@ -823,7 +826,7 @@ fn move_to_track_menu(
     selected: &[Card<'_>],
     commands: &mut Vec<Command>,
 ) {
-    ui.menu_button("Move to track", |ui| {
+    ui.menu_button(loc("Move to track"), |ui| {
         let mut has_destination = false;
         for (index, destination) in chain.tracks.iter().enumerate() {
             let Some(track) = chain
@@ -856,7 +859,7 @@ fn move_to_track_menu(
             && selected.iter().all(|card| card.stage == DeviceKind::Audio)
         {
             has_destination = true;
-            if ui.button("Master").clicked() {
+            if ui.button(loc("Master")).clicked() {
                 commands.extend(effect_transfer_commands(
                     selected,
                     &chain.session.document().manifest()["master"],

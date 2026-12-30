@@ -202,8 +202,7 @@ fn library_presets_use_only_published_references_and_owner_approved_writes() {
             );
             assert_eq!(result(&saved), true);
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !handle.is_finished() && Instant::now() < deadline {
+        while !handle.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),

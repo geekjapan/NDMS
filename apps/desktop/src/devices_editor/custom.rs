@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -625,7 +626,7 @@ impl Inspector {
                 self.request = Some(Action::Inspect { stamp, device: device.into() });
             }
             if ui
-                .add_enabled(saved, egui::Button::new("Export device…"))
+                .add_enabled(saved, egui::Button::new(loc("Export device…")))
                 .on_hover_text("Export the saved source and its sample slots.")
                 .clicked()
             {
@@ -707,7 +708,7 @@ impl Inspector {
                 if ui
                     .add_enabled(
                         library.copies.is_empty() || library.matching().is_some(),
-                        egui::Button::new("Save"),
+                        egui::Button::new(loc("Save")),
                     )
                     .on_hover_text("Save this project version in the device library.")
                     .on_disabled_hover_text("Choose which saved copy to replace, or use Save as.")
@@ -715,7 +716,7 @@ impl Inspector {
                 {
                     intent = Some(Card::Save);
                 }
-                if selection.save_name.is_none() && ui.button("Save as…").clicked() {
+                if selection.save_name.is_none() && ui.button(loc("Save as…")).clicked() {
                     selection.save_name = Some(String::new());
                     focus_name = true;
                 }
@@ -746,7 +747,7 @@ impl Inspector {
                         if valid && (enter || save.clicked()) {
                             intent = Some(Card::SaveAs(name.clone()));
                         }
-                        ui.button("Cancel").clicked()
+                        ui.button(loc("Cancel")).clicked()
                     })
                     .inner;
                 if cancel {
@@ -916,11 +917,11 @@ impl Inspector {
                                 ProgramDigest::from_bytes(*fingerprint).to_string()
                             });
                             let slot = slot as u8;
-                            if declared.is_some() && ui.button("Load sample…")
+                            if declared.is_some() && ui.button(loc("Load sample…"))
                                 .on_hover_text("Choose or drop audio here. Uses the first 10 minutes as mono, up to 128 MiB per instrument.").clicked() {
                                 self.file_request = Some((stamp, device, Asset::Sample(slot)));
                             }
-                            if !empty && ui.button("Remove").clicked() {
+                            if !empty && ui.button(loc("Remove")).clicked() {
                                 commands.push(Command::SetCustomDeviceSample {
                                     device: device.id,
                                     slot,
@@ -929,7 +930,7 @@ impl Inspector {
                             }
                         });
                         if declared.is_some()
-                            && let Some((source, _)) = crate::browser::take_audio_drop(ui, row.response.rect)
+                            && let Some(source) = crate::browser::take_sample_drop(ui, row.response.rect)
                         {
                             self.request = Some(Action::LoadSample { stamp, device, slot: slot as u8, source });
                             ui.ctx().request_repaint();

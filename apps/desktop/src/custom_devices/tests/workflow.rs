@@ -914,9 +914,9 @@ fn f2356_desktop_live_replacement_review_shows_exact_draft_before_approval() {
     assert_eq!(editor.session().stamp(), stamp);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn script_proposal_reaches_the_selected_custom_editor_and_saves_once() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().canonicalize().unwrap().join("Proposal.nota");
