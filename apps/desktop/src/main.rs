@@ -19,6 +19,8 @@ mod file_reveal;
 mod files;
 mod freeze;
 #[cfg(target_os = "macos")]
+mod mac_menu;
+#[cfg(target_os = "macos")]
 mod mac_quit;
 mod mcp_host;
 mod mcp_scripts;
@@ -734,6 +736,8 @@ struct Desktop {
     restart: Rc<RefCell<Option<AfterExit>>>,
     #[cfg(target_os = "macos")]
     mac_quit: Option<mac_quit::QuitMenu>,
+    #[cfg(target_os = "macos")]
+    mac_menu: Option<mac_menu::MenuBar>,
     maximized_before_fullscreen: Option<bool>,
     ime_active: bool,
     ime_input: bool,
@@ -788,6 +792,7 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         let app = Self {
             mac_quit: Some(quit),
+            mac_menu: mac_menu::MenuBar::install(ctx),
             ..app
         };
         Ok(app)
@@ -971,6 +976,8 @@ impl Desktop {
             restart: Default::default(),
             #[cfg(target_os = "macos")]
             mac_quit: None,
+            #[cfg(target_os = "macos")]
+            mac_menu: None,
             maximized_before_fullscreen: None,
             ime_active: false,
             ime_input: false,
@@ -6013,7 +6020,12 @@ impl Desktop {
         }
     }
 
-    fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+    fn command_shortcuts(
+        &mut self,
+        ctx: &Context,
+        actions: &mut Vec<Action>,
+        cancel: &mut Option<bool>,
+    ) {
         if self.bounce_key_down {
             ctx.input_mut(|input| {
                 self.bounce_key_down = input.focused && !input.key_released(egui::Key::V);
@@ -6140,7 +6152,7 @@ impl Desktop {
                 && (detail_focus || self.arrangement_visible() || self.view == View::Session)
             {
                 self.retain_clip_focus_on_escape(ctx);
-                shortcuts.route_cancel(ctx);
+                *cancel = shortcuts.take_cancel(ctx);
             }
             if self.view == View::Session
                 && !self.clip_maximized
@@ -6205,7 +6217,7 @@ impl Desktop {
             && text_active.is_none()
             && !self.studio.editing_selection()
             && !ctx.input(|i| i.pointer.any_down())
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && cancel.unwrap_or_else(|| ctx.input(|i| i.key_pressed(egui::Key::Escape)))
             && let Some(ws) = &mut self.workspace
             && let Some(track) = ws.selected_track()
         {
@@ -6248,13 +6260,6 @@ impl Desktop {
         }
         // Only global commands surrender editor focus.
         let prior_actions = actions.len();
-        let split_focused = arrangement_visible
-            && !popup_open
-            && text_active.is_none()
-            && self.workspace.as_ref().is_some_and(|workspace| {
-                workspace.arrangement.clip_edit_focused(ctx)
-                    && workspace.arrangement.has_clip_or_range_selection()
-            });
         ctx.input_mut(|input| {
             for (id, action) in [
                 (New, Action::Transition(Transition::New)),
@@ -6265,12 +6270,6 @@ impl Desktop {
                 (Export, Action::Export),
                 (Quit, Action::Transition(Transition::Quit)),
             ] {
-                if id == Export && split_focused && input.events.iter().any(|event| {
-                    matches!(event, Event::Key { key: egui::Key::E, pressed: true, modifiers, .. }
-                        if modifiers.matches_exact(egui::Modifiers::COMMAND))
-                }) {
-                    continue;
-                }
                 if (!self.show_welcome || matches!(id, New | Open | Quit))
                     && shortcuts.consume_file_command(input, id, text_active.is_some())
                 {
@@ -6505,8 +6504,13 @@ const WINDOW_SHORTCUTS: [(settings::Shortcut, Action); 3] = [
     (settings::Shortcut::Home, Action::Seek(0.0)),
 ];
 
+/// Text input that ends without a composition is not input. X11 reports it with the next key.
+fn holds_ime_input(event: &Event) -> bool {
+    matches!(event, Event::Ime(input) if *input != ImeEvent::Disabled)
+}
+
 fn filter_ime_events(events: &mut Vec<Event>, focused: bool, composing: &mut bool) -> bool {
-    let blocked = *composing || events.iter().any(|event| matches!(event, Event::Ime(_)));
+    let blocked = *composing || events.iter().any(holds_ime_input);
     if !blocked {
         return false;
     }
@@ -6741,6 +6745,8 @@ impl WindowApp for Desktop {
         {
             self.dispatch(Action::OpenUpdates { check: true }, ctx);
         }
+        #[cfg(target_os = "macos")]
+        self.update_menu_bar(ctx);
         if let Some(storage) = storage {
             let changed_preferences = self.settings.take_language_change()
                 || self.settings.current.appearance.scale != interface_scale
@@ -6835,6 +6841,7 @@ impl eframe::App for Desktop {
     }
 
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
+        settings::keys::name_shifted_keys(&mut input.events);
         if input.viewport_id != egui::ViewportId::ROOT {
             return;
         }
