@@ -163,8 +163,8 @@ pub(super) struct Graph {
     pub(super) nodes: Vec<Node>,
     pub(super) wires: Vec<Wire>,
     pub(super) rack_details: BTreeMap<NodeId, String>,
-    /// The device kinds of the audio effects inside racks.
-    pub(super) rack_effects: BTreeMap<NodeId, i32>,
+    /// The device kinds of the audio effects inside racks, and whether their keys take parts.
+    pub(super) rack_effects: BTreeMap<NodeId, (i32, bool)>,
     midi_outputs: BTreeMap<TrackId, NodeId>,
     pub(super) devices: BTreeMap<DeviceId, device::Controls>,
     master_devices: Vec<DeviceId>,

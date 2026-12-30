@@ -46,7 +46,7 @@ pub(crate) use track::{
 };
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -70,7 +70,7 @@ use library::{Entry, Preferences, Scan, normalize, scan, supported};
 use navigation::{Files, KeyAction, Mode, Row};
 use presets::PresetState;
 
-pub(crate) const AUDIO_EXTENSIONS: &[&str] = &["wav", "aif", "aiff", "flac", "mp3"];
+pub(crate) const AUDIO_EXTENSIONS: &[&str] = &["wav", "wave", "aif", "aiff", "flac", "mp3"];
 
 pub(crate) struct BrowserAudio(pub PathBuf);
 
@@ -158,6 +158,17 @@ pub(crate) fn take_sample_drop(ui: &Ui, rect: egui::Rect) -> Option<AudioDrop> {
     ClipSample::take(ui, rect)
         .map(AudioDrop::Clip)
         .or_else(|| take_audio_drop(ui, rect).map(|(drop, _)| drop))
+}
+
+/// A Session slot takes the first of the dropped files (SessionView.Grid.cs:444).
+pub(crate) fn take_slot_audio_drop(ui: &Ui, slot: egui::Rect) -> Option<AudioDrop> {
+    if let Some(sample) = ClipSample::take(ui, slot) {
+        return Some(AudioDrop::Clip(sample));
+    }
+    Some(match take_audio_drop_at(ui, slot, Some(slot))?.0 {
+        AudioDrop::Files(files) => AudioDrop::File(files.into_iter().next()?),
+        drop => drop,
+    })
 }
 
 pub(crate) fn take_arrangement_audio_drop(
@@ -277,7 +288,8 @@ struct Pending {
     original_source: Option<PathBuf>,
     destination: Destination,
     progress: Arc<Mutex<ImportPreview>>,
-    remaining: std::vec::IntoIter<PathBuf>,
+    /// Files dropped with or after this one, in the order they land.
+    remaining: VecDeque<(PathBuf, Destination)>,
 }
 
 impl Pending {
@@ -301,6 +313,23 @@ pub(crate) struct PendingAudioTrack<'a> {
     pub name: std::borrow::Cow<'a, str>,
     pub beat: f64,
     pub preview: ImportPreview,
+}
+
+impl<'a> PendingAudioTrack<'a> {
+    /// `None` for a Session slot, which the arrangement does not show.
+    fn new(source: &'a Path, target: AudioImportTarget, preview: ImportPreview) -> Option<Self> {
+        let (track, beat) = match target {
+            AudioImportTarget::NewArrangementTrack { beat } => (None, beat),
+            AudioImportTarget::Arrangement { track, beat } => (Some(track), beat),
+            AudioImportTarget::Session { .. } => return None,
+        };
+        Some(Self {
+            track,
+            name: source.file_name()?.to_string_lossy(),
+            beat,
+            preview,
+        })
+    }
 }
 
 struct ImportGraphNotice {
@@ -419,7 +448,6 @@ pub(crate) struct BrowserState {
     ephemeral: Option<tempfile::TempDir>,
     preferences: Preferences,
     library_locations: OnceCell<user_dirs::Locations>,
-    default_folders_due: bool,
     last_import_folder: Option<PathBuf>,
     folders: folders::Folders,
     system_trash: system_trash::SystemTrash,
@@ -529,7 +557,6 @@ impl BrowserState {
                     if !self.preferences.roots.is_empty() {
                         self.requests.push(Request::Refresh);
                     }
-                    self.default_folders_due = true;
                 }
                 Err(error) => self.settings_error = Some(error),
             }
@@ -899,17 +926,8 @@ impl BrowserState {
 
     fn pending_audio_track(&self, session: &ProjectSession) -> Option<PendingAudioTrack<'_>> {
         let pending = (self.pending.as_ref()).filter(|pending| pending.can_land(session))?;
-        let (track, beat) = match pending.destination.target {
-            AudioImportTarget::NewArrangementTrack { beat } => (None, beat),
-            AudioImportTarget::Arrangement { track, beat } => (Some(track), beat),
-            AudioImportTarget::Session { .. } => return None,
-        };
-        Some(PendingAudioTrack {
-            track,
-            name: pending.source.file_name()?.to_string_lossy(),
-            beat,
-            preview: pending.progress.lock().ok()?.clone(),
-        })
+        let preview = pending.progress.lock().ok()?.clone();
+        PendingAudioTrack::new(&pending.source, pending.destination.target, preview)
     }
 
     pub(crate) fn arrangement_audio_imports(
@@ -917,17 +935,14 @@ impl BrowserState {
         session: &ProjectSession,
     ) -> ArrangementAudioImports<'_> {
         let placeholder = self.pending_audio_track(session);
-        let mut queued = Vec::new();
-        if let (Some(first), Some(pending)) = (&placeholder, &self.pending) {
-            queued.extend(pending.remaining.as_slice().iter().filter_map(|path| {
-                Some(PendingAudioTrack {
-                    track: None,
-                    name: path.file_name()?.to_string_lossy(),
-                    beat: first.beat,
-                    preview: ImportPreview::default(),
-                })
-            }));
-        }
+        let queued = (self.pending.iter())
+            .filter(|pending| pending.destination.stamp.generation == session.stamp().generation)
+            .flat_map(|pending| &pending.remaining)
+            .filter(|(_, destination)| target_exists(session, destination.target))
+            .filter_map(|(path, destination)| {
+                PendingAudioTrack::new(path, destination.target, ImportPreview::default())
+            })
+            .collect();
         ArrangementAudioImports {
             placeholder,
             queued,
@@ -3271,9 +3286,6 @@ impl BrowserState {
         selected_track: Option<TrackId>,
         start_beat: f64,
     ) -> Result<bool, String> {
-        if std::mem::take(&mut self.default_folders_due) {
-            self.adopt_default_folders(ctx);
-        }
         if let Some((result, refresh_projects)) = self.system_trash.poll(ctx) {
             self.notice = Some(result);
             if refresh_projects {
@@ -3308,7 +3320,14 @@ impl BrowserState {
         if lost.is_some_and(|pending| {
             pending.destination.stamp.generation == session.stamp().generation
         }) {
+            let remaining = self
+                .pending
+                .as_mut()
+                .map(|p| std::mem::take(&mut p.remaining));
             self.cancel_audio_import(ctx);
+            if let Err(error) = self.prepare_next(session, remaining.unwrap_or_default()) {
+                self.notice = Some(Err(error));
+            }
         } else if lost.is_some() {
             self.pending = None;
             let message = "The project changed during audio import. Choose the destination again.";
@@ -3500,7 +3519,7 @@ impl BrowserState {
                     }
                 }
                 Request::DropFiles(paths, destination) => {
-                    self.prepare_dropped_files(session, paths.into_iter(), destination)
+                    self.prepare_dropped_files(session, paths, destination)
                 }
                 Request::Prepare {
                     source,
@@ -3668,15 +3687,7 @@ impl BrowserState {
                     self.notice = Some(Ok(Translation::shared(ctx).format("Added {0}", &[&name])));
                     Ok(())
                 });
-            let next = if pending.remaining.len() > 0
-                && pending.destination.stamp.generation == session.stamp().generation
-            {
-                let destination =
-                    Self::destination(session, None, pending.destination.target.beat());
-                self.prepare_dropped_files(session, pending.remaining, destination)
-            } else {
-                Ok(())
-            };
+            let next = self.prepare_next(session, pending.remaining);
             if let Err(error) = result.and(next) {
                 ctx.request_repaint();
                 self.notice = Some(Err(error.clone()));
@@ -3755,26 +3766,43 @@ impl BrowserState {
     fn prepare_dropped_files(
         &mut self,
         session: &ProjectSession,
-        mut paths: std::vec::IntoIter<PathBuf>,
-        mut destination: Destination,
+        paths: Vec<PathBuf>,
+        first: Destination,
+    ) -> Result<(), String> {
+        if first.stamp != session.stamp() {
+            return Err("The project changed before import. Choose the destination again.".into());
+        }
+        // Each file after the first gets a track of its own.
+        let others = Self::destination(session, None, first.target.beat());
+        let destinations = std::iter::once(first).chain(std::iter::repeat(others));
+        let files = paths.into_iter().zip(destinations);
+        // Nota decodes them side by side (MainWindow.AudioImport.cs:43); here they take turns.
+        if let Some(pending) = &mut self.pending {
+            pending.remaining.extend(files);
+            return Ok(());
+        }
+        self.prepare_next(session, files.collect())
+    }
+
+    /// Start the next waiting file that can be read. Edits to the song do not move its place.
+    fn prepare_next(
+        &mut self,
+        session: &ProjectSession,
+        mut files: VecDeque<(PathBuf, Destination)>,
     ) -> Result<(), String> {
         let mut outcome = Ok(());
-        while let Some(source) = paths.next() {
+        while let Some((source, mut destination)) = files.pop_front() {
+            if destination.stamp.generation != session.stamp().generation {
+                break;
+            }
+            destination.stamp = session.stamp();
             match self.prepare(session, source, false, Intent::Insert(destination)) {
                 Ok(()) => {
-                    self.pending
-                        .as_mut()
-                        .expect("pending audio insert")
-                        .remaining = paths;
+                    let pending = self.pending.as_mut().expect("pending audio insert");
+                    pending.remaining = files;
                     break;
                 }
-                Err(error) => {
-                    if self.pending.is_some() || destination.stamp != session.stamp() {
-                        return Err(error);
-                    }
-                    outcome = Err(error);
-                    destination = Self::destination(session, None, destination.target.beat());
-                }
+                Err(error) => outcome = Err(error),
             }
         }
         outcome
@@ -3818,8 +3846,9 @@ impl BrowserState {
         if !target_exists(session, destination.target) || !beat.is_finite() || beat < 0.0 {
             return Err("Choose an audio track and a valid position.".into());
         }
-        if self.pending.is_some() {
-            return Err("An audio file is already being prepared.".into());
+        if let Some(pending) = &mut self.pending {
+            pending.remaining.push_back((source, destination));
+            return Ok(());
         }
         let root = self.staging_root()?;
         let original_source =
@@ -5043,7 +5072,8 @@ mod tests {
             ]);
         }
         let menu = frame(vec![]);
-        assert!(label_position(&menu, "Drum - (take).wav · Sample").is_some());
+        // The kind stands apart at the right edge (BrowserView.cs 1677, 1687).
+        assert!(label_position(&menu, "Sample").is_some());
         let label = format!("Show in {}", crate::file_reveal::manager_name());
         let reveal = label_position(&menu, &label).expect("show file menu action");
         frame(vec![
@@ -5742,11 +5772,13 @@ mod tests {
 
     #[test]
     fn a_local_drop_uses_the_arrangement_lane_and_beat_under_the_pointer() {
-        check_local_drop("wav", |path| {
-            let audio = drop_audio();
-            audio.write_wav(path).unwrap();
-            audio
-        });
+        for extension in ["wav", "wave"] {
+            check_local_drop(extension, |path| {
+                let audio = drop_audio();
+                audio.write_wav(path).unwrap();
+                audio
+            });
+        }
     }
 
     // AudioFile.cpp:28 and AudioImport.cpp:53

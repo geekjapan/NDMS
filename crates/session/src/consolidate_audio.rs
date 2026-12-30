@@ -332,7 +332,7 @@ impl ProjectSession {
                 .zip(self.track_index(*track)),
             _ => None,
         };
-        let mut assignment = self.prepare_sample_assignment(stamp, target, 60, "Sample 1")?;
+        let assignment = self.prepare_sample_assignment(stamp, target, 60, "Sample 1")?;
         Ok(move || {
             let ClipMaterial {
                 row,
@@ -352,15 +352,7 @@ impl ProjectSession {
                 let asset = input.clip_sample(&[SampleRegion::Pcm(region)], reversed)?;
                 return assignment.prepare(asset).map(|(preview, _)| preview);
             };
-            let root = if warp.is_some() && !reversed && row["warpMode"] != 5 {
-                sampler_clip_root(&document, index, &row)?
-            } else {
-                Some(60)
-            };
-            if let Some(root) = root
-                && let Some(material) = sampler_material(&row, geometry, warp.as_ref())?
-            {
-                assignment.root = root;
+            if let Some(material) = sampler_material(&row, geometry, warp.as_ref())? {
                 let asset = input.clip_sample(&material.regions, reversed)?;
                 let program = material.program.map(|program| (device, program));
                 return assignment
@@ -505,6 +497,8 @@ impl ClipMaterial {
         let clock = ClipTempo::prepare(tempo).map_err(playback_error)?;
         let warp = input.validate_sample_timing(&row, &clock)?;
         let reversed = row["reversed"] == true;
+        // An instrument plays the source at its own pitch (ClipAudioExport.cs:38-72).
+        row["pitchSemitones"] = json!(0);
         Ok(Self {
             row,
             input,
@@ -514,35 +508,6 @@ impl ClipMaterial {
             reversed,
         })
     }
-}
-
-fn sampler_clip_root(
-    document: &ProjectDocument,
-    index: usize,
-    row: &Value,
-) -> Result<Option<u8>, SessionError> {
-    let pitch = number(row, "pitchSemitones", 0.)?;
-    if pitch == 0. {
-        return Ok(Some(60));
-    }
-    if pitch.fract() != 0. || !(-48.0..=48.0).contains(&pitch) {
-        return Ok(None);
-    }
-    let instrument = &document.manifest()["tracks"][index]["instrument"];
-    let state = crate::device::read_instrument_state(document, instrument, 4096)?;
-    let controls = ndms_instruments::sampler_controls(&instrument["sampler"], state.as_deref())?;
-    let pitch_track = ndms_instruments::REGISTRATIONS
-        .iter()
-        .find(|registration| registration.kind == 1)
-        .and_then(|registration| {
-            registration
-                .parameters
-                .iter()
-                .position(|param| param.id == "pitchtrack")
-        })
-        .expect("Sampler registers pitch tracking");
-    // Root assignment shifts a C4 trigger without replacing the device's pitch controls.
-    Ok((controls[pitch_track] == 1.).then_some((60. - pitch) as u8))
 }
 
 // ClipAudioExport applies a proportional crop only when warp is active.

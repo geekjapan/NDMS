@@ -23,9 +23,11 @@ pub(super) struct Editor {
     busy: bool,
     playing: bool,
     request: Option<(Stamp, i32, bool)>,
-    selected: Option<(TrackId, i32)>,
-    status: Status,
-    roles: Option<Roles>,
+    /// The routes of the cards in the dock and in the windows, and what is known about them.
+    shown: Vec<(TrackId, i32)>,
+    statuses: Vec<((TrackId, i32), Status)>,
+    /// The dialog belongs to the card that opened it.
+    roles: Option<(TrackId, Roles)>,
 }
 
 impl DeviceEditor {
@@ -50,12 +52,15 @@ impl DeviceEditor {
         }
         editor.ports.clear();
         editor.ports.extend(outputs(inventory).cloned());
-        editor.status = editor
-            .selected
-            .and_then(|(track, id)| {
-                Some(playback.midi_output_status(session, id, session.track_index(track)?))
-            })
-            .unwrap_or_default();
+        editor.statuses.clear();
+        for (track, id) in std::mem::take(&mut editor.shown) {
+            let status = session
+                .track_index(track)
+                .map(|row| playback.midi_output_status(session, id, row));
+            editor
+                .statuses
+                .push(((track, id), status.unwrap_or_default()));
+        }
     }
 }
 
@@ -147,7 +152,7 @@ impl Editor {
                     }
                 }
                 if ui.button(loc("Manage roles…")).clicked() {
-                    self.roles = Some(Roles::default());
+                    self.roles = Some((chain.track, Roles::default()));
                     ui.close();
                 }
                 ui.separator();
@@ -212,7 +217,8 @@ impl Editor {
         } else {
             ui.label(theme::secondary(loc("Not connected")));
         }
-        if let Some(roles) = &mut self.roles
+        if let Some((track, roles)) = &mut self.roles
+            && *track == chain.track
             && roles.show(ui.ctx(), chain, &self.ports, self.busy, commands)
         {
             self.roles = None;
@@ -220,12 +226,15 @@ impl Editor {
     }
 
     fn connection(&mut self, ui: &mut Ui, chain: Chain<'_>, id: i32) {
-        if self.selected != Some((chain.track, id)) {
-            self.selected = Some((chain.track, id));
-            self.status = Status::default();
+        let route = (chain.track, id);
+        if !self.shown.contains(&route) {
+            self.shown.push(route);
+        }
+        let known = self.statuses.iter().find(|(owner, _)| *owner == route);
+        if known.is_none() {
             ui.ctx().request_repaint();
         }
-        let status = self.status;
+        let status = known.map_or_else(Status::default, |(_, status)| *status);
         let present = self.ports.iter().any(|p| p.id == id);
         let mut enabled = status.enabled;
         let checkbox = egui::Checkbox::new(&mut enabled, "Enable port for project");

@@ -335,7 +335,9 @@ impl Controls {
     }
 
     fn key(&self, ui: &mut Ui, panel: &mut Panel<'_>) {
-        let Some(track) = self.track else { return };
+        let Some(track) = panel.key_owner() else {
+            return;
+        };
         let label = ui.label(crate::settings::loc("Sidechain source"));
         let device = panel.card.id;
         if let Some(edit) = super::super::sidechain::effect(
@@ -625,13 +627,7 @@ fn pattern_controls(
     controls_row(ui, |ui| {
         controls.number(ui, panel, SMOOTH);
         controls.number(ui, panel, SWING);
-        ui.add_enabled_ui(
-            panel.value(MIDI_RETRIGGER) >= 0.5
-                || panel.card.value["sidechainPart"].as_u64().is_none(),
-            |ui| controls.toggle(ui, panel, MIDI_RETRIGGER, "MIDI retrigger"),
-        )
-        .response
-        .on_disabled_hover_text("MIDI retrigger needs a whole-track sidechain source");
+        controls.toggle(ui, panel, MIDI_RETRIGGER, "MIDI retrigger");
         controls.toggle(ui, panel, GATED, "Gated");
     });
     if let Some((steps, levels)) = write {

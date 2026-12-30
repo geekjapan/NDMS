@@ -30,7 +30,8 @@ mod observation;
 mod recovery;
 pub use recovery::recover_state;
 mod rhythmic;
-pub use rhythmic::{AutoShiftScale, auto_shift_live_key};
+mod song_clock;
+pub use rhythmic::{AutoShiftScale, auto_shift_followed_key, auto_shift_live_key};
 mod spectral;
 pub use spectral::{ShifterReadback, shifter_lfo_preview};
 mod utility;
@@ -44,7 +45,8 @@ pub use delay::reverb_comb_wrap_selftest;
 pub use dynamics::ceiling::{TruePeak as TruePeakMeter, TruePeakCoeffs, true_peak_coeffs};
 pub use metadata::{
     MidiKeyMode, ParameterInfo, builtin_accepts_midi_key, builtin_accepts_sidechain,
-    builtin_default_sidechain_tap_pre, builtin_midi_key_mode, builtin_parameters,
+    builtin_default_sidechain_tap_pre, builtin_midi_key_controls, builtin_midi_key_mode,
+    builtin_parameters,
 };
 pub use observation::{
     CpuReadback, CpuTimer, DeviceTelemetryMode, DeviceTelemetryPolicy, EFFECT_SCOPE_CAPACITY,
@@ -264,6 +266,9 @@ pub trait Processor: Send + std::any::Any {
     /// None means no route; Some(0) means a routed but empty key.
     fn set_midi_key_mask(&mut self, _mask: Option<u16>) {}
 
+    /// Tell which track keys the device. Only its texts mention it.
+    fn set_key_source(&mut self, _track: Option<i64>) {}
+
     fn set_midi_key(&mut self, key: MidiKey) {
         if let MidiKey::PitchClasses(mask) = key {
             self.set_midi_key_mask(Some(mask));
@@ -476,13 +481,10 @@ fn reads_state(id: &str) -> bool {
     )
 }
 
-/// Whether a built-in insert accepts this raw control with its saved parameters.
+/// Whether lanes, macros, CV links and controllers can move this raw control of a saved insert.
 pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
-    authored_builtin_parameters(device).is_some_and(|(kind, params)| {
-        builtin_parameter_mappable_with(kind, parameter, |index| {
-            params.get(index).and_then(finite_parameter)
-        })
-    })
+    authored_builtin_parameters(device)
+        .is_some_and(|(kind, _)| builtin_parameter_mappable_with(kind, parameter))
 }
 
 fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
@@ -503,36 +505,16 @@ fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
     .then_some((kind, params))
 }
 
-/// Whether the raw parameter is mappable with the provided finite authored controls.
-pub fn builtin_parameter_mappable_with(
-    kind: u32,
-    parameter: usize,
-    authored: impl FnOnce(usize) -> Option<f32>,
-) -> bool {
-    if builtin_parameters(kind)
-        .and_then(|params| params.get(parameter))
-        .is_none_or(|info| info.flags & ParameterInfo::CONFIG != 0)
-    {
+/// Whether lanes, macros, CV links and controllers can move this raw control. The effect's
+/// other settings do not matter.
+pub fn builtin_parameter_mappable_with(kind: u32, parameter: usize) -> bool {
+    let (Some(id), Some(info)) = (
+        builtin_id(kind).filter(|id| factory(id).is_some()),
+        builtin_parameters(kind).and_then(|parameters| parameters.get(parameter)),
+    ) else {
         return false;
-    }
-    match builtin_id(kind) {
-        Some("eq") => eq::supports_authored_parameter(parameter, authored),
-        Some("compressor") => parameter != 7,
-        Some("utility") => parameter != 15,
-        Some("auto-shift") => true,
-        Some("dynamic-eq") => parameter != 135,
-        Some("ceiling") => !matches!(parameter, 5 | 7),
-        Some("auto-gain") => !matches!(parameter, 4 | 7),
-        Some("shutter") => rhythmic::shutter_supports_authored_parameter(parameter, authored),
-        Some("color") => !matches!(parameter, 22 | 24 | 28 | 31),
-        Some("fusion") => !matches!(parameter, 4 | 5),
-        Some(
-            "chamber" | "reverb" | "delay" | "amp" | "auto-filter" | "vintage" | "auto-pan"
-            | "beat-repeat" | "crush" | "strata" | "eq3" | "forge" | "prism" | "lens" | "flanger"
-            | "phaser" | "chorus" | "vocoder" | "shifter",
-        ) => true,
-        _ => false,
-    }
+    };
+    info.flags & ParameterInfo::CONFIG == 0 && !metadata::configures_latency(id, parameter)
 }
 
 fn finite_parameter(value: &Value) -> Option<f32> {
@@ -573,6 +555,8 @@ pub struct Effect {
     processor: Option<Box<dyn Processor>>,
     sample_rate: f64,
     observation: Option<observation::Observation>,
+    /// Frames that the meters still need to fall to rest.
+    meters_fall: usize,
     actions: Option<ActionQueue>,
     damaged_kind: Option<u32>,
 }
@@ -653,6 +637,7 @@ impl Effect {
                 parameters: Box::default(),
                 sample_rate,
                 observation: None,
+                meters_fall: 0,
                 actions: None,
                 damaged_kind: None,
             });
@@ -699,6 +684,7 @@ impl Effect {
             processor: Some(processor),
             sample_rate,
             observation: None,
+            meters_fall: 0,
             actions: None,
             damaged_kind: None,
         })
@@ -786,7 +772,8 @@ impl Effect {
     }
 
     pub fn needs_stopped_idle_render(&self) -> bool {
-        self.has_pending_action()
+        self.meters_fall > 0
+            || self.has_pending_action()
             || self
                 .processor
                 .as_deref()
@@ -794,11 +781,32 @@ impl Effect {
     }
 
     pub fn has_pending_update(&self) -> bool {
-        self.has_pending_action()
+        self.meters_fall > 0
+            || self.has_pending_action()
             || self
                 .processor
                 .as_deref()
                 .is_some_and(Processor::has_pending_update)
+    }
+
+    /// Nota runs the devices of a stopped song on, so these meters fall to rest there
+    /// (RenderGraphExecutor.cpp:151). The slowest is the short-term loudness of Ceiling, and
+    /// the peaks of Dynamic EQ need four seconds to reach -120 dB.
+    fn follow_meters(&mut self, frames: &[Frame], context: &ProcessContext<'_>) {
+        if self.observation.is_none()
+            || !matches!(
+                self.id,
+                Some("auto-filter" | "ceiling" | "dynamic-eq" | "shutter")
+            )
+        {
+            return;
+        }
+        let key = context.sidechain.map_or(&[][..], |key| key.frames);
+        self.meters_fall = if quiet_audio(frames) && quiet_audio(key) {
+            self.meters_fall.saturating_sub(frames.len())
+        } else {
+            (self.sample_rate * 5.0) as usize
+        };
     }
 
     fn has_pending_action(&self) -> bool {
@@ -827,6 +835,20 @@ impl Effect {
         self.processor
             .as_deref()
             .is_some_and(|processor| processor.supports_parameter(index))
+    }
+
+    /// Whether lanes, macros, CV links and controllers move this control while audio runs.
+    pub fn automates_parameter(&self, index: u32) -> bool {
+        self.supports_parameter(index)
+            && self
+                .id
+                .is_some_and(|id| !metadata::configures_latency(id, index as usize))
+    }
+
+    pub fn parameter_name(&self, index: u32) -> Option<&'static str> {
+        let kind = DEVICE_IDS.iter().position(|id| self.id == Some(id))?;
+        let info = builtin_parameters(kind as u32)?.get(index as usize)?;
+        Some(info.name)
     }
 
     pub fn parameter_index(&self, key: &str) -> Option<u32> {
@@ -922,6 +944,7 @@ impl Effect {
     }
 
     pub fn skip_silence(&mut self, frames: usize) {
+        self.meters_fall = self.meters_fall.saturating_sub(frames);
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.skip_silence(frames);
         }
@@ -943,6 +966,7 @@ impl Effect {
     }
 
     pub fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        self.follow_meters(frames, &context);
         if let Some(processor) = self.processor.as_deref_mut() {
             if let Some(actions) = &mut self.actions {
                 actions.drain(|action| {
@@ -1071,6 +1095,7 @@ impl Effect {
             }
         }
         std::mem::swap(&mut self.processor, &mut previous.processor);
+        std::mem::swap(&mut self.meters_fall, &mut previous.meters_fall);
     }
 
     /// Continue DSP while keeping the replacement's pre-published observation when possible.
@@ -1093,6 +1118,7 @@ impl Effect {
             });
         }
         std::mem::swap(next, old);
+        std::mem::swap(&mut self.meters_fall, &mut previous.meters_fall);
     }
 
     /// Attach an observer on the control thread before this effect runs.
@@ -1126,6 +1152,13 @@ impl Effect {
         self.processor
             .as_deref()
             .map_or(0, |processor| processor.read_layer_wave(layer, output))
+    }
+
+    /// Tell the texts of this device which track keys it.
+    pub fn set_key_source(&mut self, track: Option<i64>) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.set_key_source(track);
+        }
     }
 
     /// Format a device-specific label or status on the control thread.

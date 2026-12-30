@@ -551,7 +551,7 @@ impl Macros {
         else {
             return;
         };
-        ui.label("Map selector to macro");
+        crate::theme::menu::header(ui, "Selector", None, "Map to a macro");
         for index in 0..self.names.len() {
             let title = self.title(index);
             self.map_target(ui, index, target, &title, edit);

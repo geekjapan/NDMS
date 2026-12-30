@@ -205,6 +205,11 @@ impl SceneEdit {
     }
 }
 
+pub(crate) fn append_scene(candidate: &mut Candidate<'_>) -> Result<(), SessionError> {
+    let end = scene_count(&candidate.manifest)?;
+    change_layout(candidate, SceneEdit::Insert(end), &[])
+}
+
 fn change_layout(
     candidate: &mut Candidate<'_>,
     edit: SceneEdit,

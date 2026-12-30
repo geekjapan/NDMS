@@ -131,6 +131,22 @@ impl Insert {
         }
     }
 
+    /// Whether automation, a macro, CV or a controller can move this control.
+    fn automates_parameter(&self, index: u32) -> bool {
+        match self {
+            Self::Leaf(leaf) => leaf.automates_parameter(index),
+            _ => self.supports_parameter(index),
+        }
+    }
+
+    fn control_name(&self, child: Option<(usize, usize)>, index: u32) -> Option<String> {
+        match (self, child) {
+            (Self::Rack(rack), Some((chain, slot))) => rack.chain_control_name(chain, slot, index),
+            (Self::Leaf(leaf), None) => Some(ndms_racks::control_name(leaf, index)),
+            _ => None,
+        }
+    }
+
     fn set_parameter(&mut self, index: u32, value: f32) {
         match self {
             Self::OnWorker { .. } => unreachable!("controls run on the caller"),
@@ -245,6 +261,8 @@ pub(crate) struct Effects {
     clock: EffectClock,
     tails: Vec<Vec<Tail>>,
     held_beat: Option<f64>,
+    /// The frame where the callback that holds the playhead begins.
+    held_from: u64,
     /// Where Nota would end the current render segment on the tracks and on Master.
     segment_end: [u64; 2],
     master_keyed: bool,
@@ -252,6 +270,7 @@ pub(crate) struct Effects {
     pub(crate) sleep_inhibited: Option<Arc<AtomicBool>>,
     tail: u64,
     applied_rack_parameters: Vec<AppliedRackParameter>,
+    pub(crate) skipped: crate::skipped::Skipped,
     cv_writes: Vec<AudioCvWrite>,
     parameter_previews: Vec<ParameterPreview>,
     active_parameter_previews: Vec<usize>,
@@ -785,6 +804,7 @@ impl Effects {
     ) -> Result<Self, RenderError> {
         let manifest = doc.manifest();
         let mut applied_rack_parameters = Vec::new();
+        let mut skipped = crate::skipped::Skipped::default();
         let mut midi_keys = crate::midi_keys::MidiKeys::default();
         let tracks = array(manifest, "tracks")?
             .iter()
@@ -798,10 +818,10 @@ impl Effects {
                 prepare_strip(
                     doc,
                     track,
-                    NodeId::Track(index),
-                    &location,
+                    (NodeId::Track(index), &location),
                     sample_rate,
-                    (&mut hosted, custom, &mut applied_rack_parameters),
+                    (&mut hosted, custom),
+                    (&mut applied_rack_parameters, &mut skipped),
                     &mut midi_keys,
                 )
             })
@@ -809,10 +829,10 @@ impl Effects {
         let master = prepare_strip(
             doc,
             &manifest["master"],
-            NodeId::Master,
-            "Master",
+            (NodeId::Master, "Master"),
             sample_rate,
-            (&mut hosted, custom, &mut applied_rack_parameters),
+            (&mut hosted, custom),
+            (&mut applied_rack_parameters, &mut skipped),
             &mut midi_keys,
         )?;
         #[cfg(any(
@@ -920,12 +940,14 @@ impl Effects {
             clock,
             tails,
             held_beat: None,
+            held_from: 0,
             segment_end: [0; 2],
             master_keyed,
             offline: false,
             sleep_inhibited: None,
             tail,
             applied_rack_parameters,
+            skipped,
             cv_writes: Vec::new(),
             parameter_previews,
             active_parameter_previews,
@@ -958,9 +980,19 @@ impl Effects {
             (Some(Insert::Rack(rack)), Some((chain, slot))) => {
                 rack.supports_chain_parameter(chain, slot, parameter)
             }
-            (Some(insert), None) => insert.supports_parameter(parameter),
+            (Some(insert), None) => insert.automates_parameter(parameter),
             _ => false,
         }
+    }
+
+    /// The name of a control of an insert or of a device inside its rack.
+    pub(crate) fn control_name(
+        &self,
+        id: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> Option<String> {
+        self.insert(id)?.control_name(child, parameter)
     }
 
     pub(crate) fn reserve_cv_writes(&mut self, count: usize) {
@@ -1079,7 +1111,13 @@ impl Effects {
             })
     }
 
-    pub(crate) fn set_render_mode(&mut self, preview_position: Option<u64>, offline: bool) {
+    pub(crate) fn set_render_mode(
+        &mut self,
+        position: u64,
+        preview_position: Option<u64>,
+        offline: bool,
+    ) {
+        self.held_from = position;
         self.held_beat = preview_position.map(|frame| {
             self.clock
                 .tempo
@@ -1654,6 +1692,11 @@ impl Effects {
             }
             let end = offset + span;
             let key = effect_sidechain(tracks, key, offset, end);
+            // Every callback of a stopped song begins at the playhead (RenderGraphExecutor.cpp:151).
+            let beat = self.held_beat.map_or(beat, |held| {
+                let passed = frame.saturating_sub(self.held_from) as f64;
+                held + passed * self.clock.tempo.bpm_at(held) / (60.0 * self.clock.sample_rate)
+            });
             let marker = crate::meter_at(&self.clock.meter, beat, meter);
             effect.set_bar_numerator(marker.numerator);
             let context = self
@@ -1781,7 +1824,7 @@ impl EffectClock {
         session_meter: Option<SessionMeter>,
         sidechain: Option<Sidechain<'a>>,
     ) -> ProcessContext<'a> {
-        let bpm = if self.tempo.has_tempo_lane() {
+        let bpm = if playing && self.tempo.has_tempo_lane() {
             let end = self
                 .tempo
                 .frame_to_beat(start_frame.saturating_add(span as u64), self.sample_rate);
@@ -1807,14 +1850,10 @@ impl EffectClock {
 fn prepare_strip(
     doc: &ProjectDocument,
     owner: &Value,
-    node: NodeId,
-    location: &str,
+    (node, location): (NodeId, &str),
     sample_rate: f64,
-    (hosted, custom, applied): (
-        &mut HostedInserts,
-        &CustomPrograms,
-        &mut Vec<AppliedRackParameter>,
-    ),
+    (hosted, custom): (&mut HostedInserts, &CustomPrograms),
+    lanes: (&mut Vec<AppliedRackParameter>, &mut crate::skipped::Skipped),
     midi_keys: &mut crate::midi_keys::MidiKeys,
 ) -> Result<Vec<Option<Insert>>, RenderError> {
     let processors = array(owner, "devices")?
@@ -1836,7 +1875,16 @@ fn prepare_strip(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    validate_automation(owner, &processors, node, location, applied)?;
+    for (slot, processor) in processors.iter().enumerate() {
+        if let Some(Insert::Rack(rack)) = processor {
+            let location = format!("{location}, insert {}", slot + 1);
+            lanes
+                .1
+                .notices
+                .extend(crate::skipped::macros(&location, rack.skipped_macros()));
+        }
+    }
+    resolve_lanes(owner, &processors, node, location, lanes)?;
     Ok(processors)
 }
 
@@ -1895,6 +1943,16 @@ fn prepare_insert(
             return Err(unsupported(location, "effect rack host sidechain"));
         }
         let state = rack::load(doc, device, RackKind::Audio, location)?;
+        let child_key = |chain: usize, slot: usize, child: &ndms_racks::Child| {
+            crate::midi_keys::key_mode(
+                doc,
+                owner,
+                (id.slot, Some((chain, slot))),
+                child.kind as u32,
+                |index| child.params.get(index).copied(),
+                &state.mappings,
+            )
+        };
         for route in array(owner, "nestedSidechains")? {
             let host = route["host"]
                 .as_u64()
@@ -1910,9 +1968,7 @@ fn prepare_insert(
                 .get(chain)
                 .and_then(|chain| chain.effects.get(child))
                 .ok_or_else(|| invalid(location, "nested sidechain child does not exist"))?;
-            if let Some(mode) = ndms_effects::builtin_midi_key_mode(leaf.kind as u32, |index| {
-                leaf.params.get(index).copied()
-            }) {
+            if let Some(mode) = child_key(chain, child, leaf) {
                 midi_keys.connect(id, Some((chain, child)), route, doc, mode)?;
             }
             if !leaf.bypassed
@@ -1924,12 +1980,9 @@ fn prepare_insert(
         }
         for (chain, branch) in state.chains.iter().enumerate() {
             for (slot, child) in branch.effects.iter().enumerate() {
-                let mode = ndms_effects::builtin_midi_key_mode(child.kind as u32, |index| {
-                    child.params.get(index).copied()
-                });
                 if let Some(
                     mode @ (ndms_effects::MidiKeyMode::Trigger | ndms_effects::MidiKeyMode::Tuning),
-                ) = mode
+                ) = child_key(chain, slot, child)
                     && !child.bypassed
                     && !midi_keys.at(id).any(|key| key.child == Some((chain, slot)))
                 {
@@ -1956,9 +2009,15 @@ fn prepare_insert(
             .map_err(|source| rack::error(location, source))?;
         return Ok(Some(Insert::Rack(Box::new(rack))));
     }
-    if let Some(mode) = ndms_effects::builtin_midi_key_mode(kind, |index| {
-        device["params"][index].as_f64().map(|value| value as f32)
-    }) {
+    let key = crate::midi_keys::key_mode(
+        doc,
+        owner,
+        (id.slot, None),
+        kind,
+        |index| device["params"][index].as_f64().map(|value| value as f32),
+        &[],
+    );
+    if let Some(mode) = key {
         midi_keys.connect(id, None, device, doc, mode)?;
     }
     let id = ndms_effects::builtin_id(kind);
@@ -2032,14 +2091,15 @@ fn read_state(
     Ok(bytes)
 }
 
-fn validate_automation(
+/// Record the rack lanes that playback applies, and the lanes that it leaves out.
+fn resolve_lanes(
     owner: &Value,
     processors: &[Option<Insert>],
     node: NodeId,
     location: &str,
-    applied: &mut Vec<AppliedRackParameter>,
+    (applied, skipped): (&mut Vec<AppliedRackParameter>, &mut crate::skipped::Skipped),
 ) -> Result<(), RenderError> {
-    for lane in array(owner, "automation")? {
+    for (row, lane) in array(owner, "automation")?.iter().enumerate() {
         if !matches!(lane["target"].as_i64(), Some(2 | 3))
             || lane["points"].as_array().is_none_or(Vec::is_empty)
         {
@@ -2068,7 +2128,8 @@ fn validate_automation(
             {
                 continue;
             }
-            return Err(unsupported(&location, "hosted effect parameter automation"));
+            skipped.lane(node, row, &location, lane["pluginParamId"].as_str());
+            continue;
         }
         let parameter = integer(lane, "paramIndex", -1, &location)?;
         let Ok(index) = u32::try_from(parameter) else {
@@ -2078,27 +2139,19 @@ fn validate_automation(
             ));
         };
         let child = rack_path(lane)?;
-        // Color's retired Mode lane survives project round trips but drives no DSP.
-        if child.is_none()
-            && index == 24
-            && matches!(effect, Insert::Leaf(leaf) if leaf.id() == Some("color"))
-        {
-            continue;
-        }
         let supported = match (effect, child) {
             (Insert::Rack(rack), Some((chain, slot))) => {
                 rack.supports_chain_parameter(chain, slot, index)
             }
             // A script edit can retire a slot. Its saved lane stays dormant.
             (Insert::Custom(_), None) => (index as usize) < ndms_custom::MAX_PARAMETERS,
-            (_, None) => effect.supports_parameter(index),
+            (_, None) => effect.automates_parameter(index),
             _ => false,
         };
         if !supported {
-            return Err(unsupported(
-                &location,
-                format!("effect parameter {index} automation"),
-            ));
+            let control = effect.control_name(child, index);
+            skipped.lane(node, row, &location, control.as_deref());
+            continue;
         }
         if let Some(child) = child {
             let effect = EffectId {

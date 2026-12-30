@@ -1104,6 +1104,222 @@ fn f0100_noted_versions_keep_retimed_repeated_samples_through_undo_and_checkout(
 }
 
 #[test]
+fn f0100_a_version_from_a_newer_nota_can_be_neither_switched_to_nor_copied() {
+    let temp = tempfile::tempdir().unwrap();
+    let document = branch(temp.path());
+    let mut index = read_history(document.root()).unwrap();
+    index.versions[1].project_format = u32::MAX;
+    let mut browser = HistoryBrowser::new(index);
+    let ctx = context();
+    let mut run = |events| {
+        frame(&ctx, events, |ctx| {
+            let controls = DockControls {
+                can_edit: true,
+                can_switch: true,
+                ..Default::default()
+            };
+            let choice = egui::Modal::new("version-history".into())
+                .show(ctx, |ui| browser.show(ui, &controls))
+                .inner;
+            assert!(choice.is_none());
+        })
+    };
+    let press = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let row = |output: &FullOutput, label: &str| {
+        let bounds = nodes(output)
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing row {label}"))
+            .1
+            .bounds()
+            .unwrap();
+        pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        )
+    };
+
+    let _ = run(vec![]);
+    let mut output = run(vec![]);
+    for (label, opens) in [("B", false), ("A", true)] {
+        // Far enough from the clicks before it not to count as a third.
+        for _ in 0..60 {
+            output = run(vec![]);
+        }
+        let pos = row(&output, label);
+        let presses = [true, false, true, false]
+            .map(|pressed| press(pos, egui::PointerButton::Primary, pressed));
+        let _ = run([vec![Event::PointerMoved(pos)], presses.into()].concat());
+        output = run(vec![]);
+        assert_eq!(has(&output, "Switch version"), opens, "{label}");
+        if opens {
+            let _ = run(vec![click(&output, "Cancel")]);
+            output = run(vec![]);
+        }
+
+        let pos = row(&output, label);
+        let presses =
+            [true, false].map(|pressed| press(pos, egui::PointerButton::Secondary, pressed));
+        let _ = run([vec![Event::PointerMoved(pos)], presses.into()].concat());
+        let _ = run(vec![]);
+        output = run(vec![]);
+        for item in ["Switch to this version…", "Open copy…"] {
+            let shown: Vec<_> = nodes(&output)
+                .iter()
+                .filter(|(_, node)| node.label() == Some(item))
+                .collect();
+            assert!(!shown.is_empty(), "{label}: {item}");
+            for (_, node) in shown {
+                assert_eq!(node.is_disabled(), !opens, "{label}: {item}");
+            }
+        }
+        let _ = run(vec![note_key(Key::Escape, egui::Modifiers::NONE)]);
+        output = run(vec![]);
+    }
+}
+
+#[test]
+fn f0100_a_versions_menu_acts_on_the_row_under_the_pointer() {
+    let temp = tempfile::tempdir().unwrap();
+    let document = branch(temp.path());
+    let root = document.root().to_owned();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    let working = WorkingCopy::from_saved(&document).unwrap();
+    app.replace(document, &ctx);
+    app.workspace.as_mut().unwrap().working_copy = Some(working);
+    app.update_save_location(false);
+    app.dispatch(Action::History, &ctx);
+    let mut run = |events, modifiers| {
+        frame_with_modifiers(&ctx, events, modifiers, |ctx| {
+            let mut actions = vec![];
+            app.dialog(ctx, &mut actions);
+            assert!(actions.is_empty());
+        })
+    };
+    const NONE: egui::Modifiers = egui::Modifiers::NONE;
+    let row = |output: &FullOutput, label: &str| {
+        let node = nodes(output)
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing row {label}"));
+        let bounds = node.1.bounds().unwrap();
+        pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        )
+    };
+    let right_click = |pos| {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: NONE,
+        };
+        vec![Event::PointerMoved(pos), button(true), button(false)]
+    };
+    let off = |output: &FullOutput, label: &str| {
+        let mut rows = nodes(output)
+            .iter()
+            .filter(|(_, node)| node.label() == Some(label));
+        rows.next()
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .1
+            .is_disabled()
+    };
+
+    // An unnamed version is headed by its time (HistoryView.cs:382).
+    let saved = read_history(&root).unwrap().versions;
+    let headed = |version: usize, kind: &str| {
+        let time = summary::long_time(&saved[version].created_at, chrono::Local::now());
+        format!("{time} · {kind}")
+    };
+
+    let _ = run(vec![], NONE);
+    let output = run(vec![], NONE);
+
+    // The current version can be renamed and copied, but neither switched to nor removed.
+    let _ = run(right_click(row(&output, "C  ·  Current version")), NONE);
+    let _ = run(vec![], NONE);
+    let output = run(vec![], NONE);
+    assert!(has(&output, &headed(2, "Current version")));
+    assert!(off(&output, "Switch to this version…"));
+    assert!(off(&output, "Remove version…"));
+    // The closing menu still covers the row below for one frame.
+    let _ = run(vec![note_key(Key::Escape, NONE)], NONE);
+    let output = run(vec![], NONE);
+
+    // A right-click picks the row under the pointer first.
+    let _ = run(right_click(row(&output, "B")), NONE);
+    let _ = run(vec![], NONE);
+    let output = run(vec![], NONE);
+    assert!(has(&output, &headed(1, "Version")));
+    assert!(!off(&output, "Remove version…"));
+    let _ = run(vec![click(&output, "Remove note")], NONE);
+    let _ = run(vec![], NONE);
+    let after = read_history(&root).unwrap();
+    assert_eq!(after.versions.len(), 3);
+    assert_eq!(after.versions[1].note, None);
+
+    // Removing one still asks first.
+    let output = run(vec![], NONE);
+    let _ = run(right_click(row(&output, "A")), NONE);
+    let _ = run(vec![], NONE);
+    let output = run(vec![], NONE);
+    let _ = run(vec![click(&output, "Remove version…")], NONE);
+    let output = run(vec![], NONE);
+    assert_eq!(read_history(&root).unwrap(), after);
+    let _ = run(vec![click(&output, "Cancel")], NONE);
+
+    // Inside a multiple selection the menu speaks for all of it.
+    let output = run(vec![], NONE);
+    let output = run(vec![click(&output, "A")], NONE);
+    let current = click(&output, "C  ·  Current version");
+    let output = run(vec![current], egui::Modifiers::SHIFT);
+    let _ = run(right_click(row(&output, "A")), NONE);
+    let _ = run(vec![], NONE);
+    let output = run(vec![], NONE);
+    assert!(has(&output, "3 versions"));
+    assert!(!has(&output, "Remove version…"));
+    let output = run(vec![note_key(Key::Escape, NONE)], NONE);
+
+    // A double-click asks to switch, and so does Enter on the row clicked last.
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: NONE,
+    };
+    let mut double_click = |pos| {
+        // Far enough from the clicks before it not to count as a third.
+        for _ in 0..60 {
+            let _ = run(vec![], NONE);
+        }
+        let presses = [true, false, true, false].map(|pressed| press(pos, pressed));
+        let _ = run(
+            [vec![Event::PointerMoved(pos)], presses.into()].concat(),
+            NONE,
+        );
+        run(vec![], NONE)
+    };
+    let output = double_click(row(&output, "C  ·  Current version"));
+    assert!(!has(&output, "Switch version"));
+    let output = double_click(row(&output, "A"));
+    assert!(has(&output, "Switch version"));
+    let _ = run(vec![click(&output, "Cancel")], NONE);
+    let output = run(vec![], NONE);
+    assert!(!has(&output, "Switch version"));
+    let _ = run(vec![click(&output, "A")], NONE);
+    let _ = run(vec![note_key(Key::Enter, NONE)], NONE);
+    assert!(has(&run(vec![], NONE), "Switch version"));
+}
+
+#[test]
 fn a_version_shows_the_space_it_added_as_nota_does() {
     const K: u64 = 1024;
     for (bytes, shown) in [

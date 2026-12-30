@@ -15,6 +15,15 @@ fn source(engine: &crate::state::Engine, row: &Value) -> Option<i32> {
     engine.track_id(index)
 }
 
+/// The track that keys an audio device.
+pub(super) fn key_source(engine: &crate::state::Engine, track: i32, index: i32) -> Option<i32> {
+    let manifest = engine.document().manifest();
+    source(
+        engine,
+        device(node_index(engine, track)?.read(manifest), index)?,
+    )
+}
+
 fn key(handle: *mut NotaEngine, track: i32, index: i32, source: i32, part: i32) -> i32 {
     access(handle, -1, -1, |engine| {
         let Some(node) = node_index(engine, track) else {

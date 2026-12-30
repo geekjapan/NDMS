@@ -188,7 +188,10 @@ impl BrowserState {
 
     /// Without a choice the library lives in the system's Music and Documents folders. A
     /// failure stays quiet here: "Use default folder" then offers it again and explains.
-    pub(super) fn adopt_default_folders(&mut self, ctx: &Context) {
+    pub(crate) fn adopt_default_folders(&mut self, ctx: &Context) {
+        if self.settings_error.is_some() || self.state_root.is_none() {
+            return;
+        }
         if let Some(folder) = self.library_locations().samples.clone() {
             if self.preferences.roots.is_empty() {
                 let _ = self.use_default_samples_folder(ctx);

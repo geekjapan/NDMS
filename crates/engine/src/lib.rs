@@ -70,6 +70,7 @@ pub use routing_activity::{
     RoutingActivityRequest, RoutingEndpointSerials,
 };
 mod session_playback;
+mod skipped;
 mod stereo_measure;
 pub use stereo_measure::{StereoMaster, StereoMeasure, StereoMeasureGate, StereoReadback};
 mod streaming;
@@ -341,6 +342,7 @@ pub struct Renderer {
     mixer_meter: Option<mixer_meter::MixerMeterTap>,
     routing_activity: Option<routing_activity::RoutingRenderActivity>,
     damaged: Vec<String>,
+    skipped: Vec<String>,
 }
 
 impl fmt::Debug for Renderer {
@@ -991,7 +993,8 @@ impl Renderer {
             self.mixer.hold_automation_at(None);
         }
         self.custom_fault = false;
-        self.effects.set_render_mode(preview_position, offline);
+        self.effects
+            .set_render_mode(self.position, preview_position, offline);
         if !output.is_empty()
             && let Some(track) = self.bypass_fade_track.take()
             && let TrackSource::Instrument(source) = &mut self.tracks[track]
@@ -2595,6 +2598,11 @@ impl Renderer {
     /// could be read, and the song keeps the original data.
     pub fn damaged_devices(&self) -> &[String] {
         &self.damaged
+    }
+
+    /// Saved lanes and links that playback leaves out, one readable sentence each.
+    pub fn skipped_controls(&self) -> &[String] {
+        &self.skipped
     }
 
     pub fn is_sample_streaming(&self, resolved_path: &Path) -> bool {
