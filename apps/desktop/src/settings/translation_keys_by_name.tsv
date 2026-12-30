@@ -815,6 +815,7 @@ welcome.dismiss	Dismiss
 whats_new.all_changes	All changes
 custom.card.allow	Allow
 custom.editor.applied	Applied —
+device.arp.notes_oct_cycle_steps	{0} notes · {1} oct · cycle {2} steps
 device.aurora.import	Import…
 device.aurora.oct	Oct
 device.aurora.remove_imported_table	Remove imported table
@@ -949,6 +950,7 @@ device.rack.drum.pad	Pad
 device.rack.drum.remove_pad	Remove pad
 device.rack.macros.all	all
 device.rack.remove_device	Remove device
+device.random.held	{0} · Lock {1}
 device.random.preview	Preview
 device.reverb.mod	Mod
 device.rhythm.load_sample	Load sample
@@ -957,6 +959,7 @@ device.sampler.beats	beats
 device.sampler.bpm	BPM
 device.sampler.detect_bpm	Detect BPM
 device.sampler.detect_from_file_name	Detect from file name
+device.sampler.filter_drive	Drive
 device.sampler.gate	Gate %
 device.sampler.manual	Manual
 device.sampler.mod_wheel	Mod wheel

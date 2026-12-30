@@ -74,8 +74,6 @@ impl AsRef<[[f32; 2]]> for SampleCandidate {
     }
 }
 
-pub(crate) use ndms_instruments::detect_root;
-
 impl AnalysisPanel {
     pub(crate) fn prepare_mcp_samples(
         &mut self,

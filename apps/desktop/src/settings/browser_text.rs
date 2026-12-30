@@ -667,6 +667,13 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "All channels" => "すべてのチャンネル",
         "Import preset" => "プリセットを読み込み",
         "Create track" => "トラックを作成",
+        "Drive" => "ドライブ",
+        "Custom" => "カスタム",
+        "Octaves" => "オクターブ",
+        "Down one octave" => "1 オクターブ下げる",
+        "Up one octave" => "1 オクターブ上げる",
+        "{0} notes · {1} oct · cycle {2} steps" => "{0} 音 · {1} オクターブ · 周期 {2} ステップ",
+        "{0} · Lock {1}" => "{0} · ロック {1}",
         _ => return None,
     })
 }
