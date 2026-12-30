@@ -2,6 +2,7 @@
 // Adapted from Nota ColorDeviceBody and ColorSpectrumView at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, FontId, Rect, Stroke, Ui};
 
 use super::{Panel, compact::Controls, physical::Dial};
@@ -103,8 +104,8 @@ fn display(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, compact: boo
         .filter(|mask| (0.0..=4095.0).contains(mask))
         .unwrap_or(0.) as u16;
     ui.horizontal_wrapped(|ui| {
-        ui.colored_label(AMBER, "Dry");
-        ui.colored_label(SOLO, "Tuned");
+        ui.colored_label(AMBER, loc("Dry"));
+        ui.colored_label(SOLO, loc("Tuned"));
         if midi_mask != 0 {
             let notes = NOTES
                 .iter()
@@ -122,7 +123,7 @@ fn display(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, compact: boo
     let source = panel.card.value["sidechainSource"]
         .as_u64()
         .map(|i| i as usize);
-    if let Some(owner) = controls.track.filter(|id| *id != TrackId::MASTER) {
+    if let Some(owner) = panel.key_owner().filter(|id| *id != TrackId::MASTER) {
         note_source(ui, panel, owner, source);
     }
     if source.is_none() && !compact {
@@ -162,7 +163,7 @@ fn note_source(ui: &mut Ui, panel: &mut Panel<'_>, owner: TrackId, current: Opti
         .truncate()
         .selected_text(caption)
         .show_ui(ui, |ui| {
-            ui.selectable_value(&mut selected, None, "Manual notes");
+            ui.selectable_value(&mut selected, None, loc("Manual notes"));
             let routes = panel.session.sidechain_routes();
             for (index, track) in tracks.iter().enumerate() {
                 if track["type"] != 1 || panel.session.track_id(index) == Some(owner) {

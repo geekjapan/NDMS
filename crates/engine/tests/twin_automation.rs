@@ -161,7 +161,7 @@ fn layered_voices_keep_independent_automation_and_empty_or_unknown_lanes_are_ine
 }
 
 #[test]
-fn view_and_numeric_addresses_remain_unsupported() {
+fn view_and_numeric_addresses_leave_the_song_playing() {
     let mut config = cutoff();
     config["pluginParamId"] = json!("view");
     let mut numeric = cutoff();
@@ -169,12 +169,13 @@ fn view_and_numeric_addresses_remain_unsupported() {
     numeric["paramIndex"] = json!(twin_parameter_index("lo.a.ldcut").unwrap());
     let mut wrong_range = cutoff();
     wrong_range["points"][0]["value"] = json!(1.1);
+    // Nota gives the page and a numeric address no target and plays the song
+    // (RenderParameterAutomation.cpp:107, EngineAutomation.cpp:122).
+    let plain = render(&fixture(STATE, json!([])), 128);
+    for lane in [config, numeric] {
+        assert_samples(&render(&fixture(STATE, json!([lane])), 128), &plain);
+    }
     for (lanes, message) in [
-        (
-            json!([config]),
-            "unsupported built-in instrument automation parameter",
-        ),
-        (json!([numeric]), "instrument automation"),
         (
             json!([wrong_range]),
             "invalid normalized instrument automation points",
@@ -323,10 +324,15 @@ fn rack_leaf_and_nested_macros_change_the_held_voice_and_replay_after_seek() {
 }
 
 #[test]
-fn rack_twin_validates_normalized_points_and_rejects_view() {
-    for lane in [step_lane("view", 0., 1.), step_lane("lo.a.o1wave", 0., 1.1)] {
-        assert!(Renderer::prepare(&in_rack(false, false, lane), RATE).is_err());
-    }
+fn rack_twin_validates_normalized_points_and_skips_view() {
+    let wide = step_lane("lo.a.o1wave", 0., 1.1);
+    assert!(Renderer::prepare(&in_rack(false, false, wide), RATE).is_err());
+    // Nota keeps playing beside a page lane (RenderParameterAutomation.cpp:107).
+    let still = step_lane("no.such.control", 0., 1.);
+    assert_samples(
+        &render(&in_rack(false, false, step_lane("view", 0., 1.)), 128),
+        &render(&in_rack(false, false, still), 128),
+    );
 }
 
 #[test]
@@ -450,7 +456,7 @@ fn pattern_lane_is_sampled_on_the_unswung_step_even_between_control_ticks() {
 }
 
 #[test]
-fn step_input_keeps_short_live_presses_but_ignores_scheduled_notes_and_detects_overrun() {
+fn step_input_takes_song_notes_and_short_live_presses_and_detects_overrun() {
     use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
     let doc = fixture(b"TWN1\0\0\0\0", json!([]));
     let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
@@ -459,7 +465,8 @@ fn step_input_keeps_short_live_presses_but_ignores_scheduled_notes_and_detects_o
     let mut cursor = reader.cursor();
     renderer.process(&mut [[0.; 2]; 128]);
     renderer.process(&mut [[0.; 2]; 128]);
-    assert!(reader.read(&mut cursor).unwrap().is_empty());
+    // Twin::noteOn records whatever plays it, a clip included (TwinVoices.cpp:259-267 at ea4778c2).
+    assert_eq!(reader.read(&mut cursor).unwrap(), [(57, 102)]);
     let note = |velocity| {
         LiveMidiEvent::new(MidiWireEvent {
             frame_offset: 0,
@@ -491,4 +498,55 @@ fn step_input_keeps_short_live_presses_but_ignores_scheduled_notes_and_detects_o
     renderer.process(&mut [[0.; 2]; 128]);
     renderer.process(&mut [[0.; 2]; 128]);
     assert_eq!(reader.read(&mut cursor).unwrap(), [(127, 95), (127, 0)]);
+}
+
+/// The recorded notes are the ones the instrument gets, after the track's MIDI effects
+/// (TwinVoices.cpp:259-267 and 304-311 at ea4778c2).
+#[test]
+fn step_input_comes_after_the_midi_effects() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+    let doc = fixture(b"TWN1\0\0\0\0", json!([]));
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["midiClips"] = json!([]);
+    // Chord adds 4, 7 and 11 semitones.
+    manifest["tracks"][0]["midiEffects"] = json!([{"kind":1}]);
+    let mut renderer = Renderer::prepare(&doc.with_manifest(manifest).unwrap(), RATE).unwrap();
+    let observer = renderer.observe_instruments().unwrap().unwrap();
+    let reader = observer.twin_input(0).unwrap();
+    let mut cursor = reader.cursor();
+    let mut play = |velocity| {
+        let (pitch, note_id) = (60, 1);
+        let kind = match velocity {
+            Some(velocity) => LiveMidiKind::NoteOn {
+                pitch,
+                note_id,
+                velocity,
+            },
+            None => LiveMidiKind::NoteOff {
+                pitch,
+                note_id,
+                velocity: 0,
+            },
+        };
+        let event = LiveMidiEvent::new(MidiWireEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 0,
+            kind,
+        });
+        renderer.queue_live_midi(&[event]).unwrap();
+        // The strum spreads the chord over 90 ms.
+        for _ in 0..40 {
+            renderer.process_live_preview(&mut [[0.; 2]; 128], None);
+        }
+        let mut notes = reader.read(&mut cursor).unwrap();
+        notes.sort();
+        notes
+    };
+    let pressed = play(Some(0.5));
+    let pitches: Vec<_> = pressed.iter().map(|(pitch, _)| *pitch).collect();
+    assert_eq!(pitches, [60, 64, 67, 71]);
+    assert!(pressed.iter().all(|(_, velocity)| *velocity > 0));
+    assert_eq!(play(None), [(60, 0), (64, 0), (67, 0), (71, 0)]);
 }

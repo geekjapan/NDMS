@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Vector and React behavior follows Nota at ea4778c2.
 
+use crate::settings::loc;
 use std::time::Duration;
 
 use eframe::egui::{ComboBox, Ui};
@@ -77,10 +78,10 @@ pub(super) fn show(
     react::show(ui, card, chain, live);
 
     let number = |ui: &mut Ui, id, label, edit: &mut dyn FnMut(usize, f64)| {
-        if let Some((index, original)) = parameter(id) {
+        if let Some((index, _)) = parameter(id) {
             ui.horizontal_wrapped(|ui| {
-                if let Some(value) =
-                    super::parameters::instrument_number(ui, card, chain, index, original, label)
+                if let (Some(value), ..) =
+                    super::parameters::instrument_number(ui, card, chain, &params[index], label)
                 {
                     edit(index, value);
                 }
@@ -108,7 +109,7 @@ pub(super) fn show(
     };
     number(ui, "listen", "Listen", &mut edit);
     choice(ui, "target", "React target", TARGETS, &mut edit);
-    ui.strong("Macros");
+    ui.strong(loc("Macros"));
     number(ui, "age", "Age", &mut edit);
     number(ui, "motion", "Motion", &mut edit);
     choice(ui, "motrate", "Motion rate", RATES, &mut edit);

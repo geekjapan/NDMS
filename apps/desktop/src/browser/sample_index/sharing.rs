@@ -4,14 +4,46 @@ use super::{
     super::{BrowserState, folders, supported},
     *,
 };
+use crate::settings::loc;
 use ndms_import::SampleFactSource;
 use ndms_mcp::{ApprovedSample, McpServer, SampleFolderIndex, TempoSource};
 use ndms_scripts::LibraryDirectory;
 use std::{io, time::Instant};
 
+/// An indexed file of a shared folder. A client may ask to load it, and the owner reviews that.
+#[derive(Clone)]
+pub(crate) struct SharedFile {
+    path: PathBuf,
+    directory: Arc<LibraryDirectory>,
+    signature: Signature,
+    pub(crate) duration: f64,
+}
+
+impl SharedFile {
+    pub(crate) fn name(&self) -> &str {
+        self.path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+    }
+
+    /// Open the file while it is still the indexed one.
+    pub(crate) fn open(&self) -> io::Result<File> {
+        let changed = || io::Error::other("The shared sample changed after it was indexed");
+        self.directory.check_current()?;
+        let file = File::open(&self.path)?;
+        // The opened file stays the reviewed one even if another takes its name afterwards.
+        (signature(&self.path) == Some(self.signature)
+            && signature_of(&file) == Some(self.signature))
+        .then_some(file)
+        .ok_or_else(changed)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Sharing {
     roots: BTreeMap<PathBuf, Arc<LibraryDirectory>>,
+    files: BTreeMap<String, SharedFile>,
     published: Option<SampleFolderIndex>,
     dirty: bool,
     checked: Option<Instant>,
@@ -24,6 +56,7 @@ impl Sharing {
     }
 
     pub(super) fn invalidate(&mut self) {
+        self.files.clear();
         if self.published.take().is_some() {
             self.dirty = true;
         }
@@ -85,8 +118,16 @@ impl Sharing {
             timbre: Some(item.timbre),
         };
         let pitch_only = facts.key.is_some_and(|key| key.mode == SampleKeyMode::Note);
+        let shared = SharedFile {
+            path: path.to_owned(),
+            directory: Arc::clone(directory),
+            signature: item.signature,
+            duration: item.duration,
+        };
+        let reference = format!("ndms-sample:{}", sample.id);
         let directory = Arc::clone(directory);
         let file = path.to_owned();
+        index.place(absolute, folders_within(path, root));
         if index
             .insert(sample, relative, pitch_only, move || {
                 directory.check_current().is_ok() && signature(&file) == Some(item.signature)
@@ -95,6 +136,8 @@ impl Sharing {
         {
             index.skip(absolute);
             self.error = Some("Some sample names or metadata could not be shared.");
+        } else {
+            self.files.insert(reference, shared);
         }
     }
 
@@ -115,6 +158,14 @@ impl Sharing {
     }
 }
 
+/// The folders from a file's own up to the shared one.
+fn folders_within<'a>(path: &'a Path, root: &'a Path) -> impl Iterator<Item = &'a str> {
+    path.ancestors()
+        .skip(1)
+        .take_while(move |folder| folder.starts_with(root))
+        .filter_map(Path::to_str)
+}
+
 impl Index {
     pub(in crate::browser) fn retain_shared_roots(&mut self, roots: &[PathBuf]) {
         self.sharing.roots.retain(|root, _| roots.contains(root));
@@ -125,12 +176,12 @@ impl Index {
 impl BrowserState {
     pub(crate) fn show_mcp_sample_folders(&mut self, ui: &mut Ui, server: &mut McpServer) -> bool {
         let share = &mut self.index.sharing;
-        ui.strong("Sample folders");
+        ui.strong(loc("Sample folders"));
         if self.preferences.roots.is_empty() && self.pack_roots.is_empty() {
-            ui.label("Add a sample folder in Files to share its index.");
+            ui.label(loc("Add a sample folder in Files to share its index."));
             return false;
         }
-        ui.label("Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Audio and full paths stay private.");
+        ui.label(loc("Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Full paths stay private, and audio is used only by the loads that you approve."));
         // A pack shared before registering its parent must still be revocable.
         let mut seen = BTreeSet::new();
         for root in self.preferences.roots.iter().chain(&self.pack_roots) {
@@ -167,7 +218,9 @@ impl BrowserState {
             }
         }
         if !share.roots.is_empty() {
-            ui.small("Clear all folder checkboxes to share comparison candidates instead.");
+            ui.small(loc(
+                "Clear all folder checkboxes to share comparison candidates instead.",
+            ));
         }
         if let Some(error) = share.error {
             ui.colored_label(theme::DANGER, error);
@@ -176,6 +229,14 @@ impl BrowserState {
             ui.colored_label(theme::DANGER, err.to_string());
         }
         !self.index.sharing.roots.is_empty()
+    }
+
+    pub(crate) fn shares_sample_folders(&self) -> bool {
+        !self.index.sharing.roots.is_empty()
+    }
+
+    pub(crate) fn shared_file(&self, reference: &str) -> Option<&SharedFile> {
+        self.index.sharing.files.get(reference)
     }
 
     pub(crate) fn clear_mcp_sample_folders(&mut self) {
@@ -192,16 +253,18 @@ impl BrowserState {
             server.set_sample_catalog(None)?;
         } else {
             share.published = Some(SampleFolderIndex::default());
+            share.files.clear();
             for entry in &self.library {
                 if let Some(&item) = self.index.entries.get(&entry.path) {
                     share.add(&entry.path, item);
                 } else if let Some(worker) = &self.index.worker
                     && supported(&entry.path)
                     && !self.index.skipped.contains(&entry.path)
-                    && share.roots.keys().any(|r| entry.path.starts_with(r))
+                    && let Some(root) = share.roots.keys().find(|r| entry.path.starts_with(r))
                     && let Some(path) = entry.path.to_str()
                     && let Some(index) = &mut share.published
                 {
+                    index.place(path, folders_within(&entry.path, root));
                     let priority = worker.prioritize.clone();
                     let file = entry.path.clone();
                     index.queue(path, move || {

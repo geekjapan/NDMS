@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, FontId, PointerButton, Rect, Sense, Stroke, Ui};
 use ndms_session::Stamp;
 
 use super::source::Sample;
 use crate::theme::{AMBER, GRID, INK, MUTED, SOLO, WELL};
 
+pub(super) const HEIGHT: f32 = 116.0;
 pub(super) const MARKERS: [(&str, usize); 4] =
     [("Start", 4), ("End", 5), ("Loop start", 8), ("Loop end", 9)];
 
@@ -148,7 +150,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
     let warps = wave.warps.unwrap_or_default();
     let id = ui.id().with("sampler-wave");
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width().max(1.0), 116.0),
+        egui::vec2(ui.available_width().max(1.0), HEIGHT),
         Sense::click_and_drag(),
     );
     let mut view = ui.data(|data| data.get_temp::<View>(id).unwrap_or_default());
@@ -636,13 +638,13 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         painter.rect_filled(view.thumb(track), 2., ink);
     }
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Zoom in").clicked() {
+        if ui.button(loc("Zoom in")).clicked() {
             view.zoom(0.5, 0.5);
         }
-        if ui.button("Zoom out").clicked() {
+        if ui.button(loc("Zoom out")).clicked() {
             view.zoom(2.0, 0.5);
         }
-        if ui.button("Fit").clicked() || reset_view {
+        if ui.button(loc("Fit")).clicked() || reset_view {
             view = View::default();
         }
     });

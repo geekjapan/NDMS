@@ -33,7 +33,13 @@ pub(crate) fn header(ui: &mut Ui, name: &str, chip: Option<Color32>, badge: &str
         ui.painter().rect_filled(rect, 2.0, chip);
     }
     row.response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{name} · {badge}"))
+        let label = [name, badge].map(str::trim);
+        let label = label.into_iter().filter(|part| !part.is_empty());
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Label,
+            true,
+            label.collect::<Vec<_>>().join(" · "),
+        )
     });
     row.response.on_hover_text(name);
     ui.separator();
@@ -47,6 +53,84 @@ pub(crate) fn dense(ui: &mut Ui) {
     ui.style_mut()
         .text_styles
         .insert(egui::TextStyle::Button, readable(11.0));
+}
+
+/// A button that shows the current choice and opens the others.
+///
+/// egui remembers one open popup per window, so a combo box closes the popup that holds it.
+/// In a popup the choices open as a submenu instead.
+pub(crate) fn choices(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    current: &str,
+    width: f32,
+    content: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    let close = egui::PopupCloseBehavior::CloseOnClick;
+    choices_with(ui, salt, current, width, close, content)
+}
+
+/// Like `choices`, for one field among others: the popup that holds it stays open.
+pub(crate) fn choice_field(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    current: &str,
+    width: f32,
+    content: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    use egui::containers::menu;
+    let in_menu = menu::is_in_menu(ui);
+    let mut chosen = false;
+    let close = egui::PopupCloseBehavior::CloseOnClickOutside;
+    let field = choices_with(ui, salt, current, width, close, |ui| {
+        if !in_menu {
+            return content(ui);
+        }
+        // A submenu passes its own close on to the popup.
+        let builder = egui::UiBuilder::new().closable();
+        chosen = ui.scope_builder(builder, content).response.should_close();
+    });
+    if chosen {
+        menu::MenuState::from_ui(ui, |state, _| state.open_item = None);
+    }
+    field
+}
+
+fn choices_with(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    current: &str,
+    width: f32,
+    close: egui::PopupCloseBehavior,
+    content: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    const HEIGHT: f32 = 220.0;
+    if egui::containers::menu::is_in_menu(ui) {
+        let button = Button::new(current)
+            .truncate()
+            .min_size(egui::vec2(width, 0.0));
+        let config = egui::containers::menu::MenuConfig::new().close_behavior(close);
+        return ui
+            .push_id(salt, |ui| {
+                ui.set_max_width(width);
+                egui::containers::menu::SubMenuButton::from_button(button)
+                    .config(config)
+                    .ui(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(HEIGHT)
+                            .show(ui, content);
+                    })
+                    .0
+            })
+            .inner;
+    }
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(current)
+        .width(width)
+        .truncate()
+        .height(HEIGHT)
+        .show_ui(ui, content)
+        .response
 }
 
 #[derive(Clone, Copy)]
@@ -128,12 +212,28 @@ pub(crate) fn clipboard(
 pub(crate) fn delete(ui: &mut Ui, object: Object, label: &str, enabled: bool) -> bool {
     ui.separator();
     let key = object.key(ui.ctx(), Shortcut::EditDelete);
-    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, &key)
+    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, &key).clicked()
 }
 
 /// A command with its icon. Give a `key` only where pressing it performs the same command.
 pub(crate) fn item(ui: &mut Ui, icon: Glyph, label: &str, enabled: bool, key: &str) -> bool {
-    row(ui, icon, label, None, enabled, key)
+    row(ui, icon, label, None, enabled, key).clicked()
+}
+
+/// A command that is off while `blocked` holds the reason, which shows under the pointer.
+pub(crate) fn item_unless(
+    ui: &mut Ui,
+    icon: Glyph,
+    label: &str,
+    blocked: Option<&str>,
+    key: &str,
+) -> bool {
+    let row = row(ui, icon, label, None, blocked.is_none(), key);
+    let clicked = row.clicked();
+    if let Some(reason) = blocked {
+        row.on_disabled_hover_text(reason);
+    }
+    clicked
 }
 
 pub(crate) fn submenu<R>(
@@ -154,8 +254,52 @@ pub(crate) fn submenu<R>(
     button
 }
 
+/// A submenu that shows its current value beside its name.
+pub(crate) fn value_submenu<R>(
+    ui: &mut Ui,
+    icon: Glyph,
+    label: &str,
+    value: &str,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::Response {
+    let value = digits(value, 10.0).color(color(super::MUTED));
+    let button = ui
+        .menu_button((slot(), label, Atom::grow(), value), contents)
+        .response;
+    let left = button.rect.left_center() + egui::vec2(ui.spacing().button_padding.x, 0.0);
+    let ink = ui.style().interact(&button).text_color();
+    let icon_rect = Rect::from_center_size(left + egui::vec2(ICON / 2.0, 0.0), Vec2::splat(ICON));
+    glyph::paint(ui.painter(), icon_rect, icon, ink);
+    button.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), label)
+    });
+    button
+}
+
+/// One of a submenu's choices, ticked when it is the current one.
+pub(crate) fn choice(ui: &mut Ui, label: &str, chosen: bool) -> bool {
+    let row = Button::new((slot(), label)).atom_ui(ui);
+    if chosen && let Some(rect) = row.rect(egui::Id::new("menu-icon")) {
+        let ink = ui.style().interact(&row.response).text_color();
+        glyph::paint(ui.painter(), rect, Glyph::Tick, ink);
+    }
+    let row = row.response;
+    row.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, row.enabled(), chosen, label)
+    });
+    if row.clicked() {
+        ui.close();
+    }
+    row.clicked()
+}
+
 fn slot() -> Atom<'static> {
     Atom::custom(egui::Id::new("menu-icon"), Vec2::splat(ICON))
+}
+
+/// A command at the end of a menu that removes something.
+pub(crate) fn danger(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, "").clicked()
 }
 
 fn row(
@@ -165,7 +309,23 @@ fn row(
     ink: Option<Color32>,
     enabled: bool,
     key: &str,
-) -> bool {
+) -> egui::Response {
+    let row = command(ui, icon, label, ink, enabled, key);
+    if row.clicked() {
+        ui.close();
+    }
+    row
+}
+
+/// The row of a command, for a menu that decides itself when to close.
+pub(crate) fn command(
+    ui: &mut Ui,
+    icon: Glyph,
+    label: &str,
+    ink: Option<Color32>,
+    enabled: bool,
+    key: &str,
+) -> egui::Response {
     let mut text = RichText::new(label);
     if let Some(ink) = ink {
         text = text.color(ink);
@@ -187,8 +347,5 @@ fn row(
         ui.ctx()
             .accesskit_node_builder(row.id, |node| node.set_keyboard_shortcut(key));
     }
-    if row.clicked() {
-        ui.close();
-    }
-    row.clicked()
+    row
 }

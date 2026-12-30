@@ -17,6 +17,7 @@ use super::{
     tools::Tool,
 };
 use crate::edit_grid::{EditGrid, GridScale, GridSettings, PhraseBars, project_bar};
+use crate::settings::Language;
 use crate::song::{ClipContent, Waveform, array};
 use crate::theme::{
     AMBER, GRID, MUTED, PANEL, SUBTLE, WELL, WaveformStyle, color as themed, role_color, secondary,
@@ -181,28 +182,28 @@ pub(super) fn controls(
     wave: &Waveform,
     source: Range<f64>,
     material_beats: f64,
-    detector: &mut Detector,
+    (detector, language): (&mut Detector, Language),
     out: &mut Vec<Command>,
 ) -> Option<Timing> {
+    let tr = |english| language.text(english);
     let clip = target.id;
     let enabled = target.data["warpEnabled"].as_i64().unwrap_or(0) != 0;
     let mut timing = Timing::read(target, source.clone(), enabled, material_beats);
-    let split = !target.data["warpSourceWindow"].is_null();
     let editable = timing
         .as_ref()
-        .is_some_and(|t| ClipWarp::edit_bounds(target.data, t.warp.beats).is_some());
+        .is_some_and(|t| ClipWarp::editable(target.data, t.warp.beats));
     let mut warp_toggled = false;
     let mode = ClipWarpMode::from_clip(target.data).ok();
     let detecting = detector.running();
-    let detectable = editable && !split && mode.is_some() && detecting.is_none();
+    let detectable = editable && mode.is_some() && detecting.is_none();
     ui.horizontal_wrapped(|ui| {
         let mut warp = enabled || detecting == Some(Goal::Enable);
         if ui
-            .add_enabled(detectable, egui::Checkbox::new(&mut warp, "Warp"))
+            .add_enabled(detectable, egui::Checkbox::new(&mut warp, tr("Warp")))
             .changed()
         {
             warp_toggled = true;
-            if warp && array(&target.data["warpMarkers"]).len() < 2 {
+            if warp && !ndms_session::warp_markers_fit(target.data) {
                 detector.start(ui.ctx(), target, wave, source.clone(), Goal::Enable);
             } else {
                 out.push(Command::SetAudioClipWarp {
@@ -216,9 +217,9 @@ pub(super) fn controls(
         }
         let mut selected = mode;
         ui.add_enabled_ui(editable, |ui| {
-            let label = ui.label(secondary("Warp mode"));
+            let label = ui.label(secondary(tr("Warp mode")));
             egui::ComboBox::from_id_salt("warp-mode")
-                .selected_text(mode.map_or("Unknown mode", |mode| MODE_LABELS[mode as usize]))
+                .selected_text(mode.map_or(tr("Unknown mode"), |mode| MODE_LABELS[mode as usize]))
                 .show_ui(ui, |ui| {
                     for mode in ClipWarpMode::ALL {
                         ui.selectable_value(&mut selected, Some(mode), MODE_LABELS[mode as usize]);
@@ -238,7 +239,6 @@ pub(super) fn controls(
         .and_then(|timing| timing.bpm(rate));
     ui.add_enabled_ui(
         editable
-            && !split
             && !warp_toggled
             && mode.is_some()
             && rate > 0.0
@@ -247,17 +247,17 @@ pub(super) fn controls(
             ui.horizontal_wrapped(|ui| {
                 let authored = current.unwrap_or(0.0);
                 let stamp = target.session.stamp();
-                let label = ui.label(secondary("Tempo"));
+                let label = ui.label(secondary(tr("Tempo")));
                 let field = ui
                     .push_id(
                         ("source-bpm", target.id, stamp.generation, stamp.revision),
-                        |ui| source_bpm_field(ui, authored, label.id),
+                        |ui| source_bpm_field(ui, authored, label.id, language),
                     )
                     .inner;
                 let mut commit = field.0;
                 for (text, label, multiplier) in [
-                    ("÷2", "Halve recorded tempo", 0.5),
-                    ("×2", "Double recorded tempo", 2.0),
+                    ("÷2", tr("Halve recorded tempo"), 0.5),
+                    ("×2", tr("Double recorded tempo"), 2.0),
                 ] {
                     let next = current
                         .map(|bpm| bpm * multiplier)
@@ -307,17 +307,17 @@ pub(super) fn controls(
                     Goal::Transients,
                 ),
             ] {
-                if ui.button(label).on_hover_text(hint).clicked() {
+                if ui.button(tr(label)).on_hover_text(tr(hint)).clicked() {
                     detector.start(ui.ctx(), target, wave, source.clone(), goal);
                 }
             }
         });
     });
     ui.horizontal(|ui| {
-        let label = ui.label(secondary("Detected"));
+        let label = ui.label(secondary(tr("Detected")));
         let found = detector.found.filter(|(_, bpm)| *bpm > 0.0);
         let value = match (detecting, found) {
-            (Some(Goal::Tempo | Goal::Transients), _) => secondary("Detecting…"),
+            (Some(Goal::Tempo | Goal::Transients), _) => secondary(tr("Detecting…")),
             (_, Some((_, bpm))) => RichText::new(format!("{bpm:.2} BPM")),
             _ => RichText::new("—").color(themed(SUBTLE)),
         };
@@ -326,7 +326,12 @@ pub(super) fn controls(
     if enabled { timing } else { None }
 }
 
-fn source_bpm_field(ui: &mut Ui, authored: f64, label: egui::Id) -> (Option<f64>, Option<f64>) {
+fn source_bpm_field(
+    ui: &mut Ui,
+    authored: f64,
+    label: egui::Id,
+    language: Language,
+) -> (Option<f64>, Option<f64>) {
     let id = ui.make_persistent_id("source-bpm-drag");
     let draft: Option<(f64, egui::Pos2)> = ui.data(|data| data.get_temp(id));
     let mut value = draft.map_or(authored, |(value, _)| value);
@@ -348,7 +353,7 @@ fn source_bpm_field(ui: &mut Ui, authored: f64, label: egui::Id) -> (Option<f64>
                 .update_while_editing(false),
         )
         .labelled_by(label)
-        .on_hover_text("Recorded tempo. Drag to adjust or click to enter BPM.");
+        .on_hover_text(language.text("Recorded tempo. Drag to adjust or click to enter BPM."));
     let (canceled, keyboard_commit) = ui.input(|input| {
         (
             !input.focused || input.key_pressed(Key::Escape),
@@ -414,7 +419,10 @@ pub(crate) fn read_mapping(
         })
         .collect::<Option<Vec<_>>>()?;
     let mut beats = number(&data["warpBeats"], 0.0);
-    if !enabled && markers.is_empty() && beats <= 0.0 {
+    let waiting = markers.len() >= 2 && !ndms_session::warp_markers_fit(data);
+    if !enabled && (waiting || markers.is_empty() && beats <= 0.0) {
+        // The markers of a region that a trim has left wait for that region.
+        markers.clear();
         beats = default_beats;
     }
     if markers.len() < 2 {
@@ -458,10 +466,11 @@ pub(super) fn waveform(
     (position, seek): (f64, &mut Option<f64>),
     playing_bpm: f64,
     settings: &mut GridSettings,
-    show_time: bool,
+    (show_time, split): (bool, bool),
     drag: &mut Option<MarkerDrag>,
     tools: &mut AudioTools,
     adsr: (&mut Option<audio_view::AdsrDrag>, bool, Option<ClipAdsr>),
+    language: Language,
     out: &mut Vec<Command>,
 ) -> Option<GridScale> {
     let meter = audio_tools::local_meter(target);
@@ -493,7 +502,7 @@ pub(super) fn waveform(
         },
     );
     let rect = response.rect;
-    let response = response.on_hover_text("Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.");
+    let response = response.on_hover_text(language.text("Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap."));
     let tool = tools.tool(ui, &response);
     let envelope = tools.envelope();
     response.widget_info(|| {
@@ -501,17 +510,15 @@ pub(super) fn waveform(
             WidgetType::Button,
             true,
             if envelope {
-                "Audio clip envelope"
+                language.text("Audio clip envelope")
             } else {
-                "Warp waveform"
+                language.text("Warp waveform")
             },
         )
     });
     let stamp = target.session.stamp();
-    let editable = ClipWarp::edit_bounds(target.data, timing.warp.beats)
-        .is_some_and(|[first, last]| first <= begin && end <= last)
+    let editable = ClipWarp::editable(target.data, timing.warp.beats)
         && ClipWarpMode::from_clip(target.data).is_ok();
-    let tempo_editable = editable && target.data["warpSourceWindow"].is_null();
     let (focused, escape, down, pressed, alt) = ui.input(|input| {
         (
             input.focused,
@@ -615,16 +622,11 @@ pub(super) fn waveform(
     let played_start = window.played_start();
     let length = window.end - window.start;
     let material = audio_tools::Material::new(target, length, retained);
-    let frame = audio_view::AdsrFrame {
-        rect: Rect::from_min_max(
-            pos2(
-                screen_x(played_start) + 5.0,
-                rect.top() + super::TIME_HEADER + 5.0,
-            ),
-            pos2(screen_x(played_start + length) - 5.0, rect.bottom() - 5.0),
-        ),
-        length: material.shape_length,
-    };
+    let frame = super::played_frame(
+        rect,
+        [screen_x(played_start), screen_x(played_start + length)],
+        material.shape_length,
+    );
     let edit = edit_waveform_adsr(
         &response,
         adsr_drag,
@@ -652,10 +654,9 @@ pub(super) fn waveform(
     };
     let song_at = |at| material.song_beat(at - played_start);
     let edit_frame = audio_tools::Frame {
-        rect: Rect::from_min_max(
-            pos2(screen_x(played_start), frame.rect.top()),
-            pos2(screen_x(played_start + length), frame.rect.bottom()),
-        ),
+        rect: frame.rect,
+        visible: frame.rect,
+        grid_start: 0.0,
         material,
         grid,
         clock: None,
@@ -820,8 +821,8 @@ pub(super) fn waveform(
             painter.vline(x(beat), rect.y_range(), Stroke::new(1.0, themed(GRID)));
         }
     }
-    let wave_area =
-        Rect::from_min_max(pos2(rect.left(), rect.top() + super::TIME_HEADER), rect.max);
+    let wave_area = super::wave_area(&painter, rect);
+    let strip = rect.top() + super::TIME_HEADER;
     let shown = tools.envelopes(&response, target, edit_frame, position, out);
     let source = |x| source_at(&mapping.markers, mirror(played_at(x)));
     let (detail, base) = tools
@@ -831,8 +832,12 @@ pub(super) fn waveform(
         &painter,
         wave_area,
         detail,
-        (WaveformStyle::Smooth, track_color(target.track.color)),
-        edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
+        audio_view::WaveLook {
+            style: WaveformStyle::Smooth,
+            ink: track_color(target.track.color),
+            shaped: edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
+            split,
+        },
         |x| source(x) - base,
         |x| {
             let played = played_at(x) - played_start;
@@ -888,7 +893,7 @@ pub(super) fn waveform(
             );
         }
         let hot = picked || hovered.is_some_and(|px| (x(mark.beat) - px).abs() <= 7.0);
-        let top = wave_area.top() + 6.0;
+        let top = strip + 6.0;
         painter.add(egui::Shape::convex_polygon(
             vec![
                 pos2(at - 5.0, top),
@@ -922,13 +927,8 @@ pub(super) fn waveform(
                 continue;
             }
             let size = vec2(68.0, ui.spacing().interact_size.y);
-            let bounds = Rect::from_center_size(
-                pos2(
-                    (a + b) / 2.0,
-                    rect.top() + super::TIME_HEADER + 2.0 + size.y / 2.0,
-                ),
-                size,
-            );
+            let bounds =
+                Rect::from_center_size(pos2((a + b) / 2.0, strip + 2.0 + size.y / 2.0), size);
             let builder = UiBuilder::new()
                 .id_salt((
                     "segment-bpm",
@@ -938,7 +938,7 @@ pub(super) fn waveform(
                     index,
                 ))
                 .max_rect(bounds);
-            let mut chip = ui.new_child(if tempo_editable {
+            let mut chip = ui.new_child(if editable {
                 builder
             } else {
                 builder.disabled()
@@ -955,11 +955,15 @@ pub(super) fn waveform(
                         .update_while_editing(false),
                 )
                 .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-                .on_hover_text("Segment BPM. Drag up or down to adjust, or click to enter BPM.");
-            let label = format!("Warp segment {} BPM", index + 1);
+                .on_hover_text(
+                    language.text("Segment BPM. Drag up or down to adjust, or click to enter BPM."),
+                );
+            let label = language
+                .text("Warp segment {number} BPM")
+                .replace("{number}", &(index + 1).to_string());
             ui.ctx()
                 .accesskit_node_builder(response.id, |node| node.set_label(label));
-            if canceled || !tempo_editable || edit.owns_pointer || commit {
+            if canceled || !editable || edit.owns_pointer || commit {
                 continue;
             }
             if pressed
@@ -996,7 +1000,8 @@ pub(super) fn waveform(
         && rect.expand(6.).x_range().contains(x(mark.beat))
     {
         let beat = song_at(mirror(mark.beat)).max(0.0);
-        paint_marker_position(&painter, wave_area, x(mark.beat), &target.song.bars, beat);
+        let at = pos2(x(mark.beat), strip + 3.0);
+        paint_marker_position(&painter, rect.right(), at, &target.song.bars, beat);
     }
     tools.paint(&response, edit_frame, &shown);
     if commit {
@@ -1012,8 +1017,8 @@ pub(super) fn waveform(
 /// (AudioClipEditorView.cs:1943 and 2131, WaveChip.cs).
 fn paint_marker_position(
     painter: &egui::Painter,
-    wave: Rect,
-    x: f32,
+    right: f32,
+    at: egui::Pos2,
     meters: &ndms_transport::MeterMap,
     beat: f64,
 ) {
@@ -1025,12 +1030,12 @@ fn paint_marker_position(
         role_color("AccentBright", themed(AMBER)),
     );
     let width = text.size().x + 12.0;
-    let left = if x + 9.0 + width > wave.right() {
-        x - 9.0 - width
+    let left = if at.x + 9.0 + width > right {
+        at.x - 9.0 - width
     } else {
-        x + 9.0
+        at.x + 9.0
     };
-    let chip = Rect::from_min_size(pos2(left, wave.top() + 3.0), vec2(width, 16.0));
+    let chip = Rect::from_min_size(pos2(left, at.y), vec2(width, 16.0));
     let accent = themed(AMBER);
     painter.rect(
         chip.shrink(0.5),
@@ -1058,6 +1063,52 @@ pub(crate) fn play_window(clip: &Value, total: f64) -> [f64; 2] {
     };
     let window = ndms_session::warp_play_window(number(&clip["warpPlayStart"], 0.0), end, total);
     [window.start, window.end]
+}
+
+/// Where each moment of a Session clip lies in its source file.
+pub(crate) struct SlotSource {
+    frames: Range<f64>,
+    reverse: bool,
+    warp: Option<(Vec<WarpMarker>, [f64; 2])>,
+}
+
+impl SlotSource {
+    /// `None` when the clip has no audible part of a source with this many frames.
+    pub(crate) fn read(slot: &Value, length: f64, frames: usize) -> Option<Self> {
+        let audio = &slot["audio"];
+        let start = number(&audio["sourceOffsetFrames"], 0.).max(0.);
+        let end = audio["lengthFrames"]
+            .as_u64()
+            .filter(|&count| count > 0)
+            .map_or(frames as f64, |count| {
+                (start + count as f64).min(frames as f64)
+            });
+        if end <= start {
+            return None;
+        }
+        let warp = (audio["warpEnabled"].as_i64().unwrap_or(0) != 0)
+            .then(|| read_mapping(audio, start..end, length, true))
+            .flatten()
+            .map(|mapping| {
+                let window = play_window(audio, mapping.beats);
+                (mapping.markers, window)
+            });
+        Some(Self {
+            frames: start..end,
+            reverse: audio["reversed"].as_bool().unwrap_or(false),
+            warp,
+        })
+    }
+
+    /// The source frame heard at `phase`, from 0 at the clip's start to 1 at its end.
+    pub(crate) fn at(&self, phase: f64) -> f64 {
+        let phase = phase.clamp(0., 1.);
+        let phase = if self.reverse { 1. - phase } else { phase };
+        match &self.warp {
+            Some((markers, [from, to])) => source_at(markers, from + phase * (to - from)),
+            None => self.frames.start + phase * (self.frames.end - self.frames.start),
+        }
+    }
 }
 
 pub(crate) fn source_at(markers: &[WarpMarker], beat: f64) -> f64 {
@@ -1440,7 +1491,7 @@ mod tests {
         let (_, waveform) = named(&nodes, "Warp waveform");
         let start = pos2(
             center(&waveform).x,
-            waveform.bounds().unwrap().y0 as f32 + crate::editor::TIME_HEADER + 5.0,
+            waveform.bounds().unwrap().y0 as f32 + crate::editor::WAVE_TOP + 6.0,
         );
         let destination = start + vec2(40.0, -10.0);
         assert!(

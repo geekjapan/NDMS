@@ -230,7 +230,18 @@ impl ClipSet<'_> {
 }
 impl Editor {
     pub(super) fn min_note_length(&self, clips: &ClipSet<'_>, free: bool) -> f64 {
-        let step = self.edit_grid(clips.active.target).step();
+        self.shortest_note(clips.active.target, free)
+    }
+
+    /// A new note is as long as the last one touched, and a grid step at least (NewNoteLen).
+    pub(super) fn new_note_length(&self, target: SelectedClip<'_>, free: bool) -> f64 {
+        let shortest = self.shortest_note(target, free);
+        self.draw_defaults
+            .map_or(shortest, |(length, _)| length.max(shortest))
+    }
+
+    pub(super) fn shortest_note(&self, target: SelectedClip<'_>, free: bool) -> f64 {
+        let step = self.edit_grid(target).step();
         if self.grid_settings.snap && !free {
             step
         } else {

@@ -17,10 +17,12 @@ use ndms_session::{
 
 use crate::{
     Desktop,
+    browser::AudioDrop,
     devices_editor::{self, EffectRequest, EffectTarget},
     files,
 };
 
+mod auto_shift;
 pub(crate) mod rack_sample;
 pub(crate) mod rhythm;
 mod strata;
@@ -29,6 +31,7 @@ pub(super) use strata::{Capture, Take as StrataTake};
 pub(super) struct Job {
     storing_loop: bool,
     rack_sample: Option<PreparedSampleTarget>,
+    custom_sample: Option<ndms_session::DeviceId>,
     result: Receiver<Result<Completed, String>>,
 }
 
@@ -95,7 +98,7 @@ fn insert_row(session: &ProjectSession, effect: EffectId) -> &serde_json::Value 
 }
 
 fn decode_sample(path: &Path) -> Result<PreparedAudio, String> {
-    let input = ndms_import::decode_preview(path, PreparedAudio::MAX_VERIFIED_FRAMES, || false)
+    let input = ndms_import::decode_preview(path, usize::MAX, || false)
         .map_err(|error| error.to_string())?;
     PreparedAudio::stage(Arc::new(input.audio), input.metadata.channels)
         .map_err(|error| error.to_string())
@@ -181,6 +184,7 @@ impl Desktop {
             result,
             storing_loop,
             rack_sample: None,
+            custom_sample: None,
         });
         Ok(())
     }
@@ -229,7 +233,7 @@ impl Desktop {
         stamp: Stamp,
         device: ndms_session::DeviceId,
         slot: u8,
-        source: crate::browser::AudioDrop,
+        source: AudioDrop,
     ) -> Result<(), String> {
         self.check_card_file_edit()?;
         if self.card_job.is_some()
@@ -248,10 +252,22 @@ impl Desktop {
                 "The project changed. Open the current instrument before loading a sample.".into(),
             );
         }
+        let clip = match &source {
+            AudioDrop::Clip(drop) => Some(
+                session
+                    .prepare_clip_audio(drop.stamp, drop.clip)
+                    .map_err(|error| error.to_string())?,
+            ),
+            _ => None,
+        };
         let snapshot = session.command_snapshot();
         self.start_card_job(ctx, false, move || {
-            use crate::browser::AudioDrop;
             let wav = match source {
+                AudioDrop::Clip(_) => {
+                    let audio =
+                        clip.expect("captured above")().map_err(|error| error.to_string())?;
+                    crate::custom_devices::import::sample(audio.path())?
+                }
                 AudioDrop::File(path) | AudioDrop::Library(path) => {
                     crate::custom_devices::import::sample(&path)?
                 }
@@ -282,6 +298,9 @@ impl Desktop {
                 edit: Box::new(edit),
             })
         })?;
+        if let Some(job) = &mut self.card_job {
+            job.custom_sample = Some(device);
+        }
         self.status("Preparing the instrument sample…");
         Ok(())
     }
@@ -421,7 +440,7 @@ impl Desktop {
         let Some(path) = path.or_else(|| {
             crate::chooser::FileDialog::new()
                 .set_title("Load a Chamber impulse response")
-                .add_filter("Audio", &["wav", "aif", "aiff", "flac", "mp3"])
+                .add_filter("Audio", crate::browser::AUDIO_EXTENSIONS)
                 .pick_file()
         }) else {
             return Ok(());
@@ -553,7 +572,7 @@ impl Desktop {
                 let root = path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .and_then(crate::analysis::detect_root)
+                    .and_then(ndms_instruments::detect_root)
                     .unwrap_or(60);
                 // The approved display label keeps local filenames out of shareable projects.
                 let assignment = session
@@ -657,10 +676,10 @@ impl Desktop {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Device file processing stopped.".into()),
         };
-        let (storing_loop, rack_sample) = self
-            .card_job
-            .take()
-            .map_or((false, None), |job| (job.storing_loop, job.rack_sample));
+        let (storing_loop, rack_sample, custom_sample) =
+            self.card_job.take().map_or((false, None, None), |job| {
+                (job.storing_loop, job.rack_sample, job.custom_sample)
+            });
         match result {
             Ok(Completed::Wave(path)) => self.status(format!("Exported {}", path.display())),
             Ok(Completed::Edit {
@@ -707,15 +726,16 @@ impl Desktop {
                     (false, Some(_)) => crate::GraphChange::PreserveRender,
                     (false, None) => crate::GraphChange::Edit,
                 };
-                // These edits leave the chain around an open rack device as it is.
-                let previous = (storing_loop || rack_sample.is_some())
-                    .then(|| workspace.session.document_identity());
+                if let Some(device) = custom_sample {
+                    self.playback.custom_approvals().cover_own_edit(
+                        &workspace.session,
+                        device,
+                        edit.document(),
+                        crate::custom_devices::OwnEdit::Samples,
+                    );
+                }
                 match workspace.session.commit_preview(*edit) {
                     Ok(after) => {
-                        if let Some(previous) = previous {
-                            self.device_editor
-                                .finish_rack_sample_assignment(&workspace.session, &previous);
-                        }
                         if after != expected {
                             self.revision_changed_for_graph(ctx, change);
                         }

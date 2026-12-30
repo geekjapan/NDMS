@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use super::*;
+use crate::settings::loc;
 
 #[derive(Default)]
 pub(super) struct ProjectTrust {
@@ -62,6 +63,20 @@ impl ProjectTrust {
         self.view.is_some()
     }
 
+    /// Approvals of scripts that the written project still holds with the same source and entry.
+    /// Saving does not ask for them again, as with Nota's ScriptingService.cs 114-131.
+    pub(super) fn after_save(mut self, session: &ProjectSession) -> Self {
+        self.view = None;
+        self.grants.retain_mut(|grant| {
+            grant.host.is_approved(grant.bundle.fingerprint())
+                && grant.bundle.after_save(session).is_ok_and(|moved| {
+                    grant.bundle = moved;
+                    true
+                })
+        });
+        self
+    }
+
     pub(super) fn is_verifying(&self) -> bool {
         matches!(self.view, Some(View::Checking { .. }))
     }
@@ -111,11 +126,7 @@ impl ProjectTrust {
             bundle,
             host,
             remembered,
-            inspection: if remembered {
-                Inspection::Pending
-            } else {
-                Inspection::None
-            },
+            inspection: Inspection::Pending,
         });
     }
 
@@ -124,6 +135,46 @@ impl ProjectTrust {
             Inspection::Ready(inspection) => Some(inspection.clone()),
             _ => None,
         }
+    }
+
+    /// Approved scripts that listen to events.
+    pub(super) fn listeners(
+        &self,
+    ) -> impl Iterator<Item = (&BundleScript, &ScriptHost, &Arc<ScriptInspection>)> {
+        self.grants.iter().filter_map(|grant| {
+            let Inspection::Ready(inspection) = &grant.inspection else {
+                return None;
+            };
+            (event_watch::has_supported_listener(inspection)
+                && grant.host.is_approved(grant.bundle.fingerprint()))
+            .then_some((&grant.bundle, &grant.host, inspection))
+        })
+    }
+
+    /// Why the tool is not offered under its name. The scripts are declared in the order of their
+    /// approval, so of two tools with one name the first keeps it (ScriptingService.cs 307-330).
+    pub(super) fn name_clash<'a>(
+        &'a self,
+        bundle: &BundleScript,
+        tool: &ToolDeclaration,
+        published: impl IntoIterator<Item = &'a ToolDeclaration>,
+    ) -> Option<String> {
+        let mut declared: Vec<_> = published.into_iter().collect();
+        for grant in &self.grants {
+            if grant.bundle.same_item(bundle) {
+                break;
+            }
+            if let Inspection::Ready(inspection) = &grant.inspection
+                && let Some(other) = &inspection.tool
+                && grant.host.is_approved(grant.bundle.fingerprint())
+                && other
+                    .name_clash(declared.iter().copied(), ndms_mcp::is_tool_name)
+                    .is_none()
+            {
+                declared.push(other);
+            }
+        }
+        tool.name_clash(declared, ndms_mcp::is_tool_name)
     }
 
     pub(super) fn local_tools(
@@ -136,7 +187,8 @@ impl ProjectTrust {
             };
             let declaration = inspection.tool.as_ref()?;
             let bundle = &grant.bundle;
-            if declaration.can == ToolAccess::Destroy
+            if self.name_clash(bundle, declaration, []).is_some()
+                || declaration.can == ToolAccess::Destroy
                 || !grant.host.is_approved(bundle.fingerprint())
             {
                 return None;
@@ -187,14 +239,17 @@ impl ProjectTrust {
     ) -> Option<Intent> {
         let stamp = session.stamp();
         let mut intent = None;
-        ui.heading("Review project scripts");
+        ui.heading(loc("Review project scripts"));
         match self.view.as_mut()? {
             View::Checking { .. } => {
                 ui.spinner();
-                ui.label("Verifying the script sandbox…");
+                ui.label(loc("Verifying the script sandbox…"));
             }
             View::Reviewing(batch) if batch.stamp != stamp => {
-                ui.colored_label(theme::DANGER, "The project changed. Open a new review.");
+                ui.colored_label(
+                    theme::DANGER,
+                    loc("The project changed. Open a new review."),
+                );
             }
             View::Reviewing(batch) => {
                 let count = batch.items.len();
@@ -204,7 +259,10 @@ impl ProjectTrust {
                 ));
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(batch.selected > 0, theme::quiet_button("Previous script"))
+                        .add_enabled(
+                            batch.selected > 0,
+                            theme::quiet_button(loc("Previous script")),
+                        )
                         .clicked()
                     {
                         batch.selected -= 1;
@@ -212,7 +270,7 @@ impl ProjectTrust {
                     if ui
                         .add_enabled(
                             batch.selected + 1 < count,
-                            theme::quiet_button("Next script"),
+                            theme::quiet_button(loc("Next script")),
                         )
                         .clicked()
                     {
@@ -257,8 +315,13 @@ impl ProjectTrust {
                         .filter(|item| item.selected)
                         .all(|item| remembered.available(session, &item.review.bundle))
                 {
-                    ui.checkbox(&mut batch.remember, "Remember selected sources on this PC")
-                        .on_hover_text("Save the selected text locally and recheck it when this project opens.");
+                    ui.checkbox(
+                        &mut batch.remember,
+                        loc("Remember selected sources on this PC"),
+                    )
+                    .on_hover_text(loc(
+                        "Save the selected text locally and recheck it when this project opens.",
+                    ));
                 } else {
                     batch.remember = false;
                 }
@@ -277,7 +340,7 @@ impl ProjectTrust {
                 }
             }
         }
-        if ui.add(theme::quiet_button("Keep off")).clicked() {
+        if ui.add(theme::quiet_button(loc("Keep off"))).clicked() {
             intent = Some(Intent::KeepProjectScriptsOff);
         }
         intent
@@ -410,7 +473,8 @@ impl ScriptPanel {
         session: &ProjectSession,
         ctx: &Context,
     ) -> Result<(), String> {
-        let bundles = self.remembered.candidates(session, &self.library);
+        let mut bundles = self.remembered.candidates(session, &self.library);
+        bundles.retain(|bundle| self.project_trust.approval(bundle).is_none());
         let count = bundles.len();
         if count != 0 {
             self.project_trust.view = Some(View::Checking {

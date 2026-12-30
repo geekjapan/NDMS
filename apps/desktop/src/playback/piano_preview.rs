@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use eframe::egui::Context;
 use ndms_engine::{MidiPreview, MixTarget, NodeId, WarpClipId};
 use ndms_realtime::{Control, GraphStamp, PublishError};
-use ndms_session::{AutomationTarget, ClipId, Command, ProjectSession};
+use ndms_session::{AutomationTarget, ClipEnvelopeLane, ClipId, Command, ProjectSession};
 use ndms_transport::TempoMap;
 
 use crate::editor::{AutomationChange, AutomationPreview};
@@ -32,6 +32,12 @@ enum Edit {
         clip: ClipId,
         edit: u64,
     },
+    MidiClip {
+        track: usize,
+        clip: ClipId,
+        lane: ClipEnvelopeLane,
+        edit: u64,
+    },
     Automation {
         gesture: (eframe::egui::Id, u64),
         change: AutomationChange,
@@ -51,14 +57,11 @@ enum AutomationSource {
 }
 
 impl Edit {
-    fn is_device(self) -> bool {
-        matches!(
-            self,
-            Self::Automation {
-                source: AutomationSource::Device { .. },
-                ..
-            }
-        )
+    fn automation(self) -> Option<AutomationSource> {
+        match self {
+            Self::Automation { source, .. } => Some(source),
+            _ => None,
+        }
     }
 }
 
@@ -78,6 +81,14 @@ impl Key {
                     },
                 ) => a == b && source == next,
                 (Edit::Clip { clip: a, .. }, Edit::Clip { clip: b, .. }) => a == b,
+                (
+                    Edit::MidiClip { clip: a, lane, .. },
+                    Edit::MidiClip {
+                        clip: b,
+                        lane: next,
+                        ..
+                    },
+                ) => a == b && lane == next,
                 (
                     Edit::SlotNotes {
                         track: a, scene: x, ..
@@ -123,13 +134,22 @@ impl<'a> Request<'a> {
         edit: u64,
         command: &'a Command,
     ) -> Option<Self> {
+        let edit = if let Some(target) = session.active_audio_clip_address(clip) {
+            Edit::Clip { target, clip, edit }
+        } else {
+            let Command::SetClipEnvelope { lane, .. } = command else {
+                return None;
+            };
+            Edit::MidiClip {
+                track: session.active_midi_clip_track(clip)?,
+                clip,
+                lane: *lane,
+                edit,
+            }
+        };
         Some(Self {
             session,
-            edit: Edit::Clip {
-                target: session.active_audio_clip_address(clip)?,
-                clip,
-                edit,
-            },
+            edit,
             commands: std::slice::from_ref(command),
         })
     }
@@ -174,8 +194,12 @@ impl<'a> Request<'a> {
             }
             AutomationTarget::MidiController { .. } => AutomationSource::Controller,
             AutomationTarget::Device { param, .. }
-            | AutomationTarget::MasterDevice { param, .. } => device(param)?,
+            | AutomationTarget::MasterDevice { param, .. }
+            | AutomationTarget::RackMidi { param, .. } => device(param)?,
             AutomationTarget::RackCustom { control, .. } => device(usize::from(control.parameter))?,
+            AutomationTarget::HostedDevice { parameter, .. } => {
+                device(usize::try_from(parameter).ok()?)?
+            }
             _ => return None,
         };
         Some(Self {
@@ -212,8 +236,14 @@ impl PianoPreview {
         };
         let audio = control.snapshot();
         let request = request.filter(|request| {
-            if request.edit.is_device() && !audio.playing {
+            if audio.stamp != stamp(request.session) || control.count_in_pending() {
                 return false;
+            }
+            match request.edit.automation() {
+                // Nota sends lane controllers only while the transport rolls.
+                Some(AutomationSource::Controller) => return audio.playing,
+                Some(_) => return true,
+                None => {}
             }
             let session_clip = matches!(
                 request.edit,
@@ -222,15 +252,13 @@ impl PianoPreview {
                     ..
                 } | Edit::SlotNotes { .. }
             );
-            audio.stamp == stamp(request.session)
-                && !control.count_in_pending()
-                && if session_clip {
-                    audio.session_slots_active || audio.active_scene.is_some()
-                } else {
-                    !audio.session_slots_active
-                        && audio.pending_scene.is_none()
-                        && audio.active_scene.is_none()
-                }
+            if session_clip {
+                audio.session_slots_active || audio.active_scene.is_some()
+            } else {
+                !audio.session_slots_active
+                    && audio.pending_scene.is_none()
+                    && audio.active_scene.is_none()
+            }
         });
         let wanted = request.as_ref().map(|request| Key {
             graph: stamp(request.session),
@@ -272,12 +300,18 @@ impl PianoPreview {
                 }
             }
         }
+        if !control.midi_preview_wanted() {
+            self.submitted = None;
+        }
         if let Some(submitted) = self.submitted
             && control.midi_preview_rejected()
         {
             control.cancel_midi_preview();
             // CV or a missing approval can leave a valid device lane with no curve to audition.
-            if submitted.edit.is_device() {
+            if matches!(
+                submitted.edit.automation(),
+                Some(AutomationSource::Device { .. })
+            ) {
                 return Ok(());
             }
             return Err(
@@ -333,6 +367,17 @@ impl PianoPreview {
                                         target,
                                     )
                                 }
+                                // Velocity changes the notes, so it stages the whole schedule.
+                                Edit::MidiClip {
+                                    track,
+                                    lane: ClipEnvelopeLane::Volume,
+                                    ..
+                                } => MidiPreview::prepare_midi_clip_volume(
+                                    candidate.document(),
+                                    key.rate,
+                                    manual_tempo,
+                                    track,
+                                ),
                                 Edit::Automation {
                                     source: AutomationSource::Mixer(target),
                                     ..
@@ -352,6 +397,7 @@ impl PianoPreview {
                                 } => MidiPreview::prepare_device_automation(
                                     candidate.document(),
                                     key.rate,
+                                    manual_tempo,
                                     node,
                                     lane,
                                     parameter,
@@ -666,5 +712,87 @@ mod tests {
         audio.process(&mut samples);
         assert_eq!(samples[0], before);
         assert!(!session.can_undo());
+    }
+
+    // ClipEnvelopeEditor writes every step of a drag live, so a held note follows the pointer.
+    #[test]
+    fn midi_clip_envelope_previews_change_the_sound_and_leave_no_edit() {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[
+                {"type":1,"instrument":{"kind":0},"midiClips":[
+                    {"startBeat":0,"lengthBeats":32,"notes":[
+                        {"pitch":60,"start":0,"length":30,"velocity":0.8}
+                    ]}
+                ]},
+                {"type":1,"instrument":{"kind":0},"midiClips":[
+                    {"startBeat":0,"lengthBeats":32,"notes":[
+                        {"pitch":67,"start":0,"length":30,"velocity":0.8}
+                    ]}
+                ]}
+            ]}))
+            .unwrap();
+        let session = ProjectSession::new(doc);
+        let clip = session
+            .clip_id(session.track_id(0).unwrap(), ClipKind::Midi, 0)
+            .unwrap();
+        for lane in [ClipEnvelopeLane::Volume, ClipEnvelopeLane::Velocity] {
+            let command = Command::SetClipEnvelope {
+                clip,
+                lane,
+                points: vec![ndms_session::ClipEnvelopePoint {
+                    beat: 0.0,
+                    value: 0.25,
+                    curve: 0.0,
+                }],
+            };
+            let render = |document: &ProjectDocument| {
+                let renderer = Renderer::prepare(document, 48_000).unwrap();
+                let (mut control, audio) = connect(renderer, stamp(&session));
+                control.play();
+                (control, audio)
+            };
+            // Restarting from the top gives every take the same attack.
+            let take = |control: &mut ndms_realtime::Control,
+                        audio: &mut ndms_realtime::AudioEndpoint| {
+                control.seek_beat(0.0);
+                let mut sound = vec![[0.0; 2]; 4_800];
+                for block in sound.chunks_mut(480) {
+                    audio.process(block);
+                }
+                sound
+            };
+            let (mut control, mut audio) = render(session.document());
+            let before = take(&mut control, &mut audio);
+            let written = session
+                .preview(session.stamp(), std::slice::from_ref(&command))
+                .unwrap();
+            let (mut other, mut plain) = render(written.document());
+            let expected = take(&mut other, &mut plain);
+            assert!(before != expected);
+            let ctx = Context::default();
+            let mut preview = PianoPreview::default();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                preview
+                    .update(
+                        &ctx,
+                        Some(&mut control),
+                        Request::clip(&session, clip, 1, &command),
+                    )
+                    .unwrap();
+                if take(&mut control, &mut audio) == expected {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "clip preview never reached playback"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!control.midi_preview_rejected());
+            preview.update(&ctx, Some(&mut control), None).unwrap();
+            assert!(take(&mut control, &mut audio) == before);
+            assert!(!session.can_undo());
+        }
     }
 }

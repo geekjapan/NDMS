@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,16 +69,18 @@ impl Grants {
         if !server.has_toolset("mixer") && !server.has_toolset("arrangement") {
             return;
         }
-        ui.checkbox(&mut self.sharing, "Share saved MIDI routes");
+        ui.checkbox(&mut self.sharing, loc("Share saved MIDI routes"));
         if !self.sharing {
             *self = Self::default();
             return;
         }
-        ui.small(
+        ui.small(loc(
             "Only checked ports share a name and ID with MCP. Reconnects require sharing again.",
-        );
+        ));
         if self.disconnected {
-            ui.label("A shared MIDI port disconnected or changed. Check the port list.");
+            ui.label(loc(
+                "A shared MIDI port disconnected or changed. Check the port list.",
+            ));
         }
         let inventory = preferences.midi_devices();
         let inputs = inventory.map_or(&[][..], |devices| devices.inputs.as_slice());
@@ -99,14 +102,13 @@ impl Grants {
             }
         }
         if server.has_toolset("mixer") {
-            ui.checkbox(&mut self.editing, "Allow MIDI input edits while stopped");
-            ui.small("Choose MIDI inputs in Settings or Recording. MCP can edit track routes.");
+            ui.checkbox(&mut self.editing, loc("Allow MIDI input edits"));
+            ui.small(loc(
+                "Choose MIDI inputs in Settings or Recording. MCP can edit track routes.",
+            ));
         }
         if server.has_toolset("arrangement") {
-            ui.checkbox(
-                &mut self.editing_roles,
-                "Allow MIDI output role edits while stopped",
-            );
+            ui.checkbox(&mut self.editing_roles, loc("Allow MIDI output role edits"));
             for port in crate::playback::external_midi::outputs(inventory)
                 .filter_map(|p| preferences.midi_output(p.id))
             {
@@ -140,7 +142,10 @@ impl Grants {
             if server.has_toolset("scripting") && self.outputs.len() == 1 {
                 let output = self.outputs.values().next().unwrap();
                 let mut list = self.scripts != ScriptMidiAccess::None;
-                ui.checkbox(&mut list, "Share this output with approved local scripts");
+                ui.checkbox(
+                    &mut list,
+                    loc("Share this output with approved local scripts"),
+                );
                 let mut edit = self.scripts == ScriptMidiAccess::Edit && output.edit && list;
                 if list {
                     ui.add_enabled(
@@ -162,7 +167,7 @@ impl Grants {
             if self.editing_roles {
                 ui.checkbox(
                     &mut self.deleting_roles,
-                    "Allow removal of unused MIDI output roles",
+                    loc("Allow removal of unused MIDI output roles"),
                 );
             } else {
                 self.deleting_roles = false;

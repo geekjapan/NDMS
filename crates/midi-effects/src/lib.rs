@@ -12,7 +12,8 @@ mod settings;
 mod velocity;
 
 pub use arp::StepCc;
-pub use observation::MidiEffectObserver;
+pub use observation::{DeviceWrites, MidiEffectObserver};
+pub use random::dice_histogram;
 pub use scale::{SCALE_MASKS, followed_scale};
 pub use settings::{MidiEffectKind, Parameter};
 
@@ -175,6 +176,9 @@ struct Block<'a> {
     beat: f64,
     spb: f64,
     sample_rate: f64,
+    /// Without a tempo lane, beats are samples over `spb` (Transport.h:90-91). The devices
+    /// compare those beats before they round, so an edge on a block boundary depends on it.
+    fixed: bool,
 }
 
 impl Block<'_> {
@@ -183,6 +187,9 @@ impl Block<'_> {
     }
 
     fn beat_at(self, offset: u32) -> f64 {
+        if self.fixed {
+            return self.beat + f64::from(offset) / self.spb;
+        }
         self.tempo.frame_to_beat(
             self.frame.saturating_add(u64::from(offset)),
             self.sample_rate,
@@ -190,13 +197,21 @@ impl Block<'_> {
     }
 
     fn sample(self, beat: f64) -> i64 {
-        (self.tempo.sample_at(beat, self.sample_rate) + 0.5).floor() as i64
+        let sample = if self.fixed {
+            beat * self.spb
+        } else {
+            self.tempo.sample_at(beat, self.sample_rate)
+        };
+        (sample + 0.5).floor() as i64
     }
 
     fn offset(self, beat: f64) -> u32 {
-        self.sample(beat)
-            .saturating_sub(self.frame as i64)
-            .clamp(0, i64::from(self.frames - 1)) as u32
+        let offset = if self.fixed {
+            ((beat - self.beat) * self.spb + 0.5).floor() as i64
+        } else {
+            self.sample(beat).saturating_sub(self.frame as i64)
+        };
+        offset.clamp(0, i64::from(self.frames - 1)) as u32
     }
 
     fn spb_at(self, beat: f64) -> f64 {
@@ -316,6 +331,23 @@ impl Device {
                 self.settings.params[index] = self.held.swap_remove(held).1;
             }
             (None, None) => {}
+        }
+    }
+
+    /// Take over what Learn and Follow Key wrote. The project that this device was prepared
+    /// from may not have the last values, and a reset keeps them too.
+    fn take_writes(&mut self, previous: &mut Self) {
+        if let (Effect::Scale(next), Effect::Scale(old)) = (&mut self.effect, &mut previous.effect)
+            && let Some(observer) = &previous.observer
+        {
+            let kept = observer.kept();
+            std::mem::swap(&mut next.writes, &mut old.writes);
+            for index in next.writes.after(kept) {
+                self.settings.params[index] = previous.settings.params[index];
+            }
+            if let Some(observer) = &self.observer {
+                observer.keep(kept);
+            }
         }
     }
 
@@ -598,10 +630,12 @@ impl MidiChain {
         ) else {
             return;
         };
+        next.take_writes(old);
         if self.sample_rate != previous.sample_rate
             || next.settings.kind != old.settings.kind
             || next.settings.bypassed != old.settings.bypassed
         {
+            next.publish();
             return;
         }
         self.clock = previous.clock;
@@ -609,6 +643,7 @@ impl MidiChain {
         if let (Effect::Scale(next), Effect::Scale(prepared)) = (&mut next.effect, &mut old.effect)
         {
             std::mem::swap(&mut next.window, &mut prepared.window);
+            std::mem::swap(&mut next.writes, &mut prepared.writes);
         }
         if let (Effect::Random(next), Effect::Random(prepared)) =
             (&mut next.effect, &mut old.effect)
@@ -640,6 +675,9 @@ impl MidiChain {
             }
             if let Some(observer) = &active.observer {
                 active.restart_pending |= observer.take_restart();
+                if let Some(prepared) = &prepared.observer {
+                    prepared.keep(observer.kept());
+                }
             }
             std::mem::swap(&mut active.observer, &mut prepared.observer);
             if let (Effect::Random(active), Effect::Random(prepared)) =
@@ -752,6 +790,23 @@ impl MidiChain {
         for device in &mut self.devices {
             device.effect.reset();
             device.publish();
+        }
+    }
+
+    /// Count a chain inside an instrument rack from its first playback. The pinned engine resets
+    /// only a track's own devices on their first block (RenderMidiAndSynth.cpp:654-661).
+    pub fn nested(mut self) -> Self {
+        self.forget_roll();
+        self
+    }
+
+    /// The transport was stopped while the last blocks ran, so the reset of a seek that follows
+    /// starts no new Random pass (RenderBlockLoop.cpp:429-445).
+    pub fn forget_roll(&mut self) {
+        for device in &mut self.devices {
+            if let Effect::Random(random) = &mut device.effect {
+                random.forget_roll();
+            }
         }
     }
 
@@ -911,7 +966,13 @@ impl MidiChain {
         pulse: &mut impl FnMut(usize),
     ) -> usize {
         let frame = start_frame.saturating_add(u64::from(origin));
-        let beat = self.tempo.frame_to_beat(frame, self.sample_rate);
+        let fixed = !self.tempo.has_tempo_lane();
+        let beat = if fixed {
+            let spb = self.sample_rate * 60.0 / self.tempo.bpm_at(0.0);
+            (frame as f64 + self.tempo.sample_phase()) / spb
+        } else {
+            self.tempo.frame_to_beat(frame, self.sample_rate)
+        };
         let block = Block {
             tempo: &self.tempo,
             frame,
@@ -920,6 +981,7 @@ impl MidiChain {
             beat,
             spb: self.sample_rate * 60.0 / self.tempo.clock_bpm(beat),
             sample_rate: self.sample_rate,
+            fixed,
         };
         self.clock = block.end();
         let input = input
@@ -975,6 +1037,7 @@ impl MidiChain {
             };
             (note.offset, priority, i)
         });
+        self.release_after_own_onset();
         let mut other = input
             .filter(|e| {
                 !matches!(
@@ -999,6 +1062,29 @@ impl MidiChain {
         }
         other.for_each(|event| emit(event, false));
         self.order.len()
+    }
+
+    /// Releases go before onsets on a shared frame, so that a note can end where the next one
+    /// starts. A note that starts and ends on one frame keeps the order the device sent, since
+    /// nothing would stop it otherwise.
+    fn release_after_own_onset(&mut self) {
+        let mut frame = 0;
+        while frame < self.order.len() {
+            let offset = self.a[self.order[frame]].offset;
+            let end = frame + self.order[frame..].partition_point(|&i| self.a[i].offset == offset);
+            let onsets = frame + self.order[frame..end].partition_point(|&i| !self.a[i].on);
+            for release in (frame..onsets).rev() {
+                let index = self.order[release];
+                let note = self.a[index];
+                let onset = self.order[onsets..end]
+                    .iter()
+                    .rposition(|&i| i < index && self.a[i].id == note.id && self.a[i].key(note));
+                if let Some(onset) = onset {
+                    self.order[release..=onsets + onset].rotate_left(1);
+                }
+            }
+            frame = end;
+        }
     }
 }
 

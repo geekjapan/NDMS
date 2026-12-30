@@ -12,7 +12,7 @@ use std::{
 
 use ndms_plugins::{
     AudioBlock, BLOCK_FRAMES, MidiEvent, ParameterEvent, ParameterInfo, ParameterTiming,
-    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, PluginTransport,
+    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, PluginTransport, UnitKey,
     wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 use objc2_audio_toolbox::*;
@@ -23,9 +23,12 @@ use objc2_core_foundation::{
 };
 
 mod bundle;
+mod registered;
 mod transport;
 mod workgroup;
 
+use crate::au_buses::{self, Feed, InputBuses};
+pub(crate) use registered::list as registered_units;
 use transport::TransportFrame;
 
 const GLOBAL: u32 = kAudioUnitScope_Global;
@@ -242,14 +245,90 @@ impl Drop for Gestures {
     }
 }
 
+fn stream_format(sample_rate: f64, channels: u32) -> AudioStreamBasicDescription {
+    AudioStreamBasicDescription {
+        mSampleRate: sample_rate,
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved,
+        mBytesPerPacket: SAMPLE_BYTES,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: SAMPLE_BYTES,
+        mChannelsPerFrame: channels,
+        mBitsPerChannel: SAMPLE_BYTES * 8,
+        mReserved: 0,
+    }
+}
+
+/// The extra input buses of one effect, before it is initialized.
+struct Inputs<'a> {
+    instance: &'a Instance,
+    sample_rate: f64,
+    callback: AURenderCallbackStruct,
+}
+
+impl Inputs<'_> {
+    fn format(&self, bus: u32) -> Option<AudioStreamBasicDescription> {
+        let (property, scope) = (kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input);
+        unsafe { self.instance.get(property, scope, bus) }.ok()
+    }
+}
+
+impl InputBuses for Inputs<'_> {
+    fn count(&self) -> u32 {
+        let (property, scope) = (kAudioUnitProperty_ElementCount, kAudioUnitScope_Input);
+        // A unit without this property has only its main input.
+        unsafe { self.instance.get(property, scope, 0) }.map_or(1, |count: u32| count.min(64))
+    }
+
+    fn channels(&self, bus: u32) -> Option<u32> {
+        self.format(bus).map(|format| format.mChannelsPerFrame)
+    }
+
+    fn set_channels(&mut self, bus: u32, channels: u32) -> bool {
+        let format = stream_format(self.sample_rate, channels);
+        self.instance
+            .set_element(
+                kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Input,
+                bus,
+                &format,
+            )
+            .is_ok()
+            && self.format(bus).is_some_and(|actual| {
+                actual.mChannelsPerFrame == channels && actual.mSampleRate == self.sample_rate
+            })
+    }
+
+    fn connect(&mut self, bus: u32) -> bool {
+        self.instance
+            .set_element(
+                kAudioUnitProperty_SetRenderCallback,
+                kAudioUnitScope_Input,
+                bus,
+                &self.callback,
+            )
+            .is_ok()
+    }
+}
+
 impl Instance {
     fn set<T>(&self, property: u32, scope: u32, value: &T) -> Result<(), PluginError> {
+        self.set_element(property, scope, 0, value)
+    }
+
+    fn set_element<T>(
+        &self,
+        property: u32,
+        scope: u32,
+        element: u32,
+        value: &T,
+    ) -> Result<(), PluginError> {
         status(&format!("AudioUnitSetProperty {property}"), unsafe {
             AudioUnitSetProperty(
                 self.0,
                 property,
                 scope,
-                0,
+                element,
                 ptr::from_ref(value).cast(),
                 size_of::<T>() as u32,
             )
@@ -342,6 +421,8 @@ pub struct Unit {
     gestures: Option<Gestures>,
     instance: Instance,
     approved_bundle: Option<std::path::PathBuf>,
+    /// The code comes from the sealed system volume.
+    system: bool,
     context: Rc<RenderContext>,
     transport: Option<PluginTransport>,
     last_transport: Option<PluginTransport>,
@@ -374,22 +455,24 @@ impl Unit {
         Ok(unit)
     }
 
+    /// Opens the exact entry of the macOS list that the user approved.
+    pub fn open_registered(key: UnitKey, sample_rate: f64) -> Result<Self, PluginError> {
+        let (component, unit) = registered::find(key)?;
+        let mut opened = Self::open_component(component, unit.descriptor, sample_rate)?;
+        opened.system = !key.extension;
+        Ok(opened)
+    }
+
     fn open_component(
         component: AudioComponent,
-        descriptor: PluginDescriptor,
+        mut descriptor: PluginDescriptor,
         sample_rate: f64,
     ) -> Result<Self, PluginError> {
         if !(8_000.0..=192_000.0).contains(&sample_rate) {
             return Err(PluginError::InvalidRequest("sample rate outside 8–192 kHz"));
         }
         let instrument = descriptor.instrument;
-        let mut handle = ptr::null_mut();
-        status("AudioComponentInstanceNew", unsafe {
-            AudioComponentInstanceNew(component, NonNull::from(&mut handle))
-        })?;
-        if handle.is_null() {
-            return Err(PluginError::Protocol("Audio Unit instance missing"));
-        }
+        let handle = registered::instantiate(component)?;
         let context = Rc::new(RenderContext {
             call: Cell::new(None),
             sample_rate,
@@ -401,6 +484,9 @@ impl Unit {
         let stock = descriptor.id == PluginId::AppleLowPass;
         let parameter_ids = if stock {
             vec![kLowPassParam_CutoffFrequency, kLowPassParam_Resonance]
+        } else if registered::is_extension(component)? {
+            // Version 3 units have no version 2 selectors to ask about.
+            instance.parameter_ids()?
         } else {
             if instrument
                 && !unsafe { AudioComponentInstanceCanDo(handle, MUSIC_DEVICE_MIDI_EVENT_SELECTOR) }
@@ -484,17 +570,7 @@ impl Unit {
                 default: native.defaultValue,
             });
         }
-        let format = AudioStreamBasicDescription {
-            mSampleRate: sample_rate,
-            mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved,
-            mBytesPerPacket: SAMPLE_BYTES,
-            mFramesPerPacket: 1,
-            mBytesPerFrame: SAMPLE_BYTES,
-            mChannelsPerFrame: 2,
-            mBitsPerChannel: SAMPLE_BYTES * 8,
-            mReserved: 0,
-        };
+        let format = stream_format(sample_rate, 2);
         instance.set(kAudioUnitProperty_MaximumFramesPerSlice, GLOBAL, &FRAMES)?;
         if !instrument {
             instance.set(
@@ -519,6 +595,11 @@ impl Unit {
                 kAudioUnitScope_Input,
                 &callback,
             )?;
+            descriptor.sidechain = au_buses::connect_inputs(&mut Inputs {
+                instance: &instance,
+                sample_rate,
+                callback,
+            });
         }
         transport::install(&instance, user_data)?;
         status("AudioUnitInitialize", unsafe {
@@ -557,6 +638,7 @@ impl Unit {
             gestures,
             instance,
             approved_bundle: None,
+            system: stock,
             context,
             transport: None,
             last_transport: None,
@@ -750,12 +832,17 @@ impl Unit {
     fn render(
         &mut self,
         input: &AudioBlock,
+        sidechain: Option<&AudioBlock>,
         events: &[ParameterEvent],
         midi: &[MidiEvent],
     ) -> Result<AudioBlock, PluginError> {
         if events.len() > MAX_EVENTS
             || events.iter().any(|event| event.frame_offset != 0)
-            || input.iter().flatten().any(|value| !value.is_finite())
+            || input
+                .iter()
+                .chain(sidechain.into_iter().flatten())
+                .flatten()
+                .any(|value| !value.is_finite())
         {
             return Err(PluginError::InvalidRequest(
                 "Audio Unit automation is limited to block boundaries",
@@ -767,11 +854,7 @@ impl Unit {
         for event in events {
             self.set_parameter(event.id, event.value)?;
         }
-        let mut planar_input = Planar([[0.0; BLOCK_FRAMES]; 2]);
-        for (frame, &[left, right]) in input.iter().enumerate() {
-            planar_input.0[0][frame] = left;
-            planar_input.0[1][frame] = right;
-        }
+        let mut feed = Feed::new(input, sidechain, self.info.descriptor.sidechain);
         let mut output = Planar([[0.0; BLOCK_FRAMES]; 2]);
         let mut buffers = StereoBuffers {
             count: 2,
@@ -794,10 +877,7 @@ impl Unit {
         self.context.call.set(Some(RenderCall {
             sample_time,
             transport: TransportFrame::new(self.transport, self.last_transport),
-            input: planar_input
-                .0
-                .each_mut()
-                .map(|samples| samples.as_mut_ptr()),
+            feed: &raw mut feed,
         }));
         let result = workgroup::render(
             self.workgroup.as_mut(),
@@ -847,7 +927,7 @@ struct StereoBuffers {
 struct RenderCall {
     sample_time: f64,
     transport: TransportFrame,
-    input: [*mut f32; 2],
+    feed: *mut Feed,
 }
 
 struct RenderContext {
@@ -867,17 +947,28 @@ unsafe extern "C-unwind" fn pull_input(
     let Some(call) = context.call.get() else {
         return kAudioUnitErr_NoConnection;
     };
-    if bus != 0 || buffers.is_null() || unsafe { (*buffers).mNumberBuffers } != 2 || frames > FRAMES
-    {
+    if buffers.is_null() || frames > FRAMES {
         return kAudioUnitErr_InvalidPropertyValue;
     }
     let offset = unsafe { time.as_ref().mSampleTime } - call.sample_time;
     if !(0.0..=f64::from(FRAMES - frames)).contains(&offset) || offset.fract() != 0.0 {
         return kAudioUnitErr_InvalidPropertyValue;
     }
-    let buffers = unsafe { &mut (*buffers.cast::<StereoBuffers>()).buffers };
-    for (buffer, samples) in buffers.iter_mut().zip(call.input) {
-        let source = unsafe { samples.add(offset as usize) };
+    // The list holds one buffer for each channel of the bus, after its declared first one.
+    let buffers = unsafe {
+        std::slice::from_raw_parts_mut(
+            (&raw mut (*buffers).mBuffers).cast::<AudioBuffer>(),
+            (*buffers).mNumberBuffers as usize,
+        )
+    };
+    // SAFETY: `render` keeps the feed alive for this call, and the unit pulls on one thread.
+    let feed = unsafe { &mut *call.feed };
+    let channels = buffers.len();
+    for (channel, buffer) in buffers.iter_mut().enumerate() {
+        let Some(samples) = feed.channel(bus, channels, channel) else {
+            return kAudioUnitErr_InvalidPropertyValue;
+        };
+        let source = samples[offset as usize..].as_mut_ptr();
         if buffer.mData.is_null() {
             buffer.mData = source.cast();
         } else if buffer.mDataByteSize >= frames * SAMPLE_BYTES {
@@ -904,7 +995,7 @@ impl crate::backend::PluginBackend for Unit {
     fn process(
         &mut self,
         input: &AudioBlock,
-        _sidechain: Option<&AudioBlock>,
+        sidechain: Option<&AudioBlock>,
         events: &[ParameterEvent],
         midi: &[MidiEvent],
     ) -> Result<AudioBlock, PluginError> {
@@ -920,13 +1011,17 @@ impl crate::backend::PluginBackend for Unit {
         let quiet = !self.info.instrument
             && !self.editor_visible
             && events.is_empty()
-            && input.iter().flatten().all(|sample| *sample == 0.0);
+            && input
+                .iter()
+                .chain(sidechain.into_iter().flatten())
+                .flatten()
+                .all(|sample| *sample == 0.0);
         if self.automatic_sleep && quiet && self.quiet_frames >= self.sleep_frames {
             self.position = self.position.saturating_add(BLOCK_FRAMES as u64);
             self.idle = true;
             return Ok([[0.; 2]; BLOCK_FRAMES]);
         }
-        let output = self.render(input, events, midi)?;
+        let output = self.render(input, sidechain, events, midi)?;
         self.native_blocks = self.native_blocks.saturating_add(1);
         self.idle = false;
         self.quiet_frames = if quiet && output.iter().flatten().all(|sample| sample.abs() < 1e-8) {
@@ -947,7 +1042,7 @@ impl crate::backend::PluginBackend for Unit {
     fn parameter_text(&mut self, id: u32) -> Result<String, PluginError> {
         self.display_parameter(id)
     }
-    fn take_last_touched(&self) -> Option<u32> {
+    fn take_last_touched(&mut self) -> Option<u32> {
         let id = self
             .gestures
             .as_ref()?
@@ -998,9 +1093,10 @@ impl crate::backend::PluginBackend for Unit {
         Unit::close(*self)
     }
     fn editor_target(&self) -> Option<(AudioUnit, &Path)> {
-        let root = match self.info.descriptor.id {
-            PluginId::AppleLowPass => Path::new("/System/Library"),
-            _ => self.approved_bundle.as_deref()?,
+        let root = if self.system {
+            Path::new("/System/Library")
+        } else {
+            self.approved_bundle.as_deref()?
         };
         Some((self.native_handle(), root))
     }

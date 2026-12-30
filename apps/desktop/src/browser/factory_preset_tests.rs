@@ -189,13 +189,12 @@ fn factory_kits_in_browser_create_the_listed_instrument_and_replace_an_existing_
                 data: None,
             })],
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while !browser.pump(&ctx, &mut session, selected, 0.0).unwrap() {
+        if !browser.pump(&ctx, &mut session, selected, 0.0).unwrap() {
+            browser.wait_for_kit();
             assert!(
-                std::time::Instant::now() < deadline,
+                browser.pump(&ctx, &mut session, selected, 0.0).unwrap(),
                 "factory kit did not commit"
             );
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(session.stamp().revision, stamp.revision + 1);
         let track = browser.take_factory_kit_track().unwrap();
@@ -315,15 +314,13 @@ fn factory_kits_drag_from_browser_to_existing_and_new_tracks() {
         };
         let finish = |app: &mut Desktop, to, expected| {
             desktop_draw(&ctx, app, pointer(to, primary, false));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            while app.workspace.as_ref().unwrap().session.stamp().revision < expected {
-                app.poll_panels(&ctx);
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "kit drop did not commit for {view:?} at {to:?}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            app.poll_panels(&ctx);
+            app.browser.wait_for_kit();
+            app.poll_panels(&ctx);
+            assert!(
+                app.workspace.as_ref().unwrap().session.stamp().revision >= expected,
+                "kit drop did not commit for {view:?} at {to:?}"
+            );
         };
         let track = desktop
             .workspace
@@ -348,7 +345,12 @@ fn factory_kits_drag_from_browser_to_existing_and_new_tracks() {
         );
         assert!(session.track_id(1).is_none());
 
-        let empty = Pos2::new(1060.0, 440.0);
+        // The lanes of the turned grid are 73 high beside the mixer rows, after heads of 44, so the
+        // empty space starts lower (SessionView.Axis.cs:58, 65-73, 81).
+        let empty = match orientation {
+            SessionGridOrientation::Down => Pos2::new(1060.0, 440.0),
+            SessionGridOrientation::Across => Pos2::new(1060.0, 590.0),
+        };
         start_drag(&mut desktop, empty);
         finish(&mut desktop, empty, original + 2);
         let session = &desktop.workspace.as_ref().unwrap().session;
@@ -601,17 +603,8 @@ fn f1760_mosaic_folder_search_applies_the_matching_program_in_one_edit() {
 }
 
 fn take_mosaic_request(ctx: &egui::Context) -> device_drop::Request {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        if let Some(request) = device_drop::Request::take(ctx) {
-            break request;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "factory preset never became ready"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    device_drop::Request::wait_until_ready(ctx);
+    device_drop::Request::take(ctx).expect("the factory preset is ready")
 }
 
 #[test]

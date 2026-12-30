@@ -257,7 +257,9 @@ pub(super) fn state(
         (value * scale).round_ties_even() / scale
     };
     let tenth = |value| round(value, 1);
-    let choice = |index, last: usize| (p(index) * last as f64).round_ties_even() as usize;
+    // Nota multiplies these controls as `float` before it rounds.
+    let scaled = |index: usize, factor: f32| f64::from(p(index) as f32 * factor);
+    let choice = |index, last: usize| scaled(index, last as f32).round_ties_even() as usize;
     let flavor = |index| FLAVORS[(meter(index) as usize).min(3)];
     let harmonics = |set: usize| -> Vec<f64> {
         (0..HARMONICS)
@@ -276,12 +278,12 @@ pub(super) fn state(
             };
             json!({
                 "stage": stage + 1, "on": p(base + 4) >= 0.5, "type": TYPES[choice(base, 5)],
-                "role": role, "drivePercent": tenth(p(base + 1) * 100.),
+                "role": role, "drivePercent": tenth(scaled(base + 1, 100.)),
                 "outDb": tenth((p(base + 2) - 0.5) * 24.),
-                "feedbackPercent": tenth(p(base + 3) * 100.),
+                "feedbackPercent": tenth(scaled(base + 3, 100.)),
                 "biasPercent": tenth((p(shape) - 0.5) * 200.),
                 "toneDb": tenth((p(shape + 1) - 0.5) * 24.),
-                "widthPercent": tenth(p(shape + 2) * 200.),
+                "widthPercent": tenth(scaled(shape + 2, 200.)),
                 "thdPercent": tenth(meter(14 + stage)), "flavor": flavor(18 + stage),
                 "harmonicsDb": harmonics(stage + 1)
             })
@@ -300,19 +302,19 @@ pub(super) fn state(
     };
     view["readouts"] = json!({
         "summary": view["summary"], "live": view["reading"],
-        "routing": ROUTES[routing], "amountDb": tenth(p(0) * 30.), "wet": round(p(2), 3),
-        "outputDb": tenth((p(3) - 0.5) * 48.), "lfoDrivePercent": tenth(p(7) * 100.),
-        "envTonePercent": tenth(p(8) * 100.), "lfoSync": sync, "lfoRate": rate,
+        "routing": ROUTES[routing], "amountDb": tenth(scaled(0, 30.)), "wet": round(p(2), 3),
+        "outputDb": tenth((p(3) - 0.5) * 48.), "lfoDrivePercent": tenth(scaled(7, 100.)),
+        "envTonePercent": tenth(scaled(8, 100.)), "lfoSync": sync, "lfoRate": rate,
         "lfoHz": round(meter(25), 3), "oversampling": oversampling,
         "masterTonePercent": tenth((p(1) - 0.5) * 200.),
         "masterBiasPercent": tenth((p(4) - 0.5) * 200.),
-        "masterWidthPercent": tenth(p(5) * 200.), "stages": stages,
+        "masterWidthPercent": tenth(scaled(5, 200.)), "stages": stages,
         "thdPercent": tenth(meter(13)), "flavor": flavor(17), "harmonicsDb": harmonics(0),
         "transferCurve": curve, "inputPeakDb": tenth(level(0)), "outputPeakDb": tenth(level(1)),
         "inputRmsDb": tenth(level(2)), "outputRmsDb": tenth(level(3)),
         "lfo": round(meter(8), 3), "driveModulation": round(meter(9), 3),
         "envelope": round(meter(10), 3), "aliasingWarning": scope[22] > 0.5,
-        "latencySamples": meter(6) as i32, "cpuPercent": round(meter(5) * 100., 2),
+        "latencySamples": meter(6) as i32, "cpuPercent": round(f64::from(scope[5] * 100.), 2),
         "signal": scope[21] > 0.5,
         "sampleRate": if observed.is_some() { meter(4) } else { 0. }
     });

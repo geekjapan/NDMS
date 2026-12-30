@@ -18,6 +18,12 @@ const VOICE_OLD: &str = "export default device({ kind: 'instrument', voice: { pr
 const VOICE_NEW: &str =
     "export default device({ kind: 'instrument', voice: { process() { return [0.25, 0.25]; } } });";
 
+const MIDI_OLD: &str =
+    "export default device({ kind: 'midi', onNote(n) { send({ ...n, pitch: n.pitch + 4 }); } });";
+const TRANSPOSE: &str =
+    "export default device({ kind: 'midi', onNote(n) { send({ ...n, pitch: n.pitch + 12 }); } });";
+const PITCH_VOICE: &str = "export default device({ kind: 'instrument', voice: { process() { return [note.pitch / 128 * note.gate, note.pitch / 128 * note.gate]; } } });";
+
 struct Player {
     ctx: Context,
     app: Desktop,
@@ -31,10 +37,32 @@ impl Player {
     }
 
     fn with_earlier_effect(stage: DeviceKind, earlier_effect: bool) -> Self {
+        Self::with_voice(stage, earlier_effect, VOICE_OLD)
+    }
+
+    fn with_voice(stage: DeviceKind, earlier_effect: bool, voice: &str) -> Self {
+        let approved = [DeviceKind::Instrument, stage];
+        Self::with_devices(stage, earlier_effect, voice, &approved)
+    }
+
+    /// One held note, a voice that reports its pitch and a MIDI effect.
+    fn with_midi_effect(approved: &[DeviceKind]) -> Self {
+        Self::with_devices(DeviceKind::Midi, false, PITCH_VOICE, approved)
+    }
+
+    fn with_devices(
+        stage: DeviceKind,
+        earlier_effect: bool,
+        voice: &str,
+        approved: &[DeviceKind],
+    ) -> Self {
         let ctx = Context::default();
         crate::theme::install_offscreen(&ctx, false);
         let mut app = Desktop::empty(None, Vec::new());
         let mut notes = vec![json!({"pitch": 60, "start": 0.0, "length": 0.5, "velocity": 1.0})];
+        if stage == DeviceKind::Midi {
+            notes.push(json!({"pitch": 72, "start": 0.75, "length": 0.25, "velocity": 1.0}));
+        }
         if stage == DeviceKind::Instrument {
             notes.push(json!({"pitch": 62, "start": 0.016, "length": 0.5, "velocity": 1.0}));
         }
@@ -59,7 +87,10 @@ impl Player {
             source: source.into(),
             samples: Vec::new(),
         };
-        let mut commands = vec![insert(DeviceKind::Instrument, VOICE_OLD)];
+        let mut commands = vec![insert(DeviceKind::Instrument, voice)];
+        if stage == DeviceKind::Midi {
+            commands.push(insert(DeviceKind::Midi, MIDI_OLD));
+        }
         if stage == DeviceKind::Audio {
             if earlier_effect {
                 commands.push(insert(
@@ -76,7 +107,7 @@ impl Player {
             id: session.device_id(track, stage, 0).unwrap(),
         };
         app.workspace = Some(workspace);
-        for kind in [DeviceKind::Instrument, stage] {
+        for &kind in approved {
             let session = &app.workspace.as_ref().unwrap().session;
             let device = Device {
                 track,
@@ -270,6 +301,124 @@ fn f2356_desktop_live_replacement_reviews_and_crossfades_effect_as_one_undo() {
             .playback
             .reviewed_custom_source(player.session(), player.device.id)
             .is_none()
+    );
+}
+
+/// The transport keeps running and only the old notes end (CustomMidiEffectDsp.cpp:32-41).
+#[test]
+fn f2372_a_midi_effect_is_approved_or_applied_while_the_track_plays() {
+    const VOICE: DeviceKind = DeviceKind::Instrument;
+    const MIDI: DeviceKind = DeviceKind::Midi;
+    // Approve the saved source, apply a first draft at once, or switch an approved device.
+    for (approved, draft, old, new) in [
+        ([VOICE].as_slice(), None, 60, 76),
+        ([VOICE].as_slice(), Some(TRANSPOSE), 60, 84),
+        ([VOICE, MIDI].as_slice(), Some(TRANSPOSE), 64, 84),
+    ] {
+        let mut player = Player::with_midi_effect(approved);
+        let mut block = [[0.0; 2]; 128];
+        player.audio.process(&mut block);
+        let level = block[0][0] / old as f32;
+        assert!(level > 0.0);
+        frame_at(block[127], level * old as f32);
+
+        let revision = player.session().stamp().revision;
+        if let Some(source) = draft {
+            let review = player.review(source);
+            let live = approved.contains(&MIDI);
+            assert_eq!(review.live(), live);
+            let notice = player
+                .app
+                .apply_custom_device_action(Action::ApplyReviewed(review), &player.ctx)
+                .unwrap();
+            assert_eq!(matches!(notice, Some(Notice::ReplacementQueued(_))), live);
+        } else {
+            let review = Review::read(player.session(), player.device).unwrap();
+            let stamp = player.session().stamp();
+            player
+                .app
+                .apply_custom_device_action(Action::Approve { stamp, review }, &player.ctx)
+                .unwrap();
+        }
+        assert!(player.app.playback.output.is_some() && player.app.playback.playing);
+
+        let mut heard: Vec<f32> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut attached = false;
+        let mut frames = 128;
+        while !attached || frames < RATE as usize * 7 / 16 {
+            player.app.tick(&player.ctx);
+            let waiting = player.app.playback.pending.is_some()
+                || player.app.playback.hosted_install.is_some();
+            attached |= !waiting
+                && !player
+                    .app
+                    .playback
+                    .custom_permissions
+                    .has_deferred_live_audio()
+                && player.app.playback.custom_replacement.is_none();
+            if player.app.playback.pending.is_some() {
+                std::thread::sleep(Duration::from_millis(1));
+                assert!(Instant::now() < deadline, "{:?}", player.app.playback.error);
+                continue;
+            }
+            player.audio.process(&mut block);
+            frames += block.len();
+            for [left, _] in block {
+                let pitch = (left / level).round();
+                if heard.last() != Some(&pitch) {
+                    heard.push(pitch);
+                }
+            }
+        }
+        assert!(player.app.playback.error.is_none());
+        let snapshot = player.app.playback.output.as_ref().unwrap().snapshot();
+        assert!(snapshot.playing);
+        assert_eq!(snapshot.position, frames as u64);
+        // The held note ends at the switch. The next one plays through the approved program.
+        if heard[0] == old as f32 {
+            heard.remove(0);
+        }
+        assert_eq!(heard, [0.0, new as f32]);
+        assert_eq!(
+            player.session().stamp().revision,
+            revision + u64::from(draft.is_some())
+        );
+        assert_eq!(player.raw_source(), draft.unwrap_or(MIDI_OLD));
+    }
+}
+
+#[test]
+fn f2392_playback_waits_for_a_release_longer_than_ten_seconds() {
+    // Nota ends a released voice only after 50 ms of silence (CustomInstrumentDsp.cpp:278-286).
+    let mut player = Player::with_voice(
+        DeviceKind::Instrument,
+        false,
+        "export default device({ kind: 'instrument', voice: { process() {
+            const y = adsr(note.gate, 1, 1, 1, 24000) * 0.5;
+            return [y, y];
+        } } });",
+    );
+    let mut block = vec![[0.0; 2]; 4096];
+    let mut loud = 0;
+    let mut position = 0;
+    loop {
+        block.fill([0.0; 2]);
+        player.audio.process(&mut block);
+        if let Some(last) = block.iter().rposition(|frame| frame[0].abs() >= 1e-5) {
+            loud = position + last;
+        }
+        position += block.len();
+        player.app.tick(&player.ctx);
+        assert!(player.app.playback.playing);
+        if loud > 0 && position - loud >= RATE as usize / 4 {
+            break;
+        }
+        assert!(position < 40 * RATE as usize, "release never finished");
+    }
+    assert!(
+        loud > 12 * RATE as usize,
+        "the release was cut after {loud} frames"
     );
 }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,6 +28,8 @@ use crate::{
 
 mod binaries;
 mod card;
+mod lane_learn;
+mod live;
 mod mcp;
 mod picture;
 mod presets;
@@ -56,6 +59,8 @@ pub(super) struct PluginInspector {
     editor: Option<ActiveEditor>,
     parameter_job: Option<mcp::parameters::Job>,
     pending_open: Option<(Target, bool)>,
+    live: live::Live,
+    learn: lane_learn::LaneLearn,
     pub(super) focus: Option<super::HostedFocus>,
     approval: Option<(HostedApproval, HostedProcessing)>,
     pub(super) rack_request: Option<(super::RackHostedRequest, Option<ApprovedBinary>)>,
@@ -149,10 +154,15 @@ struct EditorRequests {
 
 enum HostCommand {
     Claims(u64, Vec<i32>),
+    /// Report the next parameter that the plug-in's own editor touches.
+    Learn,
     Reopen,
     CloseWindow,
     ReadParameters(Vec<u32>),
-    SetParameter { id: u32, value: f32 },
+    SetParameter {
+        id: u32,
+        value: f32,
+    },
     SetMidiParameters(BTreeMap<u32, f32>),
     Save(Option<Vec<(u32, f32)>>),
     ReadPreset(SyncSender<Result<PluginState, String>>),
@@ -170,6 +180,7 @@ enum HostEvent {
         parameter_only: bool,
     },
     Parameters(Vec<(u32, Option<ParameterReading>)>),
+    Touched(u32),
     EditorUnavailable,
     PictureUnavailable,
     Saved {
@@ -183,10 +194,6 @@ enum HostEvent {
 }
 
 impl ActiveEditor {
-    fn midi_enabled(&self) -> bool {
-        self.target.track != TrackId::MASTER && self.parameters_enabled()
-    }
-
     fn parameters_enabled(&self) -> bool {
         matches!(self.target.saved, SavedState::Insert(_))
             && self.capture.is_none()
@@ -235,7 +242,7 @@ impl ActiveEditor {
             return None;
         }
         let target = self.target.midi_device();
-        let learn = self.midi_enabled() && session.is_some();
+        let learn = self.parameters_enabled() && session.is_some();
         let focus = self.parameters.show(
             ui,
             &mut view,
@@ -300,6 +307,7 @@ impl super::DeviceEditor {
         self.plugins.save_card_pictures = enabled;
     }
 
+    /// The open editor on the selected track, for a controller's parameter pages.
     pub(crate) fn hosted_midi_surface(
         &self,
         session: &ProjectSession,
@@ -321,14 +329,46 @@ impl super::DeviceEditor {
         editor.parameters.midi_surface(editor.target.midi_device())
     }
 
+    /// The control that hardware or a phone moves. Nota begins an automation write there, and the
+    /// arrangement shows its lane (ControlApplier.cs:231-254, ControlParams.cs:97-121,
+    /// ArrangementView.Automation.cs:158).
+    fn moved_control(
+        &self,
+        session: &ProjectSession,
+        edit: &hosted::Edit,
+    ) -> Option<super::HostedFocus> {
+        let surfaces = self.hosted_midi_surfaces(session)?;
+        let device = edit.address.device;
+        let surface = surfaces.iter().find(|surface| surface.device == device)?;
+        surface.value(edit)?;
+        Some(super::HostedFocus {
+            stamp: session.stamp(),
+            track: device.track,
+            device: device.id,
+            plugin: device.plugin,
+            parameter: edit.address.parameter,
+            name: surface.parameter(edit.address)?.name.clone(),
+            normalized: edit.normalized,
+        })
+    }
+
     pub(crate) fn stage_hosted_midi(
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
-        edits: Vec<hosted::Edit>,
+        mut edits: Vec<hosted::Edit>,
     ) {
+        let mut moved = edits.iter().rev();
+        if let Some(focus) = moved.find_map(|edit| self.moved_control(session, edit)) {
+            self.plugins.focus = Some(focus);
+        }
+        edits.retain(|edit| !self.record_playing(session, edit));
+        let now = Instant::now();
+        for edit in &edits {
+            self.move_playing(edit, now);
+        }
         let Some(editor) = self.plugins.editor.as_mut().filter(|editor| {
-            editor.midi_enabled()
+            editor.parameters_enabled()
                 && editor.target.matches(
                     session,
                     &self.plugins.binaries,
@@ -677,6 +717,14 @@ impl PluginInspector {
         self.binaries.select_discovered(session, format, path);
     }
 
+    pub(super) fn select_registered_unit(
+        &mut self,
+        session: &ProjectSession,
+        unit: ndms_plugins::RegisteredUnit,
+    ) {
+        self.binaries.select_registered(session, unit);
+    }
+
     pub(super) fn review_discovered_plugins(
         &mut self,
         ui: &mut Ui,
@@ -740,7 +788,9 @@ impl PluginInspector {
                     .matches(session, &self.binaries, &self.rack_approved)
             })
         });
-        if let Some((target, native_first)) = self.pending_open.take()
+        if let Some((target, native_first)) = self
+            .pending_open
+            .take_if(|(target, _)| !self.live.moved(target.device))
             && self.editor.is_none()
             && let Some(session) = session
                 .filter(|session| target.matches(session, &self.binaries, &self.rack_approved))
@@ -853,6 +903,11 @@ impl PluginInspector {
             }
             Ok(HostEvent::Parameters(values)) => {
                 editor.parameters.values.extend(values);
+                ctx.request_repaint();
+                None
+            }
+            Ok(HostEvent::Touched(parameter)) => {
+                self.learn.touched = Some((editor.target.learn(), parameter));
                 ctx.request_repaint();
                 None
             }
@@ -1173,7 +1228,7 @@ impl PluginInspector {
             } else {
                 if view.full {
                     ui.label(theme::secondary(
-                        "Load plug-in parameters to use MIDI Learn mappings for this device.",
+                        "Load plug-in parameters to learn MIDI controls. Learned controls also work while the plug-in plays without its editor.",
                     ));
                 }
                 if facts.is_none() {
@@ -1226,7 +1281,7 @@ impl PluginInspector {
         if ui
             .add_enabled(
                 self.editor.is_none() && self.pending_open.is_none(),
-                egui::Button::new("Try again"),
+                egui::Button::new(loc("Try again")),
             )
             .clicked()
         {
@@ -1271,7 +1326,7 @@ impl PluginInspector {
                     let now = Instant::now();
                     if now >= preparation.deadline {
                         ui.colored_label(theme::WARNING, "Plug-in isn't responding.");
-                        if ui.button("Keep waiting").clicked() {
+                        if ui.button(loc("Keep waiting")).clicked() {
                             preparation.deadline = now + LOAD_WAIT;
                             ui.ctx().request_repaint();
                         }
@@ -1292,7 +1347,7 @@ impl PluginInspector {
                 Phase::Opening => {
                     ui.spinner();
                     ui.label(theme::secondary("Opening isolated editor…"));
-                    if ui.button("Cancel").clicked()
+                    if ui.button(loc("Cancel")).clicked()
                         && editor.request.try_send(HostCommand::Close).is_ok()
                     {
                         editor.phase = Phase::Closing;
@@ -1307,7 +1362,7 @@ impl PluginInspector {
                     }));
                 }
                 Phase::ParametersOpen => {
-                    if ui.button("Close editor").clicked() {
+                    if ui.button(loc("Close editor")).clicked() {
                         editor.phase = Phase::ParametersClosed;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
@@ -1361,7 +1416,8 @@ impl PluginInspector {
                         editor.phase = pending;
                         return;
                     }
-                    if editor.phase == Phase::ParametersClosed && ui.button("Open editor").clicked()
+                    if editor.phase == Phase::ParametersClosed
+                        && ui.button(loc("Open editor")).clicked()
                     {
                         editor.phase = Phase::ParametersOpen;
                         ui.ctx().request_repaint();
@@ -1402,7 +1458,7 @@ impl PluginInspector {
 }
 
 fn open_editor_button(ui: &mut Ui, enabled: bool) -> bool {
-    ui.add_enabled(enabled, egui::Button::new("Open editor"))
+    ui.add_enabled(enabled, egui::Button::new(loc("Open editor")))
         .on_hover_text(if cfg!(target_os = "linux") {
             "Allow this plug-in to access your X11 display for this editor session."
         } else {
@@ -1806,6 +1862,7 @@ fn run_editor(
     }
     let mut picture = None;
     let (mut claimed, mut version) = (Vec::new(), 0);
+    let mut learn = None;
     loop {
         let delay = if open && !claimed.is_empty() {
             Duration::from_millis(12)
@@ -1826,6 +1883,7 @@ fn run_editor(
                 version = next;
                 claimed = tokens;
             }
+            Ok(HostCommand::Learn) => learn = Some(lane_learn::Listener::start(&mut host)?),
             Ok(HostCommand::Reopen) => {
                 if remember {
                     host.set_editor_preview_capture(true)
@@ -1944,6 +2002,12 @@ fn run_editor(
                     take_card_picture(&mut host, event, &mut picture);
                 }
                 if !open && event.send(HostEvent::Window { open }).is_err() {
+                    break;
+                }
+                if let Some(id) = lane_learn::Listener::hear(&mut learn, &mut host)?
+                    && (!send_parameters(&mut host, [id], event)?
+                        || event.send(HostEvent::Touched(id)).is_err())
+                {
                     break;
                 }
             }

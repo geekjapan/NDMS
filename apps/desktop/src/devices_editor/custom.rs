@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use crate::settings::loc;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -79,11 +80,17 @@ fn parameter_control(
 pub(super) struct Inspector {
     pub(super) edit_script: Option<(Stamp, Device)>,
     request: Option<Action>,
+    /// What the cards of one frame asked for. One action runs in each frame.
+    requests: VecDeque<Action>,
+    /// The device whose action runs. Its card shows an error.
+    acting: Option<Device>,
     file_request: Option<(Stamp, Device, Asset)>,
+    /// The device that a card showed last.
     current: Option<Selection>,
+    /// The other devices, which the dock or another window may show in the same frame.
+    others: Vec<Selection>,
     proposal: Option<Proposal>,
     pending_replacement: Option<Device>,
-    faceplate: faceplate::Editor,
 }
 
 struct Proposal {
@@ -103,15 +110,19 @@ enum Asset {
 struct Selection {
     stamp: Stamp,
     device: Device,
+    faceplate: faceplate::Editor,
     review: Option<Arc<Review>>,
     inspected: bool,
     telemetry: Option<Arc<CustomTelemetry>>,
+    /// The inspected version differs from the one that `telemetry` follows: a WAV came back.
+    needs_approval: bool,
     remembered: bool,
     library: CardLibrary,
     save_name: Option<String>,
     export: Option<Confirmation<Option<Arc<Review>>>>,
     feedback: Option<Result<&'static str, String>>,
     draft: Option<Draft>,
+    recheck: bool,
     replacement: Option<Box<ReplacementReview>>,
     knobs: BTreeMap<u32, f64>,
 }
@@ -125,14 +136,58 @@ struct Draft {
     submitted: bool,
 }
 
+fn on_track(target: Target) -> Option<Device> {
+    match target {
+        Target::Track(device) => Some(device),
+        _ => None,
+    }
+}
+
+fn acting_on(action: &Action) -> Option<Device> {
+    match action {
+        Action::Inspect { device, .. }
+        | Action::Revoke { device, .. }
+        | Action::ClearFault { device, .. } => on_track(*device),
+        Action::Approve { review, .. } | Action::Remember { review, .. } => on_track(review.target),
+        Action::ApplyReviewed(review) => on_track(review.successor.target),
+        Action::LoadSample { device, .. }
+        | Action::ClearSample { device, .. }
+        | Action::Export { device, .. }
+        | Action::Library { device, .. }
+        | Action::ReviewReplacement { device, .. } => Some(*device),
+    }
+}
+
+fn told_about(notice: &Notice) -> Option<Device> {
+    match notice {
+        Notice::Inspected { review, .. } | Notice::ReplacementApplied { review, .. } => {
+            on_track(review.target)
+        }
+        Notice::ReplacementReviewed(review) => on_track(review.successor.target),
+        Notice::Approved { device, .. }
+        | Notice::ReplacementQueued(device)
+        | Notice::Revoked(device) => on_track(*device),
+        Notice::LibrarySaved(device, _)
+        | Notice::LibraryUsed(device)
+        | Notice::Exported(device) => Some(*device),
+        Notice::Forgotten | Notice::Inactive | Notice::FaultCleared => None,
+    }
+}
+
 impl Inspector {
-    pub(super) fn can_edit_script(&self, device: Device) -> bool {
-        self.pending_replacement.is_none()
-            && self.proposal.is_none()
-            && self
-                .current
-                .as_ref()
-                .is_none_or(|s| s.device == device || s.draft.is_none() && s.save_name.is_none())
+    pub(super) fn can_edit_script(&self) -> bool {
+        self.pending_replacement.is_none() && self.proposal.is_none()
+    }
+
+    /// Go on with what is known about a device. The device before it keeps its own draft.
+    fn turn_to(&mut self, device: Device) {
+        if self.current.as_ref().is_some_and(|s| s.device == device) {
+            return;
+        }
+        if let Some(index) = self.others.iter().position(|s| s.device == device) {
+            let next = self.others.swap_remove(index);
+            self.others.extend(self.current.replace(next));
+        }
     }
 
     pub(super) fn clear_stale_proposal(&mut self, stamp: Option<Stamp>) {
@@ -208,14 +263,25 @@ impl Inspector {
 
     fn replacement_pending(&self, device: Device) -> bool {
         self.pending_replacement == Some(device)
-            || matches!(&self.request, Some(Action::ApplyReviewed(review))
-                if review.successor.target == Target::Track(device))
+            || self.request.iter().chain(&self.requests).any(|request| {
+                matches!(request, Action::ApplyReviewed(review)
+                    if review.successor.target == Target::Track(device))
+            })
     }
 
     fn take_action_with_picker(
         &mut self,
         pick: impl FnOnce(Asset) -> Option<PathBuf>,
     ) -> Option<Action> {
+        let action = self.next_action(pick);
+        self.acting = action.as_ref().and_then(acting_on);
+        action
+    }
+
+    fn next_action(&mut self, pick: impl FnOnce(Asset) -> Option<PathBuf>) -> Option<Action> {
+        if let Some((_, device, _)) = self.file_request {
+            self.turn_to(device);
+        }
         if let Some((stamp, device, asset)) = self.file_request.take()
             && (!matches!(asset, Asset::Source(_)) || !self.replacement_pending(device))
             && let Some(selection) = self
@@ -267,17 +333,33 @@ impl Inspector {
                 }
             }
         }
-        self.request.take()
+        self.request.take().or_else(|| self.requests.pop_front())
     }
 
     pub(super) fn finish_replacement(&mut self, result: Result<Notice, String>) {
-        self.pending_replacement = None;
+        self.acting = self.pending_replacement.take();
         self.receive(result.map(Some));
     }
 
     pub(super) fn receive(&mut self, result: Result<Option<Notice>, String>) {
         if let Ok(Some(Notice::ReplacementQueued(Target::Track(device)))) = &result {
             self.pending_replacement = Some(*device);
+        }
+        let acting = self.acting.take();
+        let named = match &result {
+            Ok(Some(notice)) => told_about(notice),
+            _ => None,
+        };
+        if let Some(device) = named.or(acting) {
+            self.turn_to(device);
+        }
+        if let Ok(Some(Notice::Forgotten)) = &result {
+            // Their cards read the approval again when they are drawn.
+            for other in &mut self.others {
+                other.recheck |= other.review.is_some();
+                other.telemetry = None;
+                other.remembered = false;
+            }
         }
         let Some(current) = &mut self.current else {
             return;
@@ -304,6 +386,7 @@ impl Inspector {
                 current.review = Some(review);
                 current.inspected = true;
                 current.library = library;
+                current.needs_approval = telemetry.is_none();
                 current.telemetry = telemetry;
                 current.remembered = remembered;
             }
@@ -326,13 +409,14 @@ impl Inspector {
                 current.stamp = stamp;
                 current.review = Some(review);
                 current.telemetry = Some(telemetry);
+                current.needs_approval = false;
                 current.draft = None;
                 current.replacement = None;
                 current.library = library;
                 current.save_name = None;
                 current.remembered = remembered;
                 current.knobs.clear();
-                self.faceplate.refresh();
+                current.faceplate.refresh();
                 current.inspected = true;
                 current.feedback = Some(Ok(if live {
                     "Approved and switched during playback."
@@ -346,6 +430,7 @@ impl Inspector {
                 remembered,
             })) if Target::Track(current.device) == device => {
                 current.telemetry = Some(telemetry);
+                current.needs_approval = false;
                 current.remembered = remembered;
                 current.feedback = Some(Ok(if remembered {
                     "Approved and remembered on this computer. Press Play to load this version."
@@ -408,17 +493,42 @@ impl Inspector {
         saved: bool,
         commands: &mut Vec<Command>,
     ) {
+        self.turn_to(device);
+        self.show_device(ui, session, device, kind, saved, commands);
+        self.requests.extend(self.request.take());
+        if !self.requests.is_empty() {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn show_device(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        device: Device,
+        kind: Kind,
+        saved: bool,
+        commands: &mut Vec<Command>,
+    ) {
         let stamp = session.stamp();
         if self.current.as_ref().is_none_or(|state| {
             state.stamp.generation != stamp.generation || state.device != device
         }) {
-            self.faceplate = faceplate::Editor::default();
+            self.others.extend(self.current.take());
+            self.others.retain(|other| {
+                other.stamp.generation == stamp.generation
+                    && other.device != device
+                    && session.track_index(other.device.track).is_some()
+            });
             self.current = Some(Selection {
                 stamp,
                 device,
+                faceplate: faceplate::Editor::default(),
+                recheck: false,
                 review: None,
                 inspected: false,
                 telemetry: None,
+                needs_approval: false,
                 remembered: false,
                 library: CardLibrary::default(),
                 save_name: None,
@@ -431,7 +541,9 @@ impl Inspector {
         }
         self.clear_stale_proposal(Some(stamp));
         let pending_replacement = self.replacement_pending(device);
-        let edit = self.edit_script.take() == Some((stamp, device));
+        self.edit_script.take_if(|(when, _)| *when != stamp);
+        let edit = self.edit_script == Some((stamp, device));
+        self.edit_script.take_if(|(_, owner)| *owner == device);
         let selection = self.current.as_mut().expect("device selection");
         if selection.stamp != stamp {
             selection.stamp = stamp;
@@ -452,10 +564,17 @@ impl Inspector {
             selection.save_name = None;
             selection.export = None;
             selection.telemetry = None;
+            selection.needs_approval = false;
             selection.remembered = false;
             selection.feedback = None;
             selection.knobs.clear();
-            self.faceplate.refresh();
+            selection.faceplate.refresh();
+        }
+        if std::mem::take(&mut selection.recheck) && saved {
+            self.request = Some(Action::Inspect {
+                stamp,
+                device: device.into(),
+            });
         }
         // The grant outlives this card, so a reselected device still knows why it stopped.
         if let Some((telemetry, _)) = Target::from(device).readback(ui.ctx(), stamp) {
@@ -494,6 +613,15 @@ impl Inspector {
                 "No program is loaded. Choose Write source to create one.",
             ));
         } else if let Some(telemetry) = &selection.telemetry {
+            for slot in telemetry.silent_samples() {
+                ui.label(
+                    RichText::new(format!(
+                        "Sample slot {} is silent. Its WAV is missing or damaged.",
+                        slot + 1
+                    ))
+                    .color(WARNING),
+                );
+            }
             if let Some(status) =
                 crate::custom_devices::fault_status(telemetry).filter(|status| !status.waiting)
             {
@@ -507,7 +635,7 @@ impl Inspector {
                     }
                 });
             }
-        } else if self.faceplate.source_missing(ui, session, device) {
+        } else if selection.faceplate.source_missing(ui, session, device) {
             // The faceplate below says that the program is gone. There is nothing to approve.
         } else {
             ui.label(theme::secondary(
@@ -522,7 +650,7 @@ impl Inspector {
                 self.request = Some(Action::Inspect { stamp, device: device.into() });
             }
             if ui
-                .add_enabled(saved, egui::Button::new("Export device…"))
+                .add_enabled(saved, egui::Button::new(loc("Export device…")))
                 .on_hover_text("Export the saved source and its sample slots.")
                 .clicked()
             {
@@ -604,7 +732,7 @@ impl Inspector {
                 if ui
                     .add_enabled(
                         library.copies.is_empty() || library.matching().is_some(),
-                        egui::Button::new("Save"),
+                        egui::Button::new(loc("Save")),
                     )
                     .on_hover_text("Save this project version in the device library.")
                     .on_disabled_hover_text("Choose which saved copy to replace, or use Save as.")
@@ -612,7 +740,7 @@ impl Inspector {
                 {
                     intent = Some(Card::Save);
                 }
-                if selection.save_name.is_none() && ui.button("Save as…").clicked() {
+                if selection.save_name.is_none() && ui.button(loc("Save as…")).clicked() {
                     selection.save_name = Some(String::new());
                     focus_name = true;
                 }
@@ -643,7 +771,7 @@ impl Inspector {
                         if valid && (enter || save.clicked()) {
                             intent = Some(Card::SaveAs(name.clone()));
                         }
-                        ui.button("Cancel").clicked()
+                        ui.button(loc("Cancel")).clicked()
                     })
                     .inner;
                 if cancel {
@@ -727,7 +855,7 @@ impl Inspector {
             return;
         }
         let has_faceplate = saved
-            && self.faceplate.show(
+            && selection.faceplate.show(
                 ui,
                 session,
                 device,
@@ -786,12 +914,8 @@ impl Inspector {
             ui.collapsing("Sample slots", |ui| {
                 if let Some(bytes) = review.sample_pcm_bytes {
                     const MIB: usize = 1024 * 1024;
-                    let limit = ndms_custom::MAX_SAMPLE_PCM_BYTES;
-                    ui.label(format!("Sample PCM · {:.2} / {} MiB", bytes as f64 / MIB as f64, limit / MIB))
-                        .on_hover_text(format!(
-                            "{} mono frames available. Each occupied slot counts, even if it uses the same sample. Replacing a slot frees its current frames.",
-                            limit.saturating_sub(bytes) / size_of::<f32>()
-                        ));
+                    ui.label(format!("Sample PCM · {:.2} MiB", bytes as f64 / MIB as f64))
+                        .on_hover_text("Total of all slots. Each occupied slot counts, even if it uses the same sample.");
                 } else {
                     ui.label(RichText::new("Sample PCM unavailable. Check the bound WAV files.").color(WARNING));
                 }
@@ -813,20 +937,17 @@ impl Inspector {
                                 ProgramDigest::from_bytes(*fingerprint).to_string()
                             });
                             let slot = slot as u8;
-                            if declared.is_some() && ui.button("Load sample…")
-                                .on_hover_text("Choose or drop audio here. Uses the first 10 minutes as mono, up to 128 MiB per instrument.").clicked() {
+                            if declared.is_some() && ui.button(loc("Load sample…"))
+                                .on_hover_text("Choose or drop audio here. Uses the first 10 minutes as mono.").clicked() {
                                 self.file_request = Some((stamp, device, Asset::Sample(slot)));
                             }
-                            if !empty && ui.button("Remove").clicked() {
-                                commands.push(Command::SetCustomDeviceSample {
-                                    device: device.id,
-                                    slot,
-                                    wav: None,
-                                });
+                            if !empty && ui.button(loc("Remove")).clicked() {
+                                self.request = Some(Action::ClearSample { stamp, device, slot });
+                                ui.ctx().request_repaint();
                             }
                         });
                         if declared.is_some()
-                            && let Some((source, _)) = crate::browser::take_audio_drop(ui, row.response.rect)
+                            && let Some(source) = crate::browser::take_sample_drop(ui, row.response.rect)
                         {
                             self.request = Some(Action::LoadSample { stamp, device, slot: slot as u8, source });
                             ui.ctx().request_repaint();
@@ -848,7 +969,8 @@ impl Inspector {
             });
         if ui
             .add_enabled(
-                review.validation.is_ok() && selection.telemetry.is_none(),
+                review.validation.is_ok()
+                    && (selection.telemetry.is_none() || selection.needs_approval),
                 egui::Button::new("Approve this version"),
             )
             .clicked()
@@ -910,6 +1032,8 @@ fn show_replacement_review(ui: &mut Ui, review: &ReplacementReview) {
         }
         ui.label(if !review.live() {
             "Approval applies the reviewed source and sample slots to this project in one edit."
+        } else if program.kind == Kind::Midi {
+            "Approval saves this draft and switches during playback. Notes of the old version end. New notes use the approved draft."
         } else if program.kind == Kind::Instrument {
             "Approval saves this draft and switches during playback. Held voices fade out over 10 ms. New notes use the approved draft."
         } else {
@@ -963,11 +1087,9 @@ fn edit_source(
     }
     if let Some(result) = &draft.validation {
         match result {
-            Ok(()) => ui.label(theme::secondary(if kind == Kind::Midi {
-                "Draft validated. Save it to the project, then review it for playback."
-            } else {
-                "Draft validated. Review and apply it now, or save without approval."
-            })),
+            Ok(()) => ui.label(theme::secondary(
+                "Draft validated. Review and apply it now, or save without approval.",
+            )),
             Err(error) => ui.label(RichText::new(error).color(WARNING)),
         };
     }
@@ -991,13 +1113,14 @@ fn edit_source(
             }
             // The replacement preview validates the draft against the current
             // parameter slots and samples before offering approval.
-            let review = matches!(kind, Kind::Audio | Kind::Instrument)
-                && ui
-                    .add_enabled(!reverted, egui::Button::new("Review and apply…"))
-                    .on_hover_text(
-                        "Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved.",
-                    )
-                    .clicked();
+            let review = ui
+                .add_enabled(!reverted, egui::Button::new("Review and apply…"))
+                .on_hover_text(if kind == Kind::Midi {
+                    "Validate the draft, then review its source before approving it for this project."
+                } else {
+                    "Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved."
+                })
+                .clicked();
             (ui.button("Discard draft").clicked(), review)
         })
         .inner;
@@ -1052,25 +1175,20 @@ fn starter(kind: Kind) -> &'static str {
   onNoteOff(note) { send(note); },
 });"
         }
-        Kind::Instrument => {
-            "export default device({
-  kind: 'instrument',
-  voice: { process() { return [0, 0]; } },
-});"
-        }
+        Kind::Instrument => crate::custom_devices::starter::INSTRUMENT,
     }
 }
 
 impl super::DeviceEditor {
     pub(crate) fn capture_patch_shortcuts(&mut self, ctx: &egui::Context) {
-        let Some(current) = self.custom.current.as_mut() else {
-            return;
-        };
-        if current.replacement.is_none()
-            && let Some(draft) = current.draft.as_mut()
-            && !draft.submitted
-        {
-            draft.patch_editor.capture(ctx);
+        let shown = self.custom.current.iter_mut();
+        for selection in shown.chain(&mut self.custom.others) {
+            if selection.replacement.is_none()
+                && let Some(draft) = selection.draft.as_mut()
+                && !draft.submitted
+            {
+                draft.patch_editor.capture(ctx);
+            }
         }
     }
 }

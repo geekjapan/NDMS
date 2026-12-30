@@ -37,7 +37,8 @@ fn shipped_rows() -> impl Iterator<Item = CatalogRow> {
 #[test]
 fn every_shipped_parameter_preset_is_listed_under_its_device() {
     // (group, built-in kind, count), from Nota ea4778c2 FactoryPresetCatalog and VoltPort.
-    // Sample-bearing Mosaic rows are excluded. Twin sequence entries contain sound controls only.
+    // Sample-bearing Mosaic rows are excluded. twin_factory.rs checks the notes and motion of
+    // the Twin sequences.
     type PresetCount = (&'static str, i32, usize);
     let inventory: [(DeviceKind, &[PresetCount]); 3] = [
         (

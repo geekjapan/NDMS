@@ -498,3 +498,40 @@ fn f2269_withdrawing_one_mcp_output_only_releases_its_own_notes() {
     until(|| log.lock().unwrap().contains(&(-7, 0x208f_3e00)));
     playback.stop();
 }
+
+#[test]
+fn enabling_an_external_midi_output_after_opening_audio_reconnects_without_a_stale_stamp() {
+    let ctx = Context::default();
+    let mut session = session();
+    let mut playback = Playback::default();
+    let log = playback.capture_external_midi();
+    playback.prepare_test_output(&ctx, &session, None).unwrap();
+    wait_for_graph(&mut playback, &ctx, &mut session);
+    assert!(log.lock().unwrap().is_empty());
+
+    playback.set_midi_output_enabled(&session, Some(&inventory()), 2, true);
+    assert!(playback.external_midi.graph_dirty);
+    wait_for_graph(&mut playback, &ctx, &mut session);
+    assert!(!playback.external_midi.graph_dirty);
+
+    let live = LiveMidiEvent::new(MidiWireEvent {
+        track: 0,
+        role: 0,
+        channel: 0,
+        frame_offset: 0,
+        kind: MidiEventKind::NoteOn {
+            note_id: 700,
+            pitch: 60,
+            velocity: 1.0,
+        },
+    });
+    playback
+        .output
+        .as_mut()
+        .unwrap()
+        .control()
+        .enqueue_live_midi(stamp(&session), &[live])
+        .unwrap();
+    until(|| log.lock().unwrap().contains(&(2, 0x2092_3c7f)));
+    playback.stop();
+}

@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors.
 // TwinParts.LoadIntoPart and TwinInstrumentCard at ea4778c2.
+use crate::settings::loc;
 use eframe::egui::{self, ComboBox, Context, Id, Sense, Stroke, Ui, pos2, vec2};
 use ndms_instruments::twin_authoring::{TwinPart as Part, part_parameter_range};
 use ndms_session::{
     Command, DeviceKind,
     preset::{PresetPatch, PresetTarget, factory_catalog},
-    twin::{TwinCopy, TwinEdit, TwinPart},
+    twin::{TwinCopy, TwinEdit, TwinPart, TwinSide},
 };
 use std::sync::Arc;
 
 use super::{Controls, Gesture, KIND};
+use crate::devices_editor::fields::{Unit, dimmed};
 use crate::theme;
 
 type Sounds = Arc<Vec<(String, PresetPatch)>>;
@@ -144,11 +146,15 @@ pub(super) fn voice(
         controls.number(ui, "voices", "Voices");
         controls.number(ui, &format!("{prefix}.glide"), "Glide");
         controls.toggle(ui, &format!("{prefix}.glidelegato"), "Glide only legato");
-        for (id, label) in [
-            ("unidetune", "Detune"),
-            ("spread", "Spread"),
-            ("drift", "Drift"),
-        ] {
+        let mode = controls.parameter(&format!("{prefix}.voicemode")).1;
+        let alone = (mode * 3.).round() < 3.;
+        dimmed(ui, alone, |ui| {
+            controls.number(ui, &format!("{prefix}.{bank}.unidetune"), "Detune");
+            if alone {
+                ui.weak("Detune works in Unison");
+            }
+        });
+        for (id, label) in [("spread", "Spread"), ("drift", "Drift")] {
             controls.number(ui, &format!("{prefix}.{bank}.{id}"), label);
         }
         ui.label("Spread by");
@@ -163,7 +169,7 @@ pub(super) fn voice(
             controls.number(ui, &format!("{prefix}.{id}"), label);
         }
         if layout >= 0.25 {
-            ui.label("Octave");
+            ui.label(loc("Octave"));
             controls.choice(
                 ui,
                 &format!("{prefix}.octave"),
@@ -171,7 +177,7 @@ pub(super) fn voice(
             );
             controls.number(ui, "share", "Share");
         }
-        ui.label("Bend");
+        ui.label(loc("Bend range"));
         controls.choice(ui, "bendrange", &["±2", "±5", "±12", "±24"]);
     });
     if layout >= 0.75 {
@@ -181,12 +187,24 @@ pub(super) fn voice(
 
 /// The part's morph as it sounds and a dot for each of its voices, from A to B
 /// (TwinInstrumentCard.cs:1097-1105, TwinViews.cs:352-376).
-pub(super) fn morph_strip(ui: &mut Ui, controls: &Controls<'_>, part: TwinPart, scope: &[f32]) {
-    let size = vec2(72.0, 10.0);
-    ui.weak("A");
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    ui.weak("B");
-    response.on_hover_text("The morph as it sounds now");
+pub(super) fn morph_strip(
+    ui: &mut Ui,
+    controls: &Controls<'_>,
+    (part, side): (TwinPart, TwinSide),
+    scope: &[f32],
+) {
+    // The end the card edits stands out (TwinInstrumentCard.cs:1087-1092).
+    let end = |ui: &mut Ui, name: &str, edited: bool| {
+        let color = if edited { theme::AMBER } else { theme::MUTED };
+        ui.label(egui::RichText::new(name).small().color(theme::color(color)));
+    };
+    let live = |slot: usize| {
+        let value = scope.get(slot).copied()?;
+        (value.is_finite() && value >= 0.0).then(|| value.min(1.0))
+    };
+    end(ui, "A", side == TwinSide::A);
+    let (rect, response) = ui.allocate_exact_size(vec2(72.0, 10.0), Sense::hover());
+    end(ui, "B", side == TwinSide::B);
     let painter = ui.painter();
     let groove = rect.shrink2(vec2(3.0, 0.0));
     painter.hline(
@@ -194,72 +212,61 @@ pub(super) fn morph_strip(ui: &mut Ui, controls: &Controls<'_>, part: TwinPart, 
         rect.center().y,
         Stroke::new(3.0, theme::color(theme::WELL)),
     );
-    let (Some(&sounding), Some(voices)) = (scope.get(6 + part as usize), scope.get(8..20)) else {
-        return;
-    };
     // The lower part takes the first voices in Layer and Split.
     let cap = 4 + (controls.parameter("voices").1 * 8.0).round() as usize;
     let lower = if controls.parameter("mode").1 < 0.25 {
         cap
     } else {
-        (2 + 2 * (controls.parameter("share").1 * 4.0).round() as usize).min(cap - 2)
+        Unit::lower_voices(controls.parameter("share").1, cap)
     };
     let voices = match part {
-        TwinPart::Lower => &voices[..lower],
-        TwinPart::Upper => &voices[lower..cap],
+        TwinPart::Lower => 0..lower,
+        TwinPart::Upper => lower..cap,
     };
-    let x = |morph: f32| egui::lerp(groove.x_range(), morph.clamp(0.0, 1.0));
-    for &morph in voices.iter().filter(|morph| **morph >= 0.0) {
+    let voices: Vec<_> = voices.filter_map(|voice| live(8 + voice)).collect();
+    let x = |morph: f32| egui::lerp(groove.x_range(), morph);
+    for &morph in &voices {
         painter.circle_filled(
             pos2(x(morph), rect.center().y),
             2.0,
             theme::color(theme::INK),
         );
     }
-    if sounding >= 0.0 {
+    let sounding = live(6 + part as usize);
+    if let Some(sounding) = sounding {
         painter.vline(
             x(sounding),
             rect.y_range(),
             Stroke::new(2.0, theme::color(theme::AMBER)),
         );
     }
+    let name = match sounding {
+        Some(part) => format!(
+            "Morph as it sounds, {:.0}%, voices {}",
+            part * 100.0,
+            voices.len()
+        ),
+        None => "Morph as it sounds, not playing".into(),
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name));
+    response.on_hover_text(name);
 }
 
 fn split(ui: &mut Ui, controls: &mut Controls<'_>, scope: &[f32]) {
-    let (index, value) = controls.parameter("splitkey");
-    ui.label("Split key");
-    let (next, response, touch) = crate::mixer::number_response_with_touch(
-        ui,
-        (value * 127.).round(),
-        0.0..=127.,
-        0.25,
-        0,
-        "Split key",
-    );
-    let normalized = |v: f64| v.round() / 127.;
-    super::super::parameters::record_touch(
-        ui,
-        controls.card,
-        controls.chain,
-        index,
-        touch.map(|(v, end)| (normalized(v), end)),
-    );
-    super::super::parameters::instrument_control(
-        ui,
-        &response,
-        controls.card,
-        controls.chain,
-        index,
-    );
+    let (index, _) = controls.parameter("splitkey");
+    let before = controls.commands.len();
+    controls.number(ui, "splitkey", "Split key");
+    let typed = controls.commands.len() != before;
     let id = ui.id().with("learn");
     let stamp = controls.chain.session.stamp();
     let mut learning = Gesture::<Option<i32>>::take(ui, id, stamp);
-    if ui.selectable_label(learning.is_some(), "Learn").clicked() {
+    if ui
+        .selectable_label(learning.is_some(), loc("Learn"))
+        .clicked()
+    {
         learning = if learning.is_none() { Some(None) } else { None };
     }
-    if let Some(v) = next {
-        controls.set(index, normalized(v));
-    } else if let Some(previous) = learning {
+    if let Some(previous) = learning.filter(|_| !typed) {
         let current = scope
             .get(25)
             .filter(|v| v.is_finite() && **v >= -1. && **v <= 127.)
@@ -268,7 +275,7 @@ fn split(ui: &mut Ui, controls: &mut Controls<'_>, scope: &[f32]) {
             && k >= 0
             && k != last
         {
-            controls.set(index, normalized(f64::from(k)));
+            controls.set(index, f64::from(k) / 127.);
         } else {
             Gesture::store(ui, id, stamp, current.or(previous));
             ui.label("Play a key");

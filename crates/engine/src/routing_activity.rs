@@ -9,6 +9,8 @@ use std::{
     },
 };
 
+use ndms_racks::BlockPeak;
+
 use crate::{Frame, NodeId, Renderer, TrackSource};
 
 /// Serials follow an authored endpoint across immutable renderer publications.
@@ -97,6 +99,15 @@ impl MixerPeaks {
             .collect()
     }
 
+    /// Whether a track has been louder than this since the last `take`. Leaves the peaks in place.
+    pub fn is_above(&self, level: f32) -> bool {
+        self.request.request();
+        self.tracks
+            .iter()
+            .flatten()
+            .any(|peak| f32::from_bits(peak.load(Ordering::Relaxed)) > level)
+    }
+
     pub(crate) fn begin(&self, frames: usize, rate: f64) -> bool {
         self.request.begin(frames, rate)
     }
@@ -124,38 +135,19 @@ pub struct RoutingActivityPlan {
     pub tracks: Vec<ActivityStripPlan>,
 }
 
-#[derive(Default)]
-struct Peak(AtomicU64);
-
-impl Peak {
-    fn observe(&self, block: u32, frames: &[Frame]) {
-        let previous = self.read(block);
-        let peak = frames
-            .iter()
-            .fold(previous, |peak, f| peak.max(f[0].abs()).max(f[1].abs()));
-        let stamp = (u64::from(block) << 32) | u64::from(peak.to_bits());
-        self.0.store(stamp, Ordering::Release);
-    }
-
-    fn read(&self, block: u32) -> f32 {
-        let stamp = self.0.load(Ordering::Acquire);
-        if block != 0 && (stamp >> 32) as u32 == block {
-            f32::from_bits(stamp as u32)
-        } else {
-            0.0
-        }
-    }
-}
-
 struct Endpoint {
-    key: Peak,
-    output: Peak,
+    key: BlockPeak,
+    output: BlockPeak,
     serials: Arc<RoutingEndpointSerials>,
     output_pulse_block: AtomicU32,
     post_pulse_block: AtomicU32,
 }
 
 impl Endpoint {
+    fn pulse_key(&self) {
+        self.serials.key.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn pulse(&self, block: u32, post: bool) {
         let (stamp, counter) = if post {
             (&self.post_pulse_block, &self.serials.post_midi)
@@ -201,10 +193,15 @@ pub(crate) struct ActivityBlock<'a> {
 }
 
 impl RoutingActivityReadback {
+    /// Stamp of the last measured callback, or zero while nothing asks for levels.
+    pub fn block(&self) -> u32 {
+        self.completed.load(Ordering::Acquire)
+    }
+
     pub fn peak(&self, identity: u64, key: bool) -> f32 {
         self.endpoints.get(&identity).map_or(0.0, |endpoint| {
             let value = if key { &endpoint.key } else { &endpoint.output };
-            value.read(self.completed.load(Ordering::Acquire))
+            value.read(self.block())
         })
     }
 
@@ -226,8 +223,8 @@ impl Renderer {
             let mut slot = |entry: ActivityEndpoint| {
                 entry.map(|(id, serials)| {
                     let endpoint = Arc::new(Endpoint {
-                        key: Peak::default(),
-                        output: Peak::default(),
+                        key: BlockPeak::default(),
+                        output: BlockPeak::default(),
                         serials,
                         output_pulse_block: AtomicU32::default(),
                         post_pulse_block: AtomicU32::default(),
@@ -282,9 +279,16 @@ impl Renderer {
 }
 
 impl RoutingRenderActivity {
-    pub(crate) fn begin(&mut self, nframes: usize, sample_rate: f64) {
+    /// Start a callback. Returns the stamp for the racks when it changed, or zero to stop them.
+    pub(crate) fn begin(&mut self, nframes: usize, sample_rate: f64) -> Option<u32> {
         self.sequence = self.sequence.wrapping_add(1).max(1);
-        self.active = self.requested.begin(nframes, sample_rate);
+        let measured =
+            std::mem::replace(&mut self.active, self.requested.begin(nframes, sample_rate));
+        if self.active {
+            Some(self.sequence)
+        } else {
+            measured.then_some(0)
+        }
     }
 
     pub(crate) fn block(&self) -> ActivityBlock<'_> {
@@ -352,6 +356,19 @@ impl ActivityBlock<'_> {
             if let Some(key) = key {
                 endpoint.key.observe(self.sequence, key);
             }
+        }
+    }
+
+    /// MIDI that reached a device's detector (RenderMidiAndSynth.cpp 818).
+    pub(crate) fn midi_key(self, node: NodeId, slot: usize) {
+        if self.active
+            && let Some(endpoint) = self
+                .readback
+                .strip(node)
+                .and_then(|s| s.audio.get(slot))
+                .and_then(Option::as_ref)
+        {
+            endpoint.pulse_key();
         }
     }
 

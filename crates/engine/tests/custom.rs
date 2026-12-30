@@ -658,6 +658,100 @@ fn f2372_live_graph_edit_discards_held_output_and_delayed_echo() {
     }
 }
 
+/// An approval or a new version takes over while the transport runs. The notes of the old
+/// version end, its queue is lost and every other device goes on (CustomMidiEffectDsp.cpp:32-41).
+#[test]
+fn f2372_an_approved_midi_effect_takes_over_while_the_track_plays() {
+    let compile = |source: &str| ndms_custom::compiler::compile(source).unwrap();
+    let voice = compile(MIDI_LIFECYCLE_VOICE);
+    let echo = compile(MIDI_WITH_ECHO);
+    let octave = compile(
+        r#"export default device({ kind: "midi", onNote(n) { send({ ...n, pitch: n.pitch + 12 }); } });"#,
+    );
+    let document = |effect: Value, arpeggio: bool| {
+        let mut effects = vec![effect];
+        if arpeggio {
+            effects.insert(0, json!({"kind": 0}));
+        }
+        ProjectDocument::new()
+            .with_manifest(
+                json!({"formatVersion":39,"transport":{"bpm":120},"tracks":[{
+                    "type":1,"volume":1,"pan":0,
+                    "instrument": reference("kind",20,1,&voice), "midiEffects":effects
+                }]}),
+            )
+            .unwrap()
+    };
+    let mut waiting = reference("kind", 7, 2, &echo);
+    waiting["ndmsCustomDisabled"] = json!(true);
+    let mut before = CustomPrograms::default();
+    grant(&mut before, 1, &voice);
+    let mut approved = before.clone();
+    let (old, _) = grant(&mut approved, 2, &echo);
+    let mut replaced = before.clone();
+    let (_, telemetry) = grant(&mut replaced, 2, &octave);
+    replaced.expect_predecessor(2, &old).unwrap();
+    let prepare = |effect: Value, arpeggio, programs: &CustomPrograms| {
+        Renderer::prepare_with_custom(&document(effect, arpeggio), RATE, programs).unwrap()
+    };
+    let sound = |graph: &mut Renderer| lifecycle_block(graph, false);
+
+    let mut graph = prepare(waiting.clone(), false, &before);
+    live_note(&mut graph, true, 1, 60);
+    assert_eq!(sound(&mut graph), [gated_pitch(60); 128]);
+
+    let mut next = prepare(reference("kind", 7, 2, &echo), false, &approved);
+    assert!(next.continue_hosted_attach_from(&mut graph, true));
+    assert_eq!(next.position(), 128);
+    assert_eq!(sound(&mut next), [[0.0; 2]; 128]);
+    live_note(&mut next, true, 2, 64);
+    assert_eq!(sound(&mut next), [gated_pitch(71); 128]);
+    live_note(&mut next, false, 1, 60);
+    assert_eq!(sound(&mut next), [gated_pitch(71); 128]);
+
+    let mut graph = next;
+    let mut next = prepare(reference("kind", 7, 2, &octave), false, &replaced);
+    assert!(next.continue_hosted_attach_from(&mut graph, true));
+    for _ in 0..6 {
+        assert_eq!(sound(&mut next), [[0.0; 2]; 128]);
+    }
+    live_note(&mut next, true, 3, 64);
+    assert_eq!(sound(&mut next), [gated_pitch(76); 128]);
+    live_note(&mut next, false, 3, 64);
+    assert_eq!(sound(&mut next), [[0.0; 2]; 128]);
+    assert_eq!(telemetry.fault().0, 0);
+
+    // A version that nobody approved as the successor of this one cannot take over.
+    let mut stranger = before.clone();
+    grant(&mut stranger, 2, &octave);
+    stranger
+        .expect_predecessor(2, &Approval::for_reviewed_digest(ProgramDigest::of(&echo)))
+        .unwrap();
+    let mut rejected = prepare(reference("kind", 7, 2, &octave), false, &stranger);
+    assert!(!rejected.continue_hosted_attach_from(&mut next, true));
+
+    // The arpeggiator before it keeps its held key and its place.
+    let mut graph = prepare(waiting, true, &before);
+    live_note(&mut graph, true, 1, 60);
+    let heard = |graph: &mut Renderer| {
+        let mut pitches = Vec::new();
+        for frame in (0..100).flat_map(|_| sound(graph)) {
+            if frame != [0.0; 2] && !pitches.contains(&frame) {
+                pitches.push(frame);
+            }
+        }
+        pitches
+    };
+    assert_eq!(heard(&mut graph), [gated_pitch(60)]);
+    let mut next = prepare(reference("kind", 7, 2, &octave), true, &{
+        let mut programs = before.clone();
+        grant(&mut programs, 2, &octave);
+        programs
+    });
+    assert!(next.continue_hosted_attach_from(&mut graph, true));
+    assert_eq!(heard(&mut next), [gated_pitch(72)]);
+}
+
 #[test]
 fn f2372_clear_releases_sounding_notes_and_cancels_pending_echoes() {
     let (mut graph, control) = midi_lifecycle_graph(MIDI_WITH_ECHO, false);
@@ -689,11 +783,12 @@ fn f2372_midi_fault_releases_notes_and_recovers_to_dry_input() {
             onNote(n) {
                 send({ ...n, pitch: n.pitch + 7 });
                 send({ ...n, pitch: n.pitch + 12, at: n.at + 515 });
-                if (n.pitch == 61) {
-                    for (let i = 0; i < 16; i++) {
-                        send({ ...n, at: n.at + 42 });
-                    }
+                // Five notes in one block use up its instruction budget.
+                let x = 0;
+                for (let i = 0; i < 40; i++) {
+                    for (let j = 0; j < 200; j++) x = Math.sin(x + j);
                 }
+                send({ ...n, pitch: n.pitch + 128 + x });
             }
         });
         "#,
@@ -702,7 +797,9 @@ fn f2372_midi_fault_releases_notes_and_recovers_to_dry_input() {
     live_note(&mut graph, true, 1, 60);
     assert_eq!(lifecycle_block(&mut graph, false), [gated_pitch(67); 128]);
 
-    live_note(&mut graph, true, 99, 61);
+    for id in 99..104 {
+        live_note(&mut graph, true, id, 61);
+    }
     assert_eq!(lifecycle_block(&mut graph, true), [[0.0; 2]; 128]);
     assert_ne!(telemetry.fault().0, 0);
     assert!(!graph.faulted());

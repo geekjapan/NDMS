@@ -133,6 +133,95 @@ fn macro_preview_and_inverted_range_show_the_shaped_position() {
     }
 }
 
+/// MacroPanel.cs ReceiverRow and RackCardView.Drum.cs DrumMacroSurface, Nota ea4778c2.
+#[test]
+fn drum_macro_targets_show_their_range_in_musical_units_and_drag_it() {
+    use ndms_session::RackMixParameter::{Decay, Gain, Pan, Tune};
+    let ctx = test_context();
+    let (mut session, track, rack) = graph_rack(DeviceKind::Instrument, 4);
+    let edit = |edit| Command::EditRack { rack, edit };
+    let mut edits = vec![edit(RackEdit::SetMacro {
+        index: 0,
+        name: None,
+        value: Some(0.5),
+    })];
+    for (parameter, min, max) in [
+        (Gain, 0.0, 2.0),
+        (Pan, -1.0, 0.5),
+        (Tune, -12.0, 12.0),
+        (Decay, 0.1, 1.0),
+    ] {
+        edits.push(edit(RackEdit::AddMapping {
+            macro_index: 0,
+            target: RackMappingTarget::ChainMix {
+                chain: 0,
+                parameter,
+            },
+            min,
+            max,
+        }));
+    }
+    apply(&mut session, &edits);
+    let name = &session.rack_state(rack).unwrap().chains[0].name;
+    let name = if name.is_empty() { "Chain 1" } else { name }.to_owned();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macro", "Macro 1"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    // The tune bar covers ±24 st of the ±48 st that a pad can store.
+    for (title, text, mark) in [
+        ("Gain", "−∞–+6\u{2009}dB", 0.5),
+        ("Pan", "50L–25R", 0.375),
+        ("Pad tune", "−12–+12\u{2009}st", 0.5),
+        ("Pad decay", "10–100\u{2009}%", 0.55),
+    ] {
+        let title = format!("{name} • {title}");
+        assert!(click(&ctx, &mut editor, &session, track, &title).is_empty());
+        let (shapes, _) = frame_at_height(&ctx, &mut editor, &session, track, None, 900.0);
+        let axis = graph_axis(&shapes, "Mapping range");
+        assert!(axis.contains(text_position(&shapes, text)), "{title}");
+        let x = axis_position(axis, mark).x;
+        assert!(
+            shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == theme::color(theme::AMBER)
+                        && points.iter().all(|p| (p.x - x).abs() < 0.6))),
+            "{title} has no mark at {mark}"
+        );
+        if title.ends_with("tune") {
+            let edits = drag_graph(
+                &ctx,
+                &mut editor,
+                &session,
+                track,
+                "Mapping range",
+                0.75,
+                1.0,
+            );
+            assert!(
+                matches!(
+                    edits[..],
+                    [Command::EditRack {
+                        edit: RackEdit::SetMapping {
+                            index: 2,
+                            min: Some(-12.0),
+                            max: Some(24.0),
+                            curve: None
+                        },
+                        ..
+                    }]
+                ),
+                "{edits:?}"
+            );
+        }
+        assert!(click(&ctx, &mut editor, &session, track, &title).is_empty());
+    }
+}
+
 #[test]
 fn picking_child_controls_maps_only_the_selected_instance_through_reorder_and_history() {
     use crate::devices_editor::tests::frame_with_events;
@@ -369,7 +458,8 @@ fn mapping_instrument_and_midi_controls_uses_their_raw_slots_and_survives_foldin
     for label in ["Scale", "Chain 1", "Chain 1", "Pendulum"] {
         assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
     }
-    let rate = click(&ctx, &mut editor, &session, track, "rate · normalized");
+    // Pendulum names it so (PendulumSynth.cpp:91).
+    let rate = click(&ctx, &mut editor, &session, track, "Motion Rate");
     apply(&mut session, &rate);
     let both = session.rack_state(rack).unwrap();
     assert_eq!(
@@ -784,4 +874,81 @@ fn f1659_loaded_plugins_offer_their_parameters_to_the_macros_of_every_rack() {
             .unwrap();
         assert_eq!(reopened.rack_state(rack).unwrap(), after);
     }
+}
+
+/// Nota opens the automation write when the macro knob is grabbed, moved or not
+/// (RackCard.Macros.cs:79-88, RackCardView.cs:684).
+#[test]
+fn f1028_pressing_a_rack_macro_keeps_the_value_it_caught() {
+    use crate::devices_editor::tests::frame_with_events_at_height;
+    use crate::{Action, Desktop, Workspace};
+    use egui::Event;
+
+    fn session(app: &Desktop) -> &ProjectSession {
+        &app.workspace.as_ref().unwrap().session
+    }
+
+    let ctx = test_context();
+    let (rack_only, ..) = graph_rack(DeviceKind::Audio, 5);
+    let mut manifest = rack_only.document().manifest().clone();
+    manifest["tracks"][0]["automation"] = json!([{"target":3,"deviceIndex":0,
+        "pluginParamId":"macro1","points":[{"beat":0,"value":0.2},{"beat":4,"value":0.8}]}]);
+    let document = rack_only.document().with_manifest(manifest).unwrap();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    app.playback.beat = 2.;
+    let original = session(&app).document().manifest().clone();
+    let track = session(&app).track_id(0).unwrap();
+    let rack = session(&app)
+        .device_id(track, DeviceKind::Audio, 0)
+        .unwrap();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, session(&app), track);
+    for label in ["Macros", "Macro 1"] {
+        assert!(click(&ctx, &mut editor, session(&app), track, label).is_empty());
+    }
+    let mut frame = |app: &mut Desktop, events| {
+        load(&mut editor, session(app), track);
+        let stamp = session(app).stamp();
+        let (output, commands) =
+            frame_with_events_at_height(&ctx, &mut editor, session(app), track, events, 900.);
+        app.record_parameter_drags(&ctx);
+        if !commands.is_empty() {
+            app.dispatch(Action::PanelCommands(stamp, commands), &ctx);
+        }
+        app.finish_parameter_pointer(&ctx);
+        output.shapes
+    };
+    let shapes = frame(&mut app, vec![]);
+    // The bar jumps to a click, so press it where the saved value already is.
+    assert_eq!(session(&app).rack_state(rack).unwrap().macro_values[0], 0.);
+    let at = axis_position(graph_axis(&shapes, "Macro level"), 0.);
+    for cancel in [true, false] {
+        frame(
+            &mut app,
+            vec![Event::PointerMoved(at), pointer_button(at, true)],
+        );
+        if cancel {
+            let escape = Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut app, vec![escape]);
+        }
+        frame(&mut app, vec![pointer_button(at, false)]);
+        assert_eq!(session(&app).has_automation_overrides(), !cancel);
+        if cancel {
+            assert_eq!(session(&app).document().manifest(), &original);
+        }
+    }
+    let caught = session(&app).rack_state(rack).unwrap().macro_values[0];
+    assert!((caught - 0.5).abs() < 1e-6, "{caught}");
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &original);
 }

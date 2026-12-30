@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Sampler card behavior follows Nota at ea4778c2.
 
+use crate::settings::loc;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -19,6 +20,7 @@ use super::{
 };
 use crate::theme;
 
+pub(super) mod keyboard;
 mod modulation;
 mod slicing;
 pub(super) mod source;
@@ -47,7 +49,7 @@ impl FileDrop {
         ctx.data_mut(|data| data.remove_temp::<Option<Self>>(Self::key()).flatten())
     }
 
-    fn drop_on(
+    pub(super) fn drop_on(
         ui: &Ui,
         rect: egui::Rect,
         stamp: Stamp,
@@ -275,15 +277,16 @@ impl Editor {
                                     next,
                                 );
                             } else if sample.pending.is_some() {
-                                ui.small("Analyzing…");
+                                ui.small(loc("Analyzing…"));
                             }
                         });
                     }
                     Some(Err(error)) if tab == Tab::Sample => {
-                        ui.label(format!("Waveform unavailable · {error}"));
+                        let text = format!("Waveform unavailable · {error}");
+                        page_without_sample(ui, &program, controls, target, &text);
                     }
                     None if tab == Tab::Sample => {
-                        ui.label("Loading waveform…");
+                        page_without_sample(ui, &program, controls, target, "Loading waveform…");
                     }
                     _ => {}
                 }
@@ -423,7 +426,7 @@ impl Editor {
                     ],
                 );
             });
-            ui.collapsing("Wheels", |ui| {
+            ui.collapsing(loc("Wheels"), |ui| {
                 controls.sliders(
                     ui,
                     commands,
@@ -663,6 +666,29 @@ fn number(
     .inner
 }
 
+/// The Sample page while its waveform is missing. Only the graph depends on the sample, so what
+/// follows it stays in place when the waveform arrives. SamplerInstrumentCard.cs 226 and 227.
+fn page_without_sample(
+    ui: &mut Ui,
+    program: &SamplerProgram,
+    controls: Controls<'_>,
+    target: Target<'_>,
+    text: &str,
+) {
+    let mut sample = Sample::silent();
+    let bounds = Bounds::new(MARKERS.map(|(_, i)| controls.value(i)), sample.frames());
+    let page = ui.push_id("no-sample", |ui| {
+        ui.disable();
+        let (program, commands) = (&mut program.clone(), &mut Vec::new());
+        sample_page(ui, &mut sample, program, controls, commands, target, bounds);
+    });
+    let size = egui::vec2(page.response.rect.width(), wave::HEIGHT);
+    let graph = egui::Rect::from_min_size(page.response.rect.min, size);
+    let layout = egui::Layout::centered_and_justified(egui::Direction::TopDown);
+    ui.new_child(egui::UiBuilder::new().max_rect(graph).layout(layout))
+        .add(egui::Label::new(text).truncate());
+}
+
 fn sample_page(
     ui: &mut Ui,
     sample: &mut Sample,
@@ -726,14 +752,17 @@ fn sample_page(
         }
     }
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Snap to zero").clicked() {
+        if ui.button(loc("Snap to zero")).clicked() {
             for marker in 0..4 {
                 let frame = sample.snap(next.0[marker], next.limits(marker, n));
                 next = next.at(marker, frame, n);
             }
         }
         if ui
-            .add_enabled(sample.trim.is_some(), egui::Button::new("Trim silence"))
+            .add_enabled(
+                sample.trim.is_some(),
+                egui::Button::new(loc("Trim silence")),
+            )
             .clicked()
             && let Some([a, b]) = sample.trim
         {
@@ -1156,7 +1185,7 @@ fn root_keyboard(
     if ui
         .add_enabled(
             inferred.is_some(),
-            egui::Button::new("Detect from file name"),
+            egui::Button::new(loc("Detect from file name")),
         )
         .clicked()
         && let Some(note) = inferred

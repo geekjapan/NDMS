@@ -95,8 +95,57 @@ fn drop_audio(test: &mut DesktopTest, path: &Path, browser: bool) {
     test.app.tick_card_job(&test.ctx);
 }
 
+/// DeviceChainView.Drop.cs:108 and DeviceInsertService.cs:399-411.
+#[test]
+fn f0897_a_file_dropped_beside_the_cards_goes_to_the_track_instrument() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Beside.wav");
+    audio(0.5).write_wav(&path).unwrap();
+    for kind in [1, 4] {
+        let doc = project();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"].as_array_mut().unwrap().push(json!({
+            "type":1, "name":"Drop", "instrument":{"kind":kind}
+        }));
+        let mut test = DesktopTest::with_project(doc.with_manifest(manifest).unwrap());
+        let track = test.session().track_id(2).unwrap();
+        test.dispatch(vec![Action::SelectTrack(track)]);
+        test.frame(vec![]);
+        test.frame(vec![]);
+        let before = test.session().document().manifest().clone();
+        let dock = egui::Id::new("palette-device-dock");
+        let (_, bounds): (u64, Rect) = test.ctx.data(|data| data.get_temp(dock)).unwrap();
+        let pos = bounds.right_center() - egui::vec2(24., 0.);
+        let file = egui::DroppedFile {
+            path: Some(path.clone()),
+            ..Default::default()
+        };
+        test.frame_with_drops(vec![Event::PointerMoved(pos)], vec![file]);
+        test.app.tick_card_job(&test.ctx);
+        finish(&mut test, false);
+        let session = test.session();
+        if kind == 1 {
+            let sampler = &session.document().manifest()["tracks"][2]["instrument"]["sampler"];
+            assert!(
+                sampler["sample"]
+                    .as_str()
+                    .is_some_and(|sample| !sample.is_empty())
+            );
+        } else {
+            let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+            assert_eq!(session.rack_state(rack).unwrap().chains.len(), 1);
+        }
+        test.dispatch(vec![Action::Undo]);
+        assert_eq!(test.session().document().manifest(), &before);
+    }
+}
+
 fn finish(test: &mut DesktopTest, error: bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    finish_within(test, error, 10);
+}
+
+fn finish_within(test: &mut DesktopTest, error: bool, seconds: u64) {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
     while test.app.card_job.is_some() {
         assert!(Instant::now() < deadline);
         test.app.tick_card_job(&test.ctx);
@@ -214,7 +263,7 @@ fn f1136_sampler_browser_and_os_drop_replace_the_source_in_one_edit() {
 }
 
 #[test]
-fn f1136_sampler_oversize_and_invalid_file_drops_leave_the_project_untouched() {
+fn f1136_sampler_takes_a_file_of_any_length_and_ignores_an_invalid_one() {
     let mut test = window(false);
     let dir = tempfile::tempdir().unwrap();
     let before = test.session().stamp();
@@ -223,22 +272,48 @@ fn f1136_sampler_oversize_and_invalid_file_drops_leave_the_project_untouched() {
     drop_audio(&mut test, &path, false);
     finish(&mut test, true);
     assert_eq!(test.session().stamp(), before);
-    let mut bytes = Vec::new();
-    audio(0.5).write_wav_to(&mut bytes, 2).unwrap();
-    let size = (ndms_project::PreparedAudio::MAX_VERIFIED_FRAMES as u32 + 1) * 8;
-    bytes[4..8].copy_from_slice(&(size + 36).to_le_bytes());
-    bytes[40..44].copy_from_slice(&size.to_le_bytes());
-    std::fs::write(&path, bytes).unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_len(u64::from(size) + 44)
-        .unwrap();
-    drop_audio(&mut test, &path, true);
-    finish(&mut test, true);
-    assert_eq!(test.session().stamp(), before);
     assert!(!test.session().can_undo());
+
+    // decodeAudioFile has no limit (AudioFile.cpp:28). NDMS once stopped at 16,000,000 frames.
+    let frames = 16_000_001_u32;
+    let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+    bytes[4..8].copy_from_slice(&(frames + 37).to_le_bytes());
+    bytes.extend(48_000_u32.to_le_bytes());
+    bytes.extend(48_000_u32.to_le_bytes());
+    bytes.extend(b"\x01\0\x08\0data");
+    bytes.extend(frames.to_le_bytes());
+    bytes.resize(bytes.len() + frames as usize, 128);
+    // 8-bit samples of 0.5 at the very end, and the padding byte.
+    let tail = bytes.len() - 100;
+    bytes[tail..].fill(192);
+    bytes.push(0);
+    std::fs::write(&path, bytes).unwrap();
+    drop_audio(&mut test, &path, true);
+    // An unoptimized build decodes, hashes and stages five minutes of audio here.
+    finish_within(&mut test, false, 120);
+    let track = test.session().track_id(2).unwrap();
+    let check = |session: &ndms_session::ProjectSession| {
+        let kind = ndms_session::SampleInstrumentKind::Sampler;
+        let info = session
+            .sample_instrument_info(track, kind)
+            .unwrap()
+            .unwrap();
+        assert_eq!((info.frames, info.channels), (frames as usize, 1));
+    };
+    check(test.session());
+    let saved = dir.path().join("long.nota");
+    ndms_storage::save_as(test.session().document(), &saved).unwrap();
+    let reopened = ProjectDocument::open(&saved).unwrap();
+    let reference = &reopened.manifest()["tracks"][2]["instrument"]["sampler"]["sample"];
+    let file = reopened
+        .resolve_sample(reference.as_str().unwrap())
+        .unwrap();
+    let audio = Audio::read(&file).unwrap();
+    assert_eq!(audio.frames.len(), frames as usize);
+    assert_eq!(
+        audio.frames[frames as usize - 101..][..2],
+        [[0.; 2], [0.5; 2]]
+    );
 }
 
 #[test]

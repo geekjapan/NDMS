@@ -14,18 +14,20 @@ use serde_json::Value;
 const MAX_LANES: usize = 512;
 const MAX_POINTS: usize = 4096;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct AutomationView {
     owners: BTreeMap<u32, Option<Owner>>,
+    /// Envelopes stay in place when their clip moves.
+    locked: bool,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Owner {
     lanes: Vec<Lane>,
     overridden: Vec<AutomationLaneKey>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Lane {
     key: Option<AutomationLaneKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,7 +41,7 @@ struct Lane {
     points: Option<Vec<AutomationBreakpoint>>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct HostedParameter {
     id: u32,
     suppressed: bool,
@@ -475,7 +477,54 @@ impl AutomationView {
                 owner.lanes[index].points = capture_points(points, &mut point_budget);
             }
         }
-        Self { owners }
+        Self {
+            owners,
+            locked: session.automation_locked(),
+        }
+    }
+
+    /// Lift the points under a moved clip and land them with it, as Nota's captureClipAutomation
+    /// and applyClipAutomation do.
+    #[cfg(feature = "worker")]
+    pub(crate) fn follow_clip(&mut self, moved: &crate::arrangement::ClipMove) {
+        if self.locked {
+            return;
+        }
+        let Some(Some(owner)) = self.owners.get_mut(&moved.track) else {
+            return;
+        };
+        if owner.lanes.iter().all(|lane| lane.count == 0) {
+            return;
+        }
+        let Some([from, to]) = moved.spans else {
+            return self.invalidate(moved.track);
+        };
+        if (to[0] - from[0]).abs() <= 1e-9 || from[1] - from[0] <= 1e-6 {
+            return;
+        }
+        let unknown = |lane: &Lane| !lane.concealed && lane.count > 0 && lane.points.is_none();
+        if owner.lanes.iter().any(unknown) {
+            return self.invalidate(moved.track);
+        }
+        let within = |beat: f64, [start, end]: [f64; 2]| beat >= start - 1e-6 && beat <= end + 1e-6;
+        for lane in &mut owner.lanes {
+            let Some(points) = &mut lane.points else {
+                continue;
+            };
+            let mut lifted: Vec<_> = points
+                .extract_if(.., |point| within(point.beat, from))
+                .collect();
+            if lifted.is_empty() {
+                continue;
+            }
+            points.retain(|point| !within(point.beat, to));
+            for point in &mut lifted {
+                point.beat = (to[0] + (point.beat - from[0])).clamp(to[0], to[1]);
+            }
+            points.append(&mut lifted);
+            points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+            lane.count = points.len();
+        }
     }
 }
 
@@ -515,7 +564,7 @@ fn hidden_address(lane: &Value, key: Option<AutomationLaneKey>) -> Option<[i64; 
 
 mod editing {
     use crate::project_view::ProjectView;
-    use ndms_session::{BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS, SessionError};
+    use ndms_session::{BuiltinAutomationEdit, MAX_AUTOMATION_EDIT_POINTS, SessionError};
     use serde_json::json;
 
     use super::*;
@@ -690,7 +739,7 @@ mod editing {
                 }
                 BuiltinAutomationEdit::Replace { index, points } => {
                     let lane = &owner.lanes[*index];
-                    if lane.count > MAX_BUILTIN_AUTOMATION_POINTS || lane.points.is_none() {
+                    if lane.count > MAX_AUTOMATION_EDIT_POINTS || lane.points.is_none() {
                         return Err("existing automation points exceed the edit or snapshot limit");
                     }
                     let total = owners

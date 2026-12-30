@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Pendulum card behavior follows Nota at ea4778c2.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{self, Rect, Sense, Stroke, Ui};
@@ -15,9 +14,10 @@ use ndms_instruments::units::{
     },
     selection,
 };
-use ndms_instruments::{PENDULUM_RESET_PHASE, PendulumSnapshot, PendulumWall};
+use ndms_instruments::{
+    PENDULUM_RESET_PHASE, PendulumBar, PendulumSnapshot, PendulumSwing, PendulumWall,
+};
 use ndms_session::Command;
-use ndms_transport::MeterMap;
 
 use super::{
     Card, Chain,
@@ -59,7 +59,7 @@ pub(super) fn show(
             .unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut tab, Tab::Balls, "Balls");
-            ui.selectable_value(&mut tab, Tab::Voice, "Voice");
+            ui.selectable_value(&mut tab, Tab::Voice, crate::settings::loc("Voice"));
         });
         ui.data_mut(|data| data.insert_temp(tab_id, tab));
         let mut controls = Controls {
@@ -68,27 +68,25 @@ pub(super) fn show(
             params,
             commands,
         };
-        if let Some(live) = &live {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
-            let mut chord: Vec<_> = live.held[..live.held_count]
-                .iter()
-                .copied()
-                .map(crate::editor::note_name)
-                .collect();
-            if controls.value(7) >= 0.5 {
-                chord.reverse();
-            }
-            ui.add(
-                egui::Label::new(if chord.is_empty() {
-                    "Hold a chord to generate notes".to_owned()
-                } else {
-                    format!("Held chord · {}", chord.join("  "))
-                })
-                .wrap(),
-            );
-        } else {
-            ui.label("Live ball and note readouts appear when the instrument is running");
+        ui.weak(controls.summary(tab));
+        let live = &live.unwrap_or_else(|| controls.swing(ui));
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        let mut chord: Vec<_> = live.held[..live.held_count]
+            .iter()
+            .copied()
+            .map(crate::editor::note_name)
+            .collect();
+        if controls.value(7) >= 0.5 {
+            chord.reverse();
         }
+        ui.add(
+            egui::Label::new(if chord.is_empty() {
+                "Hold a chord to generate notes".to_owned()
+            } else {
+                format!("Held chord · {}", chord.join("  "))
+            })
+            .wrap(),
+        );
         match tab {
             Tab::Balls => {
                 let synced = controls.choice(ui, 2, "Clock", &["Free", "Sync"]) != 0;
@@ -99,24 +97,23 @@ pub(super) fn show(
                 }
                 controls.number(ui, 1, "Rate (%)", -100.0, 100.0);
                 controls.choice(ui, 5, "Motion", MOTIONS);
-                if let Some(live) = &live {
-                    lanes(ui, live);
-                    let key = ui.id().with("meter");
-                    let meter = ui.data_mut(|data| {
-                        if let Some((_, meter)) = data
-                            .get_temp::<(ndms_session::Stamp, Arc<MeterMap>)>(key)
-                            .filter(|(cached, _)| *cached == stamp)
-                        {
-                            return meter;
-                        }
-                        let meter = Arc::new(
-                            MeterMap::from_manifest(chain.session.document().manifest())
-                                .unwrap_or_default(),
-                        );
-                        data.insert_temp(key, (stamp, Arc::clone(&meter)));
-                        meter
-                    });
-                    note_strip(ui, live, &meter);
+                let cycle = if synced {
+                    let division = selection(controls.value(3) as f32, DIVISIONS.len());
+                    DIVISIONS[division].to_owned()
+                } else {
+                    format!("{:.1} s", FREE_SECONDS.display(controls.value(4)))
+                };
+                lanes(ui, live, &cycle);
+                ui.weak(match live.held_count {
+                    0 => "low to high is pitch · hold a chord".to_owned(),
+                    1 => "low to high is pitch · 1 note held".to_owned(),
+                    held => format!("low to high is pitch · {held} notes held"),
+                });
+                if let Some(bar) = &live.bar {
+                    let descending = controls.value(7) >= 0.5;
+                    let quantize =
+                        QUANTIZATIONS[selection(controls.value(6) as f32, QUANTIZATIONS.len())];
+                    note_strip(ui, bar, quantize, descending);
                 }
                 ui.separator();
                 let count = ball_count(controls.value(0) as f32);
@@ -155,11 +152,9 @@ pub(super) fn show(
                 });
             }
             Tab::Voice => {
-                if let Some(live) = &live {
-                    voices(ui, live);
-                }
+                voices(ui, live);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Wave");
+                    ui.label(crate::settings::loc("Wave"));
                     let selected = selection(controls.value(15) as f32, WAVES.len());
                     for (index, wave) in WAVES.iter().enumerate() {
                         let response = ui.selectable_label(index == selected, *wave);
@@ -206,7 +201,8 @@ pub(super) fn show(
                 let key = ui.id().with("last-humanize");
                 let human = controls.value(20);
                 ui.horizontal_wrapped(|ui| {
-                    let response = ui.selectable_label(human > 0.005, "Humanize");
+                    let response =
+                        ui.selectable_label(human > 0.005, crate::settings::loc("Humanize"));
                     instrument_control(ui, &response, card, chain, 20);
                     if response.clicked() {
                         let value = if human > 0.005 {
@@ -236,6 +232,55 @@ struct Controls<'a, 'b> {
 impl Controls<'_, '_> {
     fn value(&self, index: usize) -> f64 {
         self.params[index].value().clamp(0.0, 1.0)
+    }
+
+    /// The balls while nobody renders them (PendulumInstrumentCard.cs:118-151).
+    fn swing(&self, ui: &Ui) -> PendulumSnapshot {
+        let id = ui.id().with("swing");
+        let now = ui.input(|input| input.time);
+        let (mut swing, then) = ui
+            .data(|data| data.get_temp::<(PendulumSwing, f64)>(id))
+            .unwrap_or((PendulumSwing::default(), now));
+        let bpm = self
+            .chain
+            .session
+            .playback_tempo()
+            .map_or(120.0, |tempo| tempo.bpm_at(0.0));
+        let snapshot = swing.advance(
+            |index| self.value(index) as f32,
+            bpm,
+            (now - then).clamp(0.0, 0.1),
+        );
+        ui.data_mut(|data| data.insert_temp(id, (swing, now)));
+        snapshot
+    }
+
+    /// The patch in a line, as the tab strip has it (PendulumInstrumentCard.cs:538-545).
+    fn summary(&self, tab: Tab) -> String {
+        let text = |index: usize| self.params[index].text(self.value(index));
+        match tab {
+            Tab::Balls => {
+                let cycle = if self.value(2) >= 0.5 {
+                    format!("sync {}", text(3))
+                } else {
+                    format!("free {}", text(4))
+                };
+                format!(
+                    "{} balls · {cycle} · {} · {}",
+                    ball_count(self.value(0) as f32),
+                    text(5).to_lowercase(),
+                    text(1)
+                )
+            }
+            Tab::Voice => {
+                let tone = match self.value(10) {
+                    tone if tone < 0.34 => "dark",
+                    tone if tone < 0.67 => "warm",
+                    _ => "bright",
+                };
+                format!("{} · {tone} · {}", text(15).to_lowercase(), text(11))
+            }
+        }
     }
 
     fn set(&mut self, index: usize, value: f64) {
@@ -359,7 +404,14 @@ fn note_name(pitch: i16) -> String {
     )
 }
 
-fn lanes(ui: &mut Ui, live: &PendulumSnapshot) {
+/// A note stays lit this long after its ball played it.
+const FRESH_SECONDS: f32 = 0.16;
+
+fn lanes(ui: &mut Ui, live: &PendulumSnapshot, cycle: &str) {
+    let since = &live.since_note[..live.ball_count];
+    let last = (0..since.len())
+        .filter(|&ball| live.balls[ball].pitch.is_some())
+        .min_by(|&a, &b| since[a].total_cmp(&since[b]));
     for (index, ball) in live.balls[..live.ball_count].iter().enumerate() {
         let note = ball.pitch.map_or_else(|| "—".to_owned(), note_name);
         let striking = ball.next_wall.is_some()
@@ -376,20 +428,29 @@ fn lanes(ui: &mut Ui, live: &PendulumSnapshot) {
             Some((PendulumWall::High, seconds)) => format!("High wall in {seconds:.2} s →"),
             None => "Stationary".to_owned(),
         };
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(format!(
-                    "Ball {} · {} · {:+.0}% rate · {:.0}% phase · {}",
-                    index + 1,
-                    note,
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let mut text = egui::text::LayoutJob::default();
+        let fresh = ball.pitch.is_some() && since[index] < FRESH_SECONDS;
+        for (part, ink) in [
+            (
+                format!("Ball {}", index + 1),
+                (last == Some(index)).then_some(theme::AMBER),
+            ),
+            (format!(" · {cycle} · "), None),
+            (note, fresh.then_some(theme::AMBER)),
+            (
+                format!(
+                    " · {:+.0}% rate · {:.0}% phase · {destination}",
                     ball.signed_rate * 100.0,
                     ball.phase * 100.0,
-                    destination,
-                ))
-                .small(),
-            )
-            .wrap(),
-        );
+                ),
+                None,
+            ),
+        ] {
+            let color = ink.map_or(ui.visuals().text_color(), theme::color);
+            text.append(&part, 0.0, egui::TextFormat::simple(font.clone(), color));
+        }
+        ui.add(egui::Label::new(text).wrap());
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), Sense::hover());
         let painter = ui.painter_at(rect);
@@ -439,81 +500,91 @@ fn lanes(ui: &mut Ui, live: &PendulumSnapshot) {
     }
 }
 
-fn note_strip(ui: &mut Ui, live: &PendulumSnapshot, meter: &MeterMap) {
-    let bar = meter.bar_at_beat(live.beat);
-    let start = meter.beat_at_bar(bar);
-    let end = meter.beat_at_bar(bar.saturating_add(1));
-    let duration = end - start;
-    if duration <= 0.0 {
-        return;
-    }
-    let count = (duration * 4.0).round().clamp(1.0, 32.0) as usize;
-    let cursor = ((live.beat - start) / duration).clamp(0.0, 1.0) as f32;
-    let previous = meter.beat_at_bar(bar.saturating_sub(1));
-    let cells: Vec<_> = (0..count)
-        .map(|index| {
-            let fraction = index as f64 / count as f64;
-            if fraction as f32 <= cursor {
-                (live.generated_at(start + duration * fraction), true)
-            } else if bar > 0 {
-                (
-                    live.generated_at(previous + (start - previous) * fraction),
-                    false,
-                )
-            } else {
-                (None, false)
-            }
-        })
-        .collect();
-    let pitches = || cells.iter().filter_map(|&(pitch, _)| pitch);
-    let (low, high) = (
-        pitches().min().unwrap_or_default(),
-        pitches().max().unwrap_or_default(),
-    );
-    let latest = cells
+/// How high each sixteenth of the strip stands and in which ink, after `PendulumBarView`: the
+/// latest note of this bar, the others, then what the bar before left ahead of the playhead.
+fn strip_cells(bar: &PendulumBar) -> Vec<(f32, egui::Color32)> {
+    let steps = &bar.steps[..bar.step_count.clamp(1, bar.steps.len())];
+    let count = steps.len();
+    let pitches = || steps.iter().flatten().map(|&(pitch, _)| pitch);
+    let low = pitches().min().unwrap_or_default();
+    let range = pitches().max().unwrap_or_default() - low;
+    let playhead = ((bar.position * count as f32) as usize).min(count - 1);
+    let latest = (0..count)
+        .map(|back| (playhead + count - back) % count)
+        .find(|&step| matches!(steps[step], Some((_, true))));
+    steps
         .iter()
-        .rposition(|(pitch, current)| *current && pitch.is_some());
-    ui.small(format!("Generated notes · Bar {}", u64::from(bar) + 1));
+        .enumerate()
+        .map(|(step, note)| match note {
+            None => (0.18, theme::LINE),
+            Some((pitch, current)) => (
+                if range > 0 {
+                    0.5 + 0.5 * f32::from(pitch - low) / f32::from(range)
+                } else {
+                    0.75
+                },
+                if latest == Some(step) {
+                    theme::AMBER
+                } else if *current {
+                    theme::TRACKS[0]
+                } else {
+                    theme::MUTED
+                },
+            ),
+        })
+        .collect()
+}
+
+fn note_strip(ui: &mut Ui, bar: &PendulumBar, quantize: &str, descending: bool) {
+    let cells = strip_cells(bar);
+    let notes: Vec<_> = bar.steps[..cells.len()]
+        .iter()
+        .flatten()
+        .map(|&(pitch, _)| note_name(pitch))
+        .collect();
+    ui.small(format!(
+        "Generated notes · bar · quantize {} · {} · {} {}",
+        quantize.to_lowercase(),
+        if descending { "down" } else { "up" },
+        notes.len(),
+        if notes.len() == 1 { "note" } else { "notes" },
+    ));
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::hover());
-    response.on_hover_text(if latest.is_some() {
-        pitches().map(note_name).collect::<Vec<_>>().join(" ")
+    response.on_hover_text(if notes.is_empty() {
+        "The notes the balls play land here, one cell per sixteenth".to_owned()
     } else {
-        "No generated notes in this bar".to_owned()
+        notes.join(" ")
     });
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 2.0, theme::WELL);
-    let width = rect.width() / count as f32;
-    for (index, (pitch, current)) in cells.into_iter().enumerate() {
-        let x = rect.left() + index as f32 * width + 1.0;
-        let fraction = pitch.map_or(0.12, |pitch| {
-            0.4 + 0.6 * f32::from(pitch - low) / f32::from((high - low).max(1))
-        });
-        let color = if pitch.is_none() {
-            theme::LINE
-        } else if Some(index) == latest {
-            theme::AMBER
-        } else if current {
-            theme::TRACKS[0]
-        } else {
-            theme::MUTED
-        };
-        let cell = Rect::from_min_size(
-            egui::pos2(x, rect.bottom() - 1.0 - (rect.height() - 2.0) * fraction),
-            egui::vec2((width - 2.0).max(0.0), (rect.height() - 2.0) * fraction),
+    let width = rect.width() / cells.len() as f32;
+    for (index, (fraction, color)) in cells.into_iter().enumerate() {
+        let height = (rect.height() - 2.0) * fraction;
+        painter.rect_filled(
+            Rect::from_min_size(
+                egui::pos2(
+                    rect.left() + index as f32 * width + 1.0,
+                    rect.bottom() - 1.0 - height,
+                ),
+                egui::vec2((width - 2.0).max(0.0), height),
+            ),
+            1.0,
+            color,
         );
-        painter.rect_filled(cell, 1.0, color);
     }
     painter.vline(
-        rect.left() + rect.width() * cursor,
+        rect.left() + rect.width() * bar.position.clamp(0.0, 1.0),
         rect.y_range(),
         Stroke::new(1.0, theme::AMBER),
     );
 }
 
 fn voices(ui: &mut Ui, live: &PendulumSnapshot) {
-    let last = live.last_pitch.map_or_else(|| "—".to_owned(), note_name);
-    let active = live.levels.iter().filter(|&&level| level > 0.0).count();
+    let (last, active) = live
+        .bar
+        .map_or((live.last_pitch, 0), |bar| (bar.last_pitch, bar.voices));
+    let last = last.map_or_else(|| "—".to_owned(), note_name);
     ui.small(format!("Last note · {last}     Active voices · {active}"));
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 11.0), Sense::hover());
     let painter = ui.painter_at(rect);

@@ -21,6 +21,8 @@ mod click_preview;
 
 #[path = "exchange/count_in.rs"]
 mod count_in;
+#[path = "exchange/count_in_tempo.rs"]
+mod count_in_tempo;
 
 #[path = "exchange/device_actions.rs"]
 mod device_actions;
@@ -53,6 +55,9 @@ mod piano_midi_preview;
 
 #[path = "exchange/seek_tails.rs"]
 mod seek_tails;
+
+#[path = "exchange/strata.rs"]
+mod strata;
 
 #[path = "exchange/take_edit.rs"]
 mod take_edit;

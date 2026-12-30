@@ -209,11 +209,8 @@ impl Strip {
         if kind == Kind::Instrument
             && instrument["kind"].as_i64() == Some(11)
             && !setting(instrument, "bypassed", false)?
-            && let Some(source) = track_index(
-                setting(instrument, "sidechainSource", -1)?,
-                track_count,
-                "sidechainSource",
-            )?
+            && let Some(source) =
+                key_source(setting(instrument, "sidechainSource", -1)?, track_count)
         {
             let part = setting::<i64>(instrument, "sidechainPart", -1)?;
             if part < -2 {
@@ -247,12 +244,7 @@ impl Strip {
             }
         }
         for route in list(node, "nestedSidechains")? {
-            let Some(source) = track_index(
-                setting(route, "source", -1)?,
-                track_count,
-                "nested sidechain source",
-            )?
-            else {
+            let Some(source) = key_source(setting(route, "source", -1)?, track_count) else {
                 continue;
             };
             let host = setting(route, "host", -1)?;
@@ -353,6 +345,8 @@ impl Strip {
         Ok(strip)
     }
 
+    /// A lane whose target is not on this strip stays in the song and moves nothing, as in
+    /// Nota (EngineAutomation.cpp:88 and 122).
     fn read_automation(&mut self, node: &Value, devices: &[Value]) -> Result<(), MixerError> {
         for lane in list(node, "automation")? {
             if !lane.is_object() {
@@ -363,46 +357,26 @@ impl Strip {
                 continue;
             }
             let target = setting(lane, "target", 0)?;
-            if target == 4 && self.kind == Kind::Instrument {
+            if target == 4 {
                 continue;
             }
             let child = rack_path(lane)?;
             if child.is_some() && target != 2 {
-                return unsupported(format!("{:?} nested automation", self.id));
+                continue;
             }
             match target {
                 0 if self.kind != Kind::Master => self.volume.curve = curve,
                 1 => self.pan.curve = curve,
-                5 => {}
-                6 if self.kind == Kind::Master => {}
-                7 if self.kind == Kind::Instrument => {}
-                target @ (2 | 3) => {
+                2 | 3 => {
                     let slot = setting(lane, "deviceIndex", -1)?;
-                    if target == 3
-                        && slot == -1
-                        && lane["paramIndex"].as_i64() == Some(-1)
-                        && (lane["pluginParamId"].is_null()
-                            || lane["pluginParamId"].as_str() == Some(""))
-                    {
-                        // The legacy indexed API retains an unbound lane for authoring.
+                    let Some((slot, device)) = usize::try_from(slot)
+                        .ok()
+                        .and_then(|slot| Some((slot, devices.get(slot)?)))
+                    else {
                         continue;
-                    }
-                    if target == 3
-                        && slot == -1
-                        && self.kind == Kind::Instrument
-                        && node["instrument"]["kind"]
-                            .as_i64()
-                            .is_some_and(|kind| kind >= 0)
-                    {
-                        // Hosted parameter data remains authored when its instrument is replaced.
+                    };
+                    if child.is_some() && device["builtinKind"].as_i64() != Some(5) {
                         continue;
-                    }
-                    if slot < 0 {
-                        return unsupported(format!("{:?} instrument automation", self.id));
-                    }
-                    let slot = index_field(slot, devices.len(), "automation deviceIndex")?;
-                    if child.is_some() && devices[slot]["builtinKind"].as_i64() != Some(5) {
-                        return unsupported(format!("{:?} nested automation", self.id));
                     }
                     if let Some(effect) = self
                         .effects
@@ -430,7 +404,7 @@ impl Strip {
                         });
                     }
                 }
-                target => return unsupported(format!("{:?} automation target {target}", self.id)),
+                _ => {}
             }
         }
         Ok(())
@@ -438,12 +412,7 @@ impl Strip {
 }
 
 fn read_key(device: &Value, tracks: usize) -> Result<Option<KeySpec>, MixerError> {
-    let Some(source) = track_index(
-        setting(device, "sidechainSource", -1)?,
-        tracks,
-        "sidechainSource",
-    )?
-    else {
+    let Some(source) = key_source(setting(device, "sidechainSource", -1)?, tracks) else {
         return Ok(None);
     };
     let part = setting::<i64>(device, "sidechainPart", -1)?;
@@ -537,6 +506,11 @@ fn index_field(index: i64, len: usize, field: &str) -> Result<usize, MixerError>
         .ok()
         .filter(|&i| i < len)
         .ok_or_else(|| MixerError::InvalidSetting(format!("{field} index {index}")))
+}
+
+/// A key whose track is not in the song counts as no key (Nota ProjectService.cs:1315-1333).
+fn key_source(index: i64, tracks: usize) -> Option<usize> {
+    usize::try_from(index).ok().filter(|&index| index < tracks)
 }
 
 fn track_index(index: i64, len: usize, field: &str) -> Result<Option<usize>, MixerError> {

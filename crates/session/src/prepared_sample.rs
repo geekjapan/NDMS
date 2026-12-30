@@ -2,13 +2,13 @@
 // Sampler program timing follows Nota SamplerState.cpp at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::{borrow::Cow, fs::File, path::Path};
+use std::{borrow::Cow, path::Path};
 
 use ndms_instruments::{
     SamplerLoopMode, SamplerSlicePolicy, sampler_controls, sampler_editor_program,
     sampler_program_state,
 };
-use ndms_media::{Audio, WavReader};
+use ndms_media::Audio;
 use ndms_project::{PreparedAudio, PreparedAudioInfo, ProjectDocument};
 use ndms_racks::{Chain, Child, EmbeddedSample, Payload, RackKind, RackState};
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,6 @@ use crate::{
 };
 
 const SAMPLE_METADATA: &str = "ndmsPreparedSample";
-const MAX_FRAMES: usize = 16_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InstrumentSample {
@@ -156,6 +155,24 @@ pub enum PreparedSampleTarget {
     },
 }
 
+impl PreparedSampleTarget {
+    pub(crate) fn pad_above(&self, notes: u8) -> Result<Self, SessionError> {
+        let mut target = self.clone();
+        let (Self::RackInsert {
+            drum_pad: Some(note),
+            ..
+        }
+        | Self::NestedDrumPad { note, .. }) = &mut target
+        else {
+            return Err(SessionError::InvalidEdit("expected a drum pad"));
+        };
+        *note = note
+            .checked_add(notes)
+            .ok_or(SessionError::InvalidEdit("no drum pad that high"))?;
+        Ok(target)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedSampleInfo {
@@ -256,6 +273,7 @@ pub(crate) fn info(
     document: &ProjectDocument,
     track: usize,
     kind: SampleInstrumentKind,
+    read: Option<&PreparedAudio>,
 ) -> Result<Option<PreparedSampleInfo>, SessionError> {
     let track = &document.manifest()["tracks"][track];
     if track["type"].as_u64() != Some(1) {
@@ -275,19 +293,24 @@ pub(crate) fn info(
         Value::String(reference) => reference,
         _ => return Err(SessionError::MalformedField("sampler.sample")),
     };
-    if sampler[SAMPLE_METADATA].is_null() {
-        return Err(SessionError::InvalidEdit(
-            "existing sample has no prepared asset receipt",
-        ));
-    }
-    let receipt: Receipt = serde_json::from_value(sampler[SAMPLE_METADATA].clone())
-        .map_err(|_| SessionError::MalformedField("sampler.ndmsPreparedSample"))?;
+    let receipt = match (&sampler[SAMPLE_METADATA], read) {
+        (Value::Null, Some(audio)) => Receipt::new("Sample 1", audio.info(), None),
+        (Value::Null, None) => {
+            return Err(SessionError::InvalidEdit(
+                "existing sample has no prepared asset receipt",
+            ));
+        }
+        (receipt, _) => Receipt::deserialize(receipt)
+            .map_err(|_| SessionError::MalformedField("sampler.ndmsPreparedSample"))?,
+    };
     let actual = if let Some(asset) = document.prepared_audio(Path::new(reference)) {
         asset.info()
+    } else if let Some(audio) = read {
+        audio.info()
     } else {
         if reference.as_str() != ndms_project::sample_reference(&receipt.digest)
             || !(1..=2).contains(&receipt.channels)
-            || !(1..=MAX_FRAMES).contains(&receipt.frames)
+            || receipt.frames == 0
             || receipt.sample_rate == 0
         {
             return Err(SessionError::InvalidEdit(
@@ -333,9 +356,9 @@ pub(crate) fn assign(
     name: &str,
 ) -> Result<TrackId, SessionError> {
     validate_name(name)?;
-    if root > 127 || asset.audio().frames.len() > MAX_FRAMES {
+    if root > 127 {
         return Err(SessionError::InvalidEdit(
-            "prepared sample exceeds frame or MIDI root bounds",
+            "prepared sample exceeds the MIDI root bounds",
         ));
     }
     if asset.source_channels() > 2
@@ -360,30 +383,18 @@ pub(crate) fn assign(
             slot,
         } => {
             let pos = device::position(candidate, rack)?;
-            let row = device::get(candidate, pos);
-            let mut state = rack_edit::read_at(&candidate.document, row, pos)?;
-            if state.kind == RackKind::Midi
-                || row["pluginId"].as_str().is_some_and(|id| !id.is_empty())
-                || device::read_native_state_from(&candidate.document, row)?
-                    .is_some_and(|bytes| state.encode().ok().as_ref() != Some(&bytes))
-            {
-                return Err(SessionError::InvalidEdit(
-                    "existing rack state cannot be safely rewritten",
-                ));
-            }
-            let child =
-                crate::rack_transactions::builtin_effect(&mut state, outer_chain, chain, slot, 20)?;
-            let defaults = ndms_effects::builtin_parameters(20).expect("Chamber parameters");
-            child
-                .params
-                .extend(defaults.iter().skip(child.params.len()).map(|p| p.default));
-            child.params[USER_IR_MODE] = 1.0;
-            let effect = json!({"builtinKind": child.kind, "params": child.params});
-            child.payload = Payload::Bytes(chamber_state(&asset, name, &effect)?);
-            if let Some(previous) = row["state"].as_str() {
-                candidate.state_prune_candidates.insert(previous.to_owned());
-            }
-            rack_edit::stage_with_hosted(candidate, pos, rack, &state, None)?;
+            rack_edit::edit_effect(candidate, rack, |state| {
+                let child =
+                    crate::rack_transactions::builtin_effect(state, outer_chain, chain, slot, 20)?;
+                let defaults = ndms_effects::builtin_parameters(20).expect("Chamber parameters");
+                child
+                    .params
+                    .extend(defaults.iter().skip(child.params.len()).map(|p| p.default));
+                child.params[USER_IR_MODE] = 1.0;
+                let effect = json!({"builtinKind": child.kind, "params": child.params});
+                child.payload = Payload::Bytes(chamber_state(&asset, name, &effect)?);
+                Ok(())
+            })?;
             Ok(candidate.ids.0[pos.track].id)
         }
         PreparedSampleTarget::SessionAudioSlot { track, scene, beat } => {
@@ -420,7 +431,7 @@ pub(crate) fn assign(
             Ok(track)
         }
         PreparedSampleTarget::MosaicZone { track, changes } => {
-            crate::mosaic_authoring::assign_zone(candidate, track, &changes, asset, root)?;
+            crate::mosaic_authoring::assign_zone(candidate, track, &changes, asset, root, name)?;
             Ok(track)
         }
         PreparedSampleTarget::RhythmVoice { track, voice } => {
@@ -465,6 +476,8 @@ pub(crate) fn assign(
                 PreparedSampleTarget::RackSamplerPopup { outer_chain, .. } => (outer_chain, target),
                 _ => (None, target),
             };
+            let devices = rack_edit::children::Shape::of(&state);
+            let mut added = None;
             let destination = match outer {
                 Some(index) => crate::rack_transactions::nested_drum(&mut state, index)?,
                 None => &mut state,
@@ -498,6 +511,13 @@ pub(crate) fn assign(
                         .iter()
                         .position(|chain| trigger >= 0 && chain.trigger == trigger)
                     {
+                        let instrument = &destination.chains[index].instrument;
+                        if instrument.kind != 1 || !instrument.plugin_id.is_empty() {
+                            added = Some(crate::RackEdit::SetChainInstrument {
+                                chain: index,
+                                instrument_kind: 1,
+                            });
+                        }
                         crate::rack_transactions::install_pad_sampler(
                             candidate,
                             pos,
@@ -512,6 +532,9 @@ pub(crate) fn assign(
                         if destination.kind == RackKind::Drum && index >= 64 {
                             return Err(SessionError::InvalidEdit("drum rack is full"));
                         }
+                        added = Some(crate::RackEdit::AddChain {
+                            instrument_kind: Some(1),
+                        });
                         destination.chains.push(Chain {
                             name: name.to_owned(),
                             trigger,
@@ -578,6 +601,10 @@ pub(crate) fn assign(
                     .collect(),
             });
             rack_edit::stage_with_hosted(candidate, pos, rack, &state, None)?;
+            if let Some(edit) = added {
+                let after = rack_edit::children::Shape::of(&state);
+                rack_edit::children::follow(candidate, rack, &devices, outer, &edit, &after);
+            }
             Ok(candidate.ids.0[pos.track].id)
         }
     }
@@ -851,23 +878,12 @@ pub(crate) fn slice_to_drum_rack(
         if let Some((audio, channels)) = edit.document.resident_sample(Path::new(reference)) {
             (Cow::Borrowed(audio.as_ref()), channels)
         } else {
-            let file = File::open(edit.document.resolve_sample(reference)?)?;
-            let mut reader = WavReader::open_bounded(file, (MAX_FRAMES * 16) as u64)?;
-            if !(1..=MAX_FRAMES).contains(&reader.len()) {
-                return Err(SessionError::InvalidEdit("invalid Sampler source length"));
-            }
-            let mut frames = vec![[0.0; 2]; reader.len()];
-            reader.read_frames(0, &mut frames)?;
-            (
-                Cow::Owned(Audio {
-                    sample_rate: reader.sample_rate(),
-                    frames,
-                }),
-                reader.channels(),
-            )
+            let path = edit.document.resolve_sample(reference)?;
+            let (audio, channels) = Audio::read_with_channels(&path)?;
+            (Cow::Owned(audio), channels)
         };
     let count = audio.frames.len();
-    if !(1..=MAX_FRAMES).contains(&count) || audio.sample_rate == 0 || !matches!(channels, 1 | 2) {
+    if count == 0 || audio.sample_rate == 0 || !matches!(channels, 1 | 2) {
         return Err(SessionError::InvalidEdit("invalid Sampler source format"));
     }
     let frame = |value| (f64::from(value) * count as f64).round() as usize;
@@ -946,7 +962,7 @@ pub(crate) fn slice_to_drum_rack(
     let length = offset(end).max(0.25);
     crate::edit::validate_span(start_beat, length)?;
     let name = name.to_owned();
-    let rack_state = edit.stage_tracked_state(&rack.encode()?)?;
+    let rack_state = edit.stage_rack_state(&rack)?;
     crate::track_authoring::instrument(edit, 4, None)?;
     let index = edit.ids.0.len() - 1;
     let track = edit.track_mut(edit.ids.0[index].id)?;

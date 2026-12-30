@@ -38,10 +38,40 @@ pub struct StepClock {
     config: OutputConfig,
     counters: Arc<Counters>,
     buffer: Vec<f32>,
+    host_time: u64,
+    block_ticks: u64,
+}
+
+/// Host clock ticks in one block, whatever the platform's time base.
+fn block_ticks(frames: u32, rate: u32) -> u64 {
+    // The interval is rounded to whole frames, so measure many blocks at once.
+    const BLOCKS: u32 = 1 << 20;
+    let target = i64::from(frames) * i64::from(BLOCKS);
+    let reaches =
+        |ticks| midi_host_delta_frames(0, ticks, rate).is_ok_and(|elapsed| elapsed >= target);
+    let (mut low, mut high) = (0, u64::MAX >> 16);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if reaches(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    low / u64::from(BLOCKS)
 }
 
 impl StepClock {
+    /// The host time of the next block. It moves with the transport and not with real time.
+    pub fn host_time(&self) -> u64 {
+        self.host_time
+    }
+
     pub fn step(&mut self) {
+        self.counters
+            .callback_host_time
+            .store(self.host_time, Relaxed);
+        self.host_time += self.block_ticks;
         write_output(
             &mut self.endpoint,
             &mut self.buffer,
@@ -56,6 +86,11 @@ impl StepClock {
     pub fn samples(&self) -> &[f32] {
         &self.buffer
     }
+
+    /// The interleaved samples that the last step sent to the device.
+    pub fn block(&self) -> &[f32] {
+        &self.buffer
+    }
 }
 
 impl Output {
@@ -63,7 +98,32 @@ impl Output {
     /// place an action between two blocks however slowly the machine runs.
     #[doc(hidden)]
     pub fn open_stepped(renderer: Renderer, stamp: GraphStamp) -> (Self, StepClock) {
-        let config = Self::negotiate_silent().config;
+        Self::open_stepped_as(Self::negotiate_silent().config, renderer, stamp)
+    }
+
+    /// The same clock as a synthetic device with its own outputs, so that a test can route
+    /// Main and Cue and read what each output receives.
+    #[doc(hidden)]
+    pub fn open_stepped_device(
+        device_id: &str,
+        channels: u16,
+        renderer: Renderer,
+        stamp: GraphStamp,
+    ) -> (Self, StepClock) {
+        let config = OutputConfig {
+            device_id: device_id.into(),
+            device_name: "Synthetic output".into(),
+            channels,
+            ..Self::negotiate_silent().config
+        };
+        Self::open_stepped_as(config, renderer, stamp)
+    }
+
+    fn open_stepped_as(
+        config: OutputConfig,
+        renderer: Renderer,
+        stamp: GraphStamp,
+    ) -> (Self, StepClock) {
         let (control, endpoint) = ndms_realtime::connect(renderer, stamp);
         let counters = Arc::new(Counters::default());
         let (monitor, audition, monitor_endpoint) = monitor::connect();
@@ -74,6 +134,8 @@ impl Output {
             buffer: vec![0.0; frames as usize * usize::from(config.channels)],
             config: config.clone(),
             counters: counters.clone(),
+            host_time: midi_host_time(),
+            block_ticks: block_ticks(frames, config.sample_rate),
         };
         let output = Self {
             #[cfg(target_os = "macos")]

@@ -83,6 +83,15 @@ struct Switch {
 const HELD_SWITCHES: usize = 256;
 
 impl EditIndex {
+    /// Exchange the playback identities of notes edited while they sounded.
+    pub(crate) fn swap_note_edit(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.voices, &mut other.voices);
+        std::mem::swap(&mut self.sources, &mut other.sources);
+        std::mem::swap(&mut self.renumbered, &mut other.renumbered);
+        std::mem::swap(&mut self.renumbered_voices, &mut other.renumbered_voices);
+        std::mem::swap(&mut self.switches, &mut other.switches);
+    }
+
     pub(crate) fn prepare(events: &[Scheduled], tracks: usize, switches: bool) -> Self {
         let mut pressed = BTreeMap::new();
         let mut spans: Vec<Span> = Vec::new();
@@ -423,12 +432,13 @@ impl MidiTimeline {
             | MidiEventKind::Expression {
                 ref mut note_id, ..
             } => *note_id = self.edit.voice(*note_id),
-            MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch, note_id })
-                if !self.edit.switches.is_empty() =>
-            {
+            MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOff { pitch, note_id },
+                addressed,
+            } if !self.edit.switches.is_empty() => {
                 let note_id = self.edit.switch(&event, pitch, note_id);
-                let release = ArticulationAction::KeyOff { pitch, note_id };
-                event.kind = MidiEventKind::ArticulationAction(release);
+                let action = ArticulationAction::KeyOff { pitch, note_id };
+                event.kind = MidiEventKind::ArticulationAction { action, addressed };
             }
             _ => {}
         }
@@ -669,8 +679,10 @@ impl MidiPlayer {
             .filter(|_| pending);
         for (order, mut event) in held.chain(scheduled).chain(released).enumerate() {
             event = old.playback_event(event);
-            let MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch, note_id }) =
-                event.kind
+            let MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOff { pitch, note_id },
+                ..
+            } = event.kind
             else {
                 continue;
             };
@@ -778,14 +790,7 @@ impl MidiPlayer {
             // This publication already reconciled against the rendered notes.
             return;
         }
-        swap(&mut timeline.edit.voices, &mut old.edit.voices);
-        swap(&mut timeline.edit.sources, &mut old.edit.sources);
-        swap(&mut timeline.edit.renumbered, &mut old.edit.renumbered);
-        swap(
-            &mut timeline.edit.renumbered_voices,
-            &mut old.edit.renumbered_voices,
-        );
-        swap(&mut timeline.edit.switches, &mut old.edit.switches);
+        timeline.edit.swap_note_edit(&mut old.edit);
         if previous.pending_edit.is_some() {
             self.pending_edit = previous.pending_edit.take();
             swap(&mut self.changes_at_edit, &mut previous.changes_at_edit);

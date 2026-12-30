@@ -567,9 +567,11 @@ fn a_replayed_chord_releases_old_voices_and_cancels_future_edges_in_the_same_blo
         [
             (note(0, true, 60, 100, id), false),
             (note(48, true, 64, 100, id), false),
+            // Due on the key-up's own frame, so it sounds and stops there (MidiChord.cpp:127).
+            (note(96, true, 67, 100, id), false),
             (note(96, false, 60, 0, id), false),
             (note(96, false, 64, 0, id), false),
-            (note(96, false, 67, 0, id), true),
+            (note(96, false, 67, 0, id), false),
             (note(96, false, 71, 0, id), true),
         ]
     );
@@ -740,4 +742,77 @@ fn f0853_keys_past_a_devices_limit_are_left_out_without_a_fault() {
     ] {
         assert!(block(kind, defaults(kind), &held) >= 100, "{kind:?}");
     }
+}
+
+/// Pitches of the pinned MidiRandom for notes 60, 64 and 67 after 0 to 3 resets.
+const PASSES: [[u8; 3]; 4] = [[71, 65, 72], [55, 60, 65], [72, 67, 69], [57, 65, 75]];
+
+fn random_pitches(fx: &mut MidiChain) -> Vec<u8> {
+    let input = [60, 64, 67]
+        .into_iter()
+        .enumerate()
+        .map(|(i, pitch)| note(6000 * i as u32, true, pitch, 64, i as u64 + 1))
+        .collect::<Vec<_>>();
+    run(fx, 0, 24_000, &input)
+        .into_iter()
+        .map(|event| note_fields(event).1)
+        .collect()
+}
+
+fn unlocked_random() -> MidiChain {
+    let mut p = defaults(MidiEffectKind::Random);
+    p[0] = 1.0;
+    p[1] = 12.0;
+    prepare(json!([{"kind":5,"params":p}]))
+}
+
+/// A track's devices are reset on their first block (RenderMidiAndSynth.cpp:654-661). Those
+/// inside an instrument rack are not (RackInstrument.cpp:377-392), so they start at pass 0.
+#[test]
+fn random_counts_its_passes_from_the_first_roll_like_the_pinned_engine() {
+    for (mut fx, first) in [(unlocked_random(), 1), (unlocked_random().nested(), 0)] {
+        for expected in &PASSES[first..first + 3] {
+            // A stop and the seek that follows it end one roll.
+            fx.reset();
+            fx.reset();
+            assert_eq!(random_pitches(&mut fx), expected);
+        }
+    }
+}
+
+/// The pinned engine ends notes by pitch, so two keys that Random puts on one pitch end at the
+/// first key-up (MidiRandom.cpp:151-156).
+#[test]
+fn random_ends_notes_that_share_a_pitch_together() {
+    let mut p = defaults(MidiEffectKind::Random);
+    p[0] = 1.0;
+    p[1] = 12.0;
+    p[9] = 1.0;
+    let mut shared = 0;
+    for seed in 0..200 {
+        p[10] = seed as f32;
+        let mut fx = prepare(json!([{"kind":5,"params":p}]));
+        let out: Vec<_> = run(
+            &mut fx,
+            0,
+            8192,
+            &[
+                note(0, true, 60, 80, 1),
+                note(1000, true, 62, 80, 2),
+                note(2000, false, 60, 0, 1),
+                note(3000, false, 62, 0, 2),
+            ],
+        )
+        .into_iter()
+        .map(note_fields)
+        .collect();
+        let [first, second, end, last] = out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!((first.1, first.3), (end.1, end.3));
+        assert_eq!((second.1, second.3), (last.1, last.3));
+        shared += usize::from(first.1 == second.1);
+        assert_eq!(second.3, if first.1 == second.1 { 1 } else { 2 });
+    }
+    assert!(shared > 0);
 }

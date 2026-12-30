@@ -5,12 +5,23 @@ use serde_json::Value;
 
 /// Only controls that change the prepared renderer. Volume and pan stay on the
 /// fader path so a gesture can take precedence without rebuilding the graph.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub(crate) struct ListenerGraph {
     tracks: Vec<(usize, &'static str, Value)>,
     pub(super) transport: Vec<(&'static str, Value)>,
     /// A drag that is written into the Tempo lane leads over it from its first point.
     written: bool,
+    /// Where the device states that `tracks` names are kept.
+    devices: Option<Box<ProjectDocument>>,
+}
+
+impl PartialEq for ListenerGraph {
+    fn eq(&self, other: &Self) -> bool {
+        // The names of device states come from their content.
+        self.tracks == other.tracks
+            && self.transport == other.transport
+            && self.written == other.written
+    }
 }
 
 impl ListenerGraph {
@@ -26,6 +37,14 @@ impl ListenerGraph {
             for key in ["mute", "solo", "sends"] {
                 if track[key] != before["tracks"][i][key] {
                     graph.tracks.push((i, key, track[key].clone()));
+                }
+            }
+            for key in ["instrument", "devices", "midiEffects"] {
+                if track[key] != before["tracks"][i][key] {
+                    graph.tracks.push((i, key, track[key].clone()));
+                    graph
+                        .devices
+                        .get_or_insert_with(|| Box::new(preview.clone()));
                 }
             }
         }
@@ -81,7 +100,9 @@ impl ListenerGraph {
         for (key, value) in self.transport.iter().filter(|(key, _)| *key != "bpm") {
             data["transport"][*key] = value.clone();
         }
-        document
+        self.devices
+            .as_deref()
+            .unwrap_or(&document)
             .with_manifest(data)
             .map_err(|error| error.to_string())
     }

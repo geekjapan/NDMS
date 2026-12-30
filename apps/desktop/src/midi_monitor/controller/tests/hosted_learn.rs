@@ -95,11 +95,12 @@ fn simulate(
         .get_or_insert_with(TestPort::default)
         .queued
         .extend(packets);
+    let surfaces = surface.and_then(|surface| hosted::Surfaces::new([*surface]));
     let (commands, edits, _, _) = controller.poll_with_hosted(
         &Context::default(),
         (Some(session), session.track_id(1)),
         (true, false),
-        (surface, intent),
+        (surfaces.as_ref(), intent),
         &mut |_, _, _, _| {},
         None,
     );
@@ -321,6 +322,63 @@ fn hosted_learn_does_not_persist_a_locator_shared_by_two_identical_instances() {
             .bindings
             .is_empty()
     );
+}
+
+#[test]
+fn f1728_master_mapping_works_until_the_project_closes_like_nota() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("master.nota");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(
+        path.join("project.json"),
+        json!({
+            "formatVersion": 39,
+            "uid": "56f38767-5208-40da-b711-9864a2e70483",
+            "tracks": [{"type": 1, "name": "Source"}, {"type": 1, "name": "Other"}],
+            "master": {"devices": [{"pluginId": PLUGIN, "builtinKind": -1, "params": []}]},
+            "transport": {"bpm": 120},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let session = reopen(&path);
+    let info = info();
+    let readings = HashMap::new();
+    let surface = hosted::Surface {
+        device: hosted::Device {
+            track: TrackId::MASTER,
+            generation: session.stamp().generation,
+            id: session
+                .device_id(TrackId::MASTER, DeviceKind::Audio, 0)
+                .unwrap(),
+            plugin: PLUGIN,
+        },
+        info: &info,
+        readings: &readings,
+    };
+    let mut controller = Controller::default();
+    learn(&mut controller, &session, &surface);
+    let writes = simulate(&mut controller, &session, Some(&surface), None, &[MOVE]);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].address.device, surface.device);
+    assert_eq!(writes[0].normalized, 1.0);
+    let label = controller.preferences.bindings[0].label(Some(&session));
+    assert!(label.contains("Master"), "{label}");
+    assert!(
+        label.contains("target cannot be uniquely restored"),
+        "{label}"
+    );
+
+    let mut storage = Storage::default();
+    controller.save(&mut storage);
+    assert!(
+        Controller::load(Some(&storage))
+            .preferences
+            .bindings
+            .is_empty()
+    );
+    controller.sync_project(Some(&reopen(&path)));
+    assert!(controller.preferences.bindings.is_empty());
 }
 
 #[test]
@@ -621,6 +679,84 @@ fn hosted_instrument_mapping_survives_state_changes_saved_to_a_new_location() {
             parameter: PARAMETER
         }
     );
+}
+
+/// PluginCard.cs 448 puts the outline on the knob itself.
+#[test]
+fn f1037_a_click_on_an_outlined_plugin_knob_learns_its_parameter() {
+    use crate::midi_monitor::{card_learn, marks};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = fixture(&tmp.path().join("hosted.nota"));
+    let ctx = Context::default();
+    let info = info();
+    let readings = HashMap::new();
+    let device = device(&session);
+    let address = hosted::Address {
+        device,
+        parameter: PARAMETER,
+    };
+    let surface = hosted::Surface {
+        device,
+        info: &info,
+        readings: &readings,
+    };
+    let mut controller = Controller::default();
+    controller.preferences.source = Some(source());
+    simulate(&mut controller, &session, Some(&surface), None, &[]);
+    let name = &info.parameters[0].name;
+    let place = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(40.0, 40.0));
+    let draw = |controller: &Controller, events| {
+        controller.prepare_midi_cards(&ctx, Some(&session));
+        let mut knob = None;
+        let output = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response =
+                        ui.interact(place, ui.id().with("knob"), egui::Sense::click_and_drag());
+                    marks::hosted(ui, &response, address, name);
+                    knob = Some(response.clicked() || response.dragged());
+                });
+            },
+        );
+        assert_eq!(knob, Some(false), "the knob itself moved");
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape) if shape.rect == place.expand(2.0) => {
+                    Some(shape.stroke.width)
+                }
+                _ => None,
+            })
+    };
+    assert_eq!(draw(&controller, vec![]), None);
+    controller.arm(Some(LearnOrigin::Local));
+    draw(&controller, vec![]);
+    assert_eq!(draw(&controller, vec![]), Some(1.5));
+    let button = |pressed| egui::Event::PointerButton {
+        pos: place.center(),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    draw(&controller, vec![egui::Event::PointerMoved(place.center())]);
+    draw(&controller, vec![button(true)]);
+    draw(&controller, vec![button(false)]);
+    let click = hosted::take_intent(&ctx);
+    assert_eq!(click, Some(hosted::Intent::Learn(address, name.clone())));
+    simulate(&mut controller, &session, Some(&surface), click, &[]);
+    assert_eq!(
+        controller.card_controls(Some(&session)).pending,
+        Some(address)
+    );
+    let _ = card_learn::take(&ctx);
+    draw(&controller, vec![]);
+    assert_eq!(draw(&controller, vec![]), Some(2.5));
 }
 
 #[test]

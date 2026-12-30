@@ -262,6 +262,7 @@ fn device_only_sample_loading_needs_a_separate_owner_grant() {
                     generation: 1,
                     revision: 0,
                 },
+                false,
             )
             .unwrap();
         assert_eq!(owner.panel.mcp_sample_candidate(id).is_some(), approved);
@@ -626,7 +627,9 @@ fn analysis_and_manual_inputs_stay_out_of_saved_desktop_preferences() {
         .nodes
         .into_iter()
         .find(|(_, node)| {
-            node.role() == accesskit::Role::TextInput && node.placeholder() == Some("Search manual")
+            // The question may have several lines (Nota AssistantView.cs 73-77 at ea4778c2).
+            node.role() == accesskit::Role::MultilineTextInput
+                && node.placeholder() == Some("Search manual")
         })
         .expect("manual search field")
         .0;

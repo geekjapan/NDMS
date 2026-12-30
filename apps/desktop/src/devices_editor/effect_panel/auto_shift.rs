@@ -2,6 +2,7 @@
 // Auto Shift views follow Nota AutoShiftViews and AutoShiftDeviceBody at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, ComboBox, FontId, Rect, Stroke, Ui};
 
 use super::{Panel, physical::Dial, tabs_with_default};
@@ -370,9 +371,9 @@ pub(super) fn learn(ui: &mut Ui, panel: &mut Panel<'_>) {
             }
         }
     } else {
-        ui.weak("Listening…");
+        ui.weak(loc("Listening…"));
     }
-    if ui.button("Cancel").clicked() {
+    if ui.button(loc("Cancel")).clicked() {
         panel.device_action(1, 2, 0.0);
     }
 }
@@ -397,6 +398,26 @@ fn scale_controls(ui: &mut Ui, panel: &mut Panel<'_>, view: PitchView) {
             let button = ui.selectable_label(i == source, title);
             panel.automation(ui, SOURCE, &button);
             if button.clicked() {
+                if source == 0
+                    && i == 1
+                    && panel.value(CUSTOM) < 0.5
+                    && view.source.and_then(|s| s.scale).is_none()
+                    && let Some((live_key, live_scale)) =
+                        ndms_effects::auto_shift_live_key(panel.scope)
+                {
+                    let stored_scale = selected(panel, SCALE, 4);
+                    if stored_scale != 0 {
+                        if live_key != selected(panel, KEY, 11) {
+                            panel.set(KEY, live_key as f64 / 11.0);
+                        }
+                        if matches!(stored_scale, 1 | 2)
+                            && matches!(live_scale, 1 | 2)
+                            && live_scale != stored_scale
+                        {
+                            panel.set(SCALE, live_scale as f64 * 0.25);
+                        }
+                    }
+                }
                 panel.set(SOURCE, i as f64 / 2.0);
             }
         }
@@ -468,11 +489,11 @@ fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
                 note_name(note as i32)
             ));
         } else {
-            ui.weak("No note held");
+            ui.weak(loc("No note held"));
         }
     }
-    if let Some(track) = panel.owner() {
-        let label = ui.label("MIDI from");
+    if let Some(track) = panel.key_owner() {
+        let label = ui.label(loc("MIDI from"));
         if let Some(command) = super::super::sidechain::effect(
             ui,
             panel.session,
@@ -919,6 +940,118 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn auto_shift_switching_auto_to_manual_keeps_detected_key_through_save_and_undo() {
+        use ndms_effects::{Effect, ProcessContext};
+        let ctx = editor::test_context();
+        let mut song = session(10);
+        let device = song
+            .device_id(
+                song.track_id(0).unwrap(),
+                ndms_session::DeviceKind::Audio,
+                0,
+            )
+            .unwrap();
+        // Start in Auto mode (SOURCE = 0.0), C Major.
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: SOURCE,
+                value: 0.0,
+            }],
+        )
+        .unwrap();
+        let before = song.document().manifest().clone();
+
+        let mut effect = Effect::prepare(
+            &serde_json::json!({
+                "builtinKind": 10,
+                "params": [0.0, 0.25, 1.0, 0.15, 0.5, 1.0, 0.3636, 0.0, 0.0]
+            }),
+            48_000,
+            1024,
+        )
+        .unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let notes = [
+            440.0_f64, 493.883_30, 554.365_26, 587.329_54, 659.255_11, 739.988_85, 830.609_40,
+        ]; // A Major
+        for block in 0..220 {
+            let start_frame = block * 1024;
+            let hz = notes[(block as usize / 4) % notes.len()];
+            let mut frames: [[f32; 2]; 1024] = std::array::from_fn(|i| {
+                let phase = (start_frame + i as u64) as f64 * std::f64::consts::TAU * hz / 48_000.;
+                [0.35 * phase.sin() as f32; 2]
+            });
+            effect.process(
+                &mut frames,
+                ProcessContext {
+                    start_frame,
+                    beat: 0.,
+                    bpm: 120.,
+                    playing: true,
+                    beats_per_bar: 4.,
+                    sidechain: None,
+                },
+            );
+        }
+
+        let render = |song: &ProjectSession, events| {
+            super::super::tests::frame_with_live(
+                &ctx,
+                song,
+                events,
+                500.,
+                Some((48_000., &observer)),
+            )
+        };
+        let (output, _) = render(&song, vec![]);
+        let scale_tab = editor::text_position(&output.shapes, "Scale");
+        let (scale_view, _) = render(
+            &song,
+            vec![
+                Event::PointerMoved(scale_tab),
+                button(scale_tab, true),
+                button(scale_tab, false),
+            ],
+        );
+        let manual = editor::text_position(&scale_view.shapes, "Manual");
+        let (_, commands) = render(
+            &song,
+            vec![
+                Event::PointerMoved(manual),
+                button(manual, true),
+                button(manual, false),
+            ],
+        );
+        song.apply(song.stamp(), &commands).unwrap();
+        let after = song.document().manifest().clone();
+        let params = after["tracks"][0]["devices"][0]["params"]
+            .as_array()
+            .unwrap();
+        assert!(
+            (params[KEY].as_f64().unwrap() - 9.0 / 11.0).abs() < 1e-5,
+            "expected Key=A after Auto->Manual, got {:?}",
+            params[KEY]
+        );
+        assert_eq!(params[SCALE].as_f64().unwrap(), 0.25); // Major
+        assert_eq!(params[SOURCE].as_f64().unwrap(), 0.5); // Manual
+
+        // Save / reload preserves detected key and Manual mode.
+        let reopened = super::super::tests::reopen(&song);
+        assert_eq!(
+            reopened.document().manifest()["tracks"][0]["devices"][0],
+            after["tracks"][0]["devices"][0]
+        );
+
+        // Undo / Redo restores before and after cleanly.
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), before);
+        song.redo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), after);
+    }
+
+    #[test]
     fn learned_key_shows_match_and_the_runner_up_even_after_stopping() {
         let ctx = editor::test_context();
         let song = session(10);
@@ -985,6 +1118,54 @@ pub(super) mod tests {
         assert!(commands.is_empty() && stop(same));
         song.undo(song.stamp()).unwrap();
         assert!(!song.can_undo());
+    }
+
+    /// AutoShift.cpp:745-770 writes the key that Auto follows into the saved controls.
+    #[test]
+    fn the_key_that_auto_follows_stays_when_the_source_turns_manual() {
+        let ctx = editor::test_context();
+        let mut song = session(10);
+        let device = song
+            .device_id(
+                song.track_id(0).unwrap(),
+                ndms_session::DeviceKind::Audio,
+                0,
+            )
+            .unwrap();
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: SOURCE,
+                value: 0.0,
+            }],
+        )
+        .unwrap();
+        let old = song.document().manifest().clone();
+        let source = |ui: &mut Ui, panel: &mut Panel<'_>| {
+            let view = pitches(panel);
+            scale_controls(ui, panel, view);
+        };
+        let press = |song: &ProjectSession, scope: &[f32]| {
+            let (edits, request) =
+                super::super::tests::click_scope(&ctx, song, scope, source, "Manual");
+            assert!(request.is_none());
+            edits
+        };
+        // D minor was heard.
+        let mut scope = [0.0; 28];
+        scope[26] = f32::from(rotate(0x5ad, 2));
+        scope[27] = 2.0;
+        let edits = press(&song, &scope);
+        song.apply(song.stamp(), &edits).unwrap();
+        let params = &song.document().manifest()["tracks"][0]["devices"][0]["params"];
+        assert!((params[KEY].as_f64().unwrap() - 2.0 / 11.0).abs() < 1e-6);
+        assert_eq!(params[SCALE], 0.5);
+        assert_eq!(params[SOURCE], 0.5);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), old);
+        // Without a live key only the source changes.
+        assert_eq!(press(&song, &[]).len(), 1);
     }
 
     #[test]

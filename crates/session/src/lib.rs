@@ -14,8 +14,8 @@ mod controller_overrides;
 pub use controller_overrides::{ControllerOverride, ControllerTarget};
 mod curves;
 pub use curves::builtin::{
-    AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS,
-    automation_tempo_at, builtin_instrument_parameter_index,
+    AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_AUTOMATION_EDIT_POINTS,
+    MAX_BUILTIN_AUTOMATION_POINTS, automation_tempo_at, builtin_instrument_parameter_index,
 };
 use curves::overrides::ManualTarget;
 pub use curves::{ParameterCheckpoint, RecordedParameters, at_hand_tempo};
@@ -63,6 +63,8 @@ pub use mosaic_authoring::{
 mod note_journal;
 mod prepared_sample;
 pub use prepared_sample::{PreparedSampleInfo, PreparedSampleTarget};
+mod played;
+pub use played::{MidiEffectAddress, RackMidiEffect};
 mod program_authoring;
 mod properties;
 mod rack_edit;
@@ -95,8 +97,11 @@ pub use track_authoring::TrackSnapshot;
 pub mod twin;
 
 pub use audio_clock::whole_frames;
-pub use audio_region::{AudioRegion, AudioSource, end_moved_timing};
-pub use clip_edit::audio_warp_editable;
+pub use audio_region::{
+    AudioRegion, AudioSource, end_moved_timing, forget_marked_region, keep_marked_region,
+    warp_markers_fit,
+};
+pub use clip_edit::{audio_warp_editable, sample_extent};
 pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;
 pub use command::{
@@ -107,7 +112,7 @@ pub use command::{
 };
 pub use curves::RackCustomParameter;
 pub use device::rhythm::{
-    RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
+    RackRhythm, RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
     RhythmMacroTarget, RhythmRow, RhythmState, RhythmStep, ScriptRhythmControls,
     ScriptRhythmPattern, can_audition_rhythm,
 };
@@ -124,12 +129,13 @@ pub use ndms_project::{PatternRow, PatternRowEdit, PatternScale, PatternTrack};
 pub use ndms_racks::MacroMapping as RackMacroMapping;
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
+pub use rack_edit::children::{RackChildAddress, RackChildId};
 pub use rack_edit::hosted::{RackEffectPosition, RackHostedAddress, RackHostedPosition};
-pub use rack_edit::parse_rack_midi_note;
+pub use rack_edit::{NOT_A_RACK, parse_rack_midi_note};
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
 };
-pub use script_drafts::{ScriptDraft, script_drafts};
+pub use script_drafts::{ScriptDraft, document_with_script_drafts, script_drafts};
 pub use session_scenes::{
     SessionLandingRule, SessionScenePatch, SessionSlotPatch, SessionTakeLength,
     SessionTimeSignature,
@@ -305,10 +311,12 @@ pub struct ProjectSession {
     preview_group: Option<UndoGroup>,
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<ManualTarget>,
+    direct_parameters: Vec<rack_edit::direct::DirectParameter>,
     last_controller_edit: Option<Stamp>,
     kept_device_automation_at: Option<Stamp>,
     device_transfer_at: Option<(Stamp, DeviceTransferResult)>,
     velocity_wheel: Option<(Stamp, Stamp)>,
+    played: played::Played,
 }
 
 /// Owned by one request, including while it waits for approval between edits.
@@ -423,6 +431,8 @@ impl History {
 #[derive(Debug)]
 pub struct EditPreview {
     stamp: Stamp,
+    /// The state the edit was made on.
+    base: Snapshot,
     snapshot: Snapshot,
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
@@ -430,7 +440,33 @@ pub struct EditPreview {
     device_transfer: Option<Box<DeviceTransferResult>>,
     automation_resumes: std::collections::HashSet<ManualTarget>,
     prepared_samples: Vec<PreparedAudio>,
-    local_audio_backing: Option<Arc<StagedAudioBacking>>,
+}
+
+/// A staged WAV that has been read and checked once, away from the UI thread. The song may
+/// change before it is placed, but the file must not.
+#[derive(Debug)]
+pub struct StagedAudio {
+    staging_root: std::path::PathBuf,
+    backing: Arc<StagedAudioBacking>,
+    frames: u64,
+    sample_rate: u32,
+}
+
+impl StagedAudio {
+    pub fn read(staging_root: &Path, wav_path: &Path) -> Result<Self, SessionError> {
+        let (_, backing, file) = ProjectDocument::new().with_staged_wav(staging_root, wav_path)?;
+        let mut reader = ndms_media::WavReader::open(file)?;
+        if reader.is_empty() {
+            return Err(SessionError::InvalidEdit("staged audio contains no frames"));
+        }
+        reader.validate_samples()?;
+        Ok(Self {
+            staging_root: staging_root.to_owned(),
+            backing,
+            frames: reader.len() as u64,
+            sample_rate: reader.sample_rate(),
+        })
+    }
 }
 
 /// An immutable sample assignment request to prepare on the import worker.
@@ -448,6 +484,34 @@ impl PreparedSampleAssignment {
     /// Validate the staged WAV and build the complete, stamp-bound candidate.
     pub fn prepare(self, asset: PreparedAudio) -> Result<(EditPreview, TrackId), SessionError> {
         self.prepare_with_sampler_program(asset, None)
+    }
+
+    /// Fills several drum pads in one edit. Each asset lands on the pad its number of notes
+    /// above the target.
+    pub fn prepare_pads(
+        self,
+        assets: Vec<(u8, PreparedAudio)>,
+    ) -> Result<(EditPreview, TrackId), SessionError> {
+        let mut track = None;
+        let mut preview = self.snapshot.build_preview(
+            self.expected,
+            |candidate| {
+                for (above, asset) in &assets {
+                    let target = self.target.pad_above(*above)?;
+                    let name = &self.published_name;
+                    let on =
+                        prepared_sample::assign(candidate, target, asset.clone(), self.root, name)?;
+                    track = Some(on);
+                }
+                Ok(())
+            },
+            false,
+        )?;
+        let track = track.ok_or(SessionError::InvalidEdit("no sample to load"))?;
+        preview
+            .prepared_samples
+            .extend(assets.into_iter().map(|(_, asset)| asset));
+        Ok((preview, track))
     }
 
     fn prepare_with_sampler_program(
@@ -547,7 +611,7 @@ impl EditPreview {
             .ids
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
-        prepared_sample::info(self.document(), index, kind)
+        prepared_sample::info(self.document(), index, kind, None)
     }
 
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
@@ -595,10 +659,38 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
+            direct_parameters: Vec::new(),
             last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
             velocity_wheel: None,
+            played: Default::default(),
+        }
+    }
+
+    /// Read the project as an uncommitted preview leaves it. The view keeps this session's stamp
+    /// and identities and has no history. A preview that sets the tempo suspends the Tempo lane.
+    pub fn view_preview(&self, preview: &EditPreview, sets_tempo: bool) -> Self {
+        let mut manual_automation = self.manual_automation.clone();
+        if sets_tempo {
+            manual_automation.insert(ManualTarget::Tempo);
+        }
+        Self {
+            current: preview.snapshot.clone(),
+            stamp: self.stamp,
+            saved: note_journal::Saved::Unsaved,
+            saved_identity: None,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            preview_group: None,
+            piano_folds: self.piano_folds.clone(),
+            manual_automation,
+            direct_parameters: self.direct_parameters.clone(),
+            last_controller_edit: None,
+            kept_device_automation_at: None,
+            device_transfer_at: None,
+            velocity_wheel: None,
+            played: Default::default(),
         }
     }
 
@@ -672,6 +764,14 @@ impl ProjectSession {
         None
     }
 
+    /// The track that plays an active MIDI clip of the arrangement.
+    pub fn active_midi_clip_track(&self, id: ClipId) -> Option<usize> {
+        let pos = self.current.ids.clip_position(id)?;
+        let clips = &self.document().manifest()["tracks"][pos.track][pos.kind.field()];
+        (pos.kind == ClipKind::Midi && clips[pos.index]["active"].as_bool() != Some(false))
+            .then_some(pos.track)
+    }
+
     pub fn session_clip_id(&self, track: TrackId, scene: usize) -> Option<ClipId> {
         self.current
             .ids
@@ -721,8 +821,14 @@ impl ProjectSession {
 
     /// Resolve a track audio device to the ordered track and insert slot of this revision.
     pub fn audio_device_slot(&self, device: DeviceId) -> Option<(usize, usize)> {
+        let (track, kind, slot) = self.device_slot(device)?;
+        (kind == DeviceKind::Audio).then_some((track, slot))
+    }
+
+    /// The track index, stage and slot of a device outside the Master.
+    pub fn device_slot(&self, device: DeviceId) -> Option<(usize, DeviceKind, usize)> {
         let position = self.current.ids.device_position(device)?;
-        (position.kind == DeviceKind::Audio).then_some((position.track, position.index))
+        Some((position.track, position.kind, position.index))
     }
 
     pub fn rhythm_voice_fx(
@@ -787,7 +893,21 @@ impl ProjectSession {
         let index = self
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
-        prepared_sample::info(self.document(), index, kind)
+        prepared_sample::info(self.document(), index, kind, None)
+    }
+
+    /// Like `sample_instrument_info`, for `audio` that the caller read from the song's own sample.
+    /// The sample needs no receipt, so songs from Nota work too.
+    pub fn read_sample_info(
+        &self,
+        track: TrackId,
+        kind: SampleInstrumentKind,
+        audio: &PreparedAudio,
+    ) -> Result<Option<PreparedSampleInfo>, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        prepared_sample::info(self.document(), index, kind, Some(audio))
     }
 
     /// Capture the current revision for an off-thread sample assignment.
@@ -837,6 +957,11 @@ impl ProjectSession {
 
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
         self.rack_state_with_budget(rack, &mut RackReadBudget::default())
+    }
+
+    /// The rack that `device` is, or `None` for any other device.
+    pub fn find_rack(&self, device: DeviceId) -> Result<Option<RackState>, SessionError> {
+        rack_edit::find(self.document(), &self.current.ids, device)
     }
 
     pub fn rack_state_with_budget(
@@ -898,7 +1023,8 @@ impl ProjectSession {
     /// Whether content and runtime identities match the current save point.
     pub fn is_saved_revision(&self) -> bool {
         self.saved_identity.as_ref().is_some_and(|(revision, ids)| {
-            self.stamp.revision == *revision || (ids == &self.current.ids && !self.is_dirty())
+            (self.stamp.revision == *revision && !self.played.unsaved())
+                || (ids == &self.current.ids && !self.is_dirty())
         })
     }
 
@@ -906,11 +1032,13 @@ impl ProjectSession {
     pub fn mark_recovered(&mut self) {
         self.saved = note_journal::Saved::Unsaved;
         self.saved_identity = None;
+        self.played.mark_saved();
     }
 
     pub fn mark_saved(&mut self) {
         self.saved = note_journal::Saved::current();
         self.saved_identity = Some((self.stamp.revision, self.current.ids.clone()));
+        self.played.mark_saved();
     }
 
     /// Rebase retained revisions after a successful Save As of the current project.
@@ -1153,14 +1281,120 @@ impl ProjectSession {
         options: AudioImportOptions<'_>,
     ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
-        let (preview, _) = self.command_snapshot().preview_local_audio(
-            target,
-            staging_root,
-            wav_path,
-            original_source,
-            options,
+        let staged = StagedAudio::read(staging_root, wav_path)?;
+        self.place_staged_audio(expected, target, &staged, original_source, options)
+            .map(|(stamp, _)| stamp)
+    }
+
+    /// Add audio that a worker has read to the song as it is now, and return its track.
+    pub fn place_staged_audio(
+        &mut self,
+        expected: Stamp,
+        target: AudioImportTarget,
+        staged: &StagedAudio,
+        original_source: Option<&Path>,
+        options: AudioImportOptions<'_>,
+    ) -> Result<(Stamp, TrackId), SessionError> {
+        self.check_stamp(expected)?;
+        let beat = target.beat();
+        edit::validate_position(beat)?;
+        let AudioImportOptions {
+            name,
+            warp_bpm,
+            transpose,
+        } = options;
+        if warp_bpm.is_some_and(|bpm| !bpm.is_finite() || bpm <= 0.0)
+            || !(-6..=5).contains(&transpose)
+        {
+            return Err(SessionError::InvalidEdit(
+                "invalid automatic tempo or key adjustment",
+            ));
+        }
+        if let Some(name) = name {
+            edit::validate_name(name)?;
+        }
+        let mut destination = None;
+        let mut place = |candidate: &mut edit::Candidate<'_>| {
+            let path = staged.backing.path();
+            let (approved, backing, _) = candidate
+                .document
+                .with_staged_wav(&staged.staging_root, path)?;
+            if backing != staged.backing {
+                return Err(ProjectError::UnsafeReference(path.to_owned()).into());
+            }
+            candidate.document = std::borrow::Cow::Owned(approved);
+            let sample = path
+                .to_str()
+                .ok_or(SessionError::InvalidEdit("staged audio path is not UTF-8"))?;
+            let mut clip = serde_json::json!({
+                "sample": sample, "lengthFrames": 0, "sourceOffsetFrames": 0, "gain": 1
+            });
+            if let Some(source) = original_source
+                .filter(|source| {
+                    source.is_absolute()
+                        && !source.starts_with(&staged.staging_root)
+                        && *source != path
+                })
+                .and_then(Path::to_str)
+            {
+                clip["source"] = serde_json::json!(source);
+            }
+            if let AudioImportTarget::Session { track, scene, beat } = target {
+                destination = Some(track);
+                return session_slots::insert_imported_audio(
+                    candidate,
+                    track,
+                    scene,
+                    beat,
+                    clip,
+                    name,
+                    (staged.frames, staged.sample_rate),
+                );
+            }
+            let track = target.arrangement_index(candidate)?;
+            destination = Some(candidate.ids.0[track].id);
+            clip["startBeat"] = serde_json::json!(beat);
+            clip["active"] = serde_json::json!(true);
+            if let Some(name) = name {
+                clip["name"] = serde_json::json!(name);
+            }
+            if transpose != 0 {
+                clip["pitchSemitones"] = serde_json::json!(transpose);
+            }
+            if let Some(bpm) = warp_bpm {
+                let frames = staged.frames as f64;
+                let beats = (frames / f64::from(staged.sample_rate) * bpm / 60.0)
+                    .round()
+                    .max(1.0);
+                let warp = ClipWarp {
+                    beats,
+                    markers: vec![
+                        WarpMarker {
+                            beat: 0.0,
+                            source_frame: 0.0,
+                        },
+                        WarpMarker {
+                            beat: beats,
+                            source_frame: frames,
+                        },
+                    ],
+                };
+                clip["warpMode"] = serde_json::json!(ClipWarpMode::Complex as u8);
+                clip_edit::set_warp(&mut clip, Some(&warp), Some(staged.frames))?;
+            }
+            candidate.insert_clip(track, ClipKind::Audio, clip)
+        };
+        let preview = self.current.build_preview(
+            expected,
+            |candidate| {
+                candidate.automation_overrides = Some(&self.manual_automation);
+                place(candidate)
+            },
+            false,
         )?;
-        self.commit_preview(preview)
+        let stamp = self.commit_preview(preview)?;
+        let track = destination.expect("successful import has a destination");
+        Ok((stamp, track))
     }
 
     pub fn set_instrument_state(
@@ -1220,6 +1454,7 @@ impl ProjectSession {
         continuing: bool,
     ) -> Result<Stamp, SessionError> {
         self.check_stamp(preview.stamp)?;
+        let preview = self.follow_played(preview)?;
         for asset in &preview.prepared_samples {
             asset.check_backing()?;
         }
@@ -1239,9 +1474,6 @@ impl ProjectSession {
             self.materialize_note_history()?;
         }
         self.saved.consolidate(&self.current.document)?;
-        if let Some(backing) = &preview.local_audio_backing {
-            backing.check_backing()?;
-        }
         let previous = std::mem::replace(&mut self.current, preview.snapshot);
         if preview.record_history && !continuing {
             self.undo.push_back(History::snapshot(previous));
@@ -1369,6 +1601,7 @@ impl ProjectSession {
             self.redo.clear();
         }
         self.redo.push(entry);
+        self.drop_reloaded_parameters();
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
@@ -1386,6 +1619,7 @@ impl ProjectSession {
             return Err(error);
         }
         self.undo.push_back(entry);
+        self.drop_reloaded_parameters();
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
@@ -1450,89 +1684,6 @@ impl CommandSnapshot {
     pub fn preview(self, commands: &[Command]) -> Result<EditPreview, SessionError> {
         self.current
             .preview_commands(self.stamp, commands, &self.manual_automation)
-    }
-
-    /// Validate a staged desktop import and prepare its edit away from the UI thread.
-    pub fn preview_local_audio(
-        self,
-        target: AudioImportTarget,
-        staging_root: &Path,
-        wav_path: &Path,
-        original_source: Option<&Path>,
-        options: AudioImportOptions<'_>,
-    ) -> Result<(EditPreview, TrackId), SessionError> {
-        let beat = target.beat();
-        edit::validate_position(beat)?;
-        let AudioImportOptions {
-            name,
-            warp_bpm,
-            transpose,
-        } = options;
-        if warp_bpm.is_some_and(|bpm| !bpm.is_finite() || bpm <= 0.0)
-            || !(-6..=5).contains(&transpose)
-        {
-            return Err(SessionError::InvalidEdit(
-                "invalid automatic tempo or key adjustment",
-            ));
-        }
-        if let Some(name) = name {
-            edit::validate_name(name)?;
-        }
-        let mut destination = None;
-        let mut local_audio_backing = None;
-        let mut preview = self.current.build_preview(self.stamp, |candidate| {
-            candidate.automation_overrides = Some(&self.manual_automation);
-            let (approved, backing, file) = candidate.document.with_staged_wav(staging_root, wav_path)?;
-            let absolute = backing.path();
-            let sample = absolute.to_str().ok_or(SessionError::InvalidEdit("staged audio path is not UTF-8"))?.to_owned();
-            let mut reader = ndms_media::WavReader::open(file)?;
-            if reader.is_empty() {
-                return Err(SessionError::InvalidEdit("staged audio contains no frames"));
-            }
-            reader.validate_samples()?;
-            local_audio_backing = Some(Arc::clone(&backing));
-            candidate.document = std::borrow::Cow::Owned(approved);
-            let mut clip = serde_json::json!({"sample":sample,"lengthFrames":0,"sourceOffsetFrames":0,"gain":1});
-            if let Some(source) = original_source
-                .filter(|path| path.is_absolute() && !path.starts_with(staging_root) && *path != absolute)
-                .and_then(Path::to_str)
-            {
-                clip["source"] = serde_json::json!(source);
-            }
-            if let AudioImportTarget::Session { track, scene, beat } = target {
-                destination = Some(track);
-                return session_slots::insert_imported_audio(candidate, track, scene, beat, clip, name, (reader.len() as u64, reader.sample_rate()));
-            }
-            let track = target.arrangement_index(candidate)?;
-            destination = Some(candidate.ids.0[track].id);
-            clip["startBeat"] = serde_json::json!(beat);
-            clip["active"] = serde_json::json!(true);
-            if let Some(name) = name {
-                clip["name"] = serde_json::json!(name);
-            }
-            if transpose != 0 {
-                clip["pitchSemitones"] = serde_json::json!(transpose);
-            }
-            if let Some(bpm) = warp_bpm {
-                let frames = reader.len() as f64;
-                let beats = (frames / f64::from(reader.sample_rate()) * bpm / 60.0).round().max(1.0);
-                let warp = ClipWarp {
-                    beats,
-                    markers: vec![
-                        WarpMarker { beat: 0.0, source_frame: 0.0 },
-                        WarpMarker { beat: beats, source_frame: frames },
-                    ],
-                };
-                clip["warpMode"] = serde_json::json!(ClipWarpMode::Complex as u8);
-                clip_edit::set_warp(&mut clip, Some(&warp), Some(reader.len() as u64))?;
-            }
-            candidate.insert_clip(track, ClipKind::Audio, clip)
-        }, false)?;
-        preview.local_audio_backing = local_audio_backing;
-        Ok((
-            preview,
-            destination.expect("successful import has a destination"),
-        ))
     }
 }
 
@@ -1651,6 +1802,7 @@ impl Snapshot {
         };
         Ok(EditPreview {
             stamp: expected,
+            base: self.clone(),
             snapshot,
             piano_folds: HashMap::new(),
             record_history: true,
@@ -1658,7 +1810,6 @@ impl Snapshot {
             device_transfer,
             automation_resumes,
             prepared_samples,
-            local_audio_backing: None,
         })
     }
 }

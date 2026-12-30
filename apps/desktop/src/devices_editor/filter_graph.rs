@@ -2,6 +2,7 @@
 // Filter graph behavior follows Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
 };
@@ -23,8 +24,6 @@ pub(crate) use spectrum::{SPECTRUM_SAMPLES, spectrum_bands};
 
 const HEIGHT: f32 = 104.0;
 const AXIS: f32 = 19.0;
-const TOP_DB: f64 = 18.0;
-const FLOOR_DB: f64 = -48.0;
 
 /// What the running instrument adds to its filter graph.
 #[derive(Clone, Copy)]
@@ -113,6 +112,11 @@ fn show_inner(
     ui.push_id(("filter-graph", card.id), |ui| {
         let selection = ui.id().with("filter");
         let mut selected = ui.data(|data| data.get_temp::<usize>(selection).unwrap_or_default());
+        if registration.slug == "twin"
+            && let Some(side) = super::twin::turned_to(ui, card)
+        {
+            selected = side;
+        }
         if let Some((index, _)) = target {
             selected = index;
         } else if choices.len() > 1 {
@@ -122,7 +126,7 @@ fn show_inner(
                 }
             });
         } else {
-            ui.label("Filter");
+            ui.label(loc("Filter"));
         }
         if target.is_none() {
             ui.data_mut(|data| data.insert_temp(selection, selected));
@@ -239,10 +243,11 @@ fn draw(
     let painter = ui.painter();
     let clipped = painter.with_clip_rect(plot);
     let x_at = |hz| plot.left() + filter.fraction(hz) as f32 * plot.width();
+    let [top, floor] = filter.decibels;
     let y_at = |db: f64| {
         plot.top()
             + 3.0
-            + ((TOP_DB - db) / (TOP_DB - FLOOR_DB)).clamp(0.0, 1.0) as f32 * (plot.height() - 6.0)
+            + ((top - db) / (top - floor)).clamp(0.0, 1.0) as f32 * (plot.height() - 6.0)
     };
 
     let [amber, grid, ink, line, muted, solo, well] =
@@ -329,13 +334,22 @@ fn draw(
             .request_repaint_after(std::time::Duration::from_millis(33));
     }
     for (label, db, align) in [
-        ("+18", TOP_DB, Align2::LEFT_TOP),
-        ("−48 dB", FLOOR_DB, Align2::LEFT_BOTTOM),
+        (format!("+{top}"), top, Align2::LEFT_TOP),
+        (format!("−{} dB", -floor), floor, Align2::LEFT_BOTTOM),
     ] {
         clipped.text(
             egui::pos2(plot.left() + 4.0, y_at(db)),
             align,
             label,
+            font.clone(),
+            muted,
+        );
+    }
+    if let Some(amount) = filter.sweep {
+        clipped.text(
+            egui::pos2(plot.right() - 4.0, y_at(top)),
+            Align2::RIGHT_TOP,
+            format!("env {:+.0} %", amount * 100.0).replace('-', "−"),
             font.clone(),
             muted,
         );

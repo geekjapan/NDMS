@@ -7,6 +7,7 @@ mod graphs;
 #[cfg(test)]
 mod tests;
 
+use crate::settings::loc;
 use eframe::egui::{self, Color32, ComboBox, Ui};
 use ndms_engine::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 use ndms_midi_effects::{MidiEffectKind, SCALE_MASKS, parameter_values};
@@ -40,6 +41,60 @@ fn pitch(pitch: i32) -> String {
         return "—".into();
     }
     format!("{}{}", note(pitch), pitch / 12 - 1)
+}
+
+fn parse_pitch(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if let Ok(midi) = text.parse::<i32>() {
+        return (0..128).contains(&midi).then_some(f64::from(midi));
+    }
+    let mut chars = text.chars();
+    let base = match chars.next()?.to_ascii_uppercase() {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let rest = chars.as_str();
+    let (accidental, octave_str) =
+        if let Some(rest) = rest.strip_prefix('#').or_else(|| rest.strip_prefix('♯')) {
+            (1, rest)
+        } else if let Some(rest) = rest
+            .strip_prefix('b')
+            .or_else(|| rest.strip_prefix('B'))
+            .or_else(|| rest.strip_prefix('♭'))
+        {
+            (-1, rest)
+        } else {
+            (0, rest)
+        };
+    let octave_str = octave_str.replace('−', "-");
+    let octave: i32 = octave_str.parse().ok()?;
+    let midi = (octave + 1) * 12 + base + accidental;
+    (0..128).contains(&midi).then_some(f64::from(midi))
+}
+
+fn velocity_drive_norm(drive: f64) -> f64 {
+    ((drive.max(0.25).ln() / 4.0_f64.ln()) + 1.0).clamp(0.0, 2.0) * 0.5
+}
+
+fn velocity_drive_from_norm(norm: f64) -> f64 {
+    (4.0_f64.powf(norm.clamp(0.0, 1.0) * 2.0 - 1.0) * 100.0).round() / 100.0
+}
+
+fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
 }
 
 fn view_index(kind: MidiEffectKind) -> usize {
@@ -84,7 +139,12 @@ pub(super) fn show(
     {
         return;
     }
-    let live = live.filter(|_| kind == MidiEffectKind::Chord || card.value["bypassed"] != true);
+    let live = live.filter(|_| {
+        matches!(
+            kind,
+            MidiEffectKind::Chord | MidiEffectKind::Velocity | MidiEffectKind::Random
+        ) || card.value["bypassed"] != true
+    });
     let mut scope = [0.0; MIDI_SCOPE_CAPACITY];
     let count = live.map_or(0, |observer| observer.scope(&mut scope));
     let mut panel = Panel {
@@ -221,14 +281,31 @@ impl Panel<'_> {
         scale: f32,
         suffix: &str,
         decimals: usize,
-    ) {
+    ) -> bool {
         let parameter = self.kind.param(index).expect("MIDI card parameter");
-        let (low, original) = if self.kind == MidiEffectKind::Velocity && matches!(index, 2 | 5) {
-            (1.0, (self.p(index) * scale).max(1.0))
+        let low = if self.kind == MidiEffectKind::Velocity && matches!(index, 1 | 2 | 5) {
+            1.0
         } else {
-            (parameter.min * scale, self.p(index) * scale)
+            parameter.min * scale
         };
         let high = parameter.max * scale;
+        self.number_in_range(ui, index, label, scale, suffix, decimals, low, high)
+            .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn number_in_range(
+        &mut self,
+        ui: &mut Ui,
+        index: usize,
+        label: &str,
+        scale: f32,
+        suffix: &str,
+        decimals: usize,
+        low: f32,
+        high: f32,
+    ) -> (bool, Option<(f64, bool)>) {
+        let original = (self.p(index) * scale).clamp(low, high);
         ui.push_id(index, |ui| {
             ui.horizontal(|ui| {
                 let (changed, response, touch) = crate::mixer::number_response_with_touch(
@@ -246,15 +323,11 @@ impl Panel<'_> {
                 self.automation(ui, &response, index);
                 let normalize = |value: f64| {
                     let value = if decimals == 0 { value.round() } else { value };
-                    value as f32 / scale
+                    (value as f32).clamp(low, high) / scale
                 };
-                super::parameters::record_touch(
-                    ui,
-                    self.card,
-                    self.chain,
-                    index,
-                    touch.map(|(value, released)| (f64::from(normalize(value)), released)),
-                );
+                let normalized_touch =
+                    touch.map(|(value, released)| (f64::from(normalize(value)), released));
+                super::parameters::record_touch(ui, self.card, self.chain, index, normalized_touch);
                 let caption = if suffix.is_empty() {
                     label.to_owned()
                 } else {
@@ -262,10 +335,65 @@ impl Panel<'_> {
                 };
                 let label = ui.add(egui::Label::new(caption).truncate());
                 super::parameters::cv_control(ui, &label, index);
-                if let Some(value) = changed {
+                let edited = if let Some(value) = changed {
                     self.set(index, normalize(value));
-                }
+                    true
+                } else {
+                    false
+                };
+                (edited, normalized_touch)
             })
+            .inner
+        })
+        .inner
+    }
+
+    fn scale_range(&mut self, ui: &mut Ui, index: usize, label: &str, min: i32, max: i32) {
+        let current = self.i(index).clamp(0, 127);
+        let stamp = self.chain.session.stamp();
+        ui.push_id(index, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let down = ui
+                    .add(egui::Button::new("−").small())
+                    .on_hover_text(loc("Down one octave"));
+                if down.clicked() {
+                    self.set(index, (current - 12).clamp(min, max) as f32);
+                }
+                let (changed, response, touch) = super::parameters::held_slider(
+                    ui,
+                    stamp,
+                    f64::from(current.clamp(min, max)),
+                    |ui, value| {
+                        let drag = egui::DragValue::new(value)
+                            .range(f64::from(min)..=f64::from(max))
+                            .speed(0.5)
+                            .custom_formatter(|v, _| pitch(v.round() as i32))
+                            .custom_parser(parse_pitch);
+                        ui.add(drag)
+                    },
+                );
+                self.automation(ui, &response, index);
+                let quantize = |value: f64| value.round().clamp(f64::from(min), f64::from(max));
+                super::parameters::record_touch(
+                    ui,
+                    self.card,
+                    self.chain,
+                    index,
+                    touch.map(|(value, released)| (quantize(value), released)),
+                );
+                if let Some(value) = changed {
+                    self.set(index, quantize(value) as f32);
+                }
+                let up = ui
+                    .add(egui::Button::new("+").small())
+                    .on_hover_text(loc("Up one octave"));
+                if up.clicked() {
+                    self.set(index, (current + 12).clamp(min, max) as f32);
+                }
+                let caption = ui.add(egui::Label::new(label).truncate());
+                super::parameters::cv_control(ui, &caption, index);
+            });
         });
     }
 
@@ -308,8 +436,11 @@ impl Panel<'_> {
         } else {
             (-1, -1)
         };
-        let (input_flash, output_flash) = graphs::scale_flash(ui, self.scope);
+        let bypassed = self.card.value["bypassed"] == true;
+        let (input_glow, output_glow) = graphs::scale_flash(ui, self.scope, bypassed);
         ui.label("Note map");
+        let selection = ui.visuals().selection;
+        let inactive_fill = ui.visuals().widgets.inactive.bg_fill;
         ui.horizontal_wrapped(|ui| {
             for pc in 0..12 {
                 let degree = (pc - root).rem_euclid(12);
@@ -320,12 +451,31 @@ impl Panel<'_> {
                 } else {
                     format!("{}→{}", note(pc), note(dst))
                 };
+                let a = input_glow[pc as usize];
+                let o = output_glow[pc as usize];
+                let fill_amount = a.max(o * 0.55);
+                let ring = a.max(o * 0.5);
                 let mut button = egui::Button::new(caption).selected(active);
-                if input_flash & (1 << pc) != 0 {
-                    button = button.fill(ui.visuals().selection.bg_fill);
+                if fill_amount > 0.01 {
+                    let base = if active {
+                        selection.bg_fill.gamma_multiply(0.7)
+                    } else {
+                        inactive_fill
+                    };
+                    let target = if active {
+                        blend_color(selection.bg_fill, selection.stroke.color, 0.31)
+                    } else {
+                        selection.bg_fill
+                    };
+                    button = button.fill(blend_color(base, target, fill_amount));
                 }
-                if output_flash & (1 << pc) != 0 || degree == 0 {
-                    button = button.stroke(ui.visuals().selection.stroke);
+                if degree == 0 {
+                    button = button.stroke(selection.stroke);
+                } else if ring > 0.01 {
+                    button = button.stroke(egui::Stroke::new(
+                        selection.stroke.width,
+                        selection.stroke.color.gamma_multiply(ring),
+                    ));
                 }
                 let response = ui.add(button);
                 response.widget_info(|| {
@@ -352,8 +502,10 @@ impl Panel<'_> {
         });
         ui.label(format!("In {}  →  Out {}", pitch(input), pitch(output)));
         if !self.mini {
-            self.number(ui, 17, "Range low", 1.0, "", 0);
-            self.number(ui, 18, "Range high", 1.0, "", 0);
+            let lo = self.i(17).clamp(0, 127);
+            let hi = self.i(18).clamp(0, 127);
+            self.scale_range(ui, 17, "Range low", 0, hi);
+            self.scale_range(ui, 18, "Range high", lo.min(hi), 127);
             self.toggle(ui, 16, "Follow key");
             let was_learning = self.on(19);
             self.toggle(ui, 19, "Learn notes");
@@ -374,16 +526,25 @@ impl Panel<'_> {
     fn length(&mut self, ui: &mut Ui, bpm: f32) {
         self.choice(ui, 2, "Mode", &["Sync", "Milliseconds", "Gate %"]);
         match self.i(2) {
-            1 => self.number(ui, 3, "Length", 1.0, " ms", 0),
-            2 => self.number(ui, 4, "Length", 1.0, "%", 0),
+            1 => {
+                self.number(ui, 3, "Length", 1.0, " ms", 0);
+            }
+            2 => {
+                self.number(ui, 4, "Length", 1.0, "%", 0);
+            }
             _ => {
-                self.choice(
-                    ui,
-                    11,
-                    "Division",
-                    &["1/32", "1/16", "1/8", "1/4", "1/2", "1/1", "1/8.", "1/4T"],
-                );
+                const DIVISIONS: &[&str] =
+                    &["1/32", "1/16", "1/8", "1/4", "1/2", "1/1", "1/8.", "1/4T"];
+                const DIV_BEATS: [f32; 8] = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 0.75, 2.0 / 3.0];
+                self.choice(ui, 11, "Division", DIVISIONS);
                 self.number(ui, 1, "Gate", 100.0, "%", 0);
+                let div = self.i(11).clamp(0, 7) as usize;
+                let sync_ms = DIV_BEATS[div] * self.p(1).clamp(0.05, 2.0) * 60_000.0 / bpm;
+                ui.small(format!(
+                    "{} · {}",
+                    DIVISIONS[div],
+                    graphs::format_ms(sync_ms)
+                ));
             }
         }
         graphs::length(ui, self, bpm);
@@ -400,20 +561,114 @@ impl Panel<'_> {
         if self.i(4) == 2 {
             self.number(ui, 1, "Fixed", 127.0, "", 0);
         } else {
-            self.number(ui, 0, "Drive", 1.0, "×", 2);
+            let stamp = self.chain.session.stamp();
+            let drive = f64::from(self.p(0).clamp(0.25, 4.0));
+            let (changed, slider, touch) = super::parameters::held_slider(
+                ui,
+                stamp,
+                velocity_drive_norm(drive),
+                |ui, norm| {
+                    let slider = egui::Slider::new(norm, 0.0..=1.0)
+                        .text(loc("Drive"))
+                        .custom_formatter(|n, _| format!("{:.2}×", velocity_drive_from_norm(n)))
+                        .custom_parser(|text| {
+                            text.trim()
+                                .trim_end_matches('×')
+                                .trim()
+                                .parse::<f64>()
+                                .ok()
+                                .map(velocity_drive_norm)
+                        });
+                    let response = ui.add(slider);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::slider(response.enabled(), *norm, loc("Drive"))
+                    });
+                    response
+                },
+            );
+            super::parameters::cv_control(ui, &slider, 0);
+            self.automation(ui, &slider, 0);
+            super::parameters::record_touch(
+                ui,
+                self.card,
+                self.chain,
+                0,
+                touch.map(|(n, released)| (velocity_drive_from_norm(n), released)),
+            );
+            if let Some(norm) = changed {
+                self.set(0, velocity_drive_from_norm(norm) as f32);
+            }
         }
         graphs::velocity(ui, self);
-        self.number(ui, 2, "Out low", 127.0, "", 0);
-        self.number(ui, 5, "Out high", 127.0, "", 0);
+        let lo = (self.p(2) * 127.0).round().clamp(1.0, 127.0);
+        let hi = (self.p(5) * 127.0).round().clamp(1.0, 127.0);
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        self.number_in_range(ui, 2, "Out low", 127.0, "", 0, 1.0, (hi - 1.0).max(1.0));
+        self.number_in_range(
+            ui,
+            5,
+            "Out high",
+            127.0,
+            "",
+            0,
+            (lo + 1.0).min(127.0),
+            127.0,
+        );
         self.toggle(ui, 7, "Random velocity");
-        if self.on(7) {
-            self.number(ui, 3, "Random amount", 64.0, "", 0);
-            self.choice(ui, 6, "Direction", &["Both", "Up", "Down"]);
-        }
+        let random_on = self.on(7);
+        ui.scope(|ui| {
+            if !random_on {
+                ui.visuals_mut().override_text_color = Some(ui.visuals().weak_text_color());
+            }
+            let (edited, touch) =
+                self.number_in_range(ui, 3, "Random amount", 64.0, "", 0, 0.0, 64.0);
+            if self.mini && !random_on {
+                if let Some((_, released)) = touch {
+                    super::parameters::record_touch(
+                        ui,
+                        self.card,
+                        self.chain,
+                        7,
+                        Some((1.0, released)),
+                    );
+                }
+                if edited {
+                    self.set(7, 1.0);
+                }
+            }
+            if !self.mini {
+                self.choice(ui, 6, "Direction", &["Both", "Up", "Down"]);
+            }
+        });
     }
 
     fn random(&mut self, ui: &mut Ui, bpm: f32) {
-        graphs::random(ui, self, bpm);
+        const DISTRIBUTIONS: &[&str] = &["Gauss", "Even", "Walk"];
+        if self.mini {
+            // One chip: a click takes the next one, Shift the one before.
+            let current = self.i(6).clamp(0, 2) as usize;
+            let label = format!("{} ⏷", DISTRIBUTIONS[current]);
+            let chip = ui.add(egui::Button::new(label).small()).on_hover_text(
+                "Distribution: Gauss, Even or Walk. Click for the next, Shift-click for the previous",
+            );
+            chip.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    format!("Distribution {}", DISTRIBUTIONS[current]),
+                )
+            });
+            self.automation(ui, &chip, 6);
+            if chip.clicked() {
+                let step = if ui.input(|input| input.modifiers.shift) {
+                    2
+                } else {
+                    1
+                };
+                self.set(6, ((current + step) % 3) as f32);
+            }
+        }
+        let lock_bar = graphs::random(ui, self, bpm);
         self.number(ui, 0, "Roll", 100.0, "%", 0);
         self.number(ui, 1, "Dice note range ±", 1.0, " st", 0);
         self.number(ui, 2, "Velocity ±", 64.0, "", 0);
@@ -421,24 +676,18 @@ impl Panel<'_> {
         if !self.mini {
             self.number(ui, 4, "Drop", 100.0, "%", 0);
             self.number(ui, 5, "Octave ±", 2.0, "", 0);
-            self.choice(ui, 6, "Distribution", &["Gauss", "Even", "Walk"]);
+            self.choice(ui, 6, "Distribution", DISTRIBUTIONS);
+            graphs::dice(ui, self);
             self.choice(ui, 7, "Rate", &["Per note", "Per bar"]);
             self.toggle(ui, 8, "Stay in C major");
             self.number(ui, 10, "Seed", 1.0, "", 0);
-            if ui.button("Reroll").clicked() {
+            if ui.button(loc("Reroll")).clicked() {
                 self.set(10, (self.i(10) % 999 + 1) as f32);
             }
             let locked = self.on(9);
             self.toggle(ui, 9, "Lock roll");
             if !locked && self.on(9) {
-                self.set(
-                    12,
-                    self.scope
-                        .first()
-                        .copied()
-                        .unwrap_or_default()
-                        .clamp(0.0, 9999.0),
-                );
+                self.set(12, (lock_bar as f32).clamp(0.0, 9999.0));
             }
         }
     }
@@ -453,55 +702,94 @@ impl Panel<'_> {
         const INTERVALS: &[&str] = &[
             "P1", "m2", "M2", "m3", "M3", "P4", "TT", "P5", "m6", "M6", "m7", "M7", "P8",
         ];
+        let pin_id = ui.id().with("chord-custom-pinned");
+        let mut custom_pinned = ui
+            .data(|data| data.get_temp::<bool>(pin_id))
+            .unwrap_or(false);
         let mut enabled: Vec<_> = (0..6)
             .filter(|slot| self.on(16 + slot))
             .map(|slot| self.i(slot))
             .collect();
         enabled.sort_unstable();
-        let active = TYPES.iter().position(|(_, shifts)| *shifts == enabled);
+        let matched = TYPES.iter().position(|(_, shifts)| *shifts == enabled);
+        let active = (!custom_pinned).then_some(matched).flatten();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Type {}", active.map_or("Custom", |i| TYPES[i].0)));
+            ui.label(format!(
+                "Type {}",
+                active.map_or(loc("Custom"), |i| TYPES[i].0)
+            ));
             for (i, (label, shifts)) in TYPES.iter().enumerate() {
                 if ui.selectable_label(active == Some(i), *label).clicked() {
                     for slot in 0..6 {
                         self.set(16 + slot, f32::from(slot < shifts.len()));
                         self.set(slot, shifts.get(slot).copied().unwrap_or(0) as f32);
+                        self.set(10 + slot, 0.0);
                     }
+                    custom_pinned = false;
                 }
+            }
+            if ui
+                .selectable_label(active.is_none(), loc("Custom"))
+                .clicked()
+            {
+                custom_pinned = true;
             }
         });
         graphs::chord(ui, self, bpm);
         for slot in 0..6 {
             ui.push_id(slot, |ui| {
+                let was_on = self.on(16 + slot);
                 self.toggle(ui, 16 + slot, &format!("Voice {}", slot + 1));
-                ui.add_enabled_ui(self.on(16 + slot), |ui| {
-                    let shift = self.i(slot);
-                    let interval = INTERVALS
-                        .get(shift.unsigned_abs() as usize)
-                        .copied()
-                        .unwrap_or("");
-                    let label = ui.label(format!("Shift {} ({interval})", slot + 1));
-                    let stamp = self.chain.session.stamp();
-                    let (changed, _, touch) =
-                        super::parameters::held_slider(ui, stamp, shift.into(), |ui, shift| {
-                            let slider = egui::Slider::new(shift, -12.0..=12.0);
-                            ui.add(slider.integer().suffix(" st")).labelled_by(label.id)
-                        });
-                    super::parameters::record_touch(ui, self.card, self.chain, slot, touch);
-                    if let Some(shift) = changed {
-                        self.set(slot, shift as f32);
+                if self.on(16 + slot) != was_on {
+                    custom_pinned = false;
+                }
+                let shift = self.i(slot);
+                let interval = if shift.abs() <= 12 {
+                    let name = INTERVALS[shift.unsigned_abs() as usize];
+                    if shift < 0 {
+                        format!("−{name}")
+                    } else {
+                        name.to_owned()
                     }
-                    self.number(
-                        ui,
-                        10 + slot,
-                        &format!("Velocity offset {}", slot + 1),
-                        1.0,
-                        "",
-                        0,
-                    );
+                } else if shift > 0 {
+                    format!("+{shift}")
+                } else {
+                    format!("−{}", shift.unsigned_abs())
+                };
+                let label = ui.label(if self.on(16 + slot) {
+                    format!("Shift {} ({interval})", slot + 1)
+                } else {
+                    format!("Shift {} (off)", slot + 1)
                 });
+                let stamp = self.chain.session.stamp();
+                let (changed, slider, touch) =
+                    super::parameters::held_slider(ui, stamp, shift.into(), |ui, shift| {
+                        let slider = egui::Slider::new(shift, -12.0..=12.0);
+                        ui.add(slider.integer().suffix(" st")).labelled_by(label.id)
+                    });
+                self.automation(ui, &slider, slot);
+                // Moving a voice that is off turns it on, while the slider is still held too.
+                let switch = touch.map(|(_, released)| (1.0, released));
+                super::parameters::record_touch(ui, self.card, self.chain, slot, touch);
+                super::parameters::record_touch(ui, self.card, self.chain, 16 + slot, switch);
+                if let Some(shift) = changed {
+                    self.set(slot, shift as f32);
+                    self.set(16 + slot, 1.0);
+                    custom_pinned = false;
+                }
+                if self.number(
+                    ui,
+                    10 + slot,
+                    &format!("Velocity offset {}", slot + 1),
+                    1.0,
+                    "",
+                    0,
+                ) {
+                    custom_pinned = true;
+                }
             });
         }
+        ui.data_mut(|data| data.insert_temp(pin_id, custom_pinned));
         self.number(ui, 6, "Strum", 1.0, " ms", 0);
         self.number(ui, 8, "Spread", 1.0, "%", 0);
         self.toggle(ui, 7, "Keep root");

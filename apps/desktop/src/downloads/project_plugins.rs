@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{Downloads, Error, Kind, Outcome, Source, Store, View, load_catalog};
+use super::{Downloads, Error, Kind, Outcome, Source, Store, View};
+use crate::settings::loc;
 use crate::{Desktop, devices_editor::DeviceEditor};
 use eframe::egui::{self, Context, Ui};
 use ndms_plugins::{ApprovedBinary, BinaryFormat, PluginId, StagedBinary};
@@ -47,20 +48,20 @@ impl Desktop {
             }
         }
         if panel.offer && !self.show_welcome && !self.settings.is_open() {
-            egui::Window::new("Missing VST3 plug-ins")
+            egui::Window::new(loc("Missing VST3 plug-ins"))
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(
+                    ui.label(loc(
                         "This project uses VST3 plug-ins that need review. Saved states are kept.",
-                    );
+                    ));
                     ui.horizontal(|ui| {
-                        if ui.button("Review in Downloads").clicked() {
+                        if ui.button(loc("Review in Downloads")).clicked() {
                             panel.offer = false;
                             self.downloads_visible = true;
                             self.downloads.view = View::ProjectPlugins;
                         }
-                        if ui.button("Not now").clicked() {
+                        if ui.button(loc("Not now")).clicked() {
                             panel.offer = false;
                         }
                     });
@@ -76,7 +77,7 @@ impl Desktop {
             && self.downloads_visible
             && let Err(message) = self.finish_plugin_review(ctx, ready)
         {
-            self.downloads.notice = Some(Err(message.into()));
+            self.downloads.notice = Some(Err(Error::Invalid(message)));
         }
         models
     }
@@ -172,7 +173,9 @@ impl Downloads {
         let approved = editor.browser_plugin_catalog(stamp.generation);
         let mut seen = BTreeSet::new();
         let mut missing = BTreeSet::new();
-        ui.label("Review each bundle before scanning. Allow processing separately on the device.");
+        ui.label(loc(
+            "Review each bundle before scanning. Allow processing separately on the device.",
+        ));
         egui::ScrollArea::vertical()
             .max_height(380.0)
             .show(ui, |ui| {
@@ -229,7 +232,7 @@ impl Downloads {
                     });
                 }
                 if seen.is_empty() {
-                    ui.label("This project has no VST3 plug-ins.");
+                    ui.label(loc("This project has no VST3 plug-ins."));
                 }
                 if missing.is_empty() {
                     return;
@@ -287,7 +290,7 @@ impl Downloads {
                     .on_hover_text(source.description())
                     .clicked()
                 {
-                    self.start(ctx, move |cancel, _| load_catalog(source, cancel));
+                    self.load_public(ctx, store.clone(), Kind::Plugin, false);
                     return;
                 }
                 let Some(catalog) = &self.catalog else { return };
@@ -313,7 +316,7 @@ impl Downloads {
                     }
                 }
                 if keys.is_empty() {
-                    ui.weak("No new matching packages in this catalog.");
+                    ui.weak(loc("No new matching packages in this catalog."));
                 } else if ui
                     .button(format!("Review matching installations ({})", keys.len()))
                     .clicked()

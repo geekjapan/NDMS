@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{
     cell::RefCell,
     fs::{self, OpenOptions},
@@ -347,6 +348,20 @@ impl Startup {
         }
     }
 
+    /// The settings in use, for the log (GraphicsStartup.cs:123-129).
+    fn choice(&self) -> String {
+        let used = self.effective();
+        match self.mode {
+            Mode::Safe => "CPU drawing (safe graphics mode)".into(),
+            Mode::Interrupted => "Automatic: the previous start never drew a frame".into(),
+            _ if used == Options::default() => "Automatic".into(),
+            _ => format!(
+                "rendering {:?}, card {:?}, presentation {:?}",
+                used.rendering, used.card, used.presentation
+            ),
+        }
+    }
+
     fn uses_cpu(&self) -> bool {
         self.effective().rendering == Rendering::Software
     }
@@ -447,6 +462,7 @@ impl Startup {
                 && is_graphics_error(error)
             {
                 eprintln!("Could not initialize default graphics: {error}");
+                crate::daily_log::error("Could not initialize default graphics");
                 self.mode = Mode::SoftwareFallback;
                 return attempt(self, &mut app_started);
             }
@@ -465,6 +481,7 @@ impl Startup {
         }
 
         eprintln!("Could not initialize the saved graphics settings: {error}");
+        crate::daily_log::error("Could not initialize the saved graphics settings");
         if let Some(file) = self.failure_file() {
             match write_json(&file, self.saved) {
                 Ok(()) => pending.complete(),
@@ -735,6 +752,7 @@ impl Graphics {
                 driver.renderer, driver.vendor, driver.version
             );
         }
+        crate::daily_log::info(format_args!("Graphics · {}", startup.choice()));
         let saved = startup.saved;
         self.startup = startup;
         saved
@@ -853,10 +871,10 @@ impl Graphics {
                 }
             }
             if cfg!(windows) {
-                ui.radio_value(&mut options.rendering, Rendering::Wgl, "OpenGL (WGL)");
+                ui.radio_value(&mut options.rendering, Rendering::Wgl, loc("OpenGL (WGL)"));
             }
             if cfg!(target_os = "macos") {
-                ui.radio_value(&mut options.rendering, Rendering::OpenGl, "OpenGL");
+                ui.radio_value(&mut options.rendering, Rendering::OpenGl, loc("OpenGL"));
                 ui.radio_value(
                     &mut options.rendering,
                     Rendering::HardwareAccelerated,

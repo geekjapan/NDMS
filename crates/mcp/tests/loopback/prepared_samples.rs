@@ -47,6 +47,71 @@ fn assign(
         .1
 }
 
+/// SampleTools.cs:53-62, 88-93, 168-187 and ProjectService.cs:955-957.
+#[test]
+fn f2245_the_owner_shares_a_sample_of_an_opened_song() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("song.nota");
+    std::fs::create_dir_all(folder.join("samples")).unwrap();
+    let wave = folder.join("samples/sample-1.wav");
+    signal().audio().write_wav(&wave).unwrap();
+    let sampler =
+        json!({"sample":"samples/sample-1.wav","name":"Private keys F#3 v1.5","rootNote":45});
+    let manifest = json!({"formatVersion":39,"tracks":[
+        {"type":1,"name":"Keys","instrument":{"kind":1,"sampler":sampler}},
+        {"type":1,"name":"Grain","instrument":{"kind":10,"sampler":sampler}},
+        {"type":1,"name":"Lost","instrument":{"kind":1,"sampler":{"sample":"samples/lost.wav"}}},
+    ]});
+    std::fs::write(folder.join("project.json"), manifest.to_string()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(&folder).unwrap());
+    let [keys, grain, lost] = [0, 1, 2].map(|index| session.track_id(index).unwrap());
+    let device = json!({"track":keys,"chain":"instrument"});
+    let info = |client: Client| client.tool("get_sampler_info", json!({"trackId":keys}), None);
+    let denied = |client: Client| assert_eq!(info(client)["result"]["isError"], true);
+    let mut server = McpServer::start(0).unwrap();
+    assert_eq!(server.prepared_sample_sharing(&session, keys), None);
+    server
+        .set_sample_load_publication(session.stamp(), true, &[])
+        .unwrap();
+    assert_eq!(
+        server.prepared_sample_sharing(&session, keys),
+        Some((SampleInstrumentKind::Sampler, false))
+    );
+    owner(&mut server, &mut session, denied);
+    server.share_prepared_sample(&session, keys, true).unwrap();
+    server.share_prepared_sample(&session, grain, true).unwrap();
+    assert!(server.share_prepared_sample(&session, lost, true).is_err());
+    // The clients keep the audio that the owner shared.
+    std::fs::remove_file(&wave).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let sampler = result(&info(client));
+        let grain = result(&client.tool("get_grain_info", json!({"trackId":grain}), None));
+        for info in [&sampler, &grain] {
+            assert_eq!(info["hasSample"], true);
+            assert_eq!(info["frames"], 16_000);
+            assert_eq!(info["sampleRate"], 8_000);
+            assert_eq!(info["channels"], 2);
+            assert_eq!(info["rootNote"], 45);
+            assert_eq!(info["name"], "");
+        }
+        let edited = result(&client.tool(
+            "set_device_params",
+            json!({"device":device,"values":{"trimSilence":true,"loopStartSec":0.75,"detectRoot":true}}),
+            None,
+        ));
+        let view = &edited["readouts"];
+        assert_eq!(view["durationSec"], 2.);
+        assert_eq!(view["detectedRoot"], "F#3");
+        assert_eq!(view["values"]["startSec"], 0.5);
+        assert_eq!(view["values"]["endSec"], 1.5);
+        assert_eq!(view["values"]["loopStartSec"], 0.75);
+        assert_eq!(view["values"]["rootMidi"], 54);
+        assert!(!format!("{sampler}{grain}{edited}").contains("rivate"));
+    });
+    server.share_prepared_sample(&session, keys, false).unwrap();
+    owner(&mut server, &mut session, denied);
+}
+
 #[test]
 fn prepared_sample_sharing_is_scoped_to_the_owner_selected_track_and_audio() {
     let mut session = ProjectSession::new(ProjectDocument::new());
@@ -224,11 +289,11 @@ pub(super) fn review_sample(
 ) -> Value {
     let before = session.stamp();
     let client = Client(server.local_addr());
+    server.poll(session);
     thread::scope(|scope| {
         let call = scope.spawn(move || client.tool(tool, args, None));
-        let deadline = Instant::now() + TIMEOUT;
         let mut reviews = 0;
-        while !call.is_finished() && Instant::now() < deadline {
+        while !call.is_finished() {
             server.poll_with_host_requests(
                 session,
                 TransportView::default(),

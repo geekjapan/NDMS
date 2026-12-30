@@ -139,6 +139,22 @@ fn consort_repatches_held_audio_and_restores_the_normal_input() {
     });
 }
 
+// Nota loads a cable with a jack number past its panel and leaves it out
+// (`ConsortDsp.cpp:69-70`).
+#[test]
+fn consort_opens_a_patch_whose_cable_names_no_jack() {
+    let mut plain = prepared(15, &[]);
+    let mut reference = [[0.; 2]; 512];
+    plain.process(&mut reference, &[note(0, 62, 99)]);
+    assert!(reference.iter().flatten().any(|s| s.abs() > 0.001));
+    for jacks in [[(109, 1.), (110, 15. / 63.)], [(109, 14. / 63.), (110, 1.)]] {
+        let mut patched = prepared(15, &jacks);
+        let mut block = [[0.; 2]; 512];
+        patched.process(&mut block, &[note(0, 62, 99)]);
+        assert_eq!(block, reference);
+    }
+}
+
 #[test]
 fn consort_keeps_shared_jacks_until_the_last_unplug_and_moves_a_cable_to_delay() {
     let mut live = prepared(

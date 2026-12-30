@@ -7,10 +7,10 @@ use std::f64::consts::TAU;
 use ndms_effects::DeviceAction;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
-use ndms_transport::MeterMap;
+use ndms_transport::{MeterMap, MeterMarker};
 use serde_json::Value;
 
-use crate::dsp::{Key, Stage, Sustain, pitch_ratio, rate, sin_phase_fast, steps};
+use crate::dsp::{Stage, pitch_ratio, rate, sin_phase_fast, steps};
 use crate::units::pendulum::{
     ATTACK, DECAY, DETUNE_CENTS, FREE_SECONDS, NOTE_SECONDS, RELEASE, TONE_HZ, VOICES,
 };
@@ -21,7 +21,7 @@ mod observation;
 use observation::{BarSteps, Clock, Generated, HISTORY};
 pub use observation::{
     PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumBar, PendulumSnapshot,
-    PendulumWall,
+    PendulumSwing, PendulumWall,
 };
 
 const BALLS: usize = 6;
@@ -224,6 +224,7 @@ struct Controls {
 pub(crate) struct Pendulum {
     rate: f64,
     meter: MeterMap,
+    scene_meter: Option<MeterMarker>,
     clock: Clock,
     /// The clock of the last block that was not asleep.
     shown: Clock,
@@ -239,7 +240,6 @@ pub(crate) struct Pendulum {
     held: [u8; HELD],
     held_count: usize,
     physical_count: usize,
-    sustain: Sustain,
     rng: u32,
 }
 
@@ -258,6 +258,7 @@ impl Pendulum {
             rate: sample_rate,
             // The meter only labels the readout. The transport reports a broken one.
             meter: MeterMap::from_manifest(doc.manifest()).unwrap_or_default(),
+            scene_meter: None,
             clock: Clock::default(),
             shown: Clock::default(),
             steps: BarSteps::default(),
@@ -272,7 +273,6 @@ impl Pendulum {
             held: [0; HELD],
             held_count: 0,
             physical_count: 0,
-            sustain: Sustain::default(),
             rng: SEED,
         };
         for (index, value) in params.into_iter().enumerate() {
@@ -409,7 +409,6 @@ impl Pendulum {
         self.held_count = 0;
         self.physical_count = 0;
         self.voices.fill(Voice::default());
-        self.sustain = Sustain::default();
         for ball in &mut self.balls {
             ball.last_degree = None;
             ball.pitch = None;
@@ -465,35 +464,15 @@ impl VoiceEngine for Pendulum {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        let channel = event.channel.min(15);
-        let key = |id, pitch| Key { id, pitch, channel };
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: 0.0,
-            }
-            | MidiEventKind::NoteOff { note_id, pitch, .. } => {
-                let key = key(note_id, pitch);
-                if self.controls.latch || !self.sustain.defer(key) {
-                    self.note_off(pitch);
-                }
-            }
-            MidiEventKind::NoteOn { pitch, .. } => {
-                if self.sustain.take_for_pitch(pitch).is_some() {
-                    self.note_off(pitch);
-                }
-                self.note_on(pitch);
-            }
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
                 ..
-            } => {
-                self.sustain.pedal(channel, value);
-                while let Some(released) = self.sustain.release_next() {
-                    self.note_off(released.pitch);
-                }
+            }
+            | MidiEventKind::NoteOff { pitch, .. } => self.note_off(pitch),
+            MidiEventKind::NoteOn { pitch, .. } => {
+                self.note_on(pitch);
             }
             MidiEventKind::Controller {
                 controller: 120 | 123,
@@ -668,8 +647,10 @@ impl VoiceEngine for Pendulum {
         self.set_samples_per_beat(samples_per_beat);
         self.clock.playing = playing;
         if beat.is_finite() {
-            self.clock
-                .set_meter(self.meter.at_beat(beat + 1e-10).marker);
+            // A scene sets the base signature and markers lead it (Transport.cpp:73-83).
+            let scene = self.scene_meter.filter(|_| !self.meter.has_markers());
+            let song = || self.meter.at_beat(beat + 1e-10).marker;
+            self.clock.set_meter(scene.unwrap_or_else(song));
         }
         if playing && beat.is_finite() {
             if beat < self.clock.beat - 2.0 / self.clock.spb {
@@ -678,6 +659,10 @@ impl VoiceEngine for Pendulum {
             }
             self.clock.beat = beat;
         }
+    }
+
+    fn set_scene_meter(&mut self, meter: Option<MeterMarker>) {
+        self.scene_meter = meter;
     }
 
     fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
@@ -689,7 +674,7 @@ impl VoiceEngine for Pendulum {
 
 fn initial_balls() -> [Ball; BALLS] {
     std::array::from_fn(|i| Ball {
-        phase: i as f64 / BALLS as f64,
+        phase: observation::start_phase(i),
         last_degree: None,
         pitch: None,
         frames_since_note: usize::MAX,

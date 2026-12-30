@@ -198,9 +198,18 @@ pub(crate) struct Availability {
     pub(crate) edit_block: Option<&'static str>,
     pub(crate) capture_block: Option<&'static str>,
     changing_playback: bool,
+    pub(crate) recording: bool,
 }
 
 impl Availability {
+    /// Pasting bounced audio renders like a freeze, but it changes no freeze state.
+    pub(crate) fn paste_blocked(self) -> Option<&'static str> {
+        if self.recording {
+            return Some(crate::FINISH_RECORDING);
+        }
+        self.blocked(Edit::Freeze)
+    }
+
     pub(crate) fn blocked(self, edit: Edit) -> Option<&'static str> {
         match edit {
             Edit::Freeze | Edit::LiveFreeze | Edit::Done => self.edit_block.or(self.capture_block),
@@ -287,6 +296,12 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    /// Block until the worker has rendered the tracks or failed.
+    #[cfg(test)]
+    pub(crate) fn wait_for_worker(&mut self) {
+        crate::record::stepped::wait_for_result(&mut self.result);
+    }
+
     fn start(
         ctx: &Context,
         stamp: Stamp,
@@ -535,6 +550,7 @@ impl Desktop {
             || self.modal.is_some()
             || self.pending_project_save.is_some()
             || self.consolidation.is_some()
+            || self.device_editor.has_live_moves()
             || self.exit_approved
         {
             Some("Another operation is in progress.")
@@ -565,6 +581,7 @@ impl Desktop {
             edit_block,
             capture_block,
             changing_playback,
+            recording: self.recording.busy(),
         }
     }
 

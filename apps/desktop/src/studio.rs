@@ -14,16 +14,23 @@ mod cell_edit;
 mod cv;
 pub(crate) use cv::{CvPort, CvPorts};
 mod launcher;
+pub(crate) use launcher::SessionMix;
 mod routing;
 pub(crate) use routing::{Activity, RoutingMeters};
 
 const MAX_SCENES: usize = 65_536;
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct SessionLayout {
+pub(crate) struct SessionLayout<'a> {
+    /// What Paste takes in the slot and scene menus.
+    pub(crate) clipboard: Option<&'a crate::clip_transfer::ClipTransfer>,
     pub(crate) orientation: SessionGridOrientation,
     pub(crate) inspector: bool,
     pub(crate) track_headers: TrackHeadersSide,
+    /// The waveforms drawn in the clips.
+    pub(crate) assets: Option<&'a crate::song::Assets>,
+    /// The levels in the sections below or beside the grid. None leaves them out.
+    pub(crate) mix: Option<SessionMix<'a>>,
 }
 
 pub(crate) struct ModularCards<'a> {
@@ -41,18 +48,12 @@ pub(crate) struct StudioState {
     session_fold_id: Option<(u64, egui::Id)>,
     routing: routing::RoutingEditor,
     held: Option<launcher::HeldSlot>,
-    clipboard: Option<SlotClipboard>,
     authoring: authoring::Editor,
     clip_detail: authoring::Editor,
     detail_preview: Option<ClipDetailPreview>,
     selection: Option<Selection>,
-}
-
-#[derive(Clone, Copy)]
-struct SlotClipboard {
-    source: authoring::SlotAddress,
-    clip: ClipId,
-    cut: bool,
+    select_next_scene: bool,
+    sections: launcher::Sections,
 }
 
 #[derive(Clone, Copy)]
@@ -129,6 +130,8 @@ pub(crate) enum StudioPlayback {
         scene: usize,
     },
     StopAll,
+    /// Hand one track back to the Arrangement at once, leaving the other clips playing.
+    ReturnTrack(TrackId),
     ReturnToArrangement,
 }
 
@@ -143,7 +146,10 @@ impl StudioPlayback {
             | Self::ReleaseSlot { scene, .. }
             | Self::CancelScene(scene)
             | Self::CancelSlot { scene, .. } => *scene = map.scene_after(*scene)?,
-            Self::StopSlot(_) | Self::StopAll | Self::ReturnToArrangement => {}
+            Self::StopSlot(_)
+            | Self::StopAll
+            | Self::ReturnTrack(_)
+            | Self::ReturnToArrangement => {}
         }
         Some(self)
     }
@@ -153,6 +159,13 @@ pub(crate) struct StudioRuntime {
     pub(crate) launch: Result<StudioLaunch, String>,
     pub(crate) session_recording: bool,
     pub(crate) connectable: bool,
+}
+
+impl StudioRuntime {
+    /// Launching a clip here opens the audio output first.
+    fn opens_output(&self) -> bool {
+        self.connectable && self.launch.is_err()
+    }
 }
 
 #[derive(Default)]
@@ -178,6 +191,8 @@ pub(crate) struct StudioLaunch {
 pub(crate) struct StudioSlots {
     pub(crate) active: Vec<(TrackId, usize)>,
     pub(crate) pending: Vec<(TrackId, usize)>,
+    /// Beats into the clip each track is playing.
+    pub(crate) positions: Vec<(TrackId, f64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,6 +337,14 @@ impl StudioState {
         }
     }
 
+    /// Moves on to the row below, so Enter plays the scenes in turn (SessionView.cs:460-465).
+    fn scene_launched(&mut self, session: &ProjectSession, scene: usize) {
+        if self.select_next_scene {
+            let last = scene_count(session).saturating_sub(1);
+            self.select_target(session, authoring::Target::Scene((scene + 1).min(last)));
+        }
+    }
+
     pub(crate) fn launch_selection(
         &mut self,
         session: &ProjectSession,
@@ -331,7 +354,10 @@ impl StudioState {
         use crate::Action;
         use crate::record::RecordingAction;
         let action = match self.session_selection(session)? {
-            SessionSelection::Scene(scene) => StudioPlayback::LaunchScene(scene),
+            SessionSelection::Scene(scene) => {
+                self.scene_launched(session, scene);
+                StudioPlayback::LaunchScene(scene)
+            }
             SessionSelection::Slot { track, scene } => {
                 if recording
                     .slot_indicators()
@@ -499,7 +525,7 @@ impl StudioState {
         session: &ProjectSession,
         runtime: &StudioRuntime,
         track_menu: TrackMenu<'_>,
-        layout: SessionLayout,
+        layout: SessionLayout<'_>,
         cue_output: &crate::mixer::CueOutput,
     ) -> StudioInput {
         let language = track_menu.language;
@@ -524,7 +550,12 @@ impl StudioState {
                 grid.show(
                     ui,
                     runtime,
-                    (session, &mut self.held, &mut self.clipboard),
+                    (
+                        session,
+                        &mut self.held,
+                        &mut self.select_next_scene,
+                        &mut self.sections,
+                    ),
                     &mut edit,
                     track_menu,
                     (
@@ -542,6 +573,9 @@ impl StudioState {
             .filter(|target| !matches!(target, authoring::Target::Settings))
         {
             self.select_target(session, target);
+        }
+        if let Some(StudioPlayback::LaunchScene(scene)) = input.playback {
+            self.scene_launched(session, scene);
         }
         if let Some(target) = edit {
             self.authoring.open(session, target);
@@ -585,27 +619,9 @@ impl StudioState {
             ]
             | [Command::ClearSessionSlot { track, scene }]
             | [Command::SetSessionSlotStopButton { track, scene, .. }]
+            | [Command::SetSessionSlotTakeLength { track, scene, .. }]
+            | [.., Command::SetSessionSlotLandingRule { track, scene, .. }]
             | [Command::CreateSessionMidiClip { track, scene, .. }] => {
-                if let Some(Command::CopySessionSlot {
-                    source_track,
-                    source_scene,
-                    move_slot: true,
-                    ..
-                }) = commands.last()
-                    && let Some(clipboard) = &mut self.clipboard
-                    && (clipboard.source.track, clipboard.source.scene)
-                        == (*source_track, *source_scene)
-                    && let Some(clip) = session.session_clip_id(*track, *scene)
-                {
-                    *clipboard = SlotClipboard {
-                        source: authoring::SlotAddress {
-                            track: *track,
-                            scene: *scene,
-                        },
-                        clip,
-                        cut: false,
-                    };
-                }
                 self.select_target(
                     session,
                     authoring::Target::Slot {
@@ -632,7 +648,8 @@ impl StudioState {
                 self.select_target(session, authoring::Target::Scene(scene + 1));
                 return None;
             }
-            [Command::SessionSlotToArrangement { .. }, ..] => {
+            [Command::SessionSlotToArrangement { .. }, ..]
+            | [Command::PasteSessionSlots { .. } | Command::PasteClipsToSession { .. }] => {
                 if let Some(selection) = self.selection.filter(|kept| kept.stamp == previous) {
                     self.select_target(session, selection.target);
                 }
@@ -669,7 +686,11 @@ impl StudioState {
                     scene,
                     settings,
                 },
-            ] if settings.color.is_some() || settings.follow_bypass.is_some() => {
+            ] if settings.color.is_some()
+                || settings.follow_bypass.is_some()
+                || settings.legato.is_some()
+                || settings.velocity_amount.is_some() =>
+            {
                 authoring::Target::Slot {
                     track: *track,
                     scene: *scene,
@@ -702,7 +723,6 @@ impl StudioState {
         self.held.take()?.release(session.stamp())
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "linux"))]
     pub(crate) fn routing_layout_changed(&self) -> bool {
         self.routing.layout_changed()
     }
@@ -740,6 +760,11 @@ impl StudioState {
 
     pub(crate) fn focus_detached_modular(&mut self) {
         self.routing.focus_detached = true;
+    }
+
+    /// The Track diagram in the main window has the track headers beside it.
+    pub(crate) fn shows_track_headers(&self) -> bool {
+        self.routing.shows_track_headers()
     }
 
     pub(crate) fn show_modular(

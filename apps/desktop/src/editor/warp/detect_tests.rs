@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::arrangement::Selection;
 use crate::editor::Editor;
+use crate::settings::Language;
 use crate::song::{Assets, Song, Waveform};
 
 const SAMPLE: &str = "samples/hits.wav";
@@ -254,6 +255,109 @@ fn f0945_detect_tempo_spans_the_whole_clip_evenly_and_keeps_the_warp_mode() {
     assert_eq!(panel.detected(), "100.00 BPM");
 }
 
+/// A clip warped to 125 BPM and cut at beat 3. Its halves share the stretch made before the cut.
+fn split_halves(reversed: bool) -> Panel {
+    let mut panel = Panel::new(json!({
+        "warpEnabled": 1,
+        "warpMode": 1,
+        "warpBeats": 10.0,
+        "reversed": reversed,
+        "warpMarkers": [{"src": 0, "beat": 0}, {"src": BEAT * 8, "beat": 10}],
+    }));
+    let track = panel.session.track_id(0).unwrap();
+    let clip = panel.session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    panel.apply(&[Command::SplitAudioClipAtBeat {
+        clip,
+        beat: 3.0,
+        fade_at_cut: false,
+    }]);
+    assert!(panel.clip()["warpSourceWindow"].is_object());
+    panel
+}
+
+#[test]
+fn f0945_a_split_half_detects_its_whole_source_and_plays_all_of_it() {
+    for reversed in [false, true] {
+        for (button, mode, markers) in [("Detect tempo", 1, 2), ("To transients", 0, 9)] {
+            let mut panel = split_halves(reversed);
+            let before = panel.session.document().manifest().clone();
+            panel.click(button);
+            let edits = panel.settle();
+            panel.apply(&edits);
+            let clip = panel.clip();
+            assert_eq!(clip["warpMarkers"].as_array().unwrap().len(), markers);
+            assert_eq!(clip["warpBeats"], 8.0, "{button}");
+            assert_eq!(clip["warpMode"], mode, "{button}");
+            for window in ["warpPlayStart", "warpPlayEnd"] {
+                assert_eq!(clip[window].as_f64().unwrap_or(0.0), 0.0, "{button}");
+            }
+            assert!(clip["warpSourceWindow"].is_null(), "{button}");
+            assert_eq!(panel.detected(), "100.00 BPM");
+            let after = panel.session.document().manifest().clone();
+            panel.session.undo(panel.session.stamp()).unwrap();
+            assert_eq!(panel.session.document().manifest(), &before);
+            panel.session.redo(panel.session.stamp()).unwrap();
+            assert_eq!(panel.session.document().manifest(), &after);
+        }
+    }
+}
+
+#[test]
+fn f0945_a_split_half_can_drop_its_warp_and_get_the_same_markers_back() {
+    let mut panel = split_halves(false);
+    let half = panel.clip();
+    let (toggle, _) = panel.control("Warp");
+    let mut click = || {
+        let request = ActionRequest {
+            action: Action::Click,
+            target: toggle,
+            data: None,
+        };
+        let (_, edits) = panel.frame(0, vec![Event::AccessKitActionRequest(request)]);
+        panel.apply(&edits);
+        panel.clip()
+    };
+    let bypassed = click();
+    assert_eq!(bypassed["warpEnabled"], 0);
+    let restored = click();
+    assert_eq!(restored["warpEnabled"], 1);
+    for field in ["warpMarkers", "warpBeats", "warpPlayStart", "warpPlayEnd"] {
+        assert_eq!(bypassed[field], half[field], "{field}");
+        assert_eq!(restored[field], half[field], "{field}");
+    }
+}
+
+#[test]
+fn f0945_a_split_half_takes_a_new_recorded_tempo() {
+    let mut panel = split_halves(false);
+    let (target, _) = panel.control("Double recorded tempo");
+    let request = ActionRequest {
+        action: Action::Click,
+        target,
+        data: None,
+    };
+    let (_, edits) = panel.frame(0, vec![Event::AccessKitActionRequest(request)]);
+    panel.apply(&edits);
+    let clip = panel.clip();
+    assert_eq!(clip["warpBeats"], 20.0);
+    assert_eq!(clip["warpPlayStart"].as_f64().unwrap_or(0.0), 0.0);
+    assert_eq!(clip["warpPlayEnd"], 6.0);
+    assert!(clip["warpSourceWindow"].is_null());
+}
+
+#[test]
+fn f0945_detect_tempo_warps_plain_audio_without_changing_its_pitch() {
+    let mut panel = Panel::new(json!({}));
+    panel.click("Detect tempo");
+    let edits = panel.settle();
+    panel.apply(&edits);
+    let clip = panel.clip();
+    assert_eq!(
+        (&clip["warpEnabled"], &clip["warpMode"]),
+        (&json!(1), &json!(3))
+    );
+}
+
 #[test]
 fn f0945_audio_without_a_pulse_is_left_alone() {
     let mut panel = Panel::with_audio(json!({}), vec![[0.2; 2]; RATE * 2]);
@@ -275,6 +379,7 @@ fn f0945_first_warp_follows_the_detected_tempo_and_a_later_one_restores_the_mark
         8.0,
         "100 BPM material at 120 BPM"
     );
+    assert_eq!(panel.clip()["warpMode"], 3, "Complex");
     assert_eq!(
         panel.detected(),
         "—",
@@ -287,6 +392,61 @@ fn f0945_first_warp_follows_the_detected_tempo_and_a_later_one_restores_the_mark
     flat.apply(&edits);
     assert_eq!(flat.clip()["warpEnabled"], 1);
     assert_eq!(flat.clip()["warpBeats"], 4.0, "two seconds at 120 BPM");
+}
+
+// ClipWarpOps.cpp:183-193: a trim without Warp leaves the markers. They come back with the region
+// that they were set for, and Warp follows the tempo of any other region.
+#[test]
+fn f0945_markers_wait_for_their_region_while_warp_is_off() {
+    let mut panel = Panel::new(json!({}));
+    panel.click("To transients");
+    let edits = panel.settle();
+    panel.apply(&edits);
+    let markers = panel.clip()["warpMarkers"].clone();
+    assert!(markers.as_array().unwrap().len() > 2);
+    let id = panel.session.track_id(0).unwrap();
+    let clip = panel.session.clip_id(id, ClipKind::Audio, 0).unwrap();
+    let trim = |length_frames| Command::SetAudioClipTrim {
+        clip,
+        source_offset_frames: 0.,
+        length_frames,
+    };
+    let warp = |panel: &mut Panel| {
+        let (target, _) = panel.control("Warp");
+        let request = ActionRequest {
+            action: Action::Click,
+            target,
+            data: None,
+        };
+        panel
+            .frame(0, vec![Event::AccessKitActionRequest(request)])
+            .1
+    };
+    let off = warp(&mut panel);
+    panel.apply(&off);
+    assert_eq!(panel.clip()["warpEnabled"].as_i64().unwrap_or(0), 0);
+    panel.apply(&[trim(BEAT as u64 * 4)]);
+    assert_eq!(panel.clip()["warpMarkers"], markers);
+
+    // Half of the material: the click detects its tempo before it edits.
+    assert_eq!(warp(&mut panel), []);
+    let on = panel.settle();
+    let waiting = panel.session.stamp();
+    panel.apply(&on);
+    assert_eq!(panel.clip()["warpEnabled"], 1);
+    assert_eq!(panel.clip()["warpBeats"], 4.);
+    assert_ne!(panel.clip()["warpMarkers"], markers);
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert!(panel.session.stamp() != waiting);
+    assert_eq!(panel.clip()["warpMarkers"], markers);
+
+    // All of it again: the markers play at once.
+    panel.apply(&[trim(BEAT as u64 * 8)]);
+    let on = warp(&mut panel);
+    assert!(!on.is_empty());
+    panel.apply(&on);
+    assert_eq!(panel.clip()["warpEnabled"], 1);
+    assert_eq!(panel.clip()["warpMarkers"], markers);
 }
 
 #[test]
@@ -357,4 +517,43 @@ fn f0945_a_rewarped_clip_plays_its_old_warp_until_the_new_one_takes_over_in_plac
     );
     let loud = |block: &[[f32; 2]]| block.iter().any(|frame| frame[0].abs() > 0.05);
     assert!(heard.chunks(BLOCK).all(loud), "no silent block");
+}
+
+#[test]
+fn f0945_the_warp_controls_speak_the_chosen_language() {
+    let mut panel = Panel::new(json!({}));
+    panel.click("Detect tempo");
+    let warped = panel.settle();
+    panel.apply(&warped);
+    let labels = |panel: &mut Panel| {
+        let (nodes, _) = panel.frame(0, vec![]);
+        let mut labels: Vec<_> = nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+            .map(str::to_owned)
+            .collect();
+        labels.sort();
+        labels
+    };
+    let pairs = [
+        ("Warp", "ワープ"),
+        ("Warp mode", "ワープの方式"),
+        ("Tempo", "テンポ"),
+        ("Halve recorded tempo", "元のテンポを半分にする"),
+        ("Double recorded tempo", "元のテンポを倍にする"),
+        ("Detect tempo", "テンポを検出"),
+        ("To transients", "アタックに合わせる"),
+        ("Detected", "検出したテンポ"),
+        ("Warp waveform", "ワープの波形"),
+    ];
+    let english = labels(&mut panel);
+    panel.editor.language = Language::Japanese;
+    let japanese = labels(&mut panel);
+    for (before, after) in pairs {
+        assert!(english.iter().any(|label| label == before), "{before}");
+        assert!(japanese.iter().any(|label| label == after), "{after}");
+        // The clip panel's own section header still says "Warp".
+        let english_left = japanese.iter().any(|label| label == before);
+        assert!(before == "Warp" || !english_left, "{before}");
+    }
 }

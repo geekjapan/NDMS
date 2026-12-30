@@ -602,12 +602,11 @@ impl Processor for Color {
     }
 
     fn supports_parameter(&self, index: u32) -> bool {
-        (index as usize) < NAMES.len()
-            && ![GATE, RETIRED, FFT_SIZE, PRE_ENABLED].contains(&(index as usize))
+        (index as usize) < NAMES.len() && ![GATE, FFT_SIZE, PRE_ENABLED].contains(&(index as usize))
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {
-        if self.supports_parameter(index) {
+        if index as usize != RETIRED && self.supports_parameter(index) {
             self.params[index as usize] = value.clamp(0.0, 1.0);
         }
     }

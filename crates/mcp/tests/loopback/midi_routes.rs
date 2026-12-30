@@ -10,10 +10,10 @@ pub(super) fn stopped<R: Send>(
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
     let client = Client(server.local_addr());
+    server.poll(session);
     thread::scope(|scope| {
         let result = scope.spawn(move || scenario(client));
-        let deadline = Instant::now() + TIMEOUT;
-        while !result.is_finished() && Instant::now() < deadline {
+        while !result.is_finished() {
             server.poll(session);
             thread::sleep(Duration::from_millis(1));
         }
@@ -121,10 +121,15 @@ fn mcp_midi_routes_require_scope_and_refuse_stale_devices_or_running_transport()
     view.allow_input_edit = true;
     server.set_midi_route_view(Some(view.clone()));
     let request = json!({"trackId":receiver,"inputs":[{"uid":"midi-input-7","channels":[5,16]}]});
-    let denied = owner(&mut server, &mut session, |client| {
+    let edited = owner(&mut server, &mut session, |client| {
         client.tool("set_track_midi_input", request.clone(), Some(&stamp))
     });
-    assert!(throws(&denied));
+    // The original also edits a track that is playing (MixerTools.cs:110-133).
+    assert!(result(&edited).is_null());
+    session.undo(session.stamp()).unwrap();
+    let stamp = stopped(&mut server, &mut session, |client| {
+        recent(&client.tool("get_track_midi_input", json!({"trackId":keys}), None)).clone()
+    });
     let previous = session.stamp();
     view.selected_inputs[0].handle = 9;
     server.set_midi_route_view(Some(view));

@@ -3,6 +3,7 @@
 // Compact strip dimensions and pan law footer adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
@@ -10,26 +11,28 @@ use eframe::egui::{
     self, Align, Align2, Id, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 use ndms_engine::MixerLevel;
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, ControllerTarget, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::state_button;
 use crate::browser::device_drop;
+use crate::midi_monitor::target_menu;
 use crate::song::{Song, Track, array};
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
 
+pub(crate) mod compact;
 mod cue;
 mod devices;
 mod folds;
-pub(crate) use folds::fold_button;
+pub(crate) use folds::fold_button_response;
 pub(crate) mod group_link;
 mod levels;
 mod midi_input;
 mod midi_routes;
 mod numeric;
 mod sections;
-pub(crate) use numeric::parse_parameter_quantity;
+pub(crate) use numeric::{parse_gain, parse_pan, parse_parameter_quantity, select_all};
 mod stereo_map;
 mod track_faders;
 
@@ -61,6 +64,32 @@ pub(crate) fn map_mix_previews(
     stamp: Stamp,
 ) -> impl Iterator<Item = (ndms_remote::Fader, f64)> {
     stereo_map::mix_previews(ctx, stamp).chain(track_faders::take_touch(ctx, stamp))
+}
+
+/// Let the output and an armed automation pass follow a master fader while it is held, as
+/// `CreateMasterFader` in Nota does for the bar and the menu.
+pub(crate) fn touch_master_volume(
+    ui: &Ui,
+    stamp: Stamp,
+    response: &egui::Response,
+    volume: f64,
+    original: f64,
+) {
+    if let Some((volume, released)) = pointer_touch(ui, response, volume, original) {
+        write_master_volume(ui, stamp, volume, released);
+    }
+}
+
+fn write_master_volume(ui: &Ui, stamp: Stamp, volume: f64, released: bool) {
+    if !released {
+        track_faders::preview_touch(ui, stamp, ndms_remote::Fader::MasterVolume, volume);
+    }
+    let command = Command::SetMasterVolume { volume };
+    crate::record::parameters::touch(ui.ctx(), stamp, command, released);
+}
+
+pub(crate) fn gain_text(gain: f64) -> String {
+    numeric::Scale::Gain.format(gain)
 }
 
 pub(crate) fn view_selector(ui: &mut Ui) {
@@ -367,7 +396,7 @@ pub(crate) fn show_with_stereo(
             |ui| {
                 ui.set_max_width(track_width);
                 if song.tracks.is_empty() {
-                    ui.label(secondary("Add a track to open its mixer controls."));
+                    ui.label(secondary(loc("Add a track to open its mixer controls.")));
                 }
                 let offset_id = Id::new("mixer-track-scroll-offset");
                 let previous = ui.data(|data| data.get_temp::<(u64, Id, f32)>(offset_id));
@@ -585,7 +614,7 @@ pub(crate) fn show_with_stereo(
         let mut compact = layout == StripLayout::Compact;
         let toggle = ui
             .toggle_value(&mut compact, "Compact")
-            .on_hover_text("Show 72 px mixer strips");
+            .on_hover_text(loc("Show 72 px mixer strips"));
         toggle.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, compact, "Compact")
         });
@@ -606,7 +635,7 @@ pub(crate) fn show_with_stereo(
         pan_law(ui, &manifest["mixer"], &mut input);
         ui.separator();
         sections.toggles(ui, shown);
-        let routes = ui.toggle_value(&mut show_routes, "MIDI routes");
+        let routes = ui.toggle_value(&mut show_routes, loc("MIDI routes"));
         if project_focus(ui, routes).changed() {
             ui.data_mut(|data| data.insert_persisted(routes_id, show_routes));
             ui.ctx().request_repaint();
@@ -778,13 +807,13 @@ fn strip(
                 ui.spacing_mut().interact_size.y = 12.;
                 ui.horizontal(|ui| {
                     ui.label(if compact {
-                        secondary("Pan")
+                        secondary(loc("Pan"))
                     } else {
-                        secondary("Pan · L / R")
+                        secondary(loc("Pan · L / R"))
                     });
                     if stereo_pan && track.kind == "Group" {
-                        ui.label(secondary("BAL"))
-                            .on_hover_text("Groups keep balance with unity gain at center.");
+                        ui.label(secondary(loc("BAL")))
+                            .on_hover_text(loc("Groups keep balance with unity gain at center."));
                     }
                 });
             });
@@ -803,7 +832,7 @@ fn strip(
                 let size = if compact { [19.0, 18.0] } else { [25.0, 21.0] };
                 let mute = ui
                     .add_sized(size, state_button("M", track.mute, WARNING))
-                    .on_hover_text("Mute");
+                    .on_hover_text(loc("Mute"));
                 mute.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::Checkbox,
@@ -812,7 +841,10 @@ fn strip(
                         format!("Mute {}", track.title),
                     )
                 });
-                if project_focus(ui, mute).clicked() {
+                crate::midi_monitor::marks::mute(ui, &mute, track.id, false);
+                let mute = project_focus(ui, mute);
+                target_menu(&mute, ControllerTarget::Mute(track.id));
+                if mute.clicked() {
                     input.commands.push(Command::SetMute {
                         track: track.id,
                         value: !track.mute,
@@ -820,7 +852,7 @@ fn strip(
                 }
                 let solo = ui
                     .add_sized(size, state_button("S", track.solo, SOLO))
-                    .on_hover_text("Solo");
+                    .on_hover_text(loc("Solo"));
                 solo.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::Checkbox,
@@ -829,7 +861,10 @@ fn strip(
                         format!("Solo {}", track.title),
                     )
                 });
-                if project_focus(ui, solo).clicked() {
+                crate::midi_monitor::marks::mute(ui, &solo, track.id, true);
+                let solo = project_focus(ui, solo);
+                target_menu(&solo, ControllerTarget::Solo(track.id));
+                if solo.clicked() {
                     input.commands.push(Command::SetSolo {
                         track: track.id,
                         value: !track.solo,
@@ -927,7 +962,7 @@ fn gain_db(ui: &mut Ui, gain: f64) {
 
 fn pan_law(ui: &mut Ui, mixer: &Value, input: &mut MixerInput) {
     let stereo = mixer["panLaw"].as_str() == Some("stereo");
-    ui.label(secondary("Pan law"));
+    ui.label(secondary(loc("Pan law")));
     for (choice, label, hint) in [
         (true, "Stereo", "Pan moves the whole stereo image."),
         (false, "Balance", "Pan attenuates the opposite channel."),
@@ -943,8 +978,9 @@ fn pan_law(ui: &mut Ui, mixer: &Value, input: &mut MixerInput) {
         }
     }
     if !stereo && mixer["panLawLegacy"].as_bool() == Some(true) {
-        ui.label(secondary("Older project"))
-            .on_hover_text("This project was saved before stereo pan was available.");
+        ui.label(secondary(loc("Older project"))).on_hover_text(loc(
+            "This project was saved before stereo pan was available.",
+        ));
     }
 }
 
@@ -1005,7 +1041,7 @@ fn sends(
         })
         .inner
         .on_hover_text(format!("{} return send levels", track.title))
-        .on_disabled_hover_text("Add another Return track to route sends.");
+        .on_disabled_hover_text(loc("Add another Return track to route sends."));
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -1049,7 +1085,10 @@ fn sends(
                             ))]
                             crate::midi_monitor::marks::send(ui, &field, track.id, bus);
                             let mut tap = routing["sendPre"][bus].as_bool().unwrap_or(false);
-                            if ui.checkbox(&mut tap, "Pre-fader").changed() {
+                            if ui
+                                .checkbox(&mut tap, crate::settings::loc("Pre-fader"))
+                                .changed()
+                            {
                                 input.commands.push(Command::SetSendPre {
                                     track: track.id,
                                     bus: bus as u8,
@@ -1063,11 +1102,11 @@ fn sends(
                     let open_actions = field.secondary_clicked();
                     if open_actions || active == Some(field.id) {
                         let actions = ui.horizontal(|ui| {
-                            if ui.button("Type value…").clicked() {
+                            if ui.button(loc("Type value…")).clicked() {
                                 field.request_focus();
                                 return true;
                             }
-                            if ui.button("Reset to default").clicked() {
+                            if ui.button(loc("Reset to default")).clicked() {
                                 changed = (gain(bus) != 0.0).then_some(0.0);
                                 return true;
                             }
@@ -1359,7 +1398,7 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
 
     let stamp = session.stamp();
     let key = ui.label(secondary("Pan")).id.with("master-pan-drag");
-    let previous = ui.data_mut(|data| {
+    let mut previous = ui.data_mut(|data| {
         let drag = data.get_temp::<MasterPanDrag>(key);
         data.remove::<MasterPanDrag>(key);
         drag.filter(|drag| drag.stamp == stamp)
@@ -1388,6 +1427,18 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
     let reset = !opening && numeric::double_click_reset(ui, &rail, stamp);
     let rail_click = numeric::rail_clicked(ui, &rail);
     let pending_press = rail.is_pointer_button_down_on() && !rail.dragged();
+    if track_faders::pressed(ui, &rail) {
+        previous = Some(MasterPanDrag {
+            stamp,
+            from: pan,
+            pan,
+        });
+    }
+    if let Some(drag) = previous.filter(|drag| drag.pan == drag.from)
+        && track_faders::resting(ui, &rail)
+    {
+        value = drag.from;
+    }
     let response = project_focus(ui, rail.union(field));
     if ui.input(|input| {
         !input.focused
@@ -1400,13 +1451,17 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
     if reset {
         return (pan != 0.0).then_some(0.0);
     }
-    if opening || rail_click || pending_press {
+    if opening || (rail_click || pending_press) && previous.is_none() {
         return None;
     }
-    if let Some((pan, released)) = pointer_touch(ui, &response, value, pan) {
-        crate::record::parameters::touch(ui.ctx(), stamp, Command::SetMasterPan { pan }, released);
+    let held = response.dragged() || pending_press;
+    let released = response.drag_stopped() || rail_click;
+    if previous.is_some() && (held || released) {
+        let command = Command::SetMasterPan { pan: value };
+        crate::record::parameters::touch(ui.ctx(), stamp, command, released);
     }
-    if response.dragged() {
+    let automated = || track_faders::automated(session, None, AutomationLaneKey(1, -1, -1));
+    if held {
         let drag = previous.or_else(|| {
             response.drag_started().then_some(MasterPanDrag {
                 stamp,
@@ -1416,16 +1471,15 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
         })?;
         ui.data_mut(|data| {
             data.insert_temp(key, MasterPanDrag { pan: value, ..drag });
-            data.insert_temp(Id::new(MASTER_PAN_PREVIEW), (stamp, value as f32));
+            if response.dragged() || automated() {
+                data.insert_temp(Id::new(MASTER_PAN_PREVIEW), (stamp, value as f32));
+            }
         });
         return None;
     }
-    if response.drag_stopped() {
+    if released {
         return previous
-            .filter(|drag| {
-                drag.from != value
-                    || track_faders::automated(session, None, AutomationLaneKey(1, -1, -1))
-            })
+            .filter(|drag| drag.from != value || automated())
             .filter(|_| ui.input(|input| input.pointer.primary_released()))
             .map(|_| value);
     }
@@ -1454,7 +1508,7 @@ fn master(
             StripLayout::Compact => (72.0, 8.0, 13.0, 17.0),
         };
         ui.set_width(width);
-        ui.label(strong("Master", 13.0));
+        ui.label(strong(loc("Master"), 13.0));
         let top = ui.cursor().top();
         if let Some(output) = output {
             sections::output_row(ui, output);
@@ -1464,7 +1518,7 @@ fn master(
             input.commands.push(Command::SetMasterPan { pan });
         }
         ui.horizontal(|ui| {
-            ui.label(secondary("Gain"));
+            ui.label(secondary(loc("Gain")));
             let (changed, response, touch) = mixer_number(
                 ui,
                 volume,
@@ -1474,12 +1528,7 @@ fn master(
                 stamp,
             );
             if let Some((volume, released)) = touch {
-                crate::record::parameters::touch(
-                    ui.ctx(),
-                    stamp,
-                    Command::SetMasterVolume { volume },
-                    released,
-                );
+                write_master_volume(ui, stamp, volume, released);
             }
             Control {
                 session,
@@ -2225,6 +2274,34 @@ mod tests {
         assert!(dock.session().document().manifest()["master"]["pan"].is_null());
     }
 
+    /// `MixerView` in Nota sets the master volume on every change of its fader.
+    #[test]
+    fn f1952_master_gain_is_heard_while_it_is_dragged_and_saved_once() {
+        let mut dock = Dock::new(ProjectDocument::new(), vec2(940.0, 620.0));
+        let output = dock.frame(vec![]);
+        let at = parity_tests::point(&output, "Master gain");
+        let to = at + vec2(-20., 0.);
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let stamp = dock.session().stamp();
+        dock.frame(vec![egui::Event::PointerMoved(at), pointer(at, true)]);
+        dock.frame(vec![egui::Event::PointerMoved(to)]);
+        let held: Vec<_> = map_mix_previews(&dock.ctx, stamp).collect();
+        let [(ndms_remote::Fader::MasterVolume, volume)] = held[..] else {
+            panic!("{held:?}");
+        };
+        assert!(volume < 1.);
+        assert_eq!(dock.session().stamp(), stamp);
+        dock.frame(vec![pointer(to, false)]);
+        let saved = &dock.session().document().manifest()["transport"]["masterVolume"];
+        assert_eq!(saved.as_f64(), Some(volume));
+        assert_eq!(dock.session().stamp().revision, stamp.revision + 1);
+    }
+
     fn automation_menu(dock: &mut Dock, name: &str) -> egui::FullOutput {
         let output = dock.frame(vec![]);
         let pos = parity_tests::point(&output, name);
@@ -2688,7 +2765,8 @@ mod tests {
         assert_eq!(control(&menu, "Morph").1.description(), Some("Automated"));
         dock.frame(vec![click(&menu, "Show automation")]);
         let frame = dock.frame(vec![]);
-        control(&frame, "Twin automation · lo.morph");
+        // TwinParams.cpp:267 pluginParamName.
+        control(&frame, "Twin automation · Lower · Morph");
         assert_eq!(dock.session().stamp(), stamp);
 
         let pan = control(&frame, "Twin pan, left to right value").0;
@@ -2697,7 +2775,7 @@ mod tests {
         control(&frame, "Twin automation · Pan");
         let morph = control(&frame, "Morph").0;
         dock.frame(vec![action(morph, Action::Focus, None)]);
-        control(&dock.frame(vec![]), "Twin automation · lo.morph");
+        control(&dock.frame(vec![]), "Twin automation · Lower · Morph");
         assert_eq!(dock.session().stamp(), stamp);
 
         let frame = dock.frame(vec![]);

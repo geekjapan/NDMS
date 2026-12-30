@@ -181,7 +181,9 @@ fn rejects_bad_riff_chunks_invalid_metadata_and_nonfinite_samples() {
     }
     for bytes in [
         fixture(1, 2, 16, &[0; 3]),
-        fixture(1, 3, 16, &[0; 6]),
+        // dr_wav takes 1 to 256 channels.
+        fixture(1, 0, 16, &[]),
+        fixture(1, 257, 8, &[0; 257]),
         fixture(3, 2, 24, &[0; 6]),
     ] {
         fs::write(&path, bytes).unwrap();
@@ -495,4 +497,41 @@ fn file_handle_reads_from_the_start_and_streaming_writer_matches_standalone_outp
             assert_eq!(*actual, expected);
         }
     }
+}
+
+#[test]
+fn f0903_speaker_positions_do_not_have_to_match_the_channels() {
+    // dr_wav reads the mask and never checks it (WavCodec.cpp:50 takes the channel count).
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mask.wav");
+    fs::write(&path, fixture(0xfffe, 3, 8, &[192, 64, 255])).unwrap();
+    let (audio, channels) = Audio::read_with_channels(&path).unwrap();
+    assert_eq!((audio.frames.as_slice(), channels), (&[[0.5, -0.5]][..], 2));
+}
+
+#[test]
+fn f0903_write_wav_header_uses_rf64_past_the_riff_limit() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    // Nota streams audio of any length (AudioImport.cpp:147).
+    let frames = 1_100_000_000_usize;
+    let mut header = Vec::new();
+    Audio::write_wav_header(&mut header, 48_000, frames, 1).unwrap();
+    assert_eq!((&header[..4], header.len()), (&b"RF64"[..], 80));
+
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&header).unwrap();
+    file.set_len(80 + frames as u64 * 4).unwrap();
+    file.seek(SeekFrom::End(-16)).unwrap();
+    for sample in [0.125_f32, -0.25, 0.375, -0.5] {
+        file.write_all(&sample.to_le_bytes()).unwrap();
+    }
+    let mut reader = WavReader::open(file).unwrap();
+    assert_eq!(
+        (reader.sample_rate(), reader.channels(), reader.len()),
+        (48_000, 1, frames)
+    );
+    let mut tail = [[0.0; 2]; 4];
+    assert_eq!(reader.read_frames(frames - 4, &mut tail).unwrap(), 4);
+    assert_eq!(tail.map(|frame| frame[0]), [0.125, -0.25, 0.375, -0.5]);
 }

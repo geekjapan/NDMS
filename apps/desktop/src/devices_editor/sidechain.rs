@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Source choices follow Nota's SidechainSourcePicker and F0442 (ea4778c2).
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use eframe::egui::{ComboBox, Id, Ui};
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+use eframe::egui::{Id, Ui};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 use serde_json::Value;
 
 use super::{array, track_name};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Route {
     source: Option<usize>,
     part: i64,
@@ -22,7 +23,7 @@ pub(super) struct Route {
 impl Route {
     pub(super) fn track(row: &Value) -> Self {
         Self {
-            instrument_only: row["builtinKind"] == 10,
+            instrument_only: matches!(row["builtinKind"].as_i64(), Some(10 | 30)),
             carrier: false,
             source: row["sidechainSource"]
                 .as_u64()
@@ -30,6 +31,10 @@ impl Route {
             part: row["sidechainPart"].as_i64().unwrap_or(-1),
             pre: row["sidechainTapPre"].as_bool().unwrap_or(false),
         }
+    }
+
+    pub(super) fn source(self) -> Option<usize> {
+        self.source
     }
 
     fn caption(self, tracks: &[Value], internal: &str, info: Option<&Parts>) -> String {
@@ -61,8 +66,8 @@ impl Route {
 
     pub(super) fn rack(row: Option<&Value>, kind: i32) -> Self {
         Self {
-            instrument_only: kind == 10,
-            carrier: false,
+            instrument_only: matches!(kind, 10 | 30),
+            carrier: kind == 26,
             source: row.and_then(|row| usize::try_from(row["source"].as_u64()?).ok()),
             part: row.and_then(|row| row["part"].as_i64()).unwrap_or(-1),
             pre: row.map_or_else(
@@ -73,10 +78,39 @@ impl Route {
     }
 }
 
-pub(super) struct Change {
-    pub(super) source: Option<TrackId>,
-    pub(super) part: Option<u8>,
-    pub(super) pre: Option<bool>,
+/// The saved key of an audio device inside a rack.
+pub(super) fn rack_row(bus: &Value, host: i32, chain: usize, slot: usize) -> Option<&Value> {
+    array(&bus["nestedSidechains"]).iter().find(|row| {
+        row["host"].as_i64().unwrap_or(0) == i64::from(host)
+            && row["chain"].as_u64().unwrap_or(0) == chain as u64
+            && row["slot"].as_u64().unwrap_or(0) == slot as u64
+    })
+}
+
+pub(crate) struct Change {
+    pub(crate) source: Option<TrackId>,
+    pub(crate) part: Option<u8>,
+    pub(crate) pre: Option<bool>,
+}
+
+impl Change {
+    fn command(self, track: TrackId, device: DeviceId, slot: usize) -> Command {
+        if self.part.is_none() && self.pre.is_none() {
+            Command::SetDeviceSidechain {
+                device,
+                source: self.source,
+            }
+        } else {
+            Command::SetTrackSidechain {
+                track,
+                device_index: Some(slot),
+                source: self.source,
+                part: self.part,
+                tap_pre: self.pre,
+                gain_db: None,
+            }
+        }
+    }
 }
 
 pub(crate) fn effect(
@@ -88,27 +122,248 @@ pub(crate) fn effect(
     row: &Value,
     label: (Id, &str),
 ) -> Option<Command> {
-    let kind = super::builtin_kind(DeviceKind::Audio, row)?;
-    let parts = kind == -1
-        || DeviceKind::builtin_sidechain_part(kind, |index| {
-            row["params"][index].as_f64().map(|value| value as f32)
-        });
+    let parts = takes_parts(row)?;
     let change = picker(ui, session, track, Route::track(row), label, parts, parts)?;
-    Some(if change.part.is_none() && change.pre.is_none() {
-        Command::SetDeviceSidechain {
-            device,
-            source: change.source,
-        }
-    } else {
-        Command::SetTrackSidechain {
-            track,
-            device_index: Some(slot),
-            source: change.source,
-            part: change.part,
-            tap_pre: change.pre,
-            gain_db: None,
-        }
+    Some(change.command(track, device, slot))
+}
+
+/// The same sources as items of a menu that is already open.
+pub(super) fn menu_rows(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    track: TrackId,
+    card: super::Card<'_>,
+    prefix: &str,
+) -> Option<Command> {
+    let parts = takes_parts(card.value)?;
+    let change = sources(ui, session, track, Route::track(card.value), parts, prefix)?;
+    Some(change.command(track, card.id, card.slot))
+}
+
+fn takes_parts(row: &Value) -> Option<bool> {
+    let kind = super::builtin_kind(DeviceKind::Audio, row)?;
+    Some(
+        kind == -1
+            || DeviceKind::builtin_sidechain_part(kind, |index| {
+                row["params"][index].as_f64().map(|value| value as f32)
+            }),
+    )
+}
+
+/// Whether the card shows the source. The other panels with a key hold their own menu.
+pub(super) fn card_picks_source(kind: i32) -> bool {
+    !matches!(kind, 10 | 19 | 22 | 26 | 27 | 29) && DeviceKind::builtin_sidechain(kind)
+}
+
+/// The card's source menu. A Compressor also switches its detector to the new key.
+pub(super) fn card(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    track: TrackId,
+    card: super::Card<'_>,
+    commands: &mut Vec<Command>,
+) {
+    let label = ui.label(crate::theme::secondary(loc("Sidechain source")));
+    let change = effect(
+        ui,
+        session,
+        track,
+        card.id,
+        card.slot,
+        card.value,
+        (label.id, "Internal"),
+    );
+    let enable_key = super::kind(card) == Some(1)
+        && card.value["params"][19].as_f64().is_some_and(|v| v < 0.5)
+        && matches!(
+            &change,
+            Some(
+                Command::SetDeviceSidechain {
+                    source: Some(_),
+                    ..
+                } | Command::SetTrackSidechain {
+                    source: Some(_),
+                    tap_pre: None,
+                    ..
+                }
+            )
+        );
+    commands.extend(change);
+    if enable_key {
+        commands.push(Command::SetDeviceParameter {
+            device: card.id,
+            index: 19,
+            value: 1.,
+        });
+    }
+}
+
+/// The key of an instrument that listens to another track.
+pub(crate) fn instrument(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    track: TrackId,
+    device: DeviceId,
+    row: &Value,
+    label: (Id, &str),
+) -> Option<Command> {
+    let change = picker(ui, session, track, Route::track(row), label, true, false)?;
+    Some(Command::SetInstrumentSidechain {
+        device,
+        source: change.source,
+        part: change.part,
     })
+}
+
+/// The place of a detector inside a rack, as the rack's owner stores it.
+#[derive(Clone, Copy)]
+pub(crate) struct Nested {
+    pub(crate) host: i32,
+    pub(crate) chain: usize,
+    pub(crate) slot: usize,
+    pub(crate) kind: i32,
+    /// Whether the detector can take a part and a tap. The keys of Auto Shift, Color and Shifter
+    /// are the notes of a whole track.
+    pub(crate) parts: bool,
+}
+
+impl Nested {
+    pub(super) fn route(self, session: &ProjectSession, owner: TrackId) -> Option<Route> {
+        let manifest = session.document().manifest();
+        let bus = if owner == TrackId::MASTER {
+            &manifest["master"]
+        } else {
+            &manifest["tracks"][session.track_index(owner)?]
+        };
+        let row = rack_row(bus, self.host, self.chain, self.slot);
+        Some(Route::rack(row, self.kind))
+    }
+}
+
+pub(crate) fn nested(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    owner: TrackId,
+    at: Nested,
+    label: (Id, &str),
+) -> Option<RackEdit> {
+    let route = at.route(session, owner)?;
+    let change = picker(ui, session, owner, route, label, at.parts, at.parts)?;
+    Some(RackEdit::SetSidechain {
+        chain: at.chain,
+        slot: at.slot,
+        source: change.source,
+        part: change.part,
+        tap_pre: change.pre,
+    })
+}
+
+/// A key as the popup of its cable edits it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Key {
+    route: Route,
+    /// The level in front of an audio detector.
+    gain: Option<f64>,
+    parts: bool,
+    tap: bool,
+}
+
+/// What a popup shows, and the key it was opened for.
+#[derive(Clone, Copy)]
+struct Draft {
+    from: Key,
+    to: Key,
+}
+
+fn draft_id() -> Id {
+    Id::new("sidechain-key-draft")
+}
+
+/// Starts the next popup from the saved key.
+pub(crate) fn forget_draft(ui: &Ui) {
+    ui.data_mut(|data| data.remove::<Draft>(draft_id()));
+}
+
+impl Key {
+    pub(crate) fn effect(row: &Value) -> Option<Self> {
+        let kind = super::builtin_kind(DeviceKind::Audio, row)?;
+        let audio = kind == -1
+            || DeviceKind::builtin_sidechain_part(kind, |index| {
+                row["params"][index].as_f64().map(|value| value as f32)
+            });
+        Some(Self {
+            route: Route::track(row),
+            gain: audio.then(|| row["sidechainGain"].as_f64().unwrap_or(0.)),
+            parts: audio,
+            tap: audio,
+        })
+    }
+
+    pub(crate) fn instrument(row: &Value) -> Self {
+        Self {
+            route: Route::track(row),
+            gain: None,
+            parts: true,
+            tap: false,
+        }
+    }
+
+    pub(crate) fn nested(session: &ProjectSession, owner: TrackId, at: Nested) -> Option<Self> {
+        Some(Self {
+            route: at.route(session, owner)?,
+            gain: None,
+            parts: at.parts,
+            tap: at.parts,
+        })
+    }
+
+    /// Edits a copy. Returns the changed route and level once they are applied, after Nota
+    /// ModularView.GlobalSidechain.cs 83-150 at ea4778c2.
+    pub(crate) fn inspect(
+        self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        owner: TrackId,
+        label: (Id, &str),
+        apply: &str,
+    ) -> Option<(Change, Option<f64>)> {
+        let mut to = ui
+            .data(|data| data.get_temp::<Draft>(draft_id()))
+            .filter(|draft| draft.from == self)
+            .map_or(self, |draft| draft.to);
+        if let Some(change) = picker(ui, session, owner, to.route, label, to.parts, to.tap) {
+            to.route.source = change.source.and_then(|source| session.track_index(source));
+            to.route.part = change.part.map_or(-1, i64::from);
+            to.route.pre = change.pre.unwrap_or(to.route.pre);
+        }
+        if let Some(gain) = to.gain
+            && to.route.source.is_some()
+        {
+            ui.label("Key gain dB");
+            let next = crate::mixer::number(ui, gain, -120.0..=120.0, 1.0, 1, "Key gain dB");
+            to.gain = next.map(|next| next.clamp(-120.0, 120.0)).or(to.gain);
+        }
+        ui.data_mut(|data| data.insert_temp(draft_id(), Draft { from: self, to }));
+
+        let source = to.route.source.and_then(|index| session.track_id(index));
+        let part = u8::try_from(to.route.part).ok();
+        let routable = source.is_some() == to.route.source.is_some()
+            && part.is_some() == (to.route.part != -1);
+        let button = eframe::egui::Button::new(apply);
+        if !ui.add_enabled(routable, button).clicked() {
+            return None;
+        }
+        ui.close();
+        (to != self).then(|| {
+            let change = Change {
+                source,
+                part,
+                pre: (to.route.pre != self.route.pre && source.is_some()).then_some(to.route.pre),
+            };
+            let gain = to.gain.filter(|_| to.gain != self.gain && source.is_some());
+            (change, gain)
+        })
+    }
 }
 
 pub(super) fn hosted(
@@ -163,7 +418,7 @@ pub(super) fn hosted(
         let mix = row["sidechainMix"].as_f64().unwrap_or(1.);
         ui.label("Key dB");
         let next_gain = number(ui, gain, -24.0..=24.0, 0.1, 1, "Sidechain gain");
-        ui.label("Mix %");
+        ui.label(loc("Mix %"));
         let next_mix = number(ui, mix * 100., 0.0..=100.0, 1., 1, "Sidechain mix");
         if next_gain.is_some() || next_mix.is_some() {
             commands.push(Command::SetHostedSidechainLevels {
@@ -186,110 +441,33 @@ pub(super) fn picker(
 ) -> Option<Change> {
     let tracks = array(&session.document().manifest()["tracks"]);
     let stamp = session.stamp();
-    let combo = ComboBox::from_id_salt(("sidechain-source", stamp.generation, stamp.revision));
     let catalog = (parts && current.part >= 0).then(|| part_catalog(ui, session));
     let part_info = |index| catalog.as_ref().and_then(|parts| parts.get(&index));
     let caption = current.caption(tracks, internal, current.source.and_then(part_info));
 
     let mut change = None;
-    combo
-        .selected_text(caption)
-        .width(ui.available_size_before_wrap().x.clamp(80.0, 185.0))
-        .truncate()
-        .height(220.0)
-        .show_ui(ui, |ui| {
-            let catalog = parts.then(|| part_catalog(ui, session));
-            let routes = session.sidechain_routes();
-            let available = |index, part| {
-                routes.len() < ndms_session::SIDECHAIN_ROUTE_CAPACITY
-                    || routes.contains(&(index, part))
-            };
-
-            if ui
-                .selectable_label(current.source.is_none(), internal)
-                .clicked()
-                && current.source.is_some()
-            {
-                change = Some(Change {
-                    source: None,
-                    part: None,
-                    pre: None,
-                });
-            }
-            // A parent group's audio already contains this vocoder's output.
-            let mut parents = Vec::new();
-            if current.carrier {
-                let mut index = session.track_index(owner);
-                while let Some(parent) = index.and_then(|i| tracks.get(i)?["groupId"].as_u64()) {
-                    let parent = parent as usize;
-                    if parents.contains(&parent)
-                        || !tracks.get(parent).is_some_and(|t| t["type"] == 3)
-                    {
-                        break;
-                    }
-                    parents.push(parent);
-                    index = Some(parent);
-                }
-            }
-            for (index, track) in tracks.iter().enumerate() {
-                if current.instrument_only && track["type"] != 1 {
-                    continue;
-                }
-                if parents.contains(&index) {
-                    continue;
-                }
-
-                let Some(source) = session.track_id(index).filter(|source| *source != owner) else {
-                    continue;
-                };
-                let selected = current.source == Some(index);
-                if choice(
-                    ui,
-                    selected && current.part == -1,
-                    current.carrier,
-                    track_name(track, index),
-                    available(index, -1),
-                    "All sidechain routes are in use.",
-                ) {
-                    change = Some(Change {
-                        source: Some(source),
-                        part: None,
-                        pre: None,
-                    });
-                }
-                if let Some(info) = catalog.as_ref().and_then(|parts| parts.get(&index)) {
-                    ui.indent(("sidechain-parts", source), |ui| {
-                        for (part, name) in info.names.iter().enumerate() {
-                            let Ok(part) = u8::try_from(part) else { break };
-                            let index_part = i64::from(part);
-                            if choice(
-                                ui,
-                                selected && current.part == index_part,
-                                current.carrier,
-                                name,
-                                info.playable && available(index, index_part),
-                                if info.playable {
-                                    "All sidechain routes are in use."
-                                } else {
-                                    "This instrument's parts are unavailable."
-                                },
-                            ) {
-                                change = Some(Change {
-                                    source: Some(source),
-                                    part: Some(part),
-                                    pre: None,
-                                });
-                            }
-                        }
-                    });
-                }
-            }
-            if change.is_some() {
-                ui.close();
-            }
-        })
-        .response
-        .labelled_by(label);
+    let width = ui.available_size_before_wrap().x.clamp(80.0, 185.0);
+    let salt = ("sidechain-source", stamp.generation, stamp.revision);
+    crate::theme::menu::choice_field(ui, salt, &caption, width, |ui| {
+        if ui
+            .selectable_label(current.source.is_none(), internal)
+            .clicked()
+            && current.source.is_some()
+        {
+            change = Some(Change {
+                source: None,
+                part: None,
+                pre: None,
+            });
+        }
+        change = change
+            .take()
+            .or_else(|| sources(ui, session, owner, current, parts, ""));
+        if change.is_some() {
+            ui.close();
+        }
+    })
+    .labelled_by(label);
 
     if tap
         && let Some(index) = current.source
@@ -311,6 +489,96 @@ pub(super) fn picker(
                 source: Some(source),
                 part,
                 pre: Some(!current.pre),
+            });
+        }
+    }
+    change
+}
+
+/// One row for each source, with its parts below it.
+fn sources(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    owner: TrackId,
+    current: Route,
+    parts: bool,
+    prefix: &str,
+) -> Option<Change> {
+    let tracks = array(&session.document().manifest()["tracks"]);
+    let catalog = parts.then(|| part_catalog(ui, session));
+    let routes = session.sidechain_routes();
+    let available = |index, part| {
+        routes.len() < ndms_session::SIDECHAIN_ROUTE_CAPACITY || routes.contains(&(index, part))
+    };
+    let mut change = None;
+    // A parent group's audio already contains this vocoder's output.
+    let mut parents = Vec::new();
+    if current.carrier {
+        let mut index = session.track_index(owner);
+        while let Some(parent) = index.and_then(|i| tracks.get(i)?["groupId"].as_u64()) {
+            let parent = parent as usize;
+            if parents.contains(&parent) || !tracks.get(parent).is_some_and(|t| t["type"] == 3) {
+                break;
+            }
+            parents.push(parent);
+            index = Some(parent);
+        }
+    }
+    for (index, track) in tracks.iter().enumerate() {
+        if current.instrument_only && track["type"] != 1 {
+            continue;
+        }
+        if parents.contains(&index) {
+            continue;
+        }
+
+        let Some(source) = session.track_id(index).filter(|source| *source != owner) else {
+            continue;
+        };
+        let selected = current.source == Some(index);
+        if choice(
+            ui,
+            selected && current.part == -1,
+            current.carrier,
+            format!("{prefix}{}", track_name(track, index)),
+            available(index, -1),
+            "All sidechain routes are in use.",
+        ) {
+            change = Some(Change {
+                source: Some(source),
+                part: None,
+                pre: None,
+            });
+        }
+        if let Some(info) = catalog.as_ref().and_then(|parts| parts.get(&index)) {
+            ui.indent(("sidechain-parts", source), |ui| {
+                for (part, name) in info.names.iter().enumerate() {
+                    let Ok(part) = u8::try_from(part) else { break };
+                    let index_part = i64::from(part);
+                    let name = if prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{prefix}{} · {name}", track_name(track, index))
+                    };
+                    if choice(
+                        ui,
+                        selected && current.part == index_part,
+                        current.carrier,
+                        name,
+                        info.playable && available(index, index_part),
+                        if info.playable {
+                            "All sidechain routes are in use."
+                        } else {
+                            "This instrument's parts are unavailable."
+                        },
+                    ) {
+                        change = Some(Change {
+                            source: Some(source),
+                            part: Some(part),
+                            pre: None,
+                        });
+                    }
+                }
             });
         }
     }

@@ -387,7 +387,11 @@ use std::{
     net::{TcpListener, TcpStream},
 };
 
-pub(super) fn reply(mut stream: TcpStream, message: Value) {
+pub(super) fn reply(stream: TcpStream, message: Value) {
+    try_reply(stream, message).unwrap();
+}
+
+fn try_reply(mut stream: TcpStream, message: Value) -> std::io::Result<()> {
     let body = json!({"choices":[{"message":message}]}).to_string();
     write!(
         stream,
@@ -395,14 +399,27 @@ pub(super) fn reply(mut stream: TcpStream, message: Value) {
         body.len(),
         body
     )
-    .unwrap();
+}
+
+fn suggestion(id: &str, name: &str, args: Value) -> Value {
+    json!({"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
 }
 
 pub(super) fn suggest(stream: TcpStream, id: &str, name: &str, args: Value) {
-    reply(
-        stream,
-        json!({"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
-    );
+    reply(stream, suggestion(id, name, args));
+}
+
+/// Answer a request that has ended. The panel can hang up before the model answers.
+pub(super) fn suggest_late(stream: TcpStream, bpm: u32) {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+
+    let late = suggestion("late", "set_tempo", json!({"bpm":bpm}));
+    if let Err(error) = try_reply(stream, late) {
+        assert!(
+            matches!(error.kind(), BrokenPipe | ConnectionReset),
+            "{error}"
+        );
+    }
 }
 
 impl Fixture {
@@ -580,7 +597,7 @@ fn delayed_tool_reply_cannot_cross_cancel_edit_or_expiry() {
             _ => unreachable!(),
         }
         let stamp = f.session.stamp();
-        suggest(stream, "late", "set_tempo", json!({"bpm":175}));
+        suggest_late(stream, 175);
         f.wait_for_model_idle();
         let view = f.frame(vec![]);
         for text in ["Review tool call", "Apply as one edit", "Set tempo"] {
@@ -884,4 +901,15 @@ fn f2204_approved_pendulum_restart_reaches_the_playing_instrument() {
     assert_eq!(f.session.stamp(), stamp);
     renderer.process(&mut [[0.; 2]; 128]);
     assert_eq!(phase(&f), first);
+}
+
+#[test]
+fn f1273_assistant_has_no_external_preset_file_loader() {
+    let tools = ndms_mcp::Toolsets::default().assistant_tools();
+    for forbidden in ["import_preset", "apply_user_preset", "load_mosaic_preset"] {
+        assert!(
+            !tools.iter().any(|tool| tool.name == forbidden),
+            "assistant should not expose {forbidden}"
+        );
+    }
 }

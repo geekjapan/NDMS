@@ -188,7 +188,7 @@ mod tests {
                                 == app.workspace.as_ref().unwrap().session.stamp().revision
                         })
                 });
-                self.clock.step(&mut self.app);
+                self.clock.step();
                 self.app.tick(&self.ctx);
                 if self.app.workspace.as_ref().unwrap().session.stamp() == stamp {
                     return;

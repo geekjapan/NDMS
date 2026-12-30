@@ -9,6 +9,7 @@ mod inspector;
 mod palette;
 mod parameters;
 
+use crate::settings::loc;
 use edit::Edit;
 use history::Shortcut;
 use ndms_custom::Kind;
@@ -371,12 +372,12 @@ impl Editor {
         let view = self.view.unwrap_or(fit);
         let mut zoom = 1.0;
         ui.horizontal_wrapped(|ui| {
-            let out = ui.add_enabled(view.zoom > MIN_ZOOM, egui::Button::new("Zoom out"));
+            let out = ui.add_enabled(view.zoom > MIN_ZOOM, egui::Button::new(loc("Zoom out")));
             if project_focus(ui, out).clicked() {
                 zoom = 1.0 / ZOOM_STEP;
             }
             ui.label(format!("{:.0}%", view.zoom * 100.0));
-            let in_ = ui.add_enabled(view.zoom < MAX_ZOOM, egui::Button::new("Zoom in"));
+            let in_ = ui.add_enabled(view.zoom < MAX_ZOOM, egui::Button::new(loc("Zoom in")));
             if project_focus(ui, in_).clicked() {
                 zoom = ZOOM_STEP;
             }
@@ -929,9 +930,12 @@ mod tests {
                         id: session.device_id(track, stage, 0).unwrap(),
                         stage,
                     },
+                    faceplate: Default::default(),
+                    recheck: false,
                     review: None,
                     inspected: false,
                     telemetry: None,
+                    needs_approval: false,
                     remembered: false,
                     library: Default::default(),
                     save_name: None,

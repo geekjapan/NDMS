@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
@@ -18,6 +19,7 @@ use ndms_mcp::{
 use ndms_session::{ProjectSession, Stamp};
 
 use crate::Desktop;
+use crate::browser::device_drop::{Source, Target};
 use crate::devices_editor::MosaicFileImport;
 
 /// One Mosaic program holds up to 4096 samples.
@@ -217,7 +219,10 @@ impl Selection {
                 "{} SFZ dependencies selected",
                 self.inputs.dependencies.len()
             ));
-            if ui.button("Add samples and include files…").clicked() {
+            if ui
+                .button(crate::settings::loc("Add samples and include files…"))
+                .clicked()
+            {
                 let mut picker = crate::chooser::FileDialog::new()
                     .set_title("Choose exact SFZ dependency files");
                 if let Some(root) = self.inputs.source.parent() {
@@ -235,7 +240,7 @@ impl Selection {
             });
             ui.add(egui::TextEdit::singleline(&mut self.options).char_limit(512));
             if matches!(self.purpose, Purpose::Import) {
-                ui.label("This adds a new Mosaic track.");
+                ui.label(loc("This adds a new Mosaic track."));
             }
         }
         if let Some(error) = self.error {
@@ -246,11 +251,11 @@ impl Selection {
     pub(crate) fn script_controls(ui: &mut Ui, stamp: Stamp, selected: &mut Option<Self>) {
         if let Some(input) = selected {
             input.fields(ui);
-            ui.label("The next Run can import this instrument once using ndms-mosaic:selection. Only numeric instrument settings and import counts are shared. Confirm the target before applying the run.");
-            if ui.button("Forget instrument").clicked() {
+            ui.label(loc("The next Run can import this instrument once using ndms-mosaic:selection. Only numeric instrument settings and import counts are shared. Confirm the target before applying the run."));
+            if ui.button(loc("Forget instrument")).clicked() {
                 *selected = None;
             }
-        } else if ui.button("Select SF2 or SFZ for next Run…").clicked() {
+        } else if ui.button(loc("Select SF2 or SFZ for next Run…")).clicked() {
             *selected = Self::choose(stamp, Purpose::Script);
         }
     }
@@ -311,13 +316,24 @@ struct Job {
 }
 
 enum Completion {
-    Local(Result<MosaicImportEdit, &'static str>),
+    Local(Result<Box<MosaicImportEdit>, &'static str>),
     Mcp(Result<Box<PreparedMosaicImport>, HostRequestError>),
+}
+
+/// A dropped file normally reads faster than this, and then no window appears.
+const QUIET_READ: std::time::Duration = std::time::Duration::from_millis(300);
+
+struct Local {
+    selection: Selection,
+    draft: MosaicFileImport,
+    target: Option<Target>,
+    library: bool,
+    started: std::time::Instant,
 }
 
 #[derive(Default)]
 pub(crate) struct Imports {
-    local: Option<(Selection, MosaicFileImport)>,
+    local: Option<Local>,
     selection: Option<Selection>,
     grants: BTreeMap<MosaicImportFormat, Grant>,
     pending: Option<HostRequest>,
@@ -332,7 +348,24 @@ impl Imports {
         }
     }
 
+    /// Reads an instrument file in a window that picks a preset for a new track.
     pub(crate) fn open_local(&mut self, stamp: Stamp, source: PathBuf, library: bool) {
+        self.read_local(stamp, source, library, None);
+    }
+
+    /// Reads an instrument file and puts it on `target`, as the browser does with any
+    /// other instrument.
+    pub(crate) fn place_local(
+        &mut self,
+        stamp: Stamp,
+        source: PathBuf,
+        library: bool,
+        target: Target,
+    ) {
+        self.read_local(stamp, source, library, Some(target));
+    }
+
+    fn read_local(&mut self, stamp: Stamp, source: PathBuf, library: bool, target: Option<Target>) {
         if self.selection.is_some()
             || self.pending.is_some()
             || self.job.is_some()
@@ -350,7 +383,13 @@ impl Imports {
             options: String::new(),
             error: None,
         };
-        self.local = Some((selection, MosaicFileImport::new(stamp, source, library)));
+        self.local = Some(Local {
+            selection,
+            draft: MosaicFileImport::new(stamp, source, library),
+            target,
+            library,
+            started: std::time::Instant::now(),
+        });
     }
 
     fn review_local(
@@ -358,25 +397,56 @@ impl Imports {
         ctx: &Context,
         session: &mut ProjectSession,
     ) -> Option<Result<ndms_session::TrackId, String>> {
-        let (selection, mut draft) = self.local.take()?;
-        if selection.stamp != session.stamp() {
-            return None;
+        let mut local = self.local.take()?;
+        if local.selection.stamp != session.stamp() {
+            return local
+                .target
+                .map(|_| Err("The project changed before the instrument was placed.".into()));
         }
+        if let Some(target) = local.target {
+            match local.draft.placed(ctx) {
+                Some(Ok(preset)) => {
+                    Source::SoundFont(preset).queue(ctx, local.selection.stamp, target);
+                    return None;
+                }
+                // A file from outside may still need its samples chosen.
+                Some(Err(error)) if local.library => return Some(Err(error)),
+                Some(Err(_)) => {}
+                None => {
+                    if let Some(wait) = QUIET_READ.checked_sub(local.started.elapsed()) {
+                        ctx.request_repaint_after(wait);
+                        self.local = Some(local);
+                        return None;
+                    }
+                }
+            }
+        }
+        let Local {
+            selection,
+            mut draft,
+            target,
+            ..
+        } = local;
         let mut result = None;
         let response = egui::Modal::new("mosaic-file-picker".into()).show(ctx, |ui| {
             ui.set_width(340.);
-            ui.heading("Import a Mosaic instrument");
+            ui.heading(loc("Import a Mosaic instrument"));
             ui.label(selection.inputs.name());
             let close = draft.review(ui, session, &mut result);
-            let manual = ui
-                .link("Enter a preset name, number or CC manually…")
-                .clicked();
+            let manual = target.is_none()
+                && ui
+                    .link("Enter a preset name, number or CC manually…")
+                    .clicked();
             (close, manual)
         });
         if response.inner.1 {
             self.selection = Some(selection);
         } else if !response.inner.0 && !response.should_close() {
-            self.local = Some((selection, draft));
+            self.local = Some(Local {
+                selection,
+                draft,
+                ..local
+            });
         }
         result
     }
@@ -396,7 +466,7 @@ impl Imports {
         let Some(stamp) = stamp.filter(|_| cfg!(unix)) else {
             return;
         };
-        if ui.button("Grant an SF2 or SFZ instrument…").clicked() {
+        if ui.button(loc("Grant an SF2 or SFZ instrument…")).clicked() {
             self.choose(stamp, Purpose::Grant);
         }
         let mut revoke = None;
@@ -412,7 +482,7 @@ impl Imports {
                 {
                     ui.ctx().copy_text(grant.publication.reference.clone());
                 }
-                if ui.button("Revoke").clicked() {
+                if ui.button(loc("Revoke")).clicked() {
                     revoke = Some(*format);
                 }
             });
@@ -421,9 +491,9 @@ impl Imports {
             self.grants.remove(&format);
         }
         if !self.grants.is_empty() {
-            ui.small(
+            ui.small(loc(
                 "Use the copied reference as the MCP path. Each import needs your confirmation.",
-            );
+            ));
         }
     }
 
@@ -606,7 +676,7 @@ impl Imports {
                         )
                     })
             };
-            Completion::Local(result)
+            Completion::Local(result.map(Box::new))
         });
     }
 
@@ -631,7 +701,7 @@ impl Imports {
             }
         };
         let response = egui::Modal::new("mcp-mosaic-import-approval".into()).show(ctx, |ui| {
-            ui.heading("Import a Mosaic instrument for the local MCP client?");
+            ui.heading(loc("Import a Mosaic instrument for the local MCP client?"));
             ui.label(grant.inputs.name());
             if let Some(index) = target.and_then(|track| session.track_index(track)) {
                 let name = session.document().manifest()["tracks"][index]["name"]
@@ -639,7 +709,7 @@ impl Imports {
                     .unwrap_or("Mosaic track");
                 ui.label(format!("Replace the Mosaic program on {name}."));
             } else {
-                ui.label("Add a new Mosaic track.");
+                ui.label(loc("Add a new Mosaic track."));
             }
             match &action.options {
                 MosaicImportOptions::Sf2(preset) if !preset.is_empty() => {
@@ -726,7 +796,7 @@ fn buttons(ui: &mut Ui, approve: &str) -> Option<bool> {
     ui.horizontal(|ui| {
         if ui.button(approve).clicked() {
             Some(true)
-        } else if ui.button("Cancel").clicked() {
+        } else if ui.button(loc("Cancel")).clicked() {
             Some(false)
         } else {
             None

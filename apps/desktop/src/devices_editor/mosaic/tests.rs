@@ -9,7 +9,13 @@ use ndms_project::{PreparedAudio, ProjectDocument};
 use serde_json::json;
 
 use super::*;
+mod drops;
+mod missing;
 mod picker;
+mod pitch_tools;
+mod priority3;
+mod sample_tools;
+mod sounds;
 use crate::devices_editor::{
     DeviceEditor,
     tests::{find_text_position, frame_with_events_at_height, test_context, text_position},
@@ -854,10 +860,54 @@ fn mosaic_waveform_edits_four_markers_with_undo_and_persistence() {
     assert_eq!(read(&reopened, 1), defaults);
 }
 
+/// MosaicWaveSection.cs 73 and 74 writes "Loading…" inside the view, whose size is fixed.
+#[test]
+fn f1121_what_follows_the_mosaic_waveform_stays_in_place_when_it_arrives() {
+    use crate::devices_editor::tests::find_text_position;
+    use ndms_session::MosaicLoop;
+
+    let cases = [
+        (MosaicLoop::Off, ["Sample start", "Sample end"]),
+        (MosaicLoop::PingPong, ["Sample end", "Loop end"]),
+    ];
+    for (mode, markers) in cases {
+        let mut h = Harness::new();
+        let edit = Command::EditMosaic {
+            track: h.track,
+            edit: MosaicEdit::Zone {
+                index: 0,
+                changes: Some(MosaicZoneEdit {
+                    loop_mode: Some(mode),
+                    ..Default::default()
+                }),
+            },
+        };
+        h.session.apply(h.session.stamp(), &[edit]).unwrap();
+        // Tall enough for the whole card.
+        let mut draw = || {
+            let (ctx, editor) = (&h.ctx, &mut h.editor);
+            frame_with_events_at_height(ctx, editor, &h.session, h.track, vec![], 4000.0)
+                .0
+                .shapes
+        };
+        let loading = draw();
+        text_position(&loading, "Loading waveform…");
+        let below = |shapes: &[_]| markers.map(|text| text_position(shapes, text).y);
+        let before = below(&loading);
+        let loaded = loop {
+            let shapes = draw();
+            if find_text_position(&shapes, "Loading waveform…").is_none() {
+                break shapes;
+            }
+            std::thread::yield_now();
+        };
+        assert!(find_text_position(&loaded, "Waveform unavailable").is_none());
+        assert_eq!(below(&loaded), before);
+    }
+}
+
 #[test]
 fn mosaic_waveform_edits_large_stereo_sample_after_reopen() {
-    use std::time::{Duration, Instant};
-
     use eframe::egui::accesskit::{Action, ActionData, ActionRequest};
 
     let frames = 9_000_000;
@@ -877,9 +927,12 @@ fn mosaic_waveform_edits_large_stereo_sample_after_reopen() {
     drop(h);
     let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
     let mut h = Harness::with_session(reopened);
-    let deadline = Instant::now() + Duration::from_secs(10);
     let field = loop {
         let output = h.render();
+        assert!(
+            find_text_position(&output.shapes, "Waveform unavailable").is_none(),
+            "reopened stereo waveform failed to load"
+        );
         let tree = output.platform_output.accesskit_update.unwrap();
         if let Some((field, node)) = tree.nodes.iter().find(|(_, node)| {
             node.label() == Some("Sample end") && node.supports_action(Action::SetValue)
@@ -891,10 +944,10 @@ fn mosaic_waveform_edits_large_stereo_sample_after_reopen() {
             break *field;
         }
         assert!(
-            Instant::now() < deadline,
-            "reopened stereo waveform did not load"
+            find_text_position(&output.shapes, "Loading waveform…").is_some(),
+            "reopened stereo waveform stopped loading before Sample end appeared"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::yield_now();
     };
     let end = (frames - 128) as f64;
     let (_, commands) = h.frame(vec![Event::AccessKitActionRequest(ActionRequest {

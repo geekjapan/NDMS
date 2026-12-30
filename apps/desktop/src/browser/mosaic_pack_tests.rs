@@ -330,3 +330,210 @@ fn f1273_the_list_follows_the_installed_packs_and_the_chosen_folder() {
     assert!(text_position(&output, "Packs").is_none());
     assert!(studio.browser.devices.packs.find("Harbor Keys").is_none());
 }
+
+/// Saves a preset as the Create multisample window does, with one key for each reference.
+fn saved(state: &Path, folder: &str, name: &str, source: &str, references: &[String]) {
+    let folder = state.join("Mosaic Packs").join(folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut program = format!(
+        "mosaic 1\nname {}\nsource {source}\ngroup\n",
+        ndms_mcp::mosaic_escape(name)
+    );
+    for (index, reference) in references.iter().enumerate() {
+        let (file, key) = (ndms_mcp::mosaic_escape(reference), 60 + index);
+        program += &format!("file {file}\nzone f={index} root={key} klo={key} khi={key}\n");
+    }
+    let document = serde_json::json!({
+        "FormatVersion": 1, "DisplayName": name, "Type": "builtin-instrument",
+        "DeviceName": "Nota Mosaic", "BuiltinKind": 17, "Params": [],
+        "NamedParams": {"volume": 0.25}, "MosaicProgram": program,
+        "PluginId": "", "StateBase64": "",
+    });
+    let file = folder.join(format!("{name}.notapreset"));
+    std::fs::write(file, document.to_string()).unwrap();
+}
+
+/// BrowserViewModel.cs:444-461 and MosaicLibrary.cs:167-194.
+#[test]
+fn f1760_created_multisamples_are_listed_beside_the_packs_with_their_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (samples, state) = (base.join("Samples"), base.join("state"));
+    packs(&samples);
+    let bells = "samples:Downloaded/bars and bells/";
+    let low = format!("{bells}bell_c4.wav");
+    let high = samples.join("Downloaded/bars and bells/bell_g4.wav");
+    let high = high.to_str().unwrap().to_owned();
+    saved(
+        &state,
+        "Carillon",
+        "tower",
+        "folder bells",
+        &[low.clone(), high],
+    );
+    saved(&state, "Carillon", "Chapel", "sfz bells.sfz", &[low]);
+    std::fs::write(state.join("Mosaic Packs/Carillon/broken.notapreset"), "{").unwrap();
+    std::fs::write(state.join("Mosaic Packs/Carillon/notes.txt"), "{}").unwrap();
+    std::fs::create_dir(state.join("Mosaic Packs/Empty")).unwrap();
+
+    let mut studio = Studio::new(&samples);
+    studio.browser.state_root = Some(state);
+    studio.open();
+    studio.click("Packs");
+    let [bars, carillon, harbor] =
+        ["bars and bells", "Carillon", "Harbor Keys"].map(|name| studio.y(name).unwrap());
+    assert!(bars < carillon && carillon < harbor);
+    assert_eq!(studio.y("Empty"), None);
+    assert_eq!(studio.y("broken"), None);
+    assert_eq!((studio.y("sfz"), studio.y("multi")), (None, None));
+    studio.click("Carillon");
+    let [chapel, tower] = ["Chapel", "tower"].map(|name| studio.y(name).unwrap());
+    let [sfz, multi] = ["sfz", "multi"].map(|name| studio.y(name).unwrap());
+    assert!(chapel < tower);
+    assert!((chapel - sfz).abs() < 4.0 && (tower - multi).abs() < 4.0);
+
+    studio.click("tower");
+    studio.wait("track", |studio, _| studio.edits.is_some());
+    let track = studio.edits.take().unwrap().created_track.unwrap();
+    let zones = studio.session.mosaic_zone_layout(track).unwrap();
+    assert_eq!(
+        zones.iter().map(|zone| zone.root).collect::<Vec<_>>(),
+        [60, 61]
+    );
+    let values = ndms_instruments::read_parameter_values(
+        studio.session.document(),
+        &studio.session.document().manifest()["tracks"][0]["instrument"],
+    )
+    .unwrap();
+    assert!(values.contains(&0.25));
+}
+
+/// A preset names its samples by path. Only the approved folders are read for it.
+#[test]
+fn f1760_a_created_multisample_reads_only_the_approved_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (samples, state) = (base.join("Samples"), base.join("state"));
+    packs(&samples);
+    tone(&base.join("Elsewhere/Private.wav"), 261.63);
+    let inside = "samples:Downloaded/bars and bells/bell_c4.wav".to_owned();
+    let outside = base
+        .join("Elsewhere/Private.wav")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    saved(
+        &state,
+        "Mixed",
+        "Far",
+        "folder x",
+        &[inside.clone(), outside],
+    );
+    let above = "samples:../Elsewhere/Private.wav".to_owned();
+    saved(
+        &state,
+        "Mixed",
+        "Above",
+        "folder x",
+        &[inside.clone(), above],
+    );
+    #[cfg(unix)]
+    {
+        let link = samples.join("Linked");
+        std::os::unix::fs::symlink(base.join("Elsewhere"), link).unwrap();
+        let linked = "samples:Linked/Private.wav".to_owned();
+        saved(
+            &state,
+            "Mixed",
+            "Linked",
+            "folder x",
+            &[inside.clone(), linked],
+        );
+        std::os::unix::fs::symlink(
+            state.join("Mosaic Packs/Mixed"),
+            state.join("Mosaic Packs/Alias"),
+        )
+        .unwrap();
+    }
+    saved(
+        &state,
+        "Mixed",
+        "Gone",
+        "folder x",
+        &[inside, "samples:gone.wav".into()],
+    );
+
+    let mut studio = Studio::new(&samples);
+    studio.browser.state_root = Some(state);
+    studio.open();
+    studio.click("Packs");
+    assert_eq!(studio.y("Alias"), None);
+    let find = |studio: &Studio, name: &str| studio.browser.devices.packs.find(name).unwrap();
+    let refused = if cfg!(unix) {
+        &["Far", "Above", "Linked"][..]
+    } else {
+        &["Far", "Above"]
+    };
+    for name in refused {
+        let error = find(&studio, name).prepare(&|| false).err().unwrap();
+        assert!(
+            error.contains("outside the sample folders"),
+            "{name}: {error}"
+        );
+    }
+    // One that is gone leaves its zones out, as Nota does.
+    assert!(find(&studio, "Gone").prepare(&|| false).is_ok());
+
+    // The list follows the approved folders.
+    let elsewhere = base.join("Elsewhere");
+    studio
+        .browser
+        .approve_folder(&studio.ctx, &elsewhere)
+        .unwrap();
+    studio.wait("approval", |studio, _| {
+        let far = studio.browser.devices.packs.find("Far");
+        far.is_some_and(|far| far.prepare(&|| false).is_ok())
+    });
+}
+
+#[test]
+fn f1760_presets_in_another_mosaic_packs_folder_appear_in_packs_and_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let samples = base.join("Samples");
+    let state = base.join("State");
+    let other_packs = base.join("CustomMosaicPacks");
+    fs::create_dir(&samples).unwrap();
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&other_packs).unwrap();
+    tone(&samples.join("Bell_C4.wav"), 261.63);
+    // Write a preset into an alternate Mosaic Packs folder (not under state/Mosaic Packs).
+    let folder = other_packs.join("ExternalPack");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("Brass.notapreset"),
+        json!({
+            "FormatVersion": 1,
+            "DisplayName": "Brass",
+            "Type": "builtin-instrument",
+            "BuiltinKind": 17,
+            "MosaicProgram": "mosaic 1\nfile samples:Bell_C4.wav\ngroup\nzone f=0 root=60 klo=0 khi=127\n",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut studio = Studio::new(&samples);
+    studio.browser.state_root = Some(state);
+    studio
+        .browser
+        .set_extra_mosaic_packs_folder(Some(other_packs));
+    studio.open();
+    studio.click("Packs");
+    studio.wait("alternate Mosaic Packs preset", |studio, _| {
+        studio.browser.devices.packs.find("Brass").is_some()
+    });
+    let preset = studio.browser.devices.packs.find("Brass").unwrap();
+    assert_eq!(preset.label(), "ExternalPack / Brass");
+    assert!(preset.prepare(&|| false).is_ok());
+}

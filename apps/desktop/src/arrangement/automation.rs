@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 use ndms_session::AutomationTarget;
 use std::collections::BTreeSet;
 
@@ -76,10 +77,10 @@ impl Arrangement {
         let locked = session.automation_locked();
         let rect = Rect::from_center_size(header.right_center() - vec2(115., 0.), vec2(62., 20.));
         if ui
-            .place(rect, Button::new("Lock").selected(locked))
-            .on_hover_text(
+            .place(rect, Button::new(loc("Lock")).selected(locked))
+            .on_hover_text(loc(
                 "Lock envelopes to keep automation in place when moving or copying clips",
-            )
+            ))
             .clicked()
         {
             commands.push(Command::SetAutomationLock { enabled: !locked });
@@ -273,6 +274,32 @@ impl Arrangement {
         true
     }
 
+    /// Hands Learn from a lane's menu to the plug-in's editor, and a touched control back to the
+    /// lane. Returns why Learn cannot start.
+    pub(crate) fn follow_learn(
+        &mut self,
+        ctx: &egui::Context,
+        session: &ProjectSession,
+        editor: &mut crate::devices_editor::DeviceEditor,
+    ) -> Option<&'static str> {
+        if let Some((target, parameter)) = editor.poll_lane_learn(ctx) {
+            self.lanes.touched(target, parameter);
+            ctx.request_repaint();
+        }
+        let target = self.lanes.take_learn()?;
+        ctx.request_repaint();
+        editor.learn_lane(session, target).err()
+    }
+
+    /// Runs before the lanes are drawn. The touched control becomes the target of its lane.
+    pub(super) fn apply_touch(&mut self, session: &ProjectSession, song: &Song) {
+        if let Some(target) = self.lanes.apply_touch(session, song)
+            && target.track == TrackId::MASTER
+        {
+            self.show_master_parameter();
+        }
+    }
+
     fn hosted_lane_visible(&self, session: &ProjectSession, track: TrackId) -> bool {
         if track == TrackId::MASTER {
             self.master_lane_visible(session)
@@ -313,6 +340,7 @@ impl Arrangement {
         rect: Rect,
         scale: Scale<'_>,
         canonical: Scale<'_>,
+        take: Option<&crate::record::live_audio::AudioTake>,
         output: &mut ArrangementInput,
     ) {
         let painter = ui.painter().with_clip_rect(rect);
@@ -342,6 +370,9 @@ impl Arrangement {
                 );
             }
         }
+        if let Some(take) = take {
+            audio_take::paint(&painter, rect, canonical, &song.tempo, take);
+        }
         let grid = self.edit_grid(song);
         let pressed = self.lanes.show(
             ui,
@@ -352,6 +383,13 @@ impl Arrangement {
             &grid,
             self.playhead,
             &mut output.commands,
+        );
+        self.lanes.target_label(
+            ui,
+            session,
+            Some(track),
+            rect,
+            crate::editor::LaneKind::Parameter,
         );
         if !self.was_playing && pressed.is_some() {
             output.seek = pressed;

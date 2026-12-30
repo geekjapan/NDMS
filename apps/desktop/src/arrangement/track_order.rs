@@ -114,6 +114,41 @@ impl Outline {
             .take(self.parents.len())
     }
 
+    /// The groups around a visible row, outermost first and its own included, and how many of
+    /// them end with it.
+    pub(super) fn trays(&self, song: &Song, track: &Track) -> (Vec<usize>, usize) {
+        let chain = |index: usize| {
+            let own = (song.tracks[index].kind == "Group").then_some(index);
+            let mut groups: Vec<_> = own.into_iter().chain(self.ancestors(index)).collect();
+            groups.reverse();
+            groups
+        };
+        let groups = chain(track.number - 1);
+        let next = self.position(track) + 1;
+        let shared = if next < self.regular_count {
+            let next = chain(self.rows[next]);
+            groups.iter().zip(&next).take_while(|(a, b)| a == b).count()
+        } else {
+            0
+        };
+        let closing = groups.len() - shared;
+        (groups, closing)
+    }
+
+    /// The tracks in a group, those of its nested groups included but not the groups themselves.
+    pub(super) fn tracks_inside(&self, song: &Song, group: &Track) -> usize {
+        song.tracks
+            .iter()
+            .enumerate()
+            .filter(|(index, track)| {
+                track.kind != "Group"
+                    && self
+                        .ancestors(*index)
+                        .any(|owner| owner == group.number - 1)
+            })
+            .count()
+    }
+
     // Group membership is separate from the track's explicit Main output.
     fn move_to(
         &self,
@@ -207,24 +242,15 @@ pub(crate) enum TrackEdit {
 }
 
 impl TrackEdit {
-    pub(crate) fn shortcut(input: &mut egui::InputState) -> Option<Self> {
-        if let Some(edit) = clipboard_shortcut(input) {
-            return match edit {
-                ClipClipboardAction::Copy => Some(Self::Copy),
-                ClipClipboardAction::Cut => Some(Self::Cut),
-                ClipClipboardAction::Paste => Some(Self::Paste),
-                ClipClipboardAction::PasteLinked => None,
-            };
-        }
-        if input.consume_key(egui::Modifiers::COMMAND, egui::Key::D) {
-            Some(Self::Duplicate)
-        } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-            || input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
-        {
-            Some(Self::Delete)
-        } else {
-            None
-        }
+    pub(crate) fn of(key: Shortcut) -> Option<Self> {
+        Some(match key {
+            Shortcut::EditCopy => Self::Copy,
+            Shortcut::EditCut => Self::Cut,
+            Shortcut::EditPaste => Self::Paste,
+            Shortcut::EditDuplicate => Self::Duplicate,
+            Shortcut::EditDelete => Self::Delete,
+            _ => return None,
+        })
     }
 }
 
@@ -377,37 +403,53 @@ impl Arrangement {
         targets: &[TrackId],
         result: &mut ArrangementInput,
     ) {
-        for (edit, label, key, enabled) in [
-            (TrackEdit::Copy, "Copy tracks", egui::Key::C, regular),
-            (TrackEdit::Cut, "Cut tracks", egui::Key::X, regular),
+        use crate::theme::menu::Glyph;
+        for (edit, icon, label, key, enabled) in [
+            (
+                TrackEdit::Copy,
+                Glyph::Copy,
+                "Copy tracks",
+                Shortcut::EditCopy,
+                regular,
+            ),
+            (
+                TrackEdit::Cut,
+                Glyph::Cut,
+                "Cut tracks",
+                Shortcut::EditCut,
+                regular,
+            ),
             (
                 TrackEdit::Paste,
+                Glyph::Paste,
                 "Paste tracks",
-                egui::Key::V,
+                Shortcut::EditPaste,
                 self.track_clipboard().is_some(),
             ),
             (
                 TrackEdit::Duplicate,
+                Glyph::Duplicate,
                 "Duplicate tracks",
-                egui::Key::D,
+                Shortcut::EditDuplicate,
                 regular,
             ),
-            (TrackEdit::Delete, "Delete tracks", egui::Key::Delete, true),
+            (
+                TrackEdit::Delete,
+                Glyph::Trash,
+                "Delete tracks",
+                Shortcut::EditDelete,
+                true,
+            ),
         ] {
-            let mut label = egui::RichText::new(language.text(label));
+            let mut ink = None;
             if matches!(edit, TrackEdit::Delete) {
                 ui.separator();
-                label = label.color(themed(DANGER));
+                ink = Some(themed(DANGER));
             }
-            let modifiers = if matches!(edit, TrackEdit::Delete) {
-                egui::Modifiers::NONE
-            } else {
-                egui::Modifiers::COMMAND
-            };
-            let shortcut = ui
-                .ctx()
-                .format_shortcut(&egui::KeyboardShortcut::new(modifiers, key));
-            if TrackMenu::command(ui, label, &shortcut, enabled).clicked() {
+            let shortcut = crate::settings::shown_key(ui.ctx(), key);
+            if TrackMenu::command(ui, (icon, ink), language.text(label), &shortcut, enabled)
+                .clicked()
+            {
                 let ids = if regular || !matches!(edit, TrackEdit::Paste) {
                     targets.to_vec()
                 } else {

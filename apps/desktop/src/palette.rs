@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Palette and tool form workflow adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,6 +15,7 @@ use crate::editor::{Editor, EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
 use crate::record::RecordingAction;
 use crate::scripting::PaletteTool;
 use crate::settings::Shortcut;
+use crate::settings::keys::{is_chord, is_pressed, take_presses};
 use crate::{Action, Desktop, View, Workspace, theme};
 
 pub(crate) mod commands;
@@ -238,6 +240,13 @@ pub(crate) fn browser_usage(commands: &[ndms_session::Command]) -> Option<UsageK
             .iter()
             .find(|preset| preset.id == *id)
             .map(|preset| UsageKey::Factory(Cow::Borrowed(&preset.id)));
+    }
+    // A recent entry names an instrument, not the SoundFont it plays (MainWindow.Recent.cs:35).
+    if commands
+        .iter()
+        .any(|command| matches!(command, Command::LoadFactoryMosaicPreset { .. }))
+    {
+        return None;
     }
     commands.iter().find_map(|command| match command {
         Command::InsertNamedHostedPlugin { plugin_id, .. } => Some(UsageKey::Plugin(*plugin_id)),
@@ -499,27 +508,20 @@ fn input_focused(input: &egui::InputState) -> bool {
 type PaletteKeys = [Option<egui::KeyboardShortcut>; 2];
 
 pub(crate) fn shortcut(ctx: &Context, keys: PaletteKeys) -> bool {
+    // A key that types something stays with a text field.
+    let typing = crate::focused_text(ctx).is_some();
     ctx.input_mut(|input| {
         if !input_focused(input) {
             return false;
         }
         let mut pressed = false;
-        input.events.retain(|event| {
-            if let egui::Event::Key {
-                key,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } = event
-                && keys.iter().flatten().any(|binding| {
-                    *key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
-                })
-            {
-                pressed |= !repeat;
-                return false;
-            }
-            true
+        take_presses(input, |key, modifiers, repeat| {
+            let ours = keys
+                .iter()
+                .flatten()
+                .any(|&key_| (!typing || is_chord(key_)) && is_pressed(key_, key, modifiers));
+            pressed |= ours && !repeat;
+            ours
         });
         pressed
     })
@@ -573,7 +575,10 @@ impl Desktop {
             .workspace
             .as_ref()
             .is_some_and(|ws| ws.session.stamp() == stamp)
-            && let Ok(action) = self.command_action(command, ctx, host)
+            && let Ok(action) = self.envelope_edit(command).map_or_else(
+                || self.command_action(command, ctx, host),
+                |(target, edit)| Ok(Action::AudioEnvelopeCommand(target, edit)),
+            )
         {
             self.palette_usage
                 .record(UsageKey::Command(PaletteCommand::Standard(command)), true);
@@ -859,7 +864,11 @@ impl Desktop {
         });
         let standard_item = |(command, name, category, _, aliases): commands::Item| {
             let disabled_reason = self
-                .command_action(command, ctx, self.palette_host)
+                .envelope_edit(command)
+                .map_or_else(
+                    || self.command_action(command, ctx, self.palette_host),
+                    |(target, edit)| Ok(Action::AudioEnvelopeCommand(target, edit)),
+                )
                 .err()
                 .map(tr);
             ResultItem::Command {
@@ -1017,11 +1026,16 @@ impl Desktop {
         let current = match self.view {
             crate::View::Arrangement => {
                 let selection = workspace.arrangement.selection?;
-                workspace.session.clip_id(
+                let audio = workspace.session.clip_id(
                     selection.track,
                     ndms_session::ClipKind::Audio,
                     selection.clip?,
-                )?
+                );
+                let midi = || {
+                    Editor::palette_target(&workspace.session, &workspace.song, Some(selection))
+                        .map(|clip| workspace.editor.roll_clip(clip))
+                };
+                audio.or_else(midi)?
             }
             crate::View::Session => {
                 let (track, scene) = self.studio.selected_clip_slot(&workspace.session)?;
@@ -1033,6 +1047,22 @@ impl Desktop {
             .editor
             .envelope_context(workspace.session.stamp())
             .filter(|context| context.target.clip == current)
+    }
+
+    /// The envelope command behind an Edit command of the window, when the envelope had the
+    /// keyboard before the palette took it (EnvelopeKeys.Run).
+    fn envelope_edit(&self, id: Shortcut) -> Option<(EnvelopeTarget, EnvelopeCommand)> {
+        let command = match id {
+            Shortcut::EditSelectAll => EnvelopeCommand::SelectAll,
+            Shortcut::EditCut => EnvelopeCommand::Cut,
+            Shortcut::EditCopy => EnvelopeCommand::Copy,
+            Shortcut::EditPaste => EnvelopeCommand::Paste,
+            Shortcut::EditDuplicate => EnvelopeCommand::Duplicate,
+            Shortcut::EditDelete => EnvelopeCommand::Delete,
+            _ => return None,
+        };
+        let context = self.envelope_context()?;
+        (self.palette_return_focus == Some(context.widget)).then_some((context.target, command))
     }
 
     pub(crate) fn open_envelope_command(
@@ -1111,8 +1141,9 @@ impl Contents<'_> {
                 ui.label(question);
                 ui.horizontal(|ui| {
                     let focused = ctx.input(input_focused);
-                    let cancel = ui.add_enabled(focused, egui::Button::new("Cancel"));
-                    let replace = ui.add_enabled(focused && !ime, egui::Button::new("Replace"));
+                    let cancel = ui.add_enabled(focused, egui::Button::new(loc("Cancel")));
+                    let replace =
+                        ui.add_enabled(focused && !ime, egui::Button::new(loc("Replace")));
                     if cancel.clicked() && (!ime || cancel.clicked_by(egui::PointerButton::Primary))
                     {
                         palette.replacement = None;
@@ -1386,7 +1417,7 @@ impl Palette {
             self.selected_tool = None;
             self.selected_device = None;
             self.selected_navigation = None;
-            ui.label("No matching results");
+            ui.label(loc("No matching results"));
             return None;
         }
         if let Some(selected) = &self.selected_tool
@@ -1494,7 +1525,7 @@ impl Palette {
         theme::palette::results(ui, self.settings_only).show(ui, |ui| {
             for (index, (_, hit, _, layout, item)) in hits.iter().enumerate() {
                 if recent_count > 0 && index == 0 {
-                    ui.strong("Recent");
+                    ui.strong(loc("Recent"));
                 } else if recent_count > 0 && index == recent_count {
                     ui.separator();
                 }
@@ -1555,7 +1586,7 @@ impl Palette {
                 if matches!(item, ResultItem::Transform { .. }) {
                     row = row
                         .on_hover_text(description)
-                        .on_disabled_hover_text("Select a MIDI clip");
+                        .on_disabled_hover_text(loc("Select a MIDI clip"));
                 }
                 if (query_changed || movement != 0) && index == self.index {
                     row.scroll_to_me(None);
@@ -1634,6 +1665,29 @@ impl Palette {
     }
 }
 
+/// "keepDownbeats" or "keep_downbeats" as "Keep downbeats" (UserToolForm.cs 190-201).
+fn parameter_label(name: &str) -> String {
+    let mut label = String::new();
+    let mut previous = None;
+    for letter in name.chars() {
+        let starts_word = letter.is_uppercase() && !previous.is_some_and(char::is_uppercase);
+        previous = Some(letter);
+        if (letter == '_' || starts_word) && !label.is_empty() && !label.ends_with(' ') {
+            label.push(' ');
+        }
+        if letter == '_' {
+            continue;
+        }
+        if label.is_empty() {
+            label.extend(letter.to_uppercase());
+        } else {
+            label.extend(letter.to_lowercase());
+        }
+    }
+    label.truncate(label.trim_end().len());
+    label
+}
+
 struct Form {
     tool: PaletteTool,
     fields: Vec<Field>,
@@ -1670,8 +1724,8 @@ impl Form {
                 Map::new(),
                 |mut values, ((name, parameter), field)| -> Result<_, String> {
                     if let Some(value) = field
-                        .value(parameter.kind)
-                        .map_err(|error| format!("{name}: {error}"))?
+                        .value(parameter)
+                        .map_err(|error| format!("{}: {error}", parameter_label(name)))?
                     {
                         values.insert(name.clone(), value);
                     }
@@ -1712,7 +1766,7 @@ impl Form {
                     {
                         ui.push_id(name, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                let label = ui.label(name);
+                                let label = ui.label(parameter_label(name));
                                 let field =
                                     field.show(ui, parameter, workspace).labelled_by(label.id);
                                 if index == 0 && self.focus_first {
@@ -1736,7 +1790,7 @@ impl Form {
             ui.colored_label(theme::DANGER, error);
         }
         ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
+            if ui.button(loc("Cancel")).clicked() {
                 return FormOutcome::Cancel;
             }
             let run = ui
@@ -1827,7 +1881,7 @@ impl Field {
                 egui::TextEdit::singleline(number)
                     .char_limit(32)
                     .desired_width(80.0)
-                    .hint_text("Default"),
+                    .hint_text(loc("Default")),
             ),
             Self::Range { value, min, max } => {
                 let slider = egui::Slider::new(value, *min..=*max);
@@ -1837,7 +1891,7 @@ impl Field {
                     slider
                 })
             }
-            Self::Toggle(value) => ui.checkbox(value, "Yes"),
+            Self::Toggle(value) => ui.checkbox(value, loc("Yes")),
             Self::Choice(value) => {
                 egui::ComboBox::from_id_salt("choice")
                     .selected_text(value.as_str())
@@ -1864,7 +1918,7 @@ impl Field {
                 egui::ComboBox::from_id_salt("track")
                     .selected_text(label)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(value, None, "Selected track");
+                        ui.selectable_value(value, None, loc("Selected track"));
                         for (id, name) in tracks {
                             ui.selectable_value(value, Some(id), name);
                         }
@@ -1875,7 +1929,8 @@ impl Field {
         response.on_hover_text(parameter.description.as_deref().unwrap_or_default())
     }
 
-    fn value(&self, kind: ParameterKind) -> Result<Option<Value>, &'static str> {
+    fn value(&self, parameter: &ToolParameter) -> Result<Option<Value>, &'static str> {
+        let kind = parameter.kind;
         let value = match self {
             Self::Text(text) | Self::Choice(text) => Value::from(text.as_str()),
             Self::Toggle(value) => Value::from(*value),
@@ -1891,10 +1946,14 @@ impl Field {
                 if !value.is_finite() {
                     return Err("enter a finite number");
                 }
+                // Nota.App/Scripting/UserToolForm.cs 153-156 moves the value into the range.
+                let value = value.max(parameter.min.unwrap_or(f64::NEG_INFINITY));
+                let value = value.min(parameter.max.unwrap_or(f64::INFINITY));
                 if kind == ParameterKind::Number {
                     Value::from(value)
                 } else {
-                    if value.fract() != 0.0 || value.abs() > 9_007_199_254_740_991.0 {
+                    let value = value.round_ties_even();
+                    if value.abs() > 9_007_199_254_740_991.0 {
                         return Err("enter an integer");
                     }
                     Value::from(value as i64)

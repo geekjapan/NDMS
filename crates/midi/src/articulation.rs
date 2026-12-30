@@ -23,7 +23,32 @@ pub(crate) enum Event {
 struct Key {
     track: usize,
     channel: u8,
+    /// A latching switch has a release of its own on the channel that its map names. Momentary
+    /// holds count that channel and the one of the note as one key (ArticulationSchedule.cpp:118).
+    addressed: bool,
     pitch: u8,
+}
+
+impl Key {
+    fn of(event: &MidiEvent, articulation: Event, pitch: u8) -> Self {
+        let latching = matches!(articulation, Event::Action { hold: 1.. });
+        Self {
+            track: event.track,
+            channel: event.channel,
+            addressed: latching && addressed(event),
+            pitch,
+        }
+    }
+}
+
+fn addressed(event: &MidiEvent) -> bool {
+    matches!(
+        event.kind,
+        MidiEventKind::ArticulationAction {
+            addressed: true,
+            ..
+        }
+    )
 }
 
 struct Held {
@@ -316,15 +341,12 @@ impl State {
             (Event::Action { .. }, _) if !*accept => Ok(false),
             (
                 Event::Action { hold },
-                MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
-                    pitch, note_id, ..
-                }),
+                MidiEventKind::ArticulationAction {
+                    action: ArticulationAction::KeyOn { pitch, note_id, .. },
+                    ..
+                },
             ) => {
-                let key = Key {
-                    track: event.track,
-                    channel: event.channel,
-                    pitch: *pitch,
-                };
+                let key = Key::of(&original, entry.articulation, *pitch);
                 if (!self.held.contains_key(&key) && self.held.len() == self.limit)
                     || (hold > 0
                         && (self.pending.len() == self.limit
@@ -339,19 +361,22 @@ impl State {
                 let held = self.held.entry(key).or_insert_with(|| Held {
                     count: 0,
                     event: MidiEvent {
-                        kind: MidiEventKind::ArticulationAction(ArticulationAction::KeyOff {
-                            pitch: *pitch,
-                            note_id: *note_id,
-                        }),
+                        kind: MidiEventKind::ArticulationAction {
+                            action: ArticulationAction::KeyOff {
+                                pitch: *pitch,
+                                note_id: *note_id,
+                            },
+                            addressed: addressed(&original),
+                        },
                         ..original
                     },
                 });
                 held.count += 1;
                 // A physical key has one release even when several notes pressed it.
-                if let MidiEventKind::ArticulationAction(ArticulationAction::KeyOff {
-                    note_id: first,
+                if let MidiEventKind::ArticulationAction {
+                    action: ArticulationAction::KeyOff { note_id: first, .. },
                     ..
-                }) = held.event.kind
+                } = held.event.kind
                 {
                     *note_id = first;
                 }
@@ -362,17 +387,23 @@ impl State {
             }
             (
                 Event::MomentaryRelease,
-                MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch, note_id }),
+                MidiEventKind::ArticulationAction {
+                    action: ArticulationAction::KeyOff { pitch, note_id },
+                    ..
+                },
             ) => {
-                let key = Key {
-                    track: event.track,
-                    channel: event.channel,
-                    pitch: *pitch,
-                };
+                let key = Key::of(&original, entry.articulation, *pitch);
                 if self.momentary.remove(&(key, *note_id))
                     && let Some(off) = self.release(key)
                 {
                     *event = off;
+                    // The key leaves with the last note that holds it (ArticulationSchedule.cpp:346).
+                    if let MidiEventKind::ArticulationAction {
+                        addressed: named, ..
+                    } = &mut event.kind
+                    {
+                        *named = addressed(&original);
+                    }
                     Ok(true)
                 } else {
                     Ok(false)
@@ -440,12 +471,15 @@ impl State {
         self.pending_count[track] -= before - self.pending.len();
         self.momentary.retain(|(key, _)| !matches(*key));
         for pitch in 0..=127 {
-            if let Some(held) = self.held.remove(&Key {
-                track,
-                channel,
-                pitch,
-            }) {
-                self.add_release(frame, held.event);
+            for addressed in [false, true] {
+                if let Some(held) = self.held.remove(&Key {
+                    track,
+                    channel,
+                    addressed,
+                    pitch,
+                }) {
+                    self.add_release(frame, held.event);
+                }
             }
         }
     }
@@ -482,26 +516,21 @@ impl ChaseIndex {
             let (pitch, note_id, on) = match (entry.articulation, entry.event.kind) {
                 (
                     Event::Action { hold: 0 },
-                    MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
-                        pitch,
-                        note_id,
+                    MidiEventKind::ArticulationAction {
+                        action: ArticulationAction::KeyOn { pitch, note_id, .. },
                         ..
-                    }),
+                    },
                 ) => (pitch, note_id, true),
                 (
                     Event::MomentaryRelease,
-                    MidiEventKind::ArticulationAction(ArticulationAction::KeyOff {
-                        pitch,
-                        note_id,
-                    }),
+                    MidiEventKind::ArticulationAction {
+                        action: ArticulationAction::KeyOff { pitch, note_id },
+                        ..
+                    },
                 ) => (pitch, note_id, false),
                 _ => continue,
             };
-            let key = Key {
-                track: entry.event.track,
-                channel: entry.event.channel,
-                pitch,
-            };
+            let key = Key::of(&entry.event, entry.articulation, pitch);
             if on {
                 pressed.insert((key, note_id), entry.frame);
             } else if let Some(start) = pressed.remove(&(key, note_id)) {
@@ -529,26 +558,23 @@ impl ChaseIndex {
                 self.latches[entry.event.track].push(i..i + 1 + actions);
             }
             let (pitch, off) = match entry.event.kind {
-                MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
+                MidiEventKind::ArticulationAction {
+                    action: ArticulationAction::KeyOn { pitch, note_id, .. },
+                    addressed,
+                } if matches!(entry.articulation, Event::Action { .. }) => (
                     pitch,
-                    note_id,
-                    ..
-                }) if matches!(entry.articulation, Event::Action { .. }) => (
-                    pitch,
-                    Some(MidiEventKind::ArticulationAction(
-                        ArticulationAction::KeyOff { pitch, note_id },
-                    )),
+                    Some(MidiEventKind::ArticulationAction {
+                        action: ArticulationAction::KeyOff { pitch, note_id },
+                        addressed,
+                    }),
                 ),
-                MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch, .. }) => {
-                    (pitch, None)
-                }
+                MidiEventKind::ArticulationAction {
+                    action: ArticulationAction::KeyOff { pitch, .. },
+                    ..
+                } => (pitch, None),
                 _ => continue,
             };
-            let key = Key {
-                track: entry.event.track,
-                channel: entry.event.channel,
-                pitch,
-            };
+            let key = Key::of(&entry.event, entry.articulation, pitch);
             if let Event::Action { hold } = entry.articulation
                 && hold > 0
             {
@@ -611,12 +637,14 @@ impl ChaseIndex {
         let key = Key {
             track: event.track,
             channel: event.channel,
+            addressed: addressed(event),
             pitch,
         };
         match active_key(self.keys.get(&key)?, frame)?.kind {
-            MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { note_id, .. }) => {
-                Some(note_id)
-            }
+            MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOff { note_id, .. },
+                ..
+            } => Some(note_id),
             _ => None,
         }
     }
@@ -683,11 +711,14 @@ pub fn articulation_buffer_check() -> bool {
     for (order, pitch) in [24, 35, 36].into_iter().enumerate() {
         events.push(output(
             order + 1,
-            MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
-                note_id: order as u64,
-                pitch,
-                velocity: 127,
-            }),
+            MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOn {
+                    note_id: order as u64,
+                    pitch,
+                    velocity: 127,
+                },
+                addressed: false,
+            },
             Event::Action { hold: 960 },
         ));
     }
@@ -695,7 +726,7 @@ pub fn articulation_buffer_check() -> bool {
     state.filter_with_capacity(&mut events, 0..1, 3).is_ok()
         && events
             .iter()
-            .filter(|event| matches!(event.event.kind, MidiEventKind::ArticulationAction(_)))
+            .filter(|event| matches!(event.event.kind, MidiEventKind::ArticulationAction { .. }))
             .count()
             == 2
         && state.pending.len() == 2
@@ -729,11 +760,14 @@ pub fn articulation_pending_check() -> bool {
                 track: 0,
                 role: 0,
                 channel: (index / 128) as u8,
-                kind: MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
-                    note_id: index as u64,
-                    pitch: (index % 128) as u8,
-                    velocity: 100,
-                }),
+                kind: MidiEventKind::ArticulationAction {
+                    action: ArticulationAction::KeyOn {
+                        note_id: index as u64,
+                        pitch: (index % 128) as u8,
+                        velocity: 100,
+                    },
+                    addressed: false,
+                },
             },
         });
     }
@@ -756,10 +790,13 @@ pub fn articulation_pending_check() -> bool {
                 entry.frame != frame
                     || entry.event.channel != (index / 128) as u8
                     || entry.event.kind
-                        != MidiEventKind::ArticulationAction(ArticulationAction::KeyOff {
-                            note_id: index as u64,
-                            pitch: (index % 128) as u8,
-                        })
+                        != MidiEventKind::ArticulationAction {
+                            action: ArticulationAction::KeyOff {
+                                note_id: index as u64,
+                                pitch: (index % 128) as u8,
+                            },
+                            addressed: false,
+                        }
             })
         {
             return false;
@@ -790,11 +827,14 @@ mod tests {
             articulation: Event::Trigger { momentary: false },
         });
         for i in 0..=PENDING_SWITCHES_PER_TRACK {
-            let kind = MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
-                note_id: i as u64,
-                pitch: (i % 128) as u8,
-                velocity: 100,
-            });
+            let kind = MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOn {
+                    note_id: i as u64,
+                    pitch: (i % 128) as u8,
+                    velocity: 100,
+                },
+                addressed: false,
+            };
             entries.push(Scheduled {
                 frame: 0,
                 sample: f64::NAN,

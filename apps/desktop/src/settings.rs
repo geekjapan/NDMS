@@ -17,15 +17,18 @@ pub(crate) mod connections;
 pub(crate) mod editor_keys;
 pub(crate) mod graphics;
 pub(crate) mod input_setup;
+pub(crate) mod keys;
 pub(crate) mod plugin_scan;
 pub(crate) mod plugin_visibility;
 mod shortcuts;
 pub(crate) mod storage;
 mod translations;
 pub(crate) mod updates;
-pub(crate) use translations::Translation;
+pub(crate) use clip_keys::pressed;
+pub(crate) use translations::{Translation, loc};
 #[cfg(test)]
 mod user_theme_tests;
+use keys::{FUNCTION_KEYS, is_chord, is_pressed, take_presses};
 use shortcuts::Slot;
 
 use crate::{editor::EnvelopeCommand, scripting::PaletteTool, theme};
@@ -448,13 +451,12 @@ impl Shortcut {
             EnvelopeCommand::Reset => Self::EnvelopeReset,
             EnvelopeCommand::ResetRange => Self::EnvelopeResetRange,
             EnvelopeCommand::ResetAll => Self::EnvelopeResetAll,
+            EnvelopeCommand::Cut => Self::EditCut,
+            EnvelopeCommand::Copy => Self::EditCopy,
+            EnvelopeCommand::Paste => Self::EditPaste,
+            EnvelopeCommand::Duplicate => Self::EditDuplicate,
+            EnvelopeCommand::Delete => Self::EditDelete,
         }
-    }
-
-    fn is_envelope(self) -> bool {
-        EnvelopeCommand::ALL
-            .iter()
-            .any(|(command, ..)| Self::envelope(*command) == self)
     }
 
     fn is_fixed(self) -> bool {
@@ -563,7 +565,7 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
     (
         Export,
         "Export audio…",
-        KeyboardShortcut::new(Modifiers::COMMAND, Key::E),
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::E),
     ),
     (
         Quit,
@@ -776,7 +778,12 @@ pub enum Language {
 }
 
 impl Language {
+    /// The wording of a running language file, else of this built-in language.
     pub fn text(self, english: &str) -> &str {
+        translations::running_text(english).unwrap_or_else(|| self.builtin_text(english))
+    }
+
+    fn builtin_text(self, english: &str) -> &str {
         if self == Self::English {
             return english;
         }
@@ -803,14 +810,141 @@ impl Language {
             "Remove stop button" => "停止ボタンを外す",
             "Duplicate below" => "下に複製",
             "Delete clip" => "クリップを削除",
+            "Choose a folder for the stems" => "ステムの保存先フォルダーを選択",
+            "The open plug-in editor may have unsaved settings." => {
+                "開いているプラグインエディターに未保存の設定がある場合があります。"
+            }
+            "Choose again to use the inherited color" => "もう一度選ぶと継承した色に戻ります",
+            "Captured" => "キャプチャ",
+            "Track diagram" => "トラックの配線図",
+            "Dock Modular" => "Modular を戻す",
+            "Open Modular window" => "Modular を別ウィンドウで開く",
+            "Audio in" => "オーディオ入力",
+            "Find device or track" => "デバイス・トラックを検索",
+            "Selected paths" => "選択した経路",
+            "No matching nodes" => "一致するノードなし",
+            "Track summaries" => "トラックの要約",
+            "Inspect MIDI sources" => "MIDI 送信元を確認",
+            "Inspect CV routes" => "CV 配線を確認",
+            "Drag a compatible CV output here" => "対応する CV 出力をここにドラッグ",
+            "Remove CV" => "CV を削除",
+            "Go to source" => "送信元へ移動",
+            "CV source parameter" => "CV 送信元パラメーター",
+            "CV target parameter" => "CV 接続先パラメーター",
+            "Filter parameters" => "パラメーターを絞り込む",
+            "No matching parameters" => "対象のパラメーターがありません",
+            "Missing source. Review MIDI sources in the mixer." => {
+                "送信元がありません。ミキサーで MIDI 送信元を確認してください。"
+            }
+            "Drag another track’s MIDI output here." => {
+                "別のトラックの MIDI 出力をここへドラッグします。"
+            }
+            "Missing MIDI source" => "不明な MIDI 送信元",
+            "Open Scope window" => "スコープを別ウィンドウで開く",
+            "Bypass" => "バイパス",
+            "Order" => "順序",
+            "Move earlier" => "前に移動",
+            "Move later" => "後に移動",
+            "Activate plug-ins in the device chain." => {
+                "プラグインの有効化はデバイスチェーンで行います。"
+            }
+            "Actions" => "操作",
+            "Preparing workspace…" => "作業画面を準備中…",
+            "Device editor is open in a separate window." => {
+                "デバイスエディターを別ウィンドウで表示中です。"
+            }
+            "Finish the active operation to edit devices." => {
+                "デバイスを編集するには、進行中の操作を完了してください。"
+            }
+            "Dock device editor" => "デバイスエディターをドックに戻す",
             "MIDI clip" => "MIDI クリップ",
             "Audio clip" => "オーディオクリップ",
+            "Clip name" => "クリップの名前",
+            "Loop settings…" => "ループの設定…",
+            "Reset loop offset" => "ループの開始位置をリセット",
+            "Loop from time range" => "時間範囲からループを作成",
+            "Make this repeat unique" => "この繰り返しだけを独立させる",
+            "Select linked clips" => "リンクしたクリップをすべて選択",
+            "Make linked clips unique" => "リンクしたクリップをすべて独立させる",
+            "Make unique" => "リンクを解除して独立させる",
+            "Source start (beats)" => "ソースの開始(拍)",
+            "Source end (beats)" => "ソースの終了(拍)",
+            "Offset (beats)" => "開始位置(拍)",
+            "Repeat count" => "繰り返し回数",
+            "Queued" => "起動待ち",
+            "Active" => "再生中",
+            "Linked" => "リンク",
+            "Type value…" => "数値を入力…",
+            "Velocity amount" => "ベロシティの効き",
+            "Queued · Alt-click to cancel" => "起動待ち · Alt+クリックで取り消し",
+            "{0} bars" => "{0} 小節",
+            "{0} bar" => "{0} 小節",
+            "{0}.{1} bars" => "{0}.{1} 小節",
+            "{0} beats" => "{0} 拍",
+            "1 beat" => "1 拍",
+            "Loop clip" => "クリップをループ",
+            "Keep length" => "長さを保つ",
+            "Enter a start before the end and a whole number of repeats." => {
+                "開始は終了より前に、繰り返し回数は整数で入力してください。"
+            }
+            "The loop does not fit before the next clip." => {
+                "次のクリップまでにループが収まりません。"
+            }
             "{count} clips" => "{count} 個のクリップ",
+            "Offset {value} beats" => "オフセット {value} 拍",
+            "Learn (touch a control in the plug-in)" => "学習（プラグイン内のコントロールを操作）",
+            "Show the left and right channels separately" => "左右のチャンネルを分けて表示",
             "Activate" => "有効にする",
             "Deactivate" => "無効にする",
             "Select a scene or slot first." => "先にシーンかスロットを選んでください。",
             "Select a Session clip first." => "先にセッションのクリップを選んでください。",
-            "Copy a Session clip first." => "先にセッションのクリップをコピーしてください。",
+            "Warp" => "ワープ",
+            "Warp mode" => "ワープの方式",
+            "Unknown mode" => "不明な方式",
+            "Halve recorded tempo" => "元のテンポを半分にする",
+            "Double recorded tempo" => "元のテンポを倍にする",
+            "Recorded tempo. Drag to adjust or click to enter BPM." => {
+                "録音したときのテンポ。ドラッグで調整、クリックで数値を入力。"
+            }
+            "Detect tempo" => "テンポを検出",
+            "Detect the file's tempo and fit the clip to whole beats." => {
+                "ファイルのテンポを検出し、クリップを拍に合わせます。"
+            }
+            "To transients" => "アタックに合わせる",
+            "Pin a marker on every hit, on the nearest quarter beat, and warp in Beats." => {
+                "音の立ち上がりごとにマーカーを置き、最も近い 1/4 拍に合わせます。方式は Beats になります。"
+            }
+            "Detected" => "検出したテンポ",
+            "Detecting…" => "検出中…",
+            "Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap." => {
+                "マーカーをドラッグして拍を動かします。ダブルクリックで追加と削除。Alt を押すとスナップしません。"
+            }
+            "Audio clip envelope" => "オーディオクリップのエンベロープ",
+            "Warp waveform" => "ワープの波形",
+            "Segment BPM. Drag up or down to adjust, or click to enter BPM." => {
+                "区間の BPM。上下のドラッグで調整、クリックで数値を入力。"
+            }
+            "Warp segment {number} BPM" => "ワープ区間 {number} の BPM",
+            "Take length" => "録音の長さ",
+            "Global" => "全体の設定",
+            "When the take lands" => "録音が終わったら",
+            "Launch the next scene" => "次のシーンを起動",
+            "Next scene" => "次のシーン",
+            "Clip edit" => "クリップの編集",
+            "Copy a clip before pasting." => "先にクリップをコピーしてください。",
+            "Paste a MIDI clip onto an instrument track, or an audio clip onto an audio track." => {
+                "MIDI クリップはインストゥルメントトラックに、オーディオクリップはオーディオトラックにペーストしてください。"
+            }
+            "Pasted 1 clip from the Arrangement" => {
+                "アレンジメントのクリップを 1 個ペーストしました"
+            }
+            "Pasted {count} clips from the Arrangement" => {
+                "アレンジメントのクリップを {count} 個ペーストしました"
+            }
+            "Copied 1 clip to the Arrangement" => "クリップ 1 個をアレンジメントにコピーしました",
+            "Copied {count} clips to the Arrangement" => {
+                "クリップ {count} 個をアレンジメントにコピーしました"
+            }
             "Paste onto another slot of the same kind of track." => {
                 "同じ種類のトラックにある別のスロットに貼り付けてください。"
             }
@@ -1270,9 +1404,12 @@ impl Language {
             "Settings: Audio output and MIDI ports" => "設定：音声出力と MIDI ポート",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
+            "Tool finished" => "ツールを実行しました",
             crate::FINISH_RECORDING => {
                 "録音を終了してから、プロジェクトや再生位置を変更してください。"
             }
+            crate::FINISH_DIALOG => "先にコンピューターのダイアログを閉じてください。",
+            crate::FINISH_STRATA => "Strata の録音を終了してから、プロジェクトを変更してください。",
             "Finish recording before running this command." => {
                 "録音を終了してから、このコマンドを実行してください。"
             }
@@ -1283,6 +1420,9 @@ impl Language {
             "Nothing to redo" => "やり直す操作がありません",
             "Finish the automation recording before redoing a project edit." => {
                 "オートメーションの録音を終了してから、操作をやり直してください。"
+            }
+            "Wait for the plug-in control move to finish and retry." => {
+                "プラグインの操作が確定するまで待って、もう一度実行してください。"
             }
             "Show Arrangement to find the playhead." => {
                 "アレンジを表示すると、再生ヘッドを確認できます。"
@@ -1442,6 +1582,13 @@ impl Language {
                 "テーマの投稿データを作成できませんでした。"
             }
             "Disconnect" => "切断",
+            "The device order fixes this connection." => "この接続はデバイスの並び順で決まります。",
+            "Destination" => "送り先",
+            "Send level %" => "センドの音量 %",
+            "Automated" => "オートメーション中",
+            "The track already sends to this return." => "このリターンにはすでに送っています。",
+            "Sidechain source" => "サイドチェーンの送信元",
+            "CV source" => "CV の送信元",
             "Copy code" => "コードをコピー",
             "Open GitHub" => "GitHub を開く",
             "Restore saved connection" => "保存した接続を復元",
@@ -1453,8 +1600,8 @@ impl Language {
             "GitHub’s public_repo permission allows writes to public repositories. NDMS uses it only for theme submissions you approve." => {
                 "GitHub の public_repo は公開リポジトリへの書き込みを許可します。NDMS は承認したテーマの投稿にだけ使います。"
             }
-            "NDMS saves the connection in the system password store. Restore checks the saved account with GitHub." => {
-                "接続は OS のパスワード保管庫に保存します。復元時は GitHub にアカウントを照会します。"
+            "NDMS saves the connection in the system password store. Opening this page checks the saved account with GitHub." => {
+                "接続は OS のパスワード保管庫に保存します。このページを開くと、保存したアカウントを GitHub に照会します。"
             }
             "No system password store. The connection lasts for this session only." => {
                 "OS の保管庫がないため、接続は今回の起動中だけ有効です。"
@@ -1467,6 +1614,9 @@ impl Language {
             "Saving the connection…" => "接続を保存しています…",
             "Removing the saved connection…" => "保存した接続を削除しています…",
             "No saved connection was found." => "保存した接続が見つかりません。",
+            "Could not read the saved connection from the system password store." => {
+                "OS のパスワード保管庫から保存した接続を読み取れませんでした。"
+            }
             "Could not remove the saved connection. It may still be available after restart." => {
                 "保存した接続を削除できませんでした。再起動後も残っている可能性があります。"
             }
@@ -1540,13 +1690,33 @@ impl Language {
             "Audio engine" => "オーディオエンジン",
             "Shortcuts" => "ショートカット",
             "Use three or six hexadecimal digits." => "16 進数 3 桁または 6 桁を入力してください。",
-            "Choose a colour with more saturation." => "彩度の高い色を選んでください。",
-            "This colour is too close to a record, mute, solo or meter colour." => {
-                "録音、ミュート、ソロ、メーターの色と似すぎています。"
+            "New look" => "新しい外観",
+            "Custom accent" => "カスタム",
+            "Drag in the spectrum or type a colour." => {
+                "色の一覧をドラッグするか、色を入力してください。"
             }
-            "This colour is too dark or too light to read in every theme." => {
-                "暗すぎるか明るすぎるため、一部のテーマで読みにくくなります。"
+            "Worn as is in every theme." => "どのテーマでもこの色のまま使います。",
+            "Lightness adjusted in {0} to stay readable." => {
+                "読みやすくするため、{0} で明るさを調整します。"
             }
+            "Lightness adjusted slightly in every theme so it stays readable." => {
+                "読みやすくするため、どのテーマでも明るさを少し調整します。"
+            }
+            "Pick a colour, not a grey — the accent has to read as a colour." => {
+                "灰色ではなく、色を選んでください。アクセントは色として見える必要があります。"
+            }
+            "Too close to {0} in {1} — pick another colour. The accent stays as it was." => {
+                "{1} の{0}と似すぎています。別の色を選んでください。アクセントは変わっていません。"
+            }
+            "No lightness keeps this readable in {0} — pick another colour. The accent stays as it was." => {
+                "{0} では、明るさを変えても読みやすくなりません。別の色を選んでください。アクセントは変わっていません。"
+            }
+            "the record red" => "録音の赤",
+            "mute" => "ミュートの色",
+            "solo" => "ソロの色",
+            "the meter green" => "メーターの緑",
+            "Play the whole sample at full level" => "サンプル全体を最大音量で再生",
+            "Resize Velocity" => "ベロシティの高さを変更",
 
             "General" => "一般",
             "Phrase lines" => "フレーズ区切り線",
@@ -1630,6 +1800,10 @@ impl Language {
             "Press keys…" => "キーを入力…",
             "Already assigned to" => "割り当て済み",
             "Reserved shortcut" => "予約済みのキーです",
+            "This key moves the selection here" => {
+                "ここでは選択を動かすキーのため、割り当てられません"
+            }
+            "Assign Esc" => "Escを割り当てる",
             "Primary shortcut" => "主ショートカット",
             "Alternative shortcut" => "代替ショートカット",
             "Filter names or keys" => "名前またはキーで絞り込み",
@@ -1678,8 +1852,24 @@ impl Language {
             "{count} tracks" => "{count} トラック",
             "Show in Modular" => "モジュラーで表示",
             "Record input" => "録音入力",
+            "Collapse browser" => "ブラウザーを折りたたむ",
+            "Expand browser" => "ブラウザーを広げる",
+            "Audio I/O setup…" => "オーディオ入出力の設定…",
+            "Mono inputs" => "モノラル入力",
+            "MIDI input" => "MIDI 入力",
+            "All inputs" => "すべての入力",
+            "No input" => "入力なし",
+            "{count} ports" => "{count} 個のポート",
+            "Ports and channels…" => "ポートとチャンネル…",
+            "Channel" => "チャンネル",
+            "All channels" => "すべてのチャンネル",
+            "MPE controller? Pick All channels" => {
+                "MPE コントローラーでは「すべてのチャンネル」を選びます"
+            }
             "Automation lane" => "オートメーションレーン",
             "Delete group and its tracks" => "グループとそのトラックを削除",
+            "Delete chain" => "チェーンを削除",
+            "Save take settings" => "録音設定を保存",
             "Track color" => "トラックの色",
             "Automatic" => "自動",
             "Teal" => "青緑",
@@ -1772,6 +1962,8 @@ impl Language {
             "Unavailable MIDI input" => "利用できない MIDI 入力",
             "Selected MIDI input" => "選択済みの MIDI 入力",
             "No MIDI inputs found." => "MIDI 入力が見つかりません。",
+            "Play new MIDI inputs automatically" => "新しい MIDI 入力を自動で使う",
+            "Switch an input off to stop listening to it." => "使わない入力はオフにしてください。",
             "Not connected ({limit} MIDI input limit)" => "未接続（MIDI 入力の上限は {limit} 台）",
             "Connected" => "接続済み",
             "Reserved by MIDI controller" => "MIDI コントローラーが使用中",
@@ -1864,11 +2056,18 @@ impl Language {
             "Audio input" => "オーディオ入力",
             "Refresh input devices" => "入力デバイスを更新",
             "Select a device" => "デバイスを選択",
+            "System default" => "システムの既定",
             "Select an audio input device to configure its channels." => {
                 "チャンネルを設定するオーディオ入力デバイスを選択してください。"
             }
+            "Select or refresh an audio input device to configure its channels." => {
+                "チャンネルを設定するには、オーディオ入力デバイスを選択するか更新してください。"
+            }
             "Finish recording before changing input setup." => {
                 "入力設定を変更する前に録音を終了してください。"
+            }
+            "Inputs play at full level. Turn your output down before you start." => {
+                "入力はそのままの音量で鳴ります。始める前に出力の音量を下げてください。"
             }
             "Stereo pairs" => "ステレオペア",
             "Input name" => "入力名",
@@ -1957,6 +2156,19 @@ impl Language {
             "None" => "なし",
             "Clear input" => "入力を解除",
             "Selected device unavailable" => "選択したデバイスは利用できません",
+            "Depth (cents)" => "深さ (セント)",
+            "Depth (%)" => "深さ (%)",
+            "MIDI CC" => "MIDI コントローラー",
+            "Generate vibrato" => "ビブラートを生成",
+            "Use −1 for per-note pitch. Choose a CC for an instrument that responds to a vibrato depth controller." => {
+                "ノートごとのピッチには −1 を使います。ビブラート深さ CC に対応する音源には CC を選んでください。"
+            }
+            "Choose an unused continuous CC and non-overlapping notes in the active clip." => {
+                "現在のクリップ内で重なっていないノートと、未使用の連続 CC を選んでください。"
+            }
+            "No eligible notes. Select a sustained, editable note with no existing bend." => {
+                "対象のノートがありません。十分な長さがあり編集可能なノートを選んでください。"
+            }
             "Move project to Trash?" => "プロジェクトをゴミ箱に移動しますか？",
             "You can restore the project from Project Trash in the Projects tab." => {
                 "プロジェクトタブのプロジェクトのゴミ箱から復元できます。"
@@ -2074,6 +2286,30 @@ impl Language {
             "The approved plug-in scan stopped." => "承認済みプラグインのスキャンが停止しました。",
             "The scan log could not be saved." => "スキャンログを保存できませんでした。",
             "Refresh" => "再検査",
+            "Refresh list" => "一覧を更新",
+            "{name} needs {needed} of free space in your Samples folder, which has {free}." => {
+                "「{name}」にはサンプルのフォルダーに {needed} の空き容量が必要です。空きは {free} です。"
+            }
+            "Catalog operation cancelled" => "ダウンロードの操作を取り消しました。",
+            "Catalog store is busy" => "ダウンロードの保存先を別の処理が使用中です。",
+            "Installed packages changed. Review the selection again." => {
+                "導入済みの項目が変わりました。選択を確認し直してください。"
+            }
+            "Samples location changed. Review the selection again." => {
+                "サンプルの保存先が変わりました。選択を確認し直してください。"
+            }
+            "The selected package cannot be acquired from this catalog" => {
+                "選んだ項目は、この一覧から取得できません。"
+            }
+            "Asset size does not match the catalog" => "ダウンロードした大きさが一覧と違います。",
+            "Asset SHA-256 does not match the catalog" => {
+                "ダウンロードした内容が一覧の SHA-256 と違います。"
+            }
+            "Downloads worker stopped." => "ダウンロードの処理が停止しました。",
+            "This list was saved on {time}." => "{time} に保存した一覧です。",
+            "Could not reach the registry. This list was saved on {time}." => {
+                "配布元に接続できません。{time} に保存した一覧を表示しています。"
+            }
             "Refreshed" => "更新",
             "Removed" => "削除",
             "Failed" => "失敗",
@@ -2087,6 +2323,26 @@ impl Language {
                 "スキャン前に各バイナリーを確認してください。"
             }
             "Review binary" => "バイナリーを確認",
+            "Audio Units on this Mac" => "この Mac の Audio Unit",
+            "The Audio Units on this Mac could not be listed." => {
+                "この Mac の Audio Unit を一覧にできませんでした。"
+            }
+            "No Audio Units found." => "Audio Unit が見つかりませんでした。",
+            "Find an Audio Unit" => "Audio Unit を検索",
+            "Review Audio Unit" => "Audio Unit を確認",
+            "macOS supplies this Audio Unit." => "macOS に付属する Audio Unit です。",
+            "An installed app supplies this Audio Unit. macOS runs it in a separate process." => {
+                "インストール済みのアプリに含まれる Audio Unit です。macOS が別のプロセスで動かします。"
+            }
+            "This Audio Unit comes from a bundle that needs a review." => {
+                "この Audio Unit を使うには、バンドルの確認が必要です。"
+            }
+            "NDMS could not find the bundle of this Audio Unit. Add its folder to the scan folders." => {
+                "この Audio Unit のバンドルが見つかりません。保存先のフォルダーをスキャン対象に追加してください。"
+            }
+            "Approve this Audio Unit before loading its code." => {
+                "この Audio Unit は、承認すると読み込めるようになります。"
+            }
             "Open a project or wait for the current binary scan to finish." => {
                 "プロジェクトを開くか、実行中のバイナリーのスキャンが完了するまでお待ちください。"
             }
@@ -2130,6 +2386,9 @@ impl Language {
                 "Nota プロジェクトを選ぶと、アレンジとミックスを表示できます。"
             }
             "Recent projects" => "最近のプロジェクト",
+            "Show on startup" => "起動時に表示",
+            "Show the start screen on startup" => "起動時に開始画面を表示",
+            "Opening…" => "開いています…",
             "No recent projects" => "最近のプロジェクトはありません",
             "Project format" => "プロジェクト形式",
             "Arrangement clips" => "アレンジのクリップ",
@@ -2162,7 +2421,6 @@ impl Language {
             "Version history" => "版履歴",
             "Library" => "ライブラリ",
             "Record a version on save" => "保存時に版を記録する",
-            "Turning this off keeps existing versions." => "オフにしても既存の版は保持されます。",
             "Existing versions stay unless you confirm removal. You can also remove them later in History options on a saved working copy." => {
                 "削除を確認するまで既存の版は保持されます。保存済みの作業コピーでは、後から版履歴のオプションで削除できます。"
             }
@@ -2179,6 +2437,9 @@ impl Language {
             "History options" => "版履歴のオプション",
             "Remove unnamed versions…" => "名前のない版を削除…",
             "Remove selected versions…" => "選択した版を削除…",
+            "Remove version…" => "版を削除…",
+            "Remove name" => "名前を消す",
+            "Remove note" => "メモを消す",
             "The current version will be kept." => "現在の版は保持されます。",
             "Remove these versions from the history? The current version and audio will be kept." => {
                 "これらの版を履歴から削除しますか？ 現在の版と音声素材は保持されます。"
@@ -2222,6 +2483,23 @@ impl Language {
                 "ここには別のプロジェクトがあります。元の内容は、新しいプロジェクトの隣にコピーとしてすべて残ります。"
             }
             "The replaced project is in" => "置き換えたプロジェクトの保存先:",
+            "A save did not finish" => "途中で止まった保存があります",
+            "The save is now finished." => "保存を最後まで終えました。",
+            "The save is now finished. The project as it was before that save is here:" => {
+                "保存を最後まで終えました。保存する前の内容は次の場所にあります。"
+            }
+            "The project is as it was before that save." => {
+                "プロジェクトを保存前の状態に戻しました。"
+            }
+            "The project is as it was before that save. What was being saved is here:" => {
+                "プロジェクトを保存前の状態に戻しました。保存しようとした内容は次の場所にあります。"
+            }
+            "NDMS could not tell which folder is right, so it changed nothing. Look at these:" => {
+                "どのフォルダーが正しいか判断できないため、何も変更していません。次の場所を確認してください。"
+            }
+            "Another program is saving this project. Open it again after that." => {
+                "ほかのプログラムがこのプロジェクトを保存しています。終わってから開き直してください。"
+            }
             "Switch version" => "切り替える",
             "Previous copy saved at" => "切り替え前のコピーの保存先",
             "Could not switch versions" => "版を切り替えられませんでした",
@@ -2503,6 +2781,27 @@ impl Language {
             "Follow off" => "フォロー無効",
             "Record · open" => "録音 · 長さ未指定",
             "Return to Arrangement" => "アレンジに戻る",
+            "Legato" => "レガート",
+            "Select next scene on launch" => "起動時に次のシーンを選ぶ",
+            "Show I/O" => "I/O を表示",
+            "Show sends" => "センドを表示",
+            "Show mixer section" => "ミキサー欄を表示",
+            "Sends" => "センド",
+            "Input" => "入力",
+            "In {0}" => "入力 {0}",
+            "In {0}/{1}" => "入力 {0}/{1}",
+            "Output" => "出力",
+            "Disconnected" => "未接続",
+            "Mute" => "ミュート",
+            "Solo" => "ソロ",
+            "Start at the position of the clip that was playing on this track." => {
+                "このトラックで再生中だったクリップの位置から始めます。"
+            }
+            "Velocity" => "ベロシティ",
+            "How far the launch velocity sets the clip's level, in percent." => {
+                "起動時のベロシティを音量に反映する割合です。"
+            }
+            "Return this track to the Arrangement" => "このトラックをアレンジに戻す",
             "Stop All" => "すべて停止",
             "Queue stops for all Session tracks." => "セッションの全トラックの停止を予約します。",
             "New scene" => "シーンを追加",
@@ -2547,11 +2846,12 @@ pub(crate) struct McpListenerPreferences {
 }
 
 impl Default for McpListenerPreferences {
-    /// The port and the closed state of Nota `Settings.McpPort`.
+    /// The port and the closed state of Nota `Settings.McpPort`, and the whole catalog that its
+    /// server offers without a selection (McpToolsets.cs:39-43).
     fn default() -> Self {
         Self {
             port: 3900,
-            toolsets: "core".into(),
+            toolsets: "all".into(),
             keep_on: None,
         }
     }
@@ -2646,6 +2946,19 @@ impl Default for MpeInputPreferences {
     }
 }
 
+/// What the Appearance page sets. It keeps each choice as it is made, like Nota
+/// (PreferencesWindow.cs:1008-1298). The other pages wait for Apply.
+#[derive(Clone, PartialEq)]
+pub(crate) struct AppearanceChoices {
+    classic: bool,
+    appearance: theme::Appearance,
+    user_dark_theme: Option<String>,
+    user_light_theme: Option<String>,
+    phrase_bars: crate::edit_grid::PhraseBars,
+    detail_tab_text: bool,
+    show_menu_bar: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -2675,6 +2988,7 @@ pub struct Preferences {
     pub open_detail_on_select: bool,
     pub(crate) detail_tab_text: bool,
     pub(crate) show_menu_bar: bool,
+    pub(crate) show_welcome_on_startup: bool,
     pub(crate) show_graphics_fps: bool,
     // The graphics preferences are loaded separately before eframe initializes.
     #[serde(skip)]
@@ -2690,6 +3004,16 @@ pub struct Preferences {
     performance_midi_inputs: BTreeSet<i32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     performance_midi_input_priority: Vec<i32>,
+    // As in Nota (io/AudioSessionManager.cpp:499-502), only the inputs that were switched off are
+    // remembered, and every other one plays. Settings from before this rule lack the second field.
+    // They keep the inputs that were chosen, and no others.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    disabled_midi_inputs: BTreeSet<i32>,
+    #[serde(default)]
+    play_new_midi_inputs: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) synthetic_midi: bool,
     // Live inventory is shared with the draft and never restored from saved preferences.
     #[serde(skip)]
     midi_inventory: Option<Arc<MidiSnapshot>>,
@@ -2700,10 +3024,12 @@ pub struct Preferences {
     pub(crate) synthetic_gamepads: bool,
     pub(crate) gamepad_enabled: bool,
     pub(crate) gamepad_octave: i8,
+    pub(crate) count_in_bars: u8,
     pub(crate) session_grid: SessionGridOrientation,
     pub(crate) session_inspector: bool,
     pub(crate) dock_placement: crate::workspace_ui::dock::Placement,
     pub(crate) clip_panel: crate::editor::ClipPanelPreferences,
+    pub(crate) clip_tools: crate::editor::ToolOptions,
     pub(crate) dock_sizes: crate::workspace_ui::dock::Sizes,
     pub(crate) metronome_sounds: crate::workspace_ui::metronome::SoundFiles,
     pub(crate) metronome_patterns: BTreeMap<String, crate::workspace_ui::metronome::Preset>,
@@ -2752,6 +3078,7 @@ impl Default for Preferences {
             open_detail_on_select: false,
             detail_tab_text: false,
             show_menu_bar: false,
+            show_welcome_on_startup: true,
             show_graphics_fps: false,
             graphics_options: Default::default(),
             arrangement_show_sections: true,
@@ -2763,16 +3090,22 @@ impl Default for Preferences {
             midi_mpe: Default::default(),
             performance_midi_inputs: BTreeSet::new(),
             performance_midi_input_priority: Vec::new(),
+            disabled_midi_inputs: BTreeSet::new(),
+            play_new_midi_inputs: true,
+            #[cfg(test)]
+            synthetic_midi: false,
             midi_inventory: None,
             audio_input_setups: BTreeMap::new(),
             #[cfg(test)]
             synthetic_gamepads: false,
             gamepad_enabled: false,
             gamepad_octave: 0,
+            count_in_bars: 0,
             session_grid: SessionGridOrientation::default(),
             session_inspector: false,
             dock_placement: Default::default(),
             clip_panel: Default::default(),
+            clip_tools: Default::default(),
             dock_sizes: Default::default(),
             metronome_sounds: Default::default(),
             metronome_patterns: BTreeMap::new(),
@@ -2796,6 +3129,37 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub(crate) fn appearance_choices(&self) -> AppearanceChoices {
+        AppearanceChoices {
+            classic: self.classic,
+            appearance: self.appearance,
+            user_dark_theme: self.user_dark_theme.clone(),
+            user_light_theme: self.user_light_theme.clone(),
+            phrase_bars: self.phrase_bars,
+            detail_tab_text: self.detail_tab_text,
+            show_menu_bar: self.show_menu_bar,
+        }
+    }
+
+    fn keep_appearance(&mut self, choices: AppearanceChoices) {
+        let AppearanceChoices {
+            classic,
+            appearance,
+            user_dark_theme,
+            user_light_theme,
+            phrase_bars,
+            detail_tab_text,
+            show_menu_bar,
+        } = choices;
+        self.classic = classic;
+        self.appearance = appearance;
+        self.user_dark_theme = user_dark_theme;
+        self.user_light_theme = user_light_theme;
+        self.phrase_bars = phrase_bars;
+        self.detail_tab_text = detail_tab_text;
+        self.show_menu_bar = show_menu_bar;
+    }
+
     fn user_theme_id(&self, light: bool) -> Option<&str> {
         if light {
             self.user_light_theme.as_deref()
@@ -2822,8 +3186,43 @@ impl Preferences {
         self.translations.translation(self.language)
     }
 
+    /// The inputs that are switched on. The first ones connect when there are too many.
     pub(crate) fn selected_midi_ports(&self) -> impl Iterator<Item = i32> + '_ {
-        self.performance_midi_input_priority.iter().copied()
+        let listed = self
+            .plays_new_midi_inputs()
+            .then(|| self.listed_midi_inputs())
+            .into_iter()
+            .flatten()
+            .filter(|id| {
+                !self.disabled_midi_inputs.contains(id)
+                    && !self.performance_midi_inputs.contains(id)
+            });
+        let chosen = self.performance_midi_input_priority.iter().copied();
+        chosen.chain(listed)
+    }
+
+    fn listed_midi_inputs(&self) -> impl Iterator<Item = i32> + '_ {
+        let ports = self.midi_devices().map_or(&[][..], |list| &list.inputs);
+        let listed = ports.iter().map(|port| port.id);
+        listed.filter(|&id| self.midi_input(id).is_some())
+    }
+
+    fn plays_new_midi_inputs(&self) -> bool {
+        #[cfg(test)]
+        let allowed = self.synthetic_midi;
+        #[cfg(not(test))]
+        let allowed = !crate::midi_inputs::no_devices();
+        self.play_new_midi_inputs && allowed
+    }
+
+    /// Choose whether an input plays from the moment it is connected. The listed ones stay as they are.
+    fn set_play_new_midi_inputs(&mut self, on: bool) {
+        let listed: Vec<_> = self.listed_midi_inputs().collect();
+        let selected: BTreeSet<_> = self.selected_midi_ports().collect();
+        self.play_new_midi_inputs = on;
+        for id in listed {
+            self.set_performance_midi_input(id, selected.contains(&id));
+        }
     }
 
     pub(crate) fn midi_devices(&self) -> Option<&ndms_io::MidiInventory> {
@@ -2850,10 +3249,17 @@ impl Preferences {
 
     pub(crate) fn set_performance_midi_input(&mut self, id: i32, enabled: bool) {
         if enabled {
-            if self.performance_midi_inputs.insert(id) {
+            self.disabled_midi_inputs.remove(&id);
+            let plays_anyway = self.plays_new_midi_inputs() && self.midi_input(id).is_some();
+            if !plays_anyway && self.performance_midi_inputs.insert(id) {
                 self.performance_midi_input_priority.push(id);
             }
-        } else if self.performance_midi_inputs.remove(&id) {
+            return;
+        }
+        if self.play_new_midi_inputs {
+            self.disabled_midi_inputs.insert(id);
+        }
+        if self.performance_midi_inputs.remove(&id) {
             self.performance_midi_input_priority
                 .retain(|&selected| selected != id);
         }
@@ -2918,8 +3324,18 @@ impl Preferences {
         prefs.render_workers = prefs.render_workers.map(|count| count.min(64));
         prefs.normalize_midi_input_priority();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
+        prefs.count_in_bars = prefs.count_in_bars.min(4);
         prefs.controller_lanes.normalize();
         prefs.appearance.normalize();
+        // Older profiles name a shifted symbol after what it types.
+        let saved = prefs.shortcuts.values_mut();
+        for binding in saved.chain(prefs.alternate_shortcuts.values_mut().flatten()) {
+            if binding.modifiers.shift
+                && let Some(plain) = keys::unshifted(binding.logical_key)
+            {
+                binding.logical_key = plain;
+            }
+        }
         // Profiles from before Fullscreen was registered may have used F11 elsewhere.
         let displaced = prefs.shortcuts.iter().find_map(|(&id, &binding)| {
             (!matches!(id, Fullscreen | UserTool(_))
@@ -2935,6 +3351,7 @@ impl Preferences {
             Save,
             SaveAs,
             SaveVersionWithNote,
+            Export,
             PasteBounced,
             Consolidate,
             Record,
@@ -2970,13 +3387,9 @@ impl Preferences {
                     default.logical_key,
                 );
                 let fallback = std::iter::once(alternate)
-                    .chain(
-                        Key::ALL
-                            .iter()
-                            .map(|&key| KeyboardShortcut::new(Modifiers::NONE, key)),
-                    )
+                    .chain(FUNCTION_KEYS.map(|key| KeyboardShortcut::new(Modifiers::NONE, key)))
                     .find(|&key| {
-                        valid_replacement(id, key)
+                        keys::refusal(id, key).is_none()
                             && commands().all(|(other, ..)| {
                                 prefs.binding(other) != key
                                     && prefs.slot_binding(other, Slot::Alternative) != Some(key)
@@ -3047,10 +3460,9 @@ impl Preferences {
         })
     }
 
-    pub fn piano_keys(&self) -> [Option<Key>; 34] {
+    pub fn piano_keys(&self) -> [Option<KeyboardShortcut>; 34] {
         std::array::from_fn(|index| {
             self.slot_binding(PIANO[index % PIANO.len()].0, Slot::ALL[index / PIANO.len()])
-                .map(|binding| binding.logical_key)
         })
     }
 
@@ -3113,51 +3525,68 @@ impl Preferences {
         text_focused: bool,
     ) -> Option<Key> {
         let bindings = self.bindings(command);
-        let mut found = None;
-        input.events.retain(|event| {
-            let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
-            if bindings.into_iter().flatten().any(|binding| {
-                (!text_focused || binding.modifiers.command)
-                    && (command != Quit || !cfg!(target_os = "macos") || !modifiers.ctrl)
-                    && *key == binding.logical_key
-                    && modifiers.matches_exact(binding.modifiers)
-            }));
-            if matches
-                && let Event::Key { key, .. } = event
-                && !(matches!(
-                    command,
-                    Quit | Fullscreen
-                        | OpenMenu
-                        | AutomationMode
-                        | MaximizeClip
-                        | PopOutDetail
-                        | ModularFit
-                        | ModularBypass
-                        | EditCancel
-                        | CycleDetailTab
-                        | GroupDevices
-                        | UngroupDevices
-                        | LaunchSelection
-                        | RenameSession
-                        | ToggleAssistant
-                        | PasteBounced
-                        | Consolidate
-                        | GroupTracks
-                        | UngroupTracks
-                        | Loop
-                        | ShowPlayhead
-                        | LoopRecordMode
-                        | Play
-                        | PlayPause
-                        | Stop
-                        | Record
-                        | RetryTake
-                        | Metronome
-                ) && matches!(event, Event::Key { repeat: true, .. }))
-            {
-                found.get_or_insert(*key);
+        let types_nothing = |binding: KeyboardShortcut| {
+            if command == ToggleAssistant {
+                is_chord(binding)
+            } else {
+                binding.modifiers.command || binding.modifiers.ctrl
             }
-            !matches
+        };
+        let once = matches!(
+            command,
+            Quit | Fullscreen
+                | OpenMenu
+                | AutomationMode
+                | MaximizeClip
+                | PopOutDetail
+                | ModularFit
+                | ModularBypass
+                | EditCancel
+                | CycleDetailTab
+                | GroupDevices
+                | UngroupDevices
+                | LaunchSelection
+                | RenameSession
+                | ToggleAssistant
+                | PasteBounced
+                | Consolidate
+                | GroupTracks
+                | UngroupTracks
+                | Loop
+                | ShowPlayhead
+                | LoopRecordMode
+                | Play
+                | PlayPause
+                | Stop
+                | Record
+                | RetryTake
+                | Metronome
+        );
+        // The menu repeats the keys it can show. Any other key runs its command once per press.
+        let from_menu = matches!(
+            command,
+            New | Open
+                | Save
+                | SaveAs
+                | SaveVersionWithNote
+                | Export
+                | Undo
+                | Redo
+                | Rename
+                | ZoomIn
+                | ZoomOut
+        );
+        let mut found = None;
+        take_presses(input, |key, modifiers, repeat| {
+            let Some(binding) = bindings.into_iter().flatten().find(|&binding| {
+                (!text_focused || types_nothing(binding)) && is_pressed(binding, key, modifiers)
+            }) else {
+                return false;
+            };
+            if !repeat || !once && (!from_menu || fits_menu(binding)) {
+                found.get_or_insert(key);
+            }
+            true
         });
         found
     }
@@ -3177,24 +3606,16 @@ impl Preferences {
             .next()
             .filter(|binding| fits_menu(*binding));
         let mut runs = false;
-        input.events.retain(|event| {
-            let Event::Key {
-                key,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } = event
+        take_presses(input, |key, modifiers, repeat| {
+            let Some(binding) = bindings
+                .into_iter()
+                .flatten()
+                .find(|&binding| is_pressed(binding, key, modifiers))
             else {
-                return true;
-            };
-            let Some(binding) = bindings.into_iter().flatten().find(|binding| {
-                *key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
-            }) else {
-                return true;
+                return false;
             };
             runs |= !repeat || floating || menu_key == Some(binding);
-            false
+            true
         });
         runs
     }
@@ -3207,7 +3628,7 @@ impl Preferences {
     fn conflict(&self) -> Option<&'static str> {
         for (index, (id, _, default)) in commands().enumerate() {
             let binding = self.binding(id);
-            if binding != default && (id.is_fixed() || !valid_replacement(id, binding)) {
+            if binding != default && keys::refusal(id, binding).is_some() {
                 return Some("Reserved shortcut");
             }
             if let Some((_, label, _)) = commands().take(index).find(|(previous, ..)| {
@@ -3222,15 +3643,7 @@ impl Preferences {
 
 /// A chord or a bare F1–F12, the keys a menu item can show.
 fn fits_menu(binding: KeyboardShortcut) -> bool {
-    use Key::{F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12};
-    let modifiers = binding.modifiers;
-    modifiers.command
-        || modifiers.ctrl
-        || modifiers.alt
-        || matches!(
-            binding.logical_key,
-            F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12
-        )
+    is_chord(binding) || FUNCTION_KEYS.contains(&binding.logical_key)
 }
 
 fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {
@@ -3249,108 +3662,8 @@ fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> b
             | (RenameSession, Rename)
             | (ClipToolHoldSecondary, CycleDetailTab)
             | (CycleDetailTab, ClipToolHoldSecondary)
-    ) || matches!((a, b), (EditSplit, Export) | (Export, EditSplit))
-        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::E)
-        || matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
-            && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
-}
-
-fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
-    if PIANO.iter().any(|(id, ..)| *id == command) {
-        let key = binding.logical_key.name();
-        return binding.modifiers == Modifiers::NONE
-            && key.len() == 1
-            && key.as_bytes()[0].is_ascii_alphabetic();
-    }
-    let m = binding.modifiers;
-    let key = binding.logical_key;
-    if m.ctrl
-        || m.mac_cmd
-        || matches!(
-            key,
-            Key::Escape | Key::Tab | Key::Enter | Key::Delete | Key::Backspace
-        )
-    {
-        return false;
-    }
-    if (editor_keys::row(command).is_some() || command.clip_default().is_some())
-        && !m.command
-        && matches!(
-            key,
-            Key::ArrowUp
-                | Key::ArrowDown
-                | Key::ArrowLeft
-                | Key::ArrowRight
-                | Key::Num0
-                | Key::Num1
-                | Key::Num2
-                | Key::Num3
-                | Key::Num4
-                | Key::Num5
-                | Key::Num6
-                | Key::Num7
-                | Key::Num8
-                | Key::Num9
-        )
-    {
-        return true;
-    }
-    if m.command {
-        if cfg!(target_os = "macos")
-            && (key == Key::Q
-                || !m.alt
-                    && matches!(
-                        (m.shift, key),
-                        (false, Key::Space | Key::Backtick)
-                            | (true, Key::Num3 | Key::Num4 | Key::Num5)
-                    ))
-        {
-            return false;
-        }
-        if cfg!(target_os = "linux")
-            && m.alt
-            && !m.shift
-            && matches!(
-                key,
-                Key::F1
-                    | Key::F2
-                    | Key::F3
-                    | Key::F4
-                    | Key::F5
-                    | Key::F6
-                    | Key::F7
-                    | Key::F8
-                    | Key::F9
-                    | Key::F10
-                    | Key::F11
-                    | Key::F12
-            )
-        {
-            return false;
-        }
-        return !matches!(
-            key,
-            Key::A | Key::C | Key::V | Key::X | Key::W | Key::H | Key::M
-        );
-    }
-    if m.alt && !m.shift && key == Key::F4 && !cfg!(target_os = "macos") {
-        return false;
-    }
-    matches!(
-        key,
-        Key::F1
-            | Key::F2
-            | Key::F3
-            | Key::F4
-            | Key::F5
-            | Key::F6
-            | Key::F7
-            | Key::F8
-            | Key::F9
-            | Key::F10
-            | Key::F11
-            | Key::F12
-    )
+    ) || matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
+        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3609,6 +3922,11 @@ impl Page {
                 );
                 settings_switch(
                     ui,
+                    &mut draft.show_welcome_on_startup,
+                    tr("Show the start screen on startup"),
+                );
+                settings_switch(
+                    ui,
                     &mut draft.open_detail_on_select,
                     tr("Open the detail panel when you select a track or clip"),
                 );
@@ -3619,10 +3937,7 @@ impl Page {
                     &mut draft.record_version_history,
                     tr("Record a version on save"),
                 );
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 ui.small(tr("Existing versions stay unless you confirm removal. You can also remove them later in History options on a saved working copy."));
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                ui.small(tr("Turning this off keeps existing versions."));
             }
             Page::Shortcuts => {
                 ui.strong(tr("Velocity wheel"));
@@ -3778,7 +4093,7 @@ pub struct Settings {
     translation_error: Option<String>,
     translation_catalog: translations::Catalog,
     restart_for_settings: Option<Restart>,
-    page: Page,
+    pub(crate) page: Page,
     reveal_settings_page: bool,
     graphics: graphics::Graphics,
     appearance_editor: appearance::Editor,
@@ -3901,7 +4216,7 @@ fn midi_input_choices(
         .filter(|id| draft.midi_input(*id).is_none())
         .collect();
     let mut choose = |ui: &mut egui::Ui, id, label: &str, available| {
-        let mut selected = draft.performance_midi_inputs.contains(&id);
+        let mut selected = draft.selected_midi_ports().any(|selected| selected == id);
         let over_limit =
             available && selected && !draft.approved_midi_ports().any(|approved| approved == id);
         let label = if selected && available {
@@ -3946,6 +4261,11 @@ fn midi_input_choices(
             ui.push_id(port.id, |ui| choose(ui, port.id, &name, true));
         }
     }
+    let mut play_new = draft.play_new_midi_inputs;
+    if settings_switch(ui, &mut play_new, tr("Play new MIDI inputs automatically")).changed() {
+        draft.set_play_new_midi_inputs(play_new);
+    }
+    ui.small(tr("Switch an input off to stop listening to it."));
     refresh
 }
 
@@ -3983,13 +4303,14 @@ impl Settings {
     }
 
     pub(crate) fn poll_midi_inventory(&mut self, ctx: &Context, sharing: bool) {
-        if !sharing
-            && self.current.performance_midi_inputs.is_empty()
-            && !(self.is_open() && self.page == Page::Midi)
-        {
+        let used = sharing
+            || self.current.selected_midi_ports().next().is_some()
+            || self.is_open() && self.page == Page::Midi;
+        if !used && !self.current.plays_new_midi_inputs() {
             return;
         }
-        let interval = std::time::Duration::from_secs(1);
+        // Without an input to follow, only a new keyboard matters.
+        let interval = std::time::Duration::from_secs(if used { 1 } else { 2 });
         if self
             .midi_refreshed
             .is_none_or(|last| last.elapsed() >= interval)
@@ -4307,6 +4628,7 @@ impl Settings {
         }) {
             self.draft = None;
             self.appearance_editor.take_catalog();
+            theme::list_card_fonts(ctx, []);
             self.render_appearance(ctx);
         }
     }
@@ -4506,12 +4828,9 @@ impl Settings {
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
-        let before = (
-            draft.classic,
-            draft.appearance,
-            draft.user_dark_theme.clone(),
-            draft.user_light_theme.clone(),
-        );
+        let before = draft.appearance_choices();
+        let picking = self.appearance_editor.picking();
+        let mut kept = false;
         let mut apply = false;
         let mut refresh_midi = false;
         let mut restart = None;
@@ -4627,8 +4946,15 @@ impl Settings {
                                     self.plugin_scan_root.as_deref(),
                                 );
                                 if let Some((editor, session)) = plugin_target.as_mut() {
-                                    if let Some((format, path)) = selected {
-                                        editor.select_discovered_plugin(session, format, path);
+                                    if let Some(selected) = selected {
+                                        match selected {
+                                            plugin_scan::Candidate::File(format, path) => {
+                                                editor.select_discovered_plugin(session, format, path)
+                                            }
+                                            plugin_scan::Candidate::Unit(unit) => {
+                                                editor.select_registered_unit(session, unit)
+                                            }
+                                        }
                                         ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                                     }
                                     if let Some(roots) = editor.review_discovered_plugins(
@@ -4676,6 +5002,10 @@ impl Settings {
                                     can_change_storage,
                                     &mut connection_panel,
                                 );
+                                // A custom colour is kept when its picker closes.
+                                kept = self.page == Page::Appearance
+                                    && !self.appearance_editor.picking()
+                                    && (picking || draft.appearance_choices() != before);
                                 if self.page == Page::Library {
                                     ui.separator();
                                     storage::show(
@@ -4753,10 +5083,13 @@ impl Settings {
                 }
             });
         });
-        let changed = before.0 != draft.classic
-            || before.1 != draft.appearance
-            || before.2 != draft.user_dark_theme
-            || before.3 != draft.user_light_theme;
+        let changed = before != draft.appearance_choices();
+        if kept {
+            self.current.keep_appearance(draft.appearance_choices());
+            if let Some(themes) = self.appearance_editor.catalog() {
+                self.themes = themes.clone();
+            }
+        }
         let refreshed = self.appearance_editor.take_refreshed();
         if self.appearance_editor.take_catalog_reload() {
             self.catalog_themes.refresh(ctx);
@@ -4785,6 +5118,9 @@ impl Settings {
         if close || self.page != Page::Connections {
             self.connections.leave();
         }
+        if close || self.page != Page::Appearance {
+            theme::list_card_fonts(ctx, []);
+        }
         if close {
             self.translation_catalog.discard();
             self.plugin_scan_editor = plugin_scan::Editor::default();
@@ -4810,6 +5146,7 @@ impl Settings {
                 remote_listener: self.current.remote_listener,
                 last_update_check: self.current.last_update_check,
                 clip_panel: self.current.clip_panel,
+                clip_tools: self.current.clip_tools,
                 dock_sizes: std::mem::take(&mut self.current.dock_sizes),
                 recent_instruments: std::mem::take(&mut self.current.recent_instruments),
                 ..self.draft.take().unwrap()
@@ -5548,6 +5885,159 @@ mod tests {
         assert_eq!(prefs.approved_midi_ports().collect::<Vec<_>>(), [8, -2]);
     }
 
+    fn keyboards(ids: impl IntoIterator<Item = i32>) -> Result<ndms_io::MidiInventory, String> {
+        let port = |id| ndms_io::MidiPortInfo {
+            id,
+            name: format!("Keyboard {id}"),
+        };
+        Ok(ndms_io::MidiInventory {
+            backend: Some("synthetic"),
+            inputs: ids.into_iter().map(port).collect(),
+            outputs: Vec::new(),
+            error: None,
+        })
+    }
+
+    /// Settings read from `storage` on a machine that lists these keyboards.
+    fn with_keyboards(storage: &Store, ids: impl IntoIterator<Item = i32>) -> Settings {
+        let mut settings = Settings {
+            current: Preferences::load(Some(storage)),
+            ..Default::default()
+        };
+        settings.current.synthetic_midi = true;
+        settings.set_midi_inventory(keyboards(ids));
+        settings
+    }
+
+    fn active(preferences: &Preferences) -> Vec<i32> {
+        preferences.approved_midi_ports().collect()
+    }
+
+    /// io/AudioSessionManager.cpp:489-502 remembers only the inputs that were switched off, and
+    /// io/midi/MidiTypes.h:12 connects the first 16 of the others.
+    #[test]
+    fn f0691_f2070_every_input_plays_until_it_is_switched_off() {
+        let mut storage = Store(String::new());
+        let mut settings = with_keyboards(&storage, [1, 2, 3]);
+        assert_eq!(active(&settings.current), [1, 2, 3]);
+        assert_eq!(
+            settings.selected_midi_sources(),
+            [(1, true), (2, true), (3, true)]
+        );
+
+        settings.current.set_performance_midi_input(2, false);
+        settings.current.set_performance_midi_input(3, false);
+        settings.current.set_performance_midi_input(3, true);
+        assert_eq!(active(&settings.current), [1, 3]);
+        eframe::set_value(&mut storage, "preferences", &settings.current);
+        let saved = Preferences::load(Some(&storage));
+        assert_eq!(saved.disabled_midi_inputs, BTreeSet::from([2]));
+        assert!(saved.performance_midi_inputs.is_empty());
+
+        // A new keyboard plays, one that was switched off stays off, and one that left is gone.
+        let mut settings = with_keyboards(&storage, [2, 3, 4]);
+        assert_eq!(active(&settings.current), [3, 4]);
+        assert_eq!(settings.current.selected_midi_ports().count(), 2);
+        settings.set_midi_inventory(keyboards(1..=18));
+        let first = (1..=17).filter(|&id| id != 2).collect::<Vec<_>>();
+        assert_eq!(active(&settings.current), first);
+        assert!(settings.current.midi_input_limit_warning().is_some());
+        settings.set_midi_inventory(Err("Offline".into()));
+        assert!(active(&settings.current).is_empty());
+    }
+
+    #[test]
+    fn f2070_settings_from_before_keep_exactly_the_chosen_inputs() {
+        for (saved, chosen) in [
+            ("(classic:true)", vec![]),
+            ("(performance_midi_inputs:[2])", vec![2]),
+            (
+                "(performance_midi_inputs:[1,3],performance_midi_input_priority:[3,1])",
+                vec![3, 1],
+            ),
+        ] {
+            let mut storage = Store(saved.into());
+            for _ in 0..2 {
+                let settings = with_keyboards(&storage, [1, 2, 3, 4]);
+                assert_eq!(active(&settings.current), chosen, "{saved}");
+                eframe::set_value(&mut storage, "preferences", &settings.current);
+            }
+
+            // The switch changes what happens to the next keyboard, and no listed one.
+            let mut settings = with_keyboards(&storage, [1, 2, 3, 4]);
+            settings.current.set_play_new_midi_inputs(true);
+            assert_eq!(active(&settings.current), chosen, "{saved}");
+            eframe::set_value(&mut storage, "preferences", &settings.current);
+            let mut settings = with_keyboards(&storage, [1, 2, 3, 4, 5]);
+            let mut with_new = chosen.clone();
+            with_new.push(5);
+            assert_eq!(active(&settings.current), with_new, "{saved}");
+
+            settings.current.set_play_new_midi_inputs(false);
+            assert_eq!(active(&settings.current), with_new, "{saved}");
+            settings.set_midi_inventory(keyboards(1..=6));
+            assert_eq!(active(&settings.current), with_new, "{saved}");
+        }
+    }
+
+    #[test]
+    fn f2070_the_midi_page_switches_a_playing_input_off() {
+        use egui::{Event, RawInput, accesskit};
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let mut settings = with_keyboards(&Store(String::new()), [1, 2]);
+        settings.current.language = Language::English;
+        settings.open();
+        settings.open_midi();
+        let frame = |settings: &mut Settings, events| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 1000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                settings.show(ctx, true, &[], &[], None, |_, _, _| ())
+            })
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+        };
+        let click = |settings: &mut Settings, label| {
+            frame(settings, vec![]);
+            let nodes = frame(settings, vec![]);
+            let (target, _) = nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some(label) && node.supports_action(accesskit::Action::Click)
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            let press = Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: *target,
+                data: None,
+            });
+            frame(settings, vec![press]);
+        };
+        click(&mut settings, "Keyboard 2 · Waiting for connection");
+        assert_eq!(active(&settings.current), [1, 2]);
+        click(&mut settings, "Apply");
+        assert_eq!(active(&settings.current), [1]);
+
+        settings.open();
+        settings.open_midi();
+        click(&mut settings, "Keyboard 2");
+        click(&mut settings, "Play new MIDI inputs automatically");
+        click(&mut settings, "Apply");
+        assert_eq!(active(&settings.current), [1, 2]);
+        settings.set_midi_inventory(keyboards(1..=3));
+        assert_eq!(active(&settings.current), [1, 2]);
+    }
+
     #[test]
     fn gamepad_preferences_are_opt_in_and_preserve_the_octave() {
         let mut storage = Store("(classic:true)".into());
@@ -5762,7 +6252,7 @@ mod tests {
                 .piano_keys()
                 .into_iter()
                 .flatten()
-                .map(|key| key.name())
+                .map(|key| key.logical_key.name())
                 .collect::<String>(),
             "AWSEDFTGYHUJKZXCV"
         );
@@ -5775,11 +6265,14 @@ mod tests {
             .shortcuts
             .insert(PianoC, KeyboardShortcut::new(Modifiers::COMMAND, Key::R));
         assert!(prefs.conflict().is_some());
+        let free = KeyboardShortcut::new(Modifiers::SHIFT, Key::R);
+        prefs.shortcuts.insert(PianoC, free);
+        assert!(prefs.conflict().is_none());
         prefs.shortcuts.insert(PianoC, bare(Key::R));
         assert!(prefs.conflict().is_none());
         let decoded: Preferences =
             serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
-        assert_eq!(decoded.piano_keys()[0], Some(Key::R));
+        assert_eq!(decoded.piano_keys()[0], Some(bare(Key::R)));
     }
 
     #[test]

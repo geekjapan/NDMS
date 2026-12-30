@@ -5,6 +5,7 @@ use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId};
 use serde_json::json;
 
 mod commands;
+mod envelope_edits;
 #[cfg(any(
     target_os = "macos",
     all(target_os = "linux", target_pointer_width = "64")
@@ -303,7 +304,7 @@ fn palette_form_checks_typed_arguments_and_does_not_submit_after_review_changes(
         "count": 3, "gain": 0.5, "name": "synthetic", "on": true, "shape": "bend", "track": track
     }).as_object().unwrap().clone());
 
-    form.fields[0] = Field::Number("1.75".into());
+    form.fields[0] = Field::Number("many".into());
     let (nodes, outcome) = show(
         &mut form,
         Some(&tool),
@@ -311,9 +312,20 @@ fn palette_form_checks_typed_arguments_and_does_not_submit_after_review_changes(
     );
     assert!(node(&nodes, "Run").is_disabled());
     assert!(matches!(outcome, FormOutcome::Wait));
-    form.fields[0] = Field::Number("-1".into());
-    let (nodes, _) = show(&mut form, Some(&tool), vec![]);
-    assert!(node(&nodes, "Run").is_disabled());
+    // Nota.App/Scripting/UserToolForm.cs 153-156 rounds an integer and keeps it in its range.
+    for (typed, count) in [("1.75", 2), ("-1", 0)] {
+        form.fields[0] = Field::Number(typed.into());
+        let (nodes, outcome) = show(
+            &mut form,
+            Some(&tool),
+            vec![key(Key::Enter, Modifiers::NONE)],
+        );
+        assert!(!node(&nodes, "Run").is_disabled());
+        let FormOutcome::Run(action) = outcome else {
+            panic!("Enter must submit {typed:?}");
+        };
+        assert_eq!(action.synthetic_form_arguments().unwrap()["count"], count);
+    }
     form.fields[0] = Field::Number("7".into());
     let (nodes, outcome) = show(&mut form, None, vec![key(Key::Enter, Modifiers::NONE)]);
     assert!(node(&nodes, "Run").is_disabled());
@@ -398,7 +410,16 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
         }
         app.recording_tick(&ctx);
         assert!(app.recording.capturing());
-        let tempo = app.workspace.as_ref().unwrap().song.base_bpm;
+        // Nota EngineRecordingMidi.cpp 402-407: tapping during a running Arrangement take writes
+        // a step to the master Tempo lane rather than changing base_bpm.
+        let tempo = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .playback_tempo()
+            .unwrap()
+            .clock_bpm(app.playback.beat);
         assert!((tempo - bpm).abs() < 1e-9, "{tempo} BPM");
     }
     app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
@@ -407,7 +428,15 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
-    assert!((app.workspace.as_ref().unwrap().song.base_bpm - 100.0).abs() < 1e-9);
+    let map = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .playback_tempo()
+        .unwrap();
+    assert!(map.has_tempo_lane());
+    assert!((map.clock_bpm(app.playback.beat) - 100.0).abs() < 1e-9);
 }
 
 fn activate_device(app: &mut Desktop, ctx: &Context, modifiers: Modifiers) {
@@ -695,6 +724,156 @@ fn f1880_palette_replaces_the_focused_chain_card_and_preserves_its_neighbor() {
     assert_eq!(audio_kinds(&app), [4, 7]);
 }
 
+fn master_kinds(app: &Desktop) -> Vec<i64> {
+    let session = &app.workspace.as_ref().unwrap().session;
+    crate::song::array(&session.document().manifest()["master"]["devices"])
+        .iter()
+        .map(|device| device["builtinKind"].as_i64().unwrap())
+        .collect()
+}
+
+/// Master with a Utility and an Auto Filter, shown in the device chain.
+fn master_chain(ctx: &Context) -> Desktop {
+    let mut app = desktop(ctx);
+    let effects =
+        [4, 7].map(|kind| ndms_session::Command::AppendMasterBuiltinEffect { kind, preset: None });
+    app.dispatch(Action::Commands(effects.to_vec()), ctx);
+    app.workspace.as_mut().unwrap().arrangement.select_master();
+    app.show_devices_detail();
+    frame(&mut app, ctx, vec![]);
+    app
+}
+
+#[test]
+fn f1880_palette_adds_audio_effects_to_the_master_chain() {
+    let ctx = Context::default();
+    let mut app = master_chain(&ctx);
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("+compressor".into())],
+    );
+    node(&nodes, "→ Master · after Auto Filter");
+    activate_device(&mut app, &ctx, Modifiers::SHIFT);
+    assert_eq!(master_kinds(&app), [4, 7, 1]);
+    assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
+    assert!(app.palette.is_some());
+
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "→ Master · after Compressor");
+    activate_device(&mut app, &ctx, Modifiers::NONE);
+    assert_eq!(master_kinds(&app), [4, 7, 1, 1]);
+    assert!(app.palette.is_none());
+    assert!(app.palette_undo.is_some());
+    app.dispatch(Action::Undo, &ctx);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(master_kinds(&app), [4, 7]);
+    assert!(audio_kinds(&app).is_empty());
+}
+
+#[test]
+fn f1880_palette_places_a_preset_beside_the_selected_master_card_or_replaces_it() {
+    use ndms_session::{DeviceKind, TrackId};
+
+    let ctx = Context::default();
+    for (modifiers, kinds) in [
+        (Modifiers::NONE, vec![4, 0, 7]),
+        (Modifiers::ALT, vec![0, 7]),
+    ] {
+        let mut app = master_chain(&ctx);
+        let (nodes, _) = frame(&mut app, &ctx, vec![]);
+        // The mixer strip above the chain lists the same device.
+        let utility = nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.label() == Some("Utility") && node.supports_action(AccessAction::Click)
+            })
+            .max_by(|(_, a), (_, b)| a.bounds().unwrap().y0.total_cmp(&b.bounds().unwrap().y0))
+            .map(|(id, _)| *id)
+            .expect("Utility device card");
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: AccessAction::Click,
+                target: utility,
+                data: None,
+            })],
+        );
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("#sub rumble filter".into())],
+        );
+        node(&nodes, "→ Master · after Utility");
+        activate_device(&mut app, &ctx, modifiers);
+        assert_eq!(master_kinds(&app), kinds);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let index = kinds.iter().position(|kind| *kind == 0).unwrap();
+        let master = &session.document().manifest()["master"]["devices"][index];
+        assert_eq!(master["preset"]["id"], "eq/Sub Rumble Filter");
+        assert_eq!(
+            app.device_editor.palette_anchor(session, TrackId::MASTER),
+            session.device_id(TrackId::MASTER, DeviceKind::Audio, index)
+        );
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(master_kinds(&app), [4, 7]);
+    }
+}
+
+#[test]
+fn f1880_palette_keeps_midi_effects_off_the_master_and_starts_a_track_for_instruments() {
+    let ctx = Context::default();
+    let mut app = master_chain(&ctx);
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("+arpeggiator".into())],
+    );
+    node(&nodes, "MIDI effects require an instrument track.");
+    app.dispatch(Action::TogglePalette, &ctx);
+
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("+keys".into())]);
+    node(&nodes, "→ New instrument track");
+    activate_device(&mut app, &ctx, Modifiers::NONE);
+    let workspace = app.workspace.as_ref().unwrap();
+    assert_eq!(
+        crate::song::array(&workspace.session.document().manifest()["tracks"]).len(),
+        2
+    );
+    assert_eq!(master_kinds(&app), [4, 7]);
+}
+
+#[test]
+fn f1880_palette_adds_an_approved_plugin_to_the_master_bypassed() {
+    use ndms_plugins::{PluginDescriptor, PluginId};
+
+    let ctx = Context::default();
+    let mut app = master_chain(&ctx);
+    let plugin = PluginDescriptor {
+        sidechain: None,
+        id: PluginId::Vst2(12),
+        name: "Synthetic echo".into(),
+        vendor: Some("Synthetic Audio".into()),
+        category: Some("Delay".into()),
+        instrument: false,
+        version: 1,
+    };
+    app.device_editor.palette_catalog_fixture = vec![plugin.clone()];
+    open(&mut app, &ctx);
+    frame(&mut app, &ctx, vec![egui::Event::Text("+echo vst2".into())]);
+    activate_device(&mut app, &ctx, Modifiers::NONE);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let saved = &session.document().manifest()["master"]["devices"][2];
+    assert_eq!(saved["pluginId"], plugin.id.to_string());
+    assert_eq!(saved["pluginName"], "Synthetic echo");
+    assert_eq!(saved["bypassed"], true);
+}
+
 #[test]
 fn palette_fade_at_splits_commits_one_edit_to_both_sides() {
     let ctx = Context::default();
@@ -796,16 +975,32 @@ fn f1880_palette_commands_use_the_live_view_and_project_history() {
     dispatch(&mut app, stale);
     assert!(metronome(&app));
 
-    for (query, label, expected) in [
-        (">undo", &undo, false),
-        (">redo", &redo, true),
-        (">metronome", &metronome_row, false),
+    // The metronome is not an undo step (EngineTransport.cpp:203-208), so it keeps its state.
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::SetVolume {
+            track,
+            value: 0.25,
+        }]),
+        &ctx,
+    );
+    let volume = |app: &Desktop| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        session.document().manifest()["tracks"][0]["volume"].as_f64()
+    };
+    for (query, label, clicks, level, notice) in [
+        (">undo", &undo, true, None, Some("Undo")),
+        (">redo", &redo, true, Some(0.25), Some("Redo")),
+        (">metronome", &metronome_row, false, Some(0.25), None),
     ] {
         let nodes = search(&mut app, query);
         assert!(!node(&nodes, label).is_disabled());
         let actions = enter(&mut app);
         dispatch(&mut app, actions);
-        assert_eq!(metronome(&app), expected);
+        assert_eq!((metronome(&app), volume(&app)), (clicks, level));
+        // MainWindow.Menu.cs:61-72
+        let shown = app.notice.as_ref().map(|notice| notice.message.as_str());
+        assert_eq!(shown, notice);
         assert!(app.palette.is_none());
     }
     for (query, label, expected) in [
@@ -1689,5 +1884,32 @@ fn f0100_palette_finds_the_save_version_command_and_checks_history_settings() {
             frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
             assert!(app.modal.is_none());
         }
+    }
+}
+
+// Nota.App/Scripting/UserToolForm.cs 153-156 and 190-201.
+#[test]
+fn f2320_a_tool_form_names_its_fields_and_moves_numbers_into_their_range() {
+    for (name, label) in [
+        ("keepDownbeats", "Keep downbeats"),
+        ("keep_downbeats", "Keep downbeats"),
+        ("bpm", "Bpm"),
+        ("trackID", "Track id"),
+        ("_wet__mix_", "Wet mix"),
+    ] {
+        assert_eq!(parameter_label(name), label);
+    }
+    for (parameter, typed, value) in [
+        (json!({"type":"int","max":200}), "400", Ok(json!(200))),
+        (json!({"type":"int","min":10}), "-3", Ok(json!(10))),
+        (json!({"type":"int"}), "4.5", Ok(json!(4))),
+        (json!({"type":"int"}), "5.5", Ok(json!(6))),
+        (json!({"type":"number","min":0.5}), "0.25", Ok(json!(0.5))),
+        (json!({"type":"number","min":0.5}), "0.75", Ok(json!(0.75))),
+        (json!({"type":"number"}), "wide", Err("enter a number")),
+    ] {
+        let parameter: ToolParameter = serde_json::from_value(parameter).unwrap();
+        let value = value.map(Some);
+        assert_eq!(Field::Number(typed.into()).value(&parameter), value);
     }
 }

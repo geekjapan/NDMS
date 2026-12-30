@@ -396,7 +396,8 @@ fn desktop_mixer_mcp_publishes_current_engine_levels_with_the_mixer_hidden() {
     app.playback.show_mixer_meters(false);
     toggle(&mut app, &ctx, "Share live track and master levels");
     app.sync_mcp_grants().unwrap();
-    assert_tools(&mut app, false, false);
+    // Shared levels read as silence until the engine has some (MixerTools.cs:37-51).
+    assert_tools(&mut app, true, false);
     wait(&mut app);
     assert_tools(&mut app, true, false);
     assert!(!http_tests::publishes(&mut app, "get_engine_info"));
@@ -437,11 +438,11 @@ fn desktop_mixer_mcp_publishes_current_engine_levels_with_the_mixer_hidden() {
         )
         .unwrap();
     app.sync_mcp_grants().unwrap();
-    assert_tools(&mut app, false, false);
+    assert_tools(&mut app, true, false);
 
     app.playback.replace_project();
     app.sync_mcp_grants().unwrap();
-    assert_tools(&mut app, false, false);
+    assert_tools(&mut app, true, false);
 }
 
 #[test]
@@ -551,10 +552,14 @@ fn f2248_monitor_control_requires_separate_local_and_mcp_grants_and_follows_undo
         );
         std::thread::sleep(Duration::from_millis(6));
     }
-    for (name, expected) in [("undo", false), ("redo", true)] {
-        assert_eq!(result(&call(&mut app, &ctx, name, json!({}), |_| {})), true);
+    // Monitoring is not an undo step (EngineRecordingInputs.cpp:231).
+    for name in ["undo", "redo"] {
+        assert_eq!(
+            result(&call(&mut app, &ctx, name, json!({}), |_| {})),
+            false
+        );
         app.recording_tick(&ctx);
-        assert_eq!(read(&mut app), expected);
+        assert_eq!(read(&mut app), true);
     }
     assert!(
         result(&call(

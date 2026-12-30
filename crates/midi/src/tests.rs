@@ -452,7 +452,7 @@ fn controller_pickup_role_articulation_and_polyphonic_expression() {
             "midiClips": [{ "startBeat": 1, "lengthBeats": 2,
                 "notes":[
                     {"pitch":60,"start":0,"length":1,"articulation":5, "mpe":{"bend":[0,-1,0.5,-2], "bendRoute":[0,67]}},
-                    {"pitch":60,"start":0,"length":1,"channel":4,"mpe":{"bend":[0,1], "pressure":[0,0.5]}},
+                    {"pitch":60,"start":0,"length":1,"mpe":{"bend":[0,1], "bendRoute":[0,68], "pressure":[0,0.5]}},
                     {"pitch":75,"start":0,"length":1,"muted":true},
                     {"pitch":76,"start":0,"length":1,"probability":0}
                 ],
@@ -792,9 +792,12 @@ unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
 static TEST_ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn dense_timeline(sample_rate: u32) -> MidiTimeline {
-    let chord: Vec<_> = (0..1024).map(|index| {
-        json!({ "pitch": index % 128, "length": 0.25, "velocity":0.5, "channel": index % 16 + 1 })
-    }).collect();
+    let chord: Vec<_> = (0..1024)
+        .map(|index| {
+            json!({ "pitch": index % 128, "length": 0.25, "velocity":0.5,
+            "mpe":{"bendRoute":[0, 65 + index % 16]} })
+        })
+        .collect();
     prepare_fixture(
         json!([{ "type":1, "instrument":{"externalMidi":{"roleId":"stage","channel":0}},
             "midiClips":[{"lengthBeats":1,"notes":chord}],
@@ -1606,7 +1609,7 @@ fn short_wraps_release_and_replay_only_arrangement_switches_without_allocating()
         }
         let mut edges = Vec::with_capacity(16);
         let collect = |edges: &mut Vec<_>, event: MidiEvent| {
-            if let MidiEventKind::ArticulationAction(action) = event.kind {
+            if let MidiEventKind::ArticulationAction { action, .. } = event.kind {
                 edges.push((event.track, event.frame_offset, action));
             }
         };
@@ -1898,8 +1901,8 @@ fn pattern_clearing_a_playing_slot_releases_the_last_channel_and_keeps_queued_la
             json!({"launchQuant":0}),
         )
     };
-    let mut old = prepare(json!([{"pitch":60,"start":0,"length":0.9,"channel":7,
-        "velocity":0.8,"mpe":{"pressure":[0.0,0.5,0.75,0.9]}}]));
+    let mut old = prepare(json!([{"pitch":60,"start":0,"length":0.9,
+        "velocity":0.8,"mpe":{"bendRoute":[0,71],"pressure":[0.0,0.5,0.75,0.9]}}]));
     let mut cleared = prepare(json!([]));
     let mut player = old.new_player();
     player.queue_slot(&old, 0, 1).unwrap();

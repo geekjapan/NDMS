@@ -5,7 +5,7 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use ndms_project::ProjectDocument;
@@ -42,7 +42,6 @@ pub(crate) fn call(
     app.tick_mcp(ctx);
     app.sync_mcp_grants().unwrap();
     let address = app.mcp.server.as_ref().unwrap().local_addr();
-    let timeout = Duration::from_secs(10);
     thread::scope(|scope| {
         let handle = scope.spawn(move || {
             request(
@@ -51,8 +50,7 @@ pub(crate) fn call(
                 json!({"name":tool,"arguments":arguments}),
             )
         });
-        let deadline = Instant::now() + timeout;
-        while !handle.is_finished() && Instant::now() < deadline {
+        while !handle.is_finished() {
             app.tick_mcp(ctx);
             review(app);
             thread::sleep(Duration::from_millis(2));
@@ -63,7 +61,8 @@ pub(crate) fn call(
 
 pub(in crate::mcp_host) fn request(address: SocketAddr, method: &str, params: Value) -> Value {
     assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
-    let timeout = Duration::from_secs(10);
+    // The server ends an unanswered owner review after 90 seconds. Wait for that answer.
+    let timeout = Duration::from_secs(100);
     let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
     let mut stream = TcpStream::connect_timeout(&address, timeout).unwrap();
     stream.set_read_timeout(Some(timeout)).unwrap();
@@ -91,16 +90,19 @@ pub(in crate::mcp_host) fn publishes(app: &mut Desktop, name: &str) -> bool {
         .any(|tool| tool["name"] == name)
 }
 
+#[track_caller]
 pub(in crate::mcp_host) fn result(reply: &Value) -> Value {
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
+#[track_caller]
 pub(in crate::mcp_host) fn assert_disabled(reply: &Value) {
     assert_eq!(reply["error"]["code"], -32602, "{reply}");
     assert_eq!(reply["error"]["message"], "Unknown or disabled tool");
 }
 
+#[track_caller]
 pub(in crate::mcp_host) fn assert_declined(reply: &Value) {
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     assert_eq!(
@@ -113,7 +115,7 @@ fn no_review(app: &mut Desktop) {
     assert!(app.mcp.host.appearance.pending.is_none());
 }
 
-pub(in crate::mcp_host) fn click_review(app: &mut Desktop, ctx: &Context, button: &str) {
+pub(crate) fn click_review(app: &mut Desktop, ctx: &Context, button: &str) {
     use egui::accesskit::{Action, ActionRequest};
     ctx.enable_accesskit();
     let mut frame = |events| {
@@ -785,39 +787,40 @@ fn f2220_mcp_reports_the_effective_preferences_theme_preview() {
             )],
         )
     };
-    let check = |app: &mut Desktop, worn, stored, try_on| {
+    let check = |app: &mut Desktop, worn, single, follow| {
         let response = result(&call(app, &ctx, "list_themes", json!({}), no_review));
         assert_eq!(response["worn"], worn);
-        assert_eq!(response["choice"]["single"], stored);
-        assert_eq!(response["choice"]["followSystem"], false);
-        assert_eq!(response["tryOn"], try_on);
+        assert_eq!(response["choice"]["single"], single);
+        assert_eq!(response["choice"]["followSystem"], follow);
+        assert_eq!(response["tryOn"], false);
     };
 
     use egui::Theme::{Dark, Light};
     check(&mut app, "night-test", "night-test", false);
 
+    // The page keeps each choice as it is made (PreferencesWindow.cs:1008-1015).
     app.settings.open();
     let screen = draw(&mut app, Dark, vec![]);
     let screen = click(&mut app, &screen, "Light", Dark);
-    check(&mut app, "day-test", "night-test", true);
+    check(&mut app, "day-test", "day-test", false);
     click(&mut app, &screen, "Cancel", Dark);
+    check(&mut app, "day-test", "day-test", false);
+
+    app.settings.open();
+    let screen = draw(&mut app, Dark, vec![]);
+    let screen = click(&mut app, &screen, "Dark", Dark);
+    check(&mut app, "night-test", "night-test", false);
+    click(&mut app, &screen, "Apply", Dark);
     check(&mut app, "night-test", "night-test", false);
 
     app.settings.open();
     let screen = draw(&mut app, Dark, vec![]);
-    let screen = click(&mut app, &screen, "Light", Dark);
-    check(&mut app, "day-test", "night-test", true);
-    click(&mut app, &screen, "Apply", Dark);
-    check(&mut app, "day-test", "day-test", false);
-
-    app.settings.open();
-    let screen = draw(&mut app, Dark, vec![]);
     click(&mut app, &screen, "Follow system", Dark);
-    check(&mut app, "night-test", "day-test", true);
+    check(&mut app, "night-test", "night-test", true);
     let screen = draw(&mut app, Light, vec![]);
-    check(&mut app, "day-test", "day-test", false);
+    check(&mut app, "day-test", "night-test", true);
     click(&mut app, &screen, "Cancel", Light);
-    check(&mut app, "day-test", "day-test", false);
+    check(&mut app, "day-test", "night-test", true);
 }
 
 #[test]

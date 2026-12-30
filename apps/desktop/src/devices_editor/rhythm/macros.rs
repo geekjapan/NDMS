@@ -2,6 +2,7 @@
 // RhythmInstrumentCard and MacroPanel, Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{self, Ui};
 use ndms_effects::ParameterInfo;
 use ndms_session::{
@@ -9,8 +10,12 @@ use ndms_session::{
     RhythmMacroTarget, RhythmState, Stamp,
 };
 
-use super::{Chain, KIT_CONTROLS, VOICE_CONTROLS, VOICES, device_name, normalized_number};
+use super::{Card, KIT_CONTROLS, Machine, VOICE_CONTROLS, VOICES, device_name, normalized_number};
+use crate::devices_editor::range_bar::{Scale, Unit, swept};
 use crate::{mixer, theme};
+
+/// The parameter of the first macro. The others follow it.
+pub(super) const PARAMETER: usize = 85;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Group {
@@ -31,18 +36,13 @@ impl Group {
 
 pub(super) fn show(
     ui: &mut Ui,
-    chain: Chain<'_>,
+    (card, chain): (Card<'_>, Machine<'_>),
     state: &RhythmState,
     params: &[ndms_instruments::Parameter],
+    sampled: [bool; VOICES.len()],
+    editor: &RhythmMacroEditor,
     edit: &mut impl FnMut(RhythmEdit),
 ) {
-    let editor = match chain.session.rhythm_macro_editor(chain.track) {
-        Ok(editor) => editor,
-        Err(error) => {
-            ui.label(theme::secondary(error.to_string()));
-            return;
-        }
-    };
     let id = ui.id().with("selected-macro");
     let mut selected = ui
         .data(|data| data.get_temp::<usize>(id))
@@ -66,15 +66,20 @@ pub(super) fn show(
     ui.data_mut(|data| data.insert_temp(id, selected));
     let slot = &editor.macros[selected];
     let stamp = chain.session.stamp();
+    let knob = format!("macro{}", selected + 1);
     ui.push_id(selected, |ui| {
-        if let Some(change) =
-            normalized_number(ui, chain, &slot.name, f64::from(slot.value), |value| {
-                RhythmEdit::SetMacro {
+        if let Some(index) = params.iter().position(|p| p.id == knob)
+            && let Some(change) = normalized_number(
+                ui,
+                (card, chain),
+                (index, &slot.name),
+                f64::from(slot.value),
+                |value| RhythmEdit::SetMacro {
                     index: slot.index,
                     name: None,
                     value: Some(value),
-                }
-            })
+                },
+            )
         {
             edit(change);
         }
@@ -108,12 +113,12 @@ pub(super) fn show(
                 .height(340.)
                 .truncate()
                 .show_ui(ui, |ui| {
-                    map_menu(ui, group, &editor, slot, params, edit);
+                    map_menu(ui, group, editor, slot, params, edit);
                 });
         });
         ui.horizontal_wrapped(|ui| {
             rename(ui, stamp, slot, edit);
-            if !slot.targets.is_empty() && ui.button("Clear mappings").clicked() {
+            if !slot.targets.is_empty() && ui.button(loc("Clear mappings")).clicked() {
                 edit(RhythmEdit::ClearMacroMappings { index: slot.index });
             }
         });
@@ -129,7 +134,7 @@ pub(super) fn show(
             .show(ui, |ui| {
                 for row in rows {
                     ui.push_id((stamp.revision, row.mapping), |ui| {
-                        let target = receiver(row, &editor, params, state);
+                        let target = receiver(row, editor, params, sampled, state);
                         ui.horizontal(|ui| {
                             if ui.button("Remove").clicked() {
                                 edit(RhythmEdit::UnmapMacro {
@@ -151,6 +156,7 @@ pub(super) fn show(
                             }
                         });
                         if let Some(target) = target {
+                            sweep(ui, stamp, row, slot.value, &target, edit);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.;
                                 range(ui, row, &target, edit);
@@ -165,7 +171,7 @@ pub(super) fn show(
 fn rename(ui: &mut Ui, stamp: Stamp, slot: &RhythmMacro, edit: &mut impl FnMut(RhythmEdit)) {
     let id = ui.id().with(("rename", stamp.revision));
     let Some(mut name) = ui.data(|data| data.get_temp::<String>(id)) else {
-        if ui.button("Rename").clicked() {
+        if ui.button(loc("Rename")).clicked() {
             ui.data_mut(|data| data.insert_temp(id, slot.name.clone()));
         }
         return;
@@ -180,8 +186,8 @@ fn rename(ui: &mut Ui, stamp: Stamp, slot: &RhythmMacro, edit: &mut impl FnMut(R
         || ui
             .add_enabled(valid, egui::Button::new("Apply name"))
             .clicked();
-    let cancel =
-        ui.button("Cancel").clicked() || ui.input(|input| input.key_pressed(egui::Key::Escape));
+    let cancel = ui.button(loc("Cancel")).clicked()
+        || ui.input(|input| input.key_pressed(egui::Key::Escape));
     if !valid {
         ui.label(theme::secondary("Use at most 32 UTF-8 bytes"));
     }
@@ -322,31 +328,35 @@ fn mappable(info: &ParameterInfo) -> bool {
 struct Receiver {
     label: String,
     value: f32,
-    minimum: f32,
-    maximum: f32,
+    scale: Scale,
 }
 
 fn receiver(
     row: &RhythmMacroTarget,
     editor: &RhythmMacroEditor,
     params: &[ndms_instruments::Parameter],
+    sampled: [bool; VOICES.len()],
     state: &RhythmState,
 ) -> Option<Receiver> {
     match row.destination()? {
         Destination::Parameter { index } => {
             let id = params.get(index)?.id;
-            let (voice, key) = match id.split_once('_') {
-                Some((v, key)) => (
-                    *VOICES.get(v.strip_prefix('v')?.parse::<usize>().ok()?)?,
-                    key,
-                ),
-                None => ("Kit", id),
+            let (voice, key, sample) = match id.split_once('_') {
+                Some((v, key)) => {
+                    let v = v.strip_prefix('v')?.parse::<usize>().ok()?;
+                    (*VOICES.get(v)?, key, sampled[v])
+                }
+                None => ("Kit", id, false),
+            };
+            let unit = if sample && key == "tune" {
+                Unit::SampleTune
+            } else {
+                Unit::Percent
             };
             Some(Receiver {
                 label: format!("{voice} · {}", device_name(key)),
                 value: *state.parameters.get(index)?,
-                minimum: 0.,
-                maximum: 1.,
+                scale: Scale::new(0., 1., unit),
             })
         }
         Destination::VoiceEffect {
@@ -364,10 +374,43 @@ fn receiver(
             Some(Receiver {
                 label: format!("{} · {name} {} · {}", VOICES[v], device + 1, info.name),
                 value: *fx.parameters.get(parameter)?,
-                minimum: info.minimum,
-                maximum: info.maximum,
+                scale: Scale::parameter(info.minimum, info.maximum),
             })
         }
+    }
+}
+
+/// The part of the target that the macro sweeps, with a mark at the target's value.
+fn sweep(
+    ui: &mut Ui,
+    stamp: Stamp,
+    row: &RhythmMacroTarget,
+    level: f32,
+    target: &Receiver,
+    edit: &mut impl FnMut(RhythmEdit),
+) {
+    let bounds = [row.minimum, row.maximum];
+    let (bar, changed) = swept(ui, stamp, "Macro range", target.scale, bounds, |next| {
+        if next == bounds {
+            target.value
+        } else {
+            next[0] + level * (next[1] - next[0])
+        }
+    });
+    bar.context_menu(|ui| {
+        if ui.button("Remove this receiver").clicked() {
+            edit(RhythmEdit::UnmapMacro {
+                mapping: row.mapping,
+            });
+            ui.close();
+        }
+    });
+    if let Some([minimum, maximum]) = changed {
+        edit(RhythmEdit::SetMacroRange {
+            mapping: row.mapping,
+            minimum,
+            maximum,
+        });
     }
 }
 
@@ -382,8 +425,8 @@ fn range(
         mixer::number(
             ui,
             f64::from(value),
-            f64::from(target.minimum)..=f64::from(target.maximum),
-            f64::from(target.maximum - target.minimum) / 250.,
+            f64::from(target.scale.minimum)..=f64::from(target.scale.maximum),
+            f64::from(target.scale.maximum - target.scale.minimum) / 250.,
             3,
             label,
         )

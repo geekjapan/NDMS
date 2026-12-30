@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Capture and monitor separation follows Nota ea4778c2.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -257,7 +258,10 @@ impl MidiInput {
         let mut dropped = 0;
         for &event in events {
             if self.tracks.binary_search(&event.track).is_err()
-                || matches!(event.kind, ndms_midi::MidiEventKind::ArticulationAction(_))
+                || matches!(
+                    event.kind,
+                    ndms_midi::MidiEventKind::ArticulationAction { .. }
+                )
             {
                 continue;
             }
@@ -662,7 +666,7 @@ pub fn open_rolling(
     )
 }
 
-/// Open an Arrangement take with a MIDI preview for each recorded track.
+/// Open an Arrangement take with a preview for each recorded MIDI and audio track.
 /// A rolling take resolves its placement before the writer admits input.
 pub fn open_arrangement_with_midi_previews(
     recovery_parent: &Path,
@@ -681,6 +685,10 @@ pub fn open_arrangement_with_midi_previews(
             }
         })
         .collect::<Vec<_>>();
+    previews.extend(
+        (config.audio.iter())
+            .map(|route| TakePreview::wave(route.track, config.begin(), route.channels)),
+    );
     previews.sort_unstable_by_key(TakePreview::track);
     open_with_span(recovery_parent, config, manual_bpm, resolve, previews)
 }
@@ -690,6 +698,27 @@ pub fn open_with_take_preview(
     recovery_parent: &Path,
     config: RecordingConfig,
     manual_bpm: Option<f64>,
+) -> Result<(CaptureStream, Recorder), RecordingError> {
+    open_single_take(recovery_parent, config, manual_bpm, None)
+}
+
+/// Open the input of a Session take before playback has chosen the frame where it starts.
+/// The resolver returns that placement. Until then the writer keeps the input in memory, so
+/// the wait is not limited by the audio queue. Input from before the start is dropped.
+pub fn open_held_take(
+    recovery_parent: &Path,
+    config: RecordingConfig,
+    manual_bpm: Option<f64>,
+    resolve: impl Fn() -> Option<Result<RecordingSpan, RecordingError>> + Send + 'static,
+) -> Result<(CaptureStream, Recorder), RecordingError> {
+    open_single_take(recovery_parent, config, manual_bpm, Some(Box::new(resolve)))
+}
+
+fn open_single_take(
+    recovery_parent: &Path,
+    config: RecordingConfig,
+    manual_bpm: Option<f64>,
+    resolve: Option<Box<ResolveSpan>>,
 ) -> Result<(CaptureStream, Recorder), RecordingError> {
     if config.audio.len() + config.midi.len() != 1
         || config.loop_frames.is_some()
@@ -709,7 +738,7 @@ pub fn open_with_take_preview(
         config.begin(),
         config.audio.first().map(|route| route.channels),
     );
-    open_with_span(recovery_parent, config, manual_bpm, None, vec![preview])
+    open_with_span(recovery_parent, config, manual_bpm, resolve, vec![preview])
 }
 
 fn open_with_span(
@@ -733,6 +762,7 @@ fn open_with_span(
     let directory = spool.directory().to_owned();
     let shared = Arc::new(Shared::new(&config));
     let mut consumers = Vec::with_capacity(config.audio.len());
+    let mut held: Vec<_> = config.audio.iter().map(|_| VecDeque::new()).collect();
     let mut audio = Vec::with_capacity(config.audio.len());
     for (index, route) in config.audio.iter().enumerate() {
         let (producer, consumer) = RingBuffer::new(config.audio_queue_frames);
@@ -779,7 +809,8 @@ fn open_with_span(
     let (control_events, mut control_consumer) = RingBuffer::new(64);
     let writer_state = shared.clone();
     let preview_state = (!previews.is_empty()).then(|| Arc::new(Mutex::new(previews.clone())));
-    let refresh_preview = Duration::from_millis(if config.midi.is_empty() { 250 } else { 16 });
+    let summary = previews.iter().any(TakePreview::is_summary);
+    let refresh_preview = Duration::from_millis(if summary { 250 } else { 16 });
     let writer_preview = preview_state.clone();
     let (flush_requests, requests) = mpsc::channel::<mpsc::Sender<()>>();
     let worker = thread::Builder::new()
@@ -811,6 +842,10 @@ fn open_with_span(
                             journaled_overrun = stats.dropped_audio_frames;
                         }
                     }
+                    for (held, queue) in held.iter_mut().zip(&mut consumers) {
+                        let incoming = queue.slots();
+                        held.extend(std::iter::from_fn(|| queue.pop().ok()).take(incoming));
+                    }
                     if let Some(anchor) = &resolve {
                         if let Some(span) = anchor() {
                             let span = span?;
@@ -827,6 +862,9 @@ fn open_with_span(
                                 begin: config.begin(),
                                 midi_laps: configured_laps(&config),
                             });
+                            for preview in &mut previews {
+                                preview.place(config.begin());
+                            }
                             resolve = None;
                         } else if stopped {
                             return spool.finish();
@@ -836,7 +874,7 @@ fn open_with_span(
                         }
                     }
                     let (wrote, preview_changed) = spool.drain(
-                        &mut consumers,
+                        &mut held,
                         [
                             &mut midi_consumer,
                             &mut slot_consumer,

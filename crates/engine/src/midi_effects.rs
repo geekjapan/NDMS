@@ -103,6 +103,9 @@ impl CcRoute {
     }
 }
 
+/// A link can outlive its device. Nota plays the song without it (RenderLiveMidi.cpp:211).
+struct MissingDevice;
+
 struct CcTarget {
     destination: Destination,
     parameter: u32,
@@ -113,8 +116,7 @@ impl CcTarget {
     fn read(
         value: &Value,
         [device, chain, slot, parameter, depth]: [&str; 5],
-        track: usize,
-    ) -> Result<Option<Self>, RenderError> {
+    ) -> Result<Option<Self>, MissingDevice> {
         let Some(host) = value[device].as_i64() else {
             return Ok(None);
         };
@@ -134,19 +136,17 @@ impl CcTarget {
             if chain.is_none() && slot.is_none() && matches!(host, -1 | -2) {
                 return Ok(None);
             }
-            let invalid = |reason| invalid_cc(track, reason);
             let outer = match host {
                 -1 => None,
-                ..=-100_000 => Some(
-                    usize::try_from(-100_000_i64 - host)
-                        .map_err(|_| invalid("invalid Drum Rack host"))?,
-                ),
-                _ => return Err(invalid("invalid instrument rack host")),
+                ..=-100_000 => {
+                    Some(usize::try_from(-100_000_i64 - host).map_err(|_| MissingDevice)?)
+                }
+                _ => return Err(MissingDevice),
             };
             // Nota's leaf Arp loader uses slot zero when the optional slot is absent.
             let slot = slot.or_else(|| leaf_slot_default.then_some(0));
             let (Some(chain), Some(slot), Some(_)) = (chain, slot, parameter) else {
-                return Err(invalid("expected a chain, audio child slot and parameter"));
+                return Err(MissingDevice);
             };
             Destination::RackChild { outer, chain, slot }
         };
@@ -162,6 +162,7 @@ pub(crate) fn prepare_cc(
     doc: &ProjectDocument,
     effects: &Effects,
     prepared: &[TrackSource],
+    notices: &mut Vec<String>,
 ) -> Result<Vec<Vec<CcRoute>>, RenderError> {
     let tracks = doc.manifest()["tracks"]
         .as_array()
@@ -179,11 +180,30 @@ pub(crate) fn prepare_cc(
                 .as_array()
                 .map_or(&[][..], Vec::as_slice);
             let mut routes = Vec::new();
-            let mut add_route = |source, target| {
-                if let Some(route) =
-                    compile_cc(doc, effects, track, row, instrument, source, target)?
-                {
-                    routes.push(route);
+            let mut add_route = |source, target: Result<Option<CcTarget>, MissingDevice>| {
+                let route = match (source, target) {
+                    (_, Ok(None)) => return Ok(()),
+                    (Some(source), Ok(Some(target))) => {
+                        compile_cc(doc, effects, track, row, instrument, source, target)?
+                    }
+                    (None, Ok(Some(target))) => {
+                        if !matches!(target.destination, Destination::RackChild { .. }) {
+                            return Ok(());
+                        }
+                        Err(CcSkip::Missing)
+                    }
+                    (_, Err(MissingDevice)) => Err(CcSkip::Missing),
+                };
+                match route {
+                    Ok(route) => routes.push(route),
+                    Err(CcSkip::Dormant) => {}
+                    Err(CcSkip::Missing) => notices.push(crate::skipped::missing(
+                        &format!("Track {}", track + 1),
+                        CC_LINK,
+                    )),
+                    Err(CcSkip::Fixed(location, control)) => {
+                        notices.push(crate::skipped::fixed(&location, &control, CC_LINK));
+                    }
                 }
                 Ok::<_, RenderError>(())
             };
@@ -192,7 +212,7 @@ pub(crate) fn prepare_cc(
                 .enumerate()
                 .filter(|(_, arp)| arp["kind"].as_i64() == Some(0))
             {
-                if let Some(target) = CcTarget::read(
+                let target = CcTarget::read(
                     arp,
                     [
                         "ccDestDevice",
@@ -201,25 +221,15 @@ pub(crate) fn prepare_cc(
                         "ccDestParam",
                         "ccDepth",
                     ],
-                    track,
-                )? {
-                    add_route(CcSource::Leaf(source), target)?;
-                }
+                );
+                add_route(Some(CcSource::Leaf(source)), target)?;
             }
             for row in nested_rows {
-                let Some(target) = CcTarget::read(
+                let target = CcTarget::read(
                     row,
                     ["destDevice", "destChain", "destSlot", "param", "depth"],
-                    track,
-                )?
-                else {
-                    continue;
-                };
-                if let Some(source) = nested_source(row) {
-                    add_route(source, target)?;
-                } else if matches!(target.destination, Destination::RackChild { .. }) {
-                    return Err(invalid_cc(track, "invalid nested Arp source path"));
-                }
+                );
+                add_route(nested_source(row), target)?;
             }
             routes.sort_by_key(|route| route.source.order());
             Ok(routes)
@@ -251,8 +261,15 @@ fn index(value: &Value) -> Option<usize> {
     usize::try_from(value.as_i64()?).ok()
 }
 
-fn invalid_cc(track: usize, reason: &str) -> RenderError {
-    RenderError::InvalidSetting(format!("Track {}, MIDI effect CC: {reason}", track + 1))
+const CC_LINK: &str = "CC link";
+
+/// Why one CC route stays silent while the rest of the song plays.
+enum CcSkip {
+    /// The target is bypassed or the chain has no such insert.
+    Dormant,
+    Missing,
+    /// The location and the control that keeps its value.
+    Fixed(String, String),
 }
 
 fn compile_cc(
@@ -267,18 +284,18 @@ fn compile_cc(
         parameter,
         depth,
     }: CcTarget,
-) -> Result<Option<CcRoute>, RenderError> {
-    let (location, range) = match destination {
+) -> Result<Result<CcRoute, CcSkip>, RenderError> {
+    let (location, kind, range) = match destination {
         Destination::Insert { slot, child } => {
             let device = &row["devices"][slot];
             if device.is_null() || device["bypassed"].as_bool() == Some(true) {
-                return Ok(None);
+                return Ok(Err(CcSkip::Dormant));
             }
             let location = format!("Track {}, CC target insert {}", track + 1, slot + 1);
             let kind = device["builtinKind"].as_i64().unwrap_or(0);
             let target_kind = if let Some((chain, slot)) = child {
                 if kind != 5 {
-                    return Ok(None);
+                    return Ok(Err(CcSkip::Dormant));
                 }
                 let state = rack::load(doc, device, RackKind::Audio, &location)?;
                 let Some(child) = state
@@ -286,10 +303,10 @@ fn compile_cc(
                     .get(chain)
                     .and_then(|chain| chain.effects.get(slot))
                 else {
-                    return Ok(None);
+                    return Ok(Err(CcSkip::Dormant));
                 };
                 if child.bypassed {
-                    return Ok(None);
+                    return Ok(Err(CcSkip::Dormant));
                 }
                 i64::from(child.kind)
             } else {
@@ -306,6 +323,7 @@ fn compile_cc(
             };
             (
                 location,
+                target_kind,
                 range.filter(|_| effects.supports_cv(id, child, parameter)),
             )
         }
@@ -316,13 +334,13 @@ fn compile_cc(
                 chain + 1,
                 slot + 1
             );
-            if source.read(instrument).is_none() {
-                return Err(invalid_cc(track, "missing nested Arp source"));
-            }
-            let rack = instrument
+            let Some(rack) = instrument
                 .instrument
                 .rack(outer)
-                .ok_or_else(|| invalid_cc(track, "missing instrument or Drum Rack host"))?;
+                .filter(|_| source.read(instrument).is_some())
+            else {
+                return Ok(Err(CcSkip::Missing));
+            };
             let device = &row["instrument"];
             let kind = if device["kind"].as_i64() == Some(4) {
                 RackKind::Drum
@@ -334,30 +352,28 @@ fn compile_cc(
                 Some(outer) => state
                     .chains
                     .get(outer)
-                    .and_then(|branch| branch.instrument.payload.rack())
-                    .ok_or_else(|| invalid_cc(track, "missing Drum Rack state"))?,
-                None => &state,
+                    .and_then(|branch| branch.instrument.payload.rack()),
+                None => Some(&state),
             };
-            let child = state
-                .chains
-                .get(chain)
+            let Some(child) = state
+                .and_then(|state| state.chains.get(chain))
                 .and_then(|chain| chain.effects.get(slot))
-                .ok_or_else(|| invalid_cc(track, "missing rack chain or audio child"))?;
+            else {
+                return Ok(Err(CcSkip::Missing));
+            };
             if child.bypassed {
-                return Ok(None);
+                return Ok(Err(CcSkip::Dormant));
             }
             let range = effect_range(i64::from(child.kind), parameter)
                 .filter(|_| rack.supports_chain_parameter(chain, slot, parameter));
-            (location, range)
+            (location, i64::from(child.kind), range)
         }
     };
     let Some((min, max)) = range else {
-        return Err(RenderError::Unsupported {
-            location,
-            feature: "MIDI effect CC destination parameter".into(),
-        });
+        let control = crate::skipped::effect_control(kind, parameter);
+        return Ok(Err(CcSkip::Fixed(location, control)));
     };
-    Ok(Some(CcRoute {
+    Ok(Ok(CcRoute {
         source,
         destination,
         parameter,

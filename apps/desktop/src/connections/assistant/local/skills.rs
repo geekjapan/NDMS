@@ -4,6 +4,7 @@
 
 //! The skills that go along with a request because it names their genre, job or device.
 
+use crate::settings::loc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::Ui;
@@ -75,7 +76,7 @@ impl LocalPanel {
             if ui
                 .checkbox(&mut on, format!("Attach skill {}", skill.title))
                 .on_hover_text(
-                    "Reference notes from Nota for what this request names. A skill you turn off goes along with no request.",
+                    loc("Reference notes from Nota for what this request names. A skill you turn off goes along with no request."),
                 )
                 .changed()
             {

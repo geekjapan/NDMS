@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Waveform marker editing follows MosaicWaveSection.cs at ea4778c2.
 
+use crate::settings::loc;
 use std::{
     ops::RangeInclusive,
     sync::{
@@ -23,6 +24,8 @@ type Loaded = Result<Option<Sample>, String>;
 
 #[derive(Default)]
 pub(super) struct Editor {
+    /// Where the selected zone sounds in its sample, from 0 to 1.
+    pub(super) playhead: Option<f32>,
     ready: Option<(Selection, Loaded)>,
     pending: Option<Pending>,
 }
@@ -43,14 +46,117 @@ struct Sample {
     waveform: Waveform,
     markers: [f64; 4],
     loop_mode: u8,
+    /// Loop crossfade in frames.
+    crossfade: f64,
+    edges: Option<Edges>,
+}
+
+/// The markers after "Snap to zero" and "Trim silence". A marker without a frame stays.
+#[derive(Clone, Copy)]
+struct Edges {
+    snapped: [Option<u32>; 4],
+    trimmed: Option<[Option<u32>; 4]>,
+}
+
+impl Edges {
+    // MosaicWaveSection.cs 77-119. A marker at its default stays there, except for the start.
+    fn read(
+        len: usize,
+        markers: [f64; 4],
+        mut read: impl FnMut(&mut dyn FnMut(&[[f32; 2]])) -> Result<(), String>,
+    ) -> Result<Option<Self>, String> {
+        if len < 2 {
+            return Ok(None);
+        }
+        let position = |marker: f64, default| {
+            if marker < 0.0 {
+                default
+            } else {
+                (marker / len as f64).clamp(0.0, 1.0)
+            }
+        };
+        let frame = |position: f64| Some((position * len as f64).round_ties_even() as u32);
+        let start = position(markers[0], 0.0);
+        let end = position(markers[1], 1.0);
+        let window = [
+            start,
+            end,
+            position(markers[2], start),
+            position(markers[3], end),
+        ];
+        let snapped = ndms_instruments::snap_to_zero_with(len, window, &mut read)?;
+        let trimmed = ndms_instruments::trim_silence_with(len, read)?;
+        Ok(Some(Self {
+            snapped: std::array::from_fn(|i| {
+                frame(snapped[i]).filter(|&at| i == 0 || markers[i] >= 0.0 && (i == 2 || at > 0))
+            }),
+            trimmed: trimmed.map(|(start, end)| [frame(start), frame(end), None, None]),
+        }))
+    }
 }
 
 impl Editor {
+    /// The zone's loop crossfade, and the buttons that find better places for its markers.
+    pub(super) fn tools(
+        &self,
+        ui: &mut Ui,
+        selection: Selection,
+        crossfade: f32,
+        commands: &mut Vec<Command>,
+    ) {
+        let (_, target, index) = selection;
+        let edges = match &self.ready {
+            Some((key, Ok(Some(sample)))) if *key == selection => sample.edges,
+            _ => None,
+        };
+        ui.horizontal(|ui| {
+            const NAME: &str = "Loop crossfade (ms)";
+            let ms = f64::from(crossfade) * 1000.0;
+            // Short fades need the finer steps.
+            let speed = 0.25 + 5.0 * (ms / 500.0).min(1.0).sqrt();
+            if let Some(ms) = mixer::number(ui, ms, 0.0..=500.0, speed, 1, NAME) {
+                commands.push(target.command(MosaicEdit::Zone {
+                    index,
+                    changes: Some(MosaicZoneEdit {
+                        crossfade: Some(ms / 1000.0),
+                        ..Default::default()
+                    }),
+                }));
+            }
+            ui.add(egui::Label::new(NAME).truncate())
+                .on_hover_text(loc("Blends the loop's end into its start (forward loops)"));
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (name, help, frames) in [
+                (
+                    loc("Snap to zero"),
+                    loc("Move Start, End and the loop to the nearest zero crossing"),
+                    edges.map(|edges| edges.snapped),
+                ),
+                (
+                    loc("Trim silence"),
+                    loc("Move Start and End to where the sound begins and fades out (−48\u{2009}dB)"),
+                    edges.and_then(|edges| edges.trimmed),
+                ),
+            ] {
+                if ui
+                    .add_enabled(frames.is_some(), egui::Button::new(name))
+                    .on_hover_text(help)
+                    .clicked()
+                    && let Some(frames) = frames
+                {
+                    commands.push(target.command(MosaicEdit::ZoneSampleMarkers { index, frames }));
+                }
+            }
+        });
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         session: &ProjectSession,
         selection: Selection,
+        loop_mode: u8,
         commands: &mut Vec<Command>,
     ) {
         if let Some(pending) = &self.pending {
@@ -77,14 +183,14 @@ impl Editor {
             match result {
                 Ok(Some(sample)) => {
                     ui.push_id(selection.0.revision, |ui| {
-                        sample.show(ui, selection, commands)
+                        sample.show(ui, selection, self.playhead, commands)
                     });
                 }
                 Ok(None) => {
-                    ui.label("Sample unavailable");
+                    empty(ui, loop_mode, "Sample unavailable");
                 }
                 Err(error) => {
-                    ui.label("Waveform unavailable").on_hover_text(error);
+                    empty(ui, loop_mode, "Waveform unavailable").on_hover_text(error);
                 }
             }
             return;
@@ -133,16 +239,61 @@ impl Editor {
                 }
             }
         }
-        ui.label("Loading waveform…");
+        empty(ui, loop_mode, "Loading waveform…");
     }
 }
 
+/// The section without a waveform. It keeps its size, so that what follows it stays in place
+/// when the waveform arrives. MosaicWaveSection.cs 73 and 74.
+fn empty(ui: &mut Ui, loop_mode: u8, text: &str) -> egui::Response {
+    ui.add_enabled_ui(false, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Loop");
+            for (mode, label) in MODES {
+                let _ = ui.selectable_label(loop_mode == mode as u8, label);
+            }
+        });
+        let size = vec2(ui.available_width(), HEIGHT);
+        let (bounds, response) = ui.allocate_exact_size(size, Sense::hover());
+        let line = Stroke::new(1.0, theme::color(theme::WELL));
+        let painter = ui.painter();
+        painter.rect_stroke(bounds, 3.0, line, egui::StrokeKind::Inside);
+        painter.text(
+            bounds.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::TextStyle::Body.resolve(ui.style()),
+            theme::color(theme::MUTED),
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, false, text));
+        for (_, name) in shown_markers(loop_mode) {
+            ui.horizontal(|ui| {
+                ui.label("–");
+                ui.add(egui::Label::new(*name).truncate());
+            });
+        }
+        response
+    })
+    .inner
+}
+
+const HEIGHT: f32 = 96.0;
+const MODES: [(MosaicLoop, &str); 3] = [
+    (MosaicLoop::Off, "Off"),
+    (MosaicLoop::Forward, "Forward"),
+    (MosaicLoop::PingPong, "Ping-pong"),
+];
 const MARKERS: [(Marker, &str); 4] = [
     (Marker::Start, "Sample start"),
     (Marker::End, "Sample end"),
     (Marker::LoopStart, "Loop start"),
     (Marker::LoopEnd, "Loop end"),
 ];
+
+/// The loop has markers only while it is on.
+fn shown_markers(loop_mode: u8) -> &'static [(Marker, &'static str)] {
+    &MARKERS[..if loop_mode == 0 { 2 } else { 4 }]
+}
 
 #[derive(Clone, Copy)]
 struct Drag {
@@ -153,28 +304,42 @@ struct Drag {
 
 impl Sample {
     fn load(sample: MosaicZoneSample, cancelled: &AtomicBool) -> Result<Self, String> {
-        let waveform = match sample.source {
-            MosaicWaveformSource::Audio(audio) => {
-                Waveform::from_frames(audio.sample_rate, &audio.frames)
+        let markers = sample.markers;
+        let (waveform, edges) = match sample.source {
+            MosaicWaveformSource::Audio(audio) => (
+                Waveform::from_frames(audio.sample_rate, &audio.frames),
+                Edges::read(audio.frames.len(), markers, |feed| {
+                    feed(&audio.frames);
+                    Ok(())
+                })?,
+            ),
+            MosaicWaveformSource::Wav(path) => {
+                let waveform = Waveform::from_wav(&path, cancelled)?;
+                let edges = Edges::read(waveform.frames, markers, |feed| {
+                    Waveform::read_wav(&path, cancelled, feed)
+                })?;
+                (waveform, edges)
             }
-            MosaicWaveformSource::Wav(path) => Waveform::from_wav(&path, cancelled)?,
         };
         Ok(Self {
+            crossfade: f64::from(sample.crossfade) * f64::from(waveform.sample_rate),
             waveform,
-            markers: sample.markers,
+            markers,
             loop_mode: sample.loop_mode,
+            edges,
         })
     }
 
-    fn show(&self, ui: &mut Ui, (_, target, index): Selection, commands: &mut Vec<Command>) {
-        const MODES: [(MosaicLoop, &str); 3] = [
-            (MosaicLoop::Off, "Off"),
-            (MosaicLoop::Forward, "Forward"),
-            (MosaicLoop::PingPong, "Ping-pong"),
-        ];
+    fn show(
+        &self,
+        ui: &mut Ui,
+        (_, target, index): Selection,
+        playhead: Option<f32>,
+        commands: &mut Vec<Command>,
+    ) {
         let mut edit = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label("Loop");
+            ui.label(loc("Loop"));
             for (mode, label) in MODES {
                 if ui
                     .selectable_label(self.loop_mode == mode as u8, label)
@@ -199,10 +364,10 @@ impl Sample {
             return;
         }
         let looping = self.loop_mode != 0;
-        let markers = &MARKERS[..if looping { 4 } else { 2 }];
+        let markers = shown_markers(self.loop_mode);
         let initial = effective_markers(self.markers, frame_count);
         let (bounds, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::click_and_drag());
+            ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click_and_drag());
         let plot = bounds.shrink(7.0);
         if plot.is_positive() {
             let x = |frame| egui::lerp(plot.x_range(), (frame / frame_count) as f32);
@@ -295,6 +460,13 @@ impl Sample {
             }
             let shown = effective_markers(preview, frame_count);
             self.draw(ui, bounds, plot, shown, looping);
+            if let Some(at) = playhead {
+                ui.painter().vline(
+                    egui::lerp(plot.x_range(), at),
+                    plot.y_range(),
+                    Stroke::new(1.0, theme::color(theme::INK)),
+                );
+            }
             ui.push_id(id.with("marker-values"), |ui| {
                 for &(marker, name) in markers {
                     let limits = marker_limits(marker, initial, frame_count);
@@ -339,6 +511,15 @@ impl Sample {
                 loop_end,
                 theme::color(theme::SOLO).gamma_multiply(0.22),
             );
+            // Only a forward loop has a crossfade, of at most half its length.
+            let fade = self.crossfade.min((markers[3] - markers[2]) / 2.0);
+            if self.loop_mode == 1 && fade > 0.0 {
+                shade(
+                    x(markers[3] - fade),
+                    loop_end,
+                    theme::color(theme::SOLO).gamma_multiply(0.3),
+                );
+            }
         }
         let columns = (plot.width().ceil() as usize).clamp(1, 1200);
         for i in 0..columns {

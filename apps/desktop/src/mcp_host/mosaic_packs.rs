@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::sync::{Arc, mpsc};
 
 use eframe::egui::{self, Context};
@@ -38,6 +39,7 @@ pub(super) struct Reviews {
     generation: Option<u64>,
     revision: u64,
     share: bool,
+    packs_changed: bool,
     pending: Option<HostRequest>,
     work: Option<mpsc::Receiver<Finished>>,
     message: Option<&'static str>,
@@ -53,7 +55,7 @@ impl Reviews {
             self.cancel();
         }
         ui.horizontal(|ui| {
-            if ui.button("Choose Mosaic Samples folder…").clicked()
+            if ui.button(loc("Choose Mosaic Samples folder…")).clicked()
                 && let Some(path) = crate::chooser::FileDialog::new()
                     .set_title("Select the Samples or NDMS catalog folder")
                     .pick_folder()
@@ -69,14 +71,14 @@ impl Reviews {
                     }
                 }
             }
-            if self.samples.is_some() && ui.button("Clear Samples folder").clicked() {
+            if self.samples.is_some() && ui.button(loc("Clear Samples folder")).clicked() {
                 self.cancel();
                 self.bump();
                 self.samples = None;
             }
         });
         ui.horizontal(|ui| {
-            if ui.button("Choose Mosaic Packs folder…").clicked()
+            if ui.button(loc("Choose Mosaic Packs folder…")).clicked()
                 && let Some(path) = crate::chooser::FileDialog::new()
                     .set_title("Select the Mosaic Packs preset folder")
                     .pick_folder()
@@ -95,7 +97,7 @@ impl Reviews {
                     }
                 }
             }
-            if self.presets.is_some() && ui.button("Clear Mosaic Packs folder").clicked() {
+            if self.presets.is_some() && ui.button(loc("Clear Mosaic Packs folder")).clicked() {
                 self.cancel();
                 self.entries.clear();
                 self.bump();
@@ -104,7 +106,7 @@ impl Reviews {
         });
         if self.presets.is_some() {
             ui.add_enabled_ui(self.work.is_none() && self.pending.is_none(), |ui| {
-                if ui.button("Refresh Mosaic preset list").clicked() {
+                if ui.button(loc("Refresh Mosaic preset list")).clicked() {
                     self.refresh(ui.ctx());
                 }
             });
@@ -127,10 +129,19 @@ impl Reviews {
         self.work = None;
     }
 
+    pub(super) fn presets_path(&self) -> Option<&std::path::Path> {
+        self.presets.as_deref().map(Directory::path)
+    }
+
+    pub(super) fn take_packs_changed(&mut self) -> bool {
+        std::mem::take(&mut self.packs_changed)
+    }
+
     fn refresh(&mut self, ctx: &Context) {
         let Some(root) = self.presets.clone() else {
             return;
         };
+        self.packs_changed = true;
         let ctx = ctx.clone();
         self.launch(move || {
             let entries = library::list(&root);
@@ -182,6 +193,7 @@ impl Reviews {
                 }
                 Ok(Finished::Scan(request, Ok(scan))) if self.share && !busy => {
                     if let Some(root) = self.presets.clone() {
+                        self.packs_changed = true;
                         request.commit_mosaic_scan(stamp, || {
                             let result = scan.commit(&root);
                             let entries = library::list(&root);
@@ -247,24 +259,24 @@ impl Reviews {
             ui.set_width(395.0);
             match action {
                 MosaicPackAction::Scan => {
-                    ui.heading("Scan sample packs for Mosaic presets?");
-                    ui.label("Read the installed packs in the selected Samples folder and write new presets in the selected Mosaic Packs folder.");
+                    ui.heading(loc("Scan sample packs for Mosaic presets?"));
+                    ui.label(loc("Read the installed packs in the selected Samples folder and write new presets in the selected Mosaic Packs folder."));
                 }
                 MosaicPackAction::Load { row, track, chain, .. } => {
-                    ui.heading("Load a Mosaic preset for MCP?");
+                    ui.heading(loc("Load a Mosaic preset for MCP?"));
                     ui.label(format!("{} · {}", row.name, row.folder));
                     ui.label(destination(session, *track, *chain));
                 }
             }
             if can_locate {
-                ui.label("To substitute samples for this load, choose a folder with matching WAV files.");
+                ui.label(loc("To substitute samples for this load, choose a folder with matching WAV files."));
             }
             ui.horizontal(|ui| {
-                if ui.button("Allow").clicked() {
+                if ui.button(loc("Allow")).clicked() {
                     Some(Decision::Allow)
-                } else if can_locate && ui.button("Locate samples and load…").clicked() {
+                } else if can_locate && ui.button(loc("Locate samples and load…")).clicked() {
                     Some(Decision::Locate)
-                } else if ui.button("Decline").clicked() {
+                } else if ui.button(loc("Decline")).clicked() {
                     Some(Decision::Decline)
                 } else {
                     None

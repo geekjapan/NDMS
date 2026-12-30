@@ -3,8 +3,10 @@
 
 mod catalog;
 mod payload;
+mod saved;
 mod source;
 mod store;
+pub use store::space::readable_size;
 
 use std::{
     io,
@@ -16,6 +18,7 @@ use std::{
 
 pub use catalog::{Catalog, Key, Kind, Package};
 pub use payload::plugin::Skipped;
+pub use saved::Saved;
 pub use source::{Source, sha256};
 pub use store::{Installed, Plan, Progress, Store};
 
@@ -33,6 +36,16 @@ pub enum Error {
     Confirmation(&'static str),
     #[error("The selected package cannot be acquired from this catalog")]
     Unavailable,
+    #[error(
+        "{name} needs {} of free space in your Samples folder, which has {}.",
+        readable_size(*.needed),
+        readable_size(*.free)
+    )]
+    Space {
+        name: String,
+        needed: u64,
+        free: u64,
+    },
     #[error("Could not read catalog source: {0}")]
     Source(ureq::Error),
     #[error("Invalid catalog or package metadata: {0}")]

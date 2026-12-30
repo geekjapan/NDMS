@@ -111,6 +111,7 @@ pub(super) fn prepare(
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     let mut lens = Lens {
+        key_source: None,
         params: DEFAULTS,
         rate: spec.sample_rate,
         capture: None,
@@ -126,6 +127,8 @@ const TRACE: usize = 512;
 static NEXT_INSTANCE: AtomicU32 = AtomicU32::new(0);
 
 struct Lens {
+    /// The track that keys the device, for its text.
+    key_source: Option<i64>,
     params: [f32; 43],
     rate: f64,
     capture: Option<Capture>,
@@ -255,7 +258,7 @@ impl Spectrum {
         let parameter =
             |index: usize| f32::from_bits(capture.config[index].load(Ordering::Relaxed));
         let exp = |index, low: f64, high: f64| low * (high / low).powf(f64::from(parameter(index)));
-        let now = Instant::now();
+        let now = crate::observation::clock::meter_now();
         let period = 1.0 / (10.0 + f64::from(parameter(36)) * 50.0);
         if self.last.is_some_and(|(stamp, sample)| {
             now.duration_since(stamp).as_secs_f64() < period && sample == head
@@ -487,7 +490,7 @@ impl Trace {
         if !scope || parameter(1) >= 0.5 || mode == 2 && self.single_done {
             return;
         }
-        let now = Instant::now();
+        let now = crate::observation::clock::meter_now();
         let period = 1.0 / (10.0 + f64::from(parameter(36)) * 50.0);
         if self.last_scope.is_some_and(|(stamp, sample)| {
             now.duration_since(stamp).as_secs_f64() < period && sample == head
@@ -688,6 +691,10 @@ impl Readback {
 }
 
 impl Processor for Lens {
+    fn set_key_source(&mut self, track: Option<i64>) {
+        self.key_source = track;
+    }
+
     fn device_text_observed(
         &self,
         id: i32,
@@ -776,7 +783,13 @@ impl Processor for Lens {
                 } else {
                     "free"
                 };
-                let key = if sc[20] >= 0.5 { "arriving" } else { "none" };
+                let key = if sc[20] >= 0.5 {
+                    "arriving"
+                } else if self.key_source.is_some() {
+                    "routed, silent"
+                } else {
+                    "none"
+                };
                 let shown = if p[39] >= 0.5 { "" } else { " (hidden)" };
                 let layout = if p[41] >= 0.5 { "stacked" } else { "overlay" };
                 Some(format!(

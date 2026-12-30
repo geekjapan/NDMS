@@ -11,12 +11,13 @@ use super::Playback;
 /// 2.7 s at 48 kHz (model/EngineTypes.h 102). Later frames are lost and read as silence.
 const BUS_QUEUE_FRAMES: usize = 1 << 17;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct SlotCountIn {
     meter: ndms_transport::MeterMarker,
     pulse_frames: f64,
     beat_frames: f64,
     pub(crate) frames: u64,
+    pub(crate) clock: ndms_realtime::CountInClock,
 }
 
 #[derive(Clone)]
@@ -38,6 +39,11 @@ pub(crate) struct ArrangementRolling {
     stamp: ndms_realtime::GraphStamp,
 }
 
+impl ArrangementCountIn {
+    pub(crate) fn count_in(&self) -> &ndms_realtime::CountInClock {
+        &self.count.clock
+    }
+}
 impl SlotCountIn {
     pub(crate) fn new(
         session: &ndms_session::ProjectSession,
@@ -50,20 +56,23 @@ impl SlotCountIn {
             .map_err(|error| error.to_string())?;
         let meter = map.at_beat(beat).marker;
         let bar_frames = meter.beats_per_bar() * f64::from(rate) * 60.0 / bpm;
+        let frames = (bar_frames * f64::from(bars)).round() as u64;
         Ok(Self {
             meter,
             pulse_frames: bar_frames / f64::from(meter.pulses_per_bar()),
             beat_frames: bar_frames / f64::from(meter.numerator),
-            frames: (bar_frames * f64::from(bars)).round() as u64,
+            frames,
+            clock: ndms_realtime::CountInClock::new(frames),
         })
     }
 
     /// Negative bars that count up to the start, such as −2.1 to −1.4 in 4/4
     /// (Nota TransportViewModel.cs 396-405 at ea4778c2).
-    fn readout(self, remaining: u64) -> String {
+    fn readout(&self, remaining: u64) -> String {
         let per_bar = self.meter.numerator;
         // The beat that is sounding counts as left.
-        let left = (remaining as f64 / self.beat_frames - 1e-6).ceil().max(1.0) as u32;
+        let beats = remaining as f64 * self.clock.current().speed / self.beat_frames;
+        let left = (beats - 1e-6).ceil().max(1.0) as u32;
         let (bar, beat) = (left.div_ceil(per_bar), per_bar - (left - 1) % per_bar);
         format!("\u{2212}{bar}.{beat}")
     }
@@ -73,12 +82,16 @@ impl SlotCountIn {
         rate: u32,
         sounds: ndms_engine::ClickSounds,
     ) -> Box<ndms_realtime::CountInMixer> {
-        let mut frame = 0;
+        let mut frame = 0_u64;
         let mut last = None;
         let mut voice = ndms_engine::ClickVoice::default();
         Box::new(move |main, _| {
+            // The callback changes the tempo between blocks.
+            let tempo = self.clock.current();
+            let passed = self.frames as f64 - tempo.left;
             for sample in main {
-                let pulse = (frame as f64 / self.pulse_frames + 1e-9) as u64;
+                let played = passed + (frame - tempo.from) as f64 * tempo.speed;
+                let pulse = (played / self.pulse_frames + 1e-9) as u64;
                 if last != Some(pulse) {
                     voice.trigger(self.meter.click_accent(pulse), rate, &sounds);
                     last = Some(pulse);
@@ -94,7 +107,7 @@ impl Playback {
     /// The position readout while a count-in runs.
     pub(crate) fn count_in_readout(&self) -> Option<String> {
         let remaining = self.output.as_ref()?.count_in_remaining();
-        (remaining != 0).then(|| self.count_in.map(|count| count.readout(remaining)))?
+        (remaining != 0).then(|| Some(self.count_in.as_ref()?.readout(remaining)))?
     }
 
     pub(crate) fn recording_preview_control(&mut self) -> Option<&mut ndms_realtime::Control> {
@@ -400,16 +413,34 @@ impl Playback {
     pub(crate) fn connect_recording_test_clock(&mut self, session: &ndms_session::ProjectSession) {
         let stamp = super::stamp(session);
         let negotiation = ndms_io::Output::negotiate_silent();
-        let rate = negotiation.config().sample_rate;
+        let renderer = self.test_clock_renderer(session, negotiation.config().sample_rate);
+        self.output = Some(negotiation.open_prepared(renderer, stamp).unwrap());
+        self.graph_target = Some(stamp);
+    }
+
+    #[cfg(test)]
+    fn test_clock_renderer(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        rate: u32,
+    ) -> ndms_engine::Renderer {
         let doc = Self::live_recording_document(session).unwrap();
         let mut renderer = ndms_engine::Renderer::prepare(&doc, rate).unwrap();
         renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
         renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
-        self.mixer_reader = Some((stamp, renderer.observe_mixer_levels().unwrap()));
-        self.output = Some(negotiation.open_prepared(renderer, stamp).unwrap());
+        self.mixer_reader = Some((
+            super::stamp(session),
+            renderer.observe_mixer_levels().unwrap(),
+        ));
+        self.track_peaks = Some((
+            super::stamp(session),
+            crate::studio::RoutingMeters::observe(&mut renderer, session),
+        ));
+        self.device_meters =
+            super::DeviceMeters::observe(&mut renderer, super::stamp(session)).unwrap();
         self.published = Some(super::GraphSource::new(session, doc.into_owned()).into());
-        self.graph_target = Some(stamp);
         self.unpublished_edit = None;
+        renderer
     }
 
     /// The transport moves only when the caller steps the returned clock.
@@ -419,21 +450,28 @@ impl Playback {
         session: &ndms_session::ProjectSession,
     ) -> ndms_io::StepClock {
         let stamp = super::stamp(session);
-        let document = Self::live_recording_document(session).unwrap();
-        let mut renderer = ndms_engine::Renderer::prepare(&document, 48_000).unwrap();
-        self.device_meters = super::DeviceMeters::observe(&mut renderer, stamp).unwrap();
+        let renderer = self.test_clock_renderer(session, 48_000);
         let (output, clock) = ndms_io::Output::open_stepped(renderer, stamp);
         self.output = Some(output);
-        self.published = Some(super::GraphSource::new(session, document.into_owned()).into());
         self.graph_target = Some(stamp);
         clock
     }
 
+    /// The same clock as a connected device whose outputs Main and Cue can use.
     #[cfg(test)]
-    pub(crate) fn test_clock_position(&mut self) -> u64 {
-        self.output.as_mut().unwrap().control().snapshot().position
+    pub(crate) fn connect_stepped_test_device(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        id: &str,
+        channels: u16,
+    ) -> ndms_io::StepClock {
+        let stamp = super::stamp(session);
+        let renderer = self.test_clock_renderer(session, 48_000);
+        let (output, clock) = ndms_io::Output::open_stepped_device(id, channels, renderer, stamp);
+        self.output = Some(output);
+        self.graph_target = Some(stamp);
+        clock
     }
-
     /// Block until the graph being prepared is ready, and leave it for the next tick.
     #[cfg(test)]
     pub(crate) fn wait_for_prepared_graph(&mut self) {
@@ -442,19 +480,37 @@ impl Playback {
         }
     }
 
-    /// Reserve a frame that the callback has already played.
+    /// Launch empty slots on the next quantum after everything the callback has played.
     #[cfg(test)]
-    pub(crate) fn reserve_passed_test_boundary(
+    pub(crate) fn launch_empty_test_slots(
         &mut self,
         slots: &[(usize, usize)],
-        frame: u64,
     ) -> ndms_realtime::SessionRequestId {
         let control = self.output.as_mut().unwrap().control();
-        let snapshot = control.snapshot();
-        assert!(snapshot.position >= frame);
+        let stamp = control.snapshot().stamp;
         control
-            .queue_recording_boundaries(snapshot.stamp, slots, Some(frame))
+            .queue_recording_boundaries(stamp, slots, true)
             .unwrap()
+    }
+
+    /// Start clips at once and show them as the rows that the tracks play.
+    #[cfg(test)]
+    pub(crate) fn play_test_slots(&mut self, slots: &[(usize, usize)]) {
+        let control = self.output.as_mut().unwrap().control();
+        let stamp = control.snapshot().stamp;
+        for &(track, scene) in slots {
+            control.queue_slot_immediate(stamp, track, scene).unwrap();
+            self.slots.insert(
+                track,
+                super::SlotState {
+                    active: Some(scene),
+                    pending: None,
+                    position_millibeats: None,
+                    frame: 0,
+                    current: true,
+                },
+            );
+        }
     }
 
     #[cfg(test)]
@@ -512,14 +568,14 @@ impl Playback {
         let output = self.output.as_mut().expect("clock has output");
         let mixer = output.clocked_count_in_mixer(
             plan.clock,
-            plan.count.mixer(plan.rate, self.click_sounds.clone()),
+            (plan.count.clone()).mixer(plan.rate, self.click_sounds.clone()),
         );
         let pass = output
             .control()
             .arm_arrangement_take(
                 plan.stamp,
                 plan.frame,
-                plan.count.frames,
+                plan.count.clock.clone(),
                 mixer,
                 follow_session,
             )
@@ -535,6 +591,8 @@ impl Playback {
         Ok(pass)
     }
 
+    /// Whether the take runs, or `None` once its transport is gone. `take` and `followed` are
+    /// those of `arrangement_rolling_playing`.
     pub(crate) fn arrangement_count_in_playing(
         &mut self,
         plan: &ArrangementCountIn,
@@ -667,15 +725,17 @@ impl Playback {
             })
             .ok_or("Playback changed before the Session recording started.")?;
         let output = self.output.as_mut().expect("clock has output");
-        let mixer = output
-            .clocked_count_in_mixer(clock, count_in.mixer(plan.rate, self.click_sounds.clone()));
+        let mixer = output.clocked_count_in_mixer(
+            clock,
+            (count_in.clone()).mixer(plan.rate, self.click_sounds.clone()),
+        );
         output
             .control()
             .play_after_session_count_in(
                 snapshot.stamp,
                 snapshot.position,
                 (plan.track_index, plan.scene),
-                count_in.frames,
+                count_in.clock.clone(),
                 mixer,
             )
             .map_err(|error| error.to_string())?;
@@ -700,41 +760,28 @@ impl Playback {
         self.external_midi.playing(false);
     }
 
+    /// Launch the empty slot of a take on a track that plays a clip or waits for one.
+    /// Other tracks have nothing to stop, so their takes need no launch.
     pub(crate) fn queue_recording_boundary(
         &mut self,
         session: &ndms_session::ProjectSession,
         plan: ndms_session::SessionTakePlan,
-        immediate: bool,
-    ) -> Result<bool, String> {
-        let Some(snapshot) = self.slot_recording_clock(session) else {
-            return Err("Playback changed before the Session recording started.".into());
-        };
+        quantized: bool,
+    ) -> Result<Option<ndms_realtime::SessionRequestId>, String> {
         if self
             .slots
             .get(&plan.track_index)
             .is_none_or(|slot| slot.active.is_none() && slot.pending.is_none())
         {
-            return Ok(false);
+            return Ok(None);
         }
-        if plan.start_frame > plan.capture_frame
-            && crate::record::elapsed(&plan, &snapshot)
-                .is_none_or(|frame| frame >= plan.start_frame)
-        {
-            return Err(
-                "The Session boundary passed while the input opened. Record the slot again.".into(),
-            );
-        }
-        // Ordinary empty-slot launches are not cancellable recording boundaries.
-        self.reserve_recording_boundary(
-            session,
-            plan,
-            &[(plan.track_index, plan.scene)],
-            !immediate && plan.start_frame > plan.capture_frame,
-        )?;
-        Ok(true)
+        let slot = [(plan.track_index, plan.scene)];
+        self.queue_recording_boundaries(session, plan, &slot, quantized)
+            .map(Some)
     }
 
-    pub(crate) fn reserve_recording_boundary(
+    /// The callback launches every slot on one quantum and reports its frame.
+    pub(crate) fn queue_recording_boundaries(
         &mut self,
         session: &ndms_session::ProjectSession,
         plan: ndms_session::SessionTakePlan,
@@ -744,29 +791,20 @@ impl Playback {
         let snapshot = self
             .slot_recording_clock(session)
             .filter(|snapshot| snapshot.device_rate() == Some(plan.rate))
-            .ok_or("Playback changed before the Session recording boundary.")?;
-        if quantized
-            && crate::record::elapsed(&plan, &snapshot).is_none_or(|frame| frame > plan.start_frame)
-        {
-            return Err("The Session recording boundary passed while opening the input.".into());
-        }
+            .ok_or("Playback changed before the Session recording started.")?;
         let request = self
             .output
             .as_mut()
             .expect("clock has output")
             .control()
-            .queue_recording_boundaries(
-                snapshot.stamp,
-                slots,
-                quantized.then_some(plan.start_frame),
-            )
+            .queue_recording_boundaries(snapshot.stamp, slots, quantized)
             .map_err(|error| error.to_string())?;
         self.studio_requests
             .insert(request, Some(super::StudioRequest::RecordingBoundary));
         Ok(request)
     }
 
-    pub(crate) fn retry_recording_boundary_outcome(
+    pub(crate) fn recording_boundary_outcome(
         &mut self,
         request: ndms_realtime::SessionRequestId,
     ) -> Option<ndms_realtime::SessionOutcome> {
@@ -776,18 +814,13 @@ impl Playback {
             .recording_boundary_outcome(request)
     }
 
-    pub(crate) fn cancel_recording_boundary(
-        &mut self,
-        plan: ndms_session::SessionTakePlan,
-        queued: ndms_session::Stamp,
-    ) {
-        self.cancel_recording_boundaries(plan, queued, &[(plan.track_index, plan.scene)]);
-    }
-
+    /// Withdraw launches that the callback has not reached. The callback has chosen the start
+    /// frame of a plan that is `placed`.
     pub(crate) fn cancel_recording_boundaries(
         &mut self,
         plan: ndms_session::SessionTakePlan,
         queued: ndms_session::Stamp,
+        placed: bool,
         slots: &[(usize, usize)],
     ) {
         if let Some(output) = &mut self.output {
@@ -795,8 +828,9 @@ impl Playback {
             let snapshot = control.snapshot();
             // Sibling commits keep the same track order while the replacement graph is in flight.
             let target = control.requested_stamp();
-            if crate::record::elapsed(&plan, &snapshot)
-                .is_some_and(|frame| frame <= plan.start_frame)
+            if (!placed
+                || crate::record::elapsed(&plan, &snapshot)
+                    .is_some_and(|frame| frame <= plan.start_frame))
                 && snapshot.stamp.generation == plan.stamp.generation
                 && queued.generation == plan.stamp.generation
                 && target.generation == plan.stamp.generation
@@ -960,7 +994,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let clock = control.snapshot();
-        let mut plan = SessionTakePlan::new(
+        let plan = SessionTakePlan::new(
             &session,
             session.track_id(0).unwrap(),
             1,
@@ -974,20 +1008,28 @@ mod tests {
                 active: Some(0),
                 pending: None,
                 position_millibeats: None,
+                frame: 0,
                 current: true,
             },
         );
-        assert!(p.queue_recording_boundary(&session, plan, false).unwrap());
-        let boundary = *p.studio_requests.keys().next().unwrap();
-        let queued = plan.stamp;
-        plan.stamp.revision += 1;
-        p.cancel_recording_boundary(plan, plan.stamp);
+        let boundary = p
+            .queue_recording_boundary(&session, plan, true)
+            .unwrap()
+            .unwrap();
+        let cancel = |p: &mut Playback, stamp, queued| {
+            let mut plan = plan;
+            plan.stamp = stamp;
+            p.cancel_recording_boundaries(plan, queued, true, &[(0, 1)]);
+        };
+        let mut newer = plan.stamp;
+        newer.revision += 1;
+        cancel(&mut p, newer, newer);
         assert_eq!(
             p.studio_requests.len(),
             1,
             "an older graph must not cancel a new track"
         );
-        p.cancel_recording_boundary(plan, queued);
+        cancel(&mut p, newer, plan.stamp);
         let request = *p
             .studio_requests
             .keys()

@@ -2,6 +2,7 @@
 // Auto Filter views follow Nota AutoFilterCurve, AutoFilterViews and AutoFilterPreview at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, Pos2, Rect, Shape, Stroke, Ui};
 use ndms_effects::{LfoReadback, auto_filter_lfo_value, auto_filter_sample_hold};
 
@@ -95,9 +96,9 @@ fn settings(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, tab: usize)
         1 => envelope_controls(ui, panel, controls),
         2 => lfo_controls(ui, panel, controls),
         _ => {
-            ui.label("Modulation");
+            ui.label(loc("Modulation"));
             ui.horizontal_wrapped(|ui| {
-                ui.label("Target");
+                ui.label(loc("Target"));
                 controls.segments(ui, panel, TARGET, "Target", &TARGETS);
             });
             panel.dials(
@@ -111,7 +112,7 @@ fn settings(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, tab: usize)
         }
     }
     if tab != 2 {
-        key_gain(ui, panel, controls);
+        key_gain(ui, panel);
     }
     ui.separator();
     panel.dials(
@@ -124,8 +125,10 @@ fn settings(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, tab: usize)
     );
 }
 
-fn key_gain(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
-    let Some(track) = controls.track else { return };
+fn key_gain(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let Some(track) = panel.key_owner() else {
+        return;
+    };
     let row = panel.card.value;
     let Some(source) = row["sidechainSource"]
         .as_u64()

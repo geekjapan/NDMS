@@ -10,8 +10,8 @@ use ndms_project::ProjectDocument;
 use serde_json::Value;
 
 use crate::dsp::{
-    Adsr, Envelope, Expression, Key, Stage, Sustain, exp_map, expression_coeff, note_frequency,
-    phase_wrap, rate, steps, velocity,
+    Adsr, Envelope, Expression, Key, Stage, exp_map, expression_coeff, note_frequency, phase_wrap,
+    rate, steps, velocity,
 };
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
@@ -187,7 +187,6 @@ pub(crate) struct Operator {
     voices: [Voice; 12],
     last_voice: usize,
     tap: scope::Tap,
-    pedal: Sustain,
     operators: [Oscillator; 4],
     route: [usize; 4],
     carrier_gain: f64,
@@ -251,7 +250,6 @@ impl Operator {
             voices: [Voice::default(); 12],
             last_voice: 0,
             tap: scope::Tap::new(),
-            pedal: Sustain::default(),
             operators,
             route,
             carrier_gain,
@@ -290,7 +288,6 @@ impl Operator {
     }
 
     fn note_on(&mut self, key: Key, velocity: f32) {
-        while self.pedal.take_for_pitch(key.pitch).is_some() {}
         let index = if self.mono {
             0
         } else {
@@ -334,12 +331,6 @@ impl Operator {
         voice.expression = Expression::new(offsets);
         voice.bend = 0.0;
         voice.bend_multiplier = 1.0;
-    }
-
-    fn key_up(&mut self, key: Key) {
-        if !self.pedal.defer(key) {
-            self.release_pitch(key.pitch);
-        }
     }
 
     fn release_pitch(&mut self, pitch: u8) {
@@ -443,42 +434,21 @@ impl VoiceEngine for Operator {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        let key = |id, pitch| Key {
-            id,
-            pitch,
-            channel: event.channel,
-        };
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: 0.0,
+                ..
             }
-            | MidiEventKind::NoteOff { note_id, pitch, .. } => {
-                self.key_up(key(note_id, pitch));
-            }
+            | MidiEventKind::NoteOff { pitch, .. } => self.release_pitch(pitch),
             MidiEventKind::NoteOn {
-                note_id,
-                pitch,
-                velocity,
-            } => {
-                self.note_on(key(note_id, pitch), velocity);
-            }
+                pitch, velocity, ..
+            } => self.note_on(Key { pitch }, velocity),
             MidiEventKind::Controller {
                 controller: 1,
                 value,
                 ..
             } => self.mod_wheel = value,
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
-                ..
-            } => {
-                self.pedal.pedal(event.channel, value);
-                while let Some(key) = self.pedal.release_next() {
-                    self.release_pitch(key.pitch);
-                }
-            }
             MidiEventKind::Controller {
                 controller: 74,
                 value,
@@ -493,7 +463,6 @@ impl VoiceEngine for Operator {
                     .iter_mut()
                     .for_each(|voice| voice.active = false);
                 self.global = [0.0; 3];
-                self.pedal = Sustain::default();
                 self.tap.stop();
             }
             MidiEventKind::Controller {
@@ -649,7 +618,6 @@ impl VoiceEngine for Operator {
         self.pitch_preview = None;
         self.mod_preview = None;
         self.voices = [Voice::default(); 12];
-        self.pedal = Sustain::default();
         self.global = [0.0; 3];
         self.last_frequency = 0.0;
         self.mod_wheel = self.initial_mod_wheel;

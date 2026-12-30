@@ -2,6 +2,7 @@
 // Progress and cancellation follow Nota's MosaicInstrumentCard.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::{Translation, loc};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -16,7 +17,7 @@ use ndms_mcp::{MAX_MULTISAMPLE_SOURCES, MultisampleSource, ScriptMultisampleCata
 use ndms_session::PreparedFactoryMosaicPreset;
 use serde_json::json;
 
-use super::*;
+use super::{sounds::Sound, *};
 
 mod picker;
 use picker::{Choice, Picker};
@@ -73,6 +74,20 @@ async fn locate() -> Option<Vec<PathBuf>> {
     Some(files.iter().map(|file| file.path().to_owned()).collect())
 }
 
+async fn locate_folder() -> Option<Vec<PathBuf>> {
+    let folder = crate::chooser::AsyncFileDialog::new()
+        .set_title(loc("Locate the samples"))
+        .pick_folder()
+        .await?;
+    Some(vec![folder.path().to_owned()])
+}
+
+#[derive(Clone)]
+enum Relink {
+    SoundFont(Arc<MosaicLayout>),
+    Folder(Arc<MosaicLayout>),
+}
+
 enum Phase {
     Choosing(Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>> + Send>>),
     Reading(Job),
@@ -83,7 +98,7 @@ enum Phase {
 pub(super) struct Import<T = Target> {
     key: (Stamp, T),
     phase: Phase,
-    relink: Option<Arc<MosaicLayout>>,
+    relink: Option<Relink>,
     picker: Option<Arc<Picker>>,
     choice: Choice,
 }
@@ -102,10 +117,36 @@ impl<T> Import<T> {
         }
     }
 
+    /// Loads a sound of the card's list. It replaces the program without asking.
+    pub(super) fn sound(ctx: &egui::Context, key: (Stamp, T), sound: Sound) -> Self {
+        let choice = Choice::Sound(sound);
+        Self {
+            key,
+            phase: Self::start(ctx, Vec::new(), None, choice.clone()),
+            relink: None,
+            picker: None,
+            choice,
+        }
+    }
+
+    pub(super) fn relink_soundfont(key: (Stamp, T), layout: Arc<MosaicLayout>) -> Self {
+        Self {
+            relink: Some(Relink::SoundFont(layout)),
+            ..Self::choosing(key, locate())
+        }
+    }
+
+    pub(super) fn relink_folder(key: (Stamp, T), layout: Arc<MosaicLayout>) -> Self {
+        Self {
+            relink: Some(Relink::Folder(layout)),
+            ..Self::choosing(key, locate_folder())
+        }
+    }
+
     fn start(
         ctx: &egui::Context,
         paths: Vec<PathBuf>,
-        relink: Option<Arc<MosaicLayout>>,
+        relink: Option<Relink>,
         choice: Choice,
     ) -> Phase {
         let total = if relink.is_some() { 1 } else { paths.len() };
@@ -117,13 +158,16 @@ impl<T> Import<T> {
             .name("ndms-mosaic-import".into())
             .spawn(move || {
                 let cancelled = || cancelled.load(Relaxed);
-                let result = if let Some(layout) = relink {
-                    prepare_relink(layout, &paths, cancelled)
-                } else {
-                    prepare(&paths, choice, cancelled, |update| {
+                let result = match relink {
+                    Some(Relink::SoundFont(layout)) => prepare_relink(layout, &paths, cancelled),
+                    Some(Relink::Folder(layout)) => match paths.first() {
+                        Some(dir) => prepare_relink_folder(layout, dir, cancelled),
+                        None => Err("Choose a folder.".into()),
+                    },
+                    None => prepare(&paths, choice, cancelled, |update| {
                         let _ = sender.send(update);
                         ctx.request_repaint();
-                    })
+                    }),
                 };
                 let _ = sender.send(Update::Finished(result));
                 ctx.request_repaint();
@@ -198,6 +242,79 @@ fn replace(target: Target, preset: PreparedFactoryMosaicPreset) -> Command {
     }
 }
 
+/// Loads one sample across the keyboard, or opens the Create multisample window for a folder or
+/// several samples. Returns the import of a sample.
+fn drop_samples(ui: &Ui, rect: Rect, key: (Stamp, Target)) -> Option<Import> {
+    use crate::browser::{BrowserAudio, device_drop, mosaic::Folder};
+    use crate::multisample::{Card, Request, is_audio};
+
+    if !ui.is_enabled() {
+        return None;
+    }
+    let mut from_library = true;
+    let paths = if ui.rect_contains_pointer(rect)
+        && let Some(path) = egui::DragAndDrop::payload::<BrowserAudio>(ui.ctx())
+            .map(|audio| audio.0.clone())
+            .filter(|path| is_audio(path))
+            .or_else(|| {
+                egui::DragAndDrop::payload::<Folder>(ui.ctx()).map(|folder| folder.0.clone())
+            }) {
+        device_drop::highlight(ui, rect, None);
+        if !ui.input(|i| i.pointer.button_released(PointerButton::Primary)) {
+            return None;
+        }
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        vec![path]
+    } else {
+        let wanted = |file: &egui::DroppedFile| {
+            let path = file.path.as_deref();
+            path.is_some_and(|path| is_audio(path) || path.is_dir())
+        };
+        if !ui.input(|i| i.raw.dropped_files.iter().any(wanted)) {
+            return None;
+        }
+        let point = crate::midi_drop::external_drop_position(ui)?;
+        if !ui.clip_rect().intersect(rect).contains(point)
+            || ui.ctx().layer_id_at(point) != Some(ui.layer_id())
+        {
+            return None;
+        }
+        from_library = false;
+        ui.input_mut(|i| {
+            let files = i.raw.dropped_files.extract_if(.., |file| wanted(file));
+            files.filter_map(|file| file.path).collect()
+        })
+    };
+    if let [path] = paths.as_slice()
+        && is_audio(path)
+        && path.is_file()
+    {
+        return Some(Import {
+            choice: Choice::Single,
+            ..Import::choosing(key, async move { Some(paths) })
+        });
+    }
+    Request {
+        stamp: key.0,
+        inputs: paths,
+        card: Some(match key.1 {
+            Target::Track { track, .. } => Card::Track(track),
+            Target::Rack {
+                rack,
+                outer_chain,
+                chain,
+            } => Card::Chain {
+                rack,
+                outer_chain,
+                chain,
+            },
+        }),
+        from_library,
+    }
+    .queue(ui.ctx());
+    None
+}
+
 pub(super) fn drop_on(ui: &Ui, rect: Rect, key: (Stamp, Target)) -> Option<Import> {
     use crate::browser::mosaic;
     if let Some(source) = mosaic::Instrument::drop_on(ui, rect, key.0) {
@@ -214,7 +331,7 @@ pub(super) fn drop_on(ui: &Ui, rect: Rect, key: (Stamp, Target)) -> Option<Impor
                 .any(|f| f.path.as_deref().is_some_and(mosaic::supported))
         })
     {
-        return None;
+        return drop_samples(ui, rect, key);
     }
     let point = crate::midi_drop::external_drop_position(ui)?;
     if !ui.clip_rect().intersect(rect).contains(point)
@@ -299,9 +416,81 @@ pub(super) fn show(
                     ui.ctx().request_repaint();
                 }
             }
-            if !info.ignored.is_empty() {
-                ui.collapsing("Ignored on import", |ui| {
-                    ui.label(picker::ignored(&info.ignored));
+            let tr = Translation::shared(ui.ctx());
+            if let Some(imported) = info.imported {
+                let base = tr.count("Imported {0} zones", "Imported {0} zone", imported);
+                let summary = if info.ignored.is_empty() {
+                    base
+                } else {
+                    tr.format(
+                        "{0}; ignored: {1}",
+                        &[&base, &picker::ignored(&info.ignored)],
+                    )
+                };
+                ui.add(egui::Label::new(egui::RichText::new(&summary).small()).truncate())
+                    .on_hover_text(summary);
+            }
+            if info.regions.is_some() || !info.ignored.is_empty() {
+                let sf2 = layout.source_kind == "sf2";
+                ui.collapsing(loc("Report"), |ui| {
+                    let row = |ui: &mut Ui, label: &str, value: String| {
+                        ui.horizontal(|ui| {
+                            ui.small(label);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| ui.small(value),
+                            );
+                        });
+                    };
+                    if let Some(n) = info.regions {
+                        row(ui, loc("Regions"), n.to_string());
+                    }
+                    if let Some(n) = info.imported {
+                        row(ui, loc("Imported"), n.to_string());
+                    }
+                    if let Some(n) = info.groups {
+                        row(ui, loc("Groups"), n.to_string());
+                    }
+                    if !sf2 {
+                        if let Some(n) = info.includes {
+                            row(ui, loc("#include"), n.to_string());
+                        }
+                        let cc = if info.controllers.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            tr.format("{0} · via set_cc", &[&info.controllers.len().to_string()])
+                        };
+                        row(ui, loc("CC sets"), cc);
+                        if let Some(n) = info.paths_fixed {
+                            row(ui, loc("Paths ..\\ → /"), n.to_string());
+                        }
+                    }
+                    if let Some(n) = info.missing.filter(|&n| n > 0) {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                theme::color(theme::WARNING),
+                                egui::RichText::new(loc("Missing")).small(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.colored_label(
+                                        theme::color(theme::WARNING),
+                                        egui::RichText::new(n.to_string()).small(),
+                                    )
+                                },
+                            );
+                        });
+                    }
+                    ui.separator();
+                    ui.small(loc("Ignored"));
+                    if info.ignored.is_empty() {
+                        ui.small(loc("nothing"));
+                    } else {
+                        for (family, count) in &info.ignored {
+                            row(ui, family, count.to_string());
+                        }
+                    }
                 });
             }
         }
@@ -327,10 +516,7 @@ pub(super) fn show(
                 )
                 .clicked()
             {
-                *active = Some(Import {
-                    relink: Some(layout.clone()),
-                    ..Import::choosing(key, locate())
-                });
+                *active = Some(Import::relink_soundfont(key, layout.clone()));
                 ui.ctx().request_repaint();
             }
         }
@@ -344,6 +530,24 @@ pub(super) fn show(
         }
         return;
     };
+    // A sound of the list loads at once, and so does one sample into a Mosaic that holds nothing
+    // (MosaicInstrumentCard.cs:1288).
+    let direct = match &import.choice {
+        Choice::Sound(_) => true,
+        Choice::Single => layout.zones.is_empty(),
+        _ => matches!(import.relink, Some(Relink::Folder(_))),
+    };
+    if direct
+        && import.poll(ui.ctx())
+        && let Phase::Ready((preset, _)) = &import.phase
+    {
+        commands.push(replace(key.1, preset.clone()));
+        if let Choice::Sound(sound) = &import.choice {
+            commands.extend(sound.settings(key.1));
+        }
+        *active = None;
+        return;
+    }
     if import.review(ui, "Replace program", |preset| {
         commands.push(replace(key.1, preset))
     }) {
@@ -380,7 +584,7 @@ impl<T> Import<T> {
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
                     ui.label("Choosing files…");
-                    ui.button("Cancel").clicked()
+                    ui.button(loc("Cancel")).clicked()
                 })
                 .inner
             }
@@ -399,7 +603,7 @@ impl<T> Import<T> {
                             job.bytes as f64 / 1048576.0
                         )
                     });
-                    ui.button("Cancel").clicked()
+                    ui.button(loc("Cancel")).clicked()
                 })
                 .inner
             }
@@ -422,14 +626,14 @@ impl<T> Import<T> {
                         apply(preset.clone());
                         true
                     } else {
-                        ui.button("Cancel").clicked()
+                        ui.button(loc("Cancel")).clicked()
                     }
                 })
                 .inner
             }
             Phase::Failed(error) => {
                 ui.colored_label(theme::color(theme::WARNING), error);
-                ui.button("Dismiss").clicked()
+                ui.button(loc("Dismiss")).clicked()
             }
         }
     }
@@ -478,6 +682,26 @@ impl FileImport {
             .document()
             .with_manifest(manifest)
             .map_err(|e| e.to_string())
+    }
+
+    /// The program for a file that already has a destination, or why it won't load.
+    pub(crate) fn placed(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<Result<PreparedFactoryMosaicPreset, String>> {
+        if !self.0.poll(ctx) {
+            ctx.request_repaint();
+        }
+        match &self.0.phase {
+            Phase::Ready((preset, _)) => {
+                if let Some(picker) = &self.0.picker {
+                    picker.remember(ctx, self.0.key.0.generation);
+                }
+                Some(Ok(preset.clone()))
+            }
+            Phase::Failed(error) => Some(Err(error.clone())),
+            Phase::Choosing(_) | Phase::Reading(_) => None,
+        }
     }
 
     pub(crate) fn review(
@@ -563,6 +787,137 @@ fn prepare_relink(
     ))
 }
 
+/// Finds every missing sample under a user-selected folder, by relative path tail first and
+/// otherwise by case-insensitive file name (MosaicInstrumentCard.cs 454-478).
+pub(super) fn prepare_relink_folder(
+    layout: Arc<MosaicLayout>,
+    dir: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<Prepared, String> {
+    use std::collections::BTreeMap;
+
+    const MAX_WALK_FILES: usize = 16_384;
+
+    if !dir
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_dir())
+    {
+        return Err("Choose a sample folder.".into());
+    }
+    let mut by_name: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(current) = stack.pop() {
+        if cancelled() {
+            return Err("Mosaic import cancelled".into());
+        }
+        let Ok(read) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        let mut entries: Vec<_> = read.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file() {
+                seen += 1;
+                if seen > MAX_WALK_FILES {
+                    break;
+                }
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    by_name.entry(name.to_lowercase()).or_insert(path);
+                }
+            }
+        }
+        if seen > MAX_WALK_FILES {
+            break;
+        }
+    }
+
+    let safe_relative_file = |root: &Path, parts: &[&str]| -> Option<PathBuf> {
+        let mut path = root.to_path_buf();
+        for &part in parts {
+            if part.is_empty()
+                || part == "."
+                || part == ".."
+                || part.contains(['/', '\\', ':', '\0'])
+            {
+                return None;
+            }
+            path.push(part);
+            let meta = path.symlink_metadata().ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+        }
+        path.symlink_metadata()
+            .ok()
+            .is_some_and(|meta| meta.file_type().is_file())
+            .then_some(path)
+    };
+
+    let mut samples = ndms_mcp::SfzSamples::default();
+    let mut slots = Vec::with_capacity(layout.file_references.len());
+    let mut next_slot = 0..;
+    let mut found = 0usize;
+    for (index, reference) in layout.file_references.iter().enumerate() {
+        if cancelled() {
+            return Err("Mosaic import cancelled".into());
+        }
+        if layout.file_slots.get(index).copied().flatten().is_some() {
+            slots.push(None);
+            continue;
+        }
+        let rel = match reference.find(':') {
+            Some(at) if at >= 2 => &reference[at + 1..],
+            _ => reference.as_str(),
+        };
+        let parts: Vec<&str> = rel
+            .split(['/', '\\'])
+            .filter(|part| !part.is_empty())
+            .collect();
+        let mut hit = None;
+        for k in 0..parts.len() {
+            if let Some(cand) = safe_relative_file(dir, &parts[k..]) {
+                hit = Some(cand);
+                break;
+            }
+        }
+        if hit.is_none()
+            && let Some(file_name) = parts.last()
+        {
+            hit = by_name.get(&file_name.to_lowercase()).cloned();
+        }
+        let staged = match hit {
+            Some(path) => match open(&path) {
+                Ok(file) => samples.add(file, &cancelled).map_err(str::to_owned)?,
+                Err(_) => false,
+            },
+            None => false,
+        };
+        if staged {
+            found += 1;
+            slots.push(next_slot.next());
+        } else {
+            slots.push(None);
+        }
+    }
+    if found == 0 {
+        return Err("No matching samples were found in that folder.".into());
+    }
+    let total = layout.file_references.len();
+    let preset = PreparedFactoryMosaicPreset::relink_folder(layout, slots, samples.into_files())
+        .map_err(|error| error.to_string())?;
+    Ok((preset, format!("Ready · {found} / {total} files")))
+}
+
 fn extension(path: &Path, ext: &str) -> bool {
     path.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case(ext))
@@ -574,6 +929,12 @@ fn prepare(
     cancelled: impl Fn() -> bool,
     mut update: impl FnMut(Update),
 ) -> Result<Prepared, String> {
+    if let Choice::Sound(sound) = choice {
+        return Ok((
+            sound.prepare(cancelled)?,
+            format!("Ready · {}", sound.label()),
+        ));
+    }
     let mut programs = paths
         .iter()
         .filter(|p| extension(p, "sfz") || extension(p, "sf2"));
@@ -582,6 +943,11 @@ fn prepare(
             return Err("Choose one SFZ or SoundFont at a time.".into());
         }
         return picker::prepare(paths, source, choice, cancelled, update);
+    }
+    if let (Choice::Single, [path]) = (&choice, paths) {
+        let preset = crate::multisample::prepare_single(path, cancelled)?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        return Ok((preset, format!("Ready · {name}")));
     }
     if !matches!(choice, Choice::Default) {
         return Err("Choose the original SFZ or SoundFont.".into());
@@ -630,15 +996,15 @@ fn prepare(
 }
 
 #[cfg(unix)]
-use crate::mcp_host::mosaic_import::open_file as open;
+pub(crate) use crate::mcp_host::mosaic_import::open_file as open;
 
 #[cfg(windows)]
-fn open(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open(path: &Path) -> std::io::Result<File> {
     ndms_project::windows_files::open_source(path).map(|(file, _)| file)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open(path: &Path) -> std::io::Result<File> {
     if !path.symlink_metadata()?.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }

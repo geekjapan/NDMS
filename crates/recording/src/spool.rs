@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -26,7 +27,7 @@ pub(crate) struct AudioFrame {
     pub samples: [f32; 2],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Event {
     CountInComplete {
         frame: u64,
@@ -70,13 +71,13 @@ pub(crate) fn valid_session_tempo(beat: f64, bpm: f64) -> bool {
 }
 
 impl Event {
-    pub(crate) fn frame(self) -> u64 {
+    pub(crate) fn frame(&self) -> u64 {
         match self {
             Self::CountInComplete { frame }
             | Self::Midi { frame, .. }
             | Self::Slot { frame, .. }
             | Self::LoopMode { frame, .. }
-            | Self::Tempo { frame, .. } => frame,
+            | Self::Tempo { frame, .. } => *frame,
             Self::ProjectTempo(change) => change.frame,
             Self::SessionWrap(wrap) => wrap.frame,
         }
@@ -215,7 +216,7 @@ impl TryFrom<Event> for WireEvent {
                         },
                         value,
                     ),
-                    ArticulationAction(_) => {
+                    ArticulationAction { .. } => {
                         return Err(RecordingError::Data("generated articulation event"));
                     }
                     Articulation { index } => WireKind::Articulation(index),
@@ -402,7 +403,7 @@ pub(crate) fn valid_midi(event: MidiEvent) -> bool {
                     }
             }
             Articulation { .. } | AllNotesOff => true,
-            ArticulationAction(_) => false,
+            ArticulationAction { .. } => false,
         }
 }
 
@@ -421,7 +422,7 @@ struct JournalConfig {
 }
 
 fn validate_manual_bpm(bpm: Option<f64>) -> Result<(), RecordingError> {
-    if bpm.is_some_and(|bpm| !(20.0..=300.0).contains(&bpm)) {
+    if bpm.is_some_and(|bpm| !(1.0..=999.0).contains(&bpm)) {
         return Err(RecordingError::Config);
     }
     Ok(())
@@ -526,8 +527,8 @@ impl Recording {
                 take
             })
             .collect();
-        let events = (self.events.iter())
-            .filter_map(|&event| match event {
+        let events = (self.events.iter().cloned())
+            .filter_map(|event| match event {
                 Event::Midi {
                     frame,
                     pickup_frames,
@@ -687,21 +688,19 @@ impl Spool {
 
     pub fn drain(
         &mut self,
-        audio: &mut [Consumer<AudioFrame>],
+        audio: &mut [VecDeque<AudioFrame>],
         event_queues: [&mut Consumer<Event>; 3],
         rolling_bounds: Option<Range<u64>>,
         previews: &mut [TakePreview],
     ) -> Result<(bool, bool), RecordingError> {
         let mut wrote = false;
         let mut preview_changed = false;
-        let mut audio_preview = match previews {
-            [preview] if preview.is_audio() => Some(preview),
-            _ => None,
-        };
         for (queue, writer) in audio.iter_mut().zip(&mut self.audio) {
-            let incoming = queue.slots();
-            for _ in 0..incoming {
-                let packet = queue.pop().map_err(|_| RecordingError::Worker)?;
+            let mut audio_preview = previews
+                .iter_mut()
+                .find(|preview| preview.is_audio() && preview.track() == writer.track);
+            let incoming = queue.len();
+            for packet in queue.drain(..) {
                 if rolling_bounds
                     .as_ref()
                     .is_none_or(|bounds| bounds.contains(&packet.frame))
@@ -738,7 +737,7 @@ impl Spool {
                         && let Ok(index) =
                             previews.binary_search_by_key(&midi.track, TakePreview::track)
                     {
-                        preview_changed |= previews[index].midi(event);
+                        preview_changed |= previews[index].midi(&event);
                     }
                     self.write_event(&path, WireEvent::try_from(event)?)?;
                     events_written = true;
@@ -883,6 +882,12 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         }
     }) {
         return Err(RecordingError::Data("MIDI count-in timing"));
+    }
+    if events.iter().any(|event| {
+        matches!(event, Event::ProjectTempo(change)
+            if change.count_in.is_some() && change.frame != begin)
+    }) {
+        return Err(RecordingError::Data("count-in tempo timing"));
     }
     let audio_dir = stream::audio_dir(directory);
     let streaming = match fs::symlink_metadata(&audio_dir) {
@@ -1051,6 +1056,9 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
     })
 }
 
+/// A tempo edit carries every point of the Tempo lane that it wrote.
+const MAX_EVENT_BYTES: u64 = 1 << 20;
+
 fn read_events(
     path: &Path,
     partial: bool,
@@ -1062,10 +1070,13 @@ fn read_events(
     let mut line = Vec::new();
     while at(
         path,
-        reader.by_ref().take(1024).read_until(b'\n', &mut line),
+        reader
+            .by_ref()
+            .take(MAX_EVENT_BYTES)
+            .read_until(b'\n', &mut line),
     )? != 0
     {
-        if events.len() == MAX_EVENTS || line.len() == 1024 {
+        if events.len() == MAX_EVENTS || line.len() as u64 == MAX_EVENT_BYTES {
             return Err(RecordingError::TakeSize);
         }
         if !line.ends_with(b"\n") {

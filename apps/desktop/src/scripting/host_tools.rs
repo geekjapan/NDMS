@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::Desktop;
+use crate::settings::loc;
 use ndms_scripts::{HostContinuation, HostStep};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -57,9 +58,9 @@ impl Access {
             self.revoke();
         }
         if !names.is_empty() {
-            ui.collapsing("Local host permissions", |ui| {
+            ui.collapsing(loc("Local host permissions"), |ui| {
                 ui.label(format!("Confirm each request separately, up to {} per run. Closing Scripts ends access.", ndms_scripts::MAX_HOST_REQUESTS));
-                ui.label("The script runs again on its original snapshot with each confirmed result. It may ask for another operation. Stopping leaves completed requests in place.");
+                ui.label(loc("The script runs again on its original snapshot with each confirmed result. It may ask for another operation. Stopping leaves completed requests in place."));
                 for name in names {
                     let label = match name {
                         "controller_inject" => "Send MIDI to a virtual test port",
@@ -120,9 +121,9 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
             "Review a local package install or update?"
         });
         ui.monospace(args.to_string());
-        ui.label(
+        ui.label(loc(
             "Select each package in the next dialog. Project undo does not cover package changes.",
-        );
+        ));
         return ["Review packages", "Cancel"];
     }
     if matches!(name, "open_plugin_editor" | "close_plugin_editor") {
@@ -135,7 +136,7 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
         return ["Review editor", "Cancel"];
     }
     if name == "set_plugin_state" {
-        ui.strong("Restore the state previously shared for this plug-in?");
+        ui.strong(loc("Restore the state previously shared for this plug-in?"));
         ui.label(format!(
             "Track {} · device {}. This replaces its saved settings. You can undo the change.",
             args["trackId"], args["deviceIndex"]
@@ -143,14 +144,16 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
         return ["Restore plug-in state", "Cancel"];
     }
     if name == "save_preset" {
-        ui.strong("Review a new Browser preset?");
+        ui.strong(loc("Review a new Browser preset?"));
         ui.monospace(args.to_string());
-        ui.label("Confirm the device in the next dialog. Saving a preset is outside project undo.");
+        ui.label(loc(
+            "Confirm the device in the next dialog. Saving a preset is outside project undo.",
+        ));
         return ["Review preset", "Cancel"];
     }
     if name == "scan_sample_packs" {
-        ui.strong("Review a scan of the shared Samples folder?");
-        ui.label("After approval, new Mosaic presets are written outside project undo. Existing presets are kept.");
+        ui.strong(loc("Review a scan of the shared Samples folder?"));
+        ui.label(loc("After approval, new Mosaic presets are written outside project undo. Existing presets are kept."));
         return ["Review scan", "Cancel"];
     }
     if matches!(name, "export_master" | "export_stems") {
@@ -159,7 +162,7 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
         } else {
             "Review a stem export?"
         });
-        ui.label("Choose a new destination in the next dialog. Export stops playback. The script receives only a receipt or file count.");
+        ui.label(loc("Choose a new destination in the next dialog. Export stops playback. The script receives only a receipt or file count."));
         ui.monospace(args.to_string());
         return ["Review export", "Cancel"];
     }
@@ -169,7 +172,7 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
         } else {
             "Review audio to MIDI conversion?"
         });
-        ui.label("Confirm the source clip in the next dialog. The script receives only track IDs, clip index or note count.");
+        ui.label(loc("Confirm the source clip in the next dialog. The script receives only track IDs, clip index or note count."));
         ui.monospace(args.to_string());
         return ["Review analysis", "Cancel"];
     }
@@ -178,10 +181,12 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
         args["portName"].as_str().unwrap_or_default()
     ));
     if name == "controller_sent" {
-        ui.label("Read and clear all feedback since the last read?");
+        ui.label(loc("Read and clear all feedback since the last read?"));
         ["Read feedback", "Cancel"]
     } else {
-        ui.label("Queue these MIDI messages? Controller mappings can edit the project.");
+        ui.label(loc(
+            "Queue these MIDI messages? Controller mappings can edit the project.",
+        ));
         ui.monospace(args["bytes"].as_str().unwrap_or_default());
         ["Send to test port", "Cancel"]
     }
@@ -244,6 +249,7 @@ impl Running {
                     return Some(Ok(HostStep::Complete(
                         value,
                         std::mem::take(&mut self.outcome.log),
+                        std::mem::take(&mut self.outcome.warnings),
                     )));
                 };
                 self.outcome.result = value;
@@ -332,13 +338,17 @@ impl ScriptPanel {
                 }
                 Err(error) => Err(error.to_string()),
             },
-            Some(Ok(HostStep::Complete(value, log))) => {
+            Some(Ok(HostStep::Complete(value, log, warnings))) => {
                 job.outcome.log = log;
+                job.outcome.warnings = warnings;
                 if !value.is_null() && value != job.outcome.result {
                     if !job.outcome.result.is_null() {
                         job.outcome
                             .log
                             .insert(0, format!("Host result · {}", job.outcome.result));
+                        for line in &mut job.outcome.warnings {
+                            *line += 1;
+                        }
                     }
                     job.outcome.result = value;
                 }

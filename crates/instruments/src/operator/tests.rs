@@ -94,13 +94,18 @@ fn operator_legacy_state_limits_and_sustain() {
             value,
         })
     };
-    synth.event(&note_on(69));
-    synth.event(&pedal(127));
-    synth.event(&note_off(69));
+    let mut pedals = crate::pedals::Pedals::default();
+    let mut send = |synth: &mut Operator, event| {
+        let event = pedals.message(event).unwrap();
+        pedals.hold(event, |event| synth.event(event));
+    };
+    send(&mut synth, note_on(69));
+    send(&mut synth, pedal(127));
+    send(&mut synth, note_off(69));
     let mut frames = [[0.0; 2]; 4096];
     synth.render(&mut frames);
     assert!(synth.voices[0].env[3].playing());
-    synth.event(&pedal(0));
+    send(&mut synth, pedal(0));
     assert_eq!(synth.voices[0].env[3].stage, Stage::Release);
     synth.reset();
     frames.fill([0.0; 2]);

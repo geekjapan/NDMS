@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::sync::mpsc;
 
 use eframe::egui::{self, Context};
-use ndms_mcp::{HostAction, HostRequest, HostRequestError, MultisampleSource, PreparedMultisample};
+use ndms_mcp::{
+    HostAction, HostRequest, HostRequestError, MultisampleFile, MultisampleSource,
+    PreparedMultisample,
+};
 use ndms_session::ProjectSession;
 
-use crate::analysis::AnalysisPanel;
+use super::samples::{Sample, Shared};
 
-#[cfg(unix)]
 use super::mosaic_packs::{
     self,
     generated::{Destination, GeneratedWrite},
@@ -22,14 +25,12 @@ pub(super) struct Reviews {
 
 struct Staging {
     references: Vec<String>,
-    #[cfg(unix)]
     destination: Option<Destination>,
     result: mpsc::Receiver<Staged>,
 }
 
 struct Staged {
     edit: PreparedMultisample,
-    #[cfg(unix)]
     files: Option<GeneratedWrite>,
 }
 
@@ -45,21 +46,17 @@ impl Reviews {
     pub(super) fn show(
         &mut self,
         ctx: &Context,
-        analysis: &AnalysisPanel,
+        shared: Shared<'_>,
         session: &mut ProjectSession,
         recording_busy: bool,
-        #[cfg(unix)] library: &mut mosaic_packs::Reviews,
+        library: &mut mosaic_packs::Reviews,
     ) -> (bool, bool) {
         let stamp = session.stamp();
         let authorized = |references: &[String]| {
-            !recording_busy
-                && references
-                    .iter()
-                    .all(|reference| analysis.mcp_sample_candidate(reference).is_some())
+            !recording_busy && references.iter().all(|reference| shared.has(reference))
         };
         if let Some(job) = self.staging.take() {
             let allowed = authorized(&job.references);
-            #[cfg(unix)]
             let allowed = allowed
                 && job
                     .destination
@@ -67,7 +64,6 @@ impl Reviews {
                     .is_none_or(|destination| destination.still_approved(library));
             return match job.result.try_recv() {
                 Ok(staged) if allowed => {
-                    #[cfg(unix)]
                     if let Some(files) = staged.files {
                         let result = staged.edit.commit_with_presets(session, || files.publish());
                         if result.is_ok() {
@@ -103,12 +99,6 @@ impl Reviews {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return (true, false);
         }
-        #[cfg(not(unix))]
-        if spec.save_presets {
-            request.finish(Err(HostRequestError::Unavailable), stamp);
-            return (true, false);
-        }
-        #[cfg(unix)]
         let destination = if spec.save_presets {
             let Some(destination) = library.save_destination() else {
                 request.finish(Err(HostRequestError::Unavailable), stamp);
@@ -118,29 +108,38 @@ impl Reviews {
         } else {
             None
         };
-        let sources = spec
-            .references
-            .iter()
-            .map(|reference| {
-                let source = analysis.mcp_sample_candidate(reference)?;
-                Some(MultisampleSource {
+        // Either every reference is a decoded candidate, or every one is a file of a folder.
+        let mut sources = Vec::new();
+        let mut files = Vec::new();
+        for reference in &spec.references {
+            match shared.find(reference) {
+                Some(Sample::Decoded(source)) => sources.push(MultisampleSource {
                     reference: reference.clone(),
                     name: source.name.clone(),
                     audio: source.audio.clone(),
                     channels: source.channels,
-                })
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(sources) = sources else {
-            request.finish(Err(HostRequestError::Unavailable), stamp);
-            return (true, false);
-        };
+                }),
+                Some(Sample::File(file)) => files.push(MultisampleFile {
+                    reference: reference.clone(),
+                    name: file.name().to_owned(),
+                    open: Box::new(move || file.open()),
+                }),
+                None => {
+                    request.finish(Err(HostRequestError::Unavailable), stamp);
+                    return (true, false);
+                }
+            }
+        }
         let response = egui::Modal::new("mcp-multisample-approval".into()).show(ctx, |ui| {
             ui.set_width(420.);
-            ui.heading("Share a multisample mapping with the local MCP client?");
-            ui.label("The report includes the file names shown below and the estimated notes.");
+            ui.heading(loc(
+                "Share a multisample mapping with the local MCP client?",
+            ));
+            ui.label(loc(
+                "The report includes the file names shown below and the estimated notes.",
+            ));
             if !spec.dry_run {
-                if let Some(track) = spec.track {
+                if let Some(track) = spec.target(session) {
                     let name = session
                         .track_index(track)
                         .and_then(|index| {
@@ -149,12 +148,13 @@ impl Reviews {
                         .unwrap_or("Unknown track");
                     ui.label(format!("Replace the Mosaic program on {name}."));
                 } else {
-                    ui.label("Add a Mosaic track to the current project.");
+                    ui.label(loc("Add a Mosaic track to the current project."));
                 }
             }
-            #[cfg(unix)]
             if let Some(destination) = &destination {
-                ui.label("Save presets and copies of their samples in new library folders.");
+                ui.label(loc(
+                    "Save presets and copies of their samples in new library folders.",
+                ));
                 ui.label(format!(
                     "Samples · {}",
                     destination.samples_path().display()
@@ -163,13 +163,16 @@ impl Reviews {
                     "Mosaic Packs · {}",
                     destination.presets_path().display()
                 ));
-                ui.small("Project undo restores the track and keeps the saved library files.");
+                ui.small(loc(
+                    "Project undo restores the track and keeps the saved library files.",
+                ));
             }
             egui::ScrollArea::vertical()
                 .max_height(200.0)
                 .show(ui, |ui| {
-                    for source in &sources {
-                        ui.label(&source.name);
+                    let names = sources.iter().map(|source| &source.name);
+                    for name in names.chain(files.iter().map(|file| &file.name)) {
+                        ui.label(name);
                     }
                 });
             ui.horizontal(|ui| {
@@ -180,7 +183,7 @@ impl Reviews {
                 };
                 if ui.button(approval).clicked() {
                     Some(true)
-                } else if ui.button("Decline").clicked() {
+                } else if ui.button(loc("Decline")).clicked() {
                     Some(false)
                 } else {
                     None
@@ -194,14 +197,18 @@ impl Reviews {
                 if let Ok(work) = request.prepare_multisample(session) {
                     let (sender, result) = mpsc::channel();
                     let ctx = ctx.clone();
-                    #[cfg(unix)]
                     let approved_destination = destination.clone();
                     if std::thread::Builder::new()
                         .name("ndms-mcp-multisample".into())
                         .spawn(move || {
-                            if let Ok(edit) = work.prepare(sources) {
-                                #[cfg(unix)]
+                            let edit = if files.is_empty() {
+                                work.prepare(sources)
+                            } else {
+                                work.prepare_files(files)
+                            };
+                            if let Ok(edit) = edit {
                                 let files = approved_destination
+                                    .filter(|_| !edit.generated_presets().is_empty())
                                     .map(|destination| {
                                         GeneratedWrite::stage(
                                             destination,
@@ -210,17 +217,12 @@ impl Reviews {
                                         )
                                     })
                                     .transpose();
-                                #[cfg(unix)]
                                 let Ok(files) = files else {
                                     edit.reject(HostRequestError::Failed);
                                     ctx.request_repaint();
                                     return;
                                 };
-                                let _ = sender.send(Staged {
-                                    edit,
-                                    #[cfg(unix)]
-                                    files,
-                                });
+                                let _ = sender.send(Staged { edit, files });
                             }
                             ctx.request_repaint();
                         })
@@ -228,7 +230,6 @@ impl Reviews {
                     {
                         self.staging = Some(Staging {
                             references,
-                            #[cfg(unix)]
                             destination,
                             result,
                         });

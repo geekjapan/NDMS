@@ -376,6 +376,128 @@ fn dynamic_eq_preserves_legacy_and_extended_analyzer_reads() {
     assert_eq!(observer.read_layer_wave(0, &mut scope), 0);
 }
 
+/// DynamicEq.cpp:176-186.
+#[test]
+fn a_dynamic_eq_reset_clears_the_peaks_and_the_spectrum_but_no_band() {
+    let make = || {
+        fx(
+            13,
+            &[(1, 2.0), (2, 440.0), (5, 1.0), (6, -55.0), (7, -20.0)],
+            None,
+        )
+    };
+    let (mut effect, mut reference) = (make(), make());
+    let observer = effect.enable_observation().unwrap();
+    render(&mut effect, 50, 440.0, 0.9, 0);
+    render(&mut reference, 50, 440.0, 0.9, 0);
+    let mut before = [0.0; 1056];
+    assert_eq!(observer.read_scope(&mut before), 1056);
+    assert!(
+        before[19] > -1.5 && before[20] > -40.0,
+        "{:?}",
+        &before[19..21]
+    );
+    let peak = |scope: &[f32]| scope[32..288].iter().copied().fold(-150.0, f32::max);
+    assert!(peak(&before) > -3.0);
+
+    let action = ndms_effects::DeviceAction {
+        id: 0,
+        index: 0,
+        value: 0.0,
+    };
+    assert!(ndms_effects::accepts_builtin_action(13, action));
+    assert!(effect.device_action(0, 0, 0.0));
+    assert!(!effect.device_action(1, 0, 0.0));
+    let mut after = [0.0; 1056];
+    assert_eq!(observer.read_scope(&mut after), 1056);
+    assert_eq!(&after[19..21], &[-120.0; 2]);
+    assert_eq!(&after[..16], &before[..16]);
+    assert_eq!(
+        render(&mut effect, 1, 440.0, 0.0, 50 * 256),
+        render(&mut reference, 1, 440.0, 0.0, 50 * 256)
+    );
+    assert_eq!(observer.read_scope(&mut after), 1056);
+    assert_eq!(after[19], -120.0);
+}
+
+/// AutoShift.cpp:80-105 and 779-782.
+#[test]
+fn learn_reports_the_key_that_it_sets_once_it_has_heard_enough() {
+    for (source, manual) in [(0.0, true), (0.5, false), (1.0, false)] {
+        let mut effect = fx(10, &[(8, source), (17, 1.0)], None);
+        assert!(effect.device_action(1, 1, 0.0));
+        render(&mut effect, 20, 440.0, 0.3, 0);
+        assert_eq!(effect.commit_auto_shift_learn(), None);
+        assert!(effect.device_action(1, 1, 0.0));
+        render(&mut effect, 200, 440.0, 0.3, 20 * 256);
+        let key = effect.commit_auto_shift_learn().unwrap();
+        assert_eq!(key.key, 9);
+        assert!(key.scale == 1 || key.scale == 2);
+        assert_eq!(key.manual, manual);
+        assert_eq!(effect.commit_auto_shift_learn(), None);
+    }
+}
+
+#[test]
+fn dynamic_eq_action_zero_resets_peaks_and_analysis() {
+    // Pinned Nota EqBottomDock.cs:641: action 0 resets Dynamic EQ peaks and spectrum analysis.
+    let reset = ndms_effects::DeviceAction {
+        id: 0,
+        index: 0,
+        value: 0.0,
+    };
+    assert!(ndms_effects::accepts_builtin_action(13, reset));
+    assert!(ndms_effects::accepts_live_action(13, reset));
+
+    let mut effect = fx(
+        13,
+        &[(1, 2.0), (2, 440.0), (5, 1.0), (6, -55.0), (7, -20.0)],
+        None,
+    );
+    let observer = effect.enable_observation().unwrap();
+    render(&mut effect, 50, 440.0, 0.9, 0);
+    let mut scope = [0.0; 1056];
+    assert_eq!(observer.read_scope(&mut scope), 1056);
+    assert_eq!(scope[18], 1.0);
+    assert!(scope[19] > -20.0 && scope[20] > -20.0);
+
+    // Direct action id 0 clears peaks and analysis.
+    assert!(effect.device_action(0, 0, 0.0));
+    assert!(!effect.device_action(1, 0, 0.0));
+    assert_eq!(observer.read_scope(&mut scope), 1056);
+    assert_eq!(scope[18], 0.0);
+    assert_eq!(scope[19], -120.0);
+    assert_eq!(scope[20], -120.0);
+
+    // Queued rack action id 0 also resets on the next silent block.
+    let mut racked = fx(
+        13,
+        &[(1, 2.0), (2, 440.0), (5, 1.0), (6, -55.0), (7, -20.0)],
+        None,
+    );
+    let racked_observer = racked.enable_observation().unwrap();
+    let nested = racked.enable_nested_actions().expect("rack action queue");
+    render(&mut racked, 50, 440.0, 0.9, 0);
+    assert_eq!(racked_observer.read_scope(&mut scope), 1056);
+    assert_eq!(scope[18], 1.0);
+    assert!(nested.enqueue(0, 0, 0.0));
+    let mut silence = [[0.0; 2]; 256];
+    racked.process(
+        &mut silence,
+        ProcessContext {
+            start_frame: 50 * 256,
+            beat: 0.0,
+            bpm: 120.0,
+            playing: true,
+            beats_per_bar: 4.0,
+            sidechain: None,
+        },
+    );
+    assert_eq!(racked_observer.read_scope(&mut scope), 1056);
+    assert_eq!(scope[18], 0.0);
+    assert_eq!(scope[19], -120.0);
+}
+
 #[test]
 fn equalizer_spectrum_reads_external_key_without_changing_program_audio() {
     let mut plain = fx(0, &[], None);
@@ -506,6 +628,92 @@ fn device_text_matches_pinned_control_formatters() {
         );
         assert!(effect.device_text(2).is_some_and(|text| text.len() > 500));
         assert_eq!(effect.device_text(400), None);
+    }
+}
+
+/// The texts of Nota's own devices with a sidechain from track 7 and without one (ea4778c2).
+#[test]
+fn texts_name_the_track_that_keys_the_device() {
+    let level = "short-term 3 s - auto (slow, glide 6.0 s) - max gain 12 dB - true-peak safe -1.0 dBTP, look-ahead 20 ms";
+    let gate = "Gate - threshold -38.0 dB - return 3.0 dB - log 0.05 ms / 15.0 ms / 120 ms - floor -inf - look 1 ms";
+    let filter = "key filter 80 Hz...2.5 kHz";
+    let dynamic = "| B8 High cut 20000 Hz Q 0.71 | output +0.0 dB";
+    let ceiling = "- link 100 %";
+    let passes = "- no carrier track (passes through)";
+    let cases = [
+        (
+            7,
+            "LP 12 dB/oct - 1.01 kHz - Q 1.95 - mix 100 %".to_owned(),
+            "LP 12 dB/oct - 1.01 kHz - Q 1.95 - mix 100 % - sidechain key".to_owned(),
+        ),
+        (
+            13,
+            dynamic.to_owned(),
+            format!("{dynamic} - sidechain routed"),
+        ),
+        (
+            14,
+            format!("{ceiling} - target -14 LUFS"),
+            format!("{ceiling} - key from track 7 - target -14 LUFS"),
+        ),
+        (
+            18,
+            format!("target -14.0 LUFS - {level}"),
+            format!("target = the reference track (7) - {level}"),
+        ),
+        (
+            19,
+            format!("{gate} - internal key - {filter}"),
+            format!("{gate} - external key - {filter}"),
+        ),
+        (
+            26,
+            format!("- mix 100 % {passes}"),
+            "- mix 100 %".to_owned(),
+        ),
+    ];
+    for (kind, free, keyed) in cases {
+        let mut effect = fx(kind, if kind == 26 { &[(8, 1.0)] } else { &[] }, None);
+        for (track, expected) in [(None, &free), (Some(7), &keyed), (None, &free)] {
+            effect.set_key_source(track);
+            let text = effect.device_text(0).unwrap();
+            assert!(text.ends_with(expected.as_str()), "kind {kind}: {text}");
+        }
+    }
+    let mut lens = fx(22, &[], None);
+    lens.enable_observation().unwrap();
+    for (track, expected) in [(None, "· key none,"), (Some(7), "· key routed, silent,")] {
+        lens.set_key_source(track);
+        let text = lens.device_text(2).unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+/// AutoFilter.cpp:100-106, Shutter.cpp:555 and the limiters' readings at rest.
+#[test]
+fn texts_format_the_filter_the_pattern_and_a_resting_limiter_like_nota() {
+    let pattern = fx(19, &[(16, 0.5), (24, 1.0)], None);
+    let text = pattern.device_text(0).unwrap();
+    assert!(text.contains(" %, MIDI retrig ["), "{text}");
+    for kind in [4, 18] {
+        let mut effect = fx(kind, &[], None);
+        let observer = effect.enable_observation().unwrap();
+        for block in 0..8 {
+            effect.process(
+                &mut [[0.0; 2]; 128],
+                ProcessContext {
+                    start_frame: block * 128,
+                    beat: 0.0,
+                    bpm: 120.0,
+                    playing: false,
+                    beats_per_bar: 4.0,
+                    sidechain: None,
+                },
+            );
+        }
+        let text = effect.device_text_observed(1, Some(&observer)).unwrap();
+        assert!(text.contains("limiter 0.0 dB"), "{text}");
+        assert!(!text.contains("-0.0"), "{text}");
     }
 }
 
@@ -921,4 +1129,24 @@ fn auto_filter_readback_pairs_the_held_value_with_its_retrigger() {
     assert_ne!(after.value, before.value);
     filter.reset();
     assert!(observer.lfo_readback().is_none());
+}
+
+/// An edit right after a stop hands the running device over, so its meters still have to fall.
+#[test]
+fn a_device_that_plays_on_through_an_edit_lets_its_meters_fall() {
+    for kind in [7, 13, 14] {
+        for prepared in [false, true] {
+            let (mut old, mut next) = (fx(kind, &[], None), fx(kind, &[], None));
+            old.enable_observation().unwrap();
+            next.enable_observation().unwrap();
+            render(&mut old, 50, 440.0, 0.9, 0);
+            assert!(old.needs_stopped_idle_render() && !next.needs_stopped_idle_render());
+            if prepared {
+                next.continue_with_prepared_observation_from(&mut old);
+            } else {
+                next.continue_observed_runtime_from(&mut old);
+            }
+            assert!(next.needs_stopped_idle_render(), "{kind} {prepared}");
+        }
+    }
 }

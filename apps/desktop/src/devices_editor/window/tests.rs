@@ -19,8 +19,15 @@ mod grain;
 mod held;
 mod keys;
 mod live;
+mod rack_keys;
+mod rack_meters;
+mod recorded;
+mod rhythm;
 mod sampler;
+mod several;
 mod space;
+mod strata;
+mod twin_chain;
 mod utility;
 
 const POP_OUT: &str = "Audio Effect Rack: このデバイスを別ウィンドウで開く";
@@ -112,12 +119,18 @@ impl DesktopTest {
         .1
     }
 
+    #[track_caller]
     fn until_visible(&mut self, label: &str) -> (TreeUpdate, NodeId) {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let (tree, actions) = self.frame(vec![]);
             assert!(actions.is_empty());
-            if let Some(id) = control(&tree, label) {
+            // A page keeps its place with disabled controls while its sample loads.
+            let enabled = |id: &NodeId| {
+                let node = tree.nodes.iter().find(|(node, _)| node == id);
+                node.is_some_and(|(_, node)| !node.is_disabled())
+            };
+            if let Some(id) = control(&tree, label).filter(enabled) {
                 return (tree, id);
             }
             assert!(Instant::now() < deadline, "Missing control {label:?}");
@@ -125,6 +138,23 @@ impl DesktopTest {
         }
     }
 
+    /// Wait until this many device windows are drawn.
+    #[track_caller]
+    fn until_windows(&mut self, open: usize) -> TreeUpdate {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (tree, actions) = self.frame(vec![]);
+            assert!(actions.is_empty());
+            let shown = count(&tree, "Dock device editor");
+            if shown == open {
+                return tree;
+            }
+            assert!(Instant::now() < deadline, "{shown} device windows");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[track_caller]
     fn click_text(&mut self, text: &str) -> Vec<Action> {
         let (_, actions) = self.frame(vec![]);
         assert!(actions.is_empty());
@@ -157,6 +187,7 @@ impl DesktopTest {
         Vec::new()
     }
 
+    #[track_caller]
     fn open_control(&mut self, label: &str) {
         let (_, id) = self.until_visible(label);
         let actions = self.press(id);
@@ -173,6 +204,7 @@ impl DesktopTest {
         &self.app.workspace.as_ref().unwrap().session
     }
 
+    #[track_caller]
     fn detach(&mut self) -> NodeId {
         let (tree, origin) = self.until_visible(POP_OUT);
         assert!(control(&tree, ADD_CHAIN).is_none(), "Rack starts collapsed");
@@ -187,6 +219,22 @@ fn control(tree: &TreeUpdate, label: &str) -> Option<NodeId> {
     tree.nodes.iter().find_map(|(id, node)| {
         (node.label().or(node.value()).map(str::trim_end) == Some(label)).then_some(*id)
     })
+}
+
+fn controls(tree: &TreeUpdate, label: &str) -> Vec<NodeId> {
+    let label = Some(label);
+    // egui repeats the text of some labels in a node below them.
+    let run = egui::accesskit::Role::TextRun;
+    tree.nodes
+        .iter()
+        .filter(|(_, node)| node.role() != run)
+        .filter(|(_, node)| node.label().or(node.value()).map(str::trim_end) == label)
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+fn count(tree: &TreeUpdate, label: &str) -> usize {
+    controls(tree, label).len()
 }
 
 fn project() -> ProjectDocument {
@@ -756,7 +804,8 @@ fn aurora_drum_pad_edit_imports_into_the_selected_pad_and_rejects_a_stale_target
         );
         let (tree, edits) = test.frame(Vec::new());
         assert!(edits.is_empty());
-        assert!(control(&tree, "Dock device editor").is_none());
+        // Nota keeps the window without its device (DeviceEditTarget.cs, RackCardView.cs 254).
+        assert!(control(&tree, "This device is no longer in the rack.").is_some());
         test.dispatch(vec![late]);
         assert!(test.app.notice.take().unwrap().error);
         assert_eq!(test.session().rack_state(rack).unwrap(), remaining);
@@ -921,14 +970,16 @@ fn child_window_edits_rack_insert_presets_and_bypass_with_undo_and_stale_guard()
     assert_eq!(moved.chains[0].effects[0].kind, 1);
     let (tree, actions) = test.frame(vec![]);
     assert!(actions.is_empty());
-    assert!(control(&tree, "Dock device editor").is_none());
+    // The window follows its device (DeviceEditTarget.cs).
+    let followed = "First · Audio Effect Rack · Chain 1 · Lead FX · Effect 2/2";
+    assert!(control(&tree, followed).is_some());
     test.dispatch(late);
     assert_eq!(test.session().rack_state(test.rack).unwrap(), moved);
     assert!(test.app.notice.take().unwrap().error);
 }
 
 #[test]
-fn child_window_closes_when_undo_reorders_identical_compressors_with_different_routes() {
+fn child_window_follows_when_undo_reorders_identical_compressors_with_different_routes() {
     use ndms_racks::{Chain, Child, RackKind, RackState};
 
     let mut audio = RackState::empty(RackKind::Audio);
@@ -1012,8 +1063,9 @@ fn child_window_closes_when_undo_reorders_identical_compressors_with_different_r
     let (tree, edits) = test.frame(vec![]);
     assert!(edits.is_empty());
     assert!(
-        control(&tree, "Dock device editor").is_none(),
-        "Undo moved the routed compressor back to slot 0. Slot 1 must no longer be editable."
+        control(&tree, "First · Audio Effect Rack · Chain 1 · Effect 1/2").is_some(),
+        "Undo moved the routed compressor back to slot 0. The window goes with it, as \
+         DeviceEditTarget.cs does by identity."
     );
     let stamp = test.session().stamp();
     test.dispatch(late_bypass);
@@ -1024,7 +1076,7 @@ fn child_window_closes_when_undo_reorders_identical_compressors_with_different_r
 }
 
 #[test]
-fn child_window_closes_after_an_unrecognized_edit_even_when_the_child_is_unchanged() {
+fn child_window_stays_open_after_an_edit_elsewhere() {
     let mut test = DesktopTest::with_project(child_project());
     test.app.settings.current.language = Language::English;
     test.open_control("Audio Effect Rack");
@@ -1046,7 +1098,8 @@ fn child_window_closes_after_an_unrecognized_edit_even_when_the_child_is_unchang
     );
     let (tree, edits) = test.frame(vec![]);
     assert!(edits.is_empty());
-    assert!(control(&tree, "Dock device editor").is_none());
+    // RackCardView.cs 254: only the user closes the window.
+    assert!(control(&tree, "Dock device editor").is_some());
     assert_eq!(test.session().rack_state(test.rack).unwrap(), before);
 }
 
@@ -1125,7 +1178,8 @@ fn child_window_applies_preset_to_rhythm_voice_effect_only() {
         ],
     )]);
     test.open_control("Rhythm");
-    test.open_control("FX");
+    // The tab counts the voice's effects. RhythmInstrumentCard.cs 364, Nota ea4778c2.
+    test.open_control("FX 1");
     test.open_control("Utility");
     test.open_control("Utility: Open this device in a separate window");
     let (tree, _) = test.until_visible("Dock device editor");
@@ -1707,7 +1761,9 @@ fn mosaic_card_init_on_rack_children_preserves_sibling_program_and_pad() {
     assert_eq!(test.session().rack_state(rack_id).unwrap(), rack);
     test.open_control("Mosaic: Dedicated device editor");
     test.until_visible("Dock device editor");
-    test.open_control("Next preset");
+    // The list is Init, the program that is no preset, then the factory sounds
+    // (RackCardView.cs:445-453, DeviceChainView.Instruments.cs:156-168).
+    test.open_control("Previous preset");
 
     let after = test.session().rack_state(rack_id).unwrap();
     assert_eq!(rows(&test), json!([before_rows[1], before_rows[2]]));
@@ -1769,12 +1825,25 @@ fn mosaic_card_init_on_rack_children_preserves_sibling_program_and_pad() {
 
     test.open_control("Dock device editor");
     test.open_control("Nested pads");
+    let (tree, _) = test.until_visible("Drum Rack: Dedicated device editor");
+    let docked = controls(&tree, "Mosaic: Dedicated device editor");
     test.open_control("Drum Rack: Dedicated device editor");
     test.until_visible("Dock device editor");
     test.open_control("Chain");
-    test.open_control("Mosaic: Dedicated device editor");
-    test.until_visible("Dock device editor");
-    test.open_control("Next preset");
+    let (tree, _) = test.frame(vec![]);
+    let elsewhere = controls(&tree, "Previous preset");
+    // The dock still shows the key of the other chain.
+    let key = "Mosaic: Dedicated device editor";
+    let mut keys = controls(&tree, key);
+    keys.retain(|id| !docked.contains(id));
+    assert_eq!(keys.len(), 1);
+    assert!(test.press(keys[0]).is_empty());
+    let tree = test.until_windows(2);
+    let mut previous = controls(&tree, "Previous preset");
+    previous.retain(|id| !elsewhere.contains(id));
+    assert_eq!(previous.len(), 1);
+    let actions = test.press(previous[0]);
+    test.dispatch(actions);
     let after = test.session().rack_state(rack_id).unwrap();
     assert_eq!(&after.chains[..2], &kept_layers.chains[..2]);
     assert_eq!(rows(&test), json!([before_rows[1]]));
@@ -1824,6 +1893,84 @@ fn mosaic_card_init_on_rack_children_preserves_sibling_program_and_pad() {
     assert!(reopened.document().manifest()["tracks"][2]["instrument"]["mosaicSamples"].is_null());
     test.dispatch(vec![Action::Undo]);
     assert_eq!(rows(&test), json!([before_rows[1]]));
+}
+
+#[test]
+fn f1760_the_window_of_a_rack_mosaic_loads_a_factory_sound_into_its_chain() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    let state = ndms_instruments::with_mosaic_program(None, "mosaic 1\nname Kept\n").unwrap();
+    let mut rack = RackState::empty(RackKind::Instrument);
+    for name in ["Keep layer", "Sound layer"] {
+        rack.chains.push(Chain {
+            name: name.into(),
+            instrument: Child {
+                kind: 17,
+                payload: Payload::Bytes(state.clone()),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+    }
+    let (document, reference) = project()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type": 1, "name": "Layers", "instrument": {"kind": 3, "state": reference}
+    }));
+    let mut test = DesktopTest::with_project(document.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let rack_id = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let before = test.session().rack_state(rack_id).unwrap();
+    let name = |test: &DesktopTest, chain| {
+        test.session()
+            .rack_mosaic_layout_at(rack_id, None, chain)
+            .unwrap()
+            .name
+    };
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.open_control("Instrument Rack");
+    test.open_control("Sound layer");
+    test.open_control("Mosaic: Dedicated device editor");
+    test.until_visible("Dock device editor");
+    test.until_visible("Kept");
+    let stamp = test.session().stamp();
+    // Init comes before the program that is no preset, and the last sound before Init.
+    test.open_control("Previous preset");
+    assert_eq!(name(&test, 1), "");
+    test.open_control("Previous preset");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while test.session().stamp().revision == stamp.revision + 1 {
+        assert!(Instant::now() < deadline, "the sound never loaded");
+        std::thread::sleep(Duration::from_millis(5));
+        let (_, actions) = test.frame(vec![]);
+        test.dispatch(actions);
+    }
+    assert_eq!(test.session().stamp().revision, stamp.revision + 2);
+    assert_eq!(name(&test, 1), "Warm Pad Filtered");
+    test.until_visible("Warm Pad Filtered");
+    let after = test.session().rack_state(rack_id).unwrap();
+    assert_eq!(after.chains[0], before.chains[0]);
+    let values =
+        ndms_instruments::parameter_values(17, after.chains[1].instrument.payload.bytes()).unwrap();
+    let cutoff = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == 17)
+        .unwrap()
+        .parameters
+        .iter()
+        .position(|parameter| parameter.id == "cutoff")
+        .unwrap();
+    assert_eq!(values[cutoff], 0.55);
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(name(&test, 1), "");
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(rack_id).unwrap(), before);
 }
 
 #[test]
@@ -2329,7 +2476,8 @@ zone f=0 root={root} klo=56 khi=70
     )]);
     let (tree, actions) = test.frame(vec![]);
     assert!(actions.is_empty());
-    assert!(control(&tree, "Dock device editor").is_none());
+    // Nota keeps the window without its device (DeviceEditTarget.cs, RackCardView.cs 254).
+    assert!(control(&tree, "This device is no longer in the rack.").is_some());
     test.dispatch(vec![late]);
     assert!(test.app.notice.take().unwrap().error);
     let remaining = test.session().rack_state(rack).unwrap();
@@ -2792,7 +2940,8 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
         )]);
         let (tree, actions) = test.frame(vec![]);
         assert!(actions.is_empty());
-        assert!(control(&tree, "Dock device editor").is_none());
+        // Nota keeps the window without its sampler (RackCardView.cs 505).
+        assert!(control(&tree, "This device is no longer in the rack.").is_some());
         test.dispatch(late);
         assert!(test.app.notice.take().unwrap().error);
         test.app.tick_card_job(&test.ctx);
@@ -3003,6 +3152,7 @@ fn f1121_rack_children_show_live_envelopes_consort_notes_and_pitch_wheels() {
     }
     let mut submitted = Vec::new();
     for (chain, kind) in kinds.into_iter().enumerate() {
+        editor.close_windows();
         editor.open_child(
             &ctx,
             parent,
@@ -3491,7 +3641,7 @@ fn rack_chamber_drop_is_bound_to_the_open_editor_until_the_ir_is_ready() {
         assert_eq!(test.session().rack_state(test.rack).unwrap(), loaded);
     }
     begin(&mut test, &path, true);
-    test.app.device_editor.close_window();
+    test.app.device_editor.close_windows();
     finish(&mut test, true);
     assert_eq!(test.session().rack_state(test.rack).unwrap(), loaded);
 }
@@ -3544,7 +3694,8 @@ fn f1547_rack_vocoder_keeps_its_internal_carrier_across_size_changes() {
         test.open_control("Test voice");
         test.open_control("Vocoder: Dedicated device editor");
         let (tree, _) = test.until_visible("Dock device editor");
-        assert!(control(&tree, "Carrier track").is_none());
+        // The carrier menu also works inside a rack (VocoderDeviceBody.cs:152-215).
+        assert!(control(&tree, "Carrier track").is_some());
         let before = test.session().rack_state(id).unwrap();
         for (button, carrier, view) in [("Noise", 0.5, 0.), ("S", 0.5, 1.), ("Saw", 0., 1.)] {
             let edits = test.click_text(button);

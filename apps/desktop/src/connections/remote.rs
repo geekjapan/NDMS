@@ -16,13 +16,14 @@ use ndms_remote::{
     LocalAddressKind, LocalBinding, LocalInterfaces, PhoneMove, PrivateNetwork, RemoteEvent,
     RemoteHub, TRUST_LIFETIME, TrustedDevice, local_interfaces,
 };
-use ndms_session::{Command, ProjectSession, RackEdit, Stamp, TrackId};
+use ndms_session::{AutomationTarget, Command, ProjectSession, RackEdit, Stamp, TrackId};
 use ndms_transport::Transport;
 
 use super::port_in_use;
 use crate::{
     Workspace,
-    devices_editor::{insert_id, rack_macros},
+    devices_editor::{insert_id, lane_target, rack_macros},
+    midi_monitor::EditedPages,
     playback::Playback,
     record::RemoteSlotTake,
     settings::{RemoteListenerPreferences, SessionGridOrientation},
@@ -36,6 +37,8 @@ use crate::{
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 mod browser;
+#[cfg(test)]
+mod playing_tests;
 mod plugin;
 mod presentation;
 mod qr;
@@ -56,6 +59,7 @@ pub(crate) struct RemoteSessionPresentation<'a> {
     pub(crate) orientation: SessionGridOrientation,
     pub(crate) take: Option<RemoteSlotTake<'a>>,
     pub(crate) plugin: Option<LoadedPlugin>,
+    pub(crate) pages: EditedPages,
 }
 
 pub(crate) struct RemoteAction {
@@ -78,6 +82,7 @@ enum Intent {
 #[derive(Default)]
 pub(crate) struct RemotePanel {
     hub: RemoteHub,
+    wakes: bool,
     pairing_qr: Option<qrcode::QrCode>,
     capabilities: HostCapabilities,
     error: Option<String>,
@@ -102,6 +107,8 @@ struct ListenSettings {
     private_ip: String,
     client_ips: String,
     accepted: bool,
+    /// Open the private section once, to show the address that needs a new approval.
+    reveal: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -241,6 +248,14 @@ impl ListenSettings {
             .min_by_key(|link| link.address != chosen.address)
     }
 
+    /// The address that the choice stands for now.
+    fn current_address(&self) -> Option<Ipv4Addr> {
+        match self.address_choice {
+            AddressChoice::Listed(chosen) => Some(self.listed_binding(chosen)?.address),
+            _ => Some(self.addresses().first()?.address),
+        }
+    }
+
     fn addresses(&self) -> &[LocalAddress] {
         self.interfaces
             .as_ref()
@@ -371,7 +386,11 @@ impl ListenSettings {
                 if disconnected {
                     ui.add_enabled(false, egui::Button::selectable(true, &selected));
                 }
-                ui.selectable_value(&mut choice, AddressChoice::Manual, "Enter manually");
+                ui.selectable_value(
+                    &mut choice,
+                    AddressChoice::Manual,
+                    crate::settings::loc("Enter manually"),
+                );
                 if previous != choice {
                     ui.close();
                 }
@@ -423,7 +442,7 @@ impl ListenSettings {
                 ui.label("TCP port");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.port)
-                        .hint_text("Automatic")
+                        .hint_text(crate::settings::loc("Automatic"))
                         .desired_width(90.0)
                         .char_limit(5),
                 )
@@ -464,7 +483,9 @@ impl ListenSettings {
                  Use a fixed port for a local USB forward.",
             ));
         }
-        let network = ui.collapsing("Private network · unencrypted HTTP", |ui| {
+        let network = egui::CollapsingHeader::new("Private network · unencrypted HTTP")
+            .open(std::mem::take(&mut self.reveal).then_some(true));
+        let network = network.show(ui, |ui| {
             ui.colored_label(theme::color(theme::DANGER), "Plaintext HTTP and WebSocket");
             ui.label(
                 "Someone who can observe or interfere with this network can read pairing codes, \
@@ -472,7 +493,7 @@ impl ListenSettings {
                  trust. Control approval permits transport and editing actions.",
             );
             self.address_controls(ui, &mut read_interfaces);
-            ui.label("Allowed client IPv4 addresses (comma-separated)");
+            ui.label(crate::settings::loc("Allowed client IPv4 addresses (comma-separated)"));
             let peers_changed = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.client_ips)
@@ -492,7 +513,7 @@ impl ListenSettings {
             ui.add_enabled_ui(has_project && network.is_ok() && port.is_ok(), |ui| {
                 ui.checkbox(
                     &mut self.accepted,
-                    "I trust this network and accept plaintext access for this start.",
+                    crate::settings::loc("I trust this network and accept plaintext access for this start."),
                 );
             });
             if let (Ok((network, approved)), Ok(port)) = (network, port)
@@ -515,7 +536,7 @@ impl ListenSettings {
             if self.address_changed {
                 ui.colored_label(
                     theme::color(theme::DANGER),
-                    "The selected address changed or is unavailable. Check it and confirm again.",
+                    crate::settings::loc("The selected address changed or is unavailable. Check it and confirm again."),
                 );
             }
             None
@@ -601,6 +622,14 @@ impl RemotePanel {
             .set_phone_controls(monitor.phone_controls(session, writing, can_learn));
     }
 
+    /// Draw the next frame as soon as a phone sends something, not when the last one asked for it.
+    pub(crate) fn wake(&mut self, ctx: &egui::Context) {
+        if !std::mem::replace(&mut self.wakes, true) {
+            let ctx = ctx.clone();
+            self.hub.set_wake(move || ctx.request_repaint());
+        }
+    }
+
     pub(crate) fn set_host_capabilities(&mut self, mut capabilities: HostCapabilities) {
         capabilities.macros = self.presentation.has_controls();
         capabilities.xy = capabilities.macros;
@@ -622,6 +651,8 @@ impl RemotePanel {
             .set_controller_focus(session.stamp(), controller_focus);
         let (tracks, master) = playback.remote_meters(session);
         self.hub.set_meters(session.stamp(), tracks, master);
+        let notes = playback.clip_notes(session, &self.hub.shown_tracks());
+        self.hub.set_clip_notes(session.stamp(), notes);
         self.presentation
             .update(&self.hub, workspace, playback, settings, ctx, session_view);
         if !self.capabilities.macros && self.presentation.has_controls() {
@@ -639,7 +670,7 @@ impl RemotePanel {
         &self,
         track: TrackId,
         device: ndms_session::DeviceId,
-    ) -> Option<Vec<Vec<usize>>> {
+    ) -> Option<Vec<Vec<Option<usize>>>> {
         self.hub.parameter_pages(track, device)
     }
 
@@ -665,6 +696,7 @@ impl RemotePanel {
     pub(crate) fn stop(&mut self) {
         self.clear_listening();
         if self.running() {
+            crate::daily_log::info("NDMS Remote stopped");
             self.hub.stop();
             self.drain = true;
         }
@@ -687,6 +719,7 @@ impl RemotePanel {
         self.clear_listening();
         // A timed-out OS read can still be blocked when the owner draws the stopped controls.
         self.listen.interfaces = Some(Err(io::ErrorKind::Interrupted.into()));
+        self.listen.reveal = true;
         self.hub.stop_in_background();
         self.drain = true;
         self.network_interrupted = true;
@@ -744,6 +777,15 @@ impl RemotePanel {
             self.trust.open(&self.hub, true);
         }
         let started = self.start_or_move(port, start);
+        match &started {
+            Ok(()) => crate::daily_log::info(format_args!(
+                "NDMS Remote listening on port {}",
+                self.last_port.unwrap_or(port)
+            )),
+            Err(error) => {
+                crate::daily_log::error(format_args!("NDMS Remote: {}", error.kind()));
+            }
+        }
         let now = self.hub.address();
         if before.is_some() && (started.is_ok() || now.is_none()) {
             // The clients of the old address are gone. The next tick releases what they held.
@@ -790,10 +832,10 @@ impl RemotePanel {
                 if self.hub.is_private() {
                     ui.colored_label(
                         theme::color(theme::DANGER),
-                        "Private network active · pairing and control traffic are unencrypted",
+                        crate::settings::loc("Private network active · pairing and control traffic are unencrypted"),
                     );
                 } else {
-                    ui.label(theme::secondary("Loopback only"));
+                    ui.label(theme::secondary(crate::settings::loc("Loopback only")));
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(theme::color(theme::GREEN), format!("Listening · {}", self.hub.host_name()));
@@ -801,10 +843,10 @@ impl RemotePanel {
                         format!("Open client at {address}"),
                         format!("http://{address}/"),
                     );
-                    if ui.add(theme::quiet_button("Copy link")).on_hover_text("Copy the client address without a pairing code").clicked() {
+                    if ui.add(theme::quiet_button(crate::settings::loc("Copy link"))).on_hover_text(crate::settings::loc("Copy the client address without a pairing code")).clicked() {
                         ui.ctx().copy_text(format!("http://{address}/"));
                     }
-                    if ui.add(theme::quiet_button("Stop Remote")).clicked() {
+                    if ui.add(theme::quiet_button(crate::settings::loc("Stop Remote"))).clicked() {
                         action = Some(Intent::Stop);
                     }
                 });
@@ -819,7 +861,7 @@ impl RemotePanel {
                             "{} s left",
                             code.remaining.as_secs() + 1
                         )));
-                        if ui.add(theme::quiet_button("Close pairing")).clicked() {
+                        if ui.add(theme::quiet_button(crate::settings::loc("Close pairing"))).clicked() {
                             action = Some(Intent::ClosePairing);
                         }
                     }
@@ -829,7 +871,7 @@ impl RemotePanel {
                         qr::show(ui, qr);
                     } else {
                         ui.label(theme::secondary(
-                            "QR unavailable. Enter the pairing code on your phone.",
+                            crate::settings::loc("QR unavailable. Enter the pairing code on your phone."),
                         ));
                     }
                 }
@@ -853,16 +895,21 @@ impl RemotePanel {
                         "Remote stopped because the private network changed or could not be verified. \
                          Review the address and allowed clients, then confirm before restarting.",
                     );
+                    // Nota RemoteService.cs 57-68 shows the new link. Here it also needs a new
+                    // approval, because Remote listens on the approved address only.
+                    if let Some(address) = self.listen.current_address() {
+                        ui.label(format!("This computer is now at {address}."));
+                    }
                 }
                 if self.hub.is_stopping() {
-                    ui.label(theme::secondary("Closing the old Remote connections…"));
+                    ui.label(theme::secondary(crate::settings::loc("Closing the old Remote connections…")));
                     ui.ctx().request_repaint_after(Duration::from_millis(33));
                     return;
                 }
                 if saved.keep_on.is_some() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Remote is set to start with NDMS, but it is not running.");
-                        if ui.add(theme::quiet_button("Turn off Remote")).clicked() {
+                        ui.label(crate::settings::loc("Remote is set to start with NDMS, but it is not running."));
+                        if ui.add(theme::quiet_button(crate::settings::loc("Turn off Remote"))).clicked() {
                             action = Some(Intent::Stop);
                         }
                     });
@@ -882,11 +929,11 @@ impl RemotePanel {
             ui.colored_label(theme::color(theme::DANGER), error);
         }
         if self.running() && !self.capabilities.notes {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(crate::settings::loc(
                 "Connect audio and select an instrument track to play notes.",
-            ));
+            )));
         }
-        ui.label(theme::strong("Paired clients", 14.0));
+        ui.label(theme::strong(crate::settings::loc("Paired clients"), 14.0));
         if self.trust.remembers() {
             ui.label(theme::secondary(format!(
                 "Clients reconnect without a code until you revoke access or they stay away for {} \
@@ -904,12 +951,12 @@ impl RemotePanel {
             Vec::new()
         };
         if devices.is_empty() {
-            ui.label(theme::secondary("No clients paired."));
+            ui.label(theme::secondary(crate::settings::loc("No clients paired.")));
         } else {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(crate::settings::loc(
                 "Control grants transport, session launch, MIDI controller and mixer access. It \
                  can end a take.",
-            ));
+            )));
             ScrollArea::vertical()
                 .id_salt("remote-clients")
                 .max_height(215.0)
@@ -1089,13 +1136,17 @@ pub(crate) fn preview_commands(
             Command::SetMasterVolume { volume } => mix.push((Fader::MasterVolume, volume)),
             Command::SetDeviceParameter {
                 device,
-                index,
+                index: param,
                 value,
             } => {
-                if let Some(id) = insert_id(session, device)
-                    && let Ok(index) = u32::try_from(index)
-                {
-                    effects.push((EffectTarget::Insert(id), index, value as f32));
+                let target = match insert_id(session, device) {
+                    Some(id) => {
+                        (u32::try_from(param).ok()).map(|index| (EffectTarget::Insert(id), index))
+                    }
+                    None => lane_target(session, AutomationTarget::Device { device, param }),
+                };
+                if let Some((target, index)) = target {
+                    effects.push((target, index, value as f32));
                 }
             }
             Command::EditRack {
@@ -1219,11 +1270,13 @@ fn device_row(
                         return Some(Intent::Access(device.id.clone(), access));
                     }
                     if let Some(client) = client
-                        && ui.add(theme::quiet_button("Disconnect")).clicked()
+                        && ui
+                            .add(theme::quiet_button(crate::settings::loc("Disconnect")))
+                            .clicked()
                     {
                         return Some(Intent::Disconnect(client.connection));
                     }
-                    ui.add(theme::quiet_button("Revoke access"))
+                    ui.add(theme::quiet_button(crate::settings::loc("Revoke access")))
                         .clicked()
                         .then(|| Intent::Revoke(device.id.clone()))
                 })
@@ -1735,6 +1788,60 @@ mod tests {
         assert!(!panel.listen.accepted);
         assert!(panel.pairing_qr.is_none());
         assert!(panel.hub.active_pairing_code().is_none());
+    }
+
+    /// Nota RemoteService.cs 57-68 follows a new address. NDMS shows it, but opens nothing there
+    /// before the user approves it.
+    #[test]
+    fn f0772_a_changed_network_shows_the_new_address_and_waits_for_approval() {
+        let link = |last| LocalBinding {
+            address: Ipv4Addr::new(192, 168, 1, last),
+            interface_index: 3,
+            kind: Some(LocalAddressKind::Wifi),
+        };
+        let mut panel = RemotePanel::default();
+        panel.listen.client_ips = "192.168.1.20".into();
+        panel.hub.start(0).unwrap();
+        panel.interrupt_network();
+        let (send, refreshed) = mpsc::channel();
+        send.send(Ok(LocalInterfaces::new(vec![link(77)]))).unwrap();
+        panel.listen.refreshing = Some(refreshed);
+        panel.listen.refresh_at = Some(Instant::now() + Duration::from_secs(60));
+        panel.listen.interfaces = Some(Ok(LocalInterfaces::new(vec![link(10)])));
+
+        let session = ProjectSession::new(ProjectDocument::new());
+        let ctx = egui::Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut shown = String::new();
+        for _ in 0..3 {
+            while panel.hub.is_stopping() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let action = panel.show(ui, Some(&session), Default::default());
+                    assert!(action.is_none());
+                });
+            });
+            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            let labels = nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or(node.value()));
+            shown = labels.collect::<Vec<_>>().join("\n");
+        }
+        assert!(
+            shown.contains("This computer is now at 192.168.1.77."),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Automatic · Wi-Fi · 192.168.1.77"),
+            "{shown}"
+        );
+        assert!(shown.contains("I trust this network"), "{shown}");
+        assert!(!panel.running() && !panel.listen.accepted);
+        assert_eq!(panel.listen.client_ips, "192.168.1.20");
     }
 
     #[test]

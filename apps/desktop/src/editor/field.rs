@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use ndms_transport::MeterMap;
 
 #[derive(Clone, Copy)]
 pub(super) enum Beats {
@@ -25,17 +26,22 @@ impl Beats {
 
     pub(super) fn parse(self, typed: &str, bar: u32) -> Option<f64> {
         let base = u32::from(matches!(self, Self::Position));
-        let mut parts = [0; 3];
-        for (i, text) in typed.trim().split(['.', ':']).enumerate() {
-            if !text.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            *parts.get_mut(i)? = text.parse::<u32>().ok()?.checked_sub(base)?;
-        }
-        let [bars, beats, six] = parts;
+        let [bars, beats, six] = numbers(typed, base)?;
         (beats < bar && six < 4)
             .then(|| f64::from(bars) * f64::from(bar) + f64::from(beats) + f64::from(six) / 4.)
     }
+}
+
+/// Bars, beats and sixteenths counted from `base`. The later ones may be left out.
+fn numbers(typed: &str, base: u32) -> Option<[u32; 3]> {
+    let mut parts = [0; 3];
+    for (i, text) in typed.trim().split(['.', ':']).enumerate() {
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *parts.get_mut(i)? = text.parse::<u32>().ok()?.checked_sub(base)?;
+    }
+    Some(parts)
 }
 
 #[derive(Clone)]
@@ -122,9 +128,9 @@ pub(super) fn readout(
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let response = response
         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-        .on_hover_text(
+        .on_hover_text(crate::settings::loc(
             "Drag vertically. Double-click or Alt-click to type. Enter confirms. Esc cancels.",
-        );
+        ));
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name));
     let mut input = None;
     let mut label = value.to_owned();
@@ -180,6 +186,43 @@ pub(super) fn readout(
     input
 }
 
+/// A field in beats. It drags by a beat, or by a sixteenth with Shift, or takes typed text.
+fn beats(
+    ui: &mut Ui,
+    target: SelectedClip<'_>,
+    label: &str,
+    [current, least]: [f64; 2],
+    format: impl Fn(f64) -> String,
+    parse: impl Fn(&str) -> Option<f64>,
+) -> Option<f64> {
+    let adjust = |dy: f64, mods: Modifiers| {
+        let step = if mods.shift { 0.25 } else { 1. };
+        let steps = (dy / 6.).round_ties_even();
+        if steps == 0. {
+            return current;
+        }
+        (((current + steps * step) / step).round_ties_even() * step).max(least)
+    };
+    let edit = ui
+        .horizontal(|ui| {
+            ui.label(secondary(label));
+            readout(ui, target, label, &format(current), |dy, m| {
+                format(adjust(dy, m))
+            })
+        })
+        .inner?;
+    let value = match edit {
+        Input::Typed(text) => parse(&text)?,
+        Input::Drag {
+            dy,
+            modifiers,
+            released: true,
+        } => adjust(dy, modifiers),
+        _ => return None,
+    };
+    (value >= least && (value - current).abs() > 1e-9).then_some(value)
+}
+
 pub(super) fn duration(
     ui: &mut Ui,
     target: SelectedClip<'_>,
@@ -192,33 +235,16 @@ pub(super) fn duration(
         .at_beat(target.clip.start)
         .marker
         .numerator;
-    let adjust = |dy: f64, mods: Modifiers| {
-        let step = if mods.shift { 0.25 } else { 1. };
-        let steps = (dy / 6.).round_ties_even();
-        if steps == 0. {
-            return current;
-        }
-        (((current + steps * step) / step).round_ties_even() * step).max(0.25)
-    };
     let field = Beats::Duration;
-    let edit = ui
-        .horizontal(|ui| {
-            ui.label(secondary(label));
-            readout(ui, target, label, &field.format(current, bar), |dy, m| {
-                field.format(adjust(dy, m), bar)
-            })
-        })
-        .inner?;
-    let value = match edit {
-        Input::Typed(text) => field.parse(&text, bar)?,
-        Input::Drag {
-            dy,
-            modifiers,
-            released: true,
-        } => adjust(dy, modifiers),
-        _ => return None,
-    };
-    ((0.25..=1e6).contains(&value) && (value - current).abs() > 1e-9).then_some(value)
+    beats(
+        ui,
+        target,
+        label,
+        [current, 0.25],
+        |value| field.format(value, bar),
+        |text| field.parse(text, bar),
+    )
+    .filter(|&value| value <= 1e6)
 }
 
 pub(super) fn length(ui: &mut Ui, target: SelectedClip<'_>, current: f64) -> Option<f64> {
@@ -230,4 +256,44 @@ pub(super) fn length(ui: &mut Ui, target: SelectedClip<'_>, current: f64) -> Opt
         .iter()
         .any(|other| other.start > start + 1e-9 && start + value > other.start + 1e-9);
     (!overlaps).then_some(value)
+}
+
+/// A Session clip repeats every sixteenth to 256 bars (SessionClipLength.cs).
+pub(super) fn slot_length(ui: &mut Ui, target: SelectedClip<'_>, current: f64) -> Option<f64> {
+    let bar = target.song.bars.at_beat(0.).marker.beats_per_bar();
+    duration(ui, target, "Clip length", current).filter(|&value| value <= 256. * bar.max(1.) + 1e-9)
+}
+
+/// Where the clip starts, counted as the ruler does. A typed start never cuts into another
+/// clip, unlike a drag in the arrangement (ArrangementView.MoveClipTo).
+pub(super) fn start(ui: &mut Ui, target: SelectedClip<'_>) -> Option<f64> {
+    let bars = &target.song.bars;
+    let clip = target.clip;
+    let value = beats(
+        ui,
+        target,
+        "Clip start",
+        [clip.start, 0.],
+        |beat| position_text(bars, beat),
+        |text| parse_position(bars, text),
+    )?;
+    let end = value + clip.end - clip.start;
+    let overlaps = target.track.clips.iter().any(|other| {
+        !std::ptr::eq(other, clip) && other.start < end - 1e-9 && value < other.end - 1e-9
+    });
+    (!overlaps).then_some(value)
+}
+
+fn position_text(bars: &MeterMap, beat: f64) -> String {
+    let beat = (beat.max(0.) * 4.).round_ties_even() / 4.;
+    let bar = bars.bar_at_beat(beat);
+    let units = ((beat - bars.beat_at_bar(bar)) * 4.).round_ties_even() as u64;
+    format!("{}.{}.{}", bar + 1, units / 4 + 1, units % 4 + 1)
+}
+
+fn parse_position(bars: &MeterMap, typed: &str) -> Option<f64> {
+    let [bar, beat, six] = numbers(typed, 1)?;
+    let inside = f64::from(beat) + f64::from(six) / 4.;
+    let length = bars.at_bar(bar).marker.beats_per_bar();
+    (six < 4 && inside < length - 1e-9).then(|| bars.beat_at_bar(bar) + inside)
 }

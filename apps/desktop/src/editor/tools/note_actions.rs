@@ -3,13 +3,46 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
-use crate::arrangement::{ClipClipboardAction, clipboard_shortcut};
+use crate::arrangement::ClipClipboardAction;
+use crate::settings::loc;
 use ndms_session::NoteSnapshot;
 
 #[derive(Default)]
 pub(in crate::editor) struct Clipboard {
     notes: Vec<(ClipId, NoteSnapshot)>,
     cut: bool,
+}
+
+/// Copy, Cut or Paste from the keys that the user gave them (PianoRollView.cs:3799).
+fn clipboard_key(ui: &Ui) -> Option<ClipClipboardAction> {
+    let mut action = None;
+    for (key, event, next) in [
+        (Key::C, egui::Event::Copy, ClipClipboardAction::Copy),
+        (Key::X, egui::Event::Cut, ClipClipboardAction::Cut),
+        (
+            Key::V,
+            egui::Event::Paste(String::new()),
+            ClipClipboardAction::Paste,
+        ),
+    ] {
+        let default = egui::KeyboardShortcut::new(Modifiers::COMMAND, key);
+        let kept = editor_keys::bindings(ui.ctx(), Scope::Roll, default.modifiers, key)
+            .contains(&Some(default));
+        // The system's clipboard events stand for the default keys. One can arrive together with
+        // its key press.
+        let from_system = ui.input_mut(|input| {
+            let count = input.events.len();
+            let same = |other: &egui::Event| {
+                std::mem::discriminant(other) == std::mem::discriminant(&event)
+            };
+            input.events.retain(|other| !same(other));
+            input.events.len() < count
+        });
+        if shortcut_pressed(ui, default.modifiers, key) || from_system && kept {
+            action = action.or(Some(next));
+        }
+    }
+    action
 }
 
 impl Editor {
@@ -20,11 +53,7 @@ impl Editor {
         cursor: Option<f64>,
         out: &mut Vec<Command>,
     ) -> bool {
-        if let Some(action) = ui.input_mut(clipboard_shortcut) {
-            // A platform event and its physical key can arrive in the same frame.
-            for key in [Key::C, Key::X, Key::V] {
-                shortcut_pressed(ui, Modifiers::COMMAND, key);
-            }
+        if let Some(action) = clipboard_key(ui) {
             match action {
                 ClipClipboardAction::Copy | ClipClipboardAction::Cut => {
                     let members = self.selected_roll_notes(clips, None);
@@ -239,17 +268,17 @@ impl Editor {
     }
 
     pub(in crate::editor) fn quantize_menu(&mut self, ui: &mut Ui, clips: &ClipSet<'_>) {
-        ui.menu_button("Quantize", |ui| {
+        ui.menu_button(loc("Quantize"), |ui| {
             let prefs = &mut self.clip_panel;
-            ui.label("Note starts · Q snaps fully");
+            ui.label(loc("Note starts · Q snaps fully"));
             ui.horizontal(|ui| {
                 for (index, (_, label)) in STEPS.iter().enumerate() {
                     ui.selectable_value(&mut prefs.quantize_step, index, *label);
                 }
             });
-            ui.checkbox(&mut prefs.quantize_triplet, "Triplets");
+            ui.checkbox(&mut prefs.quantize_triplet, loc("Triplets"));
             ui.add(egui::Slider::new(&mut prefs.quantize_strength, 0..=100).text("Strength %"));
-            if ui.button("Quantize notes").clicked() {
+            if ui.button(loc("Quantize notes")).clicked() {
                 self.quantize_notes(clips, false);
                 ui.close();
             }

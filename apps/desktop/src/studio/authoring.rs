@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::HashSet;
 
 use eframe::egui::{self, Ui};
 use ndms_session::{
-    Command, ProjectSession, SessionScenePatch, SessionSlotPatch, SessionTimeSignature, Stamp,
-    TrackId,
+    Command, ProjectSession, SessionLandingRule, SessionScenePatch, SessionSlotPatch,
+    SessionTakeLength, SessionTimeSignature, Stamp, TrackId,
 };
 use serde_json::Value;
 
@@ -13,10 +14,13 @@ use crate::settings::Language;
 use crate::song::array;
 use crate::theme::{self, WARNING};
 
+use super::launcher::next_take::NextTake;
 use super::{MAX_SCENES, index, project_tracks, scene_count, track_name};
 
 const MAX_BEATS: f64 = 100_000_000.;
 const LAUNCH_MODES: &[&str] = &["Trigger", "Gate", "Toggle", "Repeat"];
+const TAKE_LENGTHS: &[&str] = &["Global", "Open", "Bars and beats"];
+const TAKE_LANDINGS: &[&str] = &["Off", "Launch the next scene", "Launch a scene"];
 const FOLLOW_ACTIONS: &[&str] = &[
     "None", "Stop", "Again", "Previous", "Next", "First", "Last", "Any", "Other", "Jump",
 ];
@@ -102,8 +106,19 @@ enum SlotFields {
         can_create_midi: bool,
         length: String,
         stop: bool,
+        take: TakeFields,
     },
     Clip(Box<ClipFields>),
+}
+
+/// How long the next take recorded into an empty slot runs, and what it launches when it lands.
+struct TakeFields {
+    length: usize,
+    bars: String,
+    beats: String,
+    landing: usize,
+    target: String,
+    quant: String,
 }
 
 struct ClipFields {
@@ -112,6 +127,9 @@ struct ClipFields {
     original_length: String,
     mode: usize,
     quant: String,
+    legato: bool,
+    velocity: String,
+    original_velocity: String,
     looping: bool,
     follow_a: usize,
     follow_b: usize,
@@ -363,6 +381,7 @@ impl Draft {
                         stop: !array(&row["sessionNoStop"])
                             .iter()
                             .any(|value| index(value) == Some(scene)),
+                        take: TakeFields::read(row, scene),
                     }
                 };
                 (
@@ -399,8 +418,8 @@ impl Fields {
                     "0 = immediate",
                     focus,
                 );
-                ui.checkbox(follow, "Enable follow actions");
-                ui.button("Save Session settings").clicked().then(|| {
+                ui.checkbox(follow, loc("Enable follow actions"));
+                ui.button(loc("Save Session settings")).clicked().then(|| {
                     Ok(vec![
                         Command::SetSessionLaunchQuant {
                             beats: beats(quant, "Launch quantization", 0.)?,
@@ -423,7 +442,7 @@ impl Fields {
                 field(ui, "Follow next (beats)", follow, "Blank = off", false);
 
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Save scene").clicked() {
+                    if ui.button(loc("Save scene")).clicked() {
                         return Some((|| {
                             Ok(vec![Command::SetSessionScene {
                                 scene,
@@ -451,9 +470,9 @@ impl Fields {
                     }
                     ui.add_enabled(
                         scene_count(session) < MAX_SCENES,
-                        egui::Button::new("Duplicate scene"),
+                        egui::Button::new(loc("Duplicate scene")),
                     )
-                    .on_hover_text("Duplicate the saved scene and its slots.")
+                    .on_hover_text(loc("Duplicate the saved scene and its slots."))
                     .clicked()
                     .then(|| Ok(vec![Command::DuplicateSessionScene { scene }]))
                 })
@@ -468,18 +487,22 @@ impl Fields {
                     can_create_midi,
                     length,
                     stop,
+                    take,
                 } => {
                     let (track, scene) = (*track, *scene);
-                    let stop_action = ui.checkbox(stop, "Show stop button").changed().then(|| {
-                        Ok(vec![Command::SetSessionSlotStopButton {
-                            track,
-                            scene,
-                            enabled: *stop,
-                        }])
-                    });
+                    let stop_action =
+                        ui.checkbox(stop, loc("Show stop button"))
+                            .changed()
+                            .then(|| {
+                                Ok(vec![Command::SetSessionSlotStopButton {
+                                    track,
+                                    scene,
+                                    enabled: *stop,
+                                }])
+                            });
                     if *can_create_midi {
                         field(ui, "New clip length (beats)", length, "4", focus);
-                        if ui.button("New MIDI clip").clicked() {
+                        if ui.button(loc("New MIDI clip")).clicked() {
                             return Some(beats(length, "Clip length", 0.25).map(|length_beats| {
                                 vec![Command::CreateSessionMidiClip {
                                     track,
@@ -489,11 +512,12 @@ impl Fields {
                             }));
                         }
                     } else {
-                        ui.label(theme::secondary(
+                        ui.label(theme::secondary(loc(
                             "Record Session audio or copy an Arrangement clip here.",
-                        ));
+                        )));
                     }
-                    stop_action
+                    let take = take.show(ui, track, scene, scene_count(session));
+                    stop_action.or(take)
                 }
                 SlotFields::Clip(clip) => clip.show(ui, *track, *scene, session, focus),
             },
@@ -501,10 +525,109 @@ impl Fields {
     }
 }
 
+impl TakeFields {
+    fn read(track: &Value, scene: usize) -> Self {
+        let NextTake { length, landing } = NextTake::read(track, scene);
+        let (length, bars, beats) = match length {
+            SessionTakeLength::Global => (0, 1, 0),
+            SessionTakeLength::Open => (1, 1, 0),
+            SessionTakeLength::Fixed { bars, beats } => (2, bars, beats),
+        };
+        let (landing, target, quant) = match landing {
+            SessionLandingRule::Off => (0, 0, -1.),
+            SessionLandingRule::NextScene { quant_beats } => (1, 0, quant_beats),
+            SessionLandingRule::Scene {
+                target,
+                quant_beats,
+            } => (2, target, quant_beats),
+        };
+        Self {
+            length,
+            bars: bars.to_string(),
+            beats: beats.to_string(),
+            landing,
+            target: (target + 1).to_string(),
+            quant: if quant < 0. {
+                String::new()
+            } else {
+                quant.to_string()
+            },
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui, track: TrackId, scene: usize, scenes: usize) -> Changes {
+        select(ui, "Take length", &mut self.length, TAKE_LENGTHS);
+        if self.length == 2 {
+            field(ui, "Take bars", &mut self.bars, "0–64", false);
+            field(ui, "Take beats", &mut self.beats, "0", false);
+        }
+        select(ui, "When the take lands", &mut self.landing, TAKE_LANDINGS);
+        if self.landing == 2 {
+            field(ui, "Scene to launch", &mut self.target, "1", false);
+        }
+        if self.landing > 0 {
+            let hint = "Blank = use Session";
+            let label = "Landing quantization (beats)";
+            field(ui, label, &mut self.quant, hint, false);
+        }
+        ui.button(loc("Save take settings")).clicked().then(|| {
+            Ok(vec![
+                Command::SetSessionSlotTakeLength {
+                    track,
+                    scene,
+                    length: self.length()?,
+                },
+                Command::SetSessionSlotLandingRule {
+                    track,
+                    scene,
+                    rule: self.landing(scenes)?,
+                },
+            ])
+        })
+    }
+
+    fn length(&self) -> Result<SessionTakeLength, String> {
+        let whole = |value: &str, limit| {
+            let value = value.trim().parse::<u8>().ok();
+            value.filter(|value| *value <= limit)
+        };
+        Ok(match self.length {
+            0 => SessionTakeLength::Global,
+            1 => SessionTakeLength::Open,
+            _ => whole(&self.bars, 64)
+                .zip(whole(&self.beats, 31))
+                .filter(|&(bars, beats)| (bars, beats) != (0, 0) && (bars < 64 || beats == 0))
+                .map(|(bars, beats)| SessionTakeLength::Fixed { bars, beats })
+                .ok_or("Take length must be from 1 beat to 64 bars.")?,
+        })
+    }
+
+    fn landing(&self, scenes: usize) -> Result<SessionLandingRule, String> {
+        let quant_beats = || match self.quant.trim() {
+            "" => Ok(-1.),
+            quant => beats(quant, "Landing quantization", 0.),
+        };
+        Ok(match self.landing {
+            0 => SessionLandingRule::Off,
+            1 => SessionLandingRule::NextScene {
+                quant_beats: quant_beats()?,
+            },
+            _ => SessionLandingRule::Scene {
+                target: scene_number(&self.target, scenes)?,
+                quant_beats: quant_beats()?,
+            },
+        })
+    }
+}
+
 impl ClipFields {
     fn read(value: &Value, track: TrackId, next: Option<usize>) -> Self {
         let length = number(&value["lengthBeats"], 4.);
+        let velocity = percent(&value["velocityAmount"]);
         Self {
+            legato: value["legato"] == true,
+            original_velocity: velocity.clone(),
+            velocity,
             original_length: length.clone(),
             length,
             name: text(&value["name"]),
@@ -549,8 +672,10 @@ impl ClipFields {
             "Blank = use Session",
             false,
         );
-        ui.checkbox(&mut self.looping, "Loop clip");
-        ui.collapsing("Follow actions", |ui| {
+        ui.checkbox(&mut self.legato, loc("Legato"));
+        field(ui, "Velocity amount", &mut self.velocity, "0–100", false);
+        ui.checkbox(&mut self.looping, loc("Loop clip"));
+        ui.collapsing(loc("Follow actions"), |ui| {
             select(ui, "Follow A", &mut self.follow_a, FOLLOW_ACTIONS);
             select(ui, "Follow B", &mut self.follow_b, FOLLOW_ACTIONS);
             field(ui, "Chance A", &mut self.chance_a, "0–100", false);
@@ -565,9 +690,9 @@ impl ClipFields {
             if self.follow_a == 9 || self.follow_b == 9 {
                 field(ui, "Jump to scene", &mut self.jump_scene, "1", false);
             }
-            ui.checkbox(&mut self.bypass_follow, "Bypass follow actions");
+            ui.checkbox(&mut self.bypass_follow, loc("Bypass follow actions"));
         });
-        if ui.button("Save slot").clicked() {
+        if ui.button(loc("Save slot")).clicked() {
             return Some(self.commands(track, scene, count));
         }
         ui.separator();
@@ -601,13 +726,13 @@ impl ClipFields {
                 };
                 if ui
                     .button(duplicate)
-                    .on_hover_text("Duplicate the saved clip in this slot.")
+                    .on_hover_text(loc("Duplicate the saved clip in this slot."))
                     .clicked()
                 {
                     Some(false)
                 } else if ui
                     .button(move_label)
-                    .on_hover_text("Move the saved clip and clear the original slot.")
+                    .on_hover_text(loc("Move the saved clip and clear the original slot."))
                     .clicked()
                 {
                     Some(true)
@@ -631,8 +756,8 @@ impl ClipFields {
             "Starts at beat 1",
             false,
         );
-        ui.button("Copy to Arrangement")
-            .on_hover_text("Copy the saved clip in this slot.")
+        ui.button(loc("Copy to Arrangement"))
+            .on_hover_text(loc("Copy the saved clip in this slot."))
             .clicked()
             .then(|| {
                 let beat = bounded(&self.copy_beat, "Arrangement beat", 1., MAX_BEATS + 1.)?;
@@ -655,7 +780,7 @@ impl ClipFields {
         let kind = |row: &Value| row["type"].as_u64().unwrap_or(0);
         let name = |i: usize| format!("{} · {}", i + 1, track_name(&tracks[i], i));
         ui.horizontal_wrapped(|ui| {
-            ui.label("Destination track");
+            ui.label(loc("Destination track"));
             let response = egui::ComboBox::from_id_salt("session-destination")
                 .selected_text(name(index))
                 .truncate()
@@ -673,7 +798,7 @@ impl ClipFields {
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::ComboBox,
                     response.enabled(),
-                    "Destination track",
+                    loc("Destination track"),
                 )
             });
         });
@@ -693,6 +818,11 @@ impl ClipFields {
                     MAX_BEATS,
                     -1.,
                 )?),
+                legato: Some(self.legato),
+                velocity_amount: (self.velocity != self.original_velocity)
+                    .then(|| bounded(&self.velocity, "Velocity amount", 0., 100.))
+                    .transpose()?
+                    .map(|percent| percent / 100.),
                 loop_enabled: Some(self.looping),
                 follow_a: Some(self.follow_a as u8),
                 follow_b: Some(self.follow_b as u8),
@@ -725,9 +855,9 @@ impl ClipFields {
     }
 }
 
-fn field(ui: &mut Ui, name: &str, value: &mut String, hint: &str, focus: bool) {
+fn field(ui: &mut Ui, name: &'static str, value: &mut String, hint: &str, focus: bool) {
     ui.horizontal_wrapped(|ui| {
-        let label = ui.label(name);
+        let label = ui.label(loc(name));
         let response = ui
             .add(
                 egui::TextEdit::singleline(value)
@@ -764,6 +894,11 @@ fn choice(value: &Value, names: &[&str]) -> usize {
 
 fn number(value: &Value, fallback: f64) -> String {
     value.as_f64().unwrap_or(fallback).to_string()
+}
+
+fn percent(value: &Value) -> String {
+    let shown = value.as_f64().unwrap_or(0.) * 100.;
+    ((shown * 100.).round() / 100.).to_string()
 }
 
 fn custom_number(value: &Value) -> String {

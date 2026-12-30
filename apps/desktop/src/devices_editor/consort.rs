@@ -2,14 +2,18 @@
 // Consort panel behavior follows Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{self, Button, Color32, Pos2, Response, RichText, Sense, Stroke, Ui};
 use ndms_session::{Command, DeviceId, Stamp};
 
 use super::{
     Card, Chain,
-    parameters::{Parameter, child_touch},
+    parameters::{Parameter, instrument_control, record_touch},
 };
-use crate::theme;
+use crate::theme::{
+    self,
+    menu::{self, Glyph},
+};
 
 mod controls;
 mod lfo_delay;
@@ -23,6 +27,8 @@ pub(super) const KIND: i32 = 15;
 const JACK_SCALE: f64 = 63.0;
 const SLOTS: usize = 12;
 const DEFAULT_DEPTH: f64 = 50.0;
+const CABLE_HINT: &str =
+    "Drag from jack to jack · Alt-click pulls the cables · right-click lists them";
 
 const OUTPUTS: [(&str, &str); 20] = [
     ("LFO out", "LFO"),
@@ -130,14 +136,18 @@ impl Jack {
     }
 
     fn description(self, patched: bool) -> String {
-        let (direction, normal) = match self {
-            O(_) => ("output", ""),
-            I(2 | 3 | 13 | 15 | 19) if patched => ("input", " · normal broken"),
-            I(19) => ("input", " · normalled to VCA feedback"),
-            I(2 | 3 | 13 | 15) => ("input", " · normalled"),
-            I(_) => ("input", ""),
-        };
-        format!("{} · {direction}{normal}", self.labels().0)
+        let (side, normal) = self.side(patched);
+        format!("{} · {}{normal}", self.labels().0, side.to_lowercase())
+    }
+
+    fn side(self, patched: bool) -> (&'static str, &'static str) {
+        match self {
+            O(_) => ("Output", ""),
+            I(2 | 3 | 13 | 15 | 19) if patched => ("Input", " · normal broken"),
+            I(19) => ("Input", " · normalled to VCA feedback"),
+            I(2 | 3 | 13 | 15) => ("Input", " · normalled"),
+            I(_) => ("Input", ""),
+        }
     }
 }
 
@@ -263,46 +273,57 @@ impl Patch {
             .find(|cable| cable.route == route)
     }
 
+    /// The controls that `edit` writes, each with its current value. None when every slot is taken.
+    fn writes(&self, edit: Edit) -> Option<Vec<((usize, f64), f64)>> {
+        let amount = |depth: f64| 0.5 + depth.clamp(-100.0, 100.0).round() / 200.0;
+        Some(match edit {
+            Edit::Set(route, depth) => {
+                if let Some(cable) = self.cable(route) {
+                    vec![(self.slots[cable.slot][2], amount(depth))]
+                } else {
+                    let slot = (0..SLOTS)
+                        .find(|slot| self.cables.iter().all(|cable| cable.slot != *slot))?;
+                    let [source, destination, depth_param] = self.slots[slot];
+                    vec![
+                        (source, route.source as f64 / JACK_SCALE),
+                        (destination, route.destination as f64 / JACK_SCALE),
+                        (depth_param, amount(depth)),
+                    ]
+                }
+            }
+            Edit::Depth(slot, depth) => vec![(self.slots[slot][2], amount(depth))],
+            Edit::Attenuator(index, depth) => vec![(self.atten[index], amount(depth))],
+            Edit::Remove(remove) => self
+                .cables
+                .iter()
+                .filter(|cable| match remove {
+                    Remove::All => true,
+                    Remove::Jack(jack) => cable.route.touches(jack),
+                    Remove::Slot(slot) => cable.slot == slot,
+                })
+                .flat_map(|cable| {
+                    let [source, destination, depth] = self.slots[cable.slot];
+                    [
+                        (source, 0.0),
+                        (destination, 0.0),
+                        (depth, amount(DEFAULT_DEPTH)),
+                    ]
+                })
+                .collect(),
+        })
+    }
+
     fn apply(&self, device: DeviceId, edit: Edit, commands: &mut Vec<Command>) -> bool {
-        let mut write = |(index, current): (usize, f64), value: f64| {
+        let Some(writes) = self.writes(edit) else {
+            return false;
+        };
+        for ((index, current), value) in writes {
             if current as f32 != value as f32 {
                 commands.push(Command::SetDeviceParameter {
                     device,
                     index,
                     value,
                 });
-            }
-        };
-        let amount = |depth: f64| 0.5 + depth.clamp(-100.0, 100.0).round() / 200.0;
-        match edit {
-            Edit::Set(route, depth) => {
-                if let Some(cable) = self.cable(route) {
-                    write(self.slots[cable.slot][2], amount(depth));
-                } else {
-                    let Some(slot) =
-                        (0..SLOTS).find(|slot| self.cables.iter().all(|cable| cable.slot != *slot))
-                    else {
-                        return false;
-                    };
-                    let [source, destination, depth_param] = self.slots[slot];
-                    write(source, route.source as f64 / JACK_SCALE);
-                    write(destination, route.destination as f64 / JACK_SCALE);
-                    write(depth_param, amount(depth));
-                }
-            }
-            Edit::Depth(slot, depth) => write(self.slots[slot][2], amount(depth)),
-            Edit::Attenuator(index, depth) => write(self.atten[index], amount(depth)),
-            Edit::Remove(remove) => {
-                for cable in self.cables.iter().filter(|cable| match remove {
-                    Remove::All => true,
-                    Remove::Jack(jack) => cable.route.touches(jack),
-                    Remove::Slot(slot) => cable.slot == slot,
-                }) {
-                    let [source, destination, depth] = self.slots[cable.slot];
-                    write(source, 0.0);
-                    write(destination, 0.0);
-                    write(depth, amount(DEFAULT_DEPTH));
-                }
             }
         }
         true
@@ -443,7 +464,7 @@ fn voices(ui: &mut Ui, scope: &[f32]) {
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        ui.strong("Voices");
+        ui.strong(loc("Voices"));
         if let [mode, active, ..] = scope {
             let count = *active as usize;
             ui.label(theme::secondary(match *mode as usize {
@@ -502,8 +523,11 @@ pub(super) fn show(
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
-    scope: &[f32],
-    spectrum: Option<(f64, &[f32])>,
+    super::volt::Live {
+        scope,
+        spectrum,
+        pitch_wheel,
+    }: super::volt::Live<'_>,
 ) {
     let Some(patch) = Patch::read(params) else {
         return;
@@ -531,8 +555,8 @@ pub(super) fn show(
         voices(ui, scope);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut state.panel, Panel::Oscillators, "Osc · Mix");
-            ui.selectable_value(&mut state.panel, Panel::Filters, "Filters");
-            ui.selectable_value(&mut state.panel, Panel::Envelopes, "Env");
+            ui.selectable_value(&mut state.panel, Panel::Filters, loc("Filters"));
+            ui.selectable_value(&mut state.panel, Panel::Envelopes, loc("Env"));
             ui.selectable_value(&mut state.panel, Panel::LfoDelay, "LFO · Delay");
             ui.selectable_value(&mut state.panel, Panel::Sequencer, "Sequencer");
             ui.toggle_value(&mut state.voicing, "Voice / Output");
@@ -543,7 +567,9 @@ pub(super) fn show(
             commands,
         };
         if state.voicing {
-            ui.push_id("voice-output", |ui| controls.voicing(ui, params, scope));
+            ui.push_id("voice-output", |ui| {
+                controls.voicing(ui, params, scope, pitch_wheel);
+            });
         }
         if state.panel != Panel::Sequencer {
             state.interaction.paint = None;
@@ -554,7 +580,9 @@ pub(super) fn show(
             Panel::Filters => controls.filters(ui, params, &patch, spectrum),
             Panel::Envelopes => controls.envelopes(ui, params, scope),
             Panel::LfoDelay => lfo_delay::show(ui, &mut controls, params, &patch),
-            Panel::Sequencer => sequence::show(ui, &mut controls, params, &mut state, scope),
+            Panel::Sequencer => {
+                sequence::show(ui, &mut controls, params, &patch, &mut state, scope);
+            }
         }
         let previous = state.view;
         ui.horizontal_wrapped(|ui| {
@@ -587,6 +615,7 @@ pub(super) fn show(
             state.full = false;
         }
         let mut edit = None;
+        let held = state.interaction.depth_drag;
         ui.push_id(stamp.revision, |ui| match state.view {
             View::Summary => {
                 if patch.cables.is_empty() {
@@ -616,12 +645,13 @@ pub(super) fn show(
             }
             View::Matrix => {
                 matrix(ui, &patch, &mut state, &mut edit);
-                attenuators(ui, &patch, &mut state.interaction, &mut edit);
+                attenuators(ui, (card, chain), &patch, &mut state.interaction, &mut edit);
                 entry(ui, &mut state.interaction, &mut edit);
             }
             View::Strip => {
                 jacks(ui, &patch, &mut state.interaction, STRIP, false, &mut edit);
-                cable_list(ui, &patch, &mut state.interaction, &mut edit);
+                ui.weak(CABLE_HINT);
+                cable_list(ui, (card, chain), &patch, &mut state.interaction, &mut edit);
                 entry(ui, &mut state.interaction, &mut edit);
             }
             View::Overlay => {
@@ -643,7 +673,7 @@ pub(super) fn show(
                                     if ui
                                         .add_enabled(
                                             !patch.cables.is_empty(),
-                                            Button::new("Clear all"),
+                                            Button::new(loc("Clear all")),
                                         )
                                         .clicked()
                                     {
@@ -651,7 +681,13 @@ pub(super) fn show(
                                     }
                                 });
                                 jacks(ui, &patch, &mut state.interaction, OVERLAY, true, &mut edit);
-                                cable_list(ui, &patch, &mut state.interaction, &mut edit);
+                                cable_list(
+                                    ui,
+                                    (card, chain),
+                                    &patch,
+                                    &mut state.interaction,
+                                    &mut edit,
+                                );
                                 entry(ui, &mut state.interaction, &mut edit);
                                 if state.full {
                                     ui.colored_label(
@@ -659,6 +695,8 @@ pub(super) fn show(
                                         "All 12 cable slots are in use",
                                     );
                                 }
+                                ui.weak(CABLE_HINT);
+                                ui.weak("A cable into a normalled input breaks its normal");
                             })
                         });
                     });
@@ -671,16 +709,18 @@ pub(super) fn show(
             state.interaction = Interaction::default();
             state.full = false;
         }
+        // A held amount writes its control all the time (ConsortInstrumentCard.cs:189-199, 688-697).
+        let drag = state.interaction.depth_drag;
+        let touch = drag
+            .map(|drag| (drag.target.edit(drag.value), false))
+            .or(edit.filter(|_| held.is_some()).map(|edit| (edit, true)));
+        if let Some((edit, released)) = touch {
+            for ((index, _), value) in patch.writes(edit).into_iter().flatten() {
+                record_touch(ui, card, chain, index, Some((value, released)));
+            }
+        }
         if let Some(edit) = edit {
             state.full = !patch.apply(card.id, edit, commands);
-        } else if let Some(drag) = state.interaction.depth_drag {
-            let mut held = Vec::new();
-            patch.apply(card.id, drag.target.edit(drag.value), &mut held);
-            for command in held {
-                if let Command::SetDeviceParameter { index, value, .. } = command {
-                    child_touch(ui, card, chain, index, value);
-                }
-            }
         }
         if state.full && state.view != View::Overlay {
             ui.colored_label(theme::WARNING, "All 12 cable slots are in use");
@@ -798,12 +838,18 @@ fn matrix(ui: &mut Ui, patch: &Patch, state: &mut State, edit: &mut Option<Edit>
         });
 }
 
-fn attenuators(ui: &mut Ui, patch: &Patch, interaction: &mut Interaction, edit: &mut Option<Edit>) {
+fn attenuators(
+    ui: &mut Ui,
+    (card, chain): (Card<'_>, Chain<'_>),
+    patch: &Patch,
+    interaction: &mut Interaction,
+    edit: &mut Option<Edit>,
+) {
     ui.horizontal_wrapped(|ui| {
-        for (index, (_, value)) in patch.atten.into_iter().enumerate() {
+        for (index, (parameter, value)) in patch.atten.into_iter().enumerate() {
             let label = format!("Atten {}", index + 1);
             ui.label(&label);
-            depth_button(
+            let response = depth_button(
                 ui,
                 interaction,
                 (Depth::Attenuator(index), &label),
@@ -812,11 +858,23 @@ fn attenuators(ui: &mut Ui, patch: &Patch, interaction: &mut Interaction, edit: 
                 None,
                 edit,
             );
+            instrument_control(ui, &response, card, chain, parameter);
         }
-    });
+        ui.label("Sum");
+        patch.indicator(ui, &[I(22)]);
+        patch.indicator(ui, &[O(20)]);
+    })
+    .response
+    .on_hover_text("Attenuators scale whatever is patched into them. Sum adds its cables");
 }
 
-fn cable_list(ui: &mut Ui, patch: &Patch, interaction: &mut Interaction, edit: &mut Option<Edit>) {
+fn cable_list(
+    ui: &mut Ui,
+    (card, chain): (Card<'_>, Chain<'_>),
+    patch: &Patch,
+    interaction: &mut Interaction,
+    edit: &mut Option<Edit>,
+) {
     for cable in &patch.cables {
         ui.push_id(cable.slot, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -831,6 +889,7 @@ fn cable_list(ui: &mut Ui, patch: &Patch, interaction: &mut Interaction, edit: &
                     None,
                     edit,
                 );
+                instrument_control(ui, &response, card, chain, patch.slots[cable.slot][2].0);
                 if interaction.double_click(ui, &response, Depth::Cable(cable.slot)) {
                     *edit = Some(Edit::Depth(cable.slot, DEFAULT_DEPTH));
                 }
@@ -947,7 +1006,7 @@ fn entry(ui: &mut Ui, interaction: &mut Interaction, edit: &mut Option<Edit>) {
             *edit = Some(entry.target.edit(entry.value));
             close = true;
         }
-        close |= ui.button("Cancel").clicked();
+        close |= ui.button(loc("Cancel")).clicked();
     });
     if close {
         interaction.entry = None;
@@ -1019,8 +1078,11 @@ fn jacks(
                         }
                     }
                     response.context_menu(|ui| {
-                        ui.label(jack.description(plugged.is_some()));
-                        ui.menu_button(
+                        let (side, normal) = jack.side(plugged.is_some());
+                        menu::header(ui, jack.labels().0, None, &format!("{side}{normal}"));
+                        menu::submenu(
+                            ui,
+                            Glyph::Patch,
                             if matches!(jack, O(_)) {
                                 "Patch to"
                             } else {
@@ -1041,21 +1103,16 @@ fn jacks(
                                 }
                             },
                         );
-                        for cable in patch
-                            .cables
-                            .iter()
-                            .filter(|cable| cable.route.touches(jack))
-                        {
-                            if ui
-                                .button(format!(
-                                    "Remove {} · {}",
-                                    cable.route.name(),
-                                    percent(cable.depth)
-                                ))
-                                .clicked()
-                            {
+                        let cables = patch.cables.iter();
+                        let mut mine = cables.filter(|cable| cable.route.touches(jack)).peekable();
+                        if mine.peek().is_some() {
+                            ui.separator();
+                        }
+                        for cable in mine {
+                            let depth = percent(cable.depth);
+                            let label = format!("Remove {} · {depth}", cable.route.name());
+                            if menu::danger(ui, &label, true) {
                                 *edit = Some(Edit::Remove(Remove::Slot(cable.slot)));
-                                ui.close();
                             }
                         }
                     });

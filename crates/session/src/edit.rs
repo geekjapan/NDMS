@@ -90,7 +90,24 @@ impl<'a> Candidate<'a> {
     }
 
     pub(crate) fn stage_tracked_state(&mut self, bytes: &[u8]) -> Result<String, SessionError> {
-        let (document, reference, introduced) = self.document.with_retained_plugin_state(bytes)?;
+        self.stage_tracked_state_within(bytes, ndms_project::MAX_STATE_BYTES)
+    }
+
+    pub(crate) fn stage_rack_state(
+        &mut self,
+        rack: &ndms_racks::RackState,
+    ) -> Result<String, SessionError> {
+        self.stage_tracked_state_within(&rack.encode()?, ndms_project::MAX_RACK_STATE_BYTES)
+    }
+
+    pub(crate) fn stage_tracked_state_within(
+        &mut self,
+        bytes: &[u8],
+        maximum: usize,
+    ) -> Result<String, SessionError> {
+        let (document, reference, introduced) = self
+            .document
+            .with_retained_plugin_state_within(bytes, maximum)?;
         if introduced {
             self.state_prune_candidates.insert(reference.clone());
         }
@@ -116,6 +133,7 @@ impl<'a> Candidate<'a> {
             self.sync_track_sidecars()?;
         }
         crate::rack_edit::hosted::prune(&mut self);
+        crate::rack_edit::children::prune(&mut self);
         if !self.state_prune_candidates.is_empty() {
             self.document
                 .to_mut()
@@ -127,6 +145,11 @@ impl<'a> Candidate<'a> {
                 .prune_prepared_audio(&self.manifest, self.sample_prune_candidates);
         }
         Ok((self.document, self.manifest, self.ids.shared))
+    }
+
+    /// Whether any controller assignment has to follow the devices and chains it addresses.
+    pub(crate) fn has_controller_rows(&self) -> bool {
+        !self.document.midi_map_rows().is_empty() || self.document.controller_overrides().is_some()
     }
 
     pub(crate) fn sync_track_sidecars(&mut self) -> Result<(), SessionError> {
@@ -322,7 +345,7 @@ impl<'a> Candidate<'a> {
             SetMute { track, value } => set_mute(self.track_mut(*track)?, *value)?,
             SetSolo { track, value } => set_solo(self.track_mut(*track)?, *value)?,
             SetTempo { bpm } => {
-                validate_number(*bpm, 20., 300., "tempo must be between 20 and 300 BPM")?;
+                validate_number(*bpm, 20., 999., "tempo must be between 20 and 999 BPM")?;
                 self.set_base_tempo(*bpm)?;
             }
             MapTempoBoundary {
@@ -379,7 +402,11 @@ impl<'a> Candidate<'a> {
             }
             RenameTrack { track, name } => {
                 validate_name(name)?;
-                object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));
+                if *track == TrackId::MASTER {
+                    self.manifest["master"]["name"] = json!(name);
+                } else {
+                    object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));
+                }
             }
             ResetTrackName { track } => {
                 let row = object(self.track_mut(*track)?, "track")?;
@@ -467,6 +494,17 @@ impl<'a> Candidate<'a> {
                 PreparedSampleTarget::RhythmVoice {
                     track: *track,
                     voice: *voice,
+                },
+            )?,
+            AddMosaicZone {
+                track,
+                changes,
+                sample,
+            } => sample.install(
+                self,
+                PreparedSampleTarget::MosaicZone {
+                    track: *track,
+                    changes: *changes,
                 },
             )?,
             AddPreparedSessionAudio {
@@ -600,7 +638,10 @@ impl<'a> Candidate<'a> {
             | SetSessionSlotLength { .. }
             | ArrangementClipToSession { .. }
             | ArrangementClipToSessionAt { .. }
-            | SessionSlotToArrangement { .. } => crate::session_slots::apply(self, command)?,
+            | SessionSlotToArrangement { .. }
+            | PasteClipsToSession { .. }
+            | PasteClipBlock { .. }
+            | PasteSessionSlots { .. } => crate::session_slots::apply(self, command)?,
             SetSessionLaunchQuant { .. }
             | SetSessionFollowEnabled { .. }
             | SetSessionRecordLength { .. }
@@ -758,20 +799,18 @@ impl<'a> Candidate<'a> {
                 start_beat,
                 length_beats,
             } => {
-                let position = self.track_index(*track)?;
-                let ids = &self.ids.0[position];
-                let clip = ids
-                    .clips(ClipKind::Midi)
-                    .iter()
-                    .chain(ids.clips(ClipKind::Audio))
-                    .nth(*index)
-                    .ok_or(SessionError::InvalidEdit("unknown clip index"))?;
-                let clip = clip.id;
-                if let Some(length_beats) = length_beats {
-                    crate::clip_edit::trim_arrangement(self, clip, *start_beat, *length_beats)?;
-                } else {
-                    self.move_clip(clip, *track, *start_beat)?;
-                }
+                let clip = self.arrangement_clip(*track, *index)?;
+                crate::clip_edit::trim_arrangement(self, clip, *start_beat, *length_beats)?;
+            }
+            MoveArrangementClip {
+                track,
+                index,
+                start_beat,
+            } => {
+                let clip = self.arrangement_clip(*track, *index)?;
+                let start = if *start_beat < 0. { 0. } else { *start_beat };
+                crate::clipboard::move_on_track(self, clip, *track, start)?;
+                self.raise_clip(clip)?;
             }
             TransformMidiNotes {
                 clip,
@@ -900,12 +939,15 @@ impl<'a> Candidate<'a> {
             FlattenAudioTakes { track } => takes::flatten(self, *track)?,
             SetClipGain { .. }
             | SetClipReversed { .. }
+            | SetClipPitch { .. }
             | SetClipActive { .. }
             | SetClipLoop { .. }
             | ResizeMidiClip { .. }
             | StretchMidiClip { .. }
             | TrimMidiClipStart { .. }
             | MakeMidiLoopOccurrenceUnique { .. }
+            | MakeAudioLoopOccurrenceUnique { .. }
+            | SetClipName { .. }
             | SetAudioClipTrim { .. }
             | SplitMidiClipAtBeat { .. }
             | SplitAudioClip { .. }
@@ -944,6 +986,7 @@ impl<'a> Candidate<'a> {
             | ReplaceBuiltinInstrument { .. }
             | InsertDevice { .. }
             | AppendMasterBuiltinEffect { .. }
+            | PlaceMasterEffect { .. }
             | MoveDevice { .. }
             | MoveMasterDeviceCard { .. }
             | MoveDeviceToTrack { .. }
@@ -1165,6 +1208,10 @@ impl<'a> Candidate<'a> {
             } => {
                 if existing.is_none() {
                     match index {
+                        Some(index) if *track == TrackId::MASTER => {
+                            crate::hosted::append_master(self, *plugin_id, plugin_name)?;
+                            crate::device::apply(self, &PlaceMasterEffect { index: *index })?;
+                        }
                         Some(index) => crate::hosted::insert(
                             self,
                             *track,
@@ -1197,6 +1244,11 @@ impl<'a> Candidate<'a> {
             } => {
                 crate::hosted::set_state(self, *device, Some(expected_state.as_deref()), bytes)?;
             }
+            RecordHostedParameter { .. } => {
+                return Err(SessionError::InvalidEdit(
+                    "a recorded plug-in move needs an automation lane",
+                ));
+            }
             SetHostedPluginPreview {
                 device,
                 plugin,
@@ -1223,6 +1275,22 @@ impl<'a> Candidate<'a> {
                     fade: *fade_ms / 1000.0,
                 },
                 *replace_bend,
+            )?,
+            GenerateNoteVibratoController {
+                clip,
+                notes,
+                controller,
+                depth_percent,
+                delay_ms,
+                fade_ms,
+            } => pitch_expression::generate_controller(
+                self,
+                *clip,
+                notes,
+                *controller,
+                *depth_percent,
+                *delay_ms / 1000.0,
+                *fade_ms / 1000.0,
             )?,
             StoreNoteLilt { clip, takes } => lilt::store(self, *clip, takes)?,
             SetNoteLiltBypass {
@@ -1293,8 +1361,8 @@ impl<'a> Candidate<'a> {
         name: &str,
         id: Option<TrackId>,
     ) -> Result<(), SessionError> {
-        // Nota starts a new audio track unnamed. Explicit renames still require text.
-        if kind != TrackKind::Audio || !name.is_empty() {
+        // Nota starts a new track unnamed. Explicit renames still require text.
+        if !name.is_empty() {
             validate_name(name)?;
         }
         let return_index = if kind == TrackKind::Return {
@@ -1420,12 +1488,14 @@ impl<'a> Candidate<'a> {
                     | PasteNotes { .. }
                     | ReplaceClipControllerCurve { .. }
                     | GenerateNoteVibrato { .. }
+                    | GenerateNoteVibratoController { .. }
                     | StoreNoteLilt { .. }
                     | SetNoteLiltBypass { .. }
                     | RemoveNoteLilt { .. }
                     | SetControllerPoint { .. }
                     | SetClipGain { .. }
                     | SetClipReversed { .. }
+                    | SetClipPitch { .. }
                     | SetAudioClipTrim { .. }
                     | SetClipEnvelope { .. }
                     | SetAudioClipAdsr { .. }
@@ -1539,6 +1609,32 @@ impl<'a> Candidate<'a> {
             .clips_mut(position.kind)
             .remove(position.index);
         Ok((clip, identity))
+    }
+
+    /// A clip by its index on the track, which counts the MIDI clips first.
+    fn arrangement_clip(&self, track: TrackId, index: usize) -> Result<ClipId, SessionError> {
+        let ids = &self.ids.0[self.track_index(track)?];
+        ids.clips(ClipKind::Midi)
+            .iter()
+            .chain(ids.clips(ClipKind::Audio))
+            .nth(index)
+            .map(|clip| clip.id)
+            .ok_or(SessionError::InvalidEdit("unknown clip index"))
+    }
+
+    /// Put a clip after the others of its kind on the track.
+    fn raise_clip(&mut self, id: ClipId) -> Result<(), SessionError> {
+        let position = self.clip_position(id)?;
+        let (clip, identity) = self.remove_clip(position)?;
+        list(
+            &mut self.tracks_mut()?[position.track],
+            position.kind.field(),
+        )?
+        .push(clip);
+        self.ids.0[position.track]
+            .clips_mut(position.kind)
+            .push(identity);
+        Ok(())
     }
 
     fn validate_placement(

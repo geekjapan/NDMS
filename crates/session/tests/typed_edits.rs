@@ -92,6 +92,44 @@ fn unchanged_instrument_value_keeps_implicit_cv_base_and_history() {
     assert_eq!(session.document().manifest(), &before);
 }
 
+/// An import past 4 GB is staged with the 64-bit sizes of RF64.
+#[test]
+fn f0903_rf64_audio_is_placed_saved_and_reopened() {
+    let root = Scratch::new();
+    let source = root.0.join("long.wav");
+    wav(&source);
+    let riff = fs::read(&source).unwrap();
+    let data = riff.len() as u64 - 44;
+    let mut bytes = b"RF64\xff\xff\xff\xffWAVEds64\x1c\0\0\0".to_vec();
+    for size in [72 + data, data, 48_000] {
+        bytes.extend(size.to_le_bytes());
+    }
+    bytes.extend([0; 4]);
+    bytes.extend(&riff[12..40]);
+    bytes.extend([0xff; 4]);
+    bytes.extend(&riff[44..]);
+    fs::write(&source, &bytes).unwrap();
+
+    let mut session = session(json!([{"type":0}]));
+    let track = session.track_id(0).unwrap();
+    session
+        .import_audio_named(session.stamp(), track, 1., &root.0, &source, "Long")
+        .unwrap();
+    let saved = root.0.join("Long.nota");
+    ndms_storage::save_as(session.document(), &saved).unwrap();
+    let reopened = ProjectDocument::open(&saved).unwrap();
+    let clip = &reopened.manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(clip["lengthFrames"], 0);
+    let sample = reopened
+        .resolve_sample(clip["sample"].as_str().unwrap())
+        .unwrap();
+    let (audio, channels) = Audio::read_with_channels(&sample).unwrap();
+    assert_eq!(
+        (channels, audio.frames.len(), audio.frames[0][0]),
+        (1, 48_000, 1.)
+    );
+}
+
 #[test]
 fn scoped_import_and_geometry_are_undoable() {
     let root = Scratch::new();
@@ -194,8 +232,49 @@ fn scoped_import_and_geometry_are_undoable() {
         .unwrap();
     assert_eq!(
         session.document().manifest()["tracks"][0]["audioClips"][0]["warpMode"],
-        5
+        3, // Track.h:87
     );
+}
+
+/// Nota starts every clip in Complex (Track.h:87) and keeps that mode when warp first turns on.
+#[test]
+fn a_first_warp_keeps_the_pitch_of_imported_audio() {
+    let root = Scratch::new();
+    let bundle = root.0.join("tone.nota");
+    fs::create_dir_all(bundle.join("samples")).unwrap();
+    let tone = |frame: usize| (frame as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin();
+    Audio {
+        sample_rate: 48_000,
+        frames: (0..48_000).map(|frame| [0.5 * tone(frame); 2]).collect(),
+    }
+    .write_wav(&bundle.join("samples/source.wav"))
+    .unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{"type":0, "audioClips":[
+        {"sample":"samples/source.wav", "startBeat":0, "lengthFrames":48_000}
+    ]}]);
+    fs::write(bundle.join("project.json"), manifest.to_string()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    let marker = |beat, source_frame| WarpMarker { beat, source_frame };
+    let warp = Some(ClipWarp {
+        beats: 4.0,
+        markers: vec![marker(0.0, 0.0), marker(4.0, 48_000.0)],
+    });
+    let stamp = session.stamp();
+    session
+        .apply(stamp, &[Command::SetAudioClipWarp { clip, warp }])
+        .unwrap();
+    let audio = ndms_engine::Renderer::prepare(session.document(), 48_000)
+        .unwrap()
+        .render(96_000, 512)
+        .unwrap();
+    let crossings = audio.frames[24_000..72_000]
+        .windows(2)
+        .filter(|pair| pair[0][0] < 0.0 && pair[1][0] >= 0.0)
+        .count();
+    assert!((438..=442).contains(&crossings), "{crossings} Hz");
 }
 
 #[test]
@@ -869,14 +948,27 @@ fn joint_midi_trim_preserves_authored_data_and_updates_loop_duration() {
         track,
         index,
         start_beat,
-        length_beats: Some(length),
+        length_beats: length,
     };
 
-    assert!(session.apply(original_stamp, &[trim(0, 4.5, 1.)]).is_err());
-    assert_eq!(session.stamp(), original_stamp);
+    // ClipArrangementOps.cpp:430-455 trimClip accepts an edge inside a note and keeps the note.
+    session.apply(original_stamp, &[trim(0, 4.5, 1.)]).unwrap();
+    let hidden = &session.document().manifest()["tracks"][0]["midiClips"][0];
+    assert_eq!(hidden["startBeat"], 4.5);
+    assert_eq!(hidden["lengthBeats"], 1.);
+    assert_eq!(
+        hidden["notes"],
+        json!([{"start":0.,"length":2,"pitch":60,"extension":{"pressure":[0,0.25]}}])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &baseline);
+    // 1e-4 beat stays the shortest clip (ClipArrangementOps.cpp:428).
+    let stamp = session.stamp();
+    assert!(session.apply(stamp, &[trim(0, 4.5, 0.00005)]).is_err());
+    assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &baseline);
 
-    session.apply(original_stamp, &[trim(0, 9., 3.)]).unwrap();
+    session.apply(stamp, &[trim(0, 9., 3.)]).unwrap();
     let clips = &session.document().manifest()["tracks"][0]["midiClips"];
     let mut expected = baseline["tracks"][0]["midiClips"][0].clone();
     expected["startBeat"] = json!(9.);
@@ -937,7 +1029,7 @@ fn joint_audio_trim_uses_project_tempo_and_pitch_and_preserves_loop_timing() {
         track,
         index,
         start_beat,
-        length_beats: Some(length),
+        length_beats: length,
     };
     let initial = session.stamp();
     assert!(session.apply(initial, &[trim(0, 0., 1.)]).is_err());

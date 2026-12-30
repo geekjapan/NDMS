@@ -3,7 +3,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use super::*;
-use crate::devices_editor::parameters::{child_touch, instrument_control};
+use crate::devices_editor::{
+    fields::dimmed,
+    parameters::{instrument_control, record_touch},
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Step {
@@ -39,6 +42,7 @@ pub(super) fn show(
     ui: &mut Ui,
     controls: &mut Controls<'_, '_>,
     params: &[Parameter],
+    patch: &Patch,
     state: &mut State,
     scope: &[f32],
 ) {
@@ -66,19 +70,22 @@ pub(super) fn show(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             controls.choices(ui, mode, &["Off", "Seq", "Arp"]);
-            if arp {
+            dimmed(ui, !arp, |ui| {
                 controls.choices(ui, octaves, &["1 oct", "2 oct", "3 oct"]);
-            }
+            });
             controls.choices(ui, ratchet, &["×2", "×3", "×4"]);
             controls.number(ui, length, "Steps", 1., 16., 0);
         });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            ui.label("Rate");
+            ui.label(crate::settings::loc("Rate"));
             controls.choices(ui, rate, &["1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"]);
             controls.number(ui, swing, "Swing %", 50., 75., 1);
             controls.choices(ui, order, &["Fwd", "Back", "Rnd"]);
             controls.toggle(ui, latch, "Latch");
+            ui.label(theme::secondary("Gate / clock"));
+            patch.indicator(ui, &[O(11), O(10)]);
+            patch.indicator(ui, &[O(12)]);
             if let Some(note) = scope.get(24).filter(|n| (0.0..=127.0).contains(*n)) {
                 ui.label(theme::secondary(format!(
                     "Playing {}",
@@ -204,7 +211,13 @@ pub(super) fn show(
     }
     for (param, step) in steps.iter().zip(state.interaction.paint.iter().flatten()) {
         if down && let Some(step) = step {
-            child_touch(ui, card, chain, param.index, step.normalized());
+            record_touch(
+                ui,
+                card,
+                chain,
+                param.index,
+                Some((step.normalized(), false)),
+            );
         }
     }
     if !down
@@ -213,6 +226,13 @@ pub(super) fn show(
     {
         for (param, step) in steps.iter().zip(stroke) {
             if let Some(step) = step {
+                record_touch(
+                    ui,
+                    card,
+                    chain,
+                    param.index,
+                    Some((step.normalized(), true)),
+                );
                 set(param, step.normalized());
             }
         }
@@ -312,9 +332,10 @@ impl Lane<'_> {
                 }
                 pitch = drag.semitones;
                 let value = 0.5 + f64::from(pitch) / 48.0;
-                if down {
-                    child_touch(ui, card, chain, param.index, value);
-                } else {
+                if down || released {
+                    record_touch(ui, card, chain, param.index, Some((value, !down)));
+                }
+                if !down {
                     interaction.pitch = None;
                     if released {
                         set(param, value);

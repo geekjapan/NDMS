@@ -366,7 +366,7 @@ fn f1037_gamepad_mappings_learned_into_a_song_work_on_another_computer() {
             .unwrap()
     };
     input.drive(&mut c, &mut session, 16, &hand(&[], 0.0));
-    c.learn_target(LearnTarget::Fixed(track, Parameter::Gain));
+    input.learn(&mut c, LearnTarget::Fixed(track, Parameter::Gain));
     c.preferences
         .bind_gamepad(
             gamepad::PadControl::Axis(TRIGGER as u8),
@@ -386,7 +386,7 @@ fn f1037_gamepad_mappings_learned_into_a_song_work_on_another_computer() {
         (LearnTarget::Fixed(track, Parameter::Mute), hand(&[2], 0.0)),
         (LearnTarget::Transport(Transport::Stop), hand(&[1], 0.0)),
     ] {
-        c.learn_target(target);
+        input.learn(&mut c, target);
         input.drive(&mut c, &mut session, 16, &moved);
         assert!(c.pending.is_none() && c.profile_action.is_none());
         input.drive(&mut c, &mut session, 16, &hand(&[], 0.0));
@@ -1374,3 +1374,4 @@ fn f0772_phone_learn_requires_local_consent_and_binds_only_the_first_new_touch()
 }
 
 mod menu;
+mod targets;

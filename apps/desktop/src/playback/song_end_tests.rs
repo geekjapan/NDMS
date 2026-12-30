@@ -58,7 +58,7 @@ fn tick(app: &mut Desktop, ctx: &Context) {
 
 fn run(app: &mut Desktop, ctx: &Context, clock: &mut SteppedClock, seconds: u64) {
     for _ in 0..(seconds * RATE).div_ceil(512) {
-        clock.step(app);
+        clock.step();
         tick(app, ctx);
     }
 }

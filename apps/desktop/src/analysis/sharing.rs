@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{
     collections::BTreeMap,
     hash::{BuildHasher, RandomState},
@@ -73,55 +74,6 @@ impl AsRef<[[f32; 2]]> for SampleCandidate {
     }
 }
 
-pub(crate) fn detect_root(file_name: &str) -> Option<u8> {
-    let name = std::path::Path::new(file_name).file_stem()?.to_str()?;
-    let mut result = None;
-    let mut previous = None;
-    for (position, letter) in name.char_indices() {
-        let may_start = previous.is_none_or(|previous: char| !previous.is_ascii_alphanumeric());
-        previous = Some(letter);
-        if !may_start {
-            continue;
-        }
-        let pitch = match letter.to_ascii_uppercase() {
-            'C' => 0,
-            'D' => 2,
-            'E' => 4,
-            'F' => 5,
-            'G' => 7,
-            'A' => 9,
-            'B' => 11,
-            _ => continue,
-        };
-        let mut ending = name[position + letter.len_utf8()..].chars().peekable();
-        let accidental = match ending.peek() {
-            Some('#' | '♯') => {
-                ending.next();
-                1
-            }
-            Some('b' | '♭') => {
-                ending.next();
-                -1
-            }
-            _ => 0,
-        };
-        let sign = if ending.peek() == Some(&'-') {
-            ending.next();
-            -1
-        } else {
-            1
-        };
-        if let Some(octave) = ending.next().and_then(|octave| octave.to_digit(10))
-            && ending.peek().is_none_or(|next| !next.is_ascii_digit())
-            && let Ok(note) = u8::try_from((sign * octave as i32 + 1) * 12 + pitch + accidental)
-            && note <= 127
-        {
-            result = Some(note);
-        }
-    }
-    result
-}
-
 impl AnalysisPanel {
     pub(crate) fn prepare_mcp_samples(
         &mut self,
@@ -152,33 +104,33 @@ impl AnalysisPanel {
             return;
         }
         ui.separator();
-        ui.strong("Share audio analysis with local MCP clients");
+        ui.strong(loc("Share audio analysis with local MCP clients"));
         if models {
-            ui.label("Models share the pinned names, features, installed status, and required download sizes.");
+            ui.label(loc("Models share the pinned names, features, installed status, and required download sizes."));
             ui.horizontal_wrapped(|ui| {
                 if self.sharing.models == Grant::Published {
-                    ui.label("Model status shared");
+                    ui.label(loc("Model status shared"));
                     ui.checkbox(
                         &mut self.sharing.analysis_requests,
-                        "Review requests to analyze project audio clips",
+                        loc("Review requests to analyze project audio clips"),
                     );
-                    if ui.button("Revoke model status").clicked() {
+                    if ui.button(loc("Revoke model status")).clicked() {
                         self.revoke_model_sharing();
                     }
                 } else if self.model_inventory().is_some() {
-                    if ui.button("Share model status").clicked() {
+                    if ui.button(loc("Share model status")).clicked() {
                         self.sharing.error =
                             self.share_models(server).err().map(|err| err.to_string());
                     }
                 } else {
-                    ui.label("Verify a local runtime and model in Audio analysis.");
+                    ui.label(loc("Verify a local runtime and model in Audio analysis."));
                 }
             });
         }
         if self.mcp_analysis_running() {
             ui.horizontal(|ui| {
-                ui.label("Running approved audio analysis");
-                if ui.button("Cancel analysis").clicked() {
+                ui.label(loc("Running approved audio analysis"));
+                if ui.button(loc("Cancel analysis")).clicked() {
                     self.cancel_mcp_analysis();
                 }
             });
@@ -187,12 +139,12 @@ impl AnalysisPanel {
             && self.sharing.samples == Grant::Off
             && browser.show_mcp_sample_folders(ui, server);
         if samples && !sharing_folders {
-            ui.label("Candidates share generated IDs, labels, and durations. Similarity uses their timbre profiles.");
+            ui.label(loc("Candidates share generated IDs, labels, and durations. Similarity uses their timbre profiles."));
             if self.sharing.samples != Grant::Published {
                 if ui
                     .add_enabled(
                         self.worker.is_none() && self.dialog.is_none(),
-                        egui::Button::new("Choose samples for MCP…"),
+                        egui::Button::new(loc("Choose samples for MCP…")),
                     )
                     .clicked()
                 {
@@ -244,11 +196,13 @@ impl AnalysisPanel {
             }
             ui.horizontal_wrapped(|ui| {
                 if self.sharing.samples == Grant::Published {
-                    ui.label("Candidates shared. Revoke them to share folders.");
-                    if ui.button("Revoke candidates").clicked() {
+                    ui.label(loc("Candidates shared. Revoke them to share folders."));
+                    if ui.button(loc("Revoke candidates")).clicked() {
                         self.revoke_sample_sharing();
                     }
-                } else if self.latest_samples.is_some() && ui.button("Share candidates").clicked() {
+                } else if self.latest_samples.is_some()
+                    && ui.button(loc("Share candidates")).clicked()
+                {
                     self.sharing.error =
                         self.share_samples(server).err().map(|err| err.to_string());
                 }
@@ -257,16 +211,18 @@ impl AnalysisPanel {
         if instruments {
             ui.checkbox(
                 &mut self.sharing.sample_metadata,
-                "Share metadata for approved instrument samples, including detected root notes",
+                loc(
+                    "Share metadata for approved instrument samples, including detected root notes",
+                ),
             );
         }
         if (instruments || server.has_toolset("session") || server.has_toolset("devices"))
-            && self.sharing.samples == Grant::Published
-            && !self.sharing.candidates.is_empty()
+            && (sharing_folders
+                || self.sharing.samples == Grant::Published && !self.sharing.candidates.is_empty())
         {
             ui.checkbox(
                 &mut self.sharing.sample_requests,
-                "Review approved sample loading requests",
+                loc("Review approved sample loading requests"),
             );
         }
         if let Err(error) = self.sync_mcp(server) {
@@ -322,10 +278,19 @@ impl AnalysisPanel {
     }
 
     pub(crate) fn sync_sample_loads(
-        &self,
+        &mut self,
         server: &mut McpServer,
         stamp: ndms_session::Stamp,
+        folders: bool,
     ) -> io::Result<()> {
+        if self.sharing.samples == Grant::Off {
+            // The grant ends with the last shared folder. Sharing one again does not renew it.
+            self.sharing.sample_requests &= folders;
+            if self.sharing.sample_requests {
+                return server
+                    .set_sample_folder_load_publication(stamp, self.sharing.sample_metadata);
+            }
+        }
         let references = if self.sharing.sample_requests && self.sharing.samples == Grant::Published
         {
             self.sharing.candidates.keys().cloned().collect::<Vec<_>>()
@@ -367,6 +332,7 @@ impl AnalysisPanel {
                 runtime: assets.runtime?,
                 basic_pitch: assets.pitch,
                 ht_demucs: assets.demucs,
+                manual_search: self.manual_search_status(),
             },
         )
     }
@@ -399,6 +365,11 @@ impl AnalysisPanel {
             return None;
         }
         self.mcp_audition_candidate(reference)
+    }
+
+    /// Whether a client may ask to load samples of the shared folders.
+    pub(crate) fn mcp_folder_requests(&self) -> bool {
+        self.sharing.samples == Grant::Off && self.sharing.sample_requests
     }
 
     pub(crate) fn mcp_audition_references(&self) -> Vec<String> {
@@ -452,18 +423,5 @@ fn shared_name(index: usize) -> String {
     format!("Sample {}", index + 1)
 }
 
-#[cfg(test)]
-mod root_note_tests {
-    use super::detect_root;
-
-    #[test]
-    fn file_note_detection_uses_the_last_valid_note_at_a_token_boundary() {
-        assert_eq!(detect_root("Pulse-C♯4.wav"), Some(61));
-        assert_eq!(detect_root("C4 A-1.flac"), Some(9));
-        assert_eq!(detect_root("cycleF3 G12.wav"), None);
-        assert_eq!(detect_root("C4 G9.wav"), Some(127));
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod script_tests;

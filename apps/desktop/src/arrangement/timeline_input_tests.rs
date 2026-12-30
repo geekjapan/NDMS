@@ -146,10 +146,12 @@ fn drag_across_meter_change_commits_to_the_grid_line_used_by_the_preview() {
         ] {
             let preview = ui.frame(vec![Event::PointerMoved(point(cursor_beat))]);
             assert_grid_line(&preview, x(snapped), role);
+            // The clip itself moves along its track (ArrangementView.LaneControl.cs 568).
+            let tone = track_color(ui.workspace().song.tracks[0].color);
             assert!(
                 paints(&preview, |shape, clip| {
                     matches!(shape, Shape::Rect(rect)
-                        if rect.fill == themed(AMBER).linear_multiply(0.22)
+                        if rect.fill == mix(themed(CANVAS), tone, 0.18)
                             && (rect.rect.left() - x(snapped)).abs() < 0.05
                             && clip.contains(rect.rect.left_center()))
                 }),
@@ -307,6 +309,10 @@ impl eframe::Storage for Profile {
     fn flush(&mut self) {}
 }
 
+fn folded_lanes() -> crate::editor::ControllerLanePreferences {
+    serde_json::from_value(serde_json::json!({"collapsed": true})).unwrap()
+}
+
 #[test]
 fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_labels() {
     fn click(ui: &mut Harness, point: Pos2) {
@@ -331,6 +337,7 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     ui.app.settings.current = crate::settings::Preferences::load(Some(&profile));
     assert!(ui.app.settings.current.fade_audio_on_split);
     ui.app.show_inspector = false;
+    ui.app.workspace.as_mut().unwrap().editor.controller_lanes = folded_lanes();
 
     let stamp = ui.workspace().session.stamp();
     let initial = ui.frame(vec![]);
@@ -345,6 +352,8 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     click(&mut ui, clip);
     assert!(!ui.app.editor_visible);
     click(&mut ui, clip);
+    ui.frame(vec![]);
+    ui.app.workspace.as_mut().unwrap().editor.scroll_to_key(62);
     let clip_details = ui.frame(vec![]);
     assert!(paints_text(&clip_details, "Lead / Phrase", SCREEN));
     assert!(paints_text(&clip_details, "C4", SCREEN));
@@ -368,6 +377,13 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     let mut restarted = Harness::new(48.);
     restarted.app.settings.current = crate::settings::Preferences::load(Some(&profile));
     restarted.app.show_inspector = false;
+    restarted
+        .app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .editor
+        .controller_lanes = folded_lanes();
     assert!(restarted.app.settings.current.fade_audio_on_split);
     let initial = restarted.frame(vec![]);
     let track = bounds(control(&initial, "Bus").1).center();
@@ -376,6 +392,14 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     assert!(paints_text(&track_details, "Add audio effect", SCREEN));
     let clip = bounds(control(&track_details, "Phrase").1).center();
     click(&mut restarted, clip);
+    restarted.frame(vec![]);
+    restarted
+        .app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .editor
+        .scroll_to_key(62);
     let clip_details = restarted.frame(vec![]);
     assert!(paints_text(&clip_details, "Lead / Phrase", SCREEN));
     assert!(paints_text(&clip_details, "C4", SCREEN));
@@ -417,8 +441,13 @@ mod track_order_tests;
 
 #[path = "loop_outline_tests.rs"]
 mod loop_outline_tests;
+#[path = "overview_tests.rs"]
+mod overview_tests;
 #[path = "sizing_tests.rs"]
 mod sizing_tests;
+
+#[path = "clip_content_tests.rs"]
+mod clip_content_tests;
 
 #[path = "header_routing_tests.rs"]
 mod header_routing_tests;
@@ -837,9 +866,12 @@ fn copy_drag_uses_press_modifiers_and_live_snap_then_selects_only_the_new_clip()
         let preview = ui.frame_with_modifiers(vec![Event::PointerMoved(end)], live);
         let start = if linked { 7.125 } else { 7. };
         let left = bounds(control(&initial, "Phrase").1).left() + (start as f32 - 1.) * 48.;
+        // The copy itself, half transparent (ArrangementView.LaneControl.cs 1600-1613).
+        let tone = track_color(ui.workspace().song.tracks[0].color);
+        let body = mix(themed(CANVAS), tone, 0.18).gamma_multiply(0.5);
         assert!(paints(
             &preview,
-            |shape, _| matches!(shape, Shape::Rect(r) if r.fill == themed(AMBER).linear_multiply(0.22) && (r.rect.left()-left).abs() < 0.05)
+            |shape, _| matches!(shape, Shape::Rect(r) if r.fill == body && (r.rect.left()-left).abs() < 0.05)
         ));
         assert_eq!(ui.workspace().session.stamp(), stamp);
         ui.frame_with_modifiers(vec![pointer(end, false)], live);
@@ -975,7 +1007,8 @@ fn f1933_clip_menu_orders_edits_before_clipboard_then_delete_and_duplicates_once
     ui.frame(vec![secondary(false)]);
     let menu = ui.frame(vec![]);
     let rows = [
-        "Make unique",
+        // "Make unique" is only offered for a linked source (LaneControl.cs:1349).
+        "Rename",
         "Copy clip",
         "Cut clip",
         "Paste",
@@ -1006,6 +1039,43 @@ fn f1933_clip_menu_orders_edits_before_clipboard_then_delete_and_duplicates_once
     assert_eq!(ui.workspace().session.document().manifest(), &before);
     ui.app.dispatch(Action::Redo, &ui.ctx);
     assert_eq!(ui.workspace().session.document().manifest(), &after);
+}
+
+#[test]
+fn f1933_the_menu_pastes_on_the_grid_and_the_keys_at_the_playhead() {
+    let mut ui = Harness::new(28.0);
+    let initial = ui.frame(vec![]);
+    let clip = bounds(control(&initial, "Phrase").1);
+    let secondary = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let open = |ui: &mut Harness, at| {
+        ui.frame(vec![Event::PointerMoved(at), secondary(at, true)]);
+        ui.frame(vec![secondary(at, false)]);
+        ui.frame(vec![])
+    };
+    let start = |ui: &Harness| {
+        let tracks = &ui.workspace().session.document().manifest()["tracks"];
+        let clips = tracks[0]["midiClips"].as_array().unwrap();
+        assert_eq!(clips.len(), 2);
+        clips[1]["startBeat"].as_f64().unwrap()
+    };
+    let menu = open(&mut ui, clip.center());
+    click_control(&mut ui, &menu, "Copy clip");
+
+    let past_the_line = clip.right_center() + vec2(28.0 * 4.0 + 10.0, 0.0);
+    let menu = open(&mut ui, past_the_line);
+    click_control(&mut ui, &menu, "Paste");
+    assert_eq!((start(&ui) * 4.0).fract(), 0.0);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+
+    ui.app.playback.beat = 12.3;
+    let paste = Action::ClipClipboard(ClipClipboardAction::Paste);
+    ui.app.dispatch(paste, &ui.ctx);
+    assert_eq!(start(&ui), 12.3);
 }
 
 #[test]
@@ -1069,7 +1139,8 @@ fn f1933_clip_menu_header_has_the_track_colour_first_and_the_kind_at_the_right()
         "Consolidate clips",
         "Deactivate",
         "Loop selection",
-        "Make unique",
+        // "Make unique" is only offered for a linked source (LaneControl.cs:1349).
+        "Rename",
         "Copy to Session",
         "Copy to scene",
         "Copy clip",

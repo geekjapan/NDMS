@@ -1,15 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Shared MIDI Learn switch adapted from Nota MidiCardHeader.cs.
+// Shared MIDI Learn switch adapted from Nota MidiCardHeader.cs. The outlines around the
+// controls follow MidiLearnOverlay.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::{collections::BTreeMap, sync::Arc};
 
-use eframe::egui::{self, Context, Id, Ui};
+use eframe::egui::{self, Context, Id, Response, Sense, Stroke, StrokeKind, Ui};
 use ndms_project::ProjectDocument;
 use ndms_session::{DeviceId, DeviceKind, Stamp, TrackId};
 use serde_json::Value;
 
+use super::{cue_learn::Transport, profiles::Target};
+use crate::theme::{AMBER, GREEN, RadiusStep, color, radius, role_color};
+
 const LEARN: &str = "midi-card-learn";
+
+/// A control that MIDI Learn outlines and picks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum OnScreen {
+    Known(Target),
+    CueLevel,
+    Transport(Transport),
+}
 
 pub(super) struct State {
     pub stamp: Stamp,
@@ -17,6 +30,9 @@ pub(super) struct State {
     pub armed: bool,
     pub pending: Option<(DeviceId, usize)>,
     pub mapped: BTreeMap<(DeviceId, usize), String>,
+    /// The outlined control that waits for a message, and the ones that have a mapping.
+    pub picked: Option<OnScreen>,
+    pub assigned: Vec<OnScreen>,
     pub error: Option<&'static str>,
 }
 
@@ -24,6 +40,7 @@ pub(super) struct State {
 pub(super) enum Intent {
     Toggle,
     Pick(TrackId, DeviceId, usize),
+    PickControl(OnScreen),
     Cancel,
 }
 
@@ -40,7 +57,8 @@ pub(super) fn take(ctx: &Context) -> Option<(Arc<State>, Intent)> {
         (state, intent)
     });
     intent.or_else(|| {
-        let state = state.filter(|state| state.armed && state.pending.is_some())?;
+        let state = state
+            .filter(|state| state.armed && (state.pending.is_some() || state.picked.is_some()))?;
         let clicked = ctx.input(|input| {
             input.pointer.primary_clicked()
                 || input.events.iter().any(|event| {
@@ -57,6 +75,52 @@ fn state(ui: &Ui) -> Option<Arc<State>> {
         .flatten()
 }
 
+/// While MIDI Learn is on, outline a control that it can map. A click then picks the control
+/// instead of moving it.
+pub(super) fn control(ui: &Ui, response: &Response, target: OnScreen) {
+    if outline(ui, response, target)
+        && let Some(state) = state(ui)
+    {
+        ui.data_mut(|data| {
+            data.insert_temp(Id::new(LEARN), (state, Intent::PickControl(target)));
+        });
+    }
+}
+
+/// Whether a click picked the outlined control.
+pub(super) fn outline(ui: &Ui, response: &Response, target: OnScreen) -> bool {
+    // Nota maps no send either.
+    if matches!(target, OnScreen::Known(Target::Send(..))) {
+        return false;
+    }
+    let Some(state) = state(ui).filter(|state| state.armed) else {
+        return false;
+    };
+    let rect = response.rect.expand(2.0);
+    let glass = ui.interact(rect, response.id.with(LEARN), Sense::click_and_drag());
+    let accent = role_color("Accent", color(AMBER));
+    let (outline, wash, width) = if state.picked == Some(target) {
+        (accent, 0x4D, 2.5)
+    } else if state.assigned.contains(&target) {
+        (role_color("Success", color(GREEN)), 0x2E, 1.5)
+    } else {
+        (accent, 0x26, 1.5)
+    };
+    ui.painter().rect(
+        rect,
+        f32::from(radius(RadiusStep::ValueBar, 3)),
+        outline.gamma_multiply_u8(wash),
+        Stroke::new(width, outline),
+        StrokeKind::Inside,
+    );
+    // A press of any length picks it, and so does one that then moves.
+    let picked = glass.clicked() || glass.drag_stopped();
+    if picked {
+        ui.ctx().request_repaint();
+    }
+    picked
+}
+
 pub(crate) fn toggle(ctx: &Context) {
     ctx.data_mut(|data| {
         let id = Id::new(LEARN);
@@ -68,17 +132,29 @@ pub(crate) fn toggle(ctx: &Context) {
 }
 
 pub(crate) fn button(ui: &mut Ui, label: &str, transport: bool) -> bool {
+    button_with_keys(ui, label, "", transport)
+}
+
+/// `keys` stand at the right edge, as in a menu.
+pub(crate) fn button_with_keys(ui: &mut Ui, label: &str, keys: &str, transport: bool) -> bool {
     let state = state(ui);
     let armed = state.as_ref().is_some_and(|s| s.armed);
+    let mut button = egui::Button::new(label).selected(armed);
+    if !keys.is_empty() {
+        button = button.shortcut_text(keys);
+    }
     let response = ui
-        .add_enabled(
-            transport || state.is_some(),
-            egui::Button::new(label).selected(armed),
-        )
-        .on_hover_text(
+        .add_enabled(transport || state.is_some(), button)
+        .on_hover_text(loc(
             "Select a parameter, then move a hardware control. Click again to exit MIDI Learn.",
-        )
-        .on_disabled_hover_text("Connect a controller or enable a gamepad to use MIDI Learn.");
+        ))
+        .on_disabled_hover_text(loc(
+            "Connect a controller or enable a gamepad to use MIDI Learn.",
+        ));
+    response.widget_info(|| {
+        let kind = egui::WidgetType::Button;
+        egui::WidgetInfo::selected(kind, response.enabled(), armed, label)
+    });
     if response.clicked() {
         toggle(ui.ctx());
     }
@@ -101,12 +177,12 @@ pub(crate) fn header(
     let pending = state.pending.filter(|(id, _)| *id == device);
     let mut intent = None;
     if pending.is_some() {
-        ui.small("Move a control or press a button.");
-        if ui.small_button("Cancel").clicked() {
+        ui.small(loc("Move a control or press a button."));
+        if ui.small_button(loc("Cancel")).clicked() {
             intent = Some(Intent::Cancel);
         }
     } else {
-        ui.small("Select a parameter to learn.");
+        ui.small(loc("Select a parameter to learn."));
     }
     if let Some(error) = state.error {
         ui.label(error);

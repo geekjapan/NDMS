@@ -2,6 +2,7 @@
 // Adapted from Nota ArrangementView, ArrangementView.Link, KeyMoves and EngineSessionScenes at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
@@ -161,7 +162,7 @@ impl Arrangement {
                     delta,
                     0,
                     session,
-                    |_, _, _| {},
+                    |_, _, _, _| {},
                 ))
             }
             MoveTrack { down } => {
@@ -169,8 +170,15 @@ impl Arrangement {
                 let picked: Vec<_> = scope.iter().copied().filter(|c| !c.partner).collect();
                 for n in 1..outline.rows.len() as isize {
                     let offset = if down { n } else { -n };
-                    let commands =
-                        move_targets(song, &outline, &picked, 0., offset, session, |_, _, _| {});
+                    let commands = move_targets(
+                        song,
+                        &outline,
+                        &picked,
+                        0.,
+                        offset,
+                        session,
+                        |_, _, _, _| {},
+                    );
                     if !commands.is_empty() {
                         self.reveal_moved_clip = Some((session.stamp(), first.id));
                         return Ok(commands);
@@ -478,7 +486,9 @@ impl Arrangement {
                     },
                 );
             });
-            submenu.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Copy to scene"));
+            submenu.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Button, true, loc("Copy to scene"))
+            });
         }
         if let Some(edit) = requested {
             self.apply_clip_edit(session, song, edit, commands);

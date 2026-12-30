@@ -137,6 +137,8 @@ pub struct ProjectHistoryView {
     pub stamp: Stamp,
     pub saved: bool,
     pub history_enabled: bool,
+    /// The owner can let a save replace the open project's files.
+    pub saves_in_place: bool,
     pub allow_requests: bool,
     pub allow_annotation: bool,
     pub versions: Arc<[ProjectVersion]>,
@@ -146,7 +148,10 @@ impl ProjectHistoryView {
     pub(crate) fn enabled(&self, name: &str) -> bool {
         match name {
             "list_versions" => true,
-            "save_version" => self.allow_requests && self.saved && self.history_enabled,
+            // Without version recording Nota saves the project alone (HistoryTools.cs:59).
+            "save_version" => {
+                self.allow_requests && self.saved && (self.history_enabled || self.saves_in_place)
+            }
             "switch_version" => self.allow_requests && self.versions.iter().any(|v| v.can_open),
             "annotate_version" => {
                 self.allow_requests && self.allow_annotation && !self.versions.is_empty()
@@ -170,7 +175,7 @@ impl ProjectHistoryView {
             return Err("History operation is unavailable".into());
         }
         let text = |name| match args[name].as_str() {
-            Some(value) if !safe_text(value) => Err(format!("Invalid {name} text")),
+            Some(value) if !plain_text(value) => Err(format!("Invalid {name} text")),
             value => Ok(value.map(str::to_owned)),
         };
         if tool == "save_version" {
@@ -213,21 +218,25 @@ fn is_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
 }
 
-fn safe_text(value: &str) -> bool {
+/// Text that the owner can read whole in the review.
+fn plain_text(value: &str) -> bool {
     value.len() <= 1024
-        && !value.contains(|ch: char| {
-            (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-                || matches!(ch, '/' | '\\' | ':' | '~')
-        })
+        && !value.contains(|ch: char| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+}
+
+/// Text to share with clients. A name or note that may hold a path stays private.
+fn safe_text(value: &str) -> bool {
+    plain_text(value) && !value.contains(['/', '\\', ':', '~'])
 }
 
 impl HostRequest {
     /// Finish the owner-reviewed action before changing any publication or retiring its transport.
-    /// Only this operation can return a receipt with a new project stamp.
+    /// Only this operation can return a receipt with a new project stamp. A save that recorded
+    /// no version has none to return.
     pub fn apply_project_history(
         self,
         stamp: Stamp,
-        apply: impl FnOnce() -> Result<(ProjectVersion, Stamp), HostRequestError>,
+        apply: impl FnOnce() -> Result<(Option<ProjectVersion>, Stamp), HostRequestError>,
     ) {
         if stamp != self.expected_stamp() || self.is_cancelled() {
             self.finish(Err(HostRequestError::Disconnected), stamp);
@@ -239,12 +248,16 @@ impl HostRequest {
         };
         let (result, resulting_stamp) = match apply() {
             Ok((version, resulting_stamp)) => {
-                let valid = match action {
-                    ProjectHistoryAction::Save { .. } => version.current,
-                    ProjectHistoryAction::Switch { version_id, .. } => {
+                let valid = match (action, &version) {
+                    (ProjectHistoryAction::Save { .. }, None) => true,
+                    (_, None) => false,
+                    (ProjectHistoryAction::Save { .. }, Some(version)) => version.current,
+                    (ProjectHistoryAction::Switch { version_id, .. }, Some(version)) => {
                         version.current && &version.id == version_id
                     }
-                    ProjectHistoryAction::Annotate { version_id, .. } => &version.id == version_id,
+                    (ProjectHistoryAction::Annotate { version_id, .. }, Some(version)) => {
+                        &version.id == version_id
+                    }
                 };
                 let result = if valid {
                     Ok(json!(version))
@@ -295,6 +308,7 @@ mod tests {
             },
             saved: true,
             history_enabled: true,
+            saves_in_place: false,
             allow_requests: true,
             allow_annotation: false,
             versions: vec![version].into(),
@@ -305,6 +319,21 @@ mod tests {
         assert!(view.parse("annotate_version", &args).is_err());
         view.allow_annotation = true;
         assert!(view.parse("annotate_version", &args).is_ok());
+        // Nota keeps any text (ProjectHistory.cs:171), and reading it back still hides a path.
+        let text = "Verse 1/2: ~louder";
+        let args = json!({"versionId":"saved","label":text,"note":text});
+        assert_eq!(
+            view.parse("annotate_version", &args),
+            Ok(ProjectHistoryAction::Annotate {
+                version_id: "saved".into(),
+                label: Some(text.into()),
+                note: Some(text.into()),
+                starred: None,
+            })
+        );
+        assert!(!safe_text(text));
+        let args = json!({"versionId":"saved","label":"take\u{1b}[2J"});
+        assert!(view.parse("annotate_version", &args).is_err());
         view.allow_requests = false;
         assert!(view.parse("annotate_version", &args).is_err());
     }

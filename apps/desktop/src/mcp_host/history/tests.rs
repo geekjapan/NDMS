@@ -143,7 +143,6 @@ fn assert_media(bundle: &Path, active: &str) {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn confirm(app: &mut Desktop, ctx: &Context, tool: &str, args: Value, button: &str) -> Value {
     http_tests::call(app, ctx, tool, args, |app| {
         if app.mcp.host.history.pending.is_some() {
@@ -152,7 +151,6 @@ fn confirm(app: &mut Desktop, ctx: &Context, tool: &str, args: Value, button: &s
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn f2198_reviewed_working_copy_save_switch_and_branch_preserve_media() {
     use crate::Action;
@@ -279,7 +277,6 @@ fn f2198_reviewed_working_copy_save_switch_and_branch_preserve_media() {
     assert_media(&root, SAMPLE_A);
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn f2198_working_copy_note_is_saved_with_the_version_and_appended_on_repeat() {
     let temp = tempfile::tempdir().unwrap();
@@ -312,6 +309,45 @@ fn f2198_working_copy_note_is_saved_with_the_version_and_appended_on_repeat() {
     }
 }
 
+/// Nota saves the project and answers null (HistoryTools.cs:51-59).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f2198_save_version_saves_the_project_alone_while_recording_is_off() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, _, _) = fixture(temp.path());
+    let ctx = Context::default();
+    let mut app = open(&ctx, &root);
+    app.update_save_location(false);
+    app.settings.current.record_version_history = false;
+    let edit = vec![Command::SetTempo { bpm: 151. }];
+    app.dispatch(crate::Action::Commands(edit), &ctx);
+    let manifest = |root: &Path| ProjectDocument::open(root).unwrap().manifest().clone();
+    let before = manifest(&root);
+    let index = ndms_history::read_history(&root).unwrap();
+    start(&mut app, &ctx, true, true);
+
+    // The owner still decides, and a copy elsewhere would record a version.
+    let args = json!({"note":"before the chorus"});
+    let declined = confirm(&mut app, &ctx, "save_version", args.clone(), "Decline");
+    http_tests::assert_declined(&declined);
+    let elsewhere = temp.path().join("elsewhere.nota");
+    let copy = Decision::Apply(Some(&elsewhere));
+    let refused = call(&mut app, &ctx, "save_version", args.clone(), copy);
+    error_contains(refused, "unavailable");
+    assert!(!elsewhere.exists());
+    assert_eq!(manifest(&root), before);
+    assert!(app.dirty());
+
+    let button = "Save in this project";
+    let saved = confirm(&mut app, &ctx, "save_version", args, button);
+    assert!(http_tests::result(&saved).is_null());
+    assert_eq!(manifest(&root)["transport"]["bpm"], 151.);
+    assert_eq!(ndms_history::read_history(&root).unwrap(), index);
+    assert_eq!(app.path(), Some(root.as_path()));
+    assert!(!app.dirty());
+    assert_media(&root, SAMPLE_B);
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn f2198_recording_disabled_and_changed_working_copy_keep_both_edits() {
@@ -330,7 +366,7 @@ fn f2198_recording_disabled_and_changed_working_copy_keep_both_edits() {
         Decision::None,
     ));
     assert_eq!(list["historyEnabled"], false);
-    assert!(!http_tests::publishes(&mut app, "save_version"));
+    assert!(http_tests::publishes(&mut app, "save_version"));
     assert!(http_tests::publishes(&mut app, "switch_version"));
     app.settings.current.record_version_history = true;
     app.dispatch(
@@ -370,7 +406,6 @@ fn f2198_recording_disabled_and_changed_working_copy_keep_both_edits() {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
     let temp = tempfile::tempdir().unwrap();
@@ -688,4 +723,13 @@ fn controller_and_midi_versions_share_one_public_midi_label() {
         });
         assert_eq!(summary.other, [ndms_mcp::VersionSidecar::MidiMap]);
     }
+}
+
+#[test]
+fn reviewed_saves_in_place_work_the_same_in_two_steps() {
+    ndms_history::save_in_steps(|| {
+        f2198_reviewed_working_copy_save_switch_and_branch_preserve_media();
+        f2198_working_copy_note_is_saved_with_the_version_and_appended_on_repeat();
+        f2198_recording_disabled_and_changed_working_copy_keep_both_edits();
+    });
 }

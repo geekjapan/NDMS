@@ -264,6 +264,28 @@ impl TempoMap {
         self.has_tempo_lane
     }
 
+    /// The points of the lane. They compile to an equal map.
+    pub fn points(&self) -> Vec<TempoPoint> {
+        let mut points = Vec::with_capacity(2 * self.segments.len());
+        for segment in &self.segments {
+            let beat = segment.beat;
+            if segment.incoming_bpm != segment.bpm {
+                let bpm = segment.incoming_bpm;
+                let curve = 0.0;
+                points.push(TempoPoint { beat, bpm, curve });
+            }
+            points.push(TempoPoint {
+                beat,
+                bpm: segment.bpm,
+                curve: match segment.change {
+                    Change::Flat | Change::Linear { .. } => 0.0,
+                    Change::Exponential { exponent, .. } => exponent / -8.0,
+                },
+            });
+        }
+        points
+    }
+
     /// Distinct tempo segment starts in beat order, including beat zero.
     pub fn change_beats(&self) -> impl Iterator<Item = f64> + '_ {
         self.segments.iter().map(|segment| segment.beat)

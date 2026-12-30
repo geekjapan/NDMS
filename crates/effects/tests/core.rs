@@ -97,7 +97,7 @@ fn authored_mappable_controls_match_prepared_builtin_modes() {
                 assert_eq!(
                     builtin_parameter_mappable(&device, index),
                     parameter.flags & ParameterInfo::CONFIG == 0
-                        && effect.supports_parameter(index as u32),
+                        && effect.automates_parameter(index as u32),
                     "built-in {kind}, parameter {index} ({})",
                     parameter.name
                 );
@@ -277,9 +277,8 @@ fn eq_phase_and_quality_match_pinned_impulses_across_partitions() {
         assert_eq!(effect.latency_frames(), latency);
         assert_close(baseline[verify_frame], expected, 3e-6);
         assert!(!effect.supports_parameter(64));
-        if mode == 2.0 {
-            assert!(!effect.supports_parameter(13));
-        }
+        // Eq.h:113 keeps only Phase Mode and Linear Quality out of live control.
+        assert!(effect.supports_parameter(13));
         for size in [17, 512] {
             effect.reset();
             let mut partitioned = input.clone();

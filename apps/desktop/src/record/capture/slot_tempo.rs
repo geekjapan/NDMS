@@ -34,12 +34,10 @@ impl SlotClock {
 impl Capture {
     /// Whether this slot take can continue through a project tempo edit.
     pub(in crate::record) fn slot_takes_tempo(&self, project: &ProjectSession) -> bool {
-        // The inputs drop what follows a fixed end, so an edit that close waits for the landing.
-        let margin = u64::from(self.rate) / 10;
         !self.stopping()
             && self.report.problem.is_none()
             && !self.before_start()
-            && (self.span.punch_out).is_none_or(|end| self.now.saturating_add(margin) < end)
+            && self.can_move_end()
             && project.document().manifest()["transport"]["loopOn"] != true
     }
 
@@ -64,7 +62,7 @@ impl Capture {
         // `tick` ends the take where its length ends at the new tempo.
         self.recorder.open_end();
         slot.end = self.span.punch_out.take().or(slot.end);
-        self.follow_tempo(project, before.clone(), None);
+        self.follow_tempo(project, before.clone(), None, None);
     }
 
     /// The callback started to play the graph `next` at a transport frame of its old graph.
@@ -85,7 +83,7 @@ impl Capture {
             // The take had its length before the new tempo played.
             self.stop_at(end);
         }
-        self.reach_tempo(next, frame, clock.beat(), clock.bpm());
+        self.reach_tempo(next, frame, clock.beat(), clock.bpm(), None);
         if self.stopping() {
             return;
         }
@@ -101,7 +99,7 @@ impl Capture {
         let Some(slot) = &mut self.tempo.slot else {
             return;
         };
-        if self.recorder.project_tempo(change).is_err() {
+        if self.recorder.project_tempo(change.clone()).is_err() {
             self.report
                 .problem
                 .get_or_insert_with(|| "The new tempo could not be recorded.".into());
@@ -116,7 +114,9 @@ impl Capture {
     /// The exclusive end of a fixed length, wherever the take is in a tempo edit.
     pub(super) fn fixed_end(&self) -> Option<u64> {
         let slot = self.tempo.slot.as_ref();
-        self.span.punch_out.or(slot.and_then(|slot| slot.end))
+        (self.span.punch_out)
+            .or(slot.and_then(|slot| slot.end))
+            .or(self.punch_out())
     }
 
     /// End the take if the callback's events were lost before it reached an edit.

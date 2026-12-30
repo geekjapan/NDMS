@@ -13,11 +13,12 @@ mod session;
 
 pub use bus_capture::{BusCapture, BusCaptureFault, BusCaptureStartError};
 pub use click::ClickPreview;
-pub use count_in::{CountInError, CountInMixer};
+pub use count_in::{CountInClock, CountInError, CountInMixer, CountInTempo};
 pub use live_midi::{LiveMidiStats, LiveMidiSubmitError};
 
 use std::any::Any;
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
@@ -153,6 +154,8 @@ pub struct Snapshot {
     pub pending_scene_frame: Option<u64>,
     pub session_audio_available: bool,
     pub session_slots_active: bool,
+    /// The song itself plays, not only launched clips.
+    pub arrangement_active: bool,
     pub session_available: bool,
     pub scene_readiness: Result<(), SceneError>,
     pub session_beat: f64,
@@ -403,6 +406,7 @@ impl Graph {
             },
             session_audio_available: session_valid && renderer.session_audio_available(),
             session_slots_active: session_valid && renderer.has_active_or_pending_slots(),
+            arrangement_active: session_valid && renderer.arrangement_active(),
             session_available: session_valid && renderer.session_available(),
             scene_readiness: if session_valid {
                 renderer.scene_readiness()
@@ -488,6 +492,7 @@ impl Snapshot {
             | (u64::from(self.scene_readiness.is_ok()) << 9)
             | (u64::from(self.scene_readiness == Err(SceneError::IncompatibleClock)) << 10)
             | (u64::from(self.session_slots_active) << 11)
+            | (u64::from(self.arrangement_active) << 12)
             | packed_meter;
         [
             self.stamp.generation,
@@ -557,6 +562,7 @@ impl Snapshot {
         self.hosted_callback_exceeds_pipeline = flags & 128 != 0;
         self.session_available = flags & 256 != 0;
         self.session_slots_active = flags & 2048 != 0;
+        self.arrangement_active = flags & 4096 != 0;
         self.scene_readiness = if flags & 512 != 0 {
             Ok(())
         } else if flags & 1024 != 0 {
@@ -806,7 +812,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             count_in: count_in_control,
             click: click_control,
             device_action_request: None,
-            recording_boundary: None,
+            recording_boundaries: VecDeque::with_capacity(MAX_RECORDING_SLOTS),
             live: live_control,
             midi_preview: preview_control,
             mix,
@@ -864,7 +870,8 @@ pub struct Control {
     count_in: count_in::Control,
     click: click::Control,
     device_action_request: Option<SessionRequestId>,
-    recording_boundary: Option<(SessionRequestId, Option<SessionOutcome>)>,
+    /// The latest recording launches. Lanes that join a take can wait at the same time.
+    recording_boundaries: VecDeque<(SessionRequestId, Option<SessionOutcome>)>,
     live: live_midi::LiveControl,
     midi_preview: midi_preview::Control,
     mix: mix::Writer,
@@ -990,7 +997,8 @@ impl Control {
         self.mix.replace(&[]);
     }
 
-    /// Replace the built-in insert touches on this exact playing graph.
+    /// Replace the held device controls on this exact graph. A stopped transport still
+    /// sounds live notes and monitored inputs, so it takes them too.
     /// Unknown controls and out-of-range values are ignored.
     pub fn preview_effect_parameters(
         &mut self,
@@ -998,10 +1006,7 @@ impl Control {
         values: &[ndms_engine::EffectTouch],
     ) -> bool {
         self.finish_hosted_attach();
-        if stamp != self.intent.stamp
-            || !self.intent.playing
-            || !self.shared.accepting_graphs.load(Acquire)
-        {
+        if stamp != self.intent.stamp || !self.shared.accepting_graphs.load(Acquire) {
             return false;
         }
         self.effect_preview.replace(values);
@@ -1037,6 +1042,11 @@ impl Control {
 
     pub fn cancel_midi_preview(&mut self) {
         self.midi_preview.cancel();
+    }
+
+    /// False once a transport or Session request dropped the last preview.
+    pub fn midi_preview_wanted(&self) -> bool {
+        self.midi_preview.wanted()
     }
 
     pub fn midi_preview_rejected(&self) -> bool {
@@ -1154,15 +1164,16 @@ impl Control {
     }
 
     /// Install a tempo-only edit under the running take. Its bus and Session pass continue on the
-    /// next graph from the same rendered sample. The count-in must have finished. Everything else
-    /// goes on along `map`, which starts from the graph published before it.
+    /// next graph from the same rendered sample. A count-in that the callback has started keeps
+    /// the beats that are left and changes its speed. Everything else goes on along `map`, which
+    /// starts from the graph published before it.
     pub fn publish_take_tempo(
         &mut self,
         stamp: GraphStamp,
         renderer: Renderer,
         map: Option<GraphMap>,
     ) -> Result<(), PublishError> {
-        if self.count_in_pending() {
+        if self.count_in_pending() && !self.count_in.admit_tempo() {
             return Err(PublishError::Recording);
         }
         self.publish_mapped(stamp, renderer, GraphPosition::TakeTempo, map)
@@ -1288,8 +1299,9 @@ impl Control {
         self.bus.has_active_capture()
             || self.session.has_active_pass()
             || self
-                .recording_boundary
-                .is_some_and(|(_, outcome)| outcome.is_none())
+                .recording_boundaries
+                .iter()
+                .any(|(_, outcome)| outcome.is_none())
     }
 
     fn check_current_graph(&self, stamp: GraphStamp) -> Result<(), PublishError> {
@@ -1556,7 +1568,7 @@ impl Control {
             self.play();
             return Ok(());
         }
-        self.schedule_count_in(frames, mixer, None)
+        self.schedule_count_in(frames.into(), mixer, None)
     }
 
     /// Seek and count in on the matching Arrangement graph before the first recording sample.
@@ -1564,10 +1576,10 @@ impl Control {
         &mut self,
         stamp: GraphStamp,
         frame: u64,
-        frames: u64,
+        clock: impl Into<CountInClock>,
         mixer: Box<CountInMixer>,
     ) -> Result<(), CountInError> {
-        self.arm_arrangement_take(stamp, frame, frames, mixer, false)
+        self.arm_arrangement_take(stamp, frame, clock, mixer, false)
             .map(|_| ())
     }
 
@@ -1576,7 +1588,7 @@ impl Control {
         &mut self,
         stamp: GraphStamp,
         frame: u64,
-        frames: u64,
+        clock: impl Into<CountInClock>,
         mixer: Box<CountInMixer>,
         follow_session: bool,
     ) -> Result<Option<SessionPass>, CountInError> {
@@ -1588,12 +1600,15 @@ impl Control {
             .transpose()
             .map_err(|_| CountInError::IdExhausted)?;
         self.schedule_count_in(
-            frames,
+            clock.into(),
             mixer,
             Some(count_in::Boundary {
                 stamp: self.intent.render_stamp(),
                 frame,
-                start: count_in::Start::Arrangement(session.map(|id| (stamp, id))),
+                start: count_in::Start::Arrangement {
+                    pass: session.map(|id| ((stamp, id), frame)),
+                    loops: false,
+                },
             }),
         )?;
         Ok(session.map(|id| self.session.pass(id)))
@@ -1607,14 +1622,14 @@ impl Control {
         stamp: GraphStamp,
         frame: u64,
         slot: (usize, usize),
-        frames: u64,
+        clock: impl Into<CountInClock>,
         mixer: Box<CountInMixer>,
     ) -> Result<(), CountInError> {
         if stamp != self.intent.stamp {
             return Err(CountInError::Stale);
         }
         self.schedule_count_in(
-            frames,
+            clock.into(),
             mixer,
             Some(count_in::Boundary {
                 stamp: self.intent.render_stamp(),
@@ -1626,7 +1641,7 @@ impl Control {
 
     fn schedule_count_in(
         &mut self,
-        frames: u64,
+        clock: CountInClock,
         mixer: Box<CountInMixer>,
         boundary: Option<count_in::Boundary>,
     ) -> Result<(), CountInError> {
@@ -1634,9 +1649,10 @@ impl Control {
             return Err(CountInError::Closed);
         }
         let version = self.intent.count_in_version.wrapping_add(1);
-        self.count_in.request(version, mixer, boundary)?;
+        let frames = clock.frames();
+        self.count_in.request(version, clock, mixer, boundary)?;
         if let Some(boundary) =
-            boundary.filter(|b| matches!(b.start, count_in::Start::Arrangement(_)))
+            boundary.filter(|b| matches!(b.start, count_in::Start::Arrangement { .. }))
         {
             self.intent.position = SeekPosition::Frame(boundary.frame);
             self.intent.seek_version = self.intent.seek_version.wrapping_add(1);
@@ -1743,32 +1759,37 @@ impl Control {
         self.submit_session(stamp, SessionCommand::QueueSlotImmediate { track, scene })
     }
 
-    /// Queue the empty recording slot at the reserved frame, or at the next callback
-    /// when launching is unquantized. The callback rejects a missed reservation.
+    /// Queue the empty recording slot at the next launch quantum, or at the next callback.
+    /// The callback picks the frame and reports it in the outcome. The frame counts on
+    /// through song loops, like `position + looped_frames`.
     pub fn queue_recording_boundary(
         &mut self,
         stamp: GraphStamp,
         track: usize,
         scene: usize,
-        frame: Option<u64>,
+        quantized: bool,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.queue_recording_boundaries(stamp, &[(track, scene)], frame)
+        self.queue_recording_boundaries(stamp, &[(track, scene)], quantized)
     }
 
     pub fn queue_recording_boundaries(
         &mut self,
         stamp: GraphStamp,
         slots: &[(usize, usize)],
-        frame: Option<u64>,
+        quantized: bool,
     ) -> Result<SessionRequestId, SessionSubmitError> {
         let id = self.submit_session(
             stamp,
             SessionCommand::QueueRecordingBoundary {
                 slots: session::RecordingSlots::new(slots)?,
-                frame,
+                quantized,
             },
         )?;
-        self.recording_boundary = Some((id, None));
+        if self.recording_boundaries.len() == MAX_RECORDING_SLOTS {
+            // The request queue is shorter, so the oldest entry has its outcome.
+            self.recording_boundaries.pop_front();
+        }
+        self.recording_boundaries.push_back((id, None));
         Ok(id)
     }
 
@@ -1787,8 +1808,11 @@ impl Control {
     }
 
     pub fn recording_boundary_outcome(&self, id: SessionRequestId) -> Option<SessionOutcome> {
-        let (request, outcome) = self.recording_boundary?;
-        (id == request).then_some(outcome).flatten()
+        let (_, outcome) = self
+            .recording_boundaries
+            .iter()
+            .find(|(request, _)| *request == id)?;
+        *outcome
     }
 
     pub fn cancel_scene(
@@ -2019,6 +2043,19 @@ impl Control {
         self.submit_session(stamp, SessionCommand::ReadSlot(track))
     }
 
+    /// Read a slot for display. When the callback is late, frames of the interface would fill the
+    /// queue, so half of it stays free for the musician's requests.
+    pub fn observe_slot(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        if self.session.half_full() {
+            return Err(SessionSubmitError::Full);
+        }
+        self.read_slot(stamp, track)
+    }
+
     /// Run one built-in action at the next graph boundary. Poll its Session receipt for the result.
     pub fn submit_device_action(
         &mut self,
@@ -2076,8 +2113,10 @@ impl Control {
         if self.device_action_request == Some(receipt.id) {
             self.device_action_request = None;
         }
-        if let Some((id, outcome)) = &mut self.recording_boundary
-            && *id == receipt.id
+        if let Some((_, outcome)) = self
+            .recording_boundaries
+            .iter_mut()
+            .find(|(id, _)| *id == receipt.id)
         {
             *outcome = Some(receipt.outcome);
         }
@@ -2125,6 +2164,7 @@ impl Control {
             snapshot.session_audio_available = false;
             snapshot.session_available = false;
             snapshot.session_slots_active = false;
+            snapshot.arrangement_active = false;
             snapshot.scene_readiness = Err(SceneError::Unavailable);
             snapshot.session_beat = 0.0;
             snapshot.session_bpm = 0.0;
@@ -2593,6 +2633,8 @@ impl AudioEndpoint {
                             .filter(|intent| intent.renders(current.stamp))
                             .map_or(current.stamp, |intent| intent.stamp);
                         graph.continued_from = current.continued_from;
+                        // Another attach is refused between this event and the stored outcome.
+                        graph.renderer.continue_loops_from(&mut current.renderer);
                         self.session.event(
                             graph.stamp,
                             SessionEventKind::GraphReplaced {
@@ -2726,6 +2768,14 @@ impl AudioEndpoint {
                 None
             };
             if carries_take && matches!(continued_sound, Some(Ok(()))) {
+                if takes_tempo {
+                    // Whoever reads the event finds the count-in's change in its clock.
+                    self.count_in.carry_tempo(
+                        graph.renderer.session_bpm() / current.renderer.session_bpm(),
+                        (graph.render_stamp, graph.renderer.position()),
+                        current.renderer.loop_armed(),
+                    );
+                }
                 self.session.carry_take(
                     current.stamp,
                     &current.renderer,
@@ -2752,6 +2802,9 @@ impl AudioEndpoint {
             graph
                 .renderer
                 .continue_click_sounds_from(&mut current.renderer);
+            if same_generation {
+                graph.renderer.continue_loops_from(&mut current.renderer);
+            }
             self.custom_fades_pending = true;
             slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
             match continued_sound {
@@ -2781,11 +2834,8 @@ impl AudioEndpoint {
         let render_stamp = graph.render_stamp;
         let arrangement_running = self.playing && self.stop_version == intent.stop_version;
         if intent.stamp.generation == active.generation {
-            self.count_in.sync(
-                intent.count_in_version,
-                intent.count_in_frames,
-                intent.count_in_enabled,
-            );
+            self.count_in
+                .sync(intent.count_in_version, intent.count_in_enabled);
             let playing = intent.playing && !self.count_in.is_active() && !self.count_in.rejected;
             if self.seek_version != intent.seek_version {
                 let stops = self.playing || intent.seek_version == intent.stop_version;
@@ -2839,7 +2889,7 @@ impl AudioEndpoint {
         let arrangement_running = arrangement_running
             || matches!(
                 self.count_in.boundary().map(|b| b.start),
-                Some(count_in::Start::Arrangement(_))
+                Some(count_in::Start::Arrangement { .. })
             );
         for _ in 0..requests {
             let Some(request) = self.session.next(|request| {
@@ -2851,7 +2901,8 @@ impl AudioEndpoint {
             };
             let outcome = if active != intent.stamp || !intent.renders(request.stamp) {
                 SessionOutcome::Stale
-            } else if request.seek_version != intent.seek_version
+            } else if (request.seek_version != intent.seek_version
+                && !request.command.outlives_transport())
                 || self.session.superseded(request)
             {
                 SessionOutcome::Superseded
@@ -2980,12 +3031,16 @@ impl AudioEndpoint {
                 && let Some(boundary) = boundary
             {
                 match boundary.start {
-                    count_in::Start::Arrangement(Some((stamp, id))) => {
+                    count_in::Start::Arrangement { pass, loops } => {
                         self.run_renderer(|renderer, session, _, _| {
-                            session.capture_slots(renderer, stamp, Some(id));
+                            if loops {
+                                renderer.enter_loop();
+                            }
+                            if let Some((pass, armed)) = pass {
+                                session.open_take(renderer, pass, armed);
+                            }
                         });
                     }
-                    count_in::Start::Arrangement(None) => {}
                     count_in::Start::Slot(track, scene) => {
                         let mut launched = false;
                         self.run_renderer(|renderer, _, _, _| {

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::{END, EPSILON, Region, Remap, array, lanes, number};
 use crate::audio_clock::whole_frames;
+use crate::audio_region::keep_marked_region;
 use crate::clip_edit::{AudioGeometry, audio_geometry, played_frames};
 use crate::edit::{Candidate, object, set_number, validate_position, validate_span};
 use crate::identity::ClipIdentity;
@@ -88,14 +89,6 @@ pub(super) fn apply(
         return Ok(());
     };
     for (track, identity) in tracks.iter_mut().zip(&mut edit.ids.0) {
-        if track["frozenState"]
-            .as_str()
-            .is_some_and(|state| !state.is_empty())
-        {
-            return Err(SessionError::InvalidEdit(
-                "section content cannot remap frozen track audio",
-            ));
-        }
         let mut copied = Vec::new();
         for kind in [ClipKind::Midi, ClipKind::Audio] {
             let field = kind.field();
@@ -836,19 +829,7 @@ fn slice_audio(
         return Err(SessionError::MalformedField("joinedEdges"));
     }
     if !clip["loop"].is_null() {
-        let offset = number(&clip["loop"], "offset", Some(0.))?;
-        set_number(&mut clip["loop"], "offset", offset + begin, 0.)?;
-        set_number(&mut clip["loop"], "duration", to - from, 0.)?;
-        if clip["loopTiming"].is_null() {
-            clip["loopTiming"] = json!({"duration":span.end-span.start,"fades":(!edges & 3)});
-        }
-        let original = number(&clip["loopTiming"], "offset", Some(0.))?;
-        set_number(&mut clip["loopTiming"], "offset", original + begin, 0.)?;
-        // Kept timing says when the clip starts, so a half that starts later cannot keep it
-        // (retainedGeometryChanged, Track.h:142).
-        if cut_head && let Some(fields) = clip.as_object_mut() {
-            fields.remove("retainedTiming");
-        }
+        crate::clip_edit::slice_audio_loop(clip, begin, to - from)?;
         return Ok(true);
     }
     let mut source_start = tempo.seconds_at(span.start);
@@ -916,6 +897,8 @@ fn slice_audio(
             };
         set_number(clip, "sourceOffsetFrames", offset, 0.)?;
         clip["lengthFrames"] = json!(tail - head);
+        let whole = (source.offset, source.frames);
+        keep_marked_region(clip, whole, (offset, tail - head));
     }
     if mode == AudioSlice::Section {
         object(clip, "audio clip")?.remove("clipSourceId");

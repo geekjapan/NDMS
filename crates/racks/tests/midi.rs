@@ -404,3 +404,35 @@ fn equal_frame_live_edges_keep_their_input_order_through_a_rack() {
     assert_eq!(render(&mut rack, 256, &[press]), [press]);
     assert_eq!(render(&mut rack, 512, &[release, press]), [release, press]);
 }
+
+#[test]
+fn a_strum_edge_on_the_key_up_frame_starts_before_it_stops_in_a_rack() {
+    let chord = ndms_midi_effects::MidiEffectKind::Chord;
+    let mut params = (0..chord.param_count())
+        .map(|index| chord.param(index).unwrap().default)
+        .collect::<Vec<_>>();
+    params[6] = 1.0;
+    let mut state = RackState::empty(RackKind::Midi);
+    state.chains.push(Chain {
+        midi: vec![Child {
+            kind: 1,
+            params,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let mut rack = prepare(&state);
+    let events = render(&mut rack, 0, &[on(0, 7, 60, 100), off(96, 7, 60)]);
+    assert_eq!(
+        events,
+        [
+            on(0, 7, 60, 100),
+            on(48, 7, 64, 100),
+            off(96, 7, 60),
+            off(96, 7, 64),
+            on(96, 7, 67, 100),
+            off(96, 7, 67),
+        ]
+    );
+    assert!(render(&mut rack, 256, &[]).is_empty());
+}

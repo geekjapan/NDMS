@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::settings::loc;
 use ndms_effects::{TruePeakCoeffs, TruePeakMeter};
 use ndms_engine::{HardwareMonitorRoute, MixerLevel};
 use ndms_io::{Input, InputPort};
 
 // The saved track choice never grants access to a device.
 #[derive(PartialEq)]
-struct Scope {
+pub(super) struct Scope {
     project: u64,
-    device: String,
+    pub(super) device: String,
     channels: Vec<bool>,
     destination: (u64, u32),
 }
@@ -79,6 +80,10 @@ impl Monitoring {
         self.source.as_ref().map(|source| source.port.clone())
     }
 
+    pub(super) fn enabled(&self) -> bool {
+        self.grant.is_some()
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.grant
             .as_ref()
@@ -114,26 +119,30 @@ impl Monitoring {
 }
 
 impl RecordingState {
-    fn monitor_scope(
+    pub(super) fn monitor_scope(
         &self,
         project: u64,
         playback: &Playback,
         preferences: &Preferences,
     ) -> Option<Scope> {
-        let selected = self.settings.audio_device.as_ref()?;
+        let selected = self.audio_device()?;
         let layout = self.input_layout(playback.asio_input(), preferences)?;
+        let destination = self.monitor_destination(playback)?;
+        let channels: Vec<_> = (0..layout.channels).map(|i| layout.allows(i, 1)).collect();
+        channels.contains(&true).then(|| Scope {
+            project,
+            device: selected.to_owned(),
+            channels,
+            destination,
+        })
+    }
+
+    fn monitor_destination(&self, playback: &Playback) -> Option<(u64, u32)> {
         #[cfg(test)]
         let synthetic = self.settings.test_device.is_some();
         #[cfg(not(test))]
         let synthetic = false;
-        let destination = playback.monitor_destination(synthetic)?;
-        let channels: Vec<_> = (0..layout.channels).map(|i| layout.allows(i, 1)).collect();
-        channels.contains(&true).then(|| Scope {
-            project,
-            device: selected.clone(),
-            channels,
-            destination,
-        })
+        playback.monitor_destination(synthetic)
     }
 
     pub(crate) fn monitor_approval(
@@ -180,26 +189,31 @@ impl RecordingState {
         actions: &mut Vec<Action>,
     ) {
         let mut enabled = self.monitor.grant.is_some();
-        if !enabled && (self.busy() || self.settings.audio_device.is_none()) {
+        if !enabled && (self.busy() || !self.may_have_input()) {
             return;
         }
         let available = workspace.is_some_and(|w| {
-            self.monitor_scope(w.session.stamp().generation, playback, preferences)
-                .is_some()
+            self.default_input_unknown() && self.monitor_destination(playback).is_some()
+                || self
+                    .monitor_scope(w.session.stamp().generation, playback, preferences)
+                    .is_some()
         });
         if ui
             .add_enabled(
                 enabled || available,
                 egui::Checkbox::new(&mut enabled, "Allow live input monitoring"),
             )
-            .on_disabled_hover_text("Connect an output and select an enabled audio input.")
+            .on_disabled_hover_text(loc("Connect an output and select an enabled audio input."))
             .changed()
         {
             actions.push(Action::Recording(RecordingAction::SetMonitoring(enabled)));
         }
-        ui.small("Use headphones to avoid feedback. Even when stopped, monitored tracks play enabled inputs and armed tracks show input levels.");
+        ui.small(loc("Use headphones to avoid feedback. Even when stopped, monitored tracks play enabled inputs and armed tracks show input levels."));
+        ui.small(loc(
+            "Inputs play at full level. Turn your output down before you start.",
+        ));
         if self.monitor.pending() {
-            ui.label("Waiting for input permission. Uncheck to cancel.");
+            ui.label(loc("Waiting for input permission. Uncheck to cancel."));
         } else if let Some(tap) = &self.monitor.tap {
             let dropped = tap.input.status().monitor_dropped_frames;
             ui.label(secondary(format!(
@@ -211,9 +225,9 @@ impl RecordingState {
                 ui.label(format!("Monitor missed {dropped} frames."));
             }
         } else if enabled {
-            ui.label(secondary(
+            ui.label(secondary(loc(
                 "Turn on monitoring for an available audio input on a track.",
-            ));
+            )));
         }
         ui.separator();
     }

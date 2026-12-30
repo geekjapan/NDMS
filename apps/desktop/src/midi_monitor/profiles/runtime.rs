@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Mixer and pickup behavior adapted from Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -16,13 +17,21 @@ use super::{
 use crate::midi_monitor::mapping::{Control, Edits, Parameter, Port, Signal, current, tracks};
 use crate::midi_monitor::surface::Protocol;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::midi_monitor) enum Target {
     Track(TrackId, Parameter),
     Send(TrackId, u8),
+    /// The volume of a rack, or the gain of one of its chains.
+    RackGain(DeviceId, Option<usize>),
     Master,
-    Device { id: DeviceId, index: usize },
-    Macro { rack: DeviceId, index: usize },
+    Device {
+        id: DeviceId,
+        index: usize,
+    },
+    Macro {
+        rack: DeviceId,
+        index: usize,
+    },
     Hosted(hosted::Address),
 }
 
@@ -379,9 +388,9 @@ impl Runtime {
                 }
             })
             .response
-            .on_hover_text(
+            .on_hover_text(loc(
                 "Map knobs to device parameters, volume, pan or a send with a return track.",
-            );
+            ));
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
@@ -476,7 +485,7 @@ impl Runtime {
         &'a self,
         session: &'a ProjectSession,
         claimed: impl Fn(Control) -> bool + 'a,
-    ) -> impl Iterator<Item = (Address, Option<Target>, Option<usize>)> + 'a {
+    ) -> impl Iterator<Item = (Address, Option<Target>, Role)> + 'a {
         let bank = self.bank_origin(session);
         self.active
             .iter()
@@ -489,10 +498,7 @@ impl Runtime {
                 (
                     address,
                     self.role_target(session, bank, declaration.role),
-                    match declaration.role {
-                        Role::Knob(index) => Some(index),
-                        _ => None,
-                    },
+                    declaration.role,
                 )
             })
     }
@@ -584,7 +590,10 @@ impl Runtime {
                 position.1 = self.knob_position(input, target, position.1 / 2.0)? * 2.0;
                 return Some(target);
             }
-            Target::Device { .. } | Target::Macro { .. } | Target::Hosted(_) => return None,
+            Target::RackGain(..)
+            | Target::Device { .. }
+            | Target::Macro { .. }
+            | Target::Hosted(_) => return None,
             Target::Master => {
                 let held = edits
                     .latched_value(AutomationTarget::MasterVolume)

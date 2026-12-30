@@ -6,7 +6,6 @@ use std::io::Read;
 use std::process::Stdio;
 
 /// The complete copies that saves left in this folder.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn copies(folder: &Path) -> Vec<PathBuf> {
     fs::read_dir(folder)
         .unwrap()
@@ -19,7 +18,6 @@ fn copies(folder: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn saving_reports_missing_plugin_ids_and_preserves_the_effect()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -73,7 +71,6 @@ fn saving_reports_missing_plugin_ids_and_preserves_the_effect()
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn save_updates_only_the_chosen_copy_and_refuses_an_external_edit()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -117,7 +114,6 @@ fn save_updates_only_the_chosen_copy_and_refuses_an_external_edit()
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn set_volume(app: &mut Desktop, ctx: &Context, value: f64) {
     let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
     app.dispatch(
@@ -126,12 +122,10 @@ fn set_volume(app: &mut Desktop, ctx: &Context, value: f64) {
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn volume(path: &Path) -> serde_json::Value {
     ProjectDocument::open(path).unwrap().manifest()["tracks"][0]["volume"].clone()
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn f0089_an_opened_project_saves_in_its_place_and_keeps_owner_files() -> std::io::Result<()> {
     let root = tempfile::tempdir()?;
@@ -169,7 +163,6 @@ fn f0089_an_opened_project_saves_in_its_place_and_keeps_owner_files() -> std::io
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn f0089_an_edit_outside_after_opening_stops_the_save() -> std::io::Result<()> {
     let root = tempfile::tempdir()?;
@@ -186,7 +179,6 @@ fn f0089_an_edit_outside_after_opening_stops_the_save() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn replace_dialog(app: &mut Desktop, ctx: &Context, press: Option<&str>) -> egui::FullOutput {
     let draw = |app: &mut Desktop, events| {
         ctx.run(
@@ -227,7 +219,6 @@ fn replace_dialog(app: &mut Desktop, ctx: &Context, press: Option<&str>) -> egui
     draw(app, vec![press])
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn f0089_save_as_replaces_another_project_only_after_the_answer() -> std::io::Result<()> {
     let root = tempfile::tempdir()?;
@@ -275,7 +266,6 @@ fn f0089_save_as_replaces_another_project_only_after_the_answer() -> std::io::Re
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn f0089_save_as_does_not_replace_a_project_that_changed_during_the_question() -> std::io::Result<()>
 {
@@ -302,6 +292,246 @@ fn f0089_save_as_does_not_replace_a_project_that_changed_during_the_question() -
 
 const TOOL_ID: &str = "0d683091-381c-444d-8f0c-b08a90bacf3a";
 
+#[test]
+fn saves_and_replacements_work_the_same_in_two_steps() {
+    ndms_history::save_in_steps(|| {
+        save_updates_only_the_chosen_copy_and_refuses_an_external_edit().unwrap();
+        f0089_an_opened_project_saves_in_its_place_and_keeps_owner_files().unwrap();
+        f0089_an_edit_outside_after_opening_stops_the_save().unwrap();
+        f0089_save_as_replaces_another_project_only_after_the_answer().unwrap();
+        f0089_save_as_does_not_replace_a_project_that_changed_during_the_question().unwrap();
+        clean_save_as_recovers_from_the_new_location_and_quit_retires_its_snapshot().unwrap();
+    });
+}
+
+/// A save that a killed process left at one of its steps.
+struct Stopped {
+    root: tempfile::TempDir,
+    project: PathBuf,
+}
+
+const STOPPED_SAVE: &str = "NDMS_TEST_STOPPED_SAVE";
+const STOPPED_AT: &str = "NDMS_TEST_STOPPED_SAVE_STEP";
+
+/// Runs in the process that ends in the middle of its save.
+#[test]
+fn one_stopped_save() {
+    let (Some(root), Ok(step)) = (std::env::var_os(STOPPED_SAVE), std::env::var(STOPPED_AT)) else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let (action, step) = step.split_once(' ').unwrap();
+    let step = ["journaled", "moved", "replaced"]
+        .into_iter()
+        .find(|known| *known == step)
+        .unwrap();
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(
+        &ctx,
+        vec![],
+        Some(root.join("Current.nota")),
+        Some(root.join("state")),
+        Default::default(),
+    );
+    set_volume(&mut app, &ctx, 0.25);
+    ndms_history::stop_in_steps(
+        step,
+        || std::process::exit(9),
+        || {
+            if action == "save" {
+                app.save_current(&ctx)
+            } else {
+                app.save_as_destination(&ctx, Some(root.join("Other.nota")), false, None);
+                replace_dialog(&mut app, &ctx, Some("Replace"));
+                true
+            }
+        },
+    );
+    unreachable!("the save did not stop");
+}
+
+impl Stopped {
+    fn at(step: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let mut project = project_at(root.path()).unwrap();
+        if step.starts_with("replace") {
+            let other = root.path().join("Other.nota");
+            fs::create_dir(&other).unwrap();
+            fs::copy(project.join("project.json"), other.join("project.json")).unwrap();
+            fs::write(other.join("Lyrics.txt"), b"bridge").unwrap();
+            project = other;
+        }
+        let done = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::recovery::one_stopped_save"])
+            .env(STOPPED_SAVE, root.path())
+            .env(STOPPED_AT, step)
+            .output()
+            .unwrap();
+        assert_eq!(done.status.code(), Some(9), "{done:?}");
+        Self { root, project }
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.path().join("state")
+    }
+
+    /// Hidden entries that a finished save does not leave, apart from the complete copy.
+    fn leftovers(&self) -> Vec<String> {
+        [self.root.path().to_owned(), self.state().join("recovery")]
+            .iter()
+            .flat_map(|folder| fs::read_dir(folder).unwrap())
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".ndms-save-") || name.starts_with("saving-"))
+            .collect()
+    }
+
+    fn other(&self, name: &str) -> PathBuf {
+        let folders: Vec<_> = copies(self.root.path())
+            .iter()
+            .map(|copy| copy.parent().unwrap().join(name))
+            .filter(|copy| copy.exists())
+            .collect();
+        assert_eq!(folders.len(), 1, "{folders:?}");
+        folders[0].canonicalize().unwrap()
+    }
+}
+
+/// Everything that the app paints, wrapped lines joined.
+fn dialog_text(app: &mut Desktop, ctx: &Context) -> String {
+    desktop_frame(ctx, app, Default::default());
+    let output = desktop_frame(ctx, app, Default::default());
+    let nodes = &output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes;
+    nodes
+        .iter()
+        .filter_map(|(_, node)| node.value().or(node.label()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_save_that_stopped_ends_at_the_next_start_and_shows_both_places() {
+    let finished = "The save is now finished. The project as it was before that save is here:";
+    let undone = "The project is as it was before that save. What was being saved is here:";
+    for (step, volume_now, message, copy) in [
+        ("save journaled", 0.5, undone, "next.nota"),
+        ("save moved", 0.25, finished, "project.nota"),
+        ("save replaced", 0.25, finished, "project.nota"),
+        ("replace journaled", 0.5, undone, "next.nota"),
+        ("replace moved", 0.25, finished, "project.nota"),
+        ("replace replaced", 0.25, finished, "project.nota"),
+    ] {
+        let stopped = Stopped::at(step);
+        // Nothing names the project but the note of the save itself.
+        assert_eq!(stopped.leftovers().len(), 2, "{step}");
+        assert_eq!(stopped.project.exists(), !step.ends_with("moved"), "{step}");
+        let ctx = desktop_context();
+        let mut app = Desktop::initialize(
+            &ctx,
+            vec![],
+            None,
+            Some(stopped.state()),
+            Default::default(),
+        );
+        app.modal = None;
+        app.recovery_offer = None;
+        assert_eq!(volume(&stopped.project), volume_now, "{step}");
+        assert_eq!(stopped.leftovers(), [] as [&str; 0], "{step}");
+        let shown = dialog_text(&mut app, &ctx);
+        let other = stopped.other(copy);
+        for text in [
+            "A save did not finish",
+            message,
+            &other.display().to_string(),
+        ] {
+            assert!(shown.contains(text), "{step}: {text}\n{shown}");
+        }
+        // The start screen behind the dialog has a Close button of its own.
+        app.show_welcome = false;
+        let output = desktop_frame(&ctx, &mut app, Default::default());
+        desktop_frame(&ctx, &mut app, activate(&output, "Close", None));
+        assert!(app.modal.is_none(), "{step}");
+
+        // The project saves again, and the copy that the dialog showed stays.
+        app.perform(Transition::Open(stopped.project.clone()), &ctx);
+        assert!(app.unfinished_saves.is_empty());
+        set_volume(&mut app, &ctx, 0.75);
+        assert!(
+            app.save_current(&ctx),
+            "{:?}",
+            app.notice.map(|n| n.message)
+        );
+        assert_eq!(volume(&stopped.project), 0.75, "{step}");
+        assert!(other.join("project.json").is_file(), "{step}");
+    }
+}
+
+#[test]
+fn a_save_that_stopped_ends_when_the_project_opens_or_a_recent_list_names_it() {
+    for recent in [false, true] {
+        let stopped = Stopped::at("save moved");
+        let ctx = desktop_context();
+        let (recents, path) = if recent {
+            (vec![stopped.project.clone()], None)
+        } else {
+            (vec![], Some(stopped.project.clone()))
+        };
+        let mut app = Desktop::initialize(&ctx, recents, path, None, Default::default());
+        assert_eq!(volume(&stopped.project), 0.25);
+        if !recent {
+            assert_eq!(
+                app.path(),
+                Some(stopped.project.canonicalize().unwrap().as_path())
+            );
+        }
+        assert!(dialog_text(&mut app, &ctx).contains("The save is now finished."));
+    }
+}
+
+#[test]
+fn a_stopped_save_that_cannot_be_judged_changes_nothing_and_is_shown_at_every_start() {
+    let stopped = Stopped::at("save moved");
+    let folders = [stopped.other("project.nota"), stopped.other("next.nota")];
+    for folder in &folders {
+        fs::write(folder.join("Note.txt"), b"mine").unwrap();
+    }
+    let before = stopped.leftovers();
+    for _ in 0..2 {
+        let ctx = desktop_context();
+        let mut app = Desktop::initialize(
+            &ctx,
+            vec![stopped.project.clone()],
+            None,
+            Some(stopped.state()),
+            Default::default(),
+        );
+        app.modal = None;
+        app.recovery_offer = None;
+        let shown = dialog_text(&mut app, &ctx);
+        assert!(shown.contains("so it changed nothing"), "{shown}");
+        for folder in &folders {
+            assert!(shown.contains(&folder.display().to_string()), "{shown}");
+            assert_eq!(fs::read(folder.join("Note.txt")).unwrap(), b"mine");
+        }
+        assert!(!stopped.project.exists());
+        assert_eq!(stopped.leftovers(), before);
+    }
+    fs::remove_file(folders[1].join("Note.txt")).unwrap();
+    Desktop::initialize(
+        &Context::default(),
+        vec![],
+        None,
+        Some(stopped.state()),
+        Default::default(),
+    );
+    assert_eq!(volume(&stopped.project), 0.25);
+    assert_eq!(fs::read(folders[0].join("Note.txt")).unwrap(), b"mine");
+}
+
 fn put_tool(source: &str) -> Action {
     use ndms_session::{ScriptAsset, ScriptAssetKind};
     Action::Commands(vec![Command::PutScript {
@@ -318,7 +548,6 @@ fn put_tool(source: &str) -> Action {
     }])
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn saving_again_after_undo_restores_the_prior_script_bytes() {
     let root = tempfile::tempdir().unwrap();
@@ -498,7 +727,6 @@ fn clean_quit_keeps_an_unreviewed_offer_with_unsaved_edits()
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn blocked_script_sidecar_warns_and_keeps_the_last_saved_version()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1009,6 +1237,13 @@ fn p08_save_as_matches_the_painted_gain_and_reopens_with_that_value()
     Ok(())
 }
 
+/// Runs the frames that show a chosen start window row as opening and then open it.
+fn finish_opening(ctx: &Context, app: &mut Desktop) {
+    while app.recent.opening().is_some() {
+        desktop_frame(ctx, app, Default::default());
+    }
+}
+
 #[test]
 fn p08_welcome_opens_the_chosen_recent_bundle() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
@@ -1034,6 +1269,7 @@ fn p08_welcome_opens_the_chosen_recent_bundle() -> Result<(), Box<dyn std::error
     assert!(app.path().is_none());
 
     desktop_frame(&ctx, &mut app, activate(&welcome, "Current", None));
+    finish_opening(&ctx, &mut app);
     let opened = desktop_frame(&ctx, &mut app, Default::default());
     assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
     assert_gain(&opened, 0.5);
@@ -1082,6 +1318,7 @@ fn f0109_welcome_single_click_selects_and_double_click_opens()
         Some(egui::accesskit::Toggled::True)
     );
     desktop_frame(&ctx, &mut app, click(1.1));
+    finish_opening(&ctx, &mut app);
     assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
     Ok(())
 }
@@ -1120,6 +1357,7 @@ fn f0109_welcome_arrows_and_return_open_the_selected_project()
         &mut app,
         shortcut(egui::Key::Enter, egui::Modifiers::NONE),
     );
+    finish_opening(&ctx, &mut app);
     assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
 
     let ctx = desktop_context();
@@ -1130,8 +1368,28 @@ fn f0109_welcome_arrows_and_return_open_the_selected_project()
         &mut app,
         shortcut(egui::Key::Enter, egui::Modifiers::NONE),
     );
+    finish_opening(&ctx, &mut app);
     assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
     Ok(())
+}
+
+#[test]
+fn f0109_welcome_opens_settings_and_leaves_the_projects_keys_alone() {
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+    let document = ndms_project::ProjectDocument::new();
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    app.show_welcome = true;
+    app.modal = None;
+    let before = app.workspace.as_ref().unwrap().session.stamp();
+    let mut press = |key| {
+        desktop_frame(&ctx, &mut app, shortcut(key, egui::Modifiers::COMMAND));
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        assert!(app.show_welcome && stamp == before);
+        app.settings.is_open()
+    };
+    assert!(!press(egui::Key::I), "Insert scene needs the project");
+    assert!(press(egui::Key::Comma), "the Tools menu shows this key");
 }
 
 #[test]
@@ -1177,6 +1435,7 @@ fn f0112_welcome_dates_use_the_manifest_and_menu_tracks_recent_order()
     assert_eq!(current_date.get(6..10), Some("2001"));
 
     desktop_frame(&ctx, &mut app, activate(&frame, "Current", None));
+    finish_opening(&ctx, &mut app);
     assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
     let edit = desktop_frame(&ctx, &mut app, Default::default());
     desktop_frame(&ctx, &mut app, activate(&edit, "File", None));

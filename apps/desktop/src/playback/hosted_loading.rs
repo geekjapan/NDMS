@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::time::Instant;
 
 use ndms_plugins::{PluginEffect, prepare_playback_for_callback};
@@ -81,29 +82,34 @@ impl Status {
         let action = match self {
             Self::Loading => {
                 ui.spinner();
-                ui.label(secondary("Loading plug-in for playback…"));
-                ui.button("Cancel").clicked().then_some(Action::GiveUp)
+                ui.label(secondary(loc("Loading plug-in for playback…")));
+                ui.button(loc("Cancel")).clicked().then_some(Action::GiveUp)
             }
             Self::TimedOut => {
-                ui.colored_label(WARNING, "Plug-in isn't responding.");
-                match ui.button("Keep waiting").clicked() {
+                ui.colored_label(WARNING, loc("Plug-in isn't responding."));
+                match ui.button(loc("Keep waiting")).clicked() {
                     true => Some(Action::KeepWaiting),
-                    false => ui.button("Give up").clicked().then_some(Action::GiveUp),
+                    false => ui
+                        .button(loc("Give up"))
+                        .clicked()
+                        .then_some(Action::GiveUp),
                 }
             }
             Self::Ready => {
-                ui.label(secondary("Plug-in ready for playback."));
+                ui.label(secondary(loc("Plug-in ready for playback.")));
                 return None;
             }
             Self::Attaching => {
                 ui.spinner();
-                ui.label(secondary("Connecting plug-in to playback…"));
+                ui.label(secondary(loc("Connecting plug-in to playback…")));
                 None
             }
             Self::Failed(reason) => {
-                ui.colored_label(WARNING, "Plug-in couldn't load for playback.");
+                ui.colored_label(WARNING, loc("Plug-in couldn't load for playback."));
                 ui.label(secondary(reason));
-                ui.button("Try again").clicked().then_some(Action::Retry)
+                ui.button(loc("Try again"))
+                    .clicked()
+                    .then_some(Action::Retry)
             }
         };
         ui.label(secondary(if instrument {
@@ -707,10 +713,30 @@ impl Playback {
         &self,
         session: &ProjectSession,
     ) -> impl Iterator<Item = ((u64, DeviceId, PluginId), Option<ApprovedBinary>)> {
-        self.hosted_permissions.iter().filter_map(|consent| {
-            let HostedOwner::Track { device, .. } = consent.owner else {
-                return None;
-            };
+        self.hosted_approvals(session, |owner| match owner {
+            HostedOwner::Track { device, .. } => Some(device),
+            HostedOwner::Master(_) | HostedOwner::Rack { .. } => None,
+        })
+    }
+
+    /// Approved plug-ins outside racks, on tracks and on Master.
+    pub(crate) fn insert_hosted_approvals(
+        &self,
+        session: &ProjectSession,
+    ) -> impl Iterator<Item = ((u64, DeviceId, PluginId), Option<ApprovedBinary>)> {
+        self.hosted_approvals(session, |owner| match owner {
+            HostedOwner::Track { device, .. } | HostedOwner::Master(device) => Some(device),
+            HostedOwner::Rack { .. } => None,
+        })
+    }
+
+    fn hosted_approvals(
+        &self,
+        session: &ProjectSession,
+        device: impl Fn(HostedOwner) -> Option<DeviceId>,
+    ) -> impl Iterator<Item = ((u64, DeviceId, PluginId), Option<ApprovedBinary>)> {
+        self.hosted_permissions.iter().filter_map(move |consent| {
+            let device = device(consent.owner)?;
             resolve_consent(session, consent)?;
             Some((
                 (consent.generation, device, consent.id),
@@ -1694,7 +1720,7 @@ pub(super) mod tests {
         assert!(!cancellations[1].load(Ordering::Acquire));
         assert!(!cancellations[2].load(Ordering::Acquire));
 
-        // The oversized synthetic state makes playback preparation fail before launching any worker.
+        // The synthetic file is no plug-in, so a worker could only report that it failed.
         playback.hosted_load_action(&ctx, &session, current, track, devices[0], Action::Retry);
         assert!(matches!(
             playback.hosted_loads.statuses(&session)[&(track, devices[0])],
@@ -2482,6 +2508,7 @@ pub(super) mod tests {
             inserts: inserts.clone(),
             custom: Default::default(),
             policy: StreamingPolicy::Memory,
+            warps: Default::default(),
             lookahead: None,
             render_workers: None,
         };

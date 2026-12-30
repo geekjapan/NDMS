@@ -52,7 +52,6 @@ pub(super) fn set_local(
     edit: &mut Candidate<'_>,
     id: DeviceId,
     samples: &[(u8, Vec<u8>)],
-    replace: bool,
 ) -> Result<(), SessionError> {
     let mut seen = [false; 8];
     for &(slot, _) in samples {
@@ -60,12 +59,6 @@ pub(super) fn set_local(
             return Err(SessionError::InvalidEdit(
                 "invalid or duplicate custom sample slot",
             ));
-        }
-    }
-    // Release all replaced slots before checking the combined instrument budget.
-    if replace {
-        for &(slot, _) in samples {
-            set(edit, id, slot, None)?;
         }
     }
     for (slot, wav) in samples {
@@ -110,36 +103,13 @@ fn assign(
     let prior_state = row["state"].as_str().map(str::to_owned);
     let mut staged = edit.document.clone().into_owned();
     if let Some(wav) = wav {
-        let Some(size) = sample_bytes(wav, limit, seconds) else {
+        if sample_bytes(wav, limit, seconds).is_none() {
             return Err(SessionError::InvalidEdit(
                 "custom sample must be a finite mono 32-bit float WAV, 8–384 kHz, within the sample limits",
             ));
-        };
+        }
         let fingerprint = ProgramDigest::of(wav);
         let reference = format!("custom/samples/{fingerprint}.wav");
-        let mut total = size;
-        for (index, digest) in wanted.iter().enumerate() {
-            if index == slot || *digest == [0; 32] {
-                continue;
-            }
-            let existing = format!("custom/samples/{}.wav", ProgramDigest::from_bytes(*digest));
-            let path = edit.document.resolve_bundle_file(&existing)?;
-            let bytes = std::fs::metadata(path)?
-                .len()
-                .checked_sub(HEADER as u64)
-                .and_then(|size| usize::try_from(size).ok())
-                .ok_or(SessionError::InvalidEdit(
-                    "invalid existing custom sample length",
-                ))?;
-            total = total.saturating_add(bytes);
-        }
-        if total > limit {
-            return Err(SessionError::InvalidEdit(if limit == INLINE_LIMIT {
-                "inline samples exceed 16 MiB per instrument"
-            } else {
-                "custom samples exceed 128 MiB per instrument"
-            }));
-        }
         staged = staged.with_script_sidecar(&reference, wav)?;
         let rows = script_rows(&mut edit.manifest, "samples")?;
         let digest = fingerprint.to_string();

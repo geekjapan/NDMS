@@ -66,6 +66,7 @@ pub(super) fn prepare(
         .map_err(|_| EffectError::Invalid("Shutter delay buffer too large".into()))?;
     delay.resize(delay_len, [0.0; 2]);
     Ok(Box::new(Shutter {
+        key_source: None,
         params,
         rate,
         bpm: 120.0,
@@ -82,20 +83,9 @@ pub(super) fn prepare(
     }))
 }
 
-pub(crate) fn supports_authored_parameter(
-    index: usize,
-    authored: impl FnOnce(usize) -> Option<f32>,
-) -> bool {
-    supports_parameter(index, authored(24).unwrap_or(DEFAULTS[24]).clamp(0.0, 1.0))
-}
-
-fn supports_parameter(index: usize, pattern_retrigger: f32) -> bool {
-    index < DEFAULTS.len()
-        && !matches!(index, 24 | PATTERN_OUT)
-        && (index != 16 || pattern_retrigger < 0.5)
-}
-
 struct Shutter {
+    /// The track that keys the device, for its text.
+    key_source: Option<i64>,
     params: [f32; VIEW + 1],
     rate: f64,
     bpm: f64,
@@ -266,6 +256,10 @@ impl Shutter {
 }
 
 impl Processor for Shutter {
+    fn set_key_source(&mut self, track: Option<i64>) {
+        self.key_source = track;
+    }
+
     fn is_idle(&self) -> bool {
         self.quiet > 16_384 + self.delay.len()
     }
@@ -307,7 +301,11 @@ impl Processor for Shutter {
         if p[12] >= 0.5 {
             text.push_str(" - retrigger");
         }
-        text.push_str(" - internal key");
+        text.push_str(if p[15] >= 0.5 && self.key_source.is_some() {
+            " - external key"
+        } else {
+            " - internal key"
+        });
         if p[13] >= 0.5 {
             let frequency = crate::device_text::frequency;
             let _ = write!(
@@ -343,10 +341,11 @@ impl Processor for Shutter {
             let levels = [4.0, 8.0, 16.0][steps(p[23], 2)];
             let _ = write!(
                 text,
-                " - PATTERN {target} {rate}, {count} steps x {levels:.0} levels, depth {:.0} %, smooth {:.0} %, swing {:.0} % [",
+                " - PATTERN {target} {rate}, {count} steps x {levels:.0} levels, depth {:.0} %, smooth {:.0} %, swing {:.0} %{} [",
                 p[18] * 100.0,
                 p[20] * 100.0,
-                p[21] * 75.0
+                p[21] * 75.0,
+                if p[24] >= 0.5 { ", MIDI retrig" } else { "" }
             );
             for step in &p[STEP_ONE..STEP_ONE + count] {
                 let value = (step * levels).round() / levels;
@@ -602,8 +601,11 @@ impl Processor for Shutter {
             let mut key = sidechain.map_or(0.5 * (frame[0] + frame[1]), |key| {
                 0.5 * (key.frames[i][0] * sidechain_gain + key.frames[i][1] * sidechain_gain)
             });
-            let raw_key = key.abs();
             let input_peak = frame[0].abs().max(frame[1].abs());
+            let raw_key = sidechain.map_or(input_peak, |key| {
+                let [left, right] = key.frames[i].map(|sample| (sample * sidechain_gain).abs());
+                left.max(right)
+            });
             if filtered {
                 key = hp.process(key, &mut self.filter_state[0], true);
                 key = lp.process(key, &mut self.filter_state[1], false);
@@ -870,13 +872,9 @@ impl Processor for Shutter {
         (index as usize == PATTERN_OUT).then_some(self.params[PATTERN_OUT])
     }
 
-    fn supports_parameter(&self, index: u32) -> bool {
-        supports_parameter(index as usize, self.params[24])
-    }
-
     fn set_parameter(&mut self, index: u32, value: f32) {
-        if self.supports_parameter(index) {
-            self.params[index as usize] = value.clamp(0.0, 1.0);
+        if let Some(parameter) = self.params.get_mut(index as usize) {
+            *parameter = value.clamp(0.0, 1.0);
             self.quiet = 0;
         }
     }

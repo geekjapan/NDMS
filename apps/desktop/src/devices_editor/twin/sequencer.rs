@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Step gestures follow Nota TwinViews.cs and TwinInstrumentCard.cs at ea4778c2.
 
+use crate::settings::loc;
 use eframe::egui::{self, ComboBox, PointerButton, Sense, Ui};
 use ndms_session::{
     Stamp,
@@ -12,6 +13,7 @@ use crate::{editor::note_name, mixer, theme};
 
 const RATES: &[&str] = &["1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"];
 const LENGTHS: [u8; 8] = [4, 8, 12, 16, 24, 32, 48, 64];
+const TURN_ON: &str = "Turn the sequencer on to play it";
 
 #[derive(Clone, Copy)]
 struct Selection {
@@ -28,20 +30,26 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
                 ui.label("Plays");
                 controls.choice(ui, "seq.target", &["Lower", "Upper", "Both"]);
             }
-            ui.label("Rate");
+            ui.label(loc("Rate"));
             controls.choice(ui, "seq.rate", RATES);
             controls.number(ui, "seq.swing", "Swing");
             arp
         })
         .inner;
+    let on = controls.parameter("seq.on").1 >= 0.5;
     if arp {
+        ui.weak(if on {
+            "Hold a chord to play the arpeggio"
+        } else {
+            TURN_ON
+        });
         ui.horizontal_wrapped(|ui| {
             controls.choice(
                 ui,
                 "arp.mode",
                 &["Up", "Down", "Up/down", "Random", "As played", "Chord"],
             );
-            ui.label("Octaves");
+            ui.label(loc("Octaves"));
             controls.choice(ui, "arp.oct", &["1", "2", "3", "4"]);
             controls.toggle(ui, "arp.hold", "Hold");
             controls.number(ui, "arp.gate", "Gate");
@@ -79,6 +87,13 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
         }
     };
     let length = data.steps.len() as u8;
+    ui.weak(if !on {
+        TURN_ON
+    } else if data.steps.iter().all(|step| step.notes.is_empty()) {
+        "The pattern is empty. Add a note to a step, or record one"
+    } else {
+        "Hold a key or start playback to hear the pattern"
+    });
     let cursor = ui
         .horizontal_wrapped(|ui| {
             let beat = ui
@@ -99,7 +114,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
                     start_beat,
                 });
             }
-            super::record::show(ui, controls, pattern, length, live.keys)
+            super::record::show(ui, controls, pattern, length, live.input)
         })
         .inner;
     let mut edit = |change| controls.edit(TwinEdit::Sequence { pattern, change });
@@ -167,7 +182,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
             for &pitch in &row.notes {
                 if ui
                     .small_button(format!("{} ×", note_name(pitch)))
-                    .on_hover_text("Remove note")
+                    .on_hover_text(loc("Remove note"))
                     .clicked()
                 {
                     edit(Edit::RemoveNote { step, pitch });
@@ -189,14 +204,14 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
                 edit(Edit::AddNote { step, pitch });
             }
             if ui
-                .add_enabled(!row.notes.is_empty(), egui::Button::new("Rest"))
+                .add_enabled(!row.notes.is_empty(), egui::Button::new(loc("Rest")))
                 .clicked()
             {
                 edit(Edit::Rest(step));
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Velocity");
+            ui.label(loc("Velocity"));
             if let Some(v) =
                 mixer::number_response(ui, f64::from(row.velocity), 1.0..=127., 1., 0, "Velocity").0
             {
@@ -208,7 +223,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
             if ui.available_size_before_wrap().x < 118. {
                 ui.end_row();
             }
-            ui.label("Gate %");
+            ui.label(loc("Gate %"));
             if let Some(v) =
                 mixer::number_response(ui, f64::from(row.gate.min(100)), 1.0..=100., 1., 0, "Gate")
                     .0

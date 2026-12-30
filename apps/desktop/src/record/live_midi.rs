@@ -215,7 +215,8 @@ impl MidiTake {
     pub(super) fn arrangement(
         (session, index): (&ProjectSession, usize),
         preview: &TakePreview,
-        (begin, take_frame): (u64, impl Fn(u64) -> Option<TakeFrame>),
+        // The take's first frame, and the beat that it had when recording was requested.
+        (begin, cue, take_frame): (u64, f64, impl Fn(u64) -> Option<TakeFrame>),
         now: i128,
         rate: u32,
         beat: impl Fn(i128) -> f64,
@@ -223,16 +224,17 @@ impl MidiTake {
     ) -> Option<Self> {
         let track = session.track_id(index)?;
         let row = &session.document().manifest()["tracks"][index];
-        let target_clip = ndms_recording::midi_recording_target(
-            crate::song::array(&row["midiClips"]),
-            beat(begin.into()),
-        )
-        .map(|i| i + crate::song::array(&row["audioClips"]).len());
+        let target_clip =
+            ndms_recording::midi_recording_target(crate::song::array(&row["midiClips"]), cue)
+                .map(|i| i + crate::song::array(&row["audioClips"]).len());
         let position = take_frame(now.max(0) as u64);
         let cursor = position
             .as_ref()
             .map_or_else(|| beat(now), |p| beat(p.frame.into()));
-        let mut start = beat(position.as_ref().map_or(begin, |p| p.start).into());
+        let mut start = match position.as_ref().map_or(begin, |p| p.start) {
+            first if first == begin => cue,
+            lap => beat(lap.into()),
+        };
         let mut end = cursor;
         let mut notes = Vec::new();
         for note in preview.notes() {
@@ -335,18 +337,23 @@ impl MidiTake {
         })
     }
 
-    fn paint_notes(
+    pub(crate) fn pitches(&self) -> impl Iterator<Item = f32> {
+        self.notes.iter().map(|note| f32::from(note.pitch))
+    }
+
+    /// `place` gives the top and the height of a pitch.
+    pub(crate) fn paint_notes(
         &self,
         painter: &Painter,
         color: Color32,
         x: impl Fn(f64) -> f32,
-        y: impl Fn(u8) -> f32,
-        height: f32,
+        place: impl Fn(f32) -> (f32, f32),
     ) {
         for note in &self.notes {
             let left = x(note.start);
             let right = x(note.end).max(left + 2.0);
-            let rect = Rect::from_min_size(pos2(left, y(note.pitch)), vec2(right - left, height));
+            let (top, height) = place(f32::from(note.pitch));
+            let rect = Rect::from_min_size(pos2(left, top), vec2(right - left, height));
             if rect.intersects(painter.clip_rect()) {
                 painter.rect_filled(
                     rect,
@@ -372,13 +379,9 @@ impl MidiTake {
         });
         let row = (rect.height() / f32::from(high - low + 1)).clamp(1.0, 3.0);
         let top = rect.center().y - row * f32::from(high - low + 1) * 0.5;
-        self.paint_notes(
-            &painter.with_clip_rect(rect),
-            color,
-            x,
-            |pitch| top + f32::from(high - pitch) * row,
-            (row - 1.0).max(1.0),
-        );
+        self.paint_notes(&painter.with_clip_rect(rect), color, x, |pitch| {
+            (top + (f32::from(high) - pitch) * row, (row - 1.0).max(1.0))
+        });
     }
 
     pub(crate) fn piano_roll(&self, ui: &mut Ui, track: &crate::song::Track) {
@@ -444,7 +447,9 @@ impl MidiTake {
                 );
             }
         }
-        self.paint_notes(&grid, theme::track_color(track.color), x, y, row - 2.0);
+        self.paint_notes(&grid, theme::track_color(track.color), x, |pitch| {
+            (area.top() + (f32::from(top) - pitch) * row, row - 2.0)
+        });
         grid.vline(
             x(self.now),
             area.y_range(),
@@ -807,8 +812,10 @@ pub(super) mod tests {
                         beat: takes.first().map_or(0.0, |take| take.now),
                         playing: false,
                         recording: takes,
+                        audio_recording: &[],
                         session_recording: &[],
                         pending_audio_track: None,
+                        mixer: Default::default(),
                     },
                     TRACK_MENU,
                     &mixer::CueOutput::Disabled,

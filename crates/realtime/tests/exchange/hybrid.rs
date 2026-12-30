@@ -292,6 +292,7 @@ fn device_lane_previews_match_the_serial_graph_while_sources_run_ahead() {
                     let edit = MidiPreview::prepare_device_automation(
                         &edited,
                         RATE.into(),
+                        None,
                         NodeId::Track(0),
                         0,
                         parameter,

@@ -70,6 +70,8 @@ fn flat(frame: u64, previous: f64, bpm: f64) -> ProjectTempo {
         previous: Some(previous),
         held: false,
         region: None,
+        count_in: None,
+        lane: None,
     }
 }
 
@@ -145,8 +147,8 @@ fn record(
     };
     let (mut stream, mut recorder) = open(root, config).unwrap();
     recorder.open_end();
-    for &change in changes {
-        recorder.project_tempo(change).unwrap();
+    for change in changes {
+        recorder.project_tempo(change.clone()).unwrap();
     }
     let generation = plan.stamp.generation;
     if audio {
@@ -173,7 +175,7 @@ fn edit(session: &mut ProjectSession, plan: &mut SessionTakePlan, changes: &[Pro
     for change in changes {
         let command = Command::SetTempo { bpm: change.bpm };
         plan.stamp = session.apply_manual(session.stamp(), &[command]).unwrap();
-        clock.edit(*change);
+        clock.edit(change.clone());
     }
     plan.stop_frame = clock.stop_frame(plan);
 }

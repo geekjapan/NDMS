@@ -258,6 +258,11 @@ impl Sequence {
         }
     }
 
+    /// Take the patterns of `other` where this sequence is. The step under the playhead rings on.
+    pub(super) fn exchange_patterns(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.patterns, &mut other.patterns);
+    }
+
     pub(super) fn press(&mut self, key: Key, velocity: f32, playing: bool, tempo: f64) -> bool {
         let pitch = key.pitch;
         if !self.enabled || tempo <= 1.0 || pitch > 127 {
@@ -428,22 +433,27 @@ impl Sequence {
     }
 
     pub(super) fn reset(&mut self) {
+        self.silence();
+        self.active_pattern = 0;
+        self.running = false;
+        self.next_step = 0;
+    }
+
+    /// Lets every key and note go. The pattern plays on from the song's grid.
+    pub(super) fn silence(&mut self) {
         self.keys.fill(None);
         self.key_count = 0;
         self.arp_down = Held::default();
         self.transpose_down = Held::default();
-        self.active_pattern = 0;
         self.step_pattern = None;
         self.pattern_start = 0;
         self.transposed = 0;
         self.arp_start = 0;
-        self.running = false;
         self.play_step = None;
         self.pending_pattern = None;
         self.resync = true;
         self.free = false;
         self.free_time = 0.0;
-        self.next_step = 0;
         self.sounding.fill(None);
         self.motion.fill(None);
         self.step_value = 0.0;
@@ -508,6 +518,7 @@ impl Sequence {
             self.running = false;
             self.play_step = None;
             self.motion.fill(None);
+            self.step_value = 0.0;
             self.gate = false;
             return count;
         }

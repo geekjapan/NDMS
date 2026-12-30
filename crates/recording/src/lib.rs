@@ -11,11 +11,13 @@ mod project;
 mod slot_tempo;
 mod spool;
 mod stream;
+mod tempo_lane;
+mod wave;
 
 pub use capture::{
     AudioInput, CaptureStream, MidiInput, MonitorInput, MonitorOutput, Recorder, RecordingSpan,
-    SessionInput, monitor_pair, open, open_arrangement_with_midi_previews, open_rolling,
-    open_with_manual_tempo, open_with_take_preview,
+    SessionInput, monitor_pair, open, open_arrangement_with_midi_previews, open_held_take,
+    open_rolling, open_with_manual_tempo, open_with_take_preview,
 };
 pub use controllers::{controller_value_at, replace_controller, slice_controller};
 pub use loop_clock::{LoopClock, LoopRegion};
@@ -25,11 +27,13 @@ pub use performance::{
 };
 pub use preview::{PreviewNote, TakePreview};
 pub use project::{
-    MidiReplay, ProjectTempo, RETURNED_NOTE_BEATS, SessionTempoAnchor, midi_recording_target,
-    select_saved_audio_take,
+    LeadIn, MidiReplay, ProjectTempo, RETURNED_NOTE_BEATS, SessionTempoAnchor,
+    midi_recording_target, select_saved_audio_take,
 };
 pub use slot_tempo::SlotTempo;
 pub use spool::{AudioTake, Recording, Take, recover};
+pub use tempo_lane::{LaneLead, TempoLane};
+pub use wave::WaveChannel;
 
 use std::path::PathBuf;
 

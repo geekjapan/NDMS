@@ -19,7 +19,14 @@ fn arrangement() -> Harness {
         {"type":2,"name":"Room","returnIndex":0}
     ]));
     ready(&mut ui);
+    rows_of_72(&mut ui);
     ui
+}
+
+/// The state under a name is drawn on rows taller than the default.
+fn rows_of_72(ui: &mut Harness) {
+    let ws = ui.app.workspace.as_mut().unwrap();
+    ws.arrangement.sizing.set_all_heights(&ws.song, 72.);
 }
 
 fn eventually(mut condition: impl FnMut() -> bool) {
@@ -124,6 +131,7 @@ fn f1933_live_freeze_headers_follow_both_members_through_menu_and_undo() {
             );
         }
     };
+    rows_of_72(&mut ui);
     let frame = ui.frame(vec![]);
     check(&frame, "Source asleep", "Bounce active");
     for (name, status) in [(source, "Source asleep"), (bounce, "Bounce active")] {
@@ -134,7 +142,8 @@ fn f1933_live_freeze_headers_follow_both_members_through_menu_and_undo() {
     }
 
     let grip = row(&frame, "Arrangement header width").center();
-    let narrower = grip - vec2(60.0, 0.0);
+    // From the 252 it starts at (ArrangementView.Sizing.cs:41) down to the narrowest.
+    let narrower = grip - vec2(108.0, 0.0);
     press(&mut ui, grip);
     ui.frame(vec![Event::PointerMoved(narrower)]);
     ui.frame(vec![pointer(narrower, false)]);

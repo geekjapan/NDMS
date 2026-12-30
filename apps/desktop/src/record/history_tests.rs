@@ -135,21 +135,12 @@ impl Take {
 
     /// Stop, save over the open project, and return the notes that landed.
     fn land(&mut self) -> Vec<(u64, f64, f64)> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         self.dispatch(Action::Recording(RecordingAction::Stop));
-        while self.app.recording.capturing() {
-            self.app.recording_tick(&self.ctx);
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        self.app.finish_take(&self.ctx);
         let path = self.folder.path().join("Landed.nota");
         files::TEST_DESTINATION.set(Some(path.clone()));
         self.dispatch(Action::Recording(RecordingAction::Save));
-        while self.app.recording.capturing() {
-            self.app.recording_tick(&self.ctx);
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        self.app.finish_take(&self.ctx);
         assert_eq!(
             self.app.recording.message.as_deref(),
             Some(format!("Saved recording to {}", path.display()).as_str())
@@ -571,7 +562,8 @@ impl LiveTake {
             let workspace = app.workspace.as_mut().unwrap();
             let tempo = &workspace.song.tempo;
             let session = &mut workspace.session;
-            (app.playback).tick(ctx, session, tempo, 40., activity, |_| {});
+            app.playback
+                .tick(ctx, session, tempo, 40., activity, |_| {});
             app.recording_tick(ctx);
             let session = &app.workspace.as_ref().unwrap().session;
             app.playback.apply_mix_previews(session, &[], None);
@@ -622,7 +614,7 @@ impl LiveTake {
     /// Stop and return the take, which must have no fault or gap.
     fn stop(&mut self) -> Vec<[f32; 2]> {
         self.app.recording_action(RecordingAction::Stop, &self.ctx);
-        self.run("the review", |app| !app.recording.capturing());
+        self.app.finish_take(&self.ctx);
         let Phase::Review(review) = &self.app.recording.phase else {
             panic!("no take: {:?}", self.app.recording.message);
         };

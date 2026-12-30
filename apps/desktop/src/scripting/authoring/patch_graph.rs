@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Patch document and port conventions adapted from Nota DAW Team and contributors (2026).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::settings::loc;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::mem;
 use std::sync::{Arc, LazyLock};
 
-use eframe::egui::{self, Ui};
+use eframe::egui::{self, Pos2, Ui};
 use ndms_scripts::{
     CallableTool, Fingerprint, MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ParameterKind,
     PatchValueKind, ToolDeclaration, ToolPatchPorts, preview_tool_patch_with_tools,
-    tool_patch_block_kinds, tool_patch_ports,
+    tool_patch_block_kinds, tool_patch_errors, tool_patch_ports,
 };
 use ndms_session::ProjectSession;
 use serde_json::{Value, json};
@@ -20,7 +21,8 @@ mod board;
 mod input;
 use input::Input;
 
-const HISTORY_LIMIT: usize = 32;
+/// Nota keeps every edit. This bounds the memory of a long session with a large patch.
+const HISTORY_BYTES: usize = 64 * 1024 * 1024;
 
 static BLOCK_KINDS: LazyLock<Vec<String>> = LazyLock::new(|| {
     let mut kinds: Vec<_> = tool_patch_block_kinds().collect();
@@ -120,16 +122,22 @@ fn output_kind(block: &str, port: &str) -> Option<WireKind> {
 pub(super) struct Editor {
     pub(super) raw: bool,
     pub(super) edited: bool,
+    pub(super) window_open: bool,
     palette: String,
     search: String,
+    folded_groups: HashSet<String>,
+    browser_drag: Option<(String, Pos2, bool)>,
     board: board::Board,
     selected: Option<String>,
+    pub(super) selected_wire: Option<(String, String, String, String)>,
     output: Option<(String, &'static str)>,
     field: Option<(String, String)>,
     pub(super) failed: Option<String>,
     error: Option<&'static str>,
     preview: Option<Result<String, String>>,
+    pub(super) block_errors: BTreeMap<String, String>,
     show_script: bool,
+    run_requested: bool,
     undo: VecDeque<Snapshot>,
     redo: Vec<Snapshot>,
     focus_area: Option<egui::Id>,
@@ -219,7 +227,12 @@ impl Graph {
             })
     }
 
-    fn add(&mut self, kind: &str, tools: &[Arc<CallableTool>]) -> Result<String, &'static str> {
+    fn add_at(
+        &mut self,
+        kind: &str,
+        position: Option<Pos2>,
+        tools: &[Arc<CallableTool>],
+    ) -> Result<String, &'static str> {
         if self.blocks().len() >= MAX_TOOL_PATCH_BLOCKS {
             return Err("Patch exceeds its block limit.");
         }
@@ -230,13 +243,24 @@ impl Graph {
             .map(|number| format!("block{number}"))
             .find(|id| self.block(id).is_none() && self.0["layout"].get(id).is_none())
             .ok_or("No free block ID.")?;
-        let position = self.free_position(kind, tools);
+        let position = position.unwrap_or_else(|| self.free_position(kind, tools));
         self.place(&id, position);
         self.0["blocks"]
             .as_array_mut()
             .expect("checked blocks")
             .push(json!({"id": id, "type": kind, "params": {}}));
         Ok(id)
+    }
+
+    fn add(&mut self, kind: &str, tools: &[Arc<CallableTool>]) -> Result<String, &'static str> {
+        self.add_at(kind, None, tools)
+    }
+
+    fn disconnect(&mut self, from: (&str, &str), to: (&str, &str)) -> bool {
+        let wires = self.0["wires"].as_array_mut().expect("checked wires");
+        let before = wires.len();
+        wires.retain(|wire| endpoints(wire) != Some((from, to)));
+        wires.len() != before
     }
 
     fn remove(&mut self, id: &str) {
@@ -365,17 +389,25 @@ impl Editor {
     pub(super) fn tools_changed(&mut self) {
         self.failed = None;
         self.preview = None;
+        self.block_errors.clear();
         self.show_script = false;
+    }
+
+    pub(super) fn take_run_requested(&mut self) -> bool {
+        std::mem::take(&mut self.run_requested)
     }
 
     fn reset_transient(&mut self) {
         self.board.moving = None;
+        self.browser_drag = None;
         self.selected = None;
+        self.selected_wire = None;
         self.output = None;
         self.field = None;
         self.error = None;
         self.failed = None;
         self.preview = None;
+        self.block_errors.clear();
         self.show_script = false;
     }
 
@@ -399,7 +431,58 @@ impl Editor {
         }
     }
 
-    pub(super) fn history_shortcuts(&mut self, ctx: &egui::Context, source: &mut String) {
+    fn keep(&mut self, source: &mut String, next: String) {
+        self.undo.push_back(Snapshot {
+            source: mem::replace(source, next),
+            edited: mem::replace(&mut self.edited, true),
+        });
+        let mut bytes: usize = self.undo.iter().map(|edit| edit.source.len()).sum();
+        while bytes > HISTORY_BYTES
+            && self.undo.len() > 1
+            && let Some(oldest) = self.undo.pop_front()
+        {
+            bytes -= oldest.source.len();
+        }
+        self.redo.clear();
+    }
+
+    /// Delete or Backspace removes the picked wire or box with its wires
+    /// (Nota.App/Scripting/PatchBoard.cs 407-421).
+    pub(super) fn remove_selected(&mut self, source: &mut String, name: &str) -> bool {
+        if let Some((fb, fp, tb, tp)) = self.selected_wire.clone() {
+            let Ok(mut graph) = Graph::parse(source, name) else {
+                return false;
+            };
+            if !graph.disconnect((&fb, &fp), (&tb, &tp)) {
+                return false;
+            }
+            let next = serde_json::to_string_pretty(&graph.0).expect("patch JSON");
+            self.keep(source, next);
+            self.reset_transient();
+            return true;
+        }
+        let Some(id) = self.selected.clone() else {
+            return false;
+        };
+        let Ok(mut graph) = Graph::parse(source, name) else {
+            return false;
+        };
+        if graph.block(&id).is_none() {
+            return false;
+        }
+        graph.remove(&id);
+        let next = serde_json::to_string_pretty(&graph.0).expect("patch JSON");
+        self.keep(source, next);
+        self.reset_transient();
+        true
+    }
+
+    pub(super) fn history_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        source: &mut String,
+        name: &str,
+    ) {
         let Some(area) = self.focus_area.and_then(|id| ctx.read_response(id)) else {
             return;
         };
@@ -415,9 +498,19 @@ impl Editor {
         {
             return;
         }
+        // In a text field, Delete edits the text.
+        let typing = egui::text_edit::TextEditState::load(ctx, focused.id).is_some();
         let handled = ctx.input_mut(|input| {
             if !input.focused {
                 return false;
+            }
+            if !typing
+                && [egui::Key::Delete, egui::Key::Backspace]
+                    .into_iter()
+                    .any(|key| input.consume_key(egui::Modifiers::NONE, key))
+            {
+                self.remove_selected(source, name);
+                return true;
             }
             let before = input.events.len();
             input.events.retain(|event| match event {
@@ -430,6 +523,7 @@ impl Editor {
                     match key {
                         egui::Key::Z => self.step(source, modifiers.shift),
                         egui::Key::Y => self.step(source, true),
+                        egui::Key::Enter if !typing => self.run_requested = true,
                         _ => return true,
                     }
                     false
@@ -450,11 +544,44 @@ impl Editor {
         name: &str,
         session: &ProjectSession,
         tools: &[Arc<CallableTool>],
+        can_run: bool,
     ) {
+        if self.window_open {
+            let mut open = true;
+            let title = format!(
+                "Patch — {}",
+                if name.is_empty() { "Tool patch" } else { name }
+            );
+            egui::Window::new(title)
+                .id(egui::Id::new("ndms.patch-editor-window"))
+                .default_size(egui::vec2(1180.0, 720.0))
+                .min_size(egui::vec2(720.0, 420.0))
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    let area = ui
+                        .scope_builder(
+                            egui::UiBuilder::new().sense(egui::Sense::focusable_noninteractive()),
+                            |ui| {
+                                self.show_window_contents(ui, source, name, session, tools, can_run)
+                            },
+                        )
+                        .response;
+                    self.focus_area = Some(area.id);
+                });
+            self.window_open = open;
+            if !self.window_open {
+                self.browser_drag = None;
+            }
+            if ui.button(loc("Close patch window")).clicked() {
+                self.window_open = false;
+                self.browser_drag = None;
+            }
+            return;
+        }
         let area = ui
             .scope_builder(
                 egui::UiBuilder::new().sense(egui::Sense::focusable_noninteractive()),
-                |ui| self.show_graph(ui, source, name, session, tools),
+                |ui| self.show_graph(ui, source, name, session, tools, can_run),
             )
             .response;
         self.focus_area = Some(area.id);
@@ -472,15 +599,19 @@ impl Editor {
         }
     }
 
-    fn show_graph(
+    fn show_window_contents(
         &mut self,
         ui: &mut Ui,
         source: &mut String,
         name: &str,
         session: &ProjectSession,
         tools: &[Arc<CallableTool>],
+        can_run: bool,
     ) {
-        ui.horizontal(|ui| {
+        self.refresh_preview(source, tools);
+        let run_ok = can_run && self.preview.as_ref().is_some_and(Result::is_ok);
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(if name.is_empty() { "Tool patch" } else { name });
             for (redo, label, enabled, modifiers) in [
                 (
                     false,
@@ -504,6 +635,267 @@ impl Editor {
                     self.step(source, redo);
                 }
             }
+            ui.toggle_value(&mut self.show_script, loc("Show as script"));
+            if ui
+                .add_enabled(run_ok, egui::Button::new(loc("Run")))
+                .on_hover_text(ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::Enter,
+                )))
+                .clicked()
+            {
+                self.run_requested = true;
+            }
+        });
+        ui.separator();
+
+        let mut graph = match Graph::parse(source, name) {
+            Ok(graph) => graph,
+            Err(error) => {
+                ui.colored_label(
+                    theme::DANGER,
+                    format!("{error} Open JSON to repair the source."),
+                );
+                return;
+            }
+        };
+        let mut changed = false;
+        let users: Vec<_> = tools
+            .iter()
+            .map(|t| t.declaration().mcp_name().replacen("user_", "user.", 1))
+            .collect();
+        let all_kinds: Vec<&str> = BLOCK_KINDS
+            .iter()
+            .map(String::as_str)
+            .chain(users.iter().map(String::as_str))
+            .collect();
+
+        let mut place_block: Option<(String, Option<Pos2>)> = None;
+        egui::SidePanel::left("ndms.patch-window-browser")
+            .exact_width(230.0)
+            .resizable(false)
+            .show_inside(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text(loc("Find a block"))
+                        .desired_width(210.0),
+                );
+                let query = self.search.trim().to_lowercase().replace([' ', '_'], "");
+                egui::ScrollArea::vertical()
+                    .id_salt("ndms.patch-browser-scroll")
+                    .show(ui, |ui| {
+                        let groups = [
+                            ("Events", "event."),
+                            ("Logic", "logic."),
+                            ("Values", "value."),
+                            ("Lists", "list."),
+                            ("Operations", "op."),
+                            ("Your tools", "user."),
+                        ];
+                        let mut any = false;
+                        for (group_name, prefix) in groups {
+                            let items: Vec<&str> = all_kinds
+                                .iter()
+                                .copied()
+                                .filter(|kind| kind.starts_with(prefix))
+                                .filter(|kind| {
+                                    query.is_empty()
+                                        || kind.to_lowercase().replace('_', "").contains(&query)
+                                        || palette_title(kind)
+                                            .to_lowercase()
+                                            .replace(' ', "")
+                                            .contains(&query)
+                                })
+                                .collect();
+                            if items.is_empty() {
+                                continue;
+                            }
+                            any = true;
+                            let folded =
+                                query.is_empty() && self.folded_groups.contains(group_name);
+                            let caret = if folded { "▸" } else { "▾" };
+                            let header = format!("{caret} {group_name} ({})", items.len());
+                            if ui.selectable_label(false, header).clicked()
+                                && !self.folded_groups.remove(group_name)
+                            {
+                                self.folded_groups.insert(group_name.to_owned());
+                            }
+                            if folded {
+                                continue;
+                            }
+                            for kind in items {
+                                let response = ui
+                                    .add(
+                                        egui::Button::new(palette_title(kind))
+                                            .frame(false)
+                                            .sense(egui::Sense::click_and_drag()),
+                                    )
+                                    .on_hover_text(kind);
+                                if response.is_pointer_button_down_on()
+                                    && self.browser_drag.is_none()
+                                    && let Some(pos) = ui.input(|i| i.pointer.press_origin())
+                                {
+                                    self.browser_drag = Some((kind.to_owned(), pos, false));
+                                }
+                                if response.clicked() {
+                                    // Nota.App/Scripting/PatchEditor.cs 395: click places at centre - (80, 30).
+                                    let at = self.board.center() - egui::vec2(80.0, 30.0);
+                                    place_block = Some((kind.to_owned(), Some(at)));
+                                    self.browser_drag = None;
+                                }
+                            }
+                        }
+                        if !any {
+                            ui.label(theme::secondary(loc("Nothing found")));
+                        }
+                    });
+            });
+
+        if self.show_script
+            && let Some(Ok(script)) = &self.preview
+        {
+            egui::SidePanel::right("ndms.patch-window-script")
+                .exact_width(380.0)
+                .resizable(false)
+                .show_inside(ui, |ui| {
+                    egui::ScrollArea::both()
+                        .id_salt("tool-patch-window-preview")
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(script).monospace())
+                                    .selectable(true)
+                                    .extend(),
+                            )
+                        });
+                });
+        }
+
+        if let Some(Err(error)) = &self.preview {
+            egui::TopBottomPanel::bottom("ndms.patch-window-problem").show_inside(ui, |ui| {
+                ui.colored_label(theme::DANGER, super::super::display_source(error));
+            });
+        }
+
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            changed |= self.board(ui, &mut graph, tools);
+            if let Some(id) = self.selected.clone() {
+                changed |= self.inspector(ui, &mut graph, &id, session, tools);
+            }
+        });
+
+        // Handle browser drag release (Nota.App/Scripting/PatchEditor.cs 151-158, 389).
+        if let Some((kind, origin, mut active)) = self.browser_drag.clone() {
+            let (pos, released) = ui.input(|i| {
+                (
+                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                    i.pointer.primary_released(),
+                )
+            });
+            if let Some(pos) = pos {
+                if !active && origin.distance(pos) > 6.0 {
+                    active = true;
+                    self.browser_drag = Some((kind.clone(), origin, true));
+                }
+                if released {
+                    self.browser_drag = None;
+                    if active && let Some(at) = self.board.screen_to_board(pos) {
+                        place_block = Some((kind, Some(at)));
+                    }
+                }
+            } else if released {
+                self.browser_drag = None;
+            }
+        }
+
+        if let Some((kind, at)) = place_block {
+            match graph.add_at(&kind, at, tools) {
+                Ok(id) => {
+                    self.selected = Some(id);
+                    self.selected_wire = None;
+                    self.field = None;
+                    changed = true;
+                }
+                Err(error) => self.error = Some(error),
+            }
+        }
+        if changed {
+            self.commit_graph(source, &graph, tools);
+        }
+    }
+
+    fn refresh_preview(&mut self, source: &str, tools: &[Arc<CallableTool>]) {
+        if self.preview.is_none() && (!source.is_empty() || self.show_script) {
+            self.preview = Some(
+                preview_tool_patch_with_tools(source, tools).map_err(|error| error.to_string()),
+            );
+            self.block_errors = tool_patch_errors(source, tools);
+        }
+    }
+
+    fn commit_graph(&mut self, source: &mut String, graph: &Graph, tools: &[Arc<CallableTool>]) {
+        let next = serde_json::to_string_pretty(&graph.0).expect("patch JSON");
+        if next == *source {
+            self.error = None;
+        } else if Fingerprint::of(&next).is_ok() {
+            self.keep(source, next);
+            self.error = None;
+            self.failed = None;
+            self.preview = None;
+            self.block_errors.clear();
+            self.refresh_preview(source, tools);
+        } else {
+            self.error = Some("Edited patch exceeds its source size limit.");
+        }
+    }
+
+    fn show_graph(
+        &mut self,
+        ui: &mut Ui,
+        source: &mut String,
+        name: &str,
+        session: &ProjectSession,
+        tools: &[Arc<CallableTool>],
+        can_run: bool,
+    ) {
+        self.refresh_preview(source, tools);
+        let run_ok = can_run && self.preview.as_ref().is_some_and(Result::is_ok);
+        ui.horizontal_wrapped(|ui| {
+            for (redo, label, enabled, modifiers) in [
+                (
+                    false,
+                    "Undo patch edit",
+                    !self.undo.is_empty(),
+                    egui::Modifiers::COMMAND,
+                ),
+                (
+                    true,
+                    "Redo patch edit",
+                    !self.redo.is_empty(),
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                ),
+            ] {
+                let shortcut = egui::KeyboardShortcut::new(modifiers, egui::Key::Z);
+                if ui
+                    .add_enabled(enabled, egui::Button::new(label))
+                    .on_hover_text(ui.ctx().format_shortcut(&shortcut))
+                    .clicked()
+                {
+                    self.step(source, redo);
+                }
+            }
+            if ui
+                .add_enabled(run_ok, egui::Button::new(loc("Run")))
+                .on_hover_text(ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::Enter,
+                )))
+                .clicked()
+            {
+                self.run_requested = true;
+            }
+            if ui.button(loc("Open patch window")).clicked() {
+                self.window_open = true;
+            }
         });
         if let Some(id) = &self.failed {
             ui.colored_label(theme::DANGER, format!("Failed block {id}"));
@@ -526,7 +918,7 @@ impl Editor {
                 .collect();
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Find a block")
+                    .hint_text(loc("Find a block"))
                     .desired_width(120.),
             );
             let query = self.search.trim().to_lowercase().replace([' ', '_'], "");
@@ -565,7 +957,7 @@ impl Editor {
                     }
                 });
             if ui
-                .add_enabled(!matches.is_empty(), egui::Button::new("Add block"))
+                .add_enabled(!matches.is_empty(), egui::Button::new(loc("Add block")))
                 .clicked()
             {
                 match graph.add(&self.palette, tools) {
@@ -599,7 +991,7 @@ impl Editor {
             changed |= self.inspector(ui, &mut graph, &id, session, tools);
         }
         if !graph.wires().is_empty() {
-            ui.collapsing("Connections", |ui| {
+            ui.collapsing(loc("Connections"), |ui| {
                 let mut remove = None;
                 for (index, wire) in graph.wires().iter().enumerate() {
                     ui.push_id(index, |ui| {
@@ -607,7 +999,7 @@ impl Editor {
                             let from = wire["from"].as_str().unwrap_or_default();
                             let to = wire["to"].as_str().unwrap_or_default();
                             ui.label(format!("{from} → {to}"));
-                            if ui.button("Remove connection").clicked() {
+                            if ui.button(loc("Remove connection")).clicked() {
                                 remove = Some(index);
                             }
                         });
@@ -627,17 +1019,11 @@ impl Editor {
             if next == *source {
                 self.error = None;
             } else if Fingerprint::of(&next).is_ok() {
-                if self.undo.len() == HISTORY_LIMIT {
-                    self.undo.pop_front();
-                }
-                self.undo.push_back(Snapshot {
-                    source: mem::replace(source, next),
-                    edited: mem::replace(&mut self.edited, true),
-                });
-                self.redo.clear();
+                self.keep(source, next);
                 self.error = None;
                 self.failed = None;
                 self.preview = None;
+                self.block_errors.clear();
                 self.show_script = false;
             } else {
                 self.error = Some("Edited patch exceeds its source size limit.");
@@ -646,14 +1032,10 @@ impl Editor {
         if let Some(error) = self.error {
             ui.colored_label(theme::DANGER, error);
         }
-        if ui.button("Show as script").clicked() {
+        if ui.button(loc("Show as script")).clicked() {
             self.show_script = true;
         }
-        if self.preview.is_none() && (!source.is_empty() || self.show_script) {
-            self.preview = Some(
-                preview_tool_patch_with_tools(source, tools).map_err(|error| error.to_string()),
-            );
-        }
+        self.refresh_preview(source, tools);
         match &self.preview {
             Some(Ok(script)) if self.show_script => {
                 egui::ScrollArea::both()
@@ -702,7 +1084,7 @@ impl Editor {
         let kind = block["type"].as_str().expect("checked block type");
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("{id} · {kind}"));
-            if ui.button("Remove block").clicked() {
+            if ui.button(loc("Remove block")).clicked() {
                 self.selected = None;
             }
         });
@@ -713,7 +1095,7 @@ impl Editor {
         let Some((schema, inputs)) = block_ports(kind, tools) else {
             ui.colored_label(
                 theme::DANGER,
-                "This block is unavailable in the tool patch compiler.",
+                loc("This block is unavailable in the tool patch compiler."),
             );
             return false;
         };
@@ -721,7 +1103,7 @@ impl Editor {
             let cancel = ui
                 .horizontal_wrapped(|ui| {
                     ui.label(format!("Connect {origin}.{port} to an input"));
-                    ui.button("Cancel connection").clicked()
+                    ui.button(loc("Cancel connection")).clicked()
                 })
                 .inner;
             if cancel {
@@ -808,7 +1190,7 @@ impl Editor {
                             .desired_width(135.)
                             .char_limit(32 * 1024),
                     );
-                    if ui.button("Apply value").clicked()
+                    if ui.button(loc("Apply value")).clicked()
                         || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         match input.parse(text) {
@@ -817,7 +1199,7 @@ impl Editor {
                         }
                     }
                 }
-                if ui.button("Clear value").clicked() {
+                if ui.button(loc("Clear value")).clicked() {
                     update = Some((field.clone(), None));
                 }
             });

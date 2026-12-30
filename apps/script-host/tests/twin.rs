@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -210,11 +213,6 @@ fn caught_rejections_abort_the_batch_without_changing_the_project() {
         ),
         (
             "change",
-            "nota.set_twin_morph_side({trackId, side:'b', values:'ldcut=.1, missing=1'})",
-            "invalid Twin edit",
-        ),
-        (
-            "change",
             "nota.set_twin_pattern({trackId, rows:'C4', rack: 0})",
             "invalid Twin edit",
         ),
@@ -249,6 +247,11 @@ fn caught_rejections_abort_the_batch_without_changing_the_project() {
             }}}});
         "#
         );
+        if access != "read" {
+            let reason = refused(&source, |source| execute(&host, &session, source, &cancel));
+            assert_eq!(reason, error, "{call}");
+            continue;
+        }
         match execute(&host, &session, &source, &cancel) {
             Err(ScriptError::Rejected(reason)) => assert_eq!(reason, error, "{call}"),
             Err(other) => panic!("{call}: {other:?}"),
@@ -337,14 +340,17 @@ fn same_run_conversion_uses_the_replacement_notes_for_saved_split_layout() {
             const blocked = nota.twin_pattern_to_clip({trackId});
             nota.set_twin_pattern({trackId, rows:'B3'});
             const converted = nota.twin_pattern_to_clip({trackId});
-            return [blocked, converted];
+            const values = 'ldcut=.1, missing=1';
+            return [blocked, converted, nota.set_twin_morph_side({trackId, side: 'b', values})];
         }});
     "#,
         &cancel,
     )
     .unwrap();
     let result = host.commit(&mut session, staged, &cancel).unwrap();
-    assert_eq!(result.result, json!([-1, 0]));
+    // The values that Nota understands stay (TwinTools.cs:109).
+    let partial = "error: unknown or malformed: missing (set ldcut=10%)";
+    assert_eq!(result.result, json!([-1, 0, partial]));
     let clips = session.document().manifest()["tracks"][0]["midiClips"]
         .as_array()
         .unwrap();

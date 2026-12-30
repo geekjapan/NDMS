@@ -32,6 +32,7 @@ fn at(canvas: Rect, beat: f32, value: f32) -> Pos2 {
 #[test]
 fn f0988_automation_overlay_uses_first_active_parameter_and_bends_moves_and_deletes() {
     let mut ui = panel();
+    ui.rows_of_72();
     let canvas = rect(&ui.frame(vec![], Modifiers::NONE), "Keys automation · Pan");
     let clips = ui.session().document().manifest()["tracks"][0]["midiClips"].clone();
     ui.drag(at(canvas, 6., 0.), at(canvas, 6., 0.25), Modifiers::ALT);
@@ -256,10 +257,9 @@ fn open_picker(ui: &mut Harness, lane: &str) {
             .then_some(b)
         })
         .expect("visible lane parameter picker");
-    assert!(
-        picker.x1 <= f64::from(canvas.left()),
-        "picker overlaps beat zero"
-    );
+    // It is on the lane itself, at the top left (ArrangementView.AutoEditor.cs:96).
+    let corner = pos2(picker.x0 as f32, picker.y0 as f32);
+    assert_eq!(corner, canvas.min + vec2(4., 3.));
     ui.click(
         pos2(
             (picker.x0 + picker.x1) as f32 * 0.5,
@@ -309,7 +309,8 @@ fn f0988_track_picker_keeps_early_beats_editable_and_quantizes_sustain() {
         &ui.frame(vec![], Modifiers::NONE),
         "Keys automation · Sustain · CC 64",
     );
-    ui.double_click(at(lane, 0.25, 0.7));
+    // Below the lane's target label, which takes a press itself (ArrangementView.AutoEditor.cs:96).
+    ui.double_click(at(lane, 0.25, 0.3));
     ui.double_click(at(lane, 0.5, -0.2));
     let track = &ui.session().document().manifest()["tracks"][0];
     let cc = &track["automation"][1];
@@ -412,13 +413,28 @@ fn f1018_picker_pins_only_the_automated_device_parameter_for_each_channel() {
         "masterVolumeAutomation":[{"beat":0.0,"value":1.0}]
     });
     let mut ui = Harness::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    // Both Returns fit above Master, which stays at the bottom (ArrangementView.cs:223).
+    ui.app.show_mixer = false;
     ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
     ui.frame(vec![], Modifiers::NONE);
 
     open_picker(&mut ui, "Echo automation · Gain");
     let frame = ui.frame(vec![], Modifiers::NONE);
     let pin = rect(&frame, "Audio FX 2 · Gain, automated");
-    assert!(pin.bottom() <= rect(&frame, "Volume").top());
+    // The choice in the open list, not a closed picker that shows the same name.
+    let volume = frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == egui::accesskit::Role::Button && node.label() == Some("Volume")
+        })
+        .and_then(|(_, node)| node.bounds())
+        .expect("Volume in the open list");
+    assert!(f64::from(pin.bottom()) <= volume.y0);
     ui.click(pin.center(), PointerButton::Primary);
 
     open_picker(&mut ui, "Room automation · Volume");

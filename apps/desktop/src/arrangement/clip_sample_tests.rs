@@ -164,7 +164,8 @@ fn new_track_drop_scrolls_past_the_source_and_leaves_implicit_partners_alone() {
         8. + HEADER + 2. * 28.,
         8. + OVERVIEW + sections::HEIGHT + RULER + ROW + 20.,
     );
-    let end = pos2(start.x, 500. - 8. - ROW - 6.);
+    // The Return row stays above Master at the bottom (ArrangementView.cs:223), both at FOOTER_ROW.
+    let end = pos2(start.x, 500. - 8. - 2. * sizing::FOOTER_ROW - 6.);
     press(&mut app, &ctx, 0., start);
     for i in 1..=90 {
         frame(
@@ -304,9 +305,10 @@ fn render_sampler_drop(document: &ProjectDocument, bpm: u32) -> Vec<[f32; 2]> {
 }
 
 fn drop_on_instrument(app: &mut Desktop, ctx: &Context) {
+    // The middle of the title band, clear of the fade handles under it.
     let clip = pos2(
         8. + HEADER + 1.5 * 28.,
-        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 9.,
     );
     let sampler = clip + vec2(18., ROW);
     let start = ctx.input(|input| input.time) + 1.;
@@ -484,7 +486,8 @@ fn f0904_reverse_trim_reveals_the_original_samples_in_preview_and_after_undo_red
     press(&mut app, &ctx, 0., edge);
     frame(&mut app, &ctx, 0.1, vec![Event::PointerMoved(end)]);
     wait_for_peaks(&mut app, &ctx, 0.15, |o| {
-        has_separate_peaks(o, themed(AMBER).gamma_multiply(140. / 255.), x, 8.)
+        // The clip itself shows them (ArrangementView.LaneControl.cs 2359-2416).
+        has_separate_peaks(o, ink, x, 8.)
     });
     assert_eq!(session(&app).document().manifest(), &before);
     frame(&mut app, &ctx, 0.2, vec![pointer(end, false)]);
@@ -564,6 +567,8 @@ fn audio_edge_drag_trims_warp_and_loop_without_moving_the_source_or_its_markers(
         );
         let end = start + vec2((delta * 128.) as f32, 0.);
         for time in [0., 1.] {
+            // Rest on the edge first, so the clip's name tip does not open under the press.
+            frame(&mut app, &ctx, time, vec![Event::PointerMoved(start)]);
             press(&mut app, &ctx, time, start);
             frame(&mut app, &ctx, time + 0.25, vec![Event::PointerMoved(end)]);
             assert_eq!(session(&app).document().manifest(), &before);
@@ -632,7 +637,7 @@ fn audio_edge_drag_trims_warp_and_loop_without_moving_the_source_or_its_markers(
 }
 
 #[test]
-fn warp_edge_respects_a_split_boundary_and_only_clears_an_exhausted_plain_loop() {
+fn warp_edge_passes_a_split_boundary_and_only_clears_an_exhausted_plain_loop() {
     for (fields, delta, remains_looped) in [
         (
             json!({"warpSourceWindow":{"playStart":0.25,"playEnd":1.75,"startBeat":0.75}}),
@@ -692,7 +697,9 @@ fn warp_edge_respects_a_split_boundary_and_only_clears_an_exhausted_plain_loop()
             clip.as_object_mut().unwrap().remove("loop");
             clip["warpPlayEnd"] = json!(1.);
         } else {
-            clip["warpPlayEnd"] = json!(1.75);
+            // resizeAudioClip (ClipArrangementOps.cpp:642-652) stops at warpBeats, not at the cut.
+            clip.as_object_mut().unwrap().remove("warpSourceWindow");
+            clip["warpPlayEnd"] = json!(2.);
         }
         assert_eq!(session(&app).document().manifest(), &expected);
         app.dispatch(Action::Undo, &ctx);
@@ -1107,14 +1114,16 @@ fn f1136_sampler_keeps_extreme_forward_warp_editable() {
 }
 
 #[test]
-fn f1136_sampler_preserves_transposed_warp_pitch_and_duration() {
+fn f1136_sampler_plays_a_transposed_warp_at_its_source_pitch_and_length() {
     let pcm: Vec<_> = (0..24_000)
         .map(|frame| {
             let tone = 0.5 * (std::f32::consts::TAU * 220. * frame as f32 / 24_000.).sin();
             [tone, tone]
         })
         .collect();
-    for (pitch, expected_hz) in [(12, 440.), (-12, 110.)] {
+    // The sample and its program leave the clip's transposition behind (ClipAudioExport.cs:38-72).
+    let mut untransposed: Vec<Vec<[f32; 2]>> = Vec::new();
+    for pitch in [0, 12, -12] {
         let ctx = Context::default();
         let (temp, mut app) = project_with_audio(&ctx, pcm.clone(), |manifest| {
             warp_arrangement_clip(manifest);
@@ -1140,10 +1149,14 @@ fn f1136_sampler_preserves_transposed_warp_pitch_and_duration() {
         );
         assert_eq!(
             reopened.document().manifest()["tracks"][1]["instrument"]["sampler"]["rootNote"],
-            60 - pitch
+            60
         );
-        for bpm in [90, 180] {
+        for (index, bpm) in [90, 180].into_iter().enumerate() {
             let output = render_sampler_drop(reopened.document(), bpm);
+            if pitch == 0 {
+                untransposed.push(output.clone());
+            }
+            assert!(output == untransposed[index], "{pitch} st, {bpm} BPM");
             let end = (1.25 * 48_000. * 60. / f64::from(bpm)) as usize;
             let magnitude = |window: &[[f32; 2]], hz: f64| {
                 let [real, imaginary] =
@@ -1167,19 +1180,11 @@ fn f1136_sampler_preserves_transposed_warp_pitch_and_duration() {
                     .unwrap()
                     .0
             };
-            // Native Complex Pro peaks at 120 Hz early in the -12 st segment.
-            let early = peak(&output[end / 5..end * 2 / 5]);
-            let native = match (pitch, bpm) {
-                (-12, _) => 120.,
-                (12, 90) => 435.,
-                _ => 440.,
-            };
-            assert_eq!(early, native, "{pitch} st, {bpm} BPM");
-            let hz = peak(&output[end / 5..end * 4 / 5]);
-            assert!(
-                (hz - expected_hz).abs() < 10.,
-                "{pitch} st, {bpm} BPM: {hz} Hz"
-            );
+            // A fifth of the note resolves 12 Hz at 180 BPM.
+            for (window, near) in [(end / 5..end * 2 / 5, 12.), (end / 5..end * 4 / 5, 10.)] {
+                let hz = peak(&output[window]);
+                assert!((hz - 220.).abs() < near, "{pitch} st, {bpm} BPM: {hz} Hz");
+            }
             assert!(
                 output[end - 1_500..end - 500]
                     .iter()

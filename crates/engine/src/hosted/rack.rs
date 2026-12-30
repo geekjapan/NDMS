@@ -107,6 +107,7 @@ pub(super) fn bind_realtime(
         processor: Box::new(processor),
         identifier,
         error: None,
+        direct: direct_parameters(row, owner, target),
     });
     match target {
         Target::Effect(address) => {
@@ -333,7 +334,9 @@ pub(super) fn bind(
         host,
     } in effects
     {
-        let bucket = &mut inserts.racks.entry(owner).or_default().effects;
+        let rack = inserts.racks.entry(owner).or_default();
+        rack.align_workers = true;
+        let bucket = &mut rack.effects;
         let std::collections::btree_map::Entry::Vacant(binding) = bucket.entry(address) else {
             return Err(HostedInsertError::Duplicate(owner).into());
         };
@@ -357,7 +360,9 @@ pub(super) fn bind(
             node: NodeId::Track(track),
             slot: None,
         };
-        let bucket = &mut inserts.racks.entry(owner).or_default().instruments;
+        let rack = inserts.racks.entry(owner).or_default();
+        rack.align_workers = true;
+        let bucket = &mut rack.instruments;
         let std::collections::btree_map::Entry::Vacant(binding) = bucket.entry(address) else {
             return Err(HostedInsertError::Duplicate(owner).into());
         };
@@ -409,6 +414,7 @@ fn make_processor(
         processor: Box::new(processor),
         identifier,
         error: Some(error.clone()),
+        direct: direct_parameters(row, owner, target),
     })
 }
 
@@ -416,6 +422,34 @@ struct RackPlugin {
     processor: Box<HostedProcessor>,
     identifier: String,
     error: Option<RackFault>,
+    /// Mapped parameters that keep the plug-in's own value until their macro moves.
+    direct: Vec<u32>,
+}
+
+/// The parameters of one plug-in that `ProjectSession::playback_document` marks in its rack.
+fn direct_parameters(row: &Value, owner: EffectId, target: Target) -> Vec<u32> {
+    let device = match owner.slot {
+        Some(slot) => &row["devices"][slot],
+        None => &row["instrument"],
+    };
+    let index = |value: &Value| value.as_u64().and_then(|index| usize::try_from(index).ok());
+    let (drum, chain, slot) = match target {
+        Target::Effect(address) => (address.drum, address.chain, Some(address.slot)),
+        Target::Instrument(address) => (address.drum, address.chain, None),
+    };
+    device["directParameters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|held| {
+            (
+                index(&held["drum"]),
+                index(&held["chain"]),
+                index(&held["slot"]),
+            ) == (drum, Some(chain), slot)
+        })
+        .filter_map(|held| u32::try_from(held["parameter"].as_u64()?).ok())
+        .collect()
 }
 
 impl RackPlugin {
@@ -478,6 +512,12 @@ impl HostedEffect for RackPlugin {
         self.processor.set_mapped_parameter(index, value);
     }
 
+    fn start_macro_parameter(&mut self, index: u32, value: f32) {
+        if !self.direct.contains(&index) {
+            self.processor.set_mapped_parameter(index, value);
+        }
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         self.processor
             .process_with_sidechain(frames, context.start_frame, &[], context.sidechain);
@@ -521,6 +561,12 @@ impl HostedInstrument for RackPlugin {
 
     fn set_macro_parameter(&mut self, index: u32, value: f32) {
         self.processor.set_mapped_parameter(index, value);
+    }
+
+    fn start_macro_parameter(&mut self, index: u32, value: f32) {
+        if !self.direct.contains(&index) {
+            self.processor.set_mapped_parameter(index, value);
+        }
     }
 
     fn can_continue_from(&self, previous: &dyn HostedInstrument) -> bool {
@@ -589,12 +635,36 @@ mod tests {
 
     #[test]
     fn f2237_rack_instrument_and_effect_macros_use_the_workers_parameter_ids() {
+        for (id, events) in macro_events(json!(null)) {
+            assert_eq!(events, [(id, 0.25), (id, 0.5625)]);
+        }
+    }
+
+    /// A value written past the macro stays until the macro moves (RackCore.cpp:333).
+    #[test]
+    fn f2256_a_parameter_written_past_its_macro_waits_for_the_macro() {
+        let mark = |slot| json!({"drum": null, "chain": 0, "slot": slot, "parameter": 0});
+        for (id, events) in macro_events(json!([mark(None), mark(Some(0))])) {
+            assert_eq!(events, [(id, 0.5625)]);
+        }
+        // Another place and another parameter do not count.
+        let other = json!({"drum": 0, "chain": 0, "slot": null, "parameter": 0});
+        let beside = json!({"drum": null, "chain": 0, "slot": 0, "parameter": 1});
+        for (id, events) in macro_events(json!([other, beside])) {
+            assert_eq!(events, [(id, 0.25), (id, 0.5625)]);
+        }
+    }
+
+    /// What an instrument and an effect in a rack get when their macro starts at one value and
+    /// then moves to another.
+    fn macro_events(direct: Value) -> Vec<(u32, Vec<(u32, f32)>)> {
         const RATE: f64 = 48_000.0;
         let mut state = RackState::empty(RackKind::Instrument);
         state.chains.push(Chain::default());
         let doc = ProjectDocument::new()
             .with_manifest(json!({
-                "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":3}}]
+                "formatVersion":39,
+                "tracks":[{"type":1,"instrument":{"kind":3,"directParameters":direct}}]
             }))
             .unwrap();
         let owner = EffectId {
@@ -703,11 +773,14 @@ mod tests {
         rack.process(&mut output, &[], context);
         rack.set_macro(0, 0.75);
         rack.process(&mut output, &[], context);
-        for (sink, id) in sinks {
-            let blocks = sink.parameters.lock().unwrap();
-            let events: Vec<_> = blocks.iter().flatten().map(|e| (e.id, e.value)).collect();
-            assert_eq!(events, [(id, 0.25), (id, 0.5625)]);
-        }
+        sinks
+            .into_iter()
+            .map(|(sink, id)| {
+                let blocks = sink.parameters.lock().unwrap();
+                let events = blocks.iter().flatten().map(|e| (e.id, e.value)).collect();
+                (id, events)
+            })
+            .collect()
     }
 
     #[test]
@@ -853,10 +926,11 @@ mod tests {
 
         let mut invalid = state;
         invalid.mappings[0].parameter = 1;
-        assert!(
-            AudioRack::prepare_with_hosted(&invalid, spec, bind(Host::Trace(sink.clone())))
-                .is_err()
-        );
+        // A plug-in without that control plays, and its macro moves nothing (RackState.cpp:432).
+        let rack = AudioRack::prepare_with_hosted(&invalid, spec, bind(Host::Trace(sink.clone())))
+            .unwrap();
+        assert_eq!(rack.skipped_macros().len(), 1);
+        assert_eq!(rack.skipped_macros()[0].control, "Parameter 2");
         assert!(AudioRack::prepare(&invalid, spec).is_ok());
     }
 
@@ -916,6 +990,7 @@ mod tests {
                 processor: Box::new(processor),
                 identifier: id.to_string(),
                 error: None,
+                direct: Vec::new(),
             })
         };
         let prepare = |hosted| {

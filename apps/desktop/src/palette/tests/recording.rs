@@ -136,7 +136,8 @@ fn f1880_commands_from_the_list_edit_the_project_during_an_arrangement_take() {
         let before = project(&app);
         select_clip(&mut app);
         choose(&mut app, &ctx, query);
-        assert_eq!(notice(&app), "", "{query}");
+        let expected = if query == ">edit.undo" { "Undo" } else { "" };
+        assert_eq!(notice(&app), expected, "{query}");
         assert!(app.palette.is_none(), "{query}");
         assert_ne!(project(&app).1, before.1, "{query}");
         assert!(app.recording.can_retry_take(), "{query}");
@@ -184,7 +185,6 @@ fn f1880_commands_from_the_list_act_or_say_why_not_during_a_take() {
     for query in [
         ">edit.delete",
         ">edit.undo",
-        ">transport.tempoUp",
         ">track.newAudio",
         ">roll.octaveUp",
         ">transport.metronome",
@@ -215,6 +215,126 @@ fn f1880_commands_from_the_list_act_or_say_why_not_during_a_take() {
     assert_eq!(project(&app), before);
     app.toggle_palette(&ctx);
     drop(pending);
+}
+
+#[test]
+fn f1880_tempo_step_commands_write_into_tempo_lane_during_an_arrangement_take() {
+    let ctx = Context::default();
+    let recovery = tempfile::tempdir().unwrap();
+    let mut app = desktop(&ctx);
+    start_take(&mut app, &ctx, recovery.path());
+    let choose = |app: &mut Desktop, query: &str| choose(app, &ctx, query);
+
+    // Nota MainWindow.Commands.cs 137-138: transport.tempoUp and transport.tempoDown stay
+    // available during a running Arrangement take and write steps into the master Tempo lane
+    // (EngineRecordingMidi.cpp 402-407, EngineAutomationWrite.cpp 322-349).
+    let tick_to = |app: &mut Desktop, beat: f64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.playback.beat < beat {
+            let transport = app.recording.holds_transport();
+            let workspace = app.workspace.as_mut().unwrap();
+            app.playback.tick(
+                &ctx,
+                &mut workspace.session,
+                &workspace.song.tempo,
+                1_000.0,
+                crate::playback::RecordingActivity {
+                    transport,
+                    strata: false,
+                },
+                |_| {},
+            );
+            app.recording_tick(&ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+    tick_to(&mut app, 0.25);
+    let up_beat = app.playback.beat;
+    choose(&mut app, ">transport.tempoUp");
+    assert_eq!(notice(&app), "");
+    assert!(app.recording.capturing());
+    let tempo = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .playback_tempo()
+        .unwrap();
+    assert!(tempo.has_tempo_lane());
+    assert!((tempo.clock_bpm(up_beat) - 121.0).abs() < 1e-6);
+
+    tick_to(&mut app, up_beat + 0.25);
+    let down_beat = app.playback.beat;
+    choose(&mut app, ">transport.tempoDown");
+    assert_eq!(notice(&app), "");
+    assert!(app.recording.capturing());
+    let tempo = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .playback_tempo()
+        .unwrap();
+    assert!((tempo.clock_bpm(down_beat) - 120.0).abs() < 1e-6);
+
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    wait(&mut app, &ctx, |app| !app.recording.capturing());
+
+    let landed = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    let lane = landed["master"]["automation"][0]["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["beat"].as_f64().unwrap(), p["value"].as_f64().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lane,
+        vec![
+            (0.0, 120.0),
+            (up_beat, 120.0),
+            (up_beat, 121.0),
+            (down_beat, 121.0),
+            (down_beat, 120.0),
+        ]
+    );
+    let map = ndms_transport::TempoMap::from_manifest(&landed).unwrap();
+    assert!((map.clock_bpm(up_beat) - 121.0).abs() < 1e-6);
+    assert!((map.clock_bpm(down_beat) - 120.0).abs() < 1e-6);
+
+    let saved = recovery.path().join("tempo-step.nota");
+    assert!(app.save_to(&ctx, &saved, false));
+    let reopened = ndms_project::ProjectDocument::open(&saved).unwrap();
+    assert_eq!(
+        reopened.manifest()["master"]["automation"],
+        landed["master"]["automation"]
+    );
+    let reopened_map = ndms_transport::TempoMap::from_manifest(reopened.manifest()).unwrap();
+    assert_eq!(reopened_map, map);
+}
+
+#[test]
+fn f1858_pasting_bounced_audio_names_the_take_as_the_reason() {
+    let ctx = Context::default();
+    let recovery = tempfile::tempdir().unwrap();
+    let mut app = desktop(&ctx);
+    let reason = |app: &Desktop| {
+        app.command_action(Shortcut::PasteBounced, &ctx, egui::ViewportId::ROOT)
+            .err()
+    };
+    let select = "Select a range and a destination audio track first.";
+    assert_eq!(reason(&app), Some(select));
+    start_take(&mut app, &ctx, recovery.path());
+    assert_eq!(reason(&app), Some(crate::FINISH_RECORDING));
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    wait(&mut app, &ctx, |app| !app.recording.capturing());
 }
 
 #[test]

@@ -10,6 +10,10 @@
     )
 ))]
 
+mod common;
+mod refused;
+
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -257,13 +261,13 @@ fn invalid_edits_and_event_or_read_access_are_rejected_atomically() {
         ),
         ("ungroup_rack", json!({"trackId":track,"chain":"other"})),
     ] {
-        let prepared = h
-            .prepare(&session, source, json!({"operation":operation,"args":args}))
-            .unwrap();
-        assert!(
-            matches!(h.execute(prepared, &cancel), Err(ScriptError::Rejected(_))),
-            "{operation}: {args}"
-        );
+        refused(source, |source| {
+            h.approve(Fingerprint::of(source).unwrap());
+            let run = h
+                .prepare(&session, source, json!({"operation":operation,"args":args}))
+                .unwrap();
+            h.execute(run, &cancel)
+        });
     }
     let source =
         "tool({can:'read',run({trackId}) { nota.group_devices({trackId,withInstrument:true}); }});";
@@ -330,12 +334,14 @@ fn a_listener_cannot_group_devices_even_if_it_catches_the_error() {
     let listener = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let event = listener
-        .prepare_event(&host, &session, "bar", json!({"bar":1}))
-        .unwrap()
-        .unwrap();
     assert!(matches!(
-        host.execute(event, listener.cancellation()),
+        common::in_time(|| {
+            let event = listener
+                .prepare_event(&host, &session, "bar", json!({"bar":1}))
+                .unwrap()
+                .unwrap();
+            host.execute(event, listener.cancellation())
+        }),
         Err(ScriptError::Rejected(_))
     ));
     assert_eq!(
@@ -358,11 +364,16 @@ fn ungroup_after_unprojected_child_edits_rejects_the_entire_batch() {
         }});
     "#;
     let host = host(source);
-    let prepared = host
-        .prepare(&session, source, json!({"trackId":track}))
-        .unwrap();
+    let refusal = refused(source, |source| {
+        host.approve(Fingerprint::of(source).unwrap());
+        let run = host
+            .prepare(&session, source, json!({"trackId":track}))
+            .unwrap();
+        host.execute(run, &Cancellation::default())
+    });
     assert!(
-        matches!(host.execute(prepared,&Cancellation::default()),Err(ScriptError::Rejected(message)) if message.contains("rack children are unavailable"))
+        refusal.contains("rack children are unavailable"),
+        "{refusal}"
     );
     assert_eq!(session.document().manifest(), &before);
     assert!(!session.can_undo());

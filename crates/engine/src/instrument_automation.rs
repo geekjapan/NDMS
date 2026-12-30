@@ -6,7 +6,7 @@ use ndms_instruments::{
     AutomationBounds, Instrument, REGISTRATIONS, named_automation_parameter,
     twin_authoring::{twin_automation_parameter_supported, twin_parameter_index},
 };
-use ndms_mixer::{Automation, Point};
+use ndms_mixer::{Automation, NodeId, Point};
 use ndms_project::ProjectDocument;
 use ndms_racks::{InstrumentRack, MacroMapping, RackKind, RackState};
 use ndms_transport::TempoMap;
@@ -22,6 +22,41 @@ pub(crate) enum Address {
     PadInstrument(usize, usize, usize),
     ChainMidi(usize, usize, usize),
     ChainEffect(ndms_racks::HostedEffectAddress, u32),
+}
+
+impl Address {
+    /// Rack MIDI children keep native units. Every other lane is normalized.
+    fn bounded(self, value: f32) -> f32 {
+        match self {
+            Self::ChainMidi(..) => value,
+            _ => value.clamp(0., 1.),
+        }
+    }
+
+    fn write(self, instrument: &mut TrackInstrument, value: f32) {
+        match (self, instrument) {
+            (Self::Instrument(index), instrument) => {
+                instrument.set_cv_parameter(None, index as u32, value);
+            }
+            (Self::Macro(index), TrackInstrument::Rack(rack, _)) => rack.set_macro(index, value),
+            (Self::ChainInstrument(chain, index), TrackInstrument::Rack(rack, _)) => {
+                rack.set_chain_instrument_parameter(chain, index, value);
+            }
+            (Self::ChainEffect(path, index), TrackInstrument::Rack(rack, _)) => {
+                let rack = match path.drum {
+                    Some(outer) => rack.nested_drum_mut(outer),
+                    None => Some(rack.as_mut()),
+                };
+                if let Some(rack) = rack {
+                    rack.set_chain_parameter(path.chain, path.slot, index, value);
+                }
+            }
+            (Self::ChainMidi(chain, slot, index), TrackInstrument::Rack(rack, _)) => {
+                rack.set_chain_midi_parameter(chain, slot, index, value);
+            }
+            _ => {}
+        }
+    }
 }
 
 struct Lane {
@@ -54,6 +89,8 @@ pub(crate) struct InstrumentAutomation {
     midi_bounds: crate::midi_automation::RackMidiBounds,
     lanes: Vec<Lane>,
     aurora_bends: Vec<Lane>,
+    /// Links that playback leaves out because their control does not move.
+    pub(crate) skipped: Vec<String>,
 }
 
 impl InstrumentAutomation {
@@ -84,7 +121,16 @@ impl InstrumentAutomation {
             midi_bounds: Default::default(),
             lanes: Vec::new(),
             aurora_bends: Vec::new(),
+            skipped: Vec::new(),
         };
+        if let TrackInstrument::Rack(rack, _) = instrument {
+            let skipped = &mut prepared.skipped;
+            skipped.extend(crate::skipped::macros(location, rack.skipped_macros()));
+            rack.visit_nested_drums(|chain, drum| {
+                let location = format!("{location}, chain {}", chain + 1);
+                skipped.extend(crate::skipped::macros(&location, drum.skipped_macros()));
+            });
+        }
         if !matches!(
             instrument,
             TrackInstrument::Leaf(_) | TrackInstrument::Rack(..) | TrackInstrument::Custom(_)
@@ -158,7 +204,12 @@ impl InstrumentAutomation {
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| error("invalid rack audio automation parameter"))?;
                 if child.kind != 28 || !child.plugin_id.is_empty() {
-                    return Err(error("unsupported rack audio automation target"));
+                    prepared.skipped.push(crate::skipped::fixed(
+                        &format!("{location}, chain {}", path.chain + 1),
+                        &crate::skipped::effect_control(i64::from(child.kind), index),
+                        "automation",
+                    ));
+                    continue;
                 }
                 Some(Address::ChainEffect(path, index))
             } else if let Some(chain) = lane["chain"].as_u64() {
@@ -181,14 +232,19 @@ impl InstrumentAutomation {
                     }) else {
                         continue;
                     };
-                    if !kind.automation_parameter_playable(parameter)
-                        || !crate::midi_automation::valid_points(
-                            *kind == ndms_midi_effects::MidiEffectKind::Arpeggiator
-                                && parameter == 2,
-                            &points,
-                        )
-                    {
-                        return Err(error("unsupported rack MIDI automation parameter"));
+                    if !kind.automation_parameter_playable(parameter) {
+                        prepared.skipped.push(crate::skipped::fixed(
+                            &format!("{location}, chain {}", chain + 1),
+                            &crate::skipped::midi_control(*kind, parameter),
+                            "automation",
+                        ));
+                        continue;
+                    }
+                    if !crate::midi_automation::valid_points(
+                        *kind == ndms_midi_effects::MidiEffectKind::Arpeggiator && parameter == 2,
+                        &points,
+                    ) {
+                        return Err(error("invalid rack MIDI automation points"));
                     }
                     Some(Address::ChainMidi(chain, slot, parameter))
                 } else {
@@ -217,9 +273,10 @@ impl InstrumentAutomation {
                 && let Address::Instrument(index) | Address::ChainInstrument(_, index) = address
             {
                 if !twin_automation_parameter_supported(index) {
-                    return Err(error(
-                        "unsupported built-in instrument automation parameter",
-                    ));
+                    prepared
+                        .skipped
+                        .push(crate::skipped::fixed(location, id, "automation"));
+                    continue;
                 }
                 if points
                     .iter()
@@ -233,17 +290,13 @@ impl InstrumentAutomation {
                 .map_err(|_| error("invalid instrument automation curve"))?;
             if let Some(state) = &rack {
                 match address {
-                    Address::ChainMidi(chain, slot, index) => prepared.midi_bounds.insert(
-                        state,
-                        Some((chain, slot)),
-                        index,
-                        &curve,
-                        location,
-                    )?,
-                    Address::Macro(index) if matches!(instrument, TrackInstrument::Rack(rack, _) if rack.supports_macro(index)) => {
+                    Address::ChainMidi(chain, slot, index) => {
                         prepared
                             .midi_bounds
-                            .insert(state, None, index, &curve, location)?
+                            .insert(state, Some((chain, slot)), index, &curve)
+                    }
+                    Address::Macro(index) if matches!(instrument, TrackInstrument::Rack(rack, _) if rack.supports_macro(index)) => {
+                        prepared.midi_bounds.insert(state, None, index, &curve)
                     }
                     _ => {}
                 }
@@ -484,6 +537,7 @@ impl InstrumentAutomation {
         &mut self,
         instrument: &mut TrackInstrument,
         clock: AutomationClock<'_>,
+        parked: Option<f64>,
         frame: u64,
         span: usize,
         has_events: bool,
@@ -493,7 +547,8 @@ impl InstrumentAutomation {
             let block = match (lane.address, &mut *instrument) {
                 (Address::Instrument(_), TrackInstrument::Leaf(leaf)) => {
                     if !has_events && span > 1 && leaf.active_voices() == Some(0) {
-                        let end = clock.beat(frame.saturating_add(span as u64 - 1));
+                        let end = parked
+                            .unwrap_or_else(|| clock.beat(frame.saturating_add(span as u64 - 1)));
                         lane.applied = Some(lane.curve.value_at(end).clamp(0.0, 1.0));
                         continue;
                     }
@@ -507,7 +562,9 @@ impl InstrumentAutomation {
             let Some(block) = block else { continue };
             let points = lane.curve.points();
             let last = points.last().unwrap();
-            if points.len() == 1 || clock.beat(frame) >= last.beat {
+            if let Some(beat) = parked {
+                block.fill(lane.curve.value_at(beat).clamp(0.0, 1.0));
+            } else if points.len() == 1 || clock.beat(frame) >= last.beat {
                 block.fill(last.value.clamp(0.0, 1.0));
             } else {
                 for (offset, value) in block.iter_mut().enumerate() {
@@ -523,12 +580,21 @@ impl InstrumentAutomation {
         &mut self,
         instrument: &mut TrackInstrument,
         clock: AutomationClock<'_>,
+        parked: Option<f64>,
         (frame, beat): (u64, f64),
         host_span: usize,
         span: &mut usize,
     ) -> usize {
         let mut ramp = host_span;
         if self.lanes.is_empty() {
+            return ramp;
+        }
+        if let Some(beat) = parked {
+            for lane in &mut self.lanes {
+                let value = lane.address.bounded(lane.curve.value_at(beat));
+                lane.applied = Some(value);
+                lane.address.write(instrument, value);
+            }
             return ramp;
         }
         let phase = match clock {
@@ -590,11 +656,7 @@ impl InstrumentAutomation {
             } else {
                 value
             };
-            let value = if matches!(lane.address, Address::ChainMidi(..)) {
-                value
-            } else {
-                value.clamp(0.0, 1.0)
-            };
+            let value = lane.address.bounded(value);
             lane.applied = Some(value);
             // RhythmMachine samples a bank lane at the unswung grid beat.
             // A seek can start inside the delay before an odd step fires.
@@ -606,30 +668,7 @@ impl InstrumentAutomation {
             } else {
                 value
             };
-            match (lane.address, &mut *instrument) {
-                (Address::Instrument(index), instrument) => {
-                    instrument.set_cv_parameter(None, index as u32, value);
-                }
-                (Address::Macro(index), TrackInstrument::Rack(rack, _)) => {
-                    rack.set_macro(index, value)
-                }
-                (Address::ChainInstrument(chain, index), TrackInstrument::Rack(rack, _)) => {
-                    rack.set_chain_instrument_parameter(chain, index, value);
-                }
-                (Address::ChainEffect(path, index), TrackInstrument::Rack(rack, _)) => {
-                    let rack = match path.drum {
-                        Some(outer) => rack.nested_drum_mut(outer),
-                        None => Some(rack.as_mut()),
-                    };
-                    if let Some(rack) = rack {
-                        rack.set_chain_parameter(path.chain, path.slot, index, value);
-                    }
-                }
-                (Address::ChainMidi(chain, slot, index), TrackInstrument::Rack(rack, _)) => {
-                    rack.set_chain_midi_parameter(chain, slot, index, value);
-                }
-                _ => {}
-            }
+            lane.address.write(instrument, value);
         }
         ramp
     }
@@ -947,15 +986,16 @@ fn suppressed_effect(owner: &Value, lane: &Value) -> bool {
 pub(crate) fn mixer_document(
     document: &ProjectDocument,
     tracks: &[TrackSource],
+    skipped: &crate::skipped::Skipped,
 ) -> Result<Option<ProjectDocument>, RenderError> {
     let root = document.manifest();
     let mut projection = None;
     for index in 0..=tracks.len() {
         let track = tracks.get(index);
-        let owner = if track.is_some() {
-            &root["tracks"][index]
+        let (owner, node) = if track.is_some() {
+            (&root["tracks"][index], NodeId::Track(index))
         } else {
-            &root["master"]
+            (&root["master"], NodeId::Master)
         };
         let Some(lanes) = owner["automation"].as_array() else {
             continue;
@@ -964,7 +1004,8 @@ pub(crate) fn mixer_document(
             matches!(track, Some(TrackSource::Instrument(source)) if source.automation.owns_lanes);
         for (i, lane) in lanes.iter().enumerate() {
             let skip = (owns && (instrument_lane(lane) || instrument_effect(lane).is_some()))
-                || suppressed_effect(owner, lane);
+                || suppressed_effect(owner, lane)
+                || skipped.has_lane(node, i);
             if !skip {
                 continue;
             }

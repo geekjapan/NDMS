@@ -5,10 +5,11 @@
 use super::edits::{
     self, Bounds, CleanOptions, CopiedEnvelope, Item, Shape, ShapeOptions, TimeRange, Transform,
 };
+use super::points::{level, read_level};
 use super::{
-    ClipId, Frame, Key, Lane, Modifiers, Point, Pos2, Rect, Response, Stamp, Ui, egui, minimum,
-    pos2, side_panel,
+    ClipId, Frame, Lane, Point, Pos2, Rect, Response, Stamp, Ui, egui, minimum, pos2, side_panel,
 };
+use crate::settings::loc;
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
@@ -118,7 +119,7 @@ impl Handle {
             if free || (at.x - from.x).abs() <= 3.0 {
                 beat
             } else {
-                frame.grid.snap(beat)
+                frame.snap(beat)
             }
         };
         let db = db && lane == Lane::Volume;
@@ -322,14 +323,14 @@ impl Controls {
                 {
                     self.transform_options(ui, items, bounds, owner);
                 } else {
-                    ui.label("Select two points or a time range.");
+                    ui.label(loc("Select two points or a time range."));
                 }
             }
             Section::Shapes => {
                 if picked {
                     self.view = Some(Preview::Shape);
                 }
-                self.shape_options(ui);
+                self.shape_options(ui, bounds.lane);
             }
             Section::Clean => {
                 if items.len() >= 3 {
@@ -338,7 +339,7 @@ impl Controls {
                     }
                     self.clean_options(ui, items, bounds);
                 } else {
-                    ui.label("At least three points are needed.");
+                    ui.label(loc("At least three points are needed."));
                 }
             }
             Section::Edit => {}
@@ -441,7 +442,7 @@ impl Controls {
             TimeAnchor::Last => last.beat,
             TimeAnchor::Set => self.anchor.clamp(0.0, bounds.length),
         };
-        if bounds.lane == Lane::Volume && self.value == ValueAnchor::Zero {
+        if bounds.lane != Lane::Pan && self.value == ValueAnchor::Zero {
             self.value = ValueAnchor::Middle;
         }
         let value = match self.value {
@@ -482,10 +483,10 @@ impl Controls {
 
     fn mirrors(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Reverse time").clicked() {
+            if ui.button(loc("Reverse time")).clicked() {
                 self.pending = Some(Action::Transform(Transform::Reverse));
             }
-            if ui.button("Flip values").clicked() {
+            if ui.button(loc("Flip values")).clicked() {
                 self.pending = Some(Action::Transform(Transform::Flip));
             }
         });
@@ -500,15 +501,15 @@ impl Controls {
                 ValueAnchor::Zero => "Zero",
             })
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.value, ValueAnchor::Low, "Low");
-                ui.selectable_value(&mut self.value, ValueAnchor::Middle, "Middle");
-                ui.selectable_value(&mut self.value, ValueAnchor::High, "High");
+                ui.selectable_value(&mut self.value, ValueAnchor::Low, loc("Low"));
+                ui.selectable_value(&mut self.value, ValueAnchor::Middle, loc("Middle"));
+                ui.selectable_value(&mut self.value, ValueAnchor::High, loc("High"));
                 if lane == Lane::Pan {
-                    ui.selectable_value(&mut self.value, ValueAnchor::Zero, "Zero");
+                    ui.selectable_value(&mut self.value, ValueAnchor::Zero, loc("Zero"));
                 }
             });
         if lane == Lane::Volume {
-            ui.checkbox(&mut self.db, "Scale in dB");
+            ui.checkbox(&mut self.db, loc("Scale in dB"));
         }
     }
 
@@ -573,7 +574,7 @@ impl Controls {
         }
     }
 
-    fn shape_options(&mut self, ui: &mut Ui) {
+    fn shape_options(&mut self, ui: &mut Ui, lane: Lane) {
         let choices = [
             (Shape::Ramp, "Ramp"),
             (Shape::Sine, "Sine"),
@@ -588,7 +589,9 @@ impl Controls {
             .1;
         let shapes = |ui: &mut Ui| {
             for (shape, label) in choices {
-                ui.selectable_value(&mut self.shape.shape, shape, label);
+                if shape_button(ui, shape, label, self.shape.shape == shape).clicked() {
+                    self.shape.shape = shape;
+                }
             }
         };
         let menu = egui::containers::menu::is_in_menu(ui);
@@ -600,26 +603,31 @@ impl Controls {
             ui.horizontal_wrapped(shapes);
         }
         ui.horizontal(|ui| {
-            ui.label("Repeats");
+            ui.label(loc("Repeats"));
             ui.add(egui::DragValue::new(&mut self.shape.repeats).range(1..=16));
         });
+        // A height is a share of the envelope's range and reads as the level it stands for.
+        let least = minimum(lane);
+        let says = move |height: f64, _| level(lane, least + height * (1. - least));
+        let reads = move |text: &str| Some((read_level(lane, text)? - least) / (1. - least));
         let heights = |ui: &mut Ui, shape: &mut ShapeOptions| {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Low / high");
-                ui.add(
-                    egui::DragValue::new(&mut shape.low)
-                        .range(0.0..=shape.high)
-                        .speed(0.01),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut shape.high)
-                        .range(shape.low..=1.0)
-                        .speed(0.01),
-                );
+                let (low, high) = (shape.low, shape.high);
+                for (value, range) in [(&mut shape.low, 0.0..=high), (&mut shape.high, low..=1.0)] {
+                    ui.add(
+                        egui::DragValue::new(value)
+                            .range(range)
+                            .speed(0.01)
+                            .custom_formatter(says)
+                            .custom_parser(reads)
+                            .update_while_editing(false),
+                    );
+                }
             });
         };
         let mode = |ui: &mut Ui, shape: &mut ShapeOptions| {
-            ui.checkbox(&mut shape.combine, "Combine with envelope");
+            ui.checkbox(&mut shape.combine, loc("Combine with envelope"));
         };
         let wide = ui.available_width() >= 160.;
         let show_heights = menu || side_panel::fits(ui, if wide { 3. } else { 5. });
@@ -637,7 +645,7 @@ impl Controls {
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::Button,
                     insert.enabled(),
-                    "Insert shape",
+                    loc("Insert shape"),
                 )
             });
             if insert.clicked() {
@@ -659,7 +667,7 @@ impl Controls {
 
     fn clean_options(&mut self, ui: &mut Ui, items: &[Item], bounds: Bounds) {
         ui.horizontal(|ui| {
-            ui.label("Smooth");
+            ui.label(loc("Smooth"));
             ui.add(
                 egui::DragValue::new(&mut self.clean.smooth)
                     .range(0.0..=1.0)
@@ -667,7 +675,7 @@ impl Controls {
             );
         });
         ui.horizontal(|ui| {
-            ui.label("Simplify");
+            ui.label(loc("Simplify"));
             ui.add(
                 egui::DragValue::new(&mut self.clean.simplify)
                     .range(0.0..=1.0)
@@ -675,7 +683,7 @@ impl Controls {
             );
         });
         let leave = |ui: &mut Ui, options: &mut CleanOptions| {
-            ui.checkbox(&mut options.leave_selected, "Leave selected points");
+            ui.checkbox(&mut options.leave_selected, loc("Leave selected points"));
         };
         let menu = egui::containers::menu::is_in_menu(ui);
         let inline =
@@ -697,7 +705,7 @@ impl Controls {
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::Button,
                     apply.enabled(),
-                    "Apply clean up",
+                    loc("Apply clean up"),
                 )
             });
             if apply.clicked() {
@@ -712,38 +720,30 @@ impl Controls {
         });
     }
 
+    /// The Edit keys act on the points while the envelope has the keyboard (EnvelopeKeys.cs),
+    /// as the user set them for every editor.
     pub fn keyboard(&mut self, response: &Response) {
-        use crate::arrangement::ClipClipboardAction;
-        let shortcut = response.ctx.input_mut(|input| {
-            if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V) {
-                input
-                    .events
-                    .retain(|event| !matches!(event, egui::Event::Paste(_)));
-                return Some(Action::Paste {
-                    between: true,
-                    at: None,
-                });
-            }
-            if input.consume_key(Modifiers::COMMAND, Key::A) {
-                return Some(Action::All);
-            }
-            if input.consume_key(Modifiers::COMMAND, Key::D) {
-                return Some(Action::Duplicate);
-            }
-            if input.consume_key(Modifiers::NONE, Key::Delete)
-                || input.consume_key(Modifiers::NONE, Key::Backspace)
-            {
-                return Some(Action::Delete);
-            }
-            match crate::arrangement::clipboard_shortcut(input)? {
-                ClipClipboardAction::Copy => Some(Action::Copy),
-                ClipClipboardAction::Cut => Some(Action::Cut),
-                ClipClipboardAction::Paste => Some(Action::Paste {
-                    between: false,
-                    at: None,
-                }),
-                ClipClipboardAction::PasteLinked => None,
-            }
+        use crate::settings::Shortcut::{
+            EditCopy, EditCut, EditDelete, EditDuplicate, EditPaste, EditSelectAll,
+        };
+        let keys = [
+            EditSelectAll,
+            EditDuplicate,
+            EditDelete,
+            EditCopy,
+            EditCut,
+            EditPaste,
+        ];
+        let shortcut = crate::settings::pressed(&response.ctx, &keys).map(|key| match key {
+            EditSelectAll => Action::All,
+            EditDuplicate => Action::Duplicate,
+            EditDelete => Action::Delete,
+            EditCopy => Action::Copy,
+            EditCut => Action::Cut,
+            _ => Action::Paste {
+                between: false,
+                at: None,
+            },
         });
         if self.pending.is_none() {
             self.pending = shortcut;
@@ -912,6 +912,44 @@ pub(super) fn selection_frame(frame: Frame<'_>, lane: Lane, items: &[Item]) -> O
 
 pub(super) fn points(items: &[Item]) -> Vec<Point> {
     items.iter().map(|item| item.point).collect()
+}
+
+/// A shape's name behind its outline, as Glyph.cs draws it on a 24 px field.
+fn shape_button(ui: &mut Ui, shape: Shape, label: &str, selected: bool) -> Response {
+    const SIZE: f32 = 16.;
+    let id = egui::Id::new("envelope-shape-outline");
+    let outline = egui::Atom::custom(id, egui::Vec2::splat(SIZE));
+    let button = egui::Button::selectable(selected, (outline, label)).atom_ui(ui);
+    if let Some(area) = button.rect(id) {
+        let at = |[x, y]: [f32; 2]| area.min + egui::vec2(x, y) * (SIZE / 24.);
+        let points: Vec<_> = match shape {
+            Shape::Ramp => [[3., 17.], [21., 7.]].map(at).into(),
+            Shape::Triangle => [[3., 17.], [12., 7.], [21., 17.]].map(at).into(),
+            Shape::Square => [
+                [3., 17.],
+                [3., 7.],
+                [12., 7.],
+                [12., 17.],
+                [21., 17.],
+                [21., 7.],
+            ]
+            .map(at)
+            .into(),
+            Shape::Adsr => [[3., 17.], [7., 7.], [11., 12.], [16., 12.], [21., 17.]]
+                .map(at)
+                .into(),
+            Shape::Sine => (0..=18_u8)
+                .map(f32::from)
+                .map(|x| at([3. + x, 12. + 5. * (x / 18. * std::f32::consts::TAU).cos()]))
+                .collect(),
+        };
+        let color = ui
+            .style()
+            .interact_selectable(&button.response, selected)
+            .text_color();
+        ui.painter().line(points, egui::Stroke::new(1.5, color));
+    }
+    button.response
 }
 
 #[cfg(test)]

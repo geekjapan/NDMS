@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 use crate::settings::{Preferences, Shortcut};
 use ndms_transport::MeterMap;
 
@@ -278,19 +279,19 @@ impl Arrangement {
         song: &Song,
         preferences: &Preferences,
         enabled: bool,
+        menu_item: bool,
     ) -> Option<Command> {
         let saved = LoopRegion::read(session);
         let range = saved.with_default_span(&song.bars).range_text(&song.bars);
         let label = preferences.ui_language().text("Loop");
+        let keys = preferences.label(ui.ctx(), Shortcut::Loop);
+        let mut button = quiet_button(format!("{label} {range}")).selected(saved.enabled);
+        if menu_item {
+            button = button.shortcut_text(keys.as_str());
+        }
         let response = ui
-            .add_enabled(
-                enabled,
-                quiet_button(format!("{label} {range}")).selected(saved.enabled),
-            )
-            .on_hover_text(format!(
-                "{label}  ·  {}",
-                preferences.label(ui.ctx(), Shortcut::Loop)
-            ));
+            .add_enabled(enabled, button)
+            .on_hover_text(format!("{label}  ·  {keys}"));
         response.widget_info(|| {
             WidgetInfo::selected(
                 WidgetType::Checkbox,
@@ -321,8 +322,9 @@ impl Arrangement {
     ) -> (LoopRegion, bool) {
         let saved = LoopRegion::read(session);
         let response = ui.interact(rect, ui.id().with("time-ruler"), Sense::click_and_drag());
-        response
-            .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Seek using time ruler"));
+        response.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, true, loc("Seek using time ruler"))
+        });
         let primary = egui::PointerButton::Primary;
         let (focused, cancel, alt, pointer, pressed, down) = ui.input(|input| {
             (
@@ -402,12 +404,12 @@ impl Arrangement {
             let region = if ui.button(toggle).clicked() {
                 Some(saved.toggled(&song.bars))
             } else if ui
-                .add_enabled(selection.is_some(), Button::new("Loop selection"))
+                .add_enabled(selection.is_some(), Button::new(loc("Loop selection")))
                 .clicked()
             {
                 selection
             } else if ui
-                .add_enabled(saved.exists(), Button::new("Clear loop region"))
+                .add_enabled(saved.exists(), Button::new(loc("Clear loop region")))
                 .clicked()
             {
                 Some(LoopRegion::default())

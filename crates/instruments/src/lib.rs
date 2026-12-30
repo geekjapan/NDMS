@@ -25,6 +25,10 @@ pub use physical::{PHYSICAL_SCOPE_VALUES, physical_partials};
 pub use pitch_wheel::PitchWheel;
 mod rhythm;
 pub use rhythm::{render_rhythm_voice, rhythm_voice_row};
+mod root_name;
+pub use root_name::detect_root;
+mod sample_edges;
+pub use sample_edges::{snap_to_zero, snap_to_zero_with, trim_silence, trim_silence_with};
 mod sampler;
 mod sampler_program;
 mod synth;
@@ -34,10 +38,12 @@ pub use twin::authoring as twin_authoring;
 
 mod scope;
 pub mod soundfont;
+mod twin_input;
 mod volt;
 
 pub use scope::{InstrumentScope, MOSAIC_SCOPE_VALUES, TWIN_SCOPE_VALUES};
 use scope::{ScopeTiming, SynthScope};
+pub use twin_input::TwinInput;
 
 pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
@@ -48,13 +54,13 @@ pub use mosaic::{
     MosaicFontRange, MosaicGroupLayout, MosaicLayout, MosaicLoader, MosaicProgress, MosaicReadback,
     MosaicSoundFont, MosaicSourceKey, MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout,
     MosaicZoneSample, map_mosaic_files, mosaic_bundle_sample_index, mosaic_escape_field,
-    mosaic_program_lines, mosaic_program_summary, mosaic_program_text, mosaic_program_with_samples,
-    mosaic_zone_layout, read_mosaic_program, read_mosaic_program_samples, read_mosaic_zone_sample,
-    with_mosaic_program,
+    mosaic_program_lines, mosaic_program_summary, mosaic_program_text,
+    mosaic_program_with_named_roots, mosaic_program_with_samples, mosaic_zone_layout,
+    read_mosaic_program, read_mosaic_program_samples, read_mosaic_zone_sample, with_mosaic_program,
 };
 pub use pendulum::{
     PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumBar, PendulumSnapshot,
-    PendulumWall,
+    PendulumSwing, PendulumWall,
 };
 
 use std::fs::File;
@@ -66,6 +72,7 @@ use ndms_effects::{ActionQueue, ActionSender, DeviceAction, EffectObserver};
 use ndms_media::{Audio, MediaError};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::{ProjectDocument, ProjectError};
+use ndms_transport::MeterMarker;
 use rayon_core::ThreadPool;
 use serde_json::Value;
 use thiserror::Error;
@@ -229,11 +236,21 @@ pub(crate) trait VoiceEngine: Send {
     fn rhythm_mut(&mut self) -> Option<&mut rhythm::Rhythm> {
         None
     }
+    fn mosaic_mut(&mut self) -> Option<&mut mosaic::Mosaic> {
+        None
+    }
+    fn twin_mut(&mut self) -> Option<&mut twin::Twin> {
+        None
+    }
     fn rhythm(&self) -> Option<&rhythm::Rhythm> {
         None
     }
     fn can_continue_midi_routing(&self) -> bool {
         true
+    }
+    /// It hears the sustain pedal itself. For the others, note-offs wait while it is down.
+    fn has_damper(&self) -> bool {
+        false
     }
     fn set_live_parameter(&mut self, index: usize, value: f32) {
         self.set_automated_parameter(index, value);
@@ -318,6 +335,9 @@ pub(crate) trait VoiceEngine: Send {
     fn part_output(&self, _: usize, _: bool) -> Option<&[[f32; 2]]> {
         None
     }
+    fn is_twin(&self) -> bool {
+        false
+    }
     /// LFOs with a live position, three to a part.
     fn lfo_count(&self) -> usize {
         0
@@ -350,6 +370,7 @@ pub(crate) trait VoiceEngine: Send {
     /// The song loops back to `beat`. An engine that does nothing here takes the next
     /// `set_transport` as any other jump.
     fn loop_to(&mut self, _beat: f64) {}
+    fn set_scene_meter(&mut self, _: Option<MeterMarker>) {}
 }
 
 pub const SAMPLE_PLAYHEADS: usize = 8;
@@ -411,7 +432,7 @@ pub struct Instrument {
     actions: Option<ActionQueue>,
     pitch_wheel: Option<PitchWheel>,
     sleep_inhibition: Option<Arc<AtomicBool>>,
-    pedals: pedals::Pedals,
+    pedals: Box<pedals::Pedals>,
     scope: Option<ScopeTiming>,
     mosaic_readback: Option<MosaicReadback>,
 }
@@ -643,6 +664,8 @@ impl Instrument {
                 .prepare_previews(parameter_values(registration.kind, state).unwrap_or_default());
             instrument.follows_control_edits = false;
         }
+        // Audio holds a control without allocating.
+        instrument.previewed = Vec::with_capacity(instrument.control_values.len());
         Ok(instrument)
     }
 
@@ -700,7 +723,7 @@ impl Instrument {
         device.sync_pitch_preview(self.pitch_wheel.as_ref());
         let mut cursor = 0;
         for event in events {
-            if matches!(event.kind, MidiEventKind::ArticulationAction(_)) {
+            if matches!(event.kind, MidiEventKind::ArticulationAction { .. }) {
                 continue;
             }
             let offset = event.frame_offset as usize;
@@ -714,10 +737,15 @@ impl Instrument {
                 render(device.as_mut(), output, cursor, offset);
                 cursor = offset;
             }
-            device.event(&MidiEvent {
+            let event = MidiEvent {
                 frame_offset: 0,
                 ..event
-            });
+            };
+            if device.has_damper() {
+                device.event(&event);
+            } else {
+                self.pedals.hold(event, |event| device.event(event));
+            }
         }
         if cursor < output.len() {
             let end = output.len();
@@ -730,21 +758,75 @@ impl Instrument {
         }
     }
 
-    /// Keep a queued bank change when a sample slot is replaced in a running Rhythm.
-    pub fn continue_rhythm_from(&mut self, previous: &mut Self) {
-        if let (Some(next), Some(old)) = (
+    /// Continue what a new program can take over from the running device: the voices of a
+    /// Sampler, a Rhythm or a Twin, or only the pattern position of a Rhythm with a new sample.
+    /// Returns whether the voices play on.
+    pub fn continue_program_from(&mut self, previous: &mut Self) -> bool {
+        self.continue_rhythm_from(previous)
+            || self.continue_twin_from(previous)
+            || self.continue_sampler_from(previous)
+    }
+
+    /// Let a running Rhythm play on through an edit of its steps, sources, effects or macros.
+    /// A new sample only keeps a queued bank change.
+    pub fn continue_rhythm_from(&mut self, previous: &mut Self) -> bool {
+        let (Some(next), Some(old)) = (
             self.device.as_deref_mut().and_then(VoiceEngine::rhythm_mut),
             previous
                 .device
                 .as_deref_mut()
                 .and_then(VoiceEngine::rhythm_mut),
-        ) {
-            next.continue_pattern_from(old);
+        ) else {
+            return false;
+        };
+        if let Some(actions) = &mut previous.actions {
+            actions.drain(|action| old.apply_action(action));
         }
+        next.continue_from(old)
     }
 
-    /// Preserve a Sampler's voice cursors when replacing its prepared program.
+    /// Give the running Twin the edited patterns and controls. Nota publishes both to the
+    /// playing device (TwinSeq.cpp:369-498, Twin.cpp:757-812).
+    fn continue_twin_from(&mut self, previous: &mut Self) -> bool {
+        let live = self.follows_control_edits
+            && self.control_values.len() == previous.control_values.len()
+            && (self.control_values.iter().zip(&previous.control_values))
+                .enumerate()
+                .all(|(index, (next, old))| {
+                    next == old || twin_authoring::twin_automation_parameter_supported(index)
+                });
+        let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::twin_mut),
+            (previous.device.as_deref_mut()).and_then(VoiceEngine::twin_mut),
+        ) else {
+            return false;
+        };
+        if !live {
+            return false;
+        }
+        next.exchange_patterns(old);
+        self.continue_midi_routing_from(previous);
+        true
+    }
+
+    /// Preserve the voices of a Sampler or Mosaic when replacing its prepared program.
     pub fn continue_sampler_from(&mut self, previous: &mut Self) -> bool {
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::mosaic_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::mosaic_mut),
+        ) {
+            if let Some(actions) = &mut previous.actions {
+                actions.drain(|action| old.apply_action(action));
+            }
+            let continued = next.continue_from(old);
+            if continued {
+                std::mem::swap(&mut self.pedals, &mut previous.pedals);
+            }
+            return continued;
+        }
         let (Some(next), Some(old)) = (
             self.device
                 .as_deref_mut()
@@ -803,15 +885,17 @@ impl Instrument {
         ) {
             next.exchange_insert_readback(old);
         }
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::mosaic_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::mosaic_mut),
+        ) {
+            old.release_orphans_to(next);
+        }
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
-    }
-
-    /// Continue what a new program can take over from the running device: the voices of a
-    /// Sampler, or the pattern position of a Rhythm. Returns whether the voices play on.
-    pub fn continue_program_from(&mut self, previous: &mut Self) -> bool {
-        self.continue_rhythm_from(previous);
-        self.continue_sampler_from(previous)
     }
 
     /// Whether the device has no observer writers that would follow its voice state.
@@ -961,6 +1045,14 @@ impl Instrument {
         }
     }
 
+    /// The signature a launched scene set. It replaces the song's own until the song has
+    /// signature markers, and holds from the next `set_transport` on.
+    pub fn set_scene_meter(&mut self, meter: Option<MeterMarker>) {
+        if let Some(device) = &mut self.device {
+            device.set_scene_meter(meter);
+        }
+    }
+
     /// Bind a wheel to this instance before publishing the graph to audio.
     pub fn enable_pitch_wheel(&mut self) -> Option<PitchWheel> {
         self.device.as_deref_mut()?.pitch_preview()?;
@@ -1099,6 +1191,10 @@ impl Instrument {
         self.device.as_ref()?.part_output(part, pre)
     }
 
+    fn is_twin(&self) -> bool {
+        self.device.as_ref().is_some_and(|device| device.is_twin())
+    }
+
     pub fn active_voices(&self) -> Option<usize> {
         self.device.as_ref()?.active_voices()
     }
@@ -1155,6 +1251,13 @@ impl Instrument {
         self.device
             .as_ref()
             .is_some_and(|device| device.plays_one_shot())
+    }
+
+    /// Whether this instrument hears the sustain pedal itself.
+    pub fn has_damper(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|device| device.has_damper())
     }
 
     /// Evaluate interacting controls together, without changing the prepared voice.
@@ -1420,11 +1523,16 @@ pub fn compatible_state_edit(
         }
         (parameter_values(kind, old)?, parameter_values(kind, next)?)
     };
-    Ok(old
-        .iter()
-        .zip(next)
-        .enumerate()
-        .all(|(index, (&a, b))| a == b || named_automation_parameter(kind, index).is_some()))
+    let is_view = |index: usize| {
+        REGISTRATIONS
+            .iter()
+            .find(|entry| entry.kind == kind)
+            .and_then(|entry| entry.parameters.get(index))
+            .is_some_and(|parameter| parameter.id == "view")
+    };
+    Ok(old.iter().zip(next).enumerate().all(|(index, (&a, b))| {
+        a == b || named_automation_parameter(kind, index).is_some() || is_view(index)
+    }))
 }
 
 /// Resolves a project's instrument state and reads its normalized controls.

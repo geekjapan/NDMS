@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::settings::loc;
 
 use ndms_engine::ClickDestination;
 
@@ -18,8 +19,8 @@ pub(super) fn device_output_channels(
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct ClickOutput {
-    destination: ClickDestination,
-    db: i8,
+    pub(crate) destination: ClickDestination,
+    pub(crate) db: i8,
 }
 
 impl ClickOutput {
@@ -30,19 +31,27 @@ impl ClickOutput {
             ClickDestination::Both => "Both",
         };
         ui.horizontal_wrapped(|ui| {
-            let click = ui.label(secondary("Click"));
+            let click = ui.label(secondary(loc("Click")));
             egui::ComboBox::from_id_salt("output-click")
                 .selected_text(text(self.destination))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.destination, ClickDestination::Main, "Main");
+                    ui.selectable_value(&mut self.destination, ClickDestination::Main, loc("Main"));
                     ui.add_enabled_ui(has_cue, |ui| {
-                        ui.selectable_value(&mut self.destination, ClickDestination::Cue, "Cue");
-                        ui.selectable_value(&mut self.destination, ClickDestination::Both, "Both");
+                        ui.selectable_value(
+                            &mut self.destination,
+                            ClickDestination::Cue,
+                            loc("Cue"),
+                        );
+                        ui.selectable_value(
+                            &mut self.destination,
+                            ClickDestination::Both,
+                            loc("Both"),
+                        );
                     });
                 })
                 .response
                 .labelled_by(click.id);
-            let level = ui.label(secondary("Click level"));
+            let level = ui.label(secondary(loc("Click level")));
             let db_label = |db| {
                 if db <= -60 {
                     "Off".into()
@@ -79,8 +88,8 @@ impl ClickOutput {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct OutputPairs {
-    pub(super) main: ChannelPair,
-    pub(super) cue: Option<ChannelPair>,
+    pub(crate) main: ChannelPair,
+    pub(crate) cue: Option<ChannelPair>,
 }
 
 impl OutputPairs {
@@ -192,6 +201,14 @@ impl Playback {
         eframe::set_value(storage, CLICK_STORAGE_KEY, &self.output_click);
     }
 
+    /// Whether Main, Cue and Click of this device reach the running stream at its next
+    /// callback. Nota does the same during a take (AudioSessionManager.cpp lines 438 to 444).
+    pub(crate) fn routes_live(&self, device: &str) -> bool {
+        self.output
+            .as_ref()
+            .is_some_and(|output| output.is_available() && output.config().device_id == device)
+    }
+
     pub(crate) fn set_output_pairs(&mut self, device: String, pairs: OutputPairs) -> bool {
         let mut output = self
             .output
@@ -238,7 +255,7 @@ impl Playback {
         previous: OutputPairs,
         pairs: OutputPairs,
     ) {
-        pairs.write(&mut self.route.settings);
+        pairs.write(self.route.in_use_mut());
         if let Some(mapped_session::ApprovedOutput::Device(route)) = &mut self.mapped_output
             && route.settings.device_id.as_deref() == Some(device)
         {
@@ -273,7 +290,7 @@ impl Playback {
         }
     }
 
-    fn restore_device_pairs<'a>(
+    pub(super) fn restore_device_pairs<'a>(
         &self,
         settings: &mut OutputSettings,
         devices: &'a [AudioDeviceInfo],
@@ -301,7 +318,7 @@ impl Playback {
             return None;
         }
         let devices = ndms_io::enumerate_audio().ok()?;
-        self.restore_device_pairs(&mut route.settings, &devices)
+        self.restore_device_pairs(route.in_use_mut(), &devices)
             .map(str::to_owned)
     }
 
@@ -309,16 +326,13 @@ impl Playback {
         &self,
         mut route: OutputRoute,
     ) -> Result<(OutputRoute, OutputNegotiation), String> {
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(test)]
         if self.test_silent_route {
             return Err("Synthetic playback uses only its test output.".into());
         }
         let pairs_device = self.restore_output_pairs(&mut route);
         let negotiated =
-            Output::negotiate_playback(&route.settings).map_err(|error| error.to_string())?;
-        if negotiated.config().is_silent() {
-            return Err("No audio output detected.".into());
-        }
+            Output::negotiate_saved(&route.settings).map_err(|error| error.to_string())?;
         Self::verify_pairs_device(pairs_device.as_deref(), &negotiated)?;
         Ok((route, negotiated))
     }
@@ -484,7 +498,7 @@ pub(super) fn asio_output_pairs(
     };
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(main_choices.clone().next().is_some(), |ui| {
-            let main = ui.label(secondary("Main"));
+            let main = ui.label(secondary(loc("Main")));
             egui::ComboBox::from_id_salt("asio-main")
                 .selected_text(label(setup.main))
                 .show_ui(ui, |ui| {
@@ -503,11 +517,15 @@ pub(super) fn asio_output_pairs(
             if narrow && setup.cue.is_none() {
                 return;
             }
-            let cue = ui.label(secondary("Cue"));
+            let cue = ui.label(secondary(crate::settings::loc("Cue")));
             egui::ComboBox::from_id_salt("asio-cue")
                 .selected_text(setup.cue.map_or_else(|| "No cue output".into(), label))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut setup.cue, None, "No cue output");
+                    ui.selectable_value(
+                        &mut setup.cue,
+                        None,
+                        crate::settings::loc("No cue output"),
+                    );
                     for pair in asio_choices(supported, Some(setup.main)).filter(|_| !narrow) {
                         ui.selectable_value(&mut setup.cue, Some(pair), label(pair));
                     }
@@ -649,6 +667,7 @@ mod tests {
         devices: Devices,
         midi: crate::midi_monitor::Monitor,
         session: ProjectSession,
+        capture_active: bool,
     }
 
     impl DevicePanel {
@@ -684,6 +703,7 @@ mod tests {
                 device,
                 midi: Default::default(),
                 session: ProjectSession::new(ProjectDocument::new()),
+                capture_active: false,
             }
         }
 
@@ -714,7 +734,7 @@ mod tests {
                     Some(&self.session),
                     None,
                     &mut self.midi,
-                    false,
+                    self.capture_active,
                 );
             });
             let mut connected = None;
@@ -984,6 +1004,69 @@ mod tests {
                 assert_eq!(playback.output_pairs[id], OutputPairs { cue: None, ..wide });
             }
         }
+    }
+
+    /// Nota keeps Main, Cue and Click usable at any time and never reopens the device for
+    /// them (PreferencesWindow.Outputs.cs lines 84 to 91, 123 to 130 and 142 to 147).
+    #[test]
+    fn f0031_only_the_connected_devices_outputs_stay_editable_during_a_take() {
+        let id = "test:six";
+        let mut panel = DevicePanel::new(id, 6);
+        panel.capture_active = true;
+        let mut playback = Playback::default();
+        let disabled = |nodes: &[(NodeId, Node)], labels: &[&str]| {
+            nodes
+                .iter()
+                .find(|(_, node)| node.label().is_some_and(|label| labels.contains(&label)))
+                .unwrap_or_else(|| panic!("missing {labels:?}"))
+                .1
+                .is_disabled()
+        };
+        let connect = ["Connect output", "Apply output", "Reconnect output"];
+
+        // Another device plays the take. Using this one would need a new stream.
+        let _other = playback.connect_stepped_test_device(&panel.session, "test:other", 6);
+        panel.frame(&mut playback, None);
+        let (nodes, _) = panel.frame(&mut playback, None);
+        assert!(disabled(&nodes, &["Separate Cue output"]));
+        for caption in ["Main", "Click"] {
+            let picker = captioned_combo(&nodes, caption).unwrap();
+            let node = nodes.iter().find(|(node, _)| *node == picker).unwrap();
+            assert!(node.1.is_disabled(), "{caption}");
+        }
+
+        let _clock = playback.connect_stepped_test_device(&panel.session, id, 6);
+        let live = |playback: &Playback| {
+            let config = playback.output.as_ref().unwrap().config();
+            (config.pair, config.cue_pair)
+        };
+        let pair = |left| ChannelPair {
+            left,
+            right: left + 1,
+        };
+        let (nodes, _) = panel.frame(&mut playback, None);
+        panel.frame(&mut playback, Some(button(&nodes, "Separate Cue output")));
+        assert_eq!(live(&playback), (pair(0), Some(pair(2))));
+        for (caption, choice, main, cue) in
+            [("Main", "Output 5/6", 4, 2), ("Cue", "Output 1/2", 4, 0)]
+        {
+            let (nodes, _) = panel.frame(&mut playback, None);
+            panel.frame(&mut playback, captioned_combo(&nodes, caption));
+            let (choices, _) = panel.frame(&mut playback, None);
+            panel.frame(&mut playback, Some(button(&choices, choice)));
+            assert_eq!(live(&playback), (pair(main), Some(pair(cue))));
+            egui::Popup::close_all(&panel.ctx);
+        }
+        let (nodes, _) = panel.frame(&mut playback, None);
+        panel.frame(&mut playback, captioned_combo(&nodes, "Click"));
+        let (choices, _) = panel.frame(&mut playback, None);
+        panel.frame(&mut playback, Some(button(&choices, "Both")));
+        assert_eq!(
+            playback.output_click[id].destination,
+            ClickDestination::Both
+        );
+        let (nodes, _) = panel.frame(&mut playback, None);
+        assert!(disabled(&nodes, &connect));
     }
 
     #[test]
@@ -1567,6 +1650,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn f0038_silent_playback_retries_a_virtual_default_on_next_play() {
+    use sample_rate_tests::write_config;
     const CHILD: &str = "NDMS_VIRTUAL_OUTPUT_TEST";
     if std::env::var_os(CHILD).is_none() {
         let dir = tempfile::tempdir().unwrap();
@@ -1604,6 +1688,7 @@ fn f0038_silent_playback_retries_a_virtual_default_on_next_play() {
         std::fs::read_to_string(&config).unwrap(),
         "# No default PCM\n"
     );
+    asio::startup_tests::host::use_virtual_devices();
     let ctx = Context::default();
     let mut session = ProjectSession::new(ProjectDocument::new());
     let original = session.document().manifest().clone();
@@ -1671,26 +1756,40 @@ fn f0038_silent_playback_retries_a_virtual_default_on_next_play() {
     playback.stop();
     drop(playback);
 
-    // A saved, now unplugged device must not redirect Main to a different default.
+    // The default replaces a saved, now unplugged device (MiniaudioDriver.cpp:78, 114-118).
     let selected = "alsa:ndms_virtual".to_owned();
     let mut restored = Playback::default();
     restored.route.settings.device_id = Some(selected.clone());
     restored.preferred = device_settings::Preference::native(&restored.route);
-    assert!(Output::negotiate_playback(&restored.route.settings).is_err());
+    let default = Output::negotiate_playback(&restored.route.settings).unwrap();
+    let default = default.config().device_id.clone();
+    assert!(default != selected && default.starts_with("alsa:"));
+    restored.play(&ctx, &session, &tempo, 0.0).unwrap();
+    wait(&mut restored);
+    assert_eq!(restored.silent_output_message(), None);
+    assert_eq!(
+        restored.output.as_ref().unwrap().config().device_id,
+        default
+    );
+    assert_eq!(restored.preferred.device_id.as_ref(), Some(&selected));
+
+    // Without a default either, playback stays silent until a device returns.
+    restored.disconnect_output();
+    write_config(&config, "# No default PCM\n", 1);
     restored.play(&ctx, &session, &tempo, 0.0).unwrap();
     wait(&mut restored);
     assert!(restored.silent_output_message().is_some());
     assert_eq!(restored.preferred.device_id.as_ref(), Some(&selected));
     restored.pause(&tempo);
     // CPAL resolves selected IDs through ALSA hints, even for a null PCM.
-    std::fs::write(
+    write_config(
         &config,
         r#"
         pcm.!default { type null }
         pcm.ndms_virtual { type null hint { show on description "Synthetic device" } }
     "#,
-    )
-    .unwrap();
+        2,
+    );
     restored.play(&ctx, &session, &tempo, 0.0).unwrap();
     wait(&mut restored);
     assert_eq!(

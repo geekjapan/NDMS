@@ -186,8 +186,6 @@ pub(crate) struct Grain {
     smoothed_filter: Option<[f64; 2]>,
     filter_step: f64,
     voices: [Voice; 8],
-    pedal_channels: u16,
-    pedal_keys: [bool; 128],
     sequence: u64,
     rng: u32,
 }
@@ -370,8 +368,6 @@ impl Grain {
             smoothed_filter: None,
             filter_step: 1.0 - (-1.0 / (0.005 * sample_rate)).exp(),
             voices: [Voice::default(); 8],
-            pedal_channels: 0,
-            pedal_keys: [false; 128],
             sequence: 0,
             rng: SEED,
         })
@@ -488,38 +484,12 @@ impl VoiceEngine for Grain {
             | MidiEventKind::NoteOff { pitch, .. }
                 if pitch < 128 =>
             {
-                if self.pedal_channels != 0 {
-                    self.pedal_keys[usize::from(pitch)] = true;
-                } else {
-                    self.note_off(pitch);
-                }
+                self.note_off(pitch);
             }
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
             } if pitch < 128 => {
-                if std::mem::take(&mut self.pedal_keys[usize::from(pitch)]) {
-                    self.note_off(pitch);
-                }
                 self.note_on(pitch, velocity);
-            }
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
-                ..
-            } => {
-                let channel = 1 << event.channel.min(15);
-                if value >= 0.5 {
-                    self.pedal_channels |= channel;
-                } else {
-                    self.pedal_channels &= !channel;
-                    if self.pedal_channels == 0 {
-                        for pitch in 0..128 {
-                            if std::mem::take(&mut self.pedal_keys[pitch]) {
-                                self.note_off(pitch as u8);
-                            }
-                        }
-                    }
-                }
             }
             MidiEventKind::AllNotesOff
             | MidiEventKind::Controller {
@@ -659,8 +629,6 @@ impl VoiceEngine for Grain {
 
     fn release_for_playback_seek(&mut self) {
         self.voices.fill(Voice::default());
-        self.pedal_channels = 0;
-        self.pedal_keys.fill(false);
     }
 
     fn reset(&mut self) {

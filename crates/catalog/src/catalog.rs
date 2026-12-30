@@ -13,7 +13,7 @@ use unicode_normalization::UnicodeNormalization as _;
 
 use crate::{Cancellation, Error, Source, source};
 
-const MAX_CATALOG_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_CATALOG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 pub(crate) const MAX_THEME_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_SKILL_ZIP_BYTES: u64 = 2 * 1024 * 1024;
@@ -144,7 +144,7 @@ impl Package {
             }
             Kind::Skill if asset.size <= MAX_SKILL_ZIP_BYTES => None,
             Kind::Theme if asset.size <= MAX_THEME_BYTES => None,
-            Kind::SamplePack if asset.archive != "zip" => {
+            Kind::SamplePack if !crate::payload::plugin::opens_pack(asset) => {
                 Some("This sample archive type is listed for reference")
             }
             Kind::SamplePack
@@ -202,23 +202,20 @@ pub struct Catalog {
     pub(crate) sha256: String,
     packages: Vec<Package>,
     skipped: usize,
+    pub(crate) saved: Option<crate::Saved>,
 }
 
 impl Catalog {
     pub fn load(source: Source, cancel: &Cancellation) -> Result<Self, Error> {
-        cancel.check()?;
-        let mut bytes = Vec::new();
-        source::copy(
-            &mut *source.reader(cancel)?,
-            &mut bytes,
-            MAX_CATALOG_BYTES,
-            cancel,
-            |_| {},
-        )?;
+        let bytes = source.index(cancel)?;
         Self::from_bytes(source, &bytes, cancel)
     }
 
-    fn from_bytes(source: Source, bytes: &[u8], cancel: &Cancellation) -> Result<Self, Error> {
+    pub(crate) fn from_bytes(
+        source: Source,
+        bytes: &[u8],
+        cancel: &Cancellation,
+    ) -> Result<Self, Error> {
         let index: Index = serde_json::from_slice(bytes)?;
         if index.schema != 1 {
             return Err(Error::Invalid("Unsupported catalog schema"));
@@ -265,6 +262,7 @@ impl Catalog {
             sha256: source::sha256(bytes),
             packages: found,
             skipped,
+            saved: None,
         })
     }
 
@@ -309,6 +307,11 @@ impl Catalog {
 
     pub fn source(&self) -> &Source {
         &self.source
+    }
+
+    /// Set if this is a saved copy of a public index, not a new download.
+    pub fn saved(&self) -> Option<crate::Saved> {
+        self.saved
     }
 
     pub fn packages(&self) -> &[Package] {

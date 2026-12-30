@@ -18,9 +18,8 @@ impl Playback {
     ) {
         let current = self.output.as_ref().and_then(|output| {
             let snapshot = output.snapshot();
-            (self.playing
-                && snapshot.playing
-                && snapshot.stamp == stamp(session)
+            // The meters keep their last reading while the song is stopped.
+            (snapshot.stamp == stamp(session)
                 && !snapshot.closed
                 && !snapshot.faulted
                 && !snapshot.render_faulted
@@ -35,14 +34,14 @@ impl Playback {
         }
         let observers = current.into_iter().flat_map(|meters| {
             meters.effects.iter().filter_map(move |(id, observer)| {
-                let ndms_engine::NodeId::Track(track) = id.node else {
-                    return None;
-                };
-                let device = session.device_id_at_track_index(
-                    track,
-                    ndms_session::DeviceKind::Audio,
-                    id.slot?,
-                )?;
+                let device = match id.node {
+                    ndms_engine::NodeId::Track(track) => session.device_id_at_track_index(
+                        track,
+                        ndms_session::DeviceKind::Audio,
+                        id.slot?,
+                    ),
+                    ndms_engine::NodeId::Master => session.master_audio_device_id(id.slot?),
+                }?;
                 Some((device, meters.rate, observer.clone()))
             })
         });
@@ -161,7 +160,11 @@ impl Playback {
             .map(ndms_io::Output::sample_rate)
     }
 
-    pub(crate) fn diagnostics(&self, session: &ProjectSession) -> Option<EngineDiagnosticsView> {
+    pub(crate) fn diagnostics(
+        &self,
+        session: &ProjectSession,
+        process_cpu: Option<f64>,
+    ) -> Option<EngineDiagnosticsView> {
         if !self.studio_ready(session) && self.continuing_meters(session).is_none() {
             return None;
         }
@@ -170,7 +173,7 @@ impl Playback {
             .ok()
             .map(|cpus| CpuLoad {
                 dsp_load: f64::from(output.cpu_load()),
-                process_cpu: None,
+                process_cpu,
                 logical_cpus: cpus.get() as u32,
             });
         Some(EngineDiagnosticsView {
@@ -469,7 +472,7 @@ mod tests {
     use ndms_session::Command;
 
     #[test]
-    fn stopping_before_strata_record_reaches_the_callback_cancels_only_that_request() {
+    fn stopping_before_strata_record_reaches_the_callback_still_starts_the_take() {
         use super::super::{StudioRequest, poll_studio};
         use ndms_engine::{BuiltinDeviceAction, DeviceAction, EffectId, NodeId};
 
@@ -519,7 +522,8 @@ mod tests {
             &mut error,
         )
         .superseded_strata;
-        assert_eq!(superseded, Some(request));
+        // Strata.cpp:82 keeps the command pending and RenderBlockLoop.cpp runs inserts while stopped.
+        assert_eq!(superseded, None);
         assert_eq!(error, None);
         assert!(requests.is_empty());
     }
@@ -850,6 +854,27 @@ mod tests {
                 was_pending: true
             }
         );
+        // Frames of the interface that pass while the callback is late leave room for requests.
+        let mut cursor = 0;
+        for _ in 0..100 {
+            let snapshot = control.snapshot();
+            super::super::request_slot_state(
+                &mut control,
+                &session,
+                snapshot,
+                &BTreeMap::new(),
+                &mut cursor,
+            );
+        }
+        let requested = enqueue(&mut control, &session, launch).unwrap();
+        audio.process(&mut []);
+        let receipts: Vec<_> = std::iter::from_fn(|| control.poll_session_receipt()).collect();
+        assert!(
+            receipts
+                .iter()
+                .any(|r| matches!(r.outcome, SessionOutcome::SlotState { track: 0, .. }))
+        );
+        assert_eq!(receipts.last().unwrap().id, requested);
         session
             .apply(session.stamp(), &[Command::SetVolume { track, value: 0.4 }])
             .unwrap();

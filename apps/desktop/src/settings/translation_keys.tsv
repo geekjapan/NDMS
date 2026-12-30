@@ -380,6 +380,18 @@ patch.redo	Redo
 patch.track	Track
 patch.undo	Undo
 pattern.rename	Rename
+preferences.accent_clash_meter	the meter green
+preferences.accent_clash_mute	mute
+preferences.accent_clash_record	the record red
+preferences.accent_clash_solo	solo
+preferences.accent_custom	Custom accent
+preferences.accent_note_adjusted	Lightness adjusted in {0} to stay readable.
+preferences.accent_note_adjusted_all	Lightness adjusted slightly in every theme so it stays readable.
+preferences.accent_note_as_is	Worn as is in every theme.
+preferences.accent_note_clash	Too close to {0} in {1} — pick another colour. The accent stays as it was.
+preferences.accent_note_grey	Pick a colour, not a grey — the accent has to read as a colour.
+preferences.accent_note_pick	Drag in the spectrum or type a colour.
+preferences.accent_note_unreadable	No lightness keeps this readable in {0} — pick another colour. The accent stays as it was.
 preferences.add_note_with	Add a note with
 preferences.ai_control_mcp	AI control (MCP)
 preferences.appearance	Appearance
@@ -426,7 +438,7 @@ preferences.layout	Layout
 preferences.layout.detail_panel	Detail panel
 preferences.layout_subtitle	Where panels sit in the main window
 preferences.library	Library
-preferences.look_new	New
+preferences.look_new	New look
 preferences.mcp_subtitle	Let an AI assistant work in NDMS
 preferences.midi_input_subtitle	MIDI input ports and per-note expression
 preferences.open_the_detail_panel_when	Open the detail panel when you select a track or clip
@@ -475,6 +487,19 @@ track_inspector.midi_from	MIDI from
 track_inspector.name	Track name
 welcome.later	Later
 welcome.no_recent_projects	No recent projects
+welcome.opening	Opening…
 welcome.open_project	Open project…
 welcome.recent_projects	Recent projects
+welcome.show_on_startup	Show on startup
 welcome.whats_new	What's New
+browser.collapse_browser	Collapse browser
+browser.expand_browser	Expand browser
+keys.ui.assign_esc	Assign Esc
+midi_input.all_channels	All channels
+midi_input.all_inputs	All inputs
+midi_input.menu	MIDI input
+midi_input.mpe_warning	MPE controller? Pick All channels
+midi_input.ports.menu	Ports and channels…
+record_input_pick.audio_io_setup	Audio I/O setup…
+record_input_pick.mono_inputs	Mono inputs
+record_input_pick.stereo_pairs	Stereo pairs

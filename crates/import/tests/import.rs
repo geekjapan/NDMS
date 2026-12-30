@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 
 use ndms_import::{
-    ImportError, ImportJob, InputFormat, Preview, Waveform, decode, decode_chamber_ir,
+    ImportError, ImportJob, InputFormat, Preview, Waveform, decode, decode_chamber_ir, decode_mono,
     decode_mono_wav_prefix, decode_with_metadata, stage_import, stage_import_with_progress,
 };
 use ndms_media::Audio;
@@ -106,7 +106,9 @@ fn chamber_flac_retains_both_input_pairs_and_enforces_decode_limits() {
     expected_right[15] = [0.0, -0.75];
     assert_eq!(decoded.audio.frames, expected_left);
     assert_eq!(decoded.right_input.unwrap().frames, expected_right);
-    assert!(ndms_import::decode_file(open()).is_err());
+    // Anywhere else the first two channels play (SampleBuffer.h:65).
+    let (plain, channels) = ndms_import::decode_file(open()).unwrap();
+    assert_eq!((plain.frames, channels), (expected_left, 2));
     assert!(matches!(
         decode_chamber_ir(open(), 127, || false),
         Err(ImportError::TooLarge)
@@ -218,7 +220,101 @@ fn chamber_flac_with_six_channels_keeps_two_pairs_in_file_order() {
     right[21][1] = -0.25;
     assert_eq!(ir.audio.frames, left);
     assert_eq!(ir.right_input.unwrap().frames, right);
-    assert!(ndms_import::decode_file(fixture).is_err());
+    // Anywhere else the first two channels play whole (SampleBuffer.h:65).
+    let (plain, channels) = ndms_import::decode_file(fixture).unwrap();
+    assert_eq!((plain.frames.len(), channels), (40, 2));
+    assert_eq!(plain.frames[2..], left);
+}
+
+#[test]
+fn f0903_an_import_plays_the_first_two_of_any_number_of_channels() {
+    let root = tempfile::tempdir().unwrap();
+    for channels in [3, 6, 256] {
+        let count = usize::from(channels);
+        let samples: Vec<f32> = (0..500 * count).map(|i| i as f32 / 1e6 - 0.05).collect();
+        let path = root.path().join("multichannel.wav");
+        let mut source = float_wav(channels, 48_000, &samples);
+        source.rewind().unwrap();
+        std::io::copy(&mut source, &mut File::create(&path).unwrap()).unwrap();
+        let expected: Vec<_> = (samples.chunks_exact(count))
+            .map(|frame| [frame[0], frame[1]])
+            .collect();
+
+        let staged = stage_import(&path, root.path()).unwrap();
+        assert_eq!(staged.source.source_channels, channels);
+        let (audio, kept) = Audio::read_with_channels(&staged.wav_path).unwrap();
+        assert_eq!((audio.frames, kept), (expected.clone(), 2));
+        let window = Preview::open_import(&path).unwrap().read_frames(490, 100);
+        assert_eq!(window.unwrap(), expected[490..]);
+        // A mono use takes the mean of every channel.
+        let scale = 1.0 / count as f32;
+        let mean = |frame: &[f32]| frame.iter().map(|sample| sample * scale).sum::<f32>();
+        let mean: Vec<_> = samples.chunks_exact(count).map(mean).collect();
+        let (mono, rate) = decode_mono(&path, |_| 400).unwrap();
+        assert_eq!((mono.as_slice(), rate), (&mean[..400], 48_000));
+        let wav = decode_mono_wav_prefix(File::open(&path).unwrap(), 1, 4_096).unwrap();
+        let (mono, _) = Audio::read_wav_bytes_with_decoded_limit(&wav, 4_096).unwrap();
+        assert!(mono.frames.iter().map(|frame| &frame[0]).eq(&mean));
+        // A song from Nota keeps the original file.
+        let (audio, kept) = Audio::read_with_channels(&path).unwrap();
+        assert_eq!((audio.frames, kept), (expected, 2));
+    }
+    let path = root.path().join("none.wav");
+    let mut source = float_wav(257, 48_000, &[0.0; 257]);
+    source.rewind().unwrap();
+    std::io::copy(&mut source, &mut File::create(&path).unwrap()).unwrap();
+    assert!(stage_import(&path, root.path()).is_err());
+}
+
+/// SampleAnalysis.cpp:40-49 and TempoDetect.cpp:35-39.
+#[test]
+fn f0903_measurements_hear_every_channel_of_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    let rate = 8_000;
+    // Only the third of four channels sounds: a G major chord and two clicks a second.
+    let mono: Vec<f32> = (0..rate * 8)
+        .map(|frame| {
+            let beat = (frame % (rate / 2)) as f32 / rate as f32;
+            let turn = frame as f32 / rate as f32 * 400.0 * std::f32::consts::TAU;
+            let tone: f32 = [1.0, 1.25, 1.5]
+                .map(|ratio| (turn * ratio).sin())
+                .iter()
+                .sum();
+            tone * 0.05 + if beat < 0.005 { 0.2 } else { 0.0 }
+        })
+        .collect();
+    let quad: Vec<_> = mono
+        .iter()
+        .flat_map(|&s| [0.0, 0.0, s * 4.0, 0.0])
+        .collect();
+    let write = |name: &str, channels, samples: &[f32]| {
+        let path = root.path().join(name);
+        let mut source = float_wav(channels, rate, samples);
+        source.rewind().unwrap();
+        std::io::copy(&mut source, &mut File::create(&path).unwrap()).unwrap();
+        path
+    };
+    let (quad, mono) = (write("quad.wav", 4, &quad), write("mono.wav", 1, &mono));
+    let measured = |path: &std::path::Path| {
+        let (summary, head) = ndms_import::inspect_sample(path, || false).unwrap();
+        let tempo = stage_import(path, root.path()).unwrap().tempo_bpm;
+        assert_eq!(tempo, Some(summary.bpm));
+        let head: Vec<_> = head
+            .frames
+            .iter()
+            .map(|frame| frame[0] * 0.5 + frame[1] * 0.5)
+            .collect();
+        (
+            summary.duration,
+            summary.bpm,
+            summary.key,
+            summary.tail_ratio,
+            head,
+        )
+    };
+    let expected = measured(&mono);
+    assert_eq!((expected.0, expected.1, expected.2.0), (8.0, 120.0, 7));
+    assert_eq!(measured(&quad), expected);
 }
 
 #[test]
@@ -743,6 +839,41 @@ fn one_minute_stereo_import_latency() {
     eprintln!("P15 decode={elapsed:?} import to waveform + tempo={ready:?}");
     assert!(elapsed < Duration::from_secs(1));
     assert!(ready < Duration::from_secs(5));
+}
+
+/// Nota streams a file of any size (AudioImport.cpp:147).
+#[test]
+#[ignore = "release-mode import that writes 4.4 GB"]
+fn f0903_an_import_past_4_gib_keeps_its_last_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("long.wav");
+    let frames = 1_100_000_000_u32;
+    let mut header = Vec::new();
+    Audio::write_wav_header(&mut header, 192_000, 0, 1).unwrap();
+    // 16-bit PCM, silent up to its last four frames.
+    header[20..22].copy_from_slice(&1_u16.to_le_bytes());
+    header[28..32].copy_from_slice(&384_000_u32.to_le_bytes());
+    header[32..36].copy_from_slice(&[2, 0, 16, 0]);
+    header[4..8].copy_from_slice(&(36 + frames * 2).to_le_bytes());
+    header[40..].copy_from_slice(&(frames * 2).to_le_bytes());
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.set_len(44 + u64::from(frames) * 2).unwrap();
+    file.seek(SeekFrom::End(-8)).unwrap();
+    for sample in [4096_i16, -8192, 12_288, -16_384] {
+        file.write_all(&sample.to_le_bytes()).unwrap();
+    }
+    drop(file);
+
+    let staged = stage_import(&path, root.path()).unwrap();
+    assert_eq!(staged.source.frames, Some(u64::from(frames)));
+    let file = File::open(&staged.wav_path).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 80 + u64::from(frames) * 4);
+    let mut reader = ndms_media::WavReader::open(file).unwrap();
+    assert_eq!(reader.len(), frames as usize);
+    let mut tail = [[0.0; 2]; 4];
+    reader.read_frames(frames as usize - 4, &mut tail).unwrap();
+    assert_eq!(tail.map(|frame| frame[0]), [0.125, -0.25, 0.375, -0.5]);
 }
 
 #[test]

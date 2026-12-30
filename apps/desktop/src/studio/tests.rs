@@ -2,13 +2,18 @@
 
 use eframe::egui::{self, accesskit};
 use ndms_project::ProjectDocument;
+use ndms_session::{SessionLandingRule, SessionTakeLength};
 use serde_json::json;
 
 use super::*;
 
+mod cells;
+mod cold_launch;
 mod groups;
+mod launch_boxes;
 mod layout;
 mod menus;
+mod sections;
 mod slot_length;
 mod transfer;
 
@@ -34,12 +39,22 @@ fn session() -> ProjectSession {
 fn frame(
     context: &egui::Context,
     events: Vec<egui::Event>,
+    view: impl FnMut(&mut egui::Ui) -> StudioInput,
+) -> (StudioInput, accesskit::TreeUpdate) {
+    frame_with(context, events, egui::Modifiers::NONE, view)
+}
+
+fn frame_with(
+    context: &egui::Context,
+    events: Vec<egui::Event>,
+    modifiers: egui::Modifiers,
     mut view: impl FnMut(&mut egui::Ui) -> StudioInput,
 ) -> (StudioInput, accesskit::TreeUpdate) {
     let mut command = StudioInput::default();
     let output = context.run(
         egui::RawInput {
             events,
+            modifiers,
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(940.0, 620.0),
@@ -68,6 +83,22 @@ fn control<'a>(
         .find(|(_, node)| node.label() == Some(name))
         .map(|(id, node)| (*id, node))
         .unwrap_or_else(|| panic!("Missing control {name}"))
+}
+
+/// Turns the wheel over a cell. The grid takes some more frames to come to rest.
+fn wheel(tree: &accesskit::TreeUpdate, label: &str, delta: egui::Vec2) -> Vec<egui::Event> {
+    let bounds = control(tree, label).1.bounds().unwrap();
+    vec![
+        egui::Event::PointerMoved(egui::pos2(
+            bounds.x0.midpoint(bounds.x1) as f32,
+            bounds.y0.midpoint(bounds.y1) as f32,
+        )),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
 }
 
 fn activate(target: accesskit::NodeId) -> Vec<egui::Event> {
@@ -134,19 +165,28 @@ fn scene_and_slot_controls_use_acknowledged_state() {
         panel.show_session(ui, &session, &runtime, TRACK_MENU)
     });
     assert!(idle.playback.is_none());
-    let (scene_cancel, _) = control(&tree, "Cancel launch Intro");
-    let (slot_cancel, _) = control(&tree, "Cancel Held note on Bass in scene 1");
-    let (clicked, _) = frame(&ctx, activate(scene_cancel), |ui| {
-        panel.show_session(ui, &session, &runtime, TRACK_MENU)
-    });
-    assert_eq!(clicked.playback, Some(StudioPlayback::CancelScene(0)));
-    let (clicked, _) = frame(&ctx, activate(slot_cancel), |ui| {
-        panel.show_session(ui, &session, &runtime, TRACK_MENU)
-    });
-    assert_eq!(
-        clicked.playback,
-        Some(StudioPlayback::CancelSlot { track, scene: 0 })
+    // A second plain click keeps the launch queued; Alt withdraws it (SessionView.cs:476-477,
+    // SessionView.Grid.cs:510-515, 948-951).
+    let (scene_queued, _) = control(&tree, "Launch Intro (Queued · Alt-click to cancel)");
+    let (slot_queued, _) = control(
+        &tree,
+        "Launch Held note on Bass in scene 1 (Queued · Alt-click to cancel)",
     );
+    for (cell, cancel) in [
+        (scene_queued, StudioPlayback::CancelScene(0)),
+        (slot_queued, StudioPlayback::CancelSlot { track, scene: 0 }),
+    ] {
+        for (alt, expected) in [(false, None), (true, Some(cancel))] {
+            let modifiers = egui::Modifiers {
+                alt,
+                ..egui::Modifiers::NONE
+            };
+            let (clicked, _) = frame_with(&ctx, activate(cell), modifiers, |ui| {
+                panel.show_session(ui, &session, &runtime, TRACK_MENU)
+            });
+            assert_eq!(clicked.playback, expected);
+        }
+    }
 
     let (_, tree) = frame(&ctx, vec![], |ui| {
         panel.show_session(ui, &session, &runtime, TRACK_MENU)
@@ -273,8 +313,9 @@ fn canceling_a_queued_scene_clears_the_control_and_preserves_pcm_and_tempo() {
     let (_, tree) = frame(&ctx, vec![], |ui| {
         panel.show_session(ui, &session, &runtime(queued), TRACK_MENU)
     });
-    let (cancel, _) = control(&tree, "Cancel launch Next");
-    let (input, _) = frame(&ctx, activate(cancel), |ui| {
+    // Alt withdraws a queued launch, a plain click keeps it (SessionView.Grid.cs:948-951).
+    let (cancel, _) = control(&tree, "Launch Next (Queued · Alt-click to cancel)");
+    let (input, _) = frame_with(&ctx, activate(cancel), egui::Modifiers::ALT, |ui| {
         panel.show_session(ui, &session, &runtime(queued), TRACK_MENU)
     });
     let Some(StudioPlayback::CancelScene(scene)) = input.playback else {
@@ -313,7 +354,7 @@ fn canceling_a_queued_scene_clears_the_control_and_preserves_pcm_and_tempo() {
         !tree
             .nodes
             .iter()
-            .any(|(_, node)| node.label() == Some("Cancel launch Next"))
+            .any(|(_, node)| node.label() == Some("Launch Next (Queued · Alt-click to cancel)"))
     );
 }
 
@@ -549,6 +590,20 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
     let owner = ndms_session::CvOwner::Track { track };
     let (_, parameter) = session.cv_link(owner, 0).unwrap();
     assert_eq!((parameter.minimum, parameter.maximum), (-24.0, 24.0));
+
+    // The eighth row lies below a view this low, and the grid scrolls to it
+    // (SessionView.cs:40, SessionView.Axis.cs:99, 111).
+    let mut show = |events| {
+        frame(&ctx, events, |ui| {
+            panel.show_session(ui, &session, &runtime, TRACK_MENU)
+        })
+        .1
+    };
+    let tree = show(vec![]);
+    show(wheel(&tree, "Launch Scene 1", egui::vec2(0., -2000.)));
+    for _ in 0..20 {
+        show(vec![]);
+    }
 
     let mut propagation = [Duration::ZERO; ITERATIONS];
     let mut switching = [Duration::ZERO; ITERATIONS];
@@ -819,6 +874,62 @@ fn session_scene_authoring_works_disconnected_and_undoes_each_action() {
 }
 
 #[test]
+fn f1933_an_empty_slots_panel_sets_beats_and_a_quantum_of_its_own() {
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let at = |length, rule| {
+        [
+            Command::SetSessionSlotTakeLength {
+                track,
+                scene: 3,
+                length,
+            },
+            Command::SetSessionSlotLandingRule {
+                track,
+                scene: 3,
+                rule,
+            },
+        ]
+    };
+    let bars = SessionTakeLength::Fixed { bars: 2, beats: 0 };
+    let next = SessionLandingRule::NextScene { quant_beats: -1. };
+    session.apply(session.stamp(), &at(bars, next)).unwrap();
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let runtime = edit_runtime();
+    let open = "Edit slot on Bass in scene 4";
+    click_session(&ctx, &mut panel, &session, &runtime, open);
+    // New clip length, New MIDI clip, Take length, Bars, Beats, When the take lands, its beats.
+    for text in ["", "", "", "2", "3", "", "0.5"] {
+        if !text.is_empty() {
+            for input in [
+                keyboard(egui::Key::A, egui::Modifiers::COMMAND),
+                vec![egui::Event::Text(text.into())],
+            ] {
+                frame(&ctx, input, |ui| {
+                    panel.show_session(ui, &session, &runtime, TRACK_MENU)
+                });
+            }
+        }
+        frame(
+            &ctx,
+            keyboard(egui::Key::Tab, egui::Modifiers::NONE),
+            |ui| panel.show_session(ui, &session, &runtime, TRACK_MENU),
+        );
+    }
+    let save = "Save take settings";
+    let result = click_session(&ctx, &mut panel, &session, &runtime, save);
+    let bars = SessionTakeLength::Fixed { bars: 2, beats: 3 };
+    let next = SessionLandingRule::NextScene { quant_beats: 0.5 };
+    assert_eq!(result.commands, at(bars, next));
+    let before = session.stamp();
+    session.apply(before, &result.commands).unwrap();
+    panel.keep_selection_after_edit(before, &session, &result.commands);
+    let kept = SessionSelection::Slot { track, scene: 3 };
+    assert_eq!(panel.session_selection(&session), Some(kept));
+}
+
+#[test]
 fn session_slot_creation_duplicate_and_arrangement_copy_use_typed_commands() {
     let mut session = session();
     let track = session.track_id(0).unwrap();
@@ -950,6 +1061,34 @@ fn session_slot_length_and_loop_are_saved_in_one_undo_step() {
     let slot = &session.document().manifest()["tracks"][0]["sessionSlots"][0];
     assert!(slot["lengthBeats"].is_null());
     assert!(slot["loop"].is_null());
+}
+
+#[test]
+fn slot_editor_saves_legato_and_velocity_and_keeps_an_untouched_amount() {
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let amount = |value| Command::SetSessionSlot {
+        track,
+        scene: 0,
+        settings: ndms_session::SessionSlotPatch {
+            velocity_amount: Some(value),
+            ..Default::default()
+        },
+    };
+    session
+        .apply(session.stamp(), &[amount(0.123_456)])
+        .unwrap();
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let runtime = edit_runtime();
+    let open = "Edit slot on Bass in scene 1";
+    click_session(&ctx, &mut panel, &session, &runtime, open);
+    click_session(&ctx, &mut panel, &session, &runtime, "Legato");
+    let result = click_session(&ctx, &mut panel, &session, &runtime, "Save slot");
+    session.apply(session.stamp(), &result.commands).unwrap();
+    let slot = &session.document().manifest()["tracks"][0]["sessionSlots"][0];
+    assert_eq!(slot["legato"], true);
+    assert_eq!(slot["velocityAmount"], 0.123_456);
 }
 
 #[test]

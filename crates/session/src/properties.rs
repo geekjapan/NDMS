@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    Command, SessionError,
+    Command, SessionError, TrackId,
     edit::{
         Candidate, object, set_bool, set_number, validate_number, validate_position, validate_span,
     },
@@ -112,12 +112,21 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                     "track color must be -1 or a palette index",
                 ));
             }
-            set_integer(
-                edit.track_mut(*track)?,
-                "colorIndex",
-                i64::from(*color_index),
-                -1,
-            )?;
+            let node = if *track == TrackId::MASTER {
+                if *color_index == -1 && manifest["master"].is_null() {
+                    return Ok(());
+                }
+                let master = object(manifest, "project")?
+                    .entry("master")
+                    .or_insert_with(|| json!({}));
+                if master.is_null() {
+                    *master = json!({});
+                }
+                master
+            } else {
+                edit.track_mut(*track)?
+            };
+            set_integer(node, "colorIndex", i64::from(*color_index), -1)?;
         }
         SetPianoFold { track, on } => set_piano_fold(edit.track_mut(*track)?, *on)?,
         SetGroupLink { track, on } => {
@@ -243,12 +252,13 @@ fn set_loop(manifest: &mut Value, enabled: bool, start: f64, end: f64) -> Result
 fn set_sections(manifest: &mut Value, sections: &[Section]) -> Result<(), SessionError> {
     let mut ordered = Vec::with_capacity(sections.len());
     for section in sections {
-        validate_position(section.start_beat)?;
-        if section.length_beats == 0.0 {
+        // EngineHistory.cpp setSections drops an empty section and moves an early one to zero.
+        if section.length_beats.is_nan() || section.length_beats <= 0.0 {
             continue;
         }
-        validate_span(section.start_beat, section.length_beats)?;
-        if section.start_beat + section.length_beats <= section.start_beat {
+        let start_beat = section.start_beat.max(0.0);
+        validate_span(start_beat, section.length_beats)?;
+        if start_beat + section.length_beats <= start_beat {
             return Err(SessionError::InvalidEdit(
                 "section end must follow its start",
             ));
@@ -263,7 +273,7 @@ fn set_sections(manifest: &mut Value, sections: &[Section]) -> Result<(), Sessio
             }
             &section.name
         };
-        ordered.push((section.start_beat + 0.0, section.length_beats, name));
+        ordered.push((start_beat + 0.0, section.length_beats, name));
     }
     ordered.sort_by(|left, right| left.0.total_cmp(&right.0));
 

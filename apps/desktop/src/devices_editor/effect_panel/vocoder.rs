@@ -2,6 +2,7 @@
 // The envelope graph follows Nota VocoderGraph at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, FontId, Rect, Shape, Stroke, Ui};
 
 use super::{
@@ -76,12 +77,21 @@ fn bands(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     });
 }
 
+fn vocoder_route(panel: &Panel<'_>) -> Option<(ndms_session::TrackId, sidechain::Route)> {
+    if let Some(track) = panel.owner() {
+        return Some((track, sidechain::Route::carrier(panel.card.value)));
+    }
+    let (owner, nested) = panel.nested_sidechain()?;
+    Some((owner, nested.route(panel.session, owner)?))
+}
+
 fn carrier_choice(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     let current = (panel.value(8) * 2.).round() as usize;
+    let can_track = controls.track.is_some() || panel.nested_sidechain().is_some();
     ui.horizontal_wrapped(|ui| {
         for (i, name) in ["Saw", "Noise", "Track"].iter().enumerate() {
             let response = ui.add_enabled(
-                i != 2 || controls.track.is_some(),
+                i != 2 || can_track,
                 egui::Button::selectable(current == i, *name),
             );
             controls.automation(ui, panel, 8, &response, None);
@@ -94,8 +104,8 @@ fn carrier_choice(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
 
 fn carrier(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     carrier_choice(ui, panel, controls);
-    if let Some(track) = controls.track {
-        carrier_track(ui, panel, track);
+    if let Some((owner, route)) = vocoder_route(panel) {
+        carrier_track(ui, panel, owner, route);
     }
     let mode = (panel.value(8) * 2.).round() as usize;
     ui.horizontal_wrapped(|ui| {
@@ -110,7 +120,7 @@ fn carrier(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
                     .show_index(ui, &mut pitch, 85, |i| {
                         crate::editor::note_name(i as u8 + 12)
                     });
-                let label = ui.label("Pitch");
+                let label = ui.label(loc("Pitch"));
                 let response = response.labelled_by(label.id);
                 controls.automation(ui, panel, 10, &response, None);
                 if response.changed() {
@@ -128,16 +138,17 @@ fn carrier(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     });
 }
 
-fn carrier_track(ui: &mut Ui, panel: &mut Panel<'_>, track: ndms_session::TrackId) {
+fn carrier_track(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    track: ndms_session::TrackId,
+    route: sidechain::Route,
+) {
     let label = ui
         .horizontal(|ui| {
             let tracks =
                 crate::devices_editor::array(&panel.session.document().manifest()["tracks"]);
-            if let Some(index) = panel.card.value["sidechainSource"]
-                .as_u64()
-                .map(|i| i as usize)
-                .filter(|&i| i < tracks.len())
-            {
+            if let Some(index) = route.source().filter(|&i| i < tracks.len()) {
                 let color =
                     crate::theme::track_color(crate::song::track_palette_index(tracks, index));
                 ui.colored_label(color, "●");
@@ -149,7 +160,7 @@ fn carrier_track(ui: &mut Ui, panel: &mut Panel<'_>, track: ndms_session::TrackI
         ui,
         panel.session,
         track,
-        sidechain::Route::carrier(panel.card.value),
+        route,
         (label.id, "None"),
         true,
         true,
@@ -234,7 +245,9 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>) {
         }
     }
     let passing = (panel.value(8) as f32 * 2.0).round() == 2.0
-        && panel.card.value["sidechainSource"].as_u64().is_none();
+        && vocoder_route(panel)
+            .and_then(|(_, route)| route.source())
+            .is_none();
     let on = panel.card.value["bypassed"] != true;
     let mut bands = observed_bands(panel.scope).peekable();
     let status = if passing {
@@ -300,9 +313,9 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>) {
     });
     if status.is_empty() {
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(if on { SOLO } else { SUBTLE }, "Modulator");
+            ui.colored_label(if on { SOLO } else { SUBTLE }, loc("Modulator"));
             if on {
-                ui.colored_label(MUTED, "Carrier");
+                ui.colored_label(MUTED, loc("Carrier"));
             }
         });
     } else {

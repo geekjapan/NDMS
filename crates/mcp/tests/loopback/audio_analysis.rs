@@ -28,6 +28,7 @@ fn reviewed_audio_analysis_requires_independent_project_and_verified_model_grant
         runtime: AssetStatus::Verified,
         basic_pitch: AssetStatus::Verified,
         ht_demucs: AssetStatus::Missing,
+        manual_search: AssetStatus::Missing,
     };
     server.set_analysis_requests(None);
     server.set_model_inventory(Some(inventory)).unwrap();
@@ -85,8 +86,7 @@ fn reviewed_audio_analysis_requires_independent_project_and_verified_model_grant
             )
         });
         let mut request = None;
-        let deadline = Instant::now() + TIMEOUT;
-        while request.is_none() && !caller.is_finished() && Instant::now() < deadline {
+        while request.is_none() && !caller.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -128,6 +128,7 @@ fn pending_stem_request(
             runtime: AssetStatus::Verified,
             basic_pitch: AssetStatus::Missing,
             ht_demucs: AssetStatus::Verified,
+            manual_search: AssetStatus::Missing,
         }))
         .unwrap();
     server.set_analysis_requests(Some(stamp));

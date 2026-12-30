@@ -715,6 +715,32 @@ fn f0283_a_clip_copied_to_session_lasts_as_long_as_it_plays_at_the_playhead() {
     ui.history_and_save(&before);
 }
 
+// The paste fills the slot through the same slotFromAudioClip (EngineSessionScenes.cpp:145).
+#[test]
+fn f1933_a_clip_pasted_into_a_slot_lasts_as_long_as_it_plays_at_the_playhead() {
+    let (_dir, mut ui) = rising_project(json!({}), None);
+    let stamp = ui.workspace().session.stamp();
+    for action in [
+        Action::ClipEdit(stamp, crate::arrangement::ClipEdit::SelectAll),
+        Action::ClipClipboard(crate::arrangement::ClipClipboardAction::Copy),
+        Action::Seek(1.7),
+    ] {
+        ui.app.dispatch(action, &ui.ctx);
+    }
+    let before = ui.manifest().clone();
+    ui.app.view = crate::View::Session;
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let at = crate::studio::SessionSelection::Slot { track, scene: 0 };
+    ui.app.studio.set_session_selection(session, at);
+    let paste = Action::SessionEdit(stamp, Shortcut::EditPaste);
+    ui.app.dispatch(paste, &ui.ctx);
+    let slot = &ui.manifest()["tracks"][0]["sessionSlots"][0];
+    let length = slot["lengthBeats"].as_f64().unwrap();
+    assert!((length - 3.077_508_912_651_1).abs() < 1e-9, "{length}");
+    ui.history_and_save(&before);
+}
+
 #[test]
 fn f0283_audio_menu_sends_gain_pitch_warp_and_envelope_in_one_saved_edit() {
     let (_dir, mut ui) = audio_project(|data| {
@@ -912,8 +938,9 @@ fn f0170_stopped_click_seeks_on_grid_and_splits_without_opening_export() {
 fn f0357_alt_after_select_all_narrows_to_one_clip_and_its_duplicate_stays_isolated() {
     let mut ui = linked();
     let first = ui.frame(vec![]);
-    let p = bounds(control(&first, "Source").1).center();
     click_control(&mut ui, &first, "Outside");
+    // The outer group gets slim when another track is selected (ArrangementView.cs:126).
+    let p = bounds(control(&ui.frame(vec![]), "Source").1).center();
     ui.chord(Modifiers::COMMAND, Key::A);
     assert_eq!(ui.selected_titles().len(), 4);
     clip_press(&mut ui, p, Modifiers::ALT);
@@ -1200,3 +1227,15 @@ fn f0170_shift_after_select_all_limits_edits_to_the_new_rectangle() {
     assert_eq!(spans(&ui, 2), [(1., 6.)]);
     ui.history_and_save(&before);
 }
+
+#[path = "clip_loop_tests.rs"]
+mod clip_loop_tests;
+
+#[path = "header_levels_tests.rs"]
+mod header_levels_tests;
+
+#[path = "footer_tests.rs"]
+mod footer_tests;
+
+#[path = "drag_scroll_tests.rs"]
+mod drag_scroll_tests;

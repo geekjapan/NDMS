@@ -76,6 +76,10 @@ impl Pending {
             } => Ok(DeviceActionReadback::UtilityGain { live, gain }),
             SessionOutcome::DeviceAction {
                 live,
+                result: BuiltinDeviceOutcome::AutoShiftLearn(learned),
+            } => Ok(DeviceActionReadback::AutoShiftLearn { live, learned }),
+            SessionOutcome::DeviceAction {
+                live,
                 result: BuiltinDeviceOutcome::LevelMeasurement(measurement),
             } => Ok(DeviceActionReadback::Level { live, measurement }),
             SessionOutcome::DeviceAction {
@@ -95,7 +99,11 @@ impl Pending {
             } => {
                 let applied = expected == session.stamp()
                     && receipt.stamp == stamp(session)
-                    && matches!(result, Ok(DeviceActionReadback::State { .. }));
+                    && matches!(
+                        result,
+                        Ok(DeviceActionReadback::State { .. }
+                            | DeviceActionReadback::AutoShiftLearn { .. })
+                    );
                 let _ = reply.try_send(if applied {
                     Ok(())
                 } else {
@@ -279,7 +287,7 @@ impl Playback {
             }
             DeviceActionTarget::MatchLevel { track, slot } => BuiltinDeviceAction::MeasureLevel {
                 effect: EffectId {
-                    node: NodeId::Track(track),
+                    node: track.map_or(NodeId::Master, NodeId::Track),
                     slot: Some(slot),
                 },
             },

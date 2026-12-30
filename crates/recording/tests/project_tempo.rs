@@ -9,11 +9,13 @@ mod journal;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use ndms_recording::{
-    AudioRoute, MidiMode, MidiRoute, ProjectTempo, Recording, RecordingConfig, Source,
-    open_with_manual_tempo, recover,
+    AudioRoute, LaneLead, MidiMode, MidiRoute, ProjectTempo, Recording, RecordingConfig, Source,
+    TempoLane, open_with_manual_tempo, recover,
 };
-use ndms_session::{Command, ProjectSession};
+use ndms_session::{AutomationBreakpoint, Command, ProjectSession};
+use ndms_transport::{TempoMap, TempoPoint};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 const GENERATION: u64 = 7;
 const RATE: u32 = 48_000;
@@ -102,8 +104,8 @@ fn take(
             stream.midi.push(GENERATION, START + 24_000, &[note(true)]),
             1
         );
-        for &change in changes {
-            assert!(stream.session.project_tempo(GENERATION, change));
+        for change in changes {
+            assert!((stream.session).project_tempo(GENERATION, change.clone()));
         }
         assert_eq!(
             stream.midi.push(GENERATION, end - 19_200, &[note(false)]),
@@ -152,6 +154,8 @@ fn audio_keeps_its_time_and_midi_its_beats_when_the_project_tempo_changes_inside
         previous: Some(previous),
         held: false,
         region: None,
+        count_in: None,
+        lane: None,
     };
     // Second 3 is beat 6 at 120 BPM and beat 7.5 at 150 BPM. The take ends on second 3.8.
     // At 60 BPM the playhead lands before the note and before the take, on beat 3.4.
@@ -228,6 +232,8 @@ fn a_crash_before_the_tempo_was_saved_places_the_take_in_the_old_project() {
         previous: Some(120.),
         held: false,
         region: None,
+        count_in: None,
+        lane: None,
     };
     for take in take(root.path(), None, (4., 120.), &[change], START + 96_000) {
         let session = project(json!([]));
@@ -275,6 +281,8 @@ fn a_tempo_held_over_the_lane_leaves_the_audio_start_on_its_beat() {
             previous: manual,
             held: true,
             region: None,
+            count_in: None,
+            lane: None,
         };
         let opening = (start, clock.bpm_at(start));
         let mut changes = vec![change];
@@ -288,6 +296,8 @@ fn a_tempo_held_over_the_lane_leaves_the_audio_start_on_its_beat() {
                 previous: Some(150.),
                 held: true,
                 region: None,
+                count_in: None,
+                lane: None,
             });
             release = next + 9_600. * 100. / (60. * f64::from(RATE));
         }
@@ -309,6 +319,165 @@ fn a_tempo_held_over_the_lane_leaves_the_audio_start_on_its_beat() {
             assert_close(number(&clip["notes"][0]["start"]), on - start);
             assert_close(number(&clip["notes"][0]["length"]), release - on);
         }
+    }
+}
+
+/// Write the lane as a hand does during a take, and return the clock that it gives the project.
+fn write_lane(session: &mut ProjectSession, points: &[(f64, f64)]) -> Arc<TempoMap> {
+    let lane = (points.iter())
+        .map(|&(beat, value)| AutomationBreakpoint {
+            beat,
+            value,
+            curve: 0.,
+        })
+        .collect();
+    session.apply_recorded_tempo(session.stamp(), lane).unwrap();
+    let points = points.iter().map(|&(beat, bpm)| TempoPoint {
+        beat,
+        bpm,
+        curve: 0.,
+    });
+    let map = TempoMap::from_points(&points.collect::<Vec<_>>()).unwrap();
+    assert_eq!(session.playback_tempo().unwrap(), map);
+    Arc::new(map)
+}
+
+/// The callback plays the new lane from `frame` on, where its playhead is on `sample`.
+fn written(
+    frame: u64,
+    sample: f64,
+    map: &Arc<TempoMap>,
+    previous: Option<f64>,
+    before: LaneLead,
+) -> ProjectTempo {
+    let beat = map.beat_at_sample(sample, RATE);
+    ProjectTempo {
+        frame,
+        beat,
+        bpm: map.clock_bpm(beat),
+        previous,
+        held: false,
+        region: None,
+        count_in: None,
+        lane: Some(TempoLane {
+            map: Arc::clone(map),
+            before,
+        }),
+    }
+}
+
+/// The reference engine, run through its C interface at 120 BPM, writes (b, 120) (b, 90) when a
+/// hand sets 90 on beat b of a running take, and its playhead goes on without a jump.
+#[test]
+fn a_tempo_written_to_the_lane_leaves_the_take_on_one_clock() {
+    let root = tempfile::tempdir().unwrap();
+    let end = START + 48_000 + 38_400;
+    // Second 3 is beat 6 at 120 BPM. The callback plays each new lane some frames after its step.
+    // 0.4 seconds at 150 BPM lead to beat 7.
+    let first = [(0., 120.), (6., 120.), (6., 150.)];
+    let second = [first[0], first[1], first[2], (7., 150.), (7., 60.)];
+    for (steps, clip_length) in [(1, 4.), (2, 3.4)] {
+        let mut session = project(json!([]));
+        let map = write_lane(&mut session, &first);
+        let at = START + 48_000 + 480;
+        let mut changes = vec![written(
+            at,
+            at as f64,
+            &map,
+            Some(120.),
+            LaneLead::Fixed(120.),
+        )];
+        if steps == 2 {
+            let next = write_lane(&mut session, &second);
+            let at = START + 48_000 + 19_200 + 240;
+            changes.push(written(at, at as f64, &next, None, LaneLead::Lane(map)));
+        }
+        let master = session.document().manifest()["master"].clone();
+        for recording in take(root.path(), None, (4., 120.), &changes, end) {
+            let document = placed(&recording, &session);
+            let manifest = document.manifest();
+            assert_eq!(manifest["transport"]["bpm"], 120);
+            assert_eq!(manifest["master"], master);
+
+            let audio = &manifest["tracks"][0]["audioClips"];
+            assert_eq!(audio.as_array().unwrap().len(), 1);
+            assert_close(number(&audio[0]["startBeat"]), 4.);
+            let path = document
+                .resolve_sample(audio[0]["sample"].as_str().unwrap())
+                .unwrap();
+            let wav = ndms_media::Audio::read(&path).unwrap();
+            assert_eq!(recording.takes()[0].audio[0].missing_frames, 0);
+            assert_eq!(audio[0]["lengthFrames"], wav.frames.len());
+            for (frame, pcm) in (START..).zip(&wav.frames) {
+                assert_eq!(*pcm, level(frame), "frame {frame}");
+            }
+
+            let clip = &manifest["tracks"][1]["midiClips"][0];
+            assert_close(number(&clip["startBeat"]), 4.);
+            assert_close(number(&clip["notes"][0]["start"]), 1.);
+            // The key is up on second 3.4, just before the second step plays.
+            assert_close(number(&clip["notes"][0]["length"]), 2.);
+            let slot = &manifest["tracks"][2]["midiClips"][0];
+            assert_close(number(&slot["startBeat"]), 4.);
+            if !recording.interrupted() {
+                assert_eq!(wav.frames.len() as u64, end - START);
+                assert_close(number(&clip["lengthBeats"]), clip_length);
+                assert_close(number(&slot["lengthBeats"]), clip_length);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lane_that_takes_over_from_a_held_tempo_keeps_the_beat() {
+    let root = tempfile::tempdir().unwrap();
+    let falling = [(0., 120.), (32., 90.)];
+    // The take opens on a held 120, so beat 6 comes after a second. The lane is on 114.375 there.
+    let mut session = project(json!([]));
+    let lane = write_lane(&mut session, &falling);
+    retempo(&mut session, 100.);
+    retempo(&mut session, 120.);
+    let points = [falling[0], (6., 114.375), (6., 150.), falling[1]];
+    let map = write_lane(&mut session, &points);
+    assert!(!session.tempo_overridden());
+    let at = START + 48_000;
+    let sample = map.sample_at(6., RATE);
+    assert!((sample - at as f64).abs() > 1_000.);
+    let change = written(at, sample, &map, Some(120.), LaneLead::Held(lane));
+    let end = at + 38_400;
+    for recording in take(root.path(), Some(120.), (4., 120.), &[change], end) {
+        let document = placed(&recording, &session);
+        let manifest = document.manifest();
+        let audio = &manifest["tracks"][0]["audioClips"][0];
+        assert_close(number(&audio["startBeat"]), 4.);
+        let clip = &manifest["tracks"][1]["midiClips"][0];
+        assert_close(number(&clip["startBeat"]), 4.);
+        assert_close(number(&clip["notes"][0]["start"]), 1.);
+        let release = map.beat_at_sample(sample + 19_200., RATE);
+        assert_close(number(&clip["notes"][0]["length"]), release - 5.);
+        if !recording.interrupted() {
+            let stop = map.beat_at_sample(sample + 38_400., RATE);
+            assert_close(number(&clip["lengthBeats"]), stop - 4.);
+            let slot = &manifest["tracks"][2]["midiClips"][0];
+            assert_close(number(&slot["lengthBeats"]), stop - 4.);
+        }
+    }
+}
+
+/// A scene sets the project's fixed tempo in the reference, which moves the beat of the audio, and
+/// the lane that a hand writes starts from it (EngineAutomationWrite.cpp 342).
+#[test]
+fn a_lane_written_after_another_fixed_tempo_keeps_the_audio_on_its_time() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = project(json!([]));
+    // Second 3 is beat 3 at 60 BPM.
+    let map = write_lane(&mut session, &[(0., 60.), (3., 60.), (3., 150.)]);
+    let at = START + 48_000;
+    let change = written(at, at as f64, &map, Some(120.), LaneLead::Fixed(60.));
+    for recording in take(root.path(), None, (4., 120.), &[change], at + 38_400) {
+        let document = placed(&recording, &session);
+        let audio = &document.manifest()["tracks"][0]["audioClips"][0];
+        assert_close(number(&audio["startBeat"]), 2.);
     }
 }
 
@@ -341,6 +510,8 @@ fn a_scene_tempo_after_the_edit_still_writes_its_step_from_the_new_project_tempo
             previous: Some(120.),
             held: false,
             region: None,
+            count_in: None,
+            lane: None,
         }
     ));
     let scene = START + 48_000 + 38_400;
@@ -405,6 +576,8 @@ fn an_edit_after_a_scene_tempo_returns_the_take_to_the_project_tempo() {
                     previous: Some(120.),
                     held: false,
                     region: None,
+                    count_in: None,
+                    lane: None,
                 }
             ));
             for (frame, on) in [(scene, true), (edit, false), (edit + 19_200, true)] {
@@ -504,6 +677,8 @@ fn moves_after_a_slower_tempo_start_a_second_range_where_the_playhead_lands() {
             previous: Some(120.),
             held: false,
             region: None,
+            count_in: None,
+            lane: None,
         }
     ));
     for (frame, event) in [
@@ -599,6 +774,8 @@ fn a_slot_that_was_launched_before_the_take_keeps_its_own_beats_through_a_tempo_
             previous: Some(120.),
             held: false,
             region: None,
+            count_in: None,
+            lane: None,
         }
     ));
     let finished = recorder.finish(start + 19_200).unwrap();
@@ -627,6 +804,8 @@ fn a_tempo_set_as_the_take_stops_moves_only_the_audio_start() {
         previous: Some(120.),
         held: false,
         region: None,
+        count_in: None,
+        lane: None,
     };
     let [finished, _] = take(root.path(), None, (4., 120.), &[change], end);
     for take in [&finished, &recover(finished.directory()).unwrap()] {

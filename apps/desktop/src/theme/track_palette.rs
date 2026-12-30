@@ -102,6 +102,7 @@ pub(crate) fn pick(ui: &mut Ui, language: Language, current: Option<i64>) -> Opt
 
 pub(crate) fn pick_inherited(ui: &mut Ui, language: Language, current: Option<i64>) -> Option<i32> {
     ui.label(match language {
+        // "Color" is also the name of a device, which keeps its name.
         Language::English => "Color",
         Language::Japanese => "色",
     });
@@ -119,6 +120,8 @@ fn swatches(ui: &mut Ui, language: Language, current: Option<i64>, shades: usize
     let cell = ((ui.available_width() - 16.0) / TRACKS.len() as f32).clamp(12.0, 16.0);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+        // Three 16 px rows with 2 px gaps match the 52 px Automatic button beside them.
+        ui.spacing_mut().interact_size.y = 16.0;
         for shade in 0..shades {
             ui.horizontal(|ui| {
                 for base in 0..TRACKS.len() {
@@ -134,10 +137,8 @@ fn swatches(ui: &mut Ui, language: Language, current: Option<i64>, shades: usize
                     let selected = current == Some(index as i64);
                     let (rect, response) = ui.allocate_exact_size(vec2(cell, 16.0), Sense::click());
                     let response = if selected && shades < SHADES {
-                        response.on_hover_text(match language {
-                            Language::English => "Choose again to use the inherited color",
-                            Language::Japanese => "もう一度選ぶと継承した色に戻ります",
-                        })
+                        response
+                            .on_hover_text(language.text("Choose again to use the inherited color"))
                     } else {
                         response.on_hover_text(&label)
                     };

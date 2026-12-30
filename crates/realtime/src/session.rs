@@ -327,7 +327,7 @@ pub(crate) enum Command {
     },
     QueueRecordingBoundary {
         slots: RecordingSlots,
-        frame: Option<u64>,
+        quantized: bool,
     },
     CancelRecordingBoundaries(RecordingSlots),
     CancelScene(Option<usize>),
@@ -354,6 +354,14 @@ pub(crate) enum Command {
 }
 
 impl Command {
+    /// Strata keeps its own clock, so a queued loop command still runs after play, seek or stop.
+    pub(crate) fn outlives_transport(self) -> bool {
+        matches!(
+            self,
+            Self::DeviceAction(ndms_engine::BuiltinDeviceAction::Audio { kind: 15, .. })
+        )
+    }
+
     pub(crate) fn interrupts_midi_preview(self) -> bool {
         match self {
             Self::Playback(action) => !matches!(
@@ -499,6 +507,10 @@ impl SessionControl {
             .map_err(|_| SessionSubmitError::Full)?;
         self.outstanding.push_back((id, stamp));
         Ok(id)
+    }
+
+    pub fn half_full(&self) -> bool {
+        self.outstanding.len() >= REQUEST_CAPACITY / 2
     }
 
     pub fn take_launch_start(&mut self) -> Option<(GraphStamp, u64)> {
@@ -745,6 +757,18 @@ impl SessionAudio {
         self.event_loss.fetch_add(1, Ordering::Release);
     }
 
+    /// Open a take's pass on the frame that the take was armed on. A tempo changed during its
+    /// count-in can have moved the playhead from there.
+    pub(crate) fn open_take(
+        &mut self,
+        renderer: &Renderer,
+        (stamp, id): (GraphStamp, SessionRequestId),
+        armed: u64,
+    ) {
+        self.capture_slots(renderer, stamp, Some(id));
+        self.shift_capture_clock(armed, renderer.position());
+    }
+
     pub(crate) fn capture_slots(
         &mut self,
         renderer: &Renderer,
@@ -800,16 +824,11 @@ impl SessionAudio {
     ) -> SessionOutcome {
         match request.command {
             Command::DeviceAction(action) => {
-                // A simultaneous transport stop wins over a queued Strata take.
-                let stopped_take = !playing
-                    && matches!(action,
-                        ndms_engine::BuiltinDeviceAction::Audio { kind: 15, action, .. } if action.id <= 1
-                    );
                 let allowed = self
                     .device_action
                     .compare_exchange(request.id.0, 0, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok();
-                if !allowed || stopped_take {
+                if !allowed {
                     SessionOutcome::Superseded
                 } else {
                     SessionOutcome::DeviceAction {
@@ -911,12 +930,16 @@ impl SessionAudio {
                     Err(error) => SessionOutcome::Rejected(error),
                 }
             }
-            Command::QueueRecordingBoundary { slots, frame } => {
+            Command::QueueRecordingBoundary { slots, quantized } => {
                 if !playing {
                     return SessionOutcome::Rejected(SceneError::IncompatibleClock);
                 }
                 let (track, scene) = slots.iter().next().expect("nonempty recording targets");
-                match renderer.queue_recording_slots(slots.iter(), frame, arrangement_running) {
+                let looped = self.looped_frames;
+                match renderer
+                    .queue_recording_slots(slots.iter(), !quantized, arrangement_running)
+                    .map(|frame| frame + looped)
+                {
                     Ok(frame) if slots.len > 1 => SessionOutcome::SlotGroupQueued { frame },
                     Ok(frame) => SessionOutcome::SlotQueued {
                         track,

@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -33,13 +34,14 @@ impl Editor {
     pub(super) fn velocity_lane(
         &mut self,
         ui: &mut Ui,
+        height: f32,
         clips: &ClipSet<'_>,
         grid: RollGeometry<'_>,
         tool: tools::Tool,
         out: &mut Vec<Command>,
     ) {
         let (lane, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click_and_drag());
+            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
         let canvas = Rect::from_min_max(pos2(grid.canvas.left(), lane.top()), lane.max);
         let painter = ui.painter().with_clip_rect(canvas);
         painter.rect_filled(canvas, 0.0, themed(WELL));
@@ -139,7 +141,7 @@ impl Editor {
             && self.selected_notes.contains(&id)
         {
             response.context_menu(|ui| {
-                if ui.button("Reset velocity").clicked() {
+                if ui.button(loc("Reset velocity")).clicked() {
                     reset(self, id, out);
                     ui.close();
                 }

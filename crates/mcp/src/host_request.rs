@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -410,6 +410,7 @@ pub enum HostRequestError {
     UnsavedChanges,
     StaleHistory,
     NoAnalysisNotes,
+    AnalysisSourceChanged,
     NoLevelMeasurement,
     PresetLibraryFull,
     TakeNotAdded,
@@ -428,6 +429,7 @@ impl HostRequestError {
                 "Project history changed after publication. Refresh history and retry."
             }
             Self::NoAnalysisNotes => "No notes were found in that audio clip",
+            Self::AnalysisSourceChanged => "The clip changed while separating its stems",
             Self::NoLevelMeasurement => "Nota Level has no measurement to match yet",
             Self::PresetLibraryFull => "The shared Browser preset library is full",
             Self::TakeNotAdded => {
@@ -509,6 +511,8 @@ pub(crate) struct HostPublications {
     pub sample_loads_revision: u64,
     pub sample_info: bool,
     pub sample_loads: std::collections::BTreeMap<String, String>,
+    /// Shared folders whose samples a client may ask to load. The owner reviews every load.
+    pub sample_folders: Option<Arc<crate::ApprovedSampleCatalog>>,
     pub sample_receipts:
         Arc<std::collections::BTreeMap<TrackId, Vec<crate::sample_load::SampleMetadataGrant>>>,
     pub download_install: bool,
@@ -521,6 +525,53 @@ pub(crate) struct HostPublications {
 }
 
 impl HostPublications {
+    /// A sample that a client may ask to load.
+    pub(crate) fn loadable_sample(&self, path: &str) -> Option<crate::sample_load::Loadable> {
+        if let Some(name) = self.sample_loads.get(path) {
+            return Some(crate::sample_load::Loadable {
+                reference: path.to_owned(),
+                name: name.clone(),
+                stored_name: name.clone(),
+            });
+        }
+        let (reference, name) = self.sample_folders.as_ref()?.folder_sample(path)?;
+        Some(crate::sample_load::Loadable {
+            reference,
+            name,
+            // The song keeps no file name of the owner.
+            stored_name: "Sample 1".into(),
+        })
+    }
+
+    /// The shared name of a sample that was loaded under the current grant and saved as `stored`.
+    pub(crate) fn loaded_sample_name(&self, reference: &str, stored: &str) -> Option<String> {
+        match self.sample_loads.get(reference) {
+            Some(name) => (name == stored).then(|| name.clone()),
+            // Nota shows the file name without its ending (SampleProvenance.cs:29).
+            None => {
+                let name = self
+                    .sample_folders
+                    .as_ref()?
+                    .folder_sample_name(reference)?;
+                let stem = std::path::Path::new(&name).file_stem()?;
+                Some(stem.to_string_lossy().into_owned())
+            }
+        }
+    }
+
+    fn multisample_references(&self, folder: &str) -> Result<Vec<String>, String> {
+        if let Some(folders) = &self.sample_folders {
+            return folders.folder_members(folder);
+        }
+        if folder != "published-samples" || self.sample_loads.is_empty() {
+            return Err(
+                "Use the published-samples collection explicitly shared by the project owner"
+                    .into(),
+            );
+        }
+        Ok(self.sample_loads.keys().cloned().collect())
+    }
+
     pub(crate) fn set_script_catalogs(&mut self, generation: Option<u64>) {
         if self.script_catalogs != generation {
             self.catalog_changed();
@@ -604,7 +655,7 @@ impl HostPublications {
             return self.mosaic_imports.contains_key(&format);
         }
         if name == "create_multisample" || crate::sample_load::load_tool(name) {
-            return !self.sample_loads.is_empty();
+            return !self.sample_loads.is_empty() || self.sample_folders.is_some();
         }
         if crate::project_history::is_history_tool(name) {
             return self
@@ -656,11 +707,24 @@ impl HostPublications {
 /// What the owner has done with a request so far, for the client that waits on it.
 #[derive(Default)]
 pub(crate) struct Progress {
+    /// The revision that the owner started the call from.
+    accepted: OnceLock<Option<Stamp>>,
     reviewing: AtomicBool,
     landing: AtomicBool,
 }
 
 impl Progress {
+    pub(crate) fn accept(&self, stamp: Option<Stamp>) {
+        let _ = self.accepted.set(stamp);
+    }
+
+    /// Whether the call still applies to the owner's project, once the owner has started it.
+    pub(crate) fn current(&self, owner: Option<Stamp>) -> bool {
+        self.accepted
+            .get()
+            .is_none_or(|accepted| self.applies(*accepted, owner))
+    }
+
     pub(crate) fn reviewing(&self) -> bool {
         self.reviewing.load(Ordering::Acquire)
     }
@@ -715,7 +779,7 @@ impl HostRequest {
         !self.active(&published.host, owner_stamp)
     }
 
-    fn active(&self, published: &HostPublications, owner_stamp: Option<Stamp>) -> bool {
+    pub(crate) fn active(&self, published: &HostPublications, owner_stamp: Option<Stamp>) -> bool {
         !self.reply.is_closed()
             && published.version == self.version
             && published.enabled(self.tool)
@@ -825,7 +889,7 @@ pub(crate) fn parse(
     if name == "create_multisample" {
         return crate::multisample::parse(
             args,
-            &published.sample_loads,
+            |folder| published.multisample_references(folder),
             published
                 .mosaic_presets
                 .as_ref()
@@ -844,7 +908,7 @@ pub(crate) fn parse(
         return crate::factory_kit::parse(name, args).map(HostAction::FactoryKit);
     }
     if crate::sample_load::load_tool(name) {
-        return crate::sample_load::parse(name, args, &published.sample_loads)
+        return crate::sample_load::parse(name, args, |path| published.loadable_sample(path))
             .map(HostAction::SampleLoad);
     }
     if crate::project_history::is_history_tool(name) {
@@ -977,45 +1041,30 @@ fn export_action(name: &str, args: &Value) -> Result<ExportRequest, String> {
     };
     let suggested_name = args[display_field].as_str().filter(|name| export_name(name))
         .ok_or("Suggest one file or folder name without a path. The project owner selects the destination.")?;
-    let format = match args["format"]
-        .as_str()
-        .unwrap_or("wav")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "wav" => ExportFormat::Wav,
+    let text = |field: &str| {
+        args[field]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    // An unknown name or number falls back as in the original (ExportTools.cs:23-57). The owner
+    // reviews the outcome before anything is written.
+    let format = match text("format").as_str() {
         "flac" => ExportFormat::Flac,
         "mp3" => ExportFormat::Mp3,
-        _ => return Err("Export format must be wav, flac or mp3".into()),
+        _ => ExportFormat::Wav,
     };
-    let depth = match args["bitDepth"]
-        .as_str()
-        .unwrap_or("float32")
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    let depth = match text("bitDepth").as_str() {
         "pcm16" | "16" => ExportDepth::Pcm16,
         "pcm24" | "24" => ExportDepth::Pcm24,
-        "float32" if format == ExportFormat::Flac => ExportDepth::Pcm24,
-        "float32" => ExportDepth::Float32,
-        _ => return Err("Export depth must be pcm16, pcm24 or float32".into()),
+        _ if format == ExportFormat::Flac => ExportDepth::Pcm24,
+        _ => ExportDepth::Float32,
     };
-    let (start_beat, total_beats) = (
-        args["startBeat"].as_f64().unwrap_or(0.),
-        args["totalBeats"].as_f64().unwrap_or(0.),
-    );
-    if !(0.0..=1e6).contains(&start_beat) || !(0.25..=4096.0).contains(&total_beats) {
-        return Err(
-            "Export needs startBeat from 0 to 1000000 and totalBeats from 0.25 to 4096".into(),
-        );
-    }
-    let bitrate_kbps = if args["bitrateKbps"].is_null() {
-        320
-    } else {
-        match args["bitrateKbps"].as_u64() {
-            Some(rate @ (128 | 192 | 256 | 320)) => rate as u16,
-            _ => return Err("Export bitrate must be 128, 192, 256 or 320".into()),
-        }
+    let start_beat = args["startBeat"].as_f64().unwrap_or(0.).max(0.);
+    let total_beats = args["totalBeats"].as_f64().unwrap_or(0.).max(0.25);
+    let bitrate_kbps = match args["bitrateKbps"].as_u64() {
+        Some(rate @ (128 | 192 | 256)) => rate as u16,
+        _ => 320,
     };
     Ok(ExportRequest {
         kind,

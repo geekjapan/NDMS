@@ -4,13 +4,17 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::fs::File;
+use std::path::Path;
 
 use ndms_media::WavReader;
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
 use crate::audio_clock::{split_fade_beats, whole_frames};
-use crate::audio_region::{AudioRegion, AudioSource, end_moved_timing};
+use crate::audio_region::{
+    AudioRegion, AudioSource, end_moved_timing, forget_marked_region, keep_marked_region,
+    warp_markers_fit,
+};
 use crate::edit::{Candidate, list, object, set_number, source_id, validate_number, validate_span};
 use crate::identity::{ClipIdentity, ClipPosition, items};
 use crate::section_edit::shape_beats;
@@ -56,6 +60,16 @@ fn edit_clip(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionE
                 object(clip, "audio clip")?.insert("reversed".into(), json!(reversed));
             }
         }
+        SetClipPitch { clip, semitones } => {
+            validate_number(
+                *semitones,
+                -48.,
+                48.,
+                "clip pitch must be from -48 to 48 semitones",
+            )?;
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            set_number(edit.clip_mut(pos)?, "pitchSemitones", *semitones, 0.)?;
+        }
         SetClipActive { clip, active } => {
             let pos = edit.clip_position(*clip)?;
             let clip = edit.clip_mut(pos)?;
@@ -94,7 +108,20 @@ fn edit_clip(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionE
             trim_midi(edit.clip_mut(pos)?, *start_beat, None)?;
         }
         MakeMidiLoopOccurrenceUnique { clip, at_beat } => {
-            make_midi_occurrence_unique(edit, *clip, *at_beat)?;
+            make_occurrence_unique(edit, *clip, ClipKind::Midi, *at_beat)?;
+        }
+        MakeAudioLoopOccurrenceUnique { clip, at_beat } => {
+            make_occurrence_unique(edit, *clip, ClipKind::Audio, *at_beat)?;
+        }
+        SetClipName { clip, name } => {
+            let pos = edit.clip_position(*clip)?;
+            if pos.session {
+                return Err(SessionError::InvalidEdit("expected an arrangement clip"));
+            }
+            let clip = edit.clip_mut(pos)?;
+            if clip["name"].as_str().unwrap_or("") != name {
+                object(clip, "clip")?.insert("name".into(), json!(name));
+            }
         }
         SetAudioClipTrim {
             clip,
@@ -126,12 +153,18 @@ fn edit_clip(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionE
             split_at_beat(edit, *clip, *beat, *fade_at_cut)?;
         }
         SetClipEnvelope { clip, lane, points } => {
-            let pos = position(edit, *clip, ClipKind::Audio)?;
-            let low = if *lane == crate::ClipEnvelopeLane::Pan {
-                -1.0
-            } else {
-                0.0
-            };
+            use crate::ClipEnvelopeLane::{Pan, Velocity, Volume};
+            let pos = edit.clip_position(*clip)?;
+            if match pos.kind {
+                ClipKind::Audio => *lane == Velocity,
+                // A Session MIDI clip has no envelopes (ClipEditorView.cs:97).
+                ClipKind::Midi => pos.session || !matches!(lane, Velocity | Volume),
+            } {
+                return Err(SessionError::InvalidEdit(
+                    "this clip does not have that envelope",
+                ));
+            }
+            let low = if *lane == Pan { -1.0 } else { 0.0 };
             for point in points {
                 if !point.beat.is_finite()
                     || !(low..=1.0).contains(&point.value)
@@ -145,7 +178,7 @@ fn edit_clip(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionE
                     "clip envelope points must be ordered",
                 ));
             }
-            let data = object(edit.clip_mut(pos)?, "audio clip")?;
+            let data = object(edit.clip_mut(pos)?, "clip")?;
             let field = lane.field();
             if points.is_empty() {
                 data.remove(field);
@@ -334,19 +367,6 @@ pub(crate) fn saved_envelope(
         .collect()
 }
 
-fn validate_midi_right_edge(clip: &Value, length: f64) -> Result<(), SessionError> {
-    if clip["loop"].is_null()
-        && items(&clip["notes"]).iter().any(|note| {
-            note["start"].as_f64().unwrap_or(0.) + note["length"].as_f64().unwrap_or(0.) > length
-        })
-    {
-        return Err(SessionError::InvalidEdit(
-            "new clip length would conceal notes",
-        ));
-    }
-    Ok(())
-}
-
 fn trim_midi(clip: &mut Value, start: f64, new_length: Option<f64>) -> Result<(), SessionError> {
     let previous_start = beat(clip, "startBeat", 0.)?;
     let previous_length = beat(clip, "lengthBeats", 0.)?;
@@ -412,9 +432,6 @@ fn trim_midi(clip: &mut Value, start: f64, new_length: Option<f64>) -> Result<()
             }
         }
         object(clip, "midi clip")?.remove("clipSourceId");
-    }
-    if new_length.is_some() {
-        validate_midi_right_edge(clip, length)?;
     }
     set_number(clip, "startBeat", start, 0.)?;
     set_number(clip, "lengthBeats", length, 0.)?;
@@ -484,21 +501,30 @@ fn trim_audio(
             let [first, last] = warp_bounds(clip, total)?;
             let minimum = total.min(1e-4);
             let rounding = 8. * f64::EPSILON * previous_start.max(start).max(total).max(1.);
-            if begin < first - rounding
-                || end > last + rounding
-                || end - begin < minimum - rounding
-                || last - first < minimum
-            {
+            if begin < -rounding || end > total + rounding || end - begin < minimum - rounding {
                 return Err(SessionError::InvalidEdit(
                     "trim must stay within the warp span",
                 ));
             }
-            let begin = begin.clamp(first, (last - minimum).max(first));
-            let end = end.clamp((begin + minimum).min(last), last);
+            // Dragging back to the cut returns to it exactly.
+            let settle = |beat: f64, cut: f64| {
+                if (beat - cut).abs() <= rounding {
+                    cut
+                } else {
+                    beat
+                }
+            };
+            let (begin, end) = (settle(begin, first), settle(end, last));
+            let begin = begin.clamp(0., total - minimum);
+            let end = end.clamp((begin + minimum).min(total), total);
             validate_span(begin, end - begin)?;
             let clip = edit.clip_mut(pos)?;
             set_number(clip, "warpPlayStart", begin, 0.)?;
             set_number(clip, "warpPlayEnd", end, 0.)?;
+            // A half that reaches past the clip it was cut from stretches its source anew.
+            if !plays_split_window(clip, total)? {
+                object(clip, "audio clip")?.remove("warpSourceWindow");
+            }
         } else {
             ensure_simple(clip, &["warpSourceWindow"])?;
             let source = AudioSource {
@@ -567,13 +593,14 @@ fn set_loop(
     settings: Option<ClipLoop>,
 ) -> Result<(), SessionError> {
     if let Some(settings) = settings {
-        ensure_simple(clip, &["loopTiming"])?;
+        // setArrangementClipLoop (ClipPersistenceOps.cpp:447): any finite offset, and the
+        // timing kept from a cut or a recording stays with the clip.
         validate_span(settings.begin, settings.end - settings.begin)?;
         validate_number(
             settings.offset,
-            0.,
+            f64::MIN,
             f64::MAX,
-            "clip loop offset must be finite and nonnegative",
+            "clip loop offset must be finite",
         )?;
         if let Some(duration) = settings.duration {
             validate_span(0., duration)?;
@@ -596,7 +623,6 @@ fn set_loop(
             object(region, "clip loop")?.remove("duration");
         }
     } else {
-        ensure_simple(clip, &["loopTiming"])?;
         if let Some(region) = clip.get("loop").filter(|region| !region.is_null()) {
             let region = region
                 .as_object()
@@ -611,7 +637,9 @@ fn set_loop(
             }
         }
         if !clip["loop"].is_null() {
-            object(clip, "clip")?.remove("loop");
+            let clip = object(clip, "clip")?;
+            clip.remove("loop");
+            clip.remove("loopTiming");
         }
     }
     Ok(())
@@ -632,21 +660,38 @@ pub(crate) fn audio_geometry(
         .ok_or(SessionError::MalformedField("sample"))?;
     let path = document.resolve_sample(sample)?;
     // Reuse an exact playback grant, otherwise validate the WAV without retaining its PCM.
-    let (frames, sample_rate) = if let Some((audio, _)) = document.resident_sample(&path) {
-        (audio.frames.len(), audio.sample_rate)
-    } else if let Some(audio) = document.streamed_sample(&path) {
-        (audio.frames, audio.sample_rate)
-    } else {
-        let mut reader = WavReader::open(File::open(path)?)?;
-        reader.validate_samples()?;
-        (reader.len(), reader.sample_rate())
+    let (frames, sample_rate) = match retained_extent(document, &path) {
+        Some(extent) => extent,
+        None => {
+            let mut reader = WavReader::open(File::open(path)?)?;
+            reader.validate_samples()?;
+            (reader.len() as u64, reader.sample_rate())
+        }
     };
     if frames == 0 {
         return Err(SessionError::InvalidEdit("audio file contains no frames"));
     }
     Ok(AudioGeometry {
-        frames: frames as u64,
+        frames,
         sample_rate,
+    })
+}
+
+/// The length and rate of a sample that the document holds for playback.
+pub(crate) fn retained_extent(document: &ProjectDocument, path: &Path) -> Option<(u64, u32)> {
+    if let Some((audio, _)) = document.resident_sample(path) {
+        return Some((audio.frames.len() as u64, audio.sample_rate));
+    }
+    let audio = document.streamed_sample(path)?;
+    Some((audio.frames as u64, audio.sample_rate))
+}
+
+/// The length and rate of a sample in the project, without checking its data.
+pub fn sample_extent(document: &ProjectDocument, sample: &str) -> Option<(u64, u32)> {
+    let path = document.resolve_sample(sample).ok()?;
+    retained_extent(document, &path).or_else(|| {
+        let reader = WavReader::open(File::open(path).ok()?).ok()?;
+        Some((reader.len() as u64, reader.sample_rate()))
     })
 }
 
@@ -715,22 +760,15 @@ fn set_source_region(
     } else {
         length
     };
-    if source_region(clip, available)? == (offset, effective) {
+    let previous = source_region(clip, available)?;
+    if previous == (offset, effective) {
         return Ok(());
     }
-    clear_bypassed_warp(clip)?;
+    ensure_known_markers(clip)?;
+    keep_marked_region(clip, previous, (offset, effective));
     set_number(clip, "sourceOffsetFrames", offset, 0.)?;
     if clip["lengthFrames"].as_u64().unwrap_or(0) != length {
         object(clip, "audio clip")?.insert("lengthFrames".into(), json!(length));
-    }
-    Ok(())
-}
-
-fn clear_bypassed_warp(clip: &mut Value) -> Result<(), SessionError> {
-    ensure_known_markers(clip)?;
-    let fields = object(clip, "audio clip")?;
-    for key in ["warpMarkers", "warpBeats", "warpPlayStart", "warpPlayEnd"] {
-        fields.remove(key);
     }
     Ok(())
 }
@@ -868,7 +906,9 @@ fn split(
         };
         (fade, end)
     });
+    ensure_known_markers(original)?;
     let right_length = length - split_frame;
+    let whole = (offset, length);
     let reversed = original["reversed"].as_bool().unwrap_or(false);
     let mut right = original.clone();
     right["startBeat"] = json!(beat);
@@ -886,8 +926,9 @@ fn split(
     left["lengthFrames"] = json!(split_frame);
     left["joinedEdges"] = json!(2 | (edges & 1));
     object(left, "audio clip")?.remove("clipSourceId");
-    clear_bypassed_warp(left)?;
-    clear_bypassed_warp(&mut right)?;
+    keep_marked_region(left, whole, source_region(left, geometry.frames)?);
+    let half = source_region(&right, geometry.frames)?;
+    keep_marked_region(&mut right, whole, half);
     if let Some((fade, end)) = split_adsr {
         set_cut_adsr(left, fade, beat - start, false)?;
         set_cut_adsr(&mut right, fade, end - beat, true)?;
@@ -931,12 +972,11 @@ fn split_at_beat(
     if !(beat > span.start + 1e-6 && beat < span.end - 1e-6) {
         return Err(SessionError::InvalidEdit("split must be inside the clip"));
     }
+    if original["warpEnabled"].as_i64().unwrap_or(0) == 0 && original["loop"].is_null() {
+        ensure_known_markers(original)?;
+    }
     let (mut left, _) = media.arrangement_slice(original, &span, span.start, beat, true)?;
     let (mut right, _) = media.arrangement_slice(original, &span, beat, span.end, true)?;
-    if original["warpEnabled"].as_i64().unwrap_or(0) == 0 && original["loop"].is_null() {
-        clear_bypassed_warp(&mut left)?;
-        clear_bypassed_warp(&mut right)?;
-    }
     // Both halves of a loop keep reading the whole clip's ADSR.
     if original["loop"].is_null() {
         let length = shape_beats(&left, beat - span.start)?;
@@ -1105,21 +1145,29 @@ fn warp_bounds(clip: &Value, total: f64) -> Result<[f64; 2], SessionError> {
 }
 
 impl ClipWarp {
-    /// Bounds in the full warp. A split keeps the pre-cut stretch grid.
-    pub fn edit_bounds(clip: &Value, total: f64) -> Option<[f64; 2]> {
-        ensure_material_editable(clip).ok()?;
-        warp_bounds(clip, total).ok()
+    /// Whether the warp of `total` beats takes edits. A split half does, over its whole source.
+    pub fn editable(clip: &Value, total: f64) -> bool {
+        ensure_material_editable(clip).is_ok() && warp_bounds(clip, total).is_ok()
     }
+}
+
+fn plays_split_window(clip: &Value, total: f64) -> Result<bool, SessionError> {
+    let [first, last] = warp_bounds(clip, total)?;
+    let begin = beat(clip, "warpPlayStart", 0.)?;
+    let end = beat(clip, "warpPlayEnd", 0.)?;
+    let end = if end == 0. { total } else { end };
+    Ok(first <= begin && end <= last)
 }
 
 impl ClipWarpMode {
     pub fn from_clip(clip: &Value) -> Result<Self, SessionError> {
         if clip["warpMode"].is_null() {
-            // Legacy enabled clips play in Beats. New Rust warp edits default to Re-Pitch.
+            // A saved warp without a mode loads as Beats (ProjectModel.cs:539). Other clips start
+            // in Complex (Track.h:87).
             return Ok(if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
                 Self::Beats
             } else {
-                Self::RePitch
+                Self::Complex
             });
         }
         clip["warpMode"]
@@ -1159,26 +1207,15 @@ pub(super) fn set_warp(
     let enabled = clip["warpEnabled"].as_i64().unwrap_or(0) != 0;
     let mode = ClipWarpMode::from_clip(clip)? as u8;
     let Some(warp) = warp else {
-        ensure_simple(clip, &["warpSourceWindow"])?;
         if enabled {
             let data = object(clip, "audio clip")?;
             data.insert("warpEnabled".into(), json!(0));
             data.insert("warpMode".into(), json!(mode));
+            data.remove("warpSourceWindow");
         }
         return Ok(());
     };
     validate_span(0., warp.beats)?;
-    if !clip["warpSourceWindow"].is_null() {
-        let [first, last] = warp_bounds(clip, warp.beats)?;
-        let begin = beat(clip, "warpPlayStart", 0.)?;
-        let end = beat(clip, "warpPlayEnd", 0.)?;
-        let end = if end == 0. { warp.beats } else { end };
-        if !enabled || begin < first || end > last || begin >= end {
-            return Err(SessionError::InvalidEdit(
-                "trim must stay within the warp span",
-            ));
-        }
-    }
     let maximum = source_frames.expect("enabled warp validates the sample") as f64;
     let valid_pair = |pair: &[crate::WarpMarker]| {
         pair[0].beat < pair[1].beat && pair[0].source_frame < pair[1].source_frame
@@ -1213,6 +1250,12 @@ pub(super) fn set_warp(
                         && old["beat"].as_f64() == Some(mark.beat)
                 })
         });
+    if !enabled && !same_markers && !warp_markers_fit(clip) {
+        // The kept markers belong to a region that the clip no longer plays, with their trim.
+        let data = object(clip, "audio clip")?;
+        data.remove("warpPlayStart");
+        data.remove("warpPlayEnd");
+    }
     if clip
         .get("warpPlayEnd")
         .and_then(Value::as_f64)
@@ -1222,12 +1265,18 @@ pub(super) fn set_warp(
             "warp length would invalidate its retained trim",
         ));
     }
+    // A split half shares the stretch made before the cut, as in Nota's reuseWarpCache, until
+    // its markers change or it plays more than the uncut clip did.
+    if !(enabled && same_markers && plays_split_window(clip, warp.beats)?) {
+        object(clip, "audio clip")?.remove("warpSourceWindow");
+    }
     if enabled && same_markers {
         return Ok(());
     }
     if !same_markers {
         ensure_known_markers(clip)?;
     }
+    forget_marked_region(clip);
     let data = object(clip, "audio clip")?;
     data.insert("warpEnabled".into(), json!(1));
     data.insert("warpMode".into(), json!(mode));
@@ -1335,20 +1384,27 @@ fn take_start(edit: &Candidate<'_>, take: &Value) -> Result<Value, SessionError>
     Ok(json!(start))
 }
 
-fn make_midi_occurrence_unique(
+fn make_occurrence_unique(
     edit: &mut Candidate<'_>,
     id: ClipId,
+    kind: ClipKind,
     at: f64,
 ) -> Result<(), SessionError> {
-    let pos = position(edit, id, ClipKind::Midi)?;
+    let pos = position(edit, id, kind)?;
+    if pos.session {
+        return Err(SessionError::InvalidEdit("expected an arrangement clip"));
+    }
     let clip = edit.clip(pos);
-    let start = beat(clip, "startBeat", 0.)?;
-    let duration = beat(clip, "lengthBeats", 0.)?;
-    validate_span(start, duration)?;
     let region = &clip["loop"];
     if region.is_null() {
-        return Err(SessionError::InvalidEdit("MIDI clip has no loop"));
+        return Err(SessionError::InvalidEdit("clip has no loop"));
     }
+    let start = beat(clip, "startBeat", 0.)?;
+    let duration = match kind {
+        ClipKind::Midi => beat(clip, "lengthBeats", 0.)?,
+        ClipKind::Audio => beat(region, "duration", 0.)?,
+    };
+    validate_span(start, duration)?;
     let source_start = beat(region, "begin", 0.)?;
     let period = beat(region, "end", 0.)? - source_start;
     validate_span(source_start, period)?;
@@ -1359,25 +1415,27 @@ fn make_midi_occurrence_unique(
     let source = source_id(clip)?;
     if !before && !after && source.is_none() {
         return Err(SessionError::InvalidEdit(
-            "this MIDI loop occurrence is already independent",
+            "this loop occurrence is already independent",
         ));
     }
 
     let link = source.or_else(|| (before && after).then(|| edit.new_clip_source()));
-    let points = envelope_points(&clip["volumeEnvelope"])?;
+    let points = match kind {
+        ClipKind::Midi => envelope_points(&clip["volumeEnvelope"])?,
+        // An audio piece shapes from the start of the loop it was cut from.
+        ClipKind::Audio => Vec::new(),
+    };
+    let piece = |begin: f64, end: f64, offset: f64, link: Option<u64>| match kind {
+        ClipKind::Midi => midi_loop_piece(clip, &points, start, begin, end, offset, link),
+        ClipKind::Audio => audio_loop_piece(clip, start, begin, end, offset, link),
+    };
     let mut pieces = Vec::with_capacity(3);
     if before {
-        pieces.push(midi_loop_piece(
-            clip, &points, start, 0., begin, offset, link,
-        )?);
+        pieces.push(piece(0., begin, offset, link)?);
     }
-    pieces.push(midi_loop_piece(
-        clip, &points, start, begin, end, phase, None,
-    )?);
+    pieces.push(piece(begin, end, phase, None)?);
     if after {
-        pieces.push(midi_loop_piece(
-            clip, &points, start, end, duration, 0., link,
-        )?);
+        pieces.push(piece(end, duration, 0., link)?);
     }
     // Retain the original identity on the first piece. Every inserted placement and note
     // receives a fresh identity, even if its data remains linked to the original source.
@@ -1385,13 +1443,65 @@ fn make_midi_occurrence_unique(
         .iter()
         .map(ClipIdentity::from_clip)
         .collect::<Vec<_>>();
-    let clips = list(
-        &mut edit.manifest["tracks"][pos.track],
-        ClipKind::Midi.field(),
-    )?;
+    let clips = list(&mut edit.manifest["tracks"][pos.track], kind.field())?;
     clips.splice(pos.index..=pos.index, pieces);
-    let ids = edit.ids.0[pos.track].clips_mut(ClipKind::Midi);
+    let ids = edit.ids.0[pos.track].clips_mut(kind);
     ids.splice(pos.index + 1..pos.index + 1, new_ids);
+    Ok(())
+}
+
+fn audio_loop_piece(
+    original: &Value,
+    original_start: f64,
+    begin: f64,
+    end: f64,
+    offset: f64,
+    link: Option<u64>,
+) -> Result<Value, SessionError> {
+    let mut clip = original.clone();
+    let start = original_start + begin;
+    let length = (original_start + end) - start;
+    validate_span(start, length)?;
+    slice_audio_loop(&mut clip, begin, length)?;
+    set_number(&mut clip, "startBeat", start, 0.)?;
+    set_number(&mut clip["loop"], "offset", offset, 0.)?;
+    let data = object(&mut clip, "audio clip")?;
+    match link {
+        Some(link) => {
+            data.insert("clipSourceId".into(), json!(link));
+        }
+        None => {
+            data.remove("clipSourceId");
+        }
+    }
+    Ok(clip)
+}
+
+/// Keeps `length` beats of the repeats from `begin` on, in beats of the clip, and the fades of
+/// the whole loop (audioSlice, ClipHelpers.h:360).
+pub(crate) fn slice_audio_loop(
+    clip: &mut Value,
+    begin: f64,
+    length: f64,
+) -> Result<(), SessionError> {
+    let edges = clip["joinedEdges"].as_u64().unwrap_or(0);
+    if edges > 3 {
+        return Err(SessionError::MalformedField("joinedEdges"));
+    }
+    let whole = beat(&clip["loop"], "duration", 0.)?;
+    let offset = beat(&clip["loop"], "offset", 0.)?;
+    set_number(&mut clip["loop"], "offset", offset + begin, 0.)?;
+    set_number(&mut clip["loop"], "duration", length, 0.)?;
+    if clip["loopTiming"].is_null() {
+        clip["loopTiming"] = json!({"duration": whole, "fades": (!edges & 3)});
+    }
+    let original = beat(&clip["loopTiming"], "offset", 0.)?;
+    set_number(&mut clip["loopTiming"], "offset", original + begin, 0.)?;
+    // Kept timing says when the clip starts, so a piece that starts later cannot keep it
+    // (retainedGeometryChanged, Track.h:142).
+    if begin > 0. {
+        object(clip, "audio clip")?.remove("retainedTiming");
+    }
     Ok(())
 }
 
@@ -1401,7 +1511,7 @@ fn occurrence(
     period: f64,
     offset: f64,
 ) -> Result<(f64, f64, f64), SessionError> {
-    let invalid = SessionError::InvalidEdit("beat does not select a MIDI loop occurrence");
+    let invalid = SessionError::InvalidEdit("beat does not select a loop occurrence");
     if !(0.0..duration).contains(&beat) {
         return Err(invalid);
     }
@@ -1489,7 +1599,7 @@ fn envelope_points(envelope: &Value) -> Result<Vec<EnvelopePoint<'_>>, SessionEr
             })
         })
         .collect::<Result<Vec<_>, SessionError>>()?;
-    if !points.windows(2).all(|pair| pair[0].beat < pair[1].beat) {
+    if !points.windows(2).all(|pair| pair[0].beat <= pair[1].beat) {
         return Err(SessionError::MalformedField("volumeEnvelope"));
     }
     Ok(points)
@@ -1499,36 +1609,39 @@ fn envelope_points(envelope: &Value) -> Result<Vec<EnvelopePoint<'_>>, SessionEr
 // in source time and are therefore carried in full on each loop piece.
 fn slice_envelope(points: &[EnvelopePoint<'_>], begin: f64, end: f64) -> Vec<Value> {
     const EPSILON: f64 = 1e-9;
+    let node = |at: f64, point: Option<&EnvelopePoint<'_>>| {
+        let mut node = point.map_or_else(|| json!({}), |point| point.original.clone());
+        node["beat"] = json!(at - begin);
+        node["value"] = json!(point.map_or_else(
+            || envelope_value(points, points.partition_point(|point| point.beat <= at), at),
+            |point| point.value
+        ));
+        let next = points.partition_point(|point| point.beat <= at + EPSILON);
+        let curve = if next > 0 && next < points.len() {
+            let previous = &points[next - 1];
+            let next = &points[next];
+            let fraction =
+                (end.min(next.beat) - at.max(previous.beat)) / (next.beat - previous.beat);
+            previous.curve * fraction.clamp(0., 1.)
+        } else {
+            0.
+        };
+        node["curve"] = json!(curve);
+        node
+    };
+    // Two points on one beat make a jump. An edge on it reads the first one, and both stay
+    // inside the piece (laneSliceExact, ClipHelpers.h:133).
+    let edge = |at: f64| {
+        let first = points.partition_point(|point| point.beat < at);
+        node(at, points.get(first).filter(|point| point.beat == at))
+    };
     let interior = points
         .iter()
-        .map(|point| point.beat)
-        .filter(|beat| *beat > begin + EPSILON && *beat < end - EPSILON);
-    std::iter::once(begin)
+        .filter(|point| point.beat > begin + EPSILON && point.beat < end - EPSILON)
+        .map(|point| node(point.beat, Some(point)));
+    std::iter::once(edge(begin))
         .chain(interior)
-        .chain(std::iter::once(end))
-        .map(|at| {
-            let upper = points.partition_point(|point| point.beat <= at);
-            let previous = &points[upper.saturating_sub(1)];
-            let mut node = if previous.beat == at {
-                previous.original.clone()
-            } else {
-                json!({})
-            };
-            node["beat"] = json!(at - begin);
-            node["value"] = json!(envelope_value(points, upper, at));
-            let next = points.partition_point(|point| point.beat <= at + EPSILON);
-            let curve = if next > 0 && next < points.len() {
-                let previous = &points[next - 1];
-                let next = &points[next];
-                let fraction =
-                    (end.min(next.beat) - at.max(previous.beat)) / (next.beat - previous.beat);
-                previous.curve * fraction.clamp(0., 1.)
-            } else {
-                0.
-            };
-            node["curve"] = json!(curve);
-            node
-        })
+        .chain(std::iter::once(edge(end)))
         .collect()
 }
 

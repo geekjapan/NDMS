@@ -374,7 +374,10 @@ struct CandidateAudio {
 
 fn read_candidate(path: &Path, job: &mut Job<'_>) -> Result<CandidateAudio, AnalysisError> {
     let path = audio_path(path, true)?;
-    if let Ok(reader) = Preview::open_import(&path) {
+    // A Chamber keeps more than the two channels that everything else plays.
+    if let Ok(reader) = Preview::open_import(&path)
+        && reader.metadata().source_channels <= 2
+    {
         let (audio, channels) = read_preview(reader, job)?;
         return Ok(CandidateAudio {
             duration_sec: audio.frames.len() as f64 / f64::from(audio.sample_rate),
@@ -444,6 +447,10 @@ pub(super) fn selected_samples(
             }
             _ => AnalysisError::Audio("cannot decode the selected sample"),
         })?;
+        // A candidate can go to a Chamber, which would miss the other channels.
+        if decoded.metadata.source_channels > 2 {
+            return Err(AnalysisError::Audio("choose a mono or stereo sample"));
+        }
         let audio = decoded.audio;
         if audio.frames.is_empty() || !(8000..=192000).contains(&audio.sample_rate) {
             return Err(AnalysisError::Audio(
@@ -481,7 +488,7 @@ fn sample_candidate(
         detected_root: path
             .file_name()
             .and_then(|file| file.to_str())
-            .and_then(super::sharing::detect_root),
+            .and_then(ndms_instruments::detect_root),
     })
 }
 

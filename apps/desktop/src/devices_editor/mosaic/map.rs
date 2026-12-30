@@ -3,7 +3,7 @@
 // Geometry and pointer behavior follow MosaicViews.cs at ea4778c2.
 
 use super::*;
-use eframe::egui::{CursorIcon, Event, Pos2, Response, Stroke, StrokeKind, Vec2};
+use eframe::egui::{Color32, CursorIcon, Event, Pos2, Response, Stroke, StrokeKind, Vec2};
 
 #[derive(Clone, Copy)]
 enum Part {
@@ -89,6 +89,41 @@ pub(super) struct Map {
     plot: Rect,
     keys: std::ops::RangeInclusive<u8>,
     mini: bool,
+    /// Keys to point out on the keyboard, such as those in a gap.
+    flagged: Vec<u8>,
+}
+
+/// A mapping that nothing plays yet, each zone in its own colour.
+pub(crate) fn show_mapping(
+    ui: &mut Ui,
+    size: Vec2,
+    zones: &[(MosaicZoneLayout, Color32)],
+    flagged: Vec<u8>,
+) {
+    let (bounds, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let layouts: Vec<_> = zones.iter().map(|(zone, _)| *zone).collect();
+    let map = Map {
+        flagged,
+        ..Map::new(bounds, &layouts, false)
+    };
+    if map.plot.width() <= 0.0 || !ui.is_rect_visible(bounds) {
+        return;
+    }
+    let painter = ui.painter_at(bounds);
+    let tiles = painter.with_clip_rect(map.plot);
+    map.background(&tiles);
+    let mut roots = [false; 128];
+    for (zone, color) in zones {
+        roots[usize::from(zone.root)] = true;
+        tiles.rect(
+            map.tile(*zone),
+            1.0,
+            theme::color(theme::CONTROL),
+            Stroke::new(1.0, theme::color(*color)),
+            StrokeKind::Inside,
+        );
+    }
+    map.axes(&painter, roots, None, None);
 }
 
 impl Map {
@@ -120,6 +155,7 @@ impl Map {
             plot,
             keys: lo..=hi,
             mini,
+            flagged: Vec::new(),
         }
     }
 
@@ -187,7 +223,7 @@ impl Map {
         commands: &mut Vec<Command>,
     ) -> Option<Drag> {
         let id = response.id.with("mosaic-capture");
-        let frame = ui.ctx().cumulative_frame_nr();
+        let frame = ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT);
         let (pressed, down, released, origin, pos, lost, cancel) = ui.input(|input| {
             let pointer = &input.pointer;
             (
@@ -243,10 +279,7 @@ impl Map {
                     cycle: selection.zone == Some(index) && matches!(part, Part::Move),
                 }));
                 selection.zone = Some(index);
-            } else if matches!(target, Target::Track { .. })
-                && ui.ctx().viewport_id() == egui::ViewportId::ROOT
-                && let Some(pitch) = self.key_at(origin)
-            {
+            } else if let Some(pitch) = self.key_at(origin) {
                 capture = Some(Capture::Key(HeldKey {
                     frame,
                     target,
@@ -492,6 +525,8 @@ impl Map {
                 || held.is_some_and(|held| held.pitch == key);
             let fill = if playing {
                 theme::AMBER
+            } else if self.flagged.contains(&key) {
+                theme::DANGER
             } else if black {
                 theme::PANEL
             } else {

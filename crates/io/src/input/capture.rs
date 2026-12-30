@@ -254,7 +254,8 @@ impl Capture {
                 self.state.fail(InputProblem::CaptureClock);
                 return;
             };
-            let offset = offset.saturating_sub(clock.frames_after_origin);
+            let frames_after_origin = clock.frames_after_origin();
+            let offset = offset.saturating_sub(frames_after_origin);
             let skip = offset.unsigned_abs().min(frames as u64) as usize;
             if offset < 0 && skip == frames {
                 return;
@@ -264,7 +265,7 @@ impl Capture {
                     device_frame.saturating_add(skip as i64),
                     frames - skip,
                     samples.map(|samples| samples.get(skip * self.channels..).unwrap_or_default()),
-                    (clock.frames_after_origin == 0).then_some(output_host),
+                    (frames_after_origin == 0).then_some(output_host),
                 )
             } else {
                 (device_frame, frames, samples, host_time)
@@ -712,9 +713,112 @@ mod tests {
     }
 
     #[test]
+    fn audio_starts_where_a_count_in_ends_after_its_tempo_changed() {
+        use ndms_project::ProjectDocument;
+        use ndms_realtime::{CountInClock, GraphStamp};
+
+        /// The last host time that is `frames` after time 0.
+        fn host(frames: i64) -> u64 {
+            (0..48).rev().fold(0, |host, bit| {
+                let later = host | 1 << bit;
+                let delta = crate::midi_host_delta_frames(0, later, 48_000).unwrap();
+                if delta <= frames { later } else { host }
+            })
+        }
+
+        let renderer = |bpm: u32| {
+            let document = ProjectDocument::new()
+                .with_manifest(serde_json::json!({"formatVersion": 39, "transport": {"bpm": bpm}}))
+                .unwrap();
+            ndms_engine::Renderer::prepare(&document, 48_000).unwrap()
+        };
+        let stamp = |revision| GraphStamp {
+            generation: 1,
+            revision,
+        };
+        // The callback plays 16 of 48 count-in frames before the new tempo arrives.
+        for (bpm, start) in [(240, 16 + 16), (60, 16 + 64), (120, 48)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (stream, recorder) = open(
+                tmp.path(),
+                RecordingConfig {
+                    generation: 1,
+                    sample_rate: 48_000,
+                    start_frame: 100,
+                    punch_in: None,
+                    punch_out: None,
+                    loop_frames: None,
+                    project_loop: None,
+                    audio: vec![AudioRoute {
+                        track: 0,
+                        channels: 1,
+                        source: Source::Internal,
+                    }],
+                    midi: vec![],
+                    session_slots: false,
+                    audio_queue_frames: 256,
+                    event_queue_capacity: 16,
+                },
+            )
+            .unwrap();
+            let routes = (stream.audio.into_iter())
+                .map(|sink| InputRoute {
+                    channels: InputChannels::Mono(0),
+                    sink,
+                })
+                .collect();
+            let count_in = CountInClock::new(48);
+            let clock = crate::RecordingClock::default();
+            let mut capture = Capture::new(1, 1, 100, routes, None).unwrap();
+            capture.sync_to_output(clock.clone().after_count_in(count_in.clone()), 48_000);
+
+            let (mut control, mut output) = ndms_realtime::connect(renderer(120), stamp(0));
+            control
+                .play_after_arrangement_count_in(
+                    stamp(0),
+                    100,
+                    count_in.clone(),
+                    Box::new(|_, _| {}),
+                )
+                .unwrap();
+            // The input follows one block behind the output. Its level counts its frames.
+            clock.start(host(1_000));
+            let read = |capture: &mut Capture, from: i64| {
+                let block = std::array::from_fn::<_, 16, _>(|frame| {
+                    (from + frame as i64 + 1) as f32 / 256.0
+                });
+                CAPTURE_HEAP_OPS.set(Some(0));
+                capture.process(Some(30 + from), Some(host(1_000 + from)), 16, Ok(&block));
+                assert_eq!(CAPTURE_HEAP_OPS.replace(None), Some(0));
+            };
+            for block in 0..8 {
+                if block == 1 && bpm != 120 {
+                    control
+                        .publish_take_tempo(stamp(1), renderer(bpm), None)
+                        .unwrap();
+                }
+                output.process(&mut [[0.0; 2]; 16]);
+                if block > 0 {
+                    read(&mut capture, 16 * (block - 1));
+                }
+            }
+            assert_eq!(control.snapshot().position, 100 + 128 - start as u64);
+            let end = 100 + 112 - start as u64;
+            assert_eq!(capture.state.status().next_frame, end);
+            let recording = recorder.finish(end).unwrap();
+            let take = &recording.takes()[0];
+            assert_eq!(take.audio[0].missing_frames, 0);
+            let frames = Audio::read(&take.audio[0].path).unwrap().frames;
+            let expected = (start..112)
+                .map(|frame| [(frame + 1) as f32 / 256.0; 2])
+                .collect::<Vec<_>>();
+            assert_eq!(frames, expected, "{bpm} BPM");
+        }
+    }
+
+    #[test]
     fn rolling_audio_uses_the_callback_anchor_for_punch_latency_and_recovery() {
         use ndms_recording::{RecordingSpan, open_rolling, recover};
-        use std::time::{Duration, Instant};
 
         let tmp = tempfile::tempdir().unwrap();
         let clock = crate::RecordingClock::default();
@@ -781,14 +885,15 @@ mod tests {
         drop(capture);
         drop(recorder);
 
-        let until = Instant::now() + Duration::from_secs(2);
-        let recording = loop {
-            match recover(&path) {
-                Ok(recording) => break recording,
-                Err(error) => assert!(Instant::now() < until, "{error}"),
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        };
+        // The detached writer keeps the journal locked until its last sync.
+        let journal = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join("lock"))
+            .unwrap();
+        journal.lock().unwrap();
+        journal.unlock().unwrap();
+        let recording = recover(&path).unwrap();
         let take = &recording.takes()[0];
         assert!(recording.interrupted());
         assert_eq!(take.start_frame, 10_001);

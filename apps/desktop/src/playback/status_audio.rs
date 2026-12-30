@@ -41,6 +41,7 @@ impl DropoutCounter {
             return false;
         }
         self.reported = total;
+        crate::daily_log::warn(format_args!("Audio dropout #{total}"));
         let _ = writeln!(
             std::io::stderr(),
             "[xrun] audio dropout #{total} at {:?}",
@@ -140,7 +141,7 @@ impl Playback {
             return Ok(());
         }
         let mut route = self.route.clone();
-        route.settings.buffer_frames = frames;
+        route.set_buffer_frames(frames);
         let resume = self.playing.then_some(self.beat);
         self.connect_at(ctx, session, route, resume, NativeConnection::ChangeBuffer)?;
         self.preferred.buffer_frames = frames;

@@ -8,6 +8,7 @@ mod export;
 mod library;
 mod patch;
 mod samples;
+mod starter;
 
 use super::{DeviceKind, Notice, ProgramDigest, ProjectSession, RATE, device, mono_wav, project};
 
@@ -477,6 +478,7 @@ fn custom_editor_save_as_checkout_and_restart_restore_content_without_new_grants
         .find(|pos| (pos.y - bound.y).abs() < 5.0)
         .unwrap();
     editor.click_at(remove);
+    editor.frame(vec![]);
     editor.verify(true, false);
     editor.approve_all();
     editor.verify(true, true);
@@ -910,9 +912,9 @@ fn f2356_desktop_live_replacement_review_shows_exact_draft_before_approval() {
     assert_eq!(editor.session().stamp(), stamp);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn script_proposal_reaches_the_selected_custom_editor_and_saves_once() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().canonicalize().unwrap().join("Proposal.nota");

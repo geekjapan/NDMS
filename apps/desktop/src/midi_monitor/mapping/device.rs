@@ -12,9 +12,9 @@ use serde_json::Value;
 
 use super::{TrackLocation, tracks};
 use crate::devices_editor::{
-    device_name, learnable_effect_parameters, learnable_parameters, stage_values,
+    device_name, learnable_effect_parameters, learnable_parameters, parameter_device, stage_values,
 };
-use crate::midi_monitor::hosted;
+use crate::midi_monitor::{hosted, profiles::Target as Control};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::midi_monitor) struct Target {
@@ -38,6 +38,8 @@ enum ChildPath {
     Custom(custom::Path),
     Rack(rack::Path),
     Gain(rack::Gain),
+    /// The macro knobs of a rack, by their index.
+    Macros,
     Rhythm(rhythm::Path),
 }
 
@@ -47,6 +49,7 @@ impl ChildPath {
             Self::Custom(path) => path.label(),
             Self::Rack(path) => format!("Rack · {}", path.label()),
             Self::Gain(path) => path.label(),
+            Self::Macros => "Rack".into(),
             Self::Rhythm(path) => path.label(),
         }
     }
@@ -61,9 +64,25 @@ impl ChildPath {
             Self::Custom(path) => path.read(session, track, id),
             Self::Rack(path) => path.read(session, id),
             Self::Gain(path) => path.read(session, id).map(|parameter| vec![parameter]),
+            Self::Macros => Some(rack::macros(&session.rack_state(id).ok()?, id)),
             Self::Rhythm(path) => path.read(session, track, id),
         }
     }
+}
+
+/// ControlApplier.cs 17: rack volume and chain gain travel from 0 to 2.
+const RACK_GAIN_MAX: f64 = 2.0;
+
+pub(in crate::midi_monitor) fn rack_gain(
+    rack: DeviceId,
+    chain: Option<usize>,
+    normalized: f64,
+) -> ndms_session::Command {
+    rack::gain(rack, chain, normalized * RACK_GAIN_MAX)
+}
+
+pub(in crate::midi_monitor) fn rack_gain_position(gain: f32) -> f64 {
+    (f64::from(gain) / RACK_GAIN_MAX).clamp(0.0, 1.0)
 }
 
 impl Target {
@@ -72,6 +91,7 @@ impl Target {
         session: &ProjectSession,
     ) -> Option<(ndms_session::SongMidiTarget, String)> {
         let custom = match self.child {
+            _ if self.track == TrackId::MASTER => return None,
             Some(ChildPath::Custom(path)) => Some(path.stored()),
             None if !self.is_hosted() => None,
             _ => return None,
@@ -151,12 +171,44 @@ impl Target {
         self.on_card().then_some((self.id, self.index))
     }
 
+    /// A parameter that a card draws for a device outside any rack.
+    pub fn for_control(session: &ProjectSession, id: DeviceId, index: usize) -> Option<Self> {
+        let target = Self::from_song(session, id, index, None, None)?;
+        target.parameter(session)?;
+        Some(target)
+    }
+
+    /// A macro knob of a rack outside any rack. MacroPanel.cs 168.
+    pub fn for_macro(session: &ProjectSession, rack: DeviceId, index: usize) -> Option<Self> {
+        let target = Self {
+            child: Some(ChildPath::Macros),
+            ..Self::from_song(session, rack, index, None, None)?
+        };
+        target.parameter(session)?;
+        Some(target)
+    }
+
+    pub fn control(self, session: &ProjectSession) -> Option<Control> {
+        match self.child {
+            None if self.is_hosted() => self.hosted(session).map(Control::Hosted),
+            None => Some(Control::Device {
+                id: self.id,
+                index: self.index,
+            }),
+            Some(ChildPath::Macros) => Some(Control::Macro {
+                rack: self.id,
+                index: self.index,
+            }),
+            Some(_) => None,
+        }
+    }
+
     pub fn for_hosted(session: &ProjectSession, address: hosted::Address) -> Option<Self> {
         let device = address.device;
         if session.stamp().generation != device.generation {
             return None;
         }
-        let (slot, _) = session.hosted_device(device.track, device.id, device.plugin)?;
+        let (slot, _) = parameter_device(session, device.track, device.id, device.plugin)?;
         Some(Self {
             track: device.track,
             stage: if slot.is_some() {
@@ -193,7 +245,7 @@ impl Target {
 
     fn slot(self, session: &ProjectSession) -> Option<(usize, &Value)> {
         if let Kind::Hosted(plugin) = self.kind {
-            let (slot, node) = session.hosted_device(self.track, self.id, plugin)?;
+            let (slot, node) = parameter_device(session, self.track, self.id, plugin)?;
             let expected = if slot.is_some() {
                 DeviceKind::Audio
             } else {
@@ -201,8 +253,7 @@ impl Target {
             };
             return (self.stage == expected).then_some((slot.unwrap_or(0), node));
         }
-        let track = tracks(session).get(session.track_index(self.track)?)?;
-        stage_values(track, self.stage)
+        stage_values(owner(session, self.track)?, self.stage)
             .iter()
             .enumerate()
             .find(|(slot, _)| session.device_id(self.track, self.stage, *slot) == Some(self.id))
@@ -214,6 +265,14 @@ impl Target {
             ChildPath::Custom(path) => path.command(self.id, value),
             ChildPath::Rack(path) => path.command(self.id, self.index, value),
             ChildPath::Gain(path) => path.command(self.id, value),
+            ChildPath::Macros => ndms_session::Command::EditRack {
+                rack: self.id,
+                edit: ndms_session::RackEdit::SetMacro {
+                    index: self.index,
+                    value: Some(value),
+                    name: None,
+                },
+            },
             ChildPath::Rhythm(path) => path.command(self.track, self.index, value),
         })
     }
@@ -297,14 +356,18 @@ fn name(stage: DeviceKind, kind: i32) -> Option<String> {
     .map(device_name)
 }
 
+fn owner(session: &ProjectSession, track: TrackId) -> Option<&Value> {
+    if track == TrackId::MASTER {
+        return Some(&session.document().manifest()["master"]);
+    }
+    tracks(session).get(session.track_index(track)?)
+}
+
 pub(in crate::midi_monitor) fn choices(
     session: &ProjectSession,
     track: TrackId,
 ) -> Vec<(Target, String)> {
-    let Some(node) = session
-        .track_index(track)
-        .and_then(|index| tracks(session).get(index))
-    else {
+    let Some(node) = owner(session, track) else {
         return Vec::new();
     };
     let mut choices = Vec::new();
@@ -353,6 +416,11 @@ pub(in crate::midi_monitor) fn choices(
             }));
         }
     }
+    if track == TrackId::MASTER {
+        for (_, label) in &mut choices {
+            label.insert_str(0, "Master · ");
+        }
+    }
     choices
 }
 
@@ -367,6 +435,8 @@ pub(super) struct Location {
     child: Option<rack::Path>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rack_gain: Option<rack::Gain>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rack_macro: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rhythm_fx: Option<rhythm::Path>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,6 +454,7 @@ impl Location {
         self.child
             .map(ChildPath::Rack)
             .or_else(|| self.rack_gain.map(ChildPath::Gain))
+            .or_else(|| self.rack_macro.then_some(ChildPath::Macros))
             .or_else(|| self.rhythm_fx.map(ChildPath::Rhythm))
             .or_else(|| self.custom.map(ChildPath::Custom))
     }
@@ -414,6 +485,7 @@ impl Location {
                 Some(ChildPath::Gain(path)) => Some(path),
                 _ => None,
             },
+            rack_macro: target.child == Some(ChildPath::Macros),
             custom: match target.child {
                 Some(ChildPath::Custom(path)) => Some(path),
                 _ => None,
