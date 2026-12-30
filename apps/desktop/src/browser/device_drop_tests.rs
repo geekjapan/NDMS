@@ -1320,6 +1320,7 @@ fn f0317_modular_headers_take_browser_effects_on_tracks_returns_and_master() {
     let diagram = text_position(&frame, "Track diagram").unwrap();
     desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, true));
     desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, false));
+    app.browser.tab = Tab::AudioEffects;
     let frame = search(&ctx, &mut app, "Master Til");
     let effect = text_position(&frame, "Master Tilt").unwrap();
     for (name, path) in [
@@ -1361,6 +1362,13 @@ fn f0317_modular_headers_refuse_instruments_on_returns_and_add_tracks_below() {
         Tab::Instruments,
     );
     app.view = crate::View::Modular;
+    let shown = session(&app).track_id(0).unwrap();
+    app.dispatch(Action::SelectTrack(shown), &ctx);
+    let frame = desktop_draw(&ctx, &mut app, Vec::new());
+    let diagram = text_position(&frame, "Track diagram").unwrap();
+    desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, true));
+    desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, false));
+    app.browser.tab = Tab::Instruments;
     let frame = search(&ctx, &mut app, "Vol");
     let volt = text_position(&frame, "Volt").unwrap();
     let before = session(&app).document().manifest().clone();

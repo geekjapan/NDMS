@@ -176,15 +176,6 @@ impl ModularHeaders<'_> {
                     ),
                     scroll.inner_rect.max,
                 );
-                if below.is_positive() {
-                    let target = device_drop::Target::NewTrack {
-                        beat: arrangement.first_beat,
-                        after: None,
-                    };
-                    device_drop::drop_on(ui, below, session, target, None, None);
-                    let drop = KitDrop::take(ui, below, session.stamp(), None);
-                    result.kit_drop = drop.or(result.kit_drop.take());
-                }
                 let mut pane = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt("modular-returns")
@@ -197,6 +188,15 @@ impl ModularHeaders<'_> {
                     footer.master.height(),
                     |ui, range, top| cards(ui, true, range, top),
                 );
+                if below.is_positive() {
+                    let target = device_drop::Target::NewTrack {
+                        beat: arrangement.first_beat,
+                        after: None,
+                    };
+                    device_drop::drop_on(ui, below, session, target, None, None);
+                    let drop = KitDrop::take(ui, below, session.stamp(), None);
+                    result.kit_drop = drop.or(result.kit_drop.take());
+                }
                 arrangement.sizing.footer_offset = shown.state.offset.y;
                 ui.painter().hline(
                     body.x_range(),
