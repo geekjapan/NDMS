@@ -432,7 +432,7 @@ pub(crate) fn assign(
             Ok(track)
         }
         PreparedSampleTarget::MosaicZone { track, changes } => {
-            crate::mosaic_authoring::assign_zone(candidate, track, &changes, asset, root)?;
+            crate::mosaic_authoring::assign_zone(candidate, track, &changes, asset, root, name)?;
             Ok(track)
         }
         PreparedSampleTarget::RhythmVoice { track, voice } => {

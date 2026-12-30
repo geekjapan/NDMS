@@ -24,6 +24,8 @@ pub(super) const KIND: i32 = 15;
 const JACK_SCALE: f64 = 63.0;
 const SLOTS: usize = 12;
 const DEFAULT_DEPTH: f64 = 50.0;
+const CABLE_HINT: &str =
+    "Drag from jack to jack · Alt-click pulls the cables · right-click lists them";
 
 const OUTPUTS: [(&str, &str); 20] = [
     ("LFO out", "LFO"),
@@ -571,7 +573,9 @@ pub(super) fn show(
             Panel::Filters => controls.filters(ui, params, &patch, spectrum),
             Panel::Envelopes => controls.envelopes(ui, params, scope),
             Panel::LfoDelay => lfo_delay::show(ui, &mut controls, params, &patch),
-            Panel::Sequencer => sequence::show(ui, &mut controls, params, &mut state, scope),
+            Panel::Sequencer => {
+                sequence::show(ui, &mut controls, params, &patch, &mut state, scope);
+            }
         }
         let previous = state.view;
         ui.horizontal_wrapped(|ui| {
@@ -639,6 +643,7 @@ pub(super) fn show(
             }
             View::Strip => {
                 jacks(ui, &patch, &mut state.interaction, STRIP, false, &mut edit);
+                ui.weak(CABLE_HINT);
                 cable_list(ui, (card, chain), &patch, &mut state.interaction, &mut edit);
                 entry(ui, &mut state.interaction, &mut edit);
             }
@@ -683,6 +688,8 @@ pub(super) fn show(
                                         "All 12 cable slots are in use",
                                     );
                                 }
+                                ui.weak(CABLE_HINT);
+                                ui.weak("A cable into a normalled input breaks its normal");
                             })
                         });
                     });
@@ -846,7 +853,12 @@ fn attenuators(
             );
             instrument_control(ui, &response, card, chain, parameter);
         }
-    });
+        ui.label("Sum");
+        patch.indicator(ui, &[I(22)]);
+        patch.indicator(ui, &[O(20)]);
+    })
+    .response
+    .on_hover_text("Attenuators scale whatever is patched into them. Sum adds its cables");
 }
 
 fn cable_list(

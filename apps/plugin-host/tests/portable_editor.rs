@@ -112,6 +112,7 @@ fn click_resize_and_reopen(
             notes.iter().map(|e| (e.token, e.down)).collect::<Vec<_>>(),
             [(65, true), (65, false)]
         );
+        assert_eq!(host.take_last_touched().unwrap(), None);
         click_child(view.window_number);
         let until = Instant::now() + WAIT;
         loop {
@@ -133,6 +134,11 @@ fn click_resize_and_reopen(
             );
             thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(host.take_last_touched().unwrap(), Some(0));
+        assert_eq!(host.take_last_touched().unwrap(), None);
+        // Only the editor touches a parameter. The host's own change is no touch.
+        host.set_parameter(0, gain).unwrap();
+        assert_eq!(host.take_last_touched().unwrap(), None);
         eprintln!(
             "loaded={loaded:?} ready={ready:?} gain={gain} changed={:?}",
             opening.elapsed()

@@ -2,9 +2,11 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 // Expression pad and matrix interactions follow Nota at ea4778c2.
 
+use std::sync::Arc;
+
 use crate::settings::loc;
 use eframe::egui::{self, Button, ComboBox, Id, Key, PointerButton, Sense, Stroke, Ui};
-use ndms_instruments::LfoPlayback;
+use ndms_instruments::{LfoPlayback, twin_authoring::TwinProgram};
 use ndms_session::{
     Command, Stamp,
     twin::{
@@ -14,21 +16,20 @@ use ndms_session::{
 };
 
 use super::{Card, Chain, parameters::Parameter};
-use crate::{mixer, theme};
+use crate::theme;
 
 mod motion;
 mod parts;
 mod record;
 mod sequencer;
 mod sound;
-
-pub(super) use record::{Gate, Keys};
+mod views;
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Live<'a> {
     pub scope: &'a [f32],
-    /// Live keys for step recording.
-    pub keys: Option<Keys<'a>>,
+    /// The notes the instrument gets, for step recording.
+    pub input: Option<&'a Arc<ndms_engine::TwinInput>>,
     pub actions: Option<&'a ndms_effects::ActionSender>,
     pub lfos: [[LfoPlayback; 3]; 2],
 }
@@ -63,7 +64,15 @@ struct Controls<'a> {
     source: TwinSource<'a>,
 }
 
-impl Controls<'_> {
+impl<'a> Controls<'a> {
+    /// The state that the shown values make, for the graphs that the synth draws.
+    fn state(&self) -> Result<Vec<u8>, ndms_instruments::InstrumentError> {
+        let values = self.params.iter().map(|p| Some(p.value() as f32));
+        let mut program = TwinProgram::read(None)?;
+        program.apply_preset(&values.collect::<Vec<_>>(), None)?;
+        program.capture_state()
+    }
+
     fn parameter(&self, id: &str) -> (usize, f64) {
         let index =
             ndms_instruments::twin_authoring::twin_parameter_index(id).expect("Twin control");
@@ -86,20 +95,66 @@ impl Controls<'_> {
     }
 
     fn number(&mut self, ui: &mut Ui, id: &str, label: &str) {
-        let (index, value) = self.parameter(id);
+        let (index, _) = self.parameter(id);
         if ui.available_size_before_wrap().x < 144. {
             ui.end_row();
         }
         ui.push_id(index, |ui| {
             ui.label(label);
-            let (new, response, touch) =
-                mixer::number_response_with_touch(ui, value, 0.0..=1.0, 0.004, 3, label);
-            super::parameters::record_touch(ui, self.card, self.chain, index, touch);
-            super::parameters::instrument_control(ui, &response, self.card, self.chain, index);
-            if let Some(new) = new {
-                self.set(index, new);
-            }
+            self.field(ui, index, label);
         });
+    }
+
+    /// A bare number field; returns the value it shows, which a drag moves before it is written.
+    fn field(&mut self, ui: &mut Ui, index: usize, label: &str) -> f64 {
+        let parameter = &self.params[index];
+        let (new, response, touch) =
+            super::parameters::instrument_number(ui, self.card, self.chain, parameter, label);
+        if let Some(new) = new {
+            self.set(index, new);
+        }
+        let value = touch
+            .map(|(value, _)| value)
+            .or(new)
+            .unwrap_or(parameter.value());
+        self.sides(ui, response, index, value);
+        value
+    }
+
+    /// Marks the other side's value and the one that sounds between the two under a field.
+    fn sides(&self, ui: &Ui, response: egui::Response, index: usize, own: f64) {
+        let registration = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|entry| entry.kind == KIND)
+            .expect("registered Twin");
+        let id = registration.parameters[index].id;
+        let Some((part, rest)) = id.split_at_checked(3) else {
+            return;
+        };
+        let (edits_b, control) = match rest.split_at_checked(2) {
+            Some(("a.", control)) => (false, control),
+            Some(("b.", control)) => (true, control),
+            _ => return,
+        };
+        let bank = if edits_b { "a" } else { "b" };
+        let other = self.parameter(&format!("{part}{bank}.{control}")).1;
+        let [a, b] = if edits_b { [other, own] } else { [own, other] };
+        let now = a + (b - a) * self.parameter(&format!("{part}morph")).1;
+        let rect = response.rect;
+        let mark = |value: f64, color| {
+            let x = egui::lerp(rect.shrink(2.).x_range(), value as f32);
+            let y = rect.bottom() - 3.0..=rect.bottom();
+            ui.painter()
+                .vline(x, y, Stroke::new(2., theme::color(color)));
+        };
+        if (other - own).abs() > 1e-4 {
+            mark(other, theme::MUTED);
+        }
+        if (now - own).abs() > 2e-3 {
+            mark(now, theme::AMBER);
+        }
+        let [a, b, now] = [a, b, now].map(|value| self.params[index].text(value));
+        response.on_hover_text(format!("A {a} · B {b} · now {now}"));
     }
 
     fn toggle(&mut self, ui: &mut Ui, id: &str, label: &str) {
@@ -139,6 +194,16 @@ impl Controls<'_> {
 }
 
 pub(super) const KIND: i32 = 18;
+
+/// The side the card has just turned to, for the graphs around it. A graph above the card
+/// follows on the next frame.
+pub(super) fn turned_to(ui: &Ui, card: Card<'_>) -> Option<usize> {
+    let turned = ui.data(|data| data.get_temp::<(u64, usize)>(Id::new(("twin-turned", card.id))));
+    turned
+        .filter(|(frame, _)| frame + 1 >= ui.ctx().cumulative_frame_nr())
+        .map(|(_, side)| side)
+}
+
 const EDIT_BEAT: &str = "twin-edit-beat";
 
 impl super::DeviceEditor {
@@ -252,7 +317,20 @@ pub(super) fn show(
             ui.selectable_value(&mut side, TwinSide::B, "B")
                 .on_hover_text("Edit side B");
         });
+        let edited = 2 * part as usize + side as usize;
+        let frame = ui.ctx().cumulative_frame_nr();
+        let turned = ui
+            .data(|data| data.get_temp(key.with("edited")))
+            .unwrap_or(0)
+            != edited;
+        if turned {
+            ui.ctx().request_repaint();
+        }
         ui.data_mut(|data| {
+            if turned {
+                data.insert_temp(key.with("edited"), edited);
+                data.insert_temp(Id::new(("twin-turned", card.id)), (frame, edited));
+            }
             data.insert_temp(key.with("tab"), tab);
             data.insert_temp(key.with("side"), side);
             data.insert_temp(key.with("part"), part);
@@ -269,7 +347,7 @@ pub(super) fn show(
         ui.horizontal_wrapped(|ui| {
             controls.choice(ui, "mode", &["Single", "Layer", "Split"]);
             controls.number(ui, &format!("{prefix}.morph"), "Morph");
-            parts::morph_strip(ui, &controls, part, live.scope);
+            parts::morph_strip(ui, &controls, (part, side), live.scope);
             if !compact {
                 parts::sides(ui, &mut controls, part);
             }
@@ -302,6 +380,7 @@ pub(super) fn show(
                 Ok(routes) => {
                     show_matrix(ui, stamp, side, part, &routes, |edit| controls.edit(edit));
                     sound::macros(ui, &mut controls, prefix);
+                    ui.weak("Macros are sources in the matrix");
                 }
                 Err(error) => {
                     ui.label(
@@ -309,14 +388,17 @@ pub(super) fn show(
                     );
                 }
             }
-        } else if let Some(values) = pad(ui, stamp, [x.1, y.1, z.1], |ui, axes| {
-            for ((index, _), value) in [x, y, z].into_iter().zip(axes) {
-                super::parameters::child_touch(ui, card, chain, index, value);
+        } else {
+            let axes = [x, y, z];
+            let (held, commit) = pad(ui, stamp, axes.map(|(_, value)| value));
+            // The pad plays while it moves and while Z falls (TwinInstrumentCard.cs:429-432).
+            for ((index, _), value) in axes.into_iter().zip(held.into_iter().flatten()) {
+                let touch = Some((value, commit.is_some()));
+                super::parameters::record_touch(ui, card, chain, index, touch);
             }
-        }) {
-            let values: Vec<_> = [x, y, z]
+            let values: Vec<_> = axes
                 .into_iter()
-                .zip(values)
+                .zip(commit.into_iter().flatten())
                 .filter_map(|((index, before), after)| (before != after).then_some((index, after)))
                 .collect();
             if !values.is_empty() {
@@ -374,12 +456,10 @@ struct PadDrag {
     held: bool,
 }
 
-fn pad(
-    ui: &mut Ui,
-    stamp: Stamp,
-    original: [f64; 3],
-    held: impl Fn(&Ui, [f64; 3]),
-) -> Option<[f64; 3]> {
+type Axes = [f64; 3];
+
+/// Where a drag holds the pad, and what it leaves when Z has settled.
+fn pad(ui: &mut Ui, stamp: Stamp, original: Axes) -> (Option<Axes>, Option<Axes>) {
     let width = ui.available_width().clamp(1.0, 260.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, 124.0), Sense::click_and_drag());
@@ -415,7 +495,7 @@ fn pad(
         ]
     };
     let click = response.clicked_by(PointerButton::Primary);
-    let mut displayed = original;
+    let mut dragged = None;
     let mut commit = None;
     if response.double_clicked_by(PointerButton::Primary) && (drag.is_some() || pressed) {
         commit = Some([0.5, 0.5, original[2]]);
@@ -440,11 +520,10 @@ fn pad(
             (drag.axes[2] + if drag.held { dt / 0.5 } else { -dt / 0.25 }).clamp(0.0, 1.0);
         drag.held = down;
         drag.time = now;
-        displayed = drag.axes;
+        dragged = Some(drag.axes);
         if !down && drag.axes[2] == 0.0 {
             commit = Some(drag.axes);
         } else {
-            held(ui, drag.axes);
             Gesture::store(ui, id, stamp, drag);
             ui.ctx().request_repaint();
         }
@@ -470,7 +549,7 @@ fn pad(
             commit = Some(next);
         }
     }
-    let [x, y, z] = commit.unwrap_or(displayed);
+    let [x, y, z] = commit.or(dragged).unwrap_or(original);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Other,
@@ -511,7 +590,7 @@ fn pad(
             ui.label(theme::secondary(format!("{name} {:+.0}%", value * 100.0)));
         }
     });
-    commit
+    (dragged, commit)
 }
 
 fn show_matrix(
@@ -533,7 +612,8 @@ fn show_matrix(
         .clamp(1.0, 6.0) as usize;
     let width =
         ((ui.available_width() - count as f32 * spacing) / (count + 1) as f32).clamp(1.0, 100.0);
-    let (mut sources, mut destinations): (Vec<u8>, Vec<u8>) =
+    // The rows and columns on show, and the one of each picked last, which stays put.
+    let (mut sources, mut destinations, mut kept): (Vec<u8>, Vec<u8>, [Option<u8>; 2]) =
         ui.data(|data| data.get_temp(key)).unwrap_or_default();
     let rows = unique_count(used_sources(), TWIN_ROUTE_SOURCES.len()).clamp(6, 8);
     fit_axis(
@@ -542,6 +622,7 @@ fn show_matrix(
         DEFAULT_SOURCES,
         rows,
         TWIN_ROUTE_SOURCES.len(),
+        kept[0],
     );
     fit_axis(
         &mut destinations,
@@ -549,6 +630,7 @@ fn show_matrix(
         DEFAULT_DESTINATIONS,
         count,
         TWIN_ROUTE_DESTINATIONS.len(),
+        kept[1],
     );
 
     let hidden: Vec<_> = routes
@@ -573,12 +655,14 @@ fn show_matrix(
                     {
                         continue;
                     }
-                    if !sources.contains(&route.source) {
-                        sources[rows - 1] = route.source;
-                    }
-                    if !destinations.contains(&route.destination) {
-                        destinations[count - 1] = route.destination;
-                    }
+                    bring(&mut sources, route.source, used_sources(), kept[0]);
+                    bring(
+                        &mut destinations,
+                        route.destination,
+                        used_destinations(),
+                        kept[1],
+                    );
+                    kept = [Some(route.source), Some(route.destination)];
                     ui.close();
                 }
             });
@@ -595,7 +679,7 @@ fn show_matrix(
         .show(ui, |ui| {
             ui.label(loc("Source"));
             for column in 0..destinations.len() {
-                axis_picker(
+                let picked = axis_picker(
                     ui,
                     ("destination", column),
                     &mut destinations,
@@ -603,10 +687,11 @@ fn show_matrix(
                     TWIN_ROUTE_DESTINATIONS,
                     width,
                 );
+                kept[1] = picked.or(kept[1]);
             }
             ui.end_row();
             for row in 0..sources.len() {
-                axis_picker(
+                let picked = axis_picker(
                     ui,
                     ("source", row),
                     &mut sources,
@@ -614,6 +699,7 @@ fn show_matrix(
                     TWIN_ROUTE_SOURCES,
                     width,
                 );
+                kept[0] = picked.or(kept[0]);
                 let source = sources[row];
                 for &destination in &destinations {
                     let current = routes
@@ -717,7 +803,7 @@ fn show_matrix(
         }
         None => ui.memory_mut(|memory| memory.surrender_focus(field_id)),
     }
-    ui.data_mut(|data| data.insert_temp(key, (sources, destinations)));
+    ui.data_mut(|data| data.insert_temp(key, (sources, destinations, kept)));
 }
 
 fn valid_axis(id: u8, table_len: usize) -> bool {
@@ -736,12 +822,11 @@ fn fit_axis(
     defaults: &[u8],
     capacity: usize,
     table_len: usize,
+    kept: Option<u8>,
 ) {
+    let used: Vec<u8> = used.filter(|id| valid_axis(*id, table_len)).collect();
     entries.truncate(capacity);
-    for id in used
-        .filter(|id| valid_axis(*id, table_len))
-        .chain(defaults.iter().copied())
-    {
+    for id in used.iter().chain(defaults).copied() {
         if entries.len() == capacity {
             break;
         }
@@ -749,6 +834,30 @@ fn fit_axis(
             entries.push(id);
         }
     }
+    // A route that is not on show takes a row without one.
+    for &id in used.iter() {
+        if !entries.contains(&id)
+            && let Some(free) = free_axis(entries, &used, kept)
+        {
+            entries[free] = id;
+        }
+    }
+}
+
+fn free_axis(entries: &[u8], used: &[u8], kept: Option<u8>) -> Option<usize> {
+    entries
+        .iter()
+        .rposition(|id| Some(*id) != kept && !used.contains(id))
+}
+
+/// Puts an entry on show, in the last row without a route if there is one.
+fn bring(entries: &mut [u8], id: u8, used: impl Iterator<Item = u8>, kept: Option<u8>) {
+    if entries.contains(&id) {
+        return;
+    }
+    let free = free_axis(entries, &used.collect::<Vec<_>>(), kept);
+    let last = entries.len() - 1;
+    entries[free.unwrap_or(last)] = id;
 }
 
 fn axis_picker(
@@ -758,14 +867,22 @@ fn axis_picker(
     at: usize,
     names: &[&str],
     width: f32,
-) {
+) -> Option<u8> {
     let selected = visible[at];
-    if let Some(choice) = ComboBox::from_id_salt(salt)
+    let mut section = "";
+    let picked = ComboBox::from_id_salt(salt)
         .width(width)
         .truncate()
         .selected_text(names[usize::from(selected)])
         .show_ui(ui, |ui| {
             names.iter().enumerate().skip(1).find_map(|(id, name)| {
+                let group = axis_section(names, id);
+                if group != section {
+                    section = group;
+                    if !group.is_empty() {
+                        ui.weak(group);
+                    }
+                }
                 if ui.selectable_label(id as u8 == selected, *name).clicked() {
                     ui.close();
                     Some(id as u8)
@@ -775,14 +892,27 @@ fn axis_picker(
             })
         })
         .inner
-        .flatten()
-    {
+        .flatten();
+    if let Some(choice) = picked {
         if let Some(previous) = visible.iter().position(|&id| id == choice) {
             visible.swap(at, previous);
         } else {
             visible[at] = choice;
         }
     }
+    picked
+}
+
+/// The section a name shares with its neighbours: "Ladder" for "Ladder Cutoff".
+fn axis_section<'a>(names: &[&'a str], id: usize) -> &'a str {
+    let section = |name: &'a str| name.split_once(' ').map_or("", |(section, _)| section);
+    let own = section(names[id]);
+    let shared = [id.checked_sub(1), Some(id + 1)]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| names.get(id))
+        .any(|name| section(name) == own);
+    if shared { own } else { "" }
 }
 
 fn route_label(source: u8, destination: u8) -> String {
@@ -836,6 +966,22 @@ fn route_cell(
             format!("{title}, {text}"),
         )
     });
+    // The other side's depth, where it differs.
+    if let Some(route) = route
+        && (route.depth_a - route.depth_b).abs() > 0.004
+    {
+        let other = if side == TwinSide::A {
+            route.depth_b
+        } else {
+            route.depth_a
+        };
+        let rect = response.rect;
+        ui.painter().vline(
+            egui::lerp(rect.shrink(2.).x_range(), (other + 1.) / 2.),
+            rect.bottom() - 4.0..=rect.bottom(),
+            Stroke::new(2., theme::color(theme::MUTED)),
+        );
+    }
 
     let popup = egui::Popup::context_menu(&response);
     let menu_id = popup.get_id();

@@ -8,7 +8,9 @@ pub mod sfz;
 mod soundfont;
 
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+use std::sync::Arc;
 
+use ndms_media::Audio;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
@@ -27,7 +29,7 @@ pub use self::program::{
     MosaicLayout, MosaicReadback, MosaicSoundFont, MosaicSourceKey, MosaicWaveformSource,
     MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample, map_mosaic_files,
     mosaic_bundle_sample_index, mosaic_escape_field, mosaic_program_lines,
-    mosaic_program_with_samples,
+    mosaic_program_with_named_roots, mosaic_program_with_samples,
 };
 pub use loading::{MosaicAddress, MosaicLoader, MosaicProgress};
 
@@ -89,12 +91,28 @@ impl<'a> MosaicActivity<'a> {
         self.scope[5] > 0.5
     }
 
-    /// State values are 0 (held), 1 (sustained) and 2 (releasing).
+    /// State values are 0 (held), 1 (sustained) and 2 (releasing). A voice of a program that was
+    /// replaced has no zone.
     pub fn zones(self) -> impl Iterator<Item = (usize, u8)> + 'a {
         let count = (self.scope[15] as usize).min(SCOPE_KEYS - SCOPE_ZONES);
         self.scope[SCOPE_ZONES..SCOPE_ZONES + count]
             .iter()
+            .filter(|&&code| code >= 0.)
             .map(|&code| (code as usize / 4, (code as usize % 4) as u8))
+    }
+
+    /// How far the loudest voice has come in its sample, from 0 to 1, if it plays this zone.
+    pub fn position(self, zone: usize) -> Option<f32> {
+        (self.voices() > 0 && self.scope[12] == zone as f32)
+            .then_some(self.scope[7])
+            .filter(|at| (0.0..=1.0).contains(at))
+    }
+
+    /// The pitch of the loudest voice.
+    pub fn note(self) -> Option<f32> {
+        (self.voices() > 0)
+            .then_some(self.scope[10])
+            .filter(|note| *note >= 0.0)
     }
 
     pub fn key(self, key: u8) -> bool {
@@ -320,7 +338,10 @@ struct Voice {
     release_zone: bool,
     pitch: u8,
     root: i32,
-    zone: usize,
+    /// The zone that started the voice, while the program has one there.
+    zone: Option<usize>,
+    /// The sample in the program, or None for a voice that rings on `Mosaic::orphans`.
+    file: Option<usize>,
     strike: u64,
     age: u64,
     position: f64,
@@ -347,6 +368,17 @@ struct Voice {
 }
 
 impl Voice {
+    fn sample<'a>(
+        &self,
+        program: &'a Program,
+        orphan: &'a Option<Arc<Audio>>,
+    ) -> Option<&'a Audio> {
+        match self.file {
+            Some(file) => program.readback.sample(file),
+            None => orphan.as_deref(),
+        }
+    }
+
     fn fade(&mut self, frames: usize) {
         if self.kill == 0 {
             self.kill = frames;
@@ -499,6 +531,9 @@ pub(crate) struct Mosaic {
     controls_changed: bool,
     wheel: f32,
     voices: [Voice; POOL],
+    /// The sample of each voice whose program went away. One stays after its voice has ended,
+    /// so that the audio thread never frees it, and leaves with the next replaced device.
+    orphans: Box<[Option<Arc<Audio>>]>,
     notes: [Note; 128],
     held: Held<16>,
     last_pitch: Option<u8>,
@@ -510,6 +545,7 @@ pub(crate) struct Mosaic {
     serial: u64,
     rng: u32,
     rr_step: [usize; GROUPS],
+    rr_last: [usize; GROUPS],
     global_expression: [f32; 3],
     cc64: bool,
     pedal_down: bool,
@@ -571,6 +607,7 @@ impl Mosaic {
             program,
             settings,
             voices: [Voice::default(); POOL],
+            orphans: vec![None; POOL].into(),
             notes: [Note::default(); 128],
             held: Held::default(),
             last_pitch: None,
@@ -582,6 +619,7 @@ impl Mosaic {
             serial: 0,
             rng: SEED,
             rr_step: [0; GROUPS],
+            rr_last: [0; GROUPS],
             global_expression: [0.0; 3],
             cc64: false,
             pedal_down: false,
@@ -755,19 +793,14 @@ impl Mosaic {
     }
 
     fn free_voice(&mut self) -> &mut Voice {
-        let mut live = 0;
-        let mut free = None;
-        let mut victim: Option<usize> = None;
-        let mut quietest = 0;
-        for (index, voice) in self.voices.iter().enumerate() {
-            if !voice.active {
-                free = free.or(Some(index));
-                continue;
-            }
-            if voice.peak < self.voices[quietest].peak {
-                quietest = index;
-            }
-            if voice.kill == 0 {
+        // A lowered limit can leave more than one voice too many.
+        loop {
+            let mut live = 0;
+            let mut victim: Option<usize> = None;
+            for (index, voice) in self.voices.iter().enumerate() {
+                if !voice.active || voice.kill > 0 {
+                    continue;
+                }
                 live += 1;
                 if victim.is_none_or(|index| {
                     let old = &self.voices[index];
@@ -782,13 +815,83 @@ impl Mosaic {
                     victim = Some(index);
                 }
             }
+            match victim {
+                Some(victim) if live >= self.settings.polyphony => {
+                    self.voices[victim].fade(self.settings.old_fade);
+                }
+                _ => break,
+            }
         }
-        if live >= self.settings.polyphony
-            && let Some(victim) = victim
+        let mut quietest = 0;
+        for (index, voice) in self.voices.iter().enumerate() {
+            if !voice.active {
+                quietest = index;
+                break;
+            }
+            if voice.peak < self.voices[quietest].peak {
+                quietest = index;
+            }
+        }
+        &mut self.voices[quietest]
+    }
+
+    /// Take over the notes and voices of the device that played until now. A voice whose
+    /// sample left the program rings to its end on the old sample. Mosaic.cpp 368-387.
+    pub(crate) fn continue_from(&mut self, previous: &mut Self) -> bool {
+        if self.settings.sample_rate != previous.settings.sample_rate {
+            return false;
+        }
+        self.voices = previous.voices;
+        for (slot, voice) in self.voices.iter_mut().enumerate() {
+            if !voice.active {
+                continue;
+            }
+            let Some(file) = voice.file else {
+                self.orphans[slot] = previous.orphans[slot].take();
+                continue;
+            };
+            let sample = previous.program.readback.shared(file);
+            voice.file = sample.and_then(|sample| self.program.readback.find(sample, file));
+            if voice.file.is_none() {
+                self.orphans[slot] = sample.cloned();
+                voice.zone = None;
+            } else {
+                voice.zone = voice.zone.filter(|&zone| zone < self.program.zones.len());
+            }
+        }
+        self.notes = previous.notes;
+        std::mem::swap(&mut self.held, &mut previous.held);
+        self.last_pitch = previous.last_pitch;
+        self.last_strike = previous.last_strike;
+        self.loudest = previous.loudest;
+        self.envelope_trace = previous.envelope_trace;
+        self.clock = previous.clock;
+        self.strikes = previous.strikes;
+        self.serial = previous.serial;
+        self.rng = previous.rng;
+        self.rr_step = previous.rr_step;
+        self.rr_last = previous.rr_last;
+        self.wheel = previous.wheel;
+        self.global_expression = previous.global_expression;
+        self.global_expression[0] = self.wheel * self.settings.bend_range;
+        self.cc64 = previous.cc64;
+        self.pedal_down = previous.pedal_down;
+        self.controls_changed = true;
+        true
+    }
+
+    /// Hand the samples of ended voices to a device that goes away.
+    pub(crate) fn release_orphans_to(&mut self, retired: &mut Self) {
+        for ((voice, kept), gone) in self
+            .voices
+            .iter()
+            .zip(&mut self.orphans)
+            .zip(&mut retired.orphans)
         {
-            self.voices[victim].fade(self.settings.old_fade);
+            if (!voice.active || voice.file.is_some()) && gone.is_none() {
+                std::mem::swap(kept, gone);
+            }
         }
-        &mut self.voices[free.unwrap_or(quietest)]
     }
 
     fn spawn(&mut self, pitch: u8, vel: f32, release: bool, release_gain: f32, from: u8) {
@@ -803,17 +906,21 @@ impl Mosaic {
                 continue;
             }
             let group = self.program.groups[zone.group];
-            let previous = self.rr_step[zone.group];
-            let mut next = if group.steps == 1 || group.round_robin == 0 {
-                previous % group.steps + 1
+            step[zone.group] = if group.steps == 1 {
+                1
+            } else if group.round_robin == 0 {
+                let step = &mut self.rr_step[zone.group];
+                *step = *step % group.steps + 1;
+                *step
             } else {
-                next_random(&mut self.rng) as usize % group.steps + 1
+                let mut next = next_random(&mut self.rng) as usize % group.steps + 1;
+                let last = &mut self.rr_last[zone.group];
+                if group.round_robin == 2 && next == *last {
+                    next = next % group.steps + 1;
+                }
+                *last = next;
+                next
             };
-            if group.round_robin == 2 && next == previous {
-                next = next % group.steps + 1;
-            }
-            self.rr_step[zone.group] = next;
-            step[zone.group] = next;
         }
         let velocity_gain =
             (self.settings.vel_amount * f64::from(vel).powf(self.settings.vel_exponent) + 1.0
@@ -840,9 +947,11 @@ impl Mosaic {
                 continue;
             };
             if zone.exclusive != 0 {
-                for voice in &mut self.voices {
-                    let sounding = &self.program.zones[voice.zone];
-                    if voice.active && sounding.off_by == zone.exclusive {
+                for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+                    let Some(sounding) = voice.zone.and_then(|z| self.program.zones.get(z)) else {
+                        continue;
+                    };
+                    if sounding.off_by == zone.exclusive {
                         if sounding.off_normal {
                             voice.held = false;
                             voice.sustained = false;
@@ -889,7 +998,8 @@ impl Mosaic {
                 release_zone: release,
                 pitch,
                 root: zone.root,
-                zone: index,
+                zone: Some(index),
+                file: Some(zone.file),
                 strike,
                 age: self.serial,
                 position: start,
@@ -955,6 +1065,10 @@ impl Mosaic {
 }
 
 impl VoiceEngine for Mosaic {
+    fn mosaic_mut(&mut self) -> Option<&mut Mosaic> {
+        Some(self)
+    }
+
     fn has_damper(&self) -> bool {
         true
     }
@@ -1062,7 +1176,7 @@ impl VoiceEngine for Mosaic {
             } else {
                 usize::from(!voice.held)
             };
-            let code = (voice.zone * 4 + state) as f32;
+            let code = voice.zone.map_or(-4., |zone| (zone * 4) as f32) + state as f32;
             if SCOPE_ZONES + count < SCOPE_KEYS
                 && !out[SCOPE_ZONES..SCOPE_ZONES + count].contains(&code)
             {
@@ -1075,10 +1189,8 @@ impl VoiceEngine for Mosaic {
         out[SCOPE_ENV..SCOPE_ENV + 2].copy_from_slice(&self.envelope_trace);
         if let Some(index) = self.loudest {
             let voice = &self.voices[index];
-            let audio = self
-                .program
-                .readback
-                .sample(self.program.zones[voice.zone].file)
+            let audio = voice
+                .sample(&self.program, &self.orphans[index])
                 .expect("Mosaic voices use loaded samples");
             out[7] = (voice.position / audio.frames.len() as f64) as f32;
             out[8] = voice.env.level;
@@ -1091,7 +1203,7 @@ impl VoiceEngine for Mosaic {
             if self.settings.filter_type != 0 {
                 out[11] = voice.cutoff as f32;
             }
-            out[12] = voice.zone as f32;
+            out[12] = voice.zone.map_or(-1., |zone| zone as f32);
         }
         if let Some((pitch, velocity)) = self.last_strike {
             out[13] = pitch as f32;
@@ -1167,10 +1279,8 @@ impl VoiceEngine for Mosaic {
         let expression_coefficient = expression_coeff(sr);
         let mut loudest: Option<(usize, f32)> = None;
         for (slot, voice) in self.voices.iter_mut().enumerate().filter(|(_, v)| v.active) {
-            let audio = self
-                .program
-                .readback
-                .sample(self.program.zones[voice.zone].file)
+            let audio = voice
+                .sample(&self.program, &self.orphans[slot])
                 .expect("Mosaic voices use loaded samples");
             let source_ratio = f64::from(audio.sample_rate) / sr;
             let loop_length = voice.loop_end - voice.loop_start;
@@ -1303,6 +1413,7 @@ impl VoiceEngine for Mosaic {
         self.serial = 0;
         self.rng = SEED;
         self.rr_step.fill(0);
+        self.rr_last.fill(0);
     }
 
     fn reserve_automation_tail(&mut self, range: &dyn Fn(&str, f32) -> [f32; 2]) {

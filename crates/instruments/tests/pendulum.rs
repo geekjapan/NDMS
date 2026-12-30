@@ -335,3 +335,59 @@ fn balls_beyond_the_count_are_published_at_rest_for_a_reader_that_adds_them() {
         assert!(ball.next_wall.is_some());
     }
 }
+
+/// A card swings the balls itself while nobody renders the instrument
+/// (PendulumInstrumentCard.cs:118-142 at ea4778c2). Its curves are the engine's.
+#[test]
+fn the_swing_from_the_parameters_follows_the_engine() {
+    use ndms_instruments::{PENDULUM_SCOPE_VALUES, PendulumSnapshot, PendulumSwing};
+    let registration = REGISTRATIONS.iter().find(|r| r.kind == 8).unwrap();
+    // Free forwards, synced backwards, eased and still.
+    for edits in [
+        [(1, 0.8), (2, 0.0), (4, 0.3), (5, 0.0), (8, 0.0)],
+        [(1, 0.2), (2, 1.0), (3, 0.75), (5, 1.0), (8, 0.6)],
+        [(1, 0.7), (2, 1.0), (3, 0.5), (5, 2.0 / 3.0), (8, 1.0)],
+        [(1, 0.5), (2, 0.0), (4, 0.5), (5, 1.0 / 3.0), (8, 0.5)],
+    ] {
+        let mut values: Vec<f32> = registration.parameters.iter().map(|p| p.default).collect();
+        let mut synth = prepare(8, DEFAULT, 39, RATE).unwrap();
+        for (index, value) in values.iter().enumerate() {
+            synth.set_automated_parameter(index, *value);
+        }
+        synth.set_automated_parameter(25, 1.0);
+        for (index, value) in edits {
+            values[index] = value;
+            synth.set_automated_parameter(index, value);
+        }
+        synth.set_samples_per_beat(f64::from(RATE) * 60.0 / 90.0);
+        let observer = synth.observe_synth_scope().unwrap();
+        let mut swing = PendulumSwing::default();
+        let mut frames = [[0.0; 2]; 441];
+        for _ in 0..30 {
+            synth.process(&mut frames, &[]);
+            let mut scope = [0.0; PENDULUM_SCOPE_VALUES];
+            observer.read(&mut scope);
+            let engine = PendulumSnapshot::read(&scope).unwrap();
+            let card = swing.advance(|index| values[index], 90.0, 441.0 / f64::from(RATE));
+            assert_eq!(card.ball_count, engine.ball_count);
+            assert!((card.swing_seconds - engine.swing_seconds).abs() < 1e-4);
+            for (card, engine) in card.balls.iter().zip(&engine.balls).take(card.ball_count) {
+                assert!(
+                    (card.phase - engine.phase).abs() < 1e-5,
+                    "{card:?} {engine:?}"
+                );
+                assert!((card.position - engine.position).abs() < 1e-4);
+                assert!((card.signed_rate - engine.signed_rate).abs() < 1e-6);
+                assert_eq!(card.pitch, None);
+                match (card.next_wall, engine.next_wall) {
+                    (None, None) => {}
+                    (Some(card), Some(engine)) => {
+                        assert_eq!(card.0, engine.0);
+                        assert!((card.1 - engine.1).abs() < 1e-4);
+                    }
+                    walls => panic!("{walls:?}"),
+                }
+            }
+        }
+    }
+}

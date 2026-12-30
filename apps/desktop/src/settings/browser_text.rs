@@ -476,6 +476,26 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "{0} sample could not be analysed" => "解析できなかったサンプル {0}件",
         "{0} tracks" => "{0} トラック",
         "{0} track" => "{0} トラック",
+        "{0} zone" => "{0} ゾーン",
+        "{0} layer" => "{0} レイヤー",
+        "Imported {0} zone" => "{0} ゾーンを読み込みました",
+        "1 file · {0}" => "1 ファイル · {0}",
+        "Finding notes in the samples… {0} / {1}" => "サンプルの音高を調べています… {0} / {1}",
+        "There are no audio files here. Use WAV, AIFF, FLAC or MP3 samples." => {
+            "ここに音声ファイルがありません。WAV・AIFF・FLAC・MP3 を使ってください。"
+        }
+        "Velocity layers" => "ベロシティレイヤー",
+        "Release samples" => "リリースサンプル",
+        "Saving the presets and loading the samples…" => {
+            "プリセットを保存してサンプルを読み込んでいます…"
+        }
+        "The first one opens on a new track." => "最初の 1 つを新しいトラックで開きます。",
+        "The first one replaces the program on {0}." => {
+            "最初の 1 つで {0} のプログラムを置き換えます。"
+        }
+        "The preset folder is not available." => "プリセットフォルダーを使えません。",
+        "{0} duplicate" => "重複 {0} 件",
+        "{0} note from sample analysis" => "解析による音高 {0} 件",
         "Sample folders" => "サンプルフォルダー",
         "Rescan" => "再走査",
         "Add {0} and create it if needed." => "{0} を追加します。なければ作成します。",
@@ -647,6 +667,13 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "All channels" => "すべてのチャンネル",
         "Import preset" => "プリセットを読み込み",
         "Create track" => "トラックを作成",
+        "Drive" => "ドライブ",
+        "Custom" => "カスタム",
+        "Octaves" => "オクターブ",
+        "Down one octave" => "1 オクターブ下げる",
+        "Up one octave" => "1 オクターブ上げる",
+        "{0} notes · {1} oct · cycle {2} steps" => "{0} 音 · {1} オクターブ · 周期 {2} ステップ",
+        "{0} · Lock {1}" => "{0} · ロック {1}",
         _ => return None,
     })
 }

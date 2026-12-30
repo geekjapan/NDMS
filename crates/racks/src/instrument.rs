@@ -8,7 +8,7 @@ use ndms_media::Audio;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, MidiTimeline};
 use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
 use ndms_project::{ProjectDocument, RackGrainAddress};
-use ndms_transport::TempoMap;
+use ndms_transport::{MeterMarker, TempoMap};
 use rayon_core::ThreadPool;
 use serde_json::json;
 
@@ -1314,6 +1314,17 @@ impl InstrumentRack {
         Some(&(if pre { &part.pre } else { &part.post })[..self.part_frames])
     }
 
+    /// Hand the signature a launched scene set to every instrument in the rack.
+    pub fn set_scene_meter(&mut self, meter: Option<MeterMarker>) {
+        for branch in &mut self.branches {
+            match &mut branch.source {
+                Some(Source::Instrument(leaf)) => leaf.set_scene_meter(meter),
+                Some(Source::Drum(nested)) => nested.set_scene_meter(meter),
+                _ => {}
+            }
+        }
+    }
+
     /// Set where Nota would end the rack call that starts with the next `process`.
     /// See [`ndms_effects::Processor::set_ramp_frames`].
     pub fn set_ramp_frames(&mut self, frames: usize) {
@@ -1711,7 +1722,7 @@ impl Branch {
                 leaf.set_transport(context.beat, dsp.samples_per_beat, context.playing);
                 leaf.process(scratch, events);
                 if let Some(readback) = dsp.readback {
-                    readback.update_voices(index, leaf, self.sampler);
+                    readback.update_voices(index, leaf, self.sampler, events);
                 }
             }
             Some(Source::Drum(nested)) => {

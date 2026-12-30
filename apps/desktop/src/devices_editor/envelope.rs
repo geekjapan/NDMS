@@ -469,7 +469,9 @@ pub(super) fn show(
         };
         if !options.is_empty() {
             let key = ui.id().with("envelope-target");
-            selection = ui.data_mut(|data| data.get_temp(key)).unwrap_or_default();
+            selection = super::twin::turned_to(ui, card)
+                .or_else(|| ui.data(|data| data.get_temp(key)))
+                .unwrap_or_default();
             ComboBox::from_id_salt("envelope-target").show_index(
                 ui,
                 &mut selection,

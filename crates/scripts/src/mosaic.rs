@@ -125,6 +125,7 @@ pub(crate) fn parse(
         pan: Option<f64>,
         #[serde(rename = "loop")]
         loop_mode: Option<String>,
+        crossfade_ms: Option<f64>,
         group: Option<i32>,
         step: Option<i32>,
         release: Option<bool>,
@@ -191,6 +192,7 @@ pub(crate) fn parse(
         gain_db: args.gain_db,
         pan: args.pan,
         loop_mode,
+        crossfade: args.crossfade_ms.map(|ms| ms / 1000.0),
         group: args
             .group
             .map(usize::try_from)

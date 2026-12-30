@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-use super::{BALLS, HELD, Pendulum, VOICES, position};
-use crate::dsp::Stage;
+use super::{BALLS, DIVISION, HELD, Pendulum, VOICES, position};
+use crate::dsp::{Stage, steps};
+use crate::units::pendulum::{FREE_SECONDS, ball_count};
 use ndms_transport::MeterMarker;
 
 const BALL_WIDTH: usize = 6;
@@ -125,6 +126,98 @@ impl PendulumSnapshot {
             .get(usize::try_from(age).ok()?)
             .copied()
             .and_then(pitch)
+    }
+}
+
+/// The balls swung from the parameters alone, for a card whose instrument nobody renders.
+/// They take the same curves as the engine but are not locked to it
+/// (PendulumInstrumentCard.cs:112-142).
+#[derive(Clone, Copy)]
+pub struct PendulumSwing {
+    phases: [f64; BALLS],
+    beat: f64,
+}
+
+impl Default for PendulumSwing {
+    fn default() -> Self {
+        Self {
+            phases: std::array::from_fn(start_phase),
+            beat: 0.0,
+        }
+    }
+}
+
+impl PendulumSwing {
+    pub fn advance(
+        &mut self,
+        parameter: impl Fn(usize) -> f32,
+        bpm: f64,
+        seconds: f64,
+    ) -> PendulumSnapshot {
+        self.beat += seconds * bpm / 60.0;
+        let speed = (f64::from(parameter(1)) - 0.5) * 4.0;
+        let cycle = if parameter(2) >= 0.5 {
+            DIVISION[steps(parameter(3), 4.0)] * 60.0 / bpm.max(1.0)
+        } else {
+            FREE_SECONDS.display(f64::from(parameter(4)))
+        };
+        let motion = steps(parameter(5), 3.0);
+        let balls = std::array::from_fn(|index| {
+            let rate = speed * (1.0 + f64::from(parameter(8)) * index as f64 * 0.37);
+            let increment = rate / cycle;
+            let phase = &mut self.phases[index];
+            *phase = (*phase + increment * seconds).rem_euclid(1.0);
+            PendulumBall {
+                phase: *phase as f32,
+                position: position(*phase, motion) as f32,
+                signed_rate: (rate * 0.5) as f32,
+                pitch: None,
+                next_wall: (increment.abs() >= 1e-9).then(|| {
+                    let (wall, distance) = next_wall(*phase, increment > 0.0);
+                    (wall, (distance / increment.abs()) as f32)
+                }),
+            }
+        });
+        let bars = self.beat / 4.0;
+        PendulumSnapshot {
+            beat: self.beat,
+            last_pitch: None,
+            balls,
+            ball_count: ball_count(parameter(0)),
+            held: [0; HELD],
+            held_count: 0,
+            levels: [0.0; VOICES],
+            swing_seconds: if speed.abs() > 1e-6 {
+                (cycle / speed.abs()) as f32
+            } else {
+                0.0
+            },
+            since_note: [1e9; BALLS],
+            bar: Some(PendulumBar {
+                position: (bars - bars.floor()) as f32,
+                playing: false,
+                voices: 0,
+                last_pitch: None,
+                steps: [None; MAX_STEPS],
+                step_count: 16,
+            }),
+            history: [-128.0; HISTORY],
+        }
+    }
+}
+
+pub(super) fn start_phase(ball: usize) -> f64 {
+    ball as f64 / BALLS as f64
+}
+
+/// The wall a ball swings towards and how much of its cycle is left until then.
+fn next_wall(phase: f64, forward: bool) -> (PendulumWall, f64) {
+    match (forward, phase) {
+        (true, phase) if phase < 0.5 => (PendulumWall::High, 0.5 - phase),
+        (true, phase) => (PendulumWall::Low, 1.0 - phase),
+        (false, 0.0) => (PendulumWall::High, 0.5),
+        (false, phase) if phase > 0.5 => (PendulumWall::High, phase - 0.5),
+        (false, phase) => (PendulumWall::Low, phase),
     }
 }
 
@@ -262,23 +355,16 @@ impl Pendulum {
             let rate = self.controls.rate_multiplier * spread;
             let increment = (self.controls.rate_multiplier / cycle) * spread;
             let phase = ball.phase;
-            let (direction, distance) = if increment.abs() <= 1e-12 {
+            let (direction, seconds) = if increment.abs() <= 1e-12 {
                 (0.0, 0.0)
-            } else if increment > 0.0 {
-                if phase < 0.5 {
-                    (1.0, 0.5 - phase)
+            } else {
+                let (wall, distance) = next_wall(phase, increment > 0.0);
+                let direction = if wall == PendulumWall::High {
+                    1.0
                 } else {
-                    (-1.0, 1.0 - phase)
-                }
-            } else if phase == 0.0 || phase > 0.5 {
-                (1.0, if phase == 0.0 { 0.5 } else { phase - 0.5 })
-            } else {
-                (-1.0, phase)
-            };
-            let seconds = if direction == 0.0 {
-                0.0
-            } else {
-                distance / (increment.abs() * self.rate)
+                    -1.0
+                };
+                (direction, distance / (increment.abs() * self.rate))
             };
             // A released chord can leave the ball on a degree that no longer exists.
             let playing = index < self.controls.ball_count

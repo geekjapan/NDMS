@@ -12,3 +12,8 @@ Build the pinned native code in Release. Use the compile command in
 `crates/instruments/tests/twin/capture.cpp`. Run the resulting binary with an
 empty output directory. Compare the regenerated files to this directory, then
 run `cargo test -p ndms-instruments --test twin`.
+
+## Voice steal
+
+`steal.f32le` is the right channel of the 100 frames after a thirteenth note
+takes over a voice of a Twin that went from Single to Layer 32 frames before.

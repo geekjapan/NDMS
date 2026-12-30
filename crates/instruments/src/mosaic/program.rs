@@ -5,6 +5,7 @@
 mod cache;
 mod files;
 mod load;
+mod named;
 mod relink;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +24,7 @@ use super::{MosaicAddress, MosaicLoader, MosaicProgress, soundfont::SoundFont};
 pub use files::{
     MosaicFile, MosaicFontRange, MosaicSoundFont, map_mosaic_files, mosaic_escape_field,
 };
+pub use named::mosaic_program_with_named_roots;
 
 // Match the authoring limits when opening a saved program, too.
 const MAX_FILES: usize = 4096;
@@ -71,6 +73,8 @@ pub(super) struct Zone {
     pub exclusive: i32,
     pub off_by: i32,
     pub off_normal: bool,
+    /// The note in the name of the file this zone was made from.
+    pub named_root: Option<u8>,
 }
 
 impl Zone {
@@ -97,8 +101,11 @@ pub struct MosaicLayout {
     pub source_kind: String,
     pub source_preset: Option<(u16, u16)>,
     pub pack_id: String,
+    pub pack_name: String,
     /// Project sample slot per file record. External files have no slot.
     pub file_slots: Vec<Option<usize>>,
+    /// Unescaped file references in program order.
+    pub file_references: Vec<String>,
     pub summary: MosaicSummary,
     pub groups: Vec<MosaicGroupLayout>,
     pub zones: Vec<MosaicZoneLayout>,
@@ -116,6 +123,12 @@ pub struct ImportInfo {
     pub preset_index: Option<usize>,
     pub preset_address: Option<(u16, u16)>,
     pub controllers: BTreeMap<u8, u8>,
+    pub regions: Option<usize>,
+    pub imported: Option<usize>,
+    pub groups: Option<usize>,
+    pub includes: Option<usize>,
+    pub paths_fixed: Option<usize>,
+    pub missing: Option<usize>,
     pub ignored: Vec<(String, usize)>,
 }
 
@@ -151,6 +164,12 @@ impl ImportInfo {
                             "file" => info.file = unescape(value).ok()?,
                             "label" => info.label = unescape(value).ok()?,
                             "catalog" => info.catalog = value.parse().ok(),
+                            "reg" => info.regions = value.parse().ok(),
+                            "imp" => info.imported = value.parse().ok(),
+                            "grp" => info.groups = value.parse().ok(),
+                            "inc" => info.includes = value.parse().ok(),
+                            "pf" => info.paths_fixed = value.parse().ok(),
+                            "miss" => info.missing = value.parse().ok(),
                             _ => {}
                         }
                     }
@@ -220,7 +239,10 @@ impl MosaicLayout {
                 |value: Option<&str>| value.and_then(|s| unescape(s).ok()).unwrap_or_default();
             match fields.next() {
                 Some("name") => layout.name = label(fields.next()),
-                Some("pack") => layout.pack_id = label(fields.next()),
+                Some("pack") => {
+                    layout.pack_id = label(fields.next());
+                    layout.pack_name = label(fields.next());
+                }
                 Some("source") => {
                     layout.source_kind = label(fields.next());
                     layout.source_preset = fields.nth(1).and_then(|address| {
@@ -266,11 +288,20 @@ impl MosaicLayout {
                     .or_else(|| bundle_sample_index(&file.reference).ok().flatten())
             })
             .collect();
+        layout.file_references = files.iter().map(|file| file.reference.clone()).collect();
         layout.summary = program.describe();
-        layout.zones = program.zone_layout();
+        layout.zones = program.zone_layout(&files);
         layout.import = ImportInfo::read(text);
         layout.soundfont = relink::LinkedFont::read(text, files);
         Ok(layout)
+    }
+
+    /// The basename of the first file record, independent of platform path separators.
+    pub fn first_file_name(&self) -> Option<&str> {
+        let reference = self.file_references.first()?;
+        let scheme = reference.find(':').filter(|&at| at >= 2);
+        let cut = reference.rfind(['/', '\\']).max(scheme);
+        Some(cut.map_or(reference.as_str(), |cut| &reference[cut + 1..]))
     }
 }
 
@@ -279,6 +310,8 @@ impl MosaicLayout {
 pub struct MosaicZoneLayout {
     pub file: usize,
     pub loop_mode: u8,
+    /// Loop crossfade in seconds.
+    pub crossfade: f32,
     pub keys: [u8; 2],
     pub velocities: [u8; 2],
     pub velocity_fade_in: u32,
@@ -291,6 +324,8 @@ pub struct MosaicZoneLayout {
     pub step: usize,
     pub exclusive_group: i32,
     pub off_by: i32,
+    /// The note in the name of the file this zone was made from.
+    pub named_root: Option<u8>,
 }
 
 impl MosaicZoneLayout {
@@ -333,6 +368,8 @@ pub struct MosaicZoneSample {
     pub source: MosaicWaveformSource,
     pub markers: [f64; 4],
     pub loop_mode: u8,
+    /// Loop crossfade in seconds.
+    pub crossfade: f32,
 }
 
 /// Waveform input with WAV files left on disk for streaming analysis.
@@ -365,7 +402,22 @@ impl MosaicReadback {
     }
 
     pub(super) fn sample(&self, file: usize) -> Option<&Audio> {
-        Some(self.files[file].as_ref()?.audio.as_ref())
+        Some(self.shared(file)?.as_ref())
+    }
+
+    pub(super) fn shared(&self, file: usize) -> Option<&Arc<Audio>> {
+        Some(&self.files.get(file)?.as_ref()?.audio)
+    }
+
+    /// The file that holds this decoded sample. An edit seldom moves one.
+    pub(super) fn find(&self, sample: &Arc<Audio>, expected: usize) -> Option<usize> {
+        let holds = |&file: &usize| {
+            self.shared(file)
+                .is_some_and(|other| Arc::ptr_eq(other, sample))
+        };
+        Some(expected)
+            .filter(holds)
+            .or_else(|| (0..self.files.len()).find(holds))
     }
 }
 
@@ -567,6 +619,7 @@ pub fn mosaic_program_with_samples(text: &str, samples: &[Option<usize>]) -> Str
             })
         })
         .collect();
+    let text = &named::keep(text);
     let mut program = String::with_capacity(text.len());
     let mut samples = samples.iter();
     let mut missing = 0;
@@ -736,6 +789,7 @@ impl Program {
                     exclusive: int("excl", 0.0),
                     off_by: int("off", 0.0),
                     off_normal: values("om", 0.0) >= 0.5,
+                    named_root: named::read(fields.clone()),
                 }),
                 // A newer program still loads the part that is known here (MosaicProgram.h).
                 _ => {}
@@ -756,16 +810,17 @@ impl Program {
     }
 
     pub(super) fn layout(text: &str) -> Result<Vec<MosaicZoneLayout>, InstrumentError> {
-        let (program, _) = Self::parse(text)?;
-        Ok(program.zone_layout())
+        let (program, files) = Self::parse(text)?;
+        Ok(program.zone_layout(&files))
     }
 
-    fn zone_layout(self) -> Vec<MosaicZoneLayout> {
+    fn zone_layout(self, files: &[Reference]) -> Vec<MosaicZoneLayout> {
         self.zones
             .into_iter()
             .map(|zone| MosaicZoneLayout {
                 file: zone.file,
                 loop_mode: zone.loop_mode as u8,
+                crossfade: zone.crossfade,
                 keys: zone.keys,
                 velocities: zone.velocities,
                 velocity_fade_in: zone.velocity_fade[1]
@@ -780,6 +835,9 @@ impl Program {
                 step: zone.step,
                 exclusive_group: zone.exclusive,
                 off_by: zone.off_by,
+                named_root: zone
+                    .named_root
+                    .or_else(|| named::note(&files[zone.file].reference)),
             })
             .collect()
     }
@@ -861,6 +919,7 @@ impl Program {
             source,
             markers: [zone.start, zone.end, zone.loop_start, zone.loop_end],
             loop_mode: zone.loop_mode as u8,
+            crossfade: zone.crossfade,
         }))
     }
 
