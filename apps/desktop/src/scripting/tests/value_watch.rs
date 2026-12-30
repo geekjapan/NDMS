@@ -146,7 +146,7 @@ fn watch_samples_automated_values_each_frame_and_coalesces_while_busy() {
                 None,
                 &mut Default::default(),
             );
-            assert!(panel.pending.is_some());
+            assert!(panel.handlers_busy());
         }
         assert_eq!(
             poll(&mut panel, &mut session, &ctx, true, 3.).unwrap(),
@@ -234,7 +234,7 @@ fn approved_param_watch_tracks_audio_slots_and_drops_stale_results() {
         None,
         &mut Default::default(),
     );
-    assert!(panel.pending.is_some());
+    assert!(panel.handlers_busy());
     edit(&mut session, Command::RemoveDevice { device });
     assert!(tick(&mut panel, &mut session, &ctx).is_empty());
     assert_eq!(session.document().manifest()["transport"]["bpm"], 113.5);
@@ -289,7 +289,7 @@ fn desktop_panel_poll_dispatches_watched_edits_and_rejects_changed_source() {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             desktop.poll_panels(&ctx);
-            if desktop.scripts.pending.is_none() {
+            if !desktop.scripts.handlers_busy() {
                 break;
             }
             assert!(Instant::now() < deadline);
@@ -326,7 +326,7 @@ fn desktop_panel_poll_dispatches_watched_edits_and_rejects_changed_source() {
     set(&mut desktop, 12.0);
     poll_until_idle(&mut desktop);
     assert_eq!(bpm(&desktop), 123.5);
-    assert!(desktop.scripts.watch.is_none());
+    assert!(!desktop.scripts.listens());
 }
 
 #[test]
@@ -395,7 +395,7 @@ fn rendered_cv_drives_watches_and_replacing_the_graph_discards_old_events() {
                          snapshot: Snapshot,
                          wait: bool| {
             let deadline = Instant::now() + Duration::from_secs(5);
-            panel.feedback = None;
+            panel.take_event_feedback();
             loop {
                 let cv = Some(monitors.active(session, snapshot, 120.).unwrap());
                 let playback = ListenerPlayback { scene: None, cv };
@@ -410,7 +410,7 @@ fn rendered_cv_drives_watches_and_replacing_the_graph_discards_old_events() {
                     None,
                     &mut Default::default(),
                 );
-                if panel.pending.is_none() {
+                if !panel.handlers_busy() {
                     break;
                 }
                 if !wait {
@@ -421,8 +421,7 @@ fn rendered_cv_drives_watches_and_replacing_the_graph_discards_old_events() {
             }
             assert!(wait, "expected a pending invocation");
             panel
-                .feedback
-                .take()
+                .take_event_feedback()
                 .map(|r| r.unwrap().outcome.log)
                 .unwrap_or_default()
         };

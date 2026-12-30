@@ -394,7 +394,10 @@ pub(super) fn double_click_reset(ui: &Ui, response: &egui::Response, stamp: Stam
         let previous = data.get_temp::<(Stamp, Id, f64)>(key);
         data.insert_temp(key, (stamp, response.id, time));
         previous
-            .is_some_and(|(owner, id, at)| owner == stamp && id == response.id && time - at < delay)
+            // The first click can itself take over from automation, which is an edit.
+            .is_some_and(|(owner, id, at)| {
+                owner.generation == stamp.generation && id == response.id && time - at < delay
+            })
     })
 }
 

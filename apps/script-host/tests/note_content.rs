@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -225,13 +228,7 @@ fn note_validation_rolls_back_every_edit_in_the_batch() {
                 try {{ {denial}; }} catch (_) {{}}
             }}}})"#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{denial}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
         assert!(!session.can_undo());

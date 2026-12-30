@@ -48,7 +48,7 @@ pub use metadata::{
 };
 pub use observation::{
     CpuReadback, CpuTimer, DeviceTelemetryMode, DeviceTelemetryPolicy, EFFECT_SCOPE_CAPACITY,
-    EffectObserver, LayerWaves, LfoReadback, ScopeLayout, StrataStatus,
+    EffectObserver, HeldMeterClock, LayerWaves, LfoReadback, ScopeLayout, StrataStatus,
 };
 
 // MinGW can round the product separately, changing feedback and quantization.

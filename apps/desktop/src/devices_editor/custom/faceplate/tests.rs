@@ -714,6 +714,80 @@ fn f2372_knob_context_menu_reveals_its_automation_and_records_a_drag() {
 }
 
 #[test]
+fn f1028_pressing_a_custom_knob_keeps_the_value_it_caught() {
+    use crate::{Action, Desktop, Workspace};
+
+    let mut card = Card::new(json!([{"type":"knob","param":"mix","x":8,"y":8}]));
+    let mut manifest = card.session.document().manifest().clone();
+    manifest["tracks"][0]["automation"] = json!([{"target":2,"deviceIndex":0,"paramIndex":2,
+        "points":[{"beat":0.,"value":0.2},{"beat":4.,"value":0.8}]}]);
+    let document = card.session.document().with_manifest(manifest).unwrap();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(document, &card.ctx, false));
+    app.playback.beat = 2.;
+    card.target = device(&app.workspace.as_ref().unwrap().session);
+    let mut editor = DeviceEditor::default();
+    let mut frame = |app: &mut Desktop, events| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let (output, commands) = frame_with_events_at_height(
+            &card.ctx,
+            &mut editor,
+            session,
+            card.target.track,
+            events,
+            1200.,
+        );
+        app.record_parameter_drags(&card.ctx);
+        if !commands.is_empty() {
+            app.dispatch(Action::PanelCommands(stamp, commands), &card.ctx);
+        }
+        app.finish_parameter_pointer(&card.ctx);
+        output
+    };
+    let label = text_position(&frame(&mut app, vec![]).shapes, "Custom Audio Effect");
+    frame(
+        &mut app,
+        vec![
+            Event::PointerMoved(label),
+            button(label, true),
+            button(label, false),
+        ],
+    );
+    let bounds = frame(&mut app, vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|(_, node)| node.label() == Some("Reset mix"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let knob = pos2(
+        (bounds.x0 + bounds.x1) as f32 / 2.,
+        (bounds.y0 + bounds.y1) as f32 / 2.,
+    );
+    let session = |app: &Desktop| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let review = Review::read(session, device(session)).unwrap();
+        let mix = &review.validation.as_ref().unwrap().parameters[2];
+        (session.has_automation_overrides(), review.normalized(mix))
+    };
+    let before = session(&app);
+    frame(
+        &mut app,
+        vec![Event::PointerMoved(knob), button(knob, true)],
+    );
+    assert_eq!(session(&app), before);
+    frame(&mut app, vec![button(knob, false)]);
+    let (overridden, mix) = session(&app);
+    assert!(overridden);
+    assert!((mix - 0.5).abs() < 1e-6, "{mix}");
+}
+
+#[test]
 fn f2372_card_shows_an_approved_touch_then_returns_to_the_saved_knob() {
     use crate::custom_devices::{Action, Notice};
     use crate::{Desktop, Workspace};

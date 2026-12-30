@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -240,17 +243,17 @@ fn rejected_midi_rack_calls_discard_all_staged_edits() {
             json!({"trackId":track,"midiIndex":1,"chain":0,"device":0}),
         ),
     ] {
-        let run = host
-            .prepare(
-                &session,
-                source,
-                json!({"trackId":track,"operation":operation,"args":args}),
-            )
-            .unwrap();
-        assert!(
-            matches!(host.execute(run, &cancel), Err(ScriptError::Rejected(_))),
-            "{operation} {args}"
-        );
+        refused(source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host
+                .prepare(
+                    &session,
+                    source,
+                    json!({"trackId":track,"operation":operation,"args":args}),
+                )
+                .unwrap();
+            host.execute(run, &cancel)
+        });
         assert_eq!(session.stamp(), initial);
         assert_eq!(session.document().manifest(), original);
     }

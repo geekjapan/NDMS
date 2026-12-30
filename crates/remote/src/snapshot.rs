@@ -220,24 +220,26 @@ impl Catalog {
                 .position(|track| Some(track.id) == id && test(track))
         };
         let notes = |track: &Track| matches!(track.kind, "inst" | "drum");
-        let selectable = |track: &Track| {
-            Self::plays(track) || (wanted.screen == "Macros" && track.kind != "return")
-        };
+        // Nota follows its own selection to tracks that play, and keeps a return that the
+        // controller led to.
+        let macros = wanted.screen == "Macros";
         let followed = desktop.filter(|_| wanted.follow);
-        let place = find(followed, &selectable)
-            .or_else(|| find(wanted.track, &selectable))
-            .or_else(|| {
-                // Zero is a phone that has not played yet.
-                if wanted.track.is_some_and(|id| u64::from(id) > 0) {
-                    (wanted.place..self.tracks.len())
-                        .find(|&place| Self::plays(&self.tracks[place]))
-                        .or_else(|| self.tracks.iter().rposition(Self::plays))
-                } else {
-                    find(desktop, &notes)
-                        .or_else(|| self.tracks.iter().position(notes))
-                        .or_else(|| self.tracks.iter().position(Self::plays))
-                }
-            })?;
+        let place = find(followed, &|track| {
+            Self::plays(track) || (macros && track.kind != "return")
+        })
+        .or_else(|| find(wanted.track, &|track| macros || Self::plays(track)))
+        .or_else(|| {
+            // Zero is a phone that has not played yet.
+            if wanted.track.is_some_and(|id| u64::from(id) > 0) {
+                (wanted.place..self.tracks.len())
+                    .find(|&place| Self::plays(&self.tracks[place]))
+                    .or_else(|| self.tracks.iter().rposition(Self::plays))
+            } else {
+                find(desktop, &notes)
+                    .or_else(|| self.tracks.iter().position(notes))
+                    .or_else(|| self.tracks.iter().position(Self::plays))
+            }
+        })?;
         wanted.place = place;
         Some(self.tracks[place].id)
     }
@@ -247,9 +249,7 @@ impl Catalog {
     }
 
     pub(crate) fn macro_track(&self, id: TrackId) -> bool {
-        self.tracks
-            .iter()
-            .any(|row| row.id == id && row.kind != "return")
+        self.tracks.iter().any(|row| row.id == id)
     }
 
     pub(crate) fn step_track(&self, track: TrackId, direction: i32) -> Option<TrackId> {
@@ -617,13 +617,16 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
     }) {
         core.articulations.refresh(&core.catalog, session);
     }
-    let mut lit: BTreeMap<TrackId, BTreeSet<u8>> = BTreeMap::new();
+    let clips = core.clip_notes.as_ref();
+    let clips = clips.filter(|(at, _)| *at == stamp);
+    let mut lit = clips.map_or_else(BTreeMap::new, |(_, notes)| notes.clone());
     for peer in core.connections.values() {
         for (&pitch, note) in &peer.held {
             lit.entry(note.track).or_default().insert(pitch);
         }
     }
     let unlit = BTreeSet::new();
+    let moves = core.held_moves(stamp);
     for (&connection, peer) in &mut core.connections {
         let Some(device) = peer
             .device
@@ -681,10 +684,15 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             packets.push(json!({"t":"learn","on":on,"pend":pending}));
         }
         if core.controls.stamp == Some(stamp) {
+            // The phone already draws its own finger.
+            let others = moves.iter().filter(|(owner, _)| *owner != connection);
+            let held = crate::controls::Held::new(others.map(|(_, step)| step.clone()).collect());
             match peer.selection.screen.as_str() {
                 "Macros" => {
                     let paged = peer.selection.macro_pages != 0;
-                    let mut packet = peer.control_cursor.macros(&core.controls, track, paged);
+                    let mut packet =
+                        peer.control_cursor
+                            .macros(&core.controls, track, paged, &held);
                     if let Some(phone) = phone {
                         phone.decorate(&mut packet, track);
                     }
@@ -700,7 +708,7 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
                     }
                 }
                 "XY" => {
-                    let mut packet = crate::controls::xy(&core.controls, track);
+                    let mut packet = crate::controls::xy(&core.controls, track, &held);
                     if let Some(phone) = phone {
                         phone.decorate(&mut packet, track);
                     }
