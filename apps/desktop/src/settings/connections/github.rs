@@ -15,6 +15,17 @@ use ureq::{
 
 pub(super) const DEVICE_PAGE: &str = "https://github.com/login/device";
 
+/// The OAuth app's client ID: the one NDMS was started with, or the one it was built with
+/// (GitHubThemeRegistry.Connection.cs:19). An unusable value counts as none.
+pub(super) fn client_id(start: Option<&str>, build: Option<&str>) -> Option<String> {
+    [start, build]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|id| valid_code(id))
+        .map(str::to_owned)
+}
+
 pub(super) trait Http: Send + Sync {
     fn send(&self, request: Request<Vec<u8>>) -> Result<Response<Body>, Error>;
 
@@ -39,6 +50,7 @@ impl Http for Network {
         } else {
             agent.run(request)
         };
+        // The reason may name the proxy, so it goes no further.
         response.map_err(|_| Error::Failed)
     }
 }

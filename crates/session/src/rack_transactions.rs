@@ -229,6 +229,11 @@ pub enum RackEdit {
         preset: crate::preset::SamplerPreset,
     },
     #[serde(skip)]
+    LoadTwinPatterns {
+        chain: usize,
+        patterns: ndms_instruments::twin_authoring::PresetPatterns,
+    },
+    #[serde(skip)]
     LoadGrainSource {
         chain: usize,
         source: crate::preset::GrainSource,
@@ -528,6 +533,15 @@ pub(crate) fn apply(
                 ));
             }
             if let Some(part) = part {
+                if leaf.plugin_id.is_empty()
+                    && !DeviceKind::builtin_sidechain_part(leaf.kind, |index| {
+                        leaf.params.get(index).copied()
+                    })
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "MIDI sidechain keys require a whole track",
+                    ));
+                }
                 device::validate_sidechain_part(batch, source, *part)?;
             }
             let bus = device::bus_mut(&mut batch.manifest, owner);
@@ -734,6 +748,9 @@ pub(crate) fn apply(
                 ));
             }
             sampler::load(rack, *chain, preset)?
+        }
+        RackEdit::LoadTwinPatterns { chain, patterns } => {
+            crate::twin::load_rack_patterns(rack, *chain, patterns)?
         }
         RackEdit::LoadGrainSource { chain, source } => {
             let input = crate::preset::GrainInput::Factory(*source);

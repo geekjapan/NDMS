@@ -232,6 +232,10 @@ fn tempo_range_reads_the_original_track_view_and_ignores_invalid_bounds() {
 #[test]
 fn desktop_tempo_lane_adds_snapped_points_bends_moves_and_removes_with_undo() {
     let mut ui = Harness::new(ProjectDocument::new());
+    // The target is on the lane, so the lane opens first (ArrangementView.Controls.cs:506).
+    let initial = ui.frame(vec![], Modifiers::NONE);
+    let switch = rect(&initial, "Master automation lane").center();
+    ui.click(switch, PointerButton::Primary);
     let initial = ui.frame(vec![], Modifiers::NONE);
     ui.click(rect(&initial, "Volume").center(), PointerButton::Primary);
     let expanded = ui.frame(vec![], Modifiers::NONE);

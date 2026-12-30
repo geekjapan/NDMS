@@ -588,6 +588,132 @@ fn spectrum_grab_drag_clamps_gain_and_respects_band_capacity() {
     assert!(drive(&song, click(start)).1.is_empty());
 }
 
+#[test]
+fn f1433_dynamic_eq_reset_peaks_and_self_band_under_global_external_key() {
+    use crate::devices_editor::effect_panel::{Request, tests::reopen};
+    let ctx = editor::test_context();
+    let mut song = session(13);
+    let track = song.track_id(0).unwrap();
+    let device = song.device_id(track, DeviceKind::Audio, 0).unwrap();
+
+    // Enable Dynamics + Global External key for all bands (param 81), and put Band 2 in Duck mode.
+    song.apply(
+        song.stamp(),
+        &[
+            Command::SetDeviceParameter {
+                device,
+                index: 81,
+                value: 1.0,
+            },
+            Command::SetDeviceParameter {
+                device,
+                index: 15,
+                value: 1.0,
+            },
+        ],
+    )
+    .unwrap();
+    let before = song.document().manifest().clone();
+
+    let mut effect = Effect::prepare(&serde_json::json!({"builtinKind": 13}), 48_000, 256).unwrap();
+    let observer = effect.enable_observation().unwrap();
+
+    // 1. Analyzer menu -> "Reset peaks" emits DeviceAction(id=0).
+    let run_with_request = |song: &ProjectSession, events| {
+        let stage = DeviceKind::Audio;
+        let card = super::super::Card {
+            id: device,
+            stage,
+            slot: 0,
+            value: &song.document().manifest()["tracks"][0]["devices"][0],
+        };
+        let params = parameters(stage, card.value, None).unwrap();
+        let mut commands = Vec::new();
+        let mut request = None;
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(720.0, 640.0))),
+                time: Some(ctx.input(|input| input.time) + 0.08),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                commands.clear();
+                CentralPanel::default().show(ctx, |ui| {
+                    request = super::super::show(
+                        ui,
+                        card,
+                        song,
+                        &params,
+                        &mut commands,
+                        Some((48_000.0, &observer)),
+                        None,
+                    );
+                });
+            },
+        );
+        (output, commands, request)
+    };
+
+    let (initial, _, _) = run_with_request(&song, vec![]);
+    let analyzer_btn = editor::text_position(&initial.shapes, "Analyzer");
+    let _ = run_with_request(&song, click(analyzer_btn));
+    let (menu_out, _, _) = run_with_request(&song, vec![]);
+    let reset_btn = editor::text_position(&menu_out.shapes, "Reset peaks");
+    let (_, _, req) = run_with_request(&song, click(reset_btn));
+    assert!(matches!(
+        req,
+        Some(Request::DeviceAction(ndms_effects::DeviceAction {
+            id: 0,
+            index: 0,
+            ..
+        }))
+    ));
+
+    // 2. Band 2 (index 1, Bell shape) shows "External ▾" when global external key (81) is on;
+    // selecting "Self" turns off 81, sets band 2 (85) to Self (0), and sets all other 7 bands to Ext (1).
+    let (frame0, _, _) = run_with_request(&song, vec![]);
+    let band2_btn = editor::text_position(&frame0.shapes, "2  120");
+    let _ = run_with_request(&song, click(band2_btn));
+    let (frame1, _, _) = run_with_request(&song, vec![]);
+    let ext_menu = editor::text_position(&frame1.shapes, "External ▾");
+    let _ = run_with_request(&song, click(ext_menu));
+    let (frame2, _, _) = run_with_request(&song, vec![]);
+    let self_item = editor::text_position(&frame2.shapes, "Self");
+    let (_, edits, _) = run_with_request(&song, click(self_item));
+    song.apply(song.stamp(), &edits).unwrap();
+
+    let after = song.document().manifest().clone();
+    let p = after["tracks"][0]["devices"][0]["params"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        p[81].as_f64().unwrap(),
+        0.0,
+        "global external key must turn off"
+    );
+    assert_eq!(p[85].as_f64().unwrap(), 0.0, "selected band 2 must be Self");
+    for other in [0usize, 2, 3, 4, 5, 6, 7] {
+        assert_eq!(
+            p[84 + other].as_f64().unwrap(),
+            1.0,
+            "other band {} must move to External",
+            other + 1
+        );
+    }
+
+    // Save / reload + single-step Undo / Redo.
+    let reloaded = reopen(&song);
+    assert_eq!(
+        reloaded.document().manifest()["tracks"][0]["devices"][0]["params"],
+        after["tracks"][0]["devices"][0]["params"]
+    );
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), before);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), after);
+}
+
 mod graph;
 mod menu;
 mod speed;
@@ -616,7 +742,7 @@ fn f1433_a_band_leaves_the_global_key_without_taking_the_others_along() {
         song.document().manifest()["tracks"][0]["devices"][0]["params"].clone()
     };
     let choose = |song: &ProjectSession, from, to| {
-        let draw = |ui: &mut Ui, panel: &mut Panel<'_>| controls::band_key(ui, panel, 2);
+        let draw = |ui: &mut Ui, panel: &mut Panel<'_>| controls::band_key_menu(ui, panel, 2);
         let (edits, request) = click_scope(&ctx, song, &[], draw, from);
         assert!(edits.is_empty() && request.is_none());
         click_scope(&ctx, song, &[], draw, to).0

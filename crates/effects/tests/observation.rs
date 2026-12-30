@@ -423,21 +423,79 @@ fn a_dynamic_eq_reset_clears_the_peaks_and_the_spectrum_but_no_band() {
 /// AutoShift.cpp:80-105 and 779-782.
 #[test]
 fn learn_reports_the_key_that_it_sets_once_it_has_heard_enough() {
-    for (source, writes) in [(0.0, Some(0.5)), (0.5, None), (1.0, None)] {
+    for (source, manual) in [(0.0, true), (0.5, false), (1.0, false)] {
         let mut effect = fx(10, &[(8, source), (17, 1.0)], None);
         assert!(effect.device_action(1, 1, 0.0));
         render(&mut effect, 20, 440.0, 0.3, 0);
-        assert_eq!(effect.learned_key(), None);
-        render(&mut effect, 180, 440.0, 0.3, 20 * 256);
-        let key = effect.learned_key().unwrap();
-        let written: Vec<_> = key.parameters(source).collect();
-        assert_eq!(written[0], (0, 9.0 / 11.0));
-        assert!(written[1] == (1, 0.25) || written[1] == (1, 0.5));
-        assert_eq!(written[2], (17, 0.0));
-        assert_eq!(written.get(3).copied(), writes.map(|value| (8, value)));
-        assert!(effect.device_action(1, 0, 0.0));
-        assert_eq!(effect.learned_key(), None);
+        assert_eq!(effect.commit_auto_shift_learn(), None);
+        assert!(effect.device_action(1, 1, 0.0));
+        render(&mut effect, 200, 440.0, 0.3, 20 * 256);
+        let key = effect.commit_auto_shift_learn().unwrap();
+        assert_eq!(key.key, 9);
+        assert!(key.scale == 1 || key.scale == 2);
+        assert_eq!(key.manual, manual);
+        assert_eq!(effect.commit_auto_shift_learn(), None);
     }
+}
+
+#[test]
+fn dynamic_eq_action_zero_resets_peaks_and_analysis() {
+    // Pinned Nota EqBottomDock.cs:641: action 0 resets Dynamic EQ peaks and spectrum analysis.
+    let reset = ndms_effects::DeviceAction {
+        id: 0,
+        index: 0,
+        value: 0.0,
+    };
+    assert!(ndms_effects::accepts_builtin_action(13, reset));
+    assert!(ndms_effects::accepts_live_action(13, reset));
+
+    let mut effect = fx(
+        13,
+        &[(1, 2.0), (2, 440.0), (5, 1.0), (6, -55.0), (7, -20.0)],
+        None,
+    );
+    let observer = effect.enable_observation().unwrap();
+    render(&mut effect, 50, 440.0, 0.9, 0);
+    let mut scope = [0.0; 1056];
+    assert_eq!(observer.read_scope(&mut scope), 1056);
+    assert_eq!(scope[18], 1.0);
+    assert!(scope[19] > -20.0 && scope[20] > -20.0);
+
+    // Direct action id 0 clears peaks and analysis.
+    assert!(effect.device_action(0, 0, 0.0));
+    assert!(!effect.device_action(1, 0, 0.0));
+    assert_eq!(observer.read_scope(&mut scope), 1056);
+    assert_eq!(scope[18], 0.0);
+    assert_eq!(scope[19], -120.0);
+    assert_eq!(scope[20], -120.0);
+
+    // Queued rack action id 0 also resets on the next silent block.
+    let mut racked = fx(
+        13,
+        &[(1, 2.0), (2, 440.0), (5, 1.0), (6, -55.0), (7, -20.0)],
+        None,
+    );
+    let racked_observer = racked.enable_observation().unwrap();
+    let nested = racked.enable_nested_actions().expect("rack action queue");
+    render(&mut racked, 50, 440.0, 0.9, 0);
+    assert_eq!(racked_observer.read_scope(&mut scope), 1056);
+    assert_eq!(scope[18], 1.0);
+    assert!(nested.enqueue(0, 0, 0.0));
+    let mut silence = [[0.0; 2]; 256];
+    racked.process(
+        &mut silence,
+        ProcessContext {
+            start_frame: 50 * 256,
+            beat: 0.0,
+            bpm: 120.0,
+            playing: true,
+            beats_per_bar: 4.0,
+            sidechain: None,
+        },
+    );
+    assert_eq!(racked_observer.read_scope(&mut scope), 1056);
+    assert_eq!(scope[18], 0.0);
+    assert_eq!(scope[19], -120.0);
 }
 
 #[test]

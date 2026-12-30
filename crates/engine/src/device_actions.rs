@@ -24,9 +24,8 @@ pub enum BuiltinDeviceAction {
 pub enum BuiltinDeviceOutcome {
     Applied,
     UtilityGain(Option<ndms_effects::UtilityGain>),
+    AutoShiftLearn(Option<ndms_effects::AutoShiftKey>),
     LevelMeasurement(ndms_effects::LevelMeasurement),
-    /// The end of Auto Shift's Learn. None when it had not heard enough.
-    LearnedKey(Option<ndms_effects::LearnedKey>),
     Unmeasured,
     Unsupported,
 }
@@ -88,12 +87,16 @@ impl Renderer {
             }
             BuiltinDeviceAction::Audio {
                 effect,
-                kind,
+                kind: 10,
                 action,
-            } if ndms_effects::commits_learned_key(kind, action) => {
-                return self.effects.commit_learned_key(effect).map_or(
-                    BuiltinDeviceOutcome::Unsupported,
-                    BuiltinDeviceOutcome::LearnedKey,
+            } if action.id == 1 && !matches!(action.index, 1 | 2) => {
+                if !ndms_effects::accepts_builtin_action(10, action)
+                    || self.effects.effect_kind_id(effect) != Some("auto-shift")
+                {
+                    return BuiltinDeviceOutcome::Unsupported;
+                }
+                return BuiltinDeviceOutcome::AutoShiftLearn(
+                    self.effects.commit_auto_shift_learn(effect),
                 );
             }
             BuiltinDeviceAction::Audio {

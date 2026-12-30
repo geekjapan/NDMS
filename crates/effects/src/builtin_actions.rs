@@ -18,7 +18,7 @@ pub fn builtin_actions(kind: u32) -> &'static [&'static str] {
         9 => &["Restart the LFO", "Reset meters"],
         10 => &[
             "Reset analysis",
-            "Start learning (intArg 1), stop and set Key and Scale (0), or cancel (2)",
+            "Learn key and scale (intArg 1=start, 2=cancel, other=commit)",
         ],
         11 => &["Reset the repeat", "Trigger a repeat"],
         14 => &["Reset peaks", "Reset loudness"],
@@ -38,12 +38,6 @@ pub fn accepts_builtin_action(kind: u32, action: DeviceAction) -> bool {
             .is_some_and(|description| !description.is_empty())
 }
 
-/// Auto Shift's Learn ends with a key for the project unless it starts or is cancelled
-/// (AutoShift.cpp:81-84).
-pub fn commits_learned_key(kind: u32, action: DeviceAction) -> bool {
-    (kind, action.id) == (10, 1) && !matches!(action.index, 1 | 2)
-}
-
 /// Actions that can be dispatched directly to the running audio graph.
 /// Tool exposure stays restricted to the command list above.
 pub fn accepts_live_action(kind: u32, action: DeviceAction) -> bool {
@@ -57,7 +51,7 @@ pub fn accepts_live_action(kind: u32, action: DeviceAction) -> bool {
         },
         4 if action.id == 0 => false,
         18 if action.id == 1 => false,
-        10 if commits_learned_key(kind, action) => false,
+        10 if action.id == 1 && !matches!(action.index, 1 | 2) => false,
         19 => matches!((action.id, action.index), (0, 0) | (1, 0..=2)) && action.value == 0.0,
         22 => action.id <= 2 && action.index == 0 && action.value == 0.0,
         _ => accepts_builtin_action(kind, action),
@@ -71,26 +65,12 @@ pub const STRATA_LAYER_GAIN_DB: std::ops::RangeInclusive<f32> = -24.0..=12.0;
 pub const STRATA_LAYER_GAIN: u32 = 0x100;
 pub(crate) const STRATA_LAYERS: u32 = 8;
 
-/// The key that Auto Shift heard while it learned.
+/// Committed key and scale returned by Auto Shift Learn (Nota AutoShift.cpp:762-768).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LearnedKey {
-    pub(crate) key: u8,
-    /// 1 is major and 2 is minor.
-    pub(crate) scale: u8,
-}
-
-impl LearnedKey {
-    /// The controls that the key sets, with a Key Source of Auto turned to Manual
-    /// (AutoShift.cpp:775-782).
-    pub fn parameters(self, source: f32) -> impl Iterator<Item = (usize, f32)> {
-        [
-            (0, f32::from(self.key) / 11.0),
-            (1, f32::from(self.scale) * 0.25),
-            (17, 0.0),
-        ]
-        .into_iter()
-        .chain((source < 0.25).then_some((8, 0.5)))
-    }
+pub struct AutoShiftKey {
+    pub key: u8,
+    pub scale: u8,
+    pub manual: bool,
 }
 
 /// Exact, copyable processor values in a realtime receipt. Bit patterns preserve floating-point values.

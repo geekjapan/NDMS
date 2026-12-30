@@ -549,6 +549,73 @@ fn render_fusion(effect: &mut Effect, frames: &mut [[f32; 2]], block: usize) {
 }
 
 #[test]
+fn fusion_fracture_stops_sixteenth_cue_when_transport_is_stopped() {
+    // Pinned Nota FusionProcess.cpp:52, FusionMorphPath.cpp:501:
+    // Fracture derives 16th-note beat pulses only while transportPlaying is true.
+    let render_case = |playing: bool, advance_beat: bool| {
+        let mut effect = fusion(10);
+        let total = 24_000;
+        let block = 128;
+        let mut audio: Vec<[f32; 2]> = (0..total)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                let a = 0.4 * (std::f32::consts::TAU * 220.0 * t).sin();
+                [a, a]
+            })
+            .collect();
+        let key: Vec<[f32; 2]> = (0..total)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                let b = 0.4 * (std::f32::consts::TAU * 330.0 * t).sin();
+                [b, b]
+            })
+            .collect();
+        for (block_index, (chunk, key)) in
+            audio.chunks_mut(block).zip(key.chunks(block)).enumerate()
+        {
+            let beat = if advance_beat {
+                (block_index * block) as f64 / 24_000.0
+            } else {
+                0.0
+            };
+            effect.process(
+                chunk,
+                ProcessContext {
+                    sidechain: Some(Sidechain {
+                        frames: key,
+                        gain_db: 0.0,
+                        mix: 1.0,
+                    }),
+                    start_frame: (block_index * block) as u64,
+                    beat,
+                    playing,
+                    ..context()
+                },
+            );
+        }
+        audio
+    };
+
+    let stopped_advancing = render_case(false, true);
+    let stopped_parked = render_case(false, false);
+    let playing = render_case(true, true);
+
+    assert_eq!(
+        stopped_advancing, stopped_parked,
+        "stopped Fracture must not emit 16th-note transport pulses"
+    );
+    let playing_diff = playing
+        .iter()
+        .flatten()
+        .zip(stopped_advancing.iter().flatten())
+        .fold(0.0_f32, |acc, (a, b)| acc.max((a - b).abs()));
+    assert!(
+        playing_diff > 1e-4,
+        "playing Fracture should emit 16th-note pulses (max diff={playing_diff})"
+    );
+}
+
+#[test]
 fn fusion_shape_modes_are_zero_latency_and_reset_without_dropping_aux() {
     assert_eq!(processor(29, 48_000).latency_frames(), 2048);
     for mode in [4, 5, 19, 20, 34, 35] {

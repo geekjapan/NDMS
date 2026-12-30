@@ -231,6 +231,9 @@ fn sounding_effect(kind: u32) -> (Effect, EffectObserver) {
         *frame = [sample; 2];
     }
     for (i, block) in frames.chunks_mut(128).enumerate() {
+        // Rings scroll on the wall clock while they wait. Rendered offline, they have no age,
+        // so a busy machine cannot age the tail out before the graph is drawn.
+        effect.prepare_offline_span(&mut block.len());
         effect.process(
             block,
             ProcessContext {

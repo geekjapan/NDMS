@@ -1189,7 +1189,7 @@ fn set_parameter(
     Ok(())
 }
 
-fn write_parameter(
+pub(crate) fn write_parameter(
     edit: &mut Candidate<'_>,
     location: Location,
     index: usize,

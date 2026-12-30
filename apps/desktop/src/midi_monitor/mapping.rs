@@ -1211,6 +1211,29 @@ impl Preferences {
         }
         display
     }
+
+    /// Trigger only learned user-tool mappings while regular controller mapping is paused
+    /// (for example while Settings is open, F2327-4).
+    pub fn apply_tools(
+        &self,
+        port: &Port,
+        signal: Signal,
+        session: &ProjectSession,
+        was_pressed: bool,
+        edits: &mut Edits,
+    ) {
+        let change = ValueChange {
+            normalized: signal.value,
+            source: signal.control.launch_source(),
+            edges: Some((was_pressed, signal.pressed())),
+            write_continuous: signal.learnable(),
+        };
+        for (target, range) in self.routes(port, signal.control, session, None, false, None, None) {
+            if matches!(target, Destination::Tool(_)) {
+                apply(target, range, session, change, edits);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

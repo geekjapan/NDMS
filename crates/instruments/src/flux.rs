@@ -9,9 +9,8 @@ use ndms_project::ProjectDocument;
 use serde_json::Value;
 
 use crate::dsp::{
-    Adsr, Envelope, FilterCoefficients, FilterState, Key, Stage, Sustain, VOICES, glide,
-    note_frequency, phase_wrap, poly_blep, sin_phase_fast, steps, tanh_precise, voice_slot,
-    xorshift32,
+    Adsr, Envelope, FilterCoefficients, FilterState, Key, Stage, VOICES, glide, note_frequency,
+    phase_wrap, poly_blep, sin_phase_fast, steps, tanh_precise, voice_slot, xorshift32,
 };
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
@@ -62,6 +61,7 @@ struct Voice {
     velocity: f32,
     detune: f32,
     filter: FilterState,
+    order: u64,
 }
 
 struct Delay {
@@ -268,7 +268,7 @@ pub(crate) struct Flux {
     tuning: f64,
     gain: f32,
     voices: [Voice; VOICES],
-    sustain: Sustain,
+    order: u64,
     space: Space,
     samples_per_beat: f64,
     motion_phase: f64,
@@ -330,7 +330,7 @@ impl Flux {
             tuning: ((tune - 0.5) * 100.0 / 1200.0).exp2(),
             gain: (gain * 0.5) as f32,
             voices: [Voice::default(); VOICES],
-            sustain: Sustain::default(),
+            order: 0,
             space: Space::new(sample_rate),
             samples_per_beat: 22_050.0,
             motion_phase: 0.0,
@@ -346,11 +346,7 @@ impl Flux {
 
     fn note_on(&mut self, key: Key, vel: f32) {
         self.quiet_frames = 0;
-        while let Some(released) = self.sustain.take_for_pitch(key.pitch) {
-            self.release(released);
-        }
         let slot = voice_slot(&self.voices, |voice| voice.env);
-        self.sustain.forget(self.voices[slot].key);
         let target = note_frequency(key.pitch);
         let frequency = if self.glide < 1.0 && self.last_frequency > 0.0 {
             self.last_frequency
@@ -361,8 +357,10 @@ impl Flux {
         let twin_phase = f64::from(xorshift32(&mut self.rng));
         let detune = xorshift32(&mut self.rng) * 2.0 - 1.0;
         xorshift32(&mut self.rng); // Keep the original noise sequence, including the unused pan draw.
+        self.order += 1;
         self.voices[slot] = Voice {
             key,
+            order: self.order,
             target,
             frequency,
             phase: [0.0, twin_phase, 0.0],
@@ -373,11 +371,14 @@ impl Flux {
         self.voices[slot].env.start();
     }
 
+    /// Each note-off ends one note: the oldest that is still held on this pitch.
     fn release(&mut self, key: Key) {
+        self.quiet_frames = 0;
         if let Some(voice) = self
             .voices
             .iter_mut()
-            .find(|v| v.key == key && v.env.playing())
+            .filter(|v| v.key == key && v.env.playing())
+            .min_by_key(|v| v.order)
         {
             voice.env.release();
         }
@@ -507,36 +508,14 @@ impl VoiceEngine for Flux {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        let key = |id, pitch| Key {
-            id,
-            pitch,
-            channel: event.channel,
-        };
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
-                pitch,
-                velocity,
+                pitch, velocity, ..
             } if velocity > 0.0 => {
-                self.note_on(key(note_id, pitch), velocity);
+                self.note_on(Key { pitch }, velocity);
             }
-            MidiEventKind::NoteOn { note_id, pitch, .. }
-            | MidiEventKind::NoteOff { note_id, pitch, .. } => {
-                let key = key(note_id, pitch);
-                self.quiet_frames = 0;
-                if !self.sustain.defer(key) {
-                    self.release(key);
-                }
-            }
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
-                ..
-            } => {
-                self.sustain.pedal(event.channel, value);
-                while let Some(key) = self.sustain.release_next() {
-                    self.release(key);
-                }
+            MidiEventKind::NoteOn { pitch, .. } | MidiEventKind::NoteOff { pitch, .. } => {
+                self.release(Key { pitch });
             }
             MidiEventKind::AllNotesOff
             | MidiEventKind::Controller {
@@ -650,14 +629,12 @@ impl VoiceEngine for Flux {
     }
 
     fn release_for_playback_seek(&mut self) {
-        self.sustain = Sustain::default();
         self.voices.fill(Voice::default());
         self.quiet_frames = 0;
     }
 
     fn reset(&mut self) {
         self.voices.fill(Voice::default());
-        self.sustain = Sustain::default();
         self.space.clear();
         self.rng = RNG_SEED;
         self.motion_phase = 0.0;

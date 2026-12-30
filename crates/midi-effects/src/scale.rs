@@ -4,7 +4,34 @@
 
 use crate::{Note, Output, Settings};
 
+/// Root, Scale, Transpose and the twelve notes. Learn and Follow Key write all but Transpose.
+pub(crate) const WRITABLE: usize = 15;
+
+/// What the device wrote to its own parameters, in the order it did.
+#[derive(Default)]
+pub(crate) struct Writes {
+    serial: u32,
+    /// The last write of each parameter, or zero.
+    at: [u32; WRITABLE],
+}
+
+impl Writes {
+    fn set(&mut self, params: &mut [f32], index: usize, value: f32) {
+        if params[index] != value {
+            params[index] = value;
+            self.serial += 1;
+            self.at[index] = self.serial;
+        }
+    }
+
+    /// The parameters written after the project last took them over.
+    pub(crate) fn after(&self, kept: u32) -> impl Iterator<Item = usize> + '_ {
+        (0..WRITABLE).filter(move |&index| self.at[index] > kept)
+    }
+}
+
 pub(crate) struct Scale {
+    pub(super) writes: Writes,
     down: Vec<(Note, u8)>,
     pub(super) window: Vec<(u8, u16)>,
     history: [f32; 12],
@@ -20,6 +47,7 @@ pub(crate) struct Scale {
 impl Default for Scale {
     fn default() -> Self {
         Self {
+            writes: Writes::default(),
             down: Vec::with_capacity(128),
             window: Vec::new(),
             history: [0.0; 12],
@@ -91,7 +119,13 @@ impl Scale {
         {
             *out = (hits & 0xff_ffff) as f32;
         }
-        observer.publish(self.last_in, self.last_out, &values);
+        let written = self
+            .writes
+            .at
+            .iter()
+            .zip(p)
+            .map(|(&at, &value)| (at, value));
+        observer.publish_writes(self.last_in, self.last_out, &values, written);
     }
 
     pub(crate) fn reset(&mut self) {
@@ -151,12 +185,14 @@ impl Scale {
                 }
                 if learn {
                     if self.learn_fresh {
-                        p[3..15].fill(0.0);
-                        p[1] = 10.0;
+                        for index in 3..15 {
+                            self.writes.set(p, index, 0.0);
+                        }
+                        self.writes.set(p, 1, 10.0);
                         self.learn_fresh = false;
                     }
                     let degree = (pitch - root(p)).rem_euclid(12) as usize;
-                    p[3 + degree] = 1.0;
+                    self.writes.set(p, 3 + degree, 1.0);
                 } else {
                     if follow {
                         self.follow(p, note.pitch);
@@ -241,7 +277,9 @@ impl Scale {
                 best = candidate;
             }
         }
-        p[0] = best as f32;
+        if best != root(p) {
+            self.writes.set(p, 0, best as f32);
+        }
     }
 }
 

@@ -4,7 +4,7 @@ use super::*;
 use std::{fs, path::PathBuf};
 
 impl Screen {
-    fn theme(&mut self) -> PathBuf {
+    pub(super) fn theme(&mut self) -> PathBuf {
         let directory = self.root.path().join("Themes");
         fs::create_dir(&directory).unwrap();
         let path = directory.join("private-filename.json");
@@ -19,7 +19,7 @@ impl Screen {
         path
     }
 
-    fn menu(&mut self, label: &str) -> FullOutput {
+    pub(super) fn menu(&mut self, label: &str) -> FullOutput {
         let frame = self.until(label);
         let bounds = node(&frame, label).unwrap().1.bounds().unwrap();
         let pos = egui::pos2(

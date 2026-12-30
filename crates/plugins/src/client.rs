@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
@@ -29,9 +29,11 @@ use windows::Process as Child;
 use crate::{
     ApprovedBinary, AudioBlock, EditorInfo, EditorKeyEvent, MAX_EDITOR_KEYS, MidiEvent,
     ParameterEvent, ParameterTiming, PluginDescriptor, PluginError, PluginId, PluginInfo,
-    PluginState, ProcessingObserver, ProcessingStatus,
+    PluginState, ProcessingObserver, ProcessingStatus, RegisteredUnit,
+    authority::Launch,
     wire::{
-        self, MAX_EVENTS, MAX_MIDI_EVENTS, OpenReply, Reply, Request, Response, WORKER_ARGUMENT,
+        self, MAX_EVENTS, MAX_LISTED_UNITS, MAX_MIDI_EVENTS, OpenReply, Reply, Request, Response,
+        WORKER_ARGUMENT,
     },
 };
 
@@ -43,6 +45,27 @@ pub fn scan(worker: &Path, timeout: Duration) -> Result<Vec<PluginDescriptor>, P
     };
     process.finish()?;
     Ok(catalog)
+}
+
+/// Reads the Audio Units that macOS lists. This loads none of them.
+pub fn registered_units(
+    worker: &Path,
+    timeout: Duration,
+) -> Result<Vec<RegisteredUnit>, PluginError> {
+    let mut units = Vec::new();
+    loop {
+        let mut process = Worker::spawn(worker, Wait::limited(timeout))?;
+        let request = Request::ListRegistered { skip: units.len() };
+        let Reply::Registered(page) = process.request(&request)? else {
+            return Err(PluginError::Protocol("expected the Audio Unit list"));
+        };
+        process.finish()?;
+        let more = page.len() == MAX_LISTED_UNITS;
+        units.extend(page);
+        if !more {
+            return Ok(units);
+        }
+    }
 }
 
 /// Opens the selected plugin in the separate scanner worker at 48 kHz to inspect it.
@@ -89,14 +112,18 @@ fn scan_approved_binary(
         cancellation.check()?;
     }
     let format = approval.format();
-    let (mut process, path) =
+    let (mut process, launch) =
         Worker::spawn_binary(worker, approval, Wait::limited(timeout), false)?;
     if let Some(cancellation) = cancellation {
         // Register before sending the only request that loads the approved binary.
         cancellation.register(&process)?;
     }
-    let Reply::Catalog(catalog) = process.request(&Request::ScanBinary { format, path })? else {
-        return Err(PluginError::Protocol("expected a catalog"));
+    let catalog = match (process.request(&launch.scan())?, approval.unit()) {
+        (Reply::Catalog(catalog), None) => catalog,
+        (Reply::Info(info), Some(unit)) if matches_id(&info, unit.descriptor.id) => {
+            vec![info.descriptor]
+        }
+        _ => return Err(PluginError::Protocol("expected a catalog")),
     };
     let mut ids = std::collections::HashSet::new();
     if catalog.iter().any(|entry| {
@@ -120,9 +147,9 @@ pub fn probe_binary(
     timeout: Duration,
 ) -> Result<PluginInfo, PluginError> {
     check_format(id, approval)?;
-    let (mut process, path) =
+    let (mut process, launch) =
         Worker::spawn_binary(worker, approval, Wait::limited(timeout), false)?;
-    let Reply::Info(info) = process.request(&Request::ProbeBinary { id, path })? else {
+    let Reply::Info(info) = process.request(&launch.probe(id))? else {
         return Err(PluginError::Protocol("expected plugin information"));
     };
     if !matches_id(&info, id) {
@@ -142,6 +169,11 @@ fn check_format(id: PluginId, approval: &ApprovedBinary) -> Result<(), PluginErr
     if id.binary_format() != Some(approval.format()) {
         return Err(PluginError::InvalidRequest(
             "plugin ID and approved binary format do not match",
+        ));
+    }
+    if approval.unit().is_some_and(|unit| unit.descriptor.id != id) {
+        return Err(PluginError::InvalidRequest(
+            "this Audio Unit was not approved",
         ));
     }
     Ok(())
@@ -420,15 +452,8 @@ impl PluginHost {
         }
         let (mut process, request) = if let Some(approval) = approval {
             check_format(id, approval)?;
-            let (process, path) = Worker::spawn_binary(worker, approval, wait, editor)?;
-            (
-                process,
-                Request::OpenBinary {
-                    id,
-                    path,
-                    sample_rate,
-                },
-            )
+            let (process, launch) = Worker::spawn_binary(worker, approval, wait, editor)?;
+            (process, launch.open(id, sample_rate))
         } else {
             if id.binary_format().is_some() {
                 return Err(PluginError::InvalidRequest(
@@ -883,7 +908,7 @@ impl Worker {
         approval: &ApprovedBinary,
         wait: Wait,
         editor: bool,
-    ) -> Result<(Self, PathBuf), PluginError> {
+    ) -> Result<(Self, Launch), PluginError> {
         #[cfg(unix)]
         let executable = executable.canonicalize()?;
         #[cfg(windows)]
@@ -891,16 +916,16 @@ impl Worker {
         #[cfg(windows)]
         let executable = pinned.path();
         #[cfg(unix)]
-        let path = approval.validate_for_launch()?.to_owned();
+        let launch = approval.launch()?;
         #[cfg(windows)]
-        let (path, artifact_lock) = approval.lock_for_launch()?;
+        let (launch, artifact_lock) = approval.launch()?;
         let mut worker = Self::launch(Command::new(executable).arg(WORKER_ARGUMENT), wait, editor)?;
         #[cfg(windows)]
         {
-            worker.artifact_lock = Some(artifact_lock);
+            worker.artifact_lock = artifact_lock;
         }
         worker._approval = Some(approval.clone());
-        Ok((worker, path))
+        Ok((worker, launch))
     }
 
     fn launch(command: &mut Command, wait: Wait, _editor: bool) -> Result<Self, PluginError> {

@@ -632,20 +632,17 @@ impl Effects {
         self.leaf_effect(id)?.utility_gain_match()
     }
 
-    /// End Auto Shift's Learn. The outer None means that the insert is no Auto Shift.
-    pub(crate) fn commit_learned_key(
+    pub(crate) fn commit_auto_shift_learn(
         &mut self,
         id: EffectId,
-    ) -> Option<Option<ndms_effects::LearnedKey>> {
-        let Insert::Leaf(effect) = self.insert_mut(id)? else {
+    ) -> Option<ndms_effects::AutoShiftKey> {
+        let Insert::Leaf(effect) = id
+            .slot
+            .and_then(|slot| self.strip_mut(id.node)?.get_mut(slot)?.as_mut())?
+        else {
             return None;
         };
-        if effect.id() != Some("auto-shift") {
-            return None;
-        }
-        let key = effect.learned_key();
-        effect.device_action(1, 0, 0.0);
-        Some(key)
+        effect.commit_auto_shift_learn()
     }
 
     pub(crate) fn run_builtin_action(

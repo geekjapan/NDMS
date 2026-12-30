@@ -26,3 +26,11 @@ scale-chord 5,1,62,100,42 5,1,66,100,42 5,1,69,100,42 5,1,73,100,42 26,0,62,0,42
 arp-start
 arp-seek 12000,1,60,80,7
 arp-seek-2 17400,0,60,0,7 18000,1,60,80,7
+scale-learn-1 2 10 0 1 0 0 0 0 0 0 0 0 0 0 0
+scale-learn-2 2 10 0 1 0 0 0 1 0 0 0 0 0 0 0
+scale-learn-fold 2 10 0 1 0 0 0 1 0 0 1 0 0 0 0
+scale-learn-type 2 0 0 1 0 0 0 1 0 0 1 0 0 0 1
+scale-learn-reset 2 10 0 0 0 1 0 0 0 0 0 0 0 0 0
+scale-learn-off 2 10 0 0 0 1 0 0 0 0 0 0 0 0 0
+scale-learn-again 2 10 0 1 0 0 0 0 0 0 0 0 0 0 0
+scale-follow 0 0 2 2 7 7 7 2 2 2 2 2 2

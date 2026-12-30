@@ -331,6 +331,18 @@ impl Panel<'_> {
         self.audition.rack_track().or_else(|| self.owner())
     }
 
+    /// The owning track/Master and rack-sidechain slot when this panel is inside a rack.
+    fn nested_sidechain(&self) -> Option<(TrackId, super::sidechain::Nested)> {
+        let kind = kind(self.card)?;
+        let parts = kind == -1
+            || ndms_session::DeviceKind::builtin_sidechain_part(kind, |index| {
+                self.card.value["params"][index]
+                    .as_f64()
+                    .map(|value| value as f32)
+            });
+        self.audition.nested_sidechain(self.session, kind, parts)
+    }
+
     /// The automation menu and marker of a control that is not one of the shared ones. A setting
     /// that only changes the view has none.
     fn automation(&self, ui: &Ui, index: usize, response: &egui::Response) {

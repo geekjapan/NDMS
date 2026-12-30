@@ -621,13 +621,7 @@ impl Mosaic {
         let glide = self.settings.glide < 1.0;
         match self.settings.voice_mode {
             1 => {
-                self.held.push(
-                    Key {
-                        pitch,
-                        ..Key::default()
-                    },
-                    true,
-                );
+                self.held.push(Key { pitch }, true);
                 if glide {
                     let mut legato = false;
                     for voice in &mut self.voices {
@@ -668,10 +662,7 @@ impl Mosaic {
     fn note_off(&mut self, pitch: u8) {
         if self.settings.voice_mode == 1 {
             let was_top = self.held.last().is_some_and(|key| key.pitch == pitch);
-            self.held.remove(Key {
-                pitch,
-                ..Key::default()
-            });
+            self.held.remove(Key { pitch });
             if was_top
                 && self.settings.glide < 1.0
                 && let Some(back) = self.held.last()
@@ -963,6 +954,10 @@ impl Mosaic {
 }
 
 impl VoiceEngine for Mosaic {
+    fn has_damper(&self) -> bool {
+        true
+    }
+
     fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
         crate::dsp::can_restart_release(index, bounds, 32, [self.params[32], self.params[33]])
     }

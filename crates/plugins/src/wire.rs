@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     BinaryFormat, EditorInfo, EditorKeyEvent, MidiEvent, ParameterEvent, PluginDescriptor,
-    PluginError, PluginId, PluginInfo, PluginState, ProcessingStatus,
+    PluginError, PluginId, PluginInfo, PluginState, ProcessingStatus, RegisteredUnit, UnitKey,
 };
 
 const MAGIC: [u8; 4] = *b"NDP3";
@@ -20,6 +20,8 @@ const STATE_MESSAGES: [&[u8]; 2] = [br#"{"op":"restore_state","#, br#"{"result":
 pub const MAX_EDITOR_PREVIEW_BYTES: usize = 48 * 1024;
 pub const MAX_EVENTS: usize = 64;
 pub const MAX_MIDI_EVENTS: usize = 128;
+/// The most Audio Units in one reply, so that long names and paths still fit in a message.
+pub const MAX_LISTED_UNITS: usize = 256;
 pub const WORKER_ARGUMENT: &str = "--worker-v3";
 
 #[derive(Serialize, Deserialize)]
@@ -104,6 +106,18 @@ pub enum Request {
     },
     CloseEditor,
     Close,
+    /// Reads the macOS list of Audio Units without loading any of them.
+    ListRegistered {
+        skip: usize,
+    },
+    ProbeRegistered {
+        unit: UnitKey,
+    },
+    OpenRegistered {
+        unit: UnitKey,
+        #[serde(with = "sample_rate")]
+        sample_rate: f64,
+    },
 }
 
 /// Capabilities are negotiated once at open. Legacy v3 clients ignore extra info fields.
@@ -178,6 +192,7 @@ pub enum Response<I> {
     Done,
     Error(String),
     Rejected(String),
+    Registered(Vec<RegisteredUnit>),
 }
 
 pub(crate) mod sample_rate {
