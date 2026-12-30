@@ -245,7 +245,7 @@ pub fn rendered_factory_kit() -> Option<&'static str> {
         .map(|kit| kit.id)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactoryKitRow {
     id: String,

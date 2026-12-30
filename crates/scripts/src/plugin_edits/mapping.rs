@@ -90,14 +90,14 @@ impl MacroChild {
 }
 
 /// Plug-ins in rack chains whose parameters the owner shares, at their places in one revision.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Publication {
     pub(super) stamp: Stamp,
     children: Vec<SharedChild>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SharedChild {
     track: u32,

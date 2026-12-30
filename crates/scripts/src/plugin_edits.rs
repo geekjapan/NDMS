@@ -54,7 +54,7 @@ struct SharedCatalog {
     rack_plugins: Option<mapping::Publication>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Catalog {
     entries: Vec<Entry>,
     pub(crate) automation: Option<automation::Publication>,

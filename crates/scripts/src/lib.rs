@@ -32,6 +32,9 @@ pub use patch::{
     validate_tool_patch,
 };
 mod process;
+#[cfg(feature = "worker")]
+#[doc(hidden)]
+pub use process::LISTENER_WORKER;
 #[cfg(all(windows, feature = "worker"))]
 #[doc(hidden)]
 pub use process::windows::serve_windows_worker;
@@ -56,7 +59,7 @@ pub use bundle::{
 };
 pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 pub use exchange::{ImportedTool, read_nota_tool};
-pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
+pub use listeners::{ListenerOverlay, ListenerSession, ListenerSpec, ScriptInspection, StopMode};
 pub use source_reads::{
     SharedCustomDeviceSource, SharedCustomDeviceState, SharedUserToolDeclaration,
     SharedUserToolDraft, SharedUserToolSource,
@@ -80,7 +83,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use ndms_session::{
     Command, CommandSnapshot, EditPreview, ProjectSession, SessionError, Stamp, TrackId,
@@ -564,7 +567,7 @@ impl ScriptHost {
         inspection: &ScriptInspection,
     ) -> Result<ListenerSession, ScriptError> {
         review.verify_session(session)?;
-        if inspection.stamp != session.stamp()
+        if inspection.stamp.generation != session.stamp().generation
             || inspection.fingerprint != review.fingerprint()
             || inspection.listeners.is_empty()
         {
@@ -584,10 +587,11 @@ impl ScriptHost {
             declaration: inspection.tool.clone(),
             generation: session.stamp().generation,
             cancel: Cancellation::default(),
-            preview: None,
+            overlay: ListenerOverlay::default(),
             listeners: inspection.listeners.clone(),
             approval: inspection.approval.clone(),
             in_flight: Arc::default(),
+            worker: Arc::default(),
         })
     }
 
@@ -629,7 +633,7 @@ impl ScriptHost {
         request.user_tools = Self::lower_tools(None, tools)?;
         // Leave room for a caller, its arguments and track IDs without reserving session IDs.
         request.source.clear();
-        request.new_track_ids = Some(vec![u32::MAX; MAX_EDITS]);
+        request.new_track_ids = Some(vec![u32::MAX; MAX_TRACKS]);
         // A control byte in a valid JS comment can become six JSON bytes (\\u00xx).
         if serde_json::to_vec(&request)?.len() + 6 * MAX_SOURCE + MAX_ARGUMENTS > wire::MAX_REQUEST
         {
@@ -872,7 +876,7 @@ impl ScriptHost {
         let mut reserved = Vec::new();
         let new_track_ids = matches!(mode, RunMode::Run | RunMode::Published { .. }).then(|| {
             let mut public_ids = Vec::new();
-            for _ in 0..MAX_EDITS.min(MAX_TRACKS - count) {
+            for _ in count..MAX_TRACKS {
                 let reservation = session.reserve_track();
                 let Some(public_id) = script_track_id(reservation.id()) else {
                     break;
@@ -952,6 +956,7 @@ impl ScriptHost {
             reserved,
             review,
             event_permit: None,
+            listener_worker: None,
             version_publication: None,
             midi_controller_lease: None,
             theme_action_lease: None,
@@ -1055,7 +1060,13 @@ impl ScriptHost {
                 "plug-in parameters are not shared for this revision",
             ));
         }
-        let outcome = process::evaluate(&self.executable, &run.request, check)?;
+        let outcome = match &run.listener_worker {
+            Some(worker) => worker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .evaluate(&self.executable, &run.request, check)?,
+            None => process::evaluate(&self.executable, &run.request, check)?,
+        };
         let output = outcome.map_err(|failure| {
             failure.into_error(javascript_line_breaks(&run.request.source).count() + 1)
         })?;
@@ -2503,7 +2514,9 @@ fn validate_edit_access(
             validate_clip_edits = true;
         }
         let operation = edit.destructive_operation();
-        let requires_change = edit.requires_change_tool();
+        // Events were limited to restorable values above.
+        let requires_change =
+            edit.requires_change_tool() && !matches!(request.mode, RunMode::Event { .. });
         let grant = provenance.next_if(|grant| grant.index == index);
         if edit.mosaic_import().is_some() {
             let selected = if matches!(edit, wire::Edit::CreateMultisample { dry_run: false, .. }) {
@@ -2554,7 +2567,7 @@ fn validate_edit_access(
         } else if requires_change && !direct_change {
             return Err(denied());
         }
-        validate_clip_edits |= requires_change || operation.is_some();
+        validate_clip_edits |= edit.requires_change_tool() || operation.is_some();
     }
     if provenance.next().is_some() {
         return Err(denied());
@@ -2614,6 +2627,7 @@ pub struct ScriptRun {
     reserved: Vec<(u32, TrackReservation)>,
     review: Option<BundleScript>,
     event_permit: Option<EventPermit>,
+    listener_worker: Option<Arc<Mutex<process::ListenerWorker>>>,
     midi_controller_lease: Option<Weak<()>>,
     theme_action_lease: Option<Weak<()>>,
     host_lease: Option<Weak<()>>,
@@ -2833,6 +2847,16 @@ pub struct StagedRun {
 }
 
 impl StagedRun {
+    /// The edits that a commit applies as one undo step.
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    /// Whether an event handler left edits that stay in the project.
+    pub fn keeps_edits(&self) -> bool {
+        self.stop_mode == Some(StopMode::Keep) && !self.commands.is_empty()
+    }
+
     pub fn declaration(&self) -> Option<&ToolDeclaration> {
         self.declaration.as_ref()
     }

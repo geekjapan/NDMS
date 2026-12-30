@@ -17,7 +17,7 @@ pub(crate) const RETURN_TRACK_TYPE: u64 = 2;
 pub(crate) const MAX_DEVICES: usize = 1024;
 pub(crate) const MAX_DEVICE_PARAMETERS: usize = 8192;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectView {
     pub tracks: Vec<Track>,
@@ -95,7 +95,7 @@ pub(crate) struct ProjectView {
     pub(crate) initial_tempo_curve: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Track {
     pub id: u32,
@@ -365,7 +365,7 @@ impl Track {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(transparent)]
 pub(crate) struct DeviceChain(pub(crate) Option<Vec<Device>>);
 
@@ -430,7 +430,7 @@ impl DeviceChain {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Device {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -496,7 +496,7 @@ impl Device {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Transport {
     pub bpm: f64,
@@ -962,6 +962,108 @@ impl ProjectView {
             .and_then(|bus| track.sends.get(bus))
             .copied()
             .unwrap_or(0.)
+    }
+
+    /// Refuse a mixer or transport edit that the project would refuse, so that the script can
+    /// handle the error (Nota.Scripting/Bridge/CatalogBridge.cs 176-186).
+    pub(crate) fn check(&self, edit: &Edit) -> Result<(), &'static str> {
+        let within = |value: f64, low: f64, high: f64, reason| {
+            (low..=high).contains(&value).then_some(()).ok_or(reason)
+        };
+        let find = |id: u32| {
+            self.tracks
+                .iter()
+                .find(|track| track.id == id)
+                .ok_or("unknown trackId")
+        };
+        match *edit {
+            Edit::RenameTrack { track_id, .. }
+            | Edit::SetPianoFold { track_id, .. }
+            | Edit::SetTrackMute { track_id, .. }
+            | Edit::SetTrackSolo { track_id, .. } => find(track_id).map(drop),
+            Edit::SetTrackColor {
+                track_id,
+                color_index,
+            } => {
+                find(track_id)?;
+                if color_index < -1 {
+                    return Err("track color must be -1 or a palette index");
+                }
+                Ok(())
+            }
+            Edit::SetTrackVolume { track_id, volume } => {
+                find(track_id)?;
+                within(volume, 0., 1., "volume must be between 0 and 1")
+            }
+            Edit::SetTrackPan { track_id, pan } => {
+                find(track_id)?;
+                within(pan, -1., 1., "pan must be between -1 and 1")
+            }
+            Edit::SetSend {
+                track_id,
+                return_bus,
+                ..
+            } => {
+                find(track_id)?;
+                let returns = self.tracks.iter().filter(|track| track.kind == "return");
+                if usize::from(return_bus) >= returns.count().min(RETURN_BUSES) {
+                    return Err("unknown return bus");
+                }
+                Ok(())
+            }
+            Edit::SetGroupLink { track_id, .. } if find(track_id)?.kind != "group" => {
+                Err("only group tracks have an edit link")
+            }
+            Edit::SetTrackGroup { track_id, group_id } => {
+                let track = find(track_id)?;
+                if group_id == -1 {
+                    return Ok(());
+                }
+                let parent = u32::try_from(group_id).map_err(|_| "invalid groupId")?;
+                if find(parent)?.kind != "group" {
+                    return Err("parent must be a group");
+                }
+                if track.kind == "return" {
+                    return Err("return track cannot belong to a group");
+                }
+                let mut above = Some(parent);
+                for _ in 0..=self.tracks.len() {
+                    let Some(id) = above else { return Ok(()) };
+                    if id == track_id {
+                        break;
+                    }
+                    above = u32::try_from(find(id)?.group_id).ok();
+                }
+                Err("a group cannot contain itself")
+            }
+            Edit::SetTempo { bpm } => {
+                within(bpm, 20., 300., "tempo must be between 20 and 300 BPM")
+            }
+            Edit::SetTimeSignature {
+                numerator,
+                denominator,
+            } if !(1..=32).contains(&numerator) || !(1..=32).contains(&denominator) => {
+                Err("meter numerator and denominator must be between 1 and 32")
+            }
+            Edit::SetMasterVolume { volume } => {
+                within(volume, 0., 1., "volume must be between 0 and 1")
+            }
+            Edit::SetMasterPan { pan } => {
+                within(pan, -1., 1., "master pan must be between -1 and 1")
+            }
+            Edit::SetLoop {
+                enabled,
+                start_beat,
+                end_beat,
+            } => {
+                let (start, end) = loop_range(start_beat, end_beat);
+                if enabled && start == end {
+                    return Err("loop end must follow its start when enabled");
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn stage(&mut self, edit: &Edit) {

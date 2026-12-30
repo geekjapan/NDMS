@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -326,8 +329,9 @@ fn invalid_unauthorized_cancelled_and_stale_runs_leave_the_project_intact() {
         json!({"trackId":session.track_id(4).unwrap(),"kind":2}),
     ] {
         let input = json!({"valid":track,"args":invalid_args});
-        match stage(&host, &session, invalid, input.clone(), &cancel) {
-            Err(ScriptError::Rejected(_)) => (),
+        let stage = |source: &str| stage(&host, &session, source, input.clone(), &cancel);
+        match stage(&refused::unhandled(invalid)) {
+            Err(ScriptError::Rejected(_)) => drop(refused(invalid, stage)),
             Ok(staged) => assert!(
                 matches!(
                     host.commit(&mut session, staged, &cancel),

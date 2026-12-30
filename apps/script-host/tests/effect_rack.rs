@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -286,17 +289,17 @@ fn malformed_effect_rack_edits_reject_the_whole_run_even_if_caught() {
             json!({"trackId":track,"deviceIndex":0,"chain":0}),
         ),
     ] {
-        let run = host
-            .prepare(
-                &session,
-                source,
-                json!({"trackId":track,"operation":operation,"args":args}),
-            )
-            .unwrap();
-        assert!(
-            matches!(host.execute(run, &cancel), Err(ScriptError::Rejected(_))),
-            "{operation}: {args}"
-        );
+        refused(source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host
+                .prepare(
+                    &session,
+                    source,
+                    json!({"trackId":track,"operation":operation,"args":args}),
+                )
+                .unwrap();
+            host.execute(run, &cancel)
+        });
     }
     let patch = json!({
         "format":"nota.patch","formatVersion":1,"kind":"tool",

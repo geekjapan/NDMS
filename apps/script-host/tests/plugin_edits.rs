@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{
     path::Path,
     sync::{
@@ -299,7 +302,7 @@ fn plugin_edits_require_a_current_direct_grant_and_cannot_accept_a_plugin_id_or_
     for attempt in [
         r#"nota.add_plugin_effect({trackId,catalogIndex:70,pluginId:"vst2:FFFFFFFF",path:"fixture.vst3"})"#,
         r#"nota.set_track_instrument_plugin({trackId,catalogIndex:69})"#,
-        r#"nota.set_device_bypass({trackId,deviceIndex:nota.add_plugin_effect({trackId,catalogIndex:70}),bypassed:false})"#,
+        r#"const deviceIndex=nota.add_plugin_effect({trackId,catalogIndex:70}); nota.set_device_bypass({trackId,deviceIndex,bypassed:false})"#,
     ] {
         let source = format!(
             r#"tool({{can:"change",run({{trackId}}) {{
@@ -307,17 +310,16 @@ fn plugin_edits_require_a_current_direct_grant_and_cannot_accept_a_plugin_id_or_
                 try {{{attempt}}} catch {{}}
             }}}})"#
         );
-        assert!(
+        refused(&source, |source| {
             stage(
                 &host,
                 &session,
-                &source,
+                source,
                 Some(snapshot(true)),
                 live(),
-                &cancel
+                &cancel,
             )
-            .is_err()
-        );
+        });
         assert_eq!(session.document().manifest(), &before);
     }
 
@@ -547,17 +549,16 @@ fn hosted_automation_refuses_missing_revoked_stale_and_tampered_access() {
         let script = format!(
             "tool({{can:'change',run({{trackId}}){{ nota.set_tempo({{bpm:144}}); try {{nota.add_plugin_param_automation({bad});}} catch {{}} }}}})"
         );
-        assert!(
+        refused(&script, |source| {
             stage(
                 &host,
                 &session,
-                &script,
+                source,
                 Some(shared.to_string()),
                 live(),
-                &cancel
+                &cancel,
             )
-            .is_err()
-        );
+        });
     }
     let read_only = r#"tool({can:"read",run({trackId}){
         nota.add_plugin_param_automation({trackId,deviceIndex:1,paramId:"vst2-p41"});
@@ -709,7 +710,9 @@ fn f2215_a_shared_plug_in_instrument_takes_a_lane_under_the_script_grant() {
             json!(track)
         );
         let snapshot = snapshot.map(|shared| shared.to_string());
-        assert!(stage(&host, &session, &source, snapshot, live(), &cancel).is_err());
+        refused(&source, |source| {
+            stage(&host, &session, source, snapshot.clone(), live(), &cancel)
+        });
     }
     assert_eq!(session.document().manifest(), &before);
 }
@@ -870,22 +873,23 @@ fn f1659_a_script_reaches_only_the_plug_in_parameters_that_the_owner_shares() {
         // The copy of a plug-in is a new one that nobody has approved.
         (
             format!(
-                "nota.duplicate_effect_rack_chain({{trackId,deviceIndex:0,chain:0}});{}",
+                "nota.duplicate_effect_rack_chain({{trackId,deviceIndex:0,chain:0}}); {}",
                 map.replace("chain:0", "chain:1")
             ),
             &shared,
         ),
     ] {
         let source = tool(&call);
-        let staged = stage(
-            &host,
-            &session,
-            &source,
-            Some(snapshot.to_string()),
-            live(),
-            &cancel,
-        );
-        assert!(matches!(staged, Err(ScriptError::Rejected(_))), "{call}");
+        refused(&source, |source| {
+            stage(
+                &host,
+                &session,
+                source,
+                Some(snapshot.to_string()),
+                live(),
+                &cancel,
+            )
+        });
     }
     // The original keeps its place when a chain is copied behind it.
     let source = tool(&format!(
@@ -895,11 +899,11 @@ fn f1659_a_script_reaches_only_the_plug_in_parameters_that_the_owner_shares() {
     stage(&host, &session, &source, share.clone(), live(), &cancel).unwrap();
 
     let source = tool(map);
-    host.approve(Fingerprint::of(&source).unwrap());
-    let plain = host
-        .prepare(&session, &source, json!({"trackId":session.track_id(0)}))
-        .unwrap();
-    assert!(host.execute(plain, &cancel).is_err());
+    refused(&source, |source| {
+        host.approve(Fingerprint::of(source).unwrap());
+        let plain = host.prepare(&session, source, json!({"trackId":session.track_id(0)}))?;
+        host.execute(plain, &cancel)
+    });
 
     let current = live();
     let staged = stage(
@@ -1263,13 +1267,14 @@ fn f2209_script_moves_of_plug_ins_need_the_owners_edit_grant() {
     // Master has no review for Custom sources, so the MCP tool refuses it there too.
     session.undo(session.stamp()).unwrap();
     let source = tool("trackId,chain:'audio',index:2,targetTrackId:0");
-    let staged = stage(
-        &host,
-        &session,
-        &source,
-        Some(snapshot(true)),
-        live(),
-        &cancel,
-    );
-    assert!(matches!(staged, Err(ScriptError::Rejected(_))));
+    refused(&source, |source| {
+        stage(
+            &host,
+            &session,
+            source,
+            Some(snapshot(true)),
+            live(),
+            &cancel,
+        )
+    });
 }

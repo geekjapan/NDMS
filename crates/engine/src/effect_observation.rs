@@ -19,6 +19,15 @@ pub enum EffectTarget {
         rack: RackAddress,
         control: RackControl,
     },
+    /// A parameter of a track's own instrument.
+    Instrument {
+        track: usize,
+    },
+    /// A parameter of a MIDI device in the track's own chain.
+    Midi {
+        track: usize,
+        slot: usize,
+    },
     /// An insert on one voice of a track's Rhythm instrument.
     RhythmVoice {
         track: usize,

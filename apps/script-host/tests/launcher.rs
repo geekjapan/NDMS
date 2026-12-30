@@ -11,7 +11,9 @@
 ))]
 
 mod common;
+mod refused;
 
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -229,6 +231,10 @@ fn copy_and_clear_keep_the_worker_and_authoritative_host_guards() {
         );
         let result = stage(&host, &session, &source, &cancel)
             .and_then(|run| host.commit_with_destroy_confirmation(&mut session, run, &cancel));
+        if edit.contains("dstTrackId:audio") {
+            refused(&source, |source| stage(&host, &session, source, &cancel));
+            continue;
+        }
         assert!(matches!(result, Err(ScriptError::Rejected(_))));
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);

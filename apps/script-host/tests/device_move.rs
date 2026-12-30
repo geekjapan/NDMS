@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -207,10 +210,14 @@ fn unsupported_addresses_reject_even_if_caught() {
         "{trackId:targetTrackId,chain:'instrument',index:0,targetTrackId:trackId}",
         "{trackId:targetTrackId,chain:'midi',index:0,targetTrackId:trackId}",
     ] {
-        assert!(
-            matches!(move_with(args), Err(ScriptError::Rejected(_))),
-            "{args}"
+        let source = format!(
+            r#"tool({{can:'change',run() {{
+                const [trackId,targetTrackId,empty] = nota.get_overview().tracks.map(t=>t.id);
+                const added=nota.add_device({{trackId:empty,kind:4}});
+                try {{ nota.move_device_to_track({args}); }} catch (e) {{}}
+            }}}});"#
         );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
     }
     assert_eq!(session.document().manifest(), &before);
     assert!(!session.can_undo());
@@ -407,13 +414,9 @@ fn invalid_optional_insertion_point_rejects_even_if_caught() {
             try {{ nota.move_device_to_track({{trackId,chain:'audio',index:0,targetTrackId,atIndex:{value}}}); }} catch {{}}
         }}}});"#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &Cancellation::default()),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{value}"
-        );
+        refused(&source, |source| {
+            stage(&host, &session, source, &Cancellation::default())
+        });
     }
     assert_eq!(session.document().manifest(), &before);
     assert!(!session.can_undo());
@@ -806,10 +809,7 @@ fn instrument_transfers_stay_atomic_on_capability_and_snapshot_rejections() {
             }}}});
         "#
         );
-        assert!(matches!(
-            stage(&host, &session, &source, &cancel),
-            Err(ScriptError::Rejected(_))
-        ));
+        refused(&source, |source| stage(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
         assert!(!session.can_undo());

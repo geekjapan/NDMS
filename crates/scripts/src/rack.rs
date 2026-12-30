@@ -208,7 +208,7 @@ const MAX_CHAINS: usize = 128;
 const MAX_MIDI_CHAINS: usize = 16;
 const MAX_MIDI_EFFECTS: usize = 1024;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct RackChains {
     pub(crate) midi: Vec<Vec<ChainMidiEffect>>,
     pub(crate) macros: Option<InstrumentMacros>,

@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::{project_view::ProjectView, wire::Edit};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Publication {
     pub(super) stamp: Stamp,
@@ -17,7 +17,7 @@ pub(crate) struct Publication {
     instruments: Vec<Instrument>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Instrument {
     device: DeviceId,
@@ -28,7 +28,7 @@ struct Instrument {
     parameters: Vec<(u32, String)>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Effect {
     effect: HostedEffect,
