@@ -29,7 +29,7 @@ pub use scripting::{MAX_CUSTOM_SAMPLE_BYTES, ScriptSidecarRebase};
 mod soundfont;
 pub use soundfont::ImportedSoundFont;
 mod staged_state;
-pub use staged_state::MAX_STATE_BYTES;
+pub use staged_state::{MAX_RACK_STATE_BYTES, MAX_STATE_BYTES, MAX_STRATA_STATE_BYTES};
 
 pub use note_starts::{NoteStartValue, NoteStarts};
 mod tempo;
@@ -381,7 +381,16 @@ impl ProjectDocument {
 
     /// Copies plugin state into private storage and returns its bundle-relative content name.
     pub fn with_plugin_state(&self, bytes: &[u8]) -> Result<(Self, String), ProjectError> {
-        let (mut document, reference) = self.stage_plugin_state(bytes, false)?;
+        self.with_plugin_state_within(bytes, MAX_STATE_BYTES)
+    }
+
+    /// Copies a state whose device allows more than [`MAX_STATE_BYTES`], such as Strata loops.
+    pub fn with_plugin_state_within(
+        &self,
+        bytes: &[u8],
+        maximum: usize,
+    ) -> Result<(Self, String), ProjectError> {
+        let (mut document, reference) = self.stage_plugin_state(bytes, false, maximum)?;
         document.validate()?;
         Ok((document, reference))
     }
@@ -392,7 +401,16 @@ impl ProjectDocument {
         &self,
         bytes: &[u8],
     ) -> Result<(Self, String, bool), ProjectError> {
-        let (mut document, reference) = self.stage_plugin_state(bytes, true)?;
+        self.with_retained_plugin_state_within(bytes, MAX_STATE_BYTES)
+    }
+
+    /// Like [`Self::with_retained_plugin_state`], for a device with its own size limit.
+    pub fn with_retained_plugin_state_within(
+        &self,
+        bytes: &[u8],
+        maximum: usize,
+    ) -> Result<(Self, String, bool), ProjectError> {
+        let (mut document, reference) = self.stage_plugin_state(bytes, true, maximum)?;
         document.validate()?;
         let introduced = !self.staged_states.contains_key(&reference);
         Ok((document, reference, introduced))
@@ -437,7 +455,7 @@ impl ProjectDocument {
         bytes: &[u8],
         update: impl FnOnce(&mut Value, &str),
     ) -> Result<Self, ProjectError> {
-        let (mut document, reference) = self.stage_plugin_state(bytes, true)?;
+        let (mut document, reference) = self.stage_plugin_state(bytes, true, MAX_STATE_BYTES)?;
         let mut manifest = document.manifest().clone();
         update(&mut manifest, &reference);
         if let Some(previous) = previous
@@ -453,8 +471,9 @@ impl ProjectDocument {
         &self,
         bytes: &[u8],
         retain_bytes: bool,
+        maximum: usize,
     ) -> Result<(Self, String), ProjectError> {
-        let reference = StagedState::reference(bytes)?;
+        let reference = StagedState::reference(bytes, maximum)?;
         if let Some(path) = self.state_on_disk(&reference)? {
             verify_contents(&path, bytes, bytes.len() as u64, &reference)?;
         }

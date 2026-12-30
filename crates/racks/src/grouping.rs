@@ -539,7 +539,7 @@ pub fn group_with_budget(
     let mut rack = RackState::empty(kind);
     rack.chains.push(chain);
     let (document, reference) = document
-        .with_plugin_state(&rack.encode().map_err(|_| INVALID)?)
+        .with_plugin_state_within(&rack.encode().map_err(|_| INVALID)?, crate::MAX_RACK_BYTES)
         .map_err(|_| INVALID)?;
     let route_for = |row: &Value, slot: i32| {
         let source = read_i32(row, "sidechainSource", -1);
@@ -630,6 +630,13 @@ fn flat_row(
         Payload::Bytes(bytes) => std::borrow::Cow::Borrowed(bytes.as_slice()),
         Payload::Rack(rack) => std::borrow::Cow::Owned(rack.encode().map_err(|_| INVALID)?),
     };
+    let limit = match &child.payload {
+        Payload::Rack(_) => crate::MAX_RACK_BYTES,
+        Payload::Bytes(_) if family == Family::Effect && child.kind == 15 => {
+            ndms_project::MAX_STRATA_STATE_BYTES
+        }
+        Payload::Bytes(_) => ndms_project::MAX_STATE_BYTES,
+    };
     for (field, bytes) in [
         ("state", bytes.as_ref()),
         ("preview", child.preview.as_slice()),
@@ -644,7 +651,9 @@ fn flat_row(
         {
             aurora_authoring::store_track_state(document, &mut row, bytes, None)?;
         } else {
-            let (staged, reference) = document.with_plugin_state(bytes).map_err(|_| INVALID)?;
+            let (staged, reference) = document
+                .with_plugin_state_within(bytes, limit)
+                .map_err(|_| INVALID)?;
             *document = staged;
             row[field] = json!(reference);
         }

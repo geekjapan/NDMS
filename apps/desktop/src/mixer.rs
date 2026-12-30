@@ -11,11 +11,12 @@ use eframe::egui::{
     self, Align, Align2, Id, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 use ndms_engine::MixerLevel;
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, ControllerTarget, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::state_button;
 use crate::browser::device_drop;
+use crate::midi_monitor::target_menu;
 use crate::song::{Song, Track, array};
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
@@ -818,7 +819,9 @@ fn strip(
                     )
                 });
                 crate::midi_monitor::marks::mute(ui, &mute, track.id, false);
-                if project_focus(ui, mute).clicked() {
+                let mute = project_focus(ui, mute);
+                target_menu(&mute, ControllerTarget::Mute(track.id));
+                if mute.clicked() {
                     input.commands.push(Command::SetMute {
                         track: track.id,
                         value: !track.mute,
@@ -836,7 +839,9 @@ fn strip(
                     )
                 });
                 crate::midi_monitor::marks::mute(ui, &solo, track.id, true);
-                if project_focus(ui, solo).clicked() {
+                let solo = project_focus(ui, solo);
+                target_menu(&solo, ControllerTarget::Solo(track.id));
+                if solo.clicked() {
                     input.commands.push(Command::SetSolo {
                         track: track.id,
                         value: !track.solo,

@@ -106,7 +106,7 @@ impl FactoryPreset {
     }
 }
 
-/// Include sample-backed rows for consumers that can prepare Mosaic programs.
+/// Include sample-backed rows, in Nota's order, for consumers that can prepare Mosaic programs.
 /// The parameter-only catalog and its callers continue to expose just Mosaic Init.
 pub fn browser_factory_catalog() -> impl Iterator<Item = &'static FactoryPreset> {
     static MOSAIC: OnceLock<Vec<FactoryPreset>> = OnceLock::new();
@@ -128,7 +128,10 @@ pub fn browser_factory_catalog() -> impl Iterator<Item = &'static FactoryPreset>
             })
             .collect()
     });
-    factory_catalog().iter().chain(multisamples)
+    let presets = factory_catalog();
+    let init = presets.iter().position(|preset| preset.id == "mosaic/Init");
+    let (before, after) = presets.split_at(init.map_or(presets.len(), |index| index + 1));
+    before.iter().chain(multisamples).chain(after)
 }
 
 pub fn factory_catalog() -> &'static [FactoryPreset] {
@@ -789,7 +792,7 @@ pub(super) fn apply(
     if kind == DeviceKind::Instrument {
         apply_instrument(edit, location.track()?, patch)?;
     } else {
-        set_values(edit, location, patch)?;
+        set_controls(edit, location, patch)?;
         // A preset without band text clears it.
         if effect::is_kept(kind, builtin) {
             effect::apply(edit, location, &patch.effect_state)?;
@@ -845,6 +848,9 @@ fn apply_instrument(
     if let Some(sampler) = &patch.sampler {
         sampler.apply(edit, pos)?;
     } else if let Some(tables) = &patch.aurora_tables {
+        if builtin != AURORA {
+            return Err(UNSUPPORTED);
+        }
         let original = read_native_state(edit, pos)?;
         let current = ndms_instruments::parameter_values(AURORA, original.as_deref())?;
         let mut edited: Vec<_> = current
@@ -905,12 +911,13 @@ fn apply_instrument(
             mosaic.apply(edit, id)?;
         }
     } else {
-        set_values(edit, pos.into(), patch)?;
+        // A Sampler preset without a program keeps the one on the track.
+        set_controls(edit, pos.into(), patch)?;
     }
     Ok(())
 }
 
-fn set_values(
+fn set_controls(
     edit: &mut Candidate<'_>,
     location: Location,
     patch: &PresetPatch,

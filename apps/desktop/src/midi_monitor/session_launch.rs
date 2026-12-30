@@ -21,6 +21,18 @@ pub(crate) struct Edge {
     kind: EdgeKind,
 }
 
+impl Edge {
+    /// A pinned button only presses, at full velocity (ControllerService.cs 951-956).
+    pub(super) fn pinned(stamp: Stamp, target: LaunchTarget) -> Self {
+        Self {
+            stamp,
+            target,
+            source: MappedSource::Midi,
+            kind: EdgeKind::Press(u16::MAX),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EdgeKind {
     Press(u16),

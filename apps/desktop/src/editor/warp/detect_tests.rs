@@ -303,6 +303,61 @@ fn f0945_first_warp_follows_the_detected_tempo_and_a_later_one_restores_the_mark
     assert_eq!(flat.clip()["warpBeats"], 4.0, "two seconds at 120 BPM");
 }
 
+// ClipWarpOps.cpp:183-193: a trim without Warp leaves the markers. They come back with the region
+// that they were set for, and Warp follows the tempo of any other region.
+#[test]
+fn f0945_markers_wait_for_their_region_while_warp_is_off() {
+    let mut panel = Panel::new(json!({}));
+    panel.click("To transients");
+    let edits = panel.settle();
+    panel.apply(&edits);
+    let markers = panel.clip()["warpMarkers"].clone();
+    assert!(markers.as_array().unwrap().len() > 2);
+    let id = panel.session.track_id(0).unwrap();
+    let clip = panel.session.clip_id(id, ClipKind::Audio, 0).unwrap();
+    let trim = |length_frames| Command::SetAudioClipTrim {
+        clip,
+        source_offset_frames: 0.,
+        length_frames,
+    };
+    let warp = |panel: &mut Panel| {
+        let (target, _) = panel.control("Warp");
+        let request = ActionRequest {
+            action: Action::Click,
+            target,
+            data: None,
+        };
+        panel
+            .frame(0, vec![Event::AccessKitActionRequest(request)])
+            .1
+    };
+    let off = warp(&mut panel);
+    panel.apply(&off);
+    assert_eq!(panel.clip()["warpEnabled"].as_i64().unwrap_or(0), 0);
+    panel.apply(&[trim(BEAT as u64 * 4)]);
+    assert_eq!(panel.clip()["warpMarkers"], markers);
+
+    // Half of the material: the click detects its tempo before it edits.
+    assert_eq!(warp(&mut panel), []);
+    let on = panel.settle();
+    let waiting = panel.session.stamp();
+    panel.apply(&on);
+    assert_eq!(panel.clip()["warpEnabled"], 1);
+    assert_eq!(panel.clip()["warpBeats"], 4.);
+    assert_ne!(panel.clip()["warpMarkers"], markers);
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert!(panel.session.stamp() != waiting);
+    assert_eq!(panel.clip()["warpMarkers"], markers);
+
+    // All of it again: the markers play at once.
+    panel.apply(&[trim(BEAT as u64 * 8)]);
+    let on = warp(&mut panel);
+    assert!(!on.is_empty());
+    panel.apply(&on);
+    assert_eq!(panel.clip()["warpEnabled"], 1);
+    assert_eq!(panel.clip()["warpMarkers"], markers);
+}
+
 #[test]
 fn f0945_an_edit_to_the_clip_or_another_selection_discards_a_running_detection() {
     let mut panel = Panel::new(json!({}));

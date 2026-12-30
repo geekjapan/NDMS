@@ -94,7 +94,10 @@ pub use track_authoring::TrackSnapshot;
 pub mod twin;
 
 pub use audio_clock::whole_frames;
-pub use audio_region::{AudioRegion, AudioSource, end_moved_timing};
+pub use audio_region::{
+    AudioRegion, AudioSource, end_moved_timing, forget_marked_region, keep_marked_region,
+    warp_markers_fit,
+};
 pub use clip_edit::audio_warp_editable;
 pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;
@@ -598,7 +601,7 @@ impl EditPreview {
             .ids
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
-        prepared_sample::info(self.document(), index, kind)
+        prepared_sample::info(self.document(), index, kind, None)
     }
 
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
@@ -749,6 +752,14 @@ impl ProjectSession {
         None
     }
 
+    /// The track that plays an active MIDI clip of the arrangement.
+    pub fn active_midi_clip_track(&self, id: ClipId) -> Option<usize> {
+        let pos = self.current.ids.clip_position(id)?;
+        let clips = &self.document().manifest()["tracks"][pos.track][pos.kind.field()];
+        (pos.kind == ClipKind::Midi && clips[pos.index]["active"].as_bool() != Some(false))
+            .then_some(pos.track)
+    }
+
     pub fn session_clip_id(&self, track: TrackId, scene: usize) -> Option<ClipId> {
         self.current
             .ids
@@ -870,7 +881,21 @@ impl ProjectSession {
         let index = self
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
-        prepared_sample::info(self.document(), index, kind)
+        prepared_sample::info(self.document(), index, kind, None)
+    }
+
+    /// Like `sample_instrument_info`, for `audio` that the caller read from the song's own sample.
+    /// The sample needs no receipt, so songs from Nota work too.
+    pub fn read_sample_info(
+        &self,
+        track: TrackId,
+        kind: SampleInstrumentKind,
+        audio: &PreparedAudio,
+    ) -> Result<Option<PreparedSampleInfo>, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        prepared_sample::info(self.document(), index, kind, Some(audio))
     }
 
     /// Capture the current revision for an off-thread sample assignment.

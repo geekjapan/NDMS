@@ -574,7 +574,7 @@ fn install_rack(
                 .collect(),
         });
     }
-    let reference = candidate.stage_tracked_state(&root.encode()?)?;
+    let reference = candidate.stage_rack_state(&root)?;
     crate::edit::object(device::get_mut(candidate, position)?, "rack")?
         .insert("state".into(), serde_json::json!(reference));
     Ok(())

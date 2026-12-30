@@ -983,7 +983,9 @@ impl Renderer {
                 };
                 match &source.instrument {
                     TrackInstrument::Leaf(instrument) => instrument.audition_active(),
-                    TrackInstrument::Rack(rack, _) => rack.audition_active(),
+                    TrackInstrument::Rack(rack, _) => {
+                        rack.audition_active() || rack.sounds_without_input()
+                    }
                     _ => false,
                 }
             })
@@ -1052,7 +1054,8 @@ impl Renderer {
             Some(transport_frame),
             (monitor, false),
         );
-        if !audible {
+        // A command taken in this span can start a loop.
+        if !audible && !self.has_audible_preview() {
             main.fill([0.0; 2]);
             if let Some(cue) = cue {
                 cue.fill([0.0; 2]);

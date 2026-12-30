@@ -632,7 +632,7 @@ pub(crate) fn insert_instrument(
     }
     if pristine {
         remap(edit, track, DeviceKind::Instrument, &[None])?;
-    } else if !edit.document.midi_map_rows().is_empty() {
+    } else if edit.has_controller_rows() {
         edit.sync_track_sidecars()?;
         crate::rack_transactions::midi_learn::remap_devices(
             edit.document.to_mut(),
@@ -677,7 +677,7 @@ fn replace_builtin_instrument(
     } else {
         validate_builtin_instrument_replacement(edit, track)?;
     }
-    if !edit.document.midi_map_rows().is_empty() {
+    if edit.has_controller_rows() {
         edit.sync_track_sidecars()?;
         crate::rack_transactions::midi_learn::remap_devices(
             edit.document.to_mut(),
@@ -783,7 +783,7 @@ pub(crate) fn insert(
         .collect();
     if index != count {
         remap(edit, track, kind, &mapping)?;
-    } else if !edit.document.midi_map_rows().is_empty() {
+    } else if edit.has_controller_rows() {
         edit.sync_track_sidecars()?;
         crate::rack_transactions::midi_learn::remap_devices(
             edit.document.to_mut(),
@@ -1838,7 +1838,14 @@ pub(crate) fn read_native_state_from(
     document: &ndms_project::ProjectDocument,
     instrument: &Value,
 ) -> Result<Option<Vec<u8>>, SessionError> {
-    read_native_state_with_limit(document, instrument, 128 * 1024 * 1024)
+    let rack = matches!(instrument["kind"].as_i64(), Some(3 | 4))
+        || instrument["builtinKind"].as_i64() == Some(5);
+    let limit = if rack {
+        ndms_project::MAX_RACK_STATE_BYTES
+    } else {
+        ndms_project::MAX_STATE_BYTES
+    };
+    read_native_state_with_limit(document, instrument, limit as u64)
 }
 
 pub(crate) fn read_native_state_with_limit(

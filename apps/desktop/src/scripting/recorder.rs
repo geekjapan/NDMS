@@ -4,6 +4,7 @@ use crate::settings::loc;
 use ndms_mcp::RecorderAction;
 use ndms_scripts::RecorderCommand;
 use ndms_session::{SessionTakePlan, TrackId};
+use std::time::Instant;
 
 use super::*;
 use crate::{Desktop, record::ScriptRecorderRequest};
@@ -184,12 +185,88 @@ impl ScriptPanel {
     }
 }
 
+/// A tool that only reads, started by its key or the command list during a take.
+pub(super) struct TakeRun {
+    title: String,
+    started: Instant,
+}
+
 impl Desktop {
+    /// The name of the tool if it only reads. Such a tool leaves a take alone, so it runs at once
+    /// (MainWindow.Input.cs 399-415). A tool that edits waits like every other edit.
+    pub(crate) fn reading_tool(&self, action: &ScriptAction) -> Option<String> {
+        let session = &self.workspace.as_ref()?.session;
+        let (title, access) = match &action.intent {
+            Intent::RunPalette { tool, .. } => (tool.title.clone(), tool.declaration.can),
+            Intent::RunKeptPalette {
+                tool, midi: None, ..
+            } => {
+                let tool = self.scripts.retained_tool(tool, session).ok()?;
+                (display_source(tool.bundle.name()), tool.declaration.can)
+            }
+            _ => return None,
+        };
+        (access == ToolAccess::Read).then_some(title)
+    }
+
+    pub(crate) fn follow_tool_during_take(&mut self, title: String) {
+        if let Some(Err(error)) = &self.scripts.feedback {
+            self.status(error.clone());
+        } else if let Some(run) = &mut self.scripts.pending {
+            run.take = Some(TakeRun {
+                title,
+                started: Instant::now(),
+            });
+        }
+    }
+
+    fn poll_tool_during_take(&mut self, ctx: &Context) {
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let Some(TakeRun { title, started }) = self
+            .scripts
+            .pending
+            .as_mut()
+            .and_then(|run| run.take.take())
+        else {
+            return;
+        };
+        self.scripts.poll_run(
+            &mut workspace.session,
+            ctx,
+            ScriptTransport {
+                playing: self.playback.playing,
+                position_beats: self.playback.beat,
+                loop_record_replace: self.recording.loop_record_replace(),
+                session_selection: None,
+            },
+            &mut self.device_editor,
+        );
+        if let Some(run) = &mut self.scripts.pending {
+            run.take = Some(TakeRun { title, started });
+            return;
+        }
+        let language = self.settings.preview().ui_language();
+        let message = if let Some(Err(error)) = &self.scripts.feedback {
+            error.clone()
+        } else {
+            format!(
+                "{} · {title} · {} ms",
+                language.text("Tool finished"),
+                started.elapsed().as_millis()
+            )
+        };
+        self.status(message);
+        ctx.request_repaint();
+    }
+
     pub(crate) fn poll_script_recorder(&mut self, ctx: &Context) {
         let capturing = self.recording.capturing();
         let available = self.script_recorder_interaction_available() && self.workspace.is_some();
         if capturing {
             self.scripts.discard_other_runs_for_capture(ctx);
+            self.poll_tool_during_take(ctx);
         }
         let current = (available && capturing && self.scripts.has_active_recorder_run())
             .then(|| self.script_recorder_snapshot());
@@ -318,12 +395,21 @@ impl ScriptPanel {
                     completion.outcome.result
                 ));
             }
+            Some(Ok(completion))
+                if matches!(completion.effect, CompletionEffect::None)
+                    && !self.console.displayed =>
+            {
+                let outcome = &completion.outcome;
+                self.console
+                    .record(&outcome.log, &outcome.result.to_string(), false);
+            }
             Some(Err(error)) => {
                 let end = error.floor_char_boundary(error.len().min(OUTPUT_LIMIT));
                 ui.colored_label(theme::DANGER, display_source(&error[..end]));
             }
             _ => (),
         }
+        self.console.show(ui);
 
         intent.map(|intent| ScriptAction {
             stamp: session.stamp(),
@@ -423,7 +509,7 @@ impl ScriptPanel {
     fn discard_other_runs_for_capture(&mut self, ctx: &Context) {
         if let Some(run) = self
             .pending
-            .take_if(|run| !matches!(run.purpose, Purpose::Recorder))
+            .take_if(|run| run.take.is_none() && !matches!(run.purpose, Purpose::Recorder))
         {
             run.cancel.cancel();
             self.feedback = Some(Err("Script run discarded because recording started.".into()));

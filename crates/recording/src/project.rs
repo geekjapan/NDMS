@@ -91,16 +91,14 @@ impl Recording {
                 if route.track != plan.track_index || !selected.audio.is_empty() {
                     return Err(RecordingError::Data("Session MIDI target"));
                 }
-                // An overdub runs over the clip until it is stopped.
-                let end = match plan.overdub_length() {
-                    Some(_) => plan.stop_frame.unwrap_or(u64::MAX),
-                    None => timeline
-                        .map
-                        .beat_to_frame(plan.start_beat + length, plan.rate),
+                // EngineRecordingMidi.cpp:245-265 rounds the slot and keeps all that was played;
+                // an overdub with a record length stops at its stop frame (EngineSession.cpp:541).
+                let frame_count = match plan.overdub_length().and(plan.stop_frame) {
+                    Some(stop) => selected
+                        .frame_count
+                        .min(stop.saturating_sub(plan.start_frame)),
+                    None => selected.frame_count,
                 };
-                let frame_count = selected
-                    .frame_count
-                    .min(end.saturating_sub(plan.start_frame));
                 let span = Take {
                     start_frame: plan.start_frame,
                     frame_count,

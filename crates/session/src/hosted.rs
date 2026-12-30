@@ -15,7 +15,7 @@ mod vst3_recovery;
 pub use nota_plugin::NotaPlugin;
 
 /// The largest plug-in state that NDMS sends to a plug-in.
-pub(crate) const STATE_LIMIT: usize = 32 * 1024;
+pub(crate) const STATE_LIMIT: usize = PluginState::MAX_BYTES;
 
 pub(crate) fn id(node: &Value) -> Result<Option<PluginId>, SessionError> {
     match node.get("pluginId").filter(|value| !value.is_null()) {

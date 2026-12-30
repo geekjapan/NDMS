@@ -570,10 +570,16 @@ fn apply_preset(
             let host = rack_edit::host(position)?;
             let removed = vec![None; before.chains.len()];
             links::remap_chains(&mut edit.manifest, position.owner(), host, &removed)?;
-            // A MIDI map row cannot name the Master.
+            // A MIDI map row or controller override cannot name the Master.
             if let Location::Track(position) = position {
                 edit.sync_track_sidecars()?;
                 clear_chain_mappings(edit.document.to_mut(), position.track, host, rack_kind)?;
+                crate::controller_overrides::remap_chains(
+                    edit.document.to_mut(),
+                    position.track,
+                    host,
+                    &removed,
+                )?;
             }
             position
         }

@@ -118,7 +118,7 @@ impl Handle {
             if free || (at.x - from.x).abs() <= 3.0 {
                 beat
             } else {
-                frame.grid.snap(beat)
+                frame.snap(beat)
             }
         };
         let db = db && lane == Lane::Volume;
@@ -441,7 +441,7 @@ impl Controls {
             TimeAnchor::Last => last.beat,
             TimeAnchor::Set => self.anchor.clamp(0.0, bounds.length),
         };
-        if bounds.lane == Lane::Volume && self.value == ValueAnchor::Zero {
+        if bounds.lane != Lane::Pan && self.value == ValueAnchor::Zero {
             self.value = ValueAnchor::Middle;
         }
         let value = match self.value {
@@ -712,6 +712,8 @@ impl Controls {
         });
     }
 
+    /// The Edit keys act on the points while the envelope has the keyboard (EnvelopeKeys.cs),
+    /// as the user set them for every editor.
     pub fn keyboard(&mut self, response: &Response) {
         use crate::settings::Shortcut::{
             EditCopy, EditCut, EditDelete, EditDuplicate, EditPaste, EditSelectAll,

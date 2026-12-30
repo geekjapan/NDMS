@@ -4,8 +4,8 @@ use ndms_effects::{Effect, ProcessContext};
 use ndms_project::ProjectDocument;
 use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
 use ndms_session::{
-    Command, DeviceId, DeviceKind, ProjectSession, SessionError, StrataLayerEdit, StrataStateInfo,
-    StrataTarget,
+    Command, DeviceClipboardDestination, DeviceClipboardSource, DeviceId, DeviceKind,
+    ProjectSession, SessionError, StrataLayerEdit, StrataStateInfo, StrataTarget,
 };
 use serde_json::json;
 
@@ -257,6 +257,88 @@ fn fractional_source_rate_and_a_saved_partial_take_remain_readable() {
     );
     assert_eq!(session.stamp(), stored);
     assert_eq!(session.strata_state(device).unwrap().unwrap(), bytes);
+}
+
+/// Full 16 second stereo layers at 192 kHz, marked at both ends of each layer.
+fn full_loop(layers: usize) -> Vec<u8> {
+    let frames = 192_000 * 16;
+    let mut bytes = Vec::with_capacity(20 + layers * (12 + frames * 8));
+    for word in [1, 192_000, frames as i32, 8, layers as i32] {
+        bytes.extend(word.to_le_bytes());
+    }
+    bytes.resize(bytes.len() + layers * 12, 0);
+    for layer in 0..layers {
+        let start = bytes.len();
+        bytes.resize(start + frames * 8, 0);
+        let mark = (0.1 * (layer + 1) as f32).to_le_bytes();
+        bytes[start..start + 4].copy_from_slice(&mark);
+        let end = bytes.len();
+        bytes[end - 4..].copy_from_slice(&mark);
+    }
+    bytes
+}
+
+#[test]
+fn eight_full_layers_at_192_khz_are_stored_edited_undone_and_reopened() {
+    let (mut session, device, _) = session();
+    let original = full_loop(8);
+    assert_eq!(original.len(), 196_608_116);
+    let stored = session
+        .set_strata_state(session.stamp(), device, Some(&original))
+        .unwrap();
+    session
+        .set_strata_layer(stored, device, 7, StrataLayerEdit::GainDb(-6.0))
+        .unwrap();
+    let mut expected = original.clone();
+    expected[20 + 7 * 12..][..4].copy_from_slice(&(-6.0_f32).to_le_bytes());
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("full.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let id = reopened
+        .device_id(reopened.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    assert!(reopened.strata_state(id).unwrap().unwrap() == expected);
+    session.undo(session.stamp()).unwrap();
+    assert!(session.strata_state(device).unwrap().unwrap() == original);
+    session.redo(session.stamp()).unwrap();
+    assert!(session.strata_state(device).unwrap().unwrap() == expected);
+}
+
+#[test]
+fn six_full_layers_at_192_khz_survive_copy_grouping_and_ungrouping() {
+    let (mut session, device, _) = session();
+    let expected = full_loop(6);
+    assert!(expected.len() > ndms_project::MAX_STATE_BYTES);
+    session
+        .set_strata_state(session.stamp(), device, Some(&expected))
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    let snapshot = session
+        .snapshot_device(DeviceClipboardSource::Track(device))
+        .unwrap();
+    let paste = Command::PasteDeviceClipboard {
+        destination: DeviceClipboardDestination::Track { track, index: 0 },
+        snapshot,
+    };
+    session.apply(session.stamp(), &[paste]).unwrap();
+    let group = Command::GroupDevices {
+        track: Some(track),
+        midi: (0, 0),
+        instrument: false,
+        effects: (0, 1),
+        approved: None,
+    };
+    session.apply(session.stamp(), &[group]).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let state = session.rack_state(rack).unwrap();
+    assert!(state.chains[0].effects[0].payload.bytes().unwrap() == expected);
+    session
+        .apply(session.stamp(), &[Command::UngroupDeviceCard { rack }])
+        .unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    assert!(session.strata_state(device).unwrap().unwrap() == expected);
 }
 
 #[test]

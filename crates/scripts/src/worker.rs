@@ -1277,10 +1277,23 @@ fn stage_preset<'js>(
             "user preset edits require an approved local change tool run",
         ));
     }
+    if request.mosaic_sound().is_some()
+        && (!state.local_run
+            || !matches!(
+                state.declaration.as_ref().map(|tool| tool.can),
+                Some(ToolAccess::Change | ToolAccess::Destroy)
+            ))
+    {
+        return Err(state.reject(
+            &ctx,
+            "factory Mosaic presets require an approved local change tool run",
+        ));
+    }
     let result = request
         .stage(
             &mut state.project,
             &mut state.arrangement,
+            &mut state.staged_mosaic_programs,
             || state.new_track_ids.as_mut().and_then(Iterator::next),
             |reference| state.user_presets.as_ref()?.get(reference).cloned(),
         )

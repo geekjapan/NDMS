@@ -721,7 +721,7 @@ impl Runtime {
         rate: f64,
         bytes: &[u8],
     ) -> Result<PluginHost, NotaResult> {
-        if bytes.len() > 32 * 1024 {
+        if bytes.len() > PluginState::MAX_BYTES {
             return Err(NotaResult::InvalidArg);
         }
         let worker = self.worker.as_ref().ok_or(NotaResult::InvalidArg)?;
@@ -1351,7 +1351,7 @@ pub(super) fn restore_state(
     }
     Some((|| {
         let row = &engine.hosted.nodes[&id];
-        if !row.source.check() || bytes.len() > 32 * 1024 {
+        if !row.source.check() || bytes.len() > PluginState::MAX_BYTES {
             return Err(NotaResult::InvalidArg);
         }
         let state = PluginState::from_bytes(row.source.id(), bytes.to_vec())
@@ -1457,7 +1457,7 @@ fn saved_effect_state(
     id: PluginId,
 ) -> Result<Option<PluginState>, NotaResult> {
     let row = device_row(engine, track, slot).ok_or(NotaResult::InvalidArg)?;
-    let bytes = device::read_blob(engine.document(), row, "state", 32 * 1024)
+    let bytes = device::read_blob(engine.document(), row, "state", PluginState::MAX_BYTES)
         .ok_or(NotaResult::InvalidArg)?;
     parse_live_state(id, &bytes)
 }

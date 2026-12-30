@@ -1554,7 +1554,10 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
             } else {
                 assert_eq!(clip["sourceOffsetFrames"], 24000.5);
                 assert_eq!(clip["lengthFrames"], 24000);
-                assert!(clip.get("warpMarkers").is_none());
+                // The markers of an unwarped clip wait for its region (ClipWarpOps.cpp:183-193).
+                let markers = &before["tracks"][0]["audioClips"][0]["warpMarkers"];
+                assert_eq!(clip["warpMarkers"], *markers);
+                assert_eq!(clip["warpMarkedRegion"].is_null(), markers.is_null());
             }
             session.undo(session.stamp()).unwrap();
             assert_eq!(session.document().manifest(), &before);
@@ -2593,7 +2596,8 @@ fn drawing_after_coincident_points_keeps_order_and_a_later_line_keeps_the_new_se
     let [Command::SetClipEnvelope { points, .. }] = commands.as_slice() else {
         panic!("the drawn point remains selected")
     };
-    assert_eq!(points.len(), 4);
+    // The line leaves a point at the old level before its start (EnvelopeLine.cs:29-34).
+    assert_eq!(points.len(), 5);
     assert_eq!((points[0].curve, points[1].curve), (0., 0.3));
     assert!(points[2].beat > 1.);
 }
@@ -2835,7 +2839,7 @@ fn sample_zoom_resolves_two_transients_inside_one_overview_bin_in_both_direction
             let (output, commands) = view.draw(&session, index, 10., std::mem::take(&mut events));
             assert!(commands.is_empty());
             let rect = wave_rect(&output);
-            let mid = rect.center().y + TIME_HEADER * 0.5;
+            let mid = rect.center().y + WAVE_TOP * 0.5;
             let px = 8.; // Maximum zoom, in points per sample.
             let x =
                 |sample: f32| rect.center().x + if index == 0 { px } else { -px } * (sample + 0.5);

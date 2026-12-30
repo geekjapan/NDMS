@@ -529,6 +529,67 @@ fn custom_presets_restore_values_scripts_and_samples_without_approving_them() {
 }
 
 #[test]
+fn every_factory_effect_preset_sets_exactly_the_values_it_names() {
+    let mut checked = 0;
+    for line in include_str!("../src/device/preset/factory.jsonl").lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let row: Value = serde_json::from_str(line).unwrap();
+        if row["kind"] != "audio" {
+            continue;
+        }
+        let kind = row["builtinKind"].as_u64().unwrap() as u32;
+        let id = row["id"].as_str().unwrap();
+        let (mut session, track) = effect(kind, None);
+        let patch = factory_catalog()
+            .iter()
+            .find(|preset| preset.id == id)
+            .unwrap()
+            .patch(true)
+            .unwrap();
+        let target = PresetTarget::InPlace { track, index: 0 };
+        session
+            .apply(
+                session.stamp(),
+                &[Command::ApplyDevicePreset {
+                    target,
+                    patch,
+                    tag: None,
+                }],
+            )
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let parameters = ndms_effects::builtin_parameters(kind).unwrap();
+        // A Strata preset is saved from its knobs, not through this capture.
+        let values = if kind == 15 {
+            let stored = &node(&session)["params"];
+            let read = |(index, parameter): (usize, &ndms_effects::ParameterInfo)| {
+                stored[index]
+                    .as_f64()
+                    .map_or(parameter.default, |value| value as f32)
+            };
+            parameters.iter().enumerate().map(read).collect()
+        } else {
+            preset::capture(&session, track, DeviceKind::Audio, 0)
+                .unwrap()
+                .1
+        };
+        for (name, value) in row["namedParams"].as_object().unwrap() {
+            let index = parameters
+                .iter()
+                .position(|parameter| parameter.name == *name)
+                .unwrap_or_else(|| panic!("{id}: no parameter {name}"));
+            let (minimum, maximum) = (parameters[index].minimum, parameters[index].maximum);
+            // The device setter limits the few values outside its range, as in Nota.
+            let expected = (value.as_f64().unwrap() as f32).clamp(minimum, maximum);
+            assert_eq!(values[index], expected, "{id}: {name}");
+        }
+        checked += 1;
+    }
+    assert!(checked > 600, "{checked}");
+}
+
+#[test]
 fn a_song_keeps_the_state_that_no_built_in_reads() {
     // Every audio effect except the two that keep recorded audio, and every MIDI effect.
     let audio = (0..31).filter(|kind| {

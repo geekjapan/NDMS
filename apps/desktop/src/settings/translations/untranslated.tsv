@@ -33,8 +33,8 @@ open	After approval, new Mosaic presets are written outside project undo. Existi
 open	All MIDI channels
 open	All messages and tools to send
 open	Allow MIDI Learn and controller changes
-open	Allow MIDI input edits while stopped
-open	Allow MIDI output role edits while stopped
+open	Allow MIDI input edits
+open	Allow MIDI output role edits
 open	Allow Session playback commands, including starting the clock
 open	Allow built-in device commands for this project
 open	Allow offscreen theme previews
@@ -200,6 +200,7 @@ open	Copy reply
 open	Copy the client address without a pairing code
 open	Copy the original Markdown
 open	Copy the saved clip in this slot.
+open	Copy the saved map into the library.
 open	Copy to empty .nota folder…
 open	Copy tool call
 open	Could not read version history
@@ -235,6 +236,7 @@ open	Drag to adjust, or press Enter to confirm an entered value
 open	Drag to resize. Up and Down resize the focused divider.
 open	Drag to scroll the arrangement
 open	Drag vertically. Double-click or Alt-click to type. Enter confirms. Esc cancels.
+open	Draw length
 open	Drop one map file here to preview it.
 open	Duplicate map
 open	Duplicate notes
@@ -343,6 +345,7 @@ open	Kept on local MCP until withdrawn, edited, or MCP stops
 open	LILT
 open	LILT controls
 open	Label all notes
+open	Last used
 open	Latching sends the switch when the technique changes. Momentary holds the switch with each note.
 open	Layer
 open	Learn at least one control to save this profile.
@@ -709,7 +712,7 @@ open	Share and edit automation for approved running plug-in effects and instrume
 open	Share and restore saved plug-in state
 open	Share audio analysis with local MCP clients
 open	Share candidates
-open	Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Audio and full paths stay private.
+open	Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Full paths stay private, and audio is used only by the loads that you approve.
 open	Share installed font families
 open	Share live track and master levels
 open	Share metadata for approved instrument samples, including detected root notes
@@ -722,7 +725,7 @@ open	Share saved MIDI routes
 open	Share the approved plug-in catalog
 open	Share the approved plug-in catalog and enable catalog reads for local scripts.
 open	Share the channels here and allow live input monitoring in Recording.
-open	Share the current sample\'s duration, format and sound boundaries. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.
+open	Share the current sample\'s duration, format, sound boundaries and the root note in its name. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.
 open	Share the names of all MIDI controller ports, including ports connected later
 open	Share this controller input, loaded profile information, and the Session and device selections
 open	Share this output with approved local scripts
@@ -776,13 +779,13 @@ open	Temporary project preview
 open	The client only receives a receipt or a file count. It cannot choose a path.
 open	The first armed audio track chooses the input mode.
 open	The history index could not be read.
+open	The length of the last note you touched
 open	The next Run can import this instrument once using ndms-mosaic:selection. Only numeric instrument settings and import counts are shared. Confirm the target before applying the run.
 open	The next run can request a preview on the active output after confirmation, place this sample in a vacant Session audio slot or load it into Sampler, Grain, a rack Sampler, a Rhythm voice or Chamber. The script receives no audio bytes or file paths.
 open	The previous pack stays in a hidden .ndms-retired folder in Downloaded. Modified packs cannot be replaced or removed.
 open	The project already has these values.
 open	The project changed. Import the file again.
 open	The project changed. Open a new review.
-open	The project changed. Reload the map before saving.
 open	The report includes the file names shown below and the estimated notes.
 open	The request then goes out with that summary and the messages below. Without a summary, the newest messages that fit go along.
 open	The sample will play through the active audio output.
@@ -1113,6 +1116,7 @@ raw	Click for next target, right-click for previous
 raw	Click or drag to edit start and end · Alt-click to type · Double-click to replace · Drop audio to load
 raw	Click the waveform or drop audio to replace the missing sample
 raw	Click to add a note. Drag either edge to resize.
+raw	Click to add a point. Drag to move it. Drag a line to bend it.
 raw	Click to add or drag onto the card
 raw	Click to audition on a Sampler track. Double-click to add or remove a cut. Drag a cut to move it.
 raw	Click to clear peak hold
@@ -1239,7 +1243,6 @@ raw	Drag to set gain. Double-click to reset.\n{readings}
 raw	Drag vertically by a beat (Shift: a sixteenth). Double-click or Alt-click to type bars.beats.sixteenths.
 raw	Drag vertically · Shift for fine steps · Alt-click or double-click to reset
 raw	Drag vertically · Shift for fine steps · Option-click to type · Double-click to reset
-raw	Draw length
 raw	Draw {} values across steps
 raw	Drive {:+.1} dB{folds} · {:.0} levels
 raw	Drive {:.0}%
@@ -1288,7 +1291,6 @@ raw	Enter a preset name, number or CC manually…
 raw	Enter the AppImage SHA-256 from an independent trusted source. The verified update applies when you quit.
 raw	Enter the Windows installer SHA-256 from an independent trusted source. The verified update applies when you quit.
 raw	Enter the artifact.json SHA-256 from an independent trusted source. The verified update applies when you quit.
-raw	Envelope
 raw	Envelope · Transients · Tilt · {per_bar}/bar
 raw	Erase step
 raw	Every {interval} → {} repeat{}
@@ -2284,7 +2286,6 @@ raw	Warp markers
 raw	Warp mode
 raw	Warp waveform
 raw	Waveform unavailable
-raw	Waveform unavailable · {error}
 raw	Wavetable
 raw	Wear {:.0}% · {loudest}
 raw	Wet only · Dry and Dry/wet bypassed
