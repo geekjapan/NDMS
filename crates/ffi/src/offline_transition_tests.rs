@@ -398,8 +398,8 @@ fn fractional_half_hertz_renders_interior_stereo_samples_and_loops() {
     );
     assert_eq!(nota_transport_position_beats(engine), 8.0);
     // A fade never lasts less than eight frames, so it covers this whole two-frame loop.
+    // Nota multiplies fade-out then fade-in (RenderBlockLoop.cpp 650-660).
     let [first, second] = [seam_gain(2, 8), seam_gain(1, 8)];
-    let third = seam_gain(2, 8) * seam_gain(1, 8);
     assert_eq!(
         out,
         [
@@ -407,8 +407,8 @@ fn fractional_half_hertz_renders_interior_stereo_samples_and_loops() {
             right * first,
             left * 2. * second,
             right * 2. * second,
-            left * third,
-            right * third,
+            left * first * second,
+            right * first * second,
             9.0
         ]
     );
