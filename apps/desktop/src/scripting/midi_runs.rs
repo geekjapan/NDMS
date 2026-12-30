@@ -49,16 +49,45 @@ fn midi_id<'a>(session: &'a ProjectSession, bundle: &'a BundleScript) -> Option<
     }
 }
 
-struct Queued {
-    input: Trigger,
+/// A control that asked for a tool. A button and the newest value wait side by side, and the
+/// button goes first (ControlRuns.cs 54-113).
+struct Control {
+    generation: u64,
+    id: String,
     approval: ApprovalLease,
-    at: Instant,
+    button: Option<LaunchSource>,
+    value: Option<(f64, LaunchSource, Instant)>,
+}
+
+/// Tools that wait for the current run, in the order they were asked for. Nota's host runs
+/// everything from one queue (ScriptHost.cs 120-190).
+enum Waiting {
+    Control(Control),
+    /// A key or the palette, with the arguments of its form.
+    Asked {
+        generation: u64,
+        intent: Box<Intent>,
+    },
 }
 
 #[derive(Clone)]
 pub(super) struct Active {
+    pub id: String,
     pub approval: ApprovalLease,
     pub movement: Option<Movement>,
+}
+
+impl Active {
+    /// A run that fails takes back the movement that it belongs to
+    /// (Nota.Scripting/Tools/ControlRuns.cs 119-124). A newer change stays.
+    pub(super) fn take_back(&self, session: &mut ProjectSession) {
+        let stamp = session.stamp();
+        let previous = self.movement.as_ref().and_then(|m| m.previous);
+        if previous == Some(stamp) && session.can_undo() {
+            // The error of the run is what the user has to see.
+            let _ = session.undo(stamp);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -70,69 +99,136 @@ pub(super) struct Movement {
     pub previous: Option<Stamp>,
 }
 
+enum Next {
+    Control(Option<f64>, Active),
+    Asked(Box<Intent>),
+}
+
 #[derive(Default)]
 pub(super) struct Runs {
-    queue: VecDeque<Queued>,
+    queue: VecDeque<Waiting>,
     movement: Option<Movement>,
 }
 
 impl Runs {
     fn push(&mut self, input: Trigger, approval: ApprovalLease, at: Instant) {
-        if self.queue.back().is_some_and(|last| {
-            last.input.stamp == input.stamp
-                && last.input.id == input.id
-                && last.input.source == input.source
-                && last.input.value.is_some()
-                && input.value.is_some()
-                && last.approval.is_current()
-                && at.duration_since(last.at) < MOVEMENT_PAUSE
-        }) {
-            self.queue.pop_back();
-        }
-        if self.queue.len() < MAX_QUEUED {
-            self.queue.push_back(Queued {
-                input,
-                approval,
-                at,
-            });
+        let full = self.queue.len() >= MAX_QUEUED;
+        let waiting = self.queue.iter_mut().find_map(|entry| match entry {
+            Waiting::Control(control)
+                if control.id == input.id
+                    && control.generation == input.stamp.generation
+                    && control.approval.is_current() =>
+            {
+                Some(control)
+            }
+            _ => None,
+        });
+        let control = match waiting {
+            Some(control) => control,
+            None if !full => {
+                self.queue.push_back(Waiting::Control(Control {
+                    generation: input.stamp.generation,
+                    id: input.id,
+                    approval,
+                    button: None,
+                    value: None,
+                }));
+                let Some(Waiting::Control(control)) = self.queue.back_mut() else {
+                    unreachable!("the control was just added");
+                };
+                control
+            }
+            None => return,
+        };
+        match input.value {
+            Some(value) => control.value = Some((value, input.source, at)),
+            None => control.button = Some(input.source),
         }
     }
 
-    fn take(&mut self, stamp: Stamp) -> Option<(Trigger, Active)> {
+    pub(super) fn ask(&mut self, session: &ProjectSession, intent: Intent) -> Result<(), String> {
+        if self.queue.len() >= MAX_QUEUED {
+            return Err("Too many tools are waiting. Stop the current run first.".into());
+        }
+        self.queue.push_back(Waiting::Asked {
+            generation: session.stamp().generation,
+            intent: Box::new(intent),
+        });
+        Ok(())
+    }
+
+    fn take(&mut self, stamp: Stamp) -> Option<Next> {
+        loop {
+            let mut control = match self.queue.pop_front()? {
+                Waiting::Asked {
+                    generation,
+                    mut intent,
+                } => {
+                    self.movement = None;
+                    if generation != stamp.generation {
+                        continue;
+                    }
+                    // The last run may have moved the project on. The tool is checked again.
+                    if let Intent::RunPalette { tool, .. } = &mut *intent {
+                        tool.stamp = stamp;
+                    }
+                    return Some(Next::Asked(intent));
+                }
+                Waiting::Control(control) => control,
+            };
+            if control.generation != stamp.generation || !control.approval.is_current() {
+                continue;
+            }
+            if control.button.take().is_some() {
+                self.movement = None;
+                let active = Active {
+                    id: control.id.clone(),
+                    approval: control.approval.clone(),
+                    movement: None,
+                };
+                if control.value.is_some() {
+                    self.queue.push_back(Waiting::Control(control));
+                }
+                return Some(Next::Control(None, active));
+            }
+            let (value, source, at) = control.value?;
+            let previous = self.movement.take().and_then(|movement| {
+                (movement.id == control.id
+                    && movement.source == source
+                    && at.saturating_duration_since(movement.at) < MOVEMENT_PAUSE
+                    && movement.previous == Some(stamp)
+                    && movement.approval.is_current())
+                .then_some(stamp)
+            });
+            let movement = Movement {
+                id: control.id.clone(),
+                source,
+                at,
+                approval: control.approval.clone(),
+                previous,
+            };
+            return Some(Next::Control(
+                Some(value),
+                Active {
+                    id: control.id,
+                    approval: control.approval,
+                    movement: Some(movement),
+                },
+            ));
+        }
+    }
+
+    /// A failed run drops what its own tool still waits for. Other tools keep their turn.
+    fn drop_tool(&mut self, id: &str) {
+        self.movement = None;
         self.queue
-            .retain(|entry| entry.input.stamp == stamp && entry.approval.is_current());
-        let Queued {
-            input,
-            approval,
-            at,
-        } = self.queue.pop_front()?;
-        let previous = self.movement.take().and_then(|movement| {
-            (movement.id == input.id
-                && movement.source == input.source
-                && at.duration_since(movement.at) < MOVEMENT_PAUSE
-                && movement.previous == Some(stamp)
-                && movement.approval.is_current())
-            .then_some(stamp)
-        });
-        let movement = input.value.map(|_| Movement {
-            id: input.id.clone(),
-            source: input.source,
-            at,
-            approval: approval.clone(),
-            previous,
-        });
-        Some((input, Active { approval, movement }))
+            .retain(|entry| !matches!(entry, Waiting::Control(control) if control.id == id));
     }
 
     pub(super) fn finish(&mut self, active: Active, before: Stamp, after: Stamp, ok: bool) {
         if !ok || !active.approval.is_current() {
-            *self = Self::default();
+            self.drop_tool(&active.id);
             return;
-        }
-        for entry in &mut self.queue {
-            if entry.input.stamp == before && entry.approval.is_current() {
-                entry.input.stamp = after;
-            }
         }
         self.movement = active.movement.map(|mut movement| {
             if before != after {
@@ -140,6 +236,14 @@ impl Runs {
             }
             movement
         });
+    }
+
+    pub(super) fn waiting(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -170,8 +274,7 @@ impl ScriptPanel {
         let id = midi_id(session, &review.bundle)?;
         let fingerprint = review.bundle.fingerprint();
         let inspection = review.inspection.as_ref()?;
-        if self.draft.is_some()
-            || inspection.fingerprint != fingerprint
+        if inspection.fingerprint != fingerprint
             || inspection.tool.as_ref()?.can == ToolAccess::Destroy
             || review.verify(session).is_err()
         {
@@ -186,7 +289,7 @@ impl ScriptPanel {
         session: &ProjectSession,
         id: &str,
     ) -> Option<(KeptPaletteTool, &ToolDeclaration, ApprovalLease)> {
-        if self.draft.is_some() || !valid_midi_tool_id(id) {
+        if !valid_midi_tool_id(id) {
             return None;
         }
         self.project_trust
@@ -220,9 +323,7 @@ impl ScriptPanel {
         ctx: &Context,
         triggers: Vec<Trigger>,
     ) {
-        if triggers.is_empty()
-            || self.busy() && self.pending.as_ref().and_then(Pending::midi).is_none()
-        {
+        if triggers.is_empty() {
             return;
         }
         let mut approvals = BTreeMap::new();
@@ -230,7 +331,7 @@ impl ScriptPanel {
             approvals.insert(id.to_owned(), Some(lease));
         }
         for trigger in triggers {
-            if trigger.stamp != session.stamp() {
+            if trigger.stamp.generation != session.stamp().generation {
                 continue;
             }
             let lease = approvals.entry(trigger.id.clone()).or_insert_with(|| {
@@ -246,7 +347,7 @@ impl ScriptPanel {
     }
 
     pub(crate) fn cancel_midi_tools(&mut self) {
-        self.midi_runs = Runs::default();
+        self.midi_runs.clear();
         if let Some(run) = &self.pending
             && run.midi().is_some()
         {
@@ -254,7 +355,7 @@ impl ScriptPanel {
         }
     }
 
-    pub(super) fn poll_midi_tools(
+    pub(super) fn poll_waiting_tools(
         &mut self,
         session: &mut ProjectSession,
         ctx: &Context,
@@ -264,28 +365,37 @@ impl ScriptPanel {
         if self.busy() {
             return;
         }
-        let Some((trigger, active)) = self.midi_runs.take(session.stamp()) else {
+        let Some(next) = self.midi_runs.take(session.stamp()) else {
             return;
         };
-        let intent = if self
-            .midi_review(session)
-            .is_some_and(|(id, _)| id == trigger.id)
-            && let Some(tool) = self.palette_tool(session)
-        {
-            Intent::RunMidi {
-                arguments: arguments(&tool.declaration, trigger.value),
-                tool,
-                active,
+        let (waiting, intent) = match next {
+            Next::Asked(intent) => (None, *intent),
+            Next::Control(value, active) => {
+                let id = active.id.clone();
+                let waiting = active.clone();
+                let intent = if self
+                    .midi_review(session)
+                    .is_some_and(|(review, _)| review == id)
+                    && let Some(tool) = self.palette_tool(session)
+                {
+                    Intent::RunMidi {
+                        arguments: arguments(&tool.declaration, value),
+                        tool,
+                        active,
+                    }
+                } else if let Some((tool, declaration, _)) = self.retained_midi(session, &id) {
+                    Intent::RunKeptPalette {
+                        tool,
+                        arguments: arguments(declaration, value),
+                        midi: Some(active),
+                    }
+                } else {
+                    self.midi_runs.drop_tool(&id);
+                    ctx.request_repaint();
+                    return;
+                };
+                (Some(waiting), intent)
             }
-        } else if let Some((tool, declaration, _)) = self.retained_midi(session, &trigger.id) {
-            Intent::RunKeptPalette {
-                tool,
-                arguments: arguments(declaration, trigger.value),
-                midi: Some(active),
-            }
-        } else {
-            self.midi_runs = Runs::default();
-            return;
         };
         let action = ScriptAction {
             stamp: session.stamp(),
@@ -295,8 +405,11 @@ impl ScriptPanel {
             live: server.and_then(|server| server.script_live_publication(session)),
             ..RunInputs::default()
         });
-        if self.pending.is_none() {
-            self.midi_runs = Runs::default();
+        if self.pending.is_none()
+            && let Some(active) = waiting
+        {
+            active.take_back(session);
+            self.midi_runs.drop_tool(&active.id);
         }
     }
 }

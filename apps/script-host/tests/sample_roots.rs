@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -177,14 +180,12 @@ fn invalid_sample_root_requests_discard_the_run_even_if_caught() {
             "#
         );
         host.approve(Fingerprint::of(&source).unwrap());
-        let run = host.prepare(&session, &source, json!({})).unwrap();
-        assert!(
-            matches!(
-                host.execute(run, &Cancellation::default()),
-                Err(ScriptError::Rejected(message)) if message == reason
-            ),
-            "{access} {operation}({id}, {root})"
-        );
+        let refusal = refused(&source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host.prepare(&session, source, json!({})).unwrap();
+            host.execute(run, &Cancellation::default())
+        });
+        assert_eq!(refusal, reason, "{access} {operation}({id}, {root})");
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &original);
         assert!(!session.can_undo());

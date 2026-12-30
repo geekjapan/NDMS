@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Arrangement, ProjectView, script_track_id};
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct QueuedLaunches {
     pub(crate) revision: Option<u64>,
