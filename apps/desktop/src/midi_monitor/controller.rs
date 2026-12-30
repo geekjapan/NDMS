@@ -3,7 +3,7 @@
 
 mod handshake;
 mod pages;
-pub(crate) use pages::editor::menu as page_menu;
+pub(crate) use pages::{EditedPages, editor::menu as page_menu};
 pub(super) mod song;
 pub(super) use song::controller_menu;
 
@@ -60,7 +60,8 @@ pub(super) struct ScriptLearn {
 
 pub(super) struct RemotePages {
     pub device: ndms_session::DeviceId,
-    pub pages: Vec<Vec<usize>>,
+    /// An arranged page can leave a slot empty.
+    pub pages: Vec<Vec<Option<usize>>>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2777,6 +2778,9 @@ fn knob_page<'a>(
     if let Some(layout) = layout.filter(|layout| layout.matches(knobs)) {
         // A missing control must never shift a different parameter under a physical knob.
         let controls = layout.pages.get(page).into_iter().flatten().map_while(|parameter| {
+            let Some(parameter) = parameter else {
+                return Some(surface::DeviceKnob::Empty);
+            };
             knobs.iter().find(|knob| matches!(knob, surface::DeviceKnob::Local { index, .. } if index == parameter)).cloned()
         }).collect();
         return Cow::Owned(controls);

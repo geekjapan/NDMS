@@ -146,7 +146,7 @@ impl Connections {
         Self {
             client: Some(Client {
                 id: id.to_owned(),
-                http: Arc::new(github::agent()),
+                http: Arc::new(ndms_network::Network::default()),
                 vault: vault::system(format!("github-themes-{id}"), "NDMS (GitHub themes)"),
             }),
             account: None,

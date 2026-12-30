@@ -28,10 +28,10 @@ pub(super) enum LiveMix {
     Tempo,
     Meter,
     Loop,
-    MasterVolume,
-    Device(TrackId, DeviceKind, usize, DeviceValue),
     Metronome,
     Input(TrackId),
+    MasterVolume,
+    Device(TrackId, DeviceKind, usize, DeviceValue),
 }
 
 /// One value of a built-in device.
@@ -199,10 +199,10 @@ impl LiveMix {
             Self::Tempo => &["bpm"],
             Self::Meter => &["timeSigNumerator", "timeSigDenominator"],
             Self::Loop => &["loopOn", "loopStart", "loopEnd"],
-            Self::MasterVolume => &["masterVolume"],
             Self::Metronome => &["metronomeOn"],
             // The source is a manifest position, so [RecordSource] follows the track instead.
             Self::Input(_) => &["inputChannels", "inputFirst", "inputWidth"],
+            Self::MasterVolume => &["masterVolume"],
             Self::Send(..) | Self::Device(..) => &[],
         }
     }
@@ -217,16 +217,14 @@ impl LiveMix {
             | Self::Pan(track)
             | Self::Name(track)
             | Self::Color(track)
-            | Self::Device(track, ..)
-            | Self::Input(track) => track,
+            | Self::Input(track)
+            | Self::Device(track, ..) => track,
             Self::Tempo
             | Self::Meter
             | Self::Loop
-            | Self::MasterVolume
             | Self::CueVolume
-            | Self::Metronome => {
-                return Ok(None);
-            }
+            | Self::Metronome
+            | Self::MasterVolume => return Ok(None),
         };
         snapshot
             .ids
@@ -241,6 +239,14 @@ impl LiveMix {
             Some(index) => &manifest["tracks"][index],
             None => &manifest[self.section()],
         })
+    }
+
+    /// The project section of a control no track owns.
+    fn section(self) -> &'static str {
+        match self {
+            Self::CueVolume => "mixer",
+            _ => "transport",
+        }
     }
 
     /// The device and its value, or None when the device is gone or keeps the value elsewhere.
@@ -296,14 +302,6 @@ impl LiveMix {
                 },
             },
         })
-    }
-
-    /// The project section of a control no track owns.
-    fn section(self) -> &'static str {
-        match self {
-            Self::CueVolume => "mixer",
-            _ => "transport",
-        }
     }
 
     fn unchanged(self, before: &Snapshot, other: &Snapshot) -> bool {

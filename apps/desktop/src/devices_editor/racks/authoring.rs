@@ -10,7 +10,7 @@ use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stam
 
 use crate::browser::device_drop::{self, RackPlacement, RackTarget};
 use crate::settings::plugin_visibility::{Format, Visibility};
-use crate::{mixer, theme};
+use crate::{control_automation, mixer, theme};
 
 use super::super::{Audition, Card, available_devices, device_name, sidechain};
 use super::ChainDetails;
@@ -423,6 +423,19 @@ impl<'a> RackEditor<'a> {
             vec![command],
             None,
         )
+    }
+
+    /// A press on a macro that a curve plays takes over from the curve, moved or not.
+    pub(super) fn press_macro(&self, ui: &Ui, response: &egui::Response, index: usize) {
+        let edit = self.command(RackEdit::SetMacro {
+            index,
+            value: Some(0.),
+            name: None,
+        });
+        let target = self.held(RackControl::Macro).target;
+        let target = target.map(|target| (target, index as u32));
+        let held = control_automation::Press::Value(edit.into(), target);
+        control_automation::press(ui, response, self.stamp, held);
     }
 
     pub(super) fn apply(&mut self, edit: RackEdit) {
@@ -1221,7 +1234,7 @@ fn indexed_scalar(
     range: RangeInclusive<f64>,
     (held, index): (Audition, usize),
     set: impl FnOnce(f64),
-) {
+) -> egui::Response {
     ui.horizontal_wrapped(|ui| {
         ui.label(theme::secondary(label));
         let (changed, response, touch) =
@@ -1231,7 +1244,9 @@ fn indexed_scalar(
         {
             set(value);
         }
-    });
+        response
+    })
+    .inner
 }
 
 fn integer(

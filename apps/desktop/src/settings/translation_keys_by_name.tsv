@@ -490,8 +490,6 @@ midi.transforms.mode	Mode
 midi.transforms.reverse_time	Reverse time
 midi.transforms.snap_to_grid	Snap to grid
 midi_input.channel	Channel
-midi_input.menu	Menu
-midi_input.ports.menu	Menu
 midi_input.ports.none	None
 midi_map.invert	Invert
 midi_map.master_volume	Master volume
@@ -674,7 +672,6 @@ preferences.waveform	Waveform
 preferences.wheel_over_a_note	Wheel over a note
 preview_player.rendering	Rendering
 progress.cancelling	Cancelling…
-record_input_pick.stereo_pairs	Stereo pairs
 record_mode.overdub	Overdub
 remote.connect.allow	Allow
 remote.connect.automatic	Automatic

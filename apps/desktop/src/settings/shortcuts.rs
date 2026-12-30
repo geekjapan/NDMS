@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use super::keys::Refusal;
 use super::*;
 
 mod reference;
@@ -106,18 +107,35 @@ impl Preferences {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_test_shortcut(&mut self, id: Shortcut, binding: KeyboardShortcut) {
+        self.set_slot(id, Slot::Primary, Some(binding));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_shortcut(&mut self, id: Shortcut) {
+        self.set_slot(id, Slot::Primary, None);
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_test_tool_shortcut(&mut self, id: [u8; 16], binding: KeyboardShortcut) {
         self.set_slot(UserTool(id), Slot::Primary, Some(binding));
     }
 
-    // Editor gestures share the Escape event. Translate only inside an active editing view,
-    // after text fields, modal windows and the command palette have claimed their keys.
-    pub(crate) fn route_cancel(&self, ctx: &Context) {
-        if !self.is_edited(EditCancel) {
+    /// Editor gestures share the Escape event. Where Cancel has another key, this takes it and
+    /// tells whether it was pressed. Ask only inside an active editing view, after text fields,
+    /// modal windows and the command palette have claimed their keys.
+    pub(crate) fn take_cancel(&self, ctx: &Context) -> Option<bool> {
+        self.is_edited(EditCancel)
+            .then(|| ctx.input_mut(|input| self.consume(input, EditCancel)))
+    }
+
+    /// Shows the editing views an Escape for the key that `take_cancel` took, and no other. Call
+    /// it once the commands have had their keys: one of them can have Escape itself.
+    pub(crate) fn finish_cancel(ctx: &Context, cancel: Option<bool>) {
+        let Some(pressed) = cancel else {
             return;
-        }
+        };
         ctx.input_mut(|input| {
-            let pressed = self.consume(input, EditCancel);
             input.events.retain(|event| {
                 !matches!(
                     event,
@@ -218,6 +236,10 @@ impl Preferences {
                     .map(|tool| (index, tool))
             })?;
         input.events.remove(event_index);
+        // The key's own text must not reach a field that the tool opens.
+        if matches!(input.events.get(event_index), Some(Event::Text(_))) {
+            input.events.remove(event_index);
+        }
         Some(tool_index)
     }
 
@@ -227,15 +249,14 @@ impl Preferences {
         };
         Slot::ALL.into_iter().any(|slot| {
             self.slot_binding(id, slot).is_some_and(|binding| {
-                matches!(event, Event::Key { key, modifiers, .. }
-                    if *key == binding.logical_key && modifiers.matches_exact(binding.modifiers))
+                matches!(event, Event::Key { key, modifiers, .. } if is_pressed(binding, *key, *modifiers))
                     && valid_capture(id, slot, binding)
                     && self.conflicts_for(id, slot, binding).is_empty()
             })
         })
     }
 
-    fn conflicts_for(
+    pub(super) fn conflicts_for(
         &self,
         id: Shortcut,
         slot: Slot,
@@ -248,6 +269,7 @@ impl Preferences {
             .filter(|&(other, other_slot)| {
                 (id, slot) != (other, other_slot)
                     && self.slot_binding(other, other_slot) == Some(binding)
+                    && !keys::separate_views(id, other, binding)
                     && !editor_keys::distinct_scopes(id, other)
                     && !clip_keys::separate(id, other)
                     && !(shares_loop_binding(id, other, binding)
@@ -413,6 +435,7 @@ impl Editor {
             return;
         }
         let ctx_has_focus = ctx.memory(|memory| memory.focused().is_some());
+        keys::restore_clipboard_keys(ctx, |_| true);
         let next = ctx.input_mut(|input| {
             let mut next = None;
             input.events.retain(|event| match event {
@@ -463,17 +486,10 @@ impl Editor {
                 }
                 return;
             }
-            let normalized = Modifiers {
-                command: modifiers.command,
-                alt: modifiers.alt,
-                shift: modifiers.shift,
-                ctrl: cfg!(target_os = "macos") && modifiers.ctrl,
-                ..Modifiers::NONE
-            };
             self.edit = Some(Edit::Capture(
                 id,
                 slot,
-                Some(KeyboardShortcut::new(normalized, key)),
+                Some(KeyboardShortcut::new(keys::held(modifiers), key)),
             ));
         }
     }
@@ -656,8 +672,10 @@ impl Editor {
         let (conflicts, button, allowed, clear) = match self.edit {
             Some(Edit::Capture(current, slot, binding)) if current == id => {
                 let valid = binding.is_some_and(|binding| valid_capture(id, slot, binding));
-                let conflicts =
-                    binding.map_or_else(Vec::new, |binding| prefs.conflicts_for(id, slot, binding));
+                // A refused key has nothing to replace.
+                let conflicts = binding
+                    .filter(|_| valid)
+                    .map_or_else(Vec::new, |binding| prefs.conflicts_for(id, slot, binding));
                 let self_conflict = conflicts.iter().any(|&(other, _)| other == id);
                 ui.label(match binding {
                     Some(binding) => format!(
@@ -667,8 +685,19 @@ impl Editor {
                     ),
                     None => tr("Press keys…").to_owned(),
                 });
-                if binding.is_some() && !valid {
-                    ui.colored_label(theme::WARNING, tr("Reserved shortcut"));
+                if let Some(binding) = binding
+                    && !valid
+                {
+                    let reason = match keys::refusal(id, binding) {
+                        Some(Refusal::Navigation) => {
+                            tr("This key moves the selection here").to_owned()
+                        }
+                        Some(Refusal::Reserved(system)) => {
+                            format!("{} · {system}", tr("Reserved shortcut"))
+                        }
+                        _ => tr("Reserved shortcut").to_owned(),
+                    };
+                    ui.colored_label(theme::WARNING, reason);
                 } else if self_conflict {
                     ui.colored_label(theme::WARNING, tr("The same action already uses this key"));
                 }
@@ -736,34 +765,20 @@ impl Editor {
                 self.clear(prefs);
                 ui.ctx().request_repaint();
             }
+            // Escape itself ends the capture.
+            if let Some(Edit::Capture(id, slot, _)) = self.edit
+                && ui.button(tr("Assign Esc")).clicked()
+            {
+                let escape = KeyboardShortcut::new(Modifiers::NONE, Key::Escape);
+                self.edit = Some(Edit::Capture(id, slot, Some(escape)));
+            }
         });
     }
 }
 
 pub(super) fn valid_capture(id: Shortcut, slot: Slot, binding: KeyboardShortcut) -> bool {
-    let key = binding.logical_key;
-    let modifiers = binding.modifiers;
-    if (id.is_envelope()
-        || crate::edit_grid::GRID_KEYS.contains(&id)
-        || crate::palette::SessionStep::ALL
-            .iter()
-            .any(|(_, shortcut, ..)| id == *shortcut))
-        && binding == KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
-    {
-        return false;
-    }
-    if matches!(id, UserTool(_))
-        && (binding == KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
-            || (modifiers == Modifiers::COMMAND
-                && matches!(
-                    key,
-                    Key::D | Key::F | Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 | Key::Num5
-                ))
-            || (modifiers == Modifiers::NONE && key == Key::F2))
-    {
-        return false;
-    }
-    !id.is_fixed() && (slot.default_binding(id) == Some(binding) || valid_replacement(id, binding))
+    !id.is_fixed()
+        && (slot.default_binding(id) == Some(binding) || keys::refusal(id, binding).is_none())
 }
 
 #[cfg(test)]
