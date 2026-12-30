@@ -123,19 +123,20 @@ impl Editor {
                     }),
                 }));
             }
-            ui.add(egui::Label::new(NAME).truncate())
-                .on_hover_text("Blends the loop's end into its start (forward loops)");
+            ui.add(egui::Label::new(NAME).truncate()).on_hover_text(loc(
+                "Blends the loop's end into its start (forward loops)",
+            ));
         });
         ui.horizontal_wrapped(|ui| {
             for (name, help, frames) in [
                 (
-                    "Snap to zero",
-                    "Move Start, End and the loop to the nearest zero crossing",
+                    loc("Snap to zero"),
+                    loc("Move Start, End and the loop to the nearest zero crossing"),
                     edges.map(|edges| edges.snapped),
                 ),
                 (
-                    "Trim silence",
-                    "Move Start and End to where the sound begins and fades out (−48 dB)",
+                    loc("Trim silence"),
+                    loc("Move Start and End to where the sound begins and fades out (−48\u{2009}dB)"),
                     edges.and_then(|edges| edges.trimmed),
                 ),
             ] {

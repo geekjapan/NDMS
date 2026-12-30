@@ -74,54 +74,7 @@ impl AsRef<[[f32; 2]]> for SampleCandidate {
     }
 }
 
-pub(crate) fn detect_root(file_name: &str) -> Option<u8> {
-    let name = std::path::Path::new(file_name).file_stem()?.to_str()?;
-    let mut result = None;
-    let mut previous = None;
-    for (position, letter) in name.char_indices() {
-        let may_start = previous.is_none_or(|previous: char| !previous.is_ascii_alphanumeric());
-        previous = Some(letter);
-        if !may_start {
-            continue;
-        }
-        let pitch = match letter.to_ascii_uppercase() {
-            'C' => 0,
-            'D' => 2,
-            'E' => 4,
-            'F' => 5,
-            'G' => 7,
-            'A' => 9,
-            'B' => 11,
-            _ => continue,
-        };
-        let mut ending = name[position + letter.len_utf8()..].chars().peekable();
-        let accidental = match ending.peek() {
-            Some('#' | '♯') => {
-                ending.next();
-                1
-            }
-            Some('b' | '♭') => {
-                ending.next();
-                -1
-            }
-            _ => 0,
-        };
-        let sign = if ending.peek() == Some(&'-') {
-            ending.next();
-            -1
-        } else {
-            1
-        };
-        if let Some(octave) = ending.next().and_then(|octave| octave.to_digit(10))
-            && ending.peek().is_none_or(|next| !next.is_ascii_digit())
-            && let Ok(note) = u8::try_from((sign * octave as i32 + 1) * 12 + pitch + accidental)
-            && note <= 127
-        {
-            result = Some(note);
-        }
-    }
-    result
-}
+pub(crate) use ndms_instruments::detect_root;
 
 impl AnalysisPanel {
     pub(crate) fn prepare_mcp_samples(

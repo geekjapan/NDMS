@@ -5,6 +5,7 @@
 mod cache;
 mod files;
 mod load;
+mod named;
 mod relink;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +24,7 @@ use super::{MosaicAddress, MosaicLoader, MosaicProgress, soundfont::SoundFont};
 pub use files::{
     MosaicFile, MosaicFontRange, MosaicSoundFont, map_mosaic_files, mosaic_escape_field,
 };
+pub use named::mosaic_program_with_named_roots;
 
 // Match the authoring limits when opening a saved program, too.
 const MAX_FILES: usize = 4096;
@@ -70,6 +72,8 @@ pub(super) struct Zone {
     pub exclusive: i32,
     pub off_by: i32,
     pub off_normal: bool,
+    /// The note in the name of the file this zone was made from.
+    pub named_root: Option<u8>,
 }
 
 impl Zone {
@@ -266,7 +270,7 @@ impl MosaicLayout {
             })
             .collect();
         layout.summary = program.describe();
-        layout.zones = program.zone_layout();
+        layout.zones = program.zone_layout(&files);
         layout.import = ImportInfo::read(text);
         layout.soundfont = relink::LinkedFont::read(text, files);
         Ok(layout)
@@ -292,6 +296,8 @@ pub struct MosaicZoneLayout {
     pub step: usize,
     pub exclusive_group: i32,
     pub off_by: i32,
+    /// The note in the name of the file this zone was made from.
+    pub named_root: Option<u8>,
 }
 
 impl MosaicZoneLayout {
@@ -585,6 +591,7 @@ pub fn mosaic_program_with_samples(text: &str, samples: &[Option<usize>]) -> Str
             })
         })
         .collect();
+    let text = &named::keep(text);
     let mut program = String::with_capacity(text.len());
     let mut samples = samples.iter();
     let mut missing = 0;
@@ -725,6 +732,7 @@ impl Program {
                     exclusive: int("excl", 0.0),
                     off_by: int("off", 0.0),
                     off_normal: values("om", 0.0) >= 0.5,
+                    named_root: named::read(fields.clone()),
                 }),
                 // A newer program still loads the part that is known here (MosaicProgram.h).
                 _ => {}
@@ -745,11 +753,11 @@ impl Program {
     }
 
     pub(super) fn layout(text: &str) -> Result<Vec<MosaicZoneLayout>, InstrumentError> {
-        let (program, _) = Self::parse(text)?;
-        Ok(program.zone_layout())
+        let (program, files) = Self::parse(text)?;
+        Ok(program.zone_layout(&files))
     }
 
-    fn zone_layout(self) -> Vec<MosaicZoneLayout> {
+    fn zone_layout(self, files: &[Reference]) -> Vec<MosaicZoneLayout> {
         self.zones
             .into_iter()
             .map(|zone| MosaicZoneLayout {
@@ -770,6 +778,9 @@ impl Program {
                 step: zone.step,
                 exclusive_group: zone.exclusive,
                 off_by: zone.off_by,
+                named_root: zone
+                    .named_root
+                    .or_else(|| named::note(&files[zone.file].reference)),
             })
             .collect()
     }

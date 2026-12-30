@@ -1159,6 +1159,7 @@ pub(crate) fn assign_zone(
     changes: &MosaicZoneEdit,
     asset: PreparedAudio,
     detected_root: u8,
+    name: &str,
 ) -> Result<(), SessionError> {
     edit_program(candidate, track, |candidate, index, records| {
         let files = records.count("file");
@@ -1175,6 +1176,9 @@ pub(crate) fn assign_zone(
         fields.set("root", detected_root);
         fields.set("klo", detected_root);
         fields.set("khi", detected_root);
+        if let Some(named) = ndms_instruments::detect_root(name) {
+            fields.set("named", named);
+        }
         fields.zone(changes, records.count("group"))?;
         let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
             "prepared sample has non-UTF-8 reference",

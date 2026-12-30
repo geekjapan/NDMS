@@ -11,6 +11,7 @@ use serde_json::json;
 use super::*;
 mod drops;
 mod picker;
+mod pitch_tools;
 mod sample_tools;
 mod sounds;
 use crate::devices_editor::{

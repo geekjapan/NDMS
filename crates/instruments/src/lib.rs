@@ -25,6 +25,8 @@ pub use physical::{PHYSICAL_SCOPE_VALUES, physical_partials};
 pub use pitch_wheel::PitchWheel;
 mod rhythm;
 pub use rhythm::{render_rhythm_voice, rhythm_voice_row};
+mod root_name;
+pub use root_name::detect_root;
 mod sample_edges;
 pub use sample_edges::{snap_to_zero, snap_to_zero_with, trim_silence, trim_silence_with};
 mod sampler;
@@ -50,8 +52,8 @@ pub use mosaic::{
     MosaicFontRange, MosaicGroupLayout, MosaicLayout, MosaicLoader, MosaicProgress, MosaicReadback,
     MosaicSoundFont, MosaicSourceKey, MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout,
     MosaicZoneSample, map_mosaic_files, mosaic_bundle_sample_index, mosaic_escape_field,
-    mosaic_program_lines, mosaic_program_summary, mosaic_program_text, mosaic_program_with_samples,
-    mosaic_zone_layout, read_mosaic_program, read_mosaic_program_samples, read_mosaic_zone_sample,
+    mosaic_program_lines, mosaic_program_summary, mosaic_program_text,
+    mosaic_program_with_named_roots, mosaic_program_with_samples, mosaic_zone_layout, read_mosaic_program, read_mosaic_program_samples, read_mosaic_zone_sample,
     with_mosaic_program,
 };
 pub use pendulum::{

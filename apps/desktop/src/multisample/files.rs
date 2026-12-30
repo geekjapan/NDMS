@@ -420,10 +420,12 @@ pub(super) fn prepare(
     if !slots.iter().any(Option::is_some) {
         return Err("None of the samples could be read.".into());
     }
+    let names: Vec<_> = paths.iter().map(|path| name(path)).collect();
+    let program = ndms_instruments::mosaic_program_with_named_roots(program, &names);
     let program = if slots.contains(&None) {
-        ndms_instruments::mosaic_program_with_samples(program, &slots)
+        ndms_instruments::mosaic_program_with_samples(&program, &slots)
     } else {
-        program.to_owned()
+        program
     };
     PreparedFactoryMosaicPreset::from_import(program, samples.into_files(), Vec::new())
         .map_err(|error| error.to_string())
@@ -435,13 +437,15 @@ pub(crate) fn prepare_single(
     cancelled: impl Fn() -> bool,
 ) -> Result<PreparedFactoryMosaicPreset, String> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let file_name = name(path);
     let program = format!(
         "mosaic 1\nname {}\nsource sample {}\ngroup name=Sample\nfile {}0\nzone f=0 root={}\n",
         ndms_mcp::mosaic_escape(&stem),
-        ndms_mcp::mosaic_escape(&name(path)),
+        ndms_mcp::mosaic_escape(&file_name),
         ndms_instruments::MOSAIC_SAMPLE_PREFIX,
-        crate::analysis::detect_root(&name(path)).unwrap_or(60),
+        ndms_instruments::detect_root(&file_name).unwrap_or(60),
     );
+    let program = ndms_instruments::mosaic_program_with_named_roots(&program, &[file_name]);
     let mut samples = SfzSamples::default();
     let file = open_sample(path).map_err(|error| format!("{} · {error}", name(path)))?;
     if !samples.add(file, cancelled)? {

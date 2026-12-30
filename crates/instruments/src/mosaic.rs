@@ -28,7 +28,7 @@ pub use self::program::{
     MosaicLayout, MosaicReadback, MosaicSoundFont, MosaicSourceKey, MosaicWaveformSource,
     MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample, map_mosaic_files,
     mosaic_bundle_sample_index, mosaic_escape_field, mosaic_program_lines,
-    mosaic_program_with_samples,
+    mosaic_program_with_named_roots, mosaic_program_with_samples,
 };
 pub use loading::{MosaicAddress, MosaicLoader, MosaicProgress};
 
@@ -105,6 +105,13 @@ impl<'a> MosaicActivity<'a> {
         (self.voices() > 0 && self.scope[12] == zone as f32)
             .then_some(self.scope[7])
             .filter(|at| (0.0..=1.0).contains(at))
+    }
+
+    /// The pitch of the loudest voice.
+    pub fn note(self) -> Option<f32> {
+        (self.voices() > 0)
+            .then_some(self.scope[10])
+            .filter(|note| *note >= 0.0)
     }
 
     pub fn key(self, key: u8) -> bool {

@@ -672,6 +672,7 @@ fn zone(file: &SheetFile) -> MosaicZoneLayout {
         step: usize::from(file.round_robin),
         exclusive_group: 0,
         off_by: 0,
+        named_root: None,
     }
 }
 

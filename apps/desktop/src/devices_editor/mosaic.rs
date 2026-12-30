@@ -399,6 +399,37 @@ impl Editor {
                                     changes: Some(changes),
                                 }));
                             }
+                            // Pitch tools: MosaicInstrumentCard.cs 633-641.
+                            let playing = activity.and_then(MosaicActivity::note);
+                            if let Some(root) =
+                                super::sampler::keyboard::show(ui, zone.root, None, playing)
+                                && root != zone.root
+                            {
+                                commands.push(target.command(MosaicEdit::Zone {
+                                    index: selected,
+                                    changes: Some(MosaicZoneEdit {
+                                        root: Some(root),
+                                        ..Default::default()
+                                    }),
+                                }));
+                            }
+                            let detected = zone.named_root;
+                            let button = egui::Button::new(loc("Detect from file name"))
+                                .selected(detected == Some(zone.root));
+                            if ui
+                                .add_enabled(detected.is_some(), button)
+                                .on_hover_text(loc("Make the note in the zone's file name its root"))
+                                .clicked()
+                                && let Some(root) = detected
+                            {
+                                commands.push(target.command(MosaicEdit::Zone {
+                                    index: selected,
+                                    changes: Some(MosaicZoneEdit {
+                                        root: Some(root),
+                                        ..Default::default()
+                                    }),
+                                }));
+                            }
                         });
                     });
                     self.waveform.playhead = activity.and_then(|now| now.position(selected));

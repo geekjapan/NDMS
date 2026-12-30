@@ -858,8 +858,13 @@ device.fusion.smooth	Smooth
 device.fusion.solo	Solo
 device.fusion.voice	Voice
 device.lens.no_key	No key
+device.mosaic.blends_the_loops_end_into	Blends the loop's end into its start (forward loops)
+device.mosaic.click_a_key_to_make	Click a key to make it the selected zone's root
 device.mosaic.detect_from_file_name	Detect from file name
 device.mosaic.empty	Empty
+device.mosaic.make_the_note_in_the	Make the note in the zone's file name its root
+device.mosaic.move_start_and_end_to	Move Start and End to where the sound begins and fades out (−48 dB)
+device.mosaic.move_start_end_and_the	Move Start, End and the loop to the nearest zero crossing
 device.mosaic.open_in_sample	Open in Sample
 device.mosaic.snap_to_zero	Snap to zero
 device.mosaic.trim_silence	Trim silence
