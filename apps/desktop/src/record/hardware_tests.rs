@@ -534,6 +534,8 @@ fn pair(left: u16) -> ndms_io::ChannelPair {
 }
 
 /// A take from a synthetic input while a device with six outputs plays into memory.
+type RecordedTrack = (usize, Vec<[f32; 2]>);
+
 struct RoutedTake {
     ctx: Context,
     app: Desktop,
@@ -613,7 +615,7 @@ impl RoutedTake {
     }
 
     /// End the take and return what the device played and what each armed track recorded.
-    fn stop(mut self) -> (Vec<[f32; 6]>, Vec<(usize, Vec<[f32; 2]>)>) {
+    fn stop(mut self) -> (Vec<[f32; 6]>, Vec<RecordedTrack>) {
         assert_eq!(self.heard.len(), self.signal.len());
         arrangement_tests::stop_take(&mut self.app, &self.ctx);
         let Phase::Review(review) = &self.app.recording.phase else {
