@@ -93,7 +93,8 @@ pub(super) fn show(
         draw(ui, bounds, plot, display, effective, active);
     }
 
-    let unit = Quantity::Linear(0., 100., "%", 1);
+    // Whole percent (FluxInstrumentCard.cs:175-176). With tenths, 100 beside 100 left the card.
+    let unit = Quantity::Linear(0., 100., "%", 0);
     let labels = ["Vector X", "Vector Y"];
     graph_entry::instrument_pad(
         ui,
