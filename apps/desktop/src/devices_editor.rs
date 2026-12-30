@@ -804,6 +804,22 @@ impl DeviceEditor {
         self.plugins.select_discovered_plugin(session, format, path);
     }
 
+    /// Asks for the approval of an Audio Unit that macOS lists.
+    pub(crate) fn select_registered_unit(
+        &mut self,
+        session: &ProjectSession,
+        unit: ndms_plugins::RegisteredUnit,
+    ) {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        self.plugins.select_registered_unit(session, unit);
+    }
+
     pub(crate) fn review_discovered_plugins(
         &mut self,
         ui: &mut egui::Ui,

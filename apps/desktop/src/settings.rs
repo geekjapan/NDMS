@@ -2082,6 +2082,26 @@ impl Language {
                 "スキャン前に各バイナリーを確認してください。"
             }
             "Review binary" => "バイナリーを確認",
+            "Audio Units on this Mac" => "この Mac の Audio Unit",
+            "The Audio Units on this Mac could not be listed." => {
+                "この Mac の Audio Unit を一覧にできませんでした。"
+            }
+            "No Audio Units found." => "Audio Unit が見つかりませんでした。",
+            "Find an Audio Unit" => "Audio Unit を検索",
+            "Review Audio Unit" => "Audio Unit を確認",
+            "macOS supplies this Audio Unit." => "macOS に付属する Audio Unit です。",
+            "An installed app supplies this Audio Unit. macOS runs it in a separate process." => {
+                "インストール済みのアプリに含まれる Audio Unit です。macOS が別のプロセスで動かします。"
+            }
+            "This Audio Unit comes from a bundle that needs a review." => {
+                "この Audio Unit を使うには、バンドルの確認が必要です。"
+            }
+            "NDMS could not find the bundle of this Audio Unit. Add its folder to the scan folders." => {
+                "この Audio Unit のバンドルが見つかりません。保存先のフォルダーをスキャン対象に追加してください。"
+            }
+            "Approve this Audio Unit before loading its code." => {
+                "この Audio Unit は、承認すると読み込めるようになります。"
+            }
             "Open a project or wait for the current binary scan to finish." => {
                 "プロジェクトを開くか、実行中のバイナリーのスキャンが完了するまでお待ちください。"
             }
@@ -4622,8 +4642,15 @@ impl Settings {
                                     self.plugin_scan_root.as_deref(),
                                 );
                                 if let Some((editor, session)) = plugin_target.as_mut() {
-                                    if let Some((format, path)) = selected {
-                                        editor.select_discovered_plugin(session, format, path);
+                                    if let Some(selected) = selected {
+                                        match selected {
+                                            plugin_scan::Candidate::File(format, path) => {
+                                                editor.select_discovered_plugin(session, format, path)
+                                            }
+                                            plugin_scan::Candidate::Unit(unit) => {
+                                                editor.select_registered_unit(session, unit)
+                                            }
+                                        }
                                         ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                                     }
                                     if let Some(roots) = editor.review_discovered_plugins(
