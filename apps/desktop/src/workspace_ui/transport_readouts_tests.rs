@@ -245,6 +245,59 @@ fn f0138_transport_drags_commit_one_edit_and_preserve_legacy_meter_parts() {
 }
 
 #[test]
+fn f0138_bar_lines_follow_a_signature_while_it_is_dragged() {
+    let mut ui = Harness::new(ProjectDocument::new());
+    ui.app.dispatch(Action::Seek(6.5), &ui.ctx);
+    let bars = |ui: &Harness| {
+        let song = &ui.app.workspace.as_ref().unwrap().song;
+        let second = [&song.bars, &song.meter].map(|map| map.beat_at_bar(1));
+        (second, song.meter.at_beat(0.0).marker.denominator)
+    };
+    let shown = |output: &FullOutput| node(output, POSITION).1.value().unwrap().to_owned();
+    let start = ui.frame(vec![]);
+    assert_eq!(
+        (bars(&ui), shown(&start).as_str()),
+        (([4.0, 4.0], 4), "2.3.50 bars")
+    );
+    let stamp = ui.session().stamp();
+
+    let numerator = bounds(node(&start, NUMERATOR).1).center();
+    let at = |steps: f32| Event::PointerMoved(numerator - vec2(0.0, 2.0 * steps));
+    ui.frame(vec![at(0.0), pointer(numerator, true)]);
+    ui.frame(vec![at(4.0)]);
+    for (steps, second, position) in [(-1.0, 3.0, "3.1.50 bars"), (2.0, 6.0, "2.1.50 bars")] {
+        ui.frame(vec![at(steps)]);
+        let output = ui.frame(vec![]);
+        assert_eq!(bars(&ui), ([second, second], 4));
+        assert_eq!(shown(&output), position);
+        assert_eq!(ui.session().stamp(), stamp);
+        assert!(!ui.session().can_undo());
+    }
+
+    // Escape gives the saved signature back.
+    ui.frame(vec![Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    ui.frame(vec![]);
+    assert_eq!(bars(&ui), ([4.0, 4.0], 4));
+    ui.frame(vec![pointer(numerator - vec2(0.0, 4.0), false)]);
+    assert_eq!(ui.session().stamp(), stamp);
+
+    // The written bar follows the lower number, and the release is one step.
+    ui.drag(DENOMINATOR, vec2(0.0, -10.0), 8.0);
+    ui.frame(vec![]);
+    assert_eq!(bars(&ui), ([4.0, 2.0], 8));
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    ui.frame(vec![]);
+    assert_eq!(bars(&ui), ([4.0, 4.0], 4));
+    assert!(!ui.session().can_undo());
+}
+
+#[test]
 fn f0075_bpm_entry_keeps_the_exported_sample_through_history_and_reopen() {
     let folder = tempfile::tempdir().unwrap();
     let bundle = folder.path().join("Tempo.nota");

@@ -352,6 +352,9 @@ impl Desktop {
                 self.settings.current.piano_roll_velocity_wheel_reversed,
             );
             self.transport(ctx, actions);
+            if let Some(workspace) = &mut self.workspace {
+                transport_readouts::follow_dragged_meter(ctx, workspace);
+            }
             let detail_docked = self.detail_docked();
             self.cancel_hidden_automation();
             let full_width_docks =

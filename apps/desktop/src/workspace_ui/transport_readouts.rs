@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Ui, WidgetInfo, WidgetType};
 use ndms_session::{Command, Stamp};
-use ndms_transport::MeterMarker;
+use ndms_transport::{MeterMap, MeterMarker};
 
 use super::project_focus;
 use crate::{
@@ -118,12 +118,24 @@ pub(super) fn meter(
 ) -> Option<Command> {
     let language_text = language.text("The time signature track controls this meter.");
     let response = ui.add_enabled_ui(!locked, |ui| {
-        let numerator =
-            committed(Field::Numerator.show(ui, f64::from(meter.numerator), stamp, language));
+        let numerator = Field::Numerator.show(ui, f64::from(meter.numerator), stamp, language);
         ui.label(secondary("/"));
         let denominator =
-            committed(Field::Denominator.show(ui, f64::from(meter.denominator), stamp, language));
-        (numerator, denominator)
+            Field::Denominator.show(ui, f64::from(meter.denominator), stamp, language);
+        let under_pointer = MeterMarker::new(
+            0,
+            dragged(&numerator).unwrap_or(meter.numerator),
+            dragged(&denominator).unwrap_or(meter.denominator),
+        );
+        if dragged(&numerator).or(dragged(&denominator)).is_some() {
+            let drag = DraggedMeter {
+                stamp,
+                marker: under_pointer,
+                fresh: true,
+            };
+            ui.data_mut(|data| data.insert_temp(DraggedMeter::id(), drag));
+        }
+        (committed(numerator), committed(denominator))
     });
     if locked {
         response.response.on_disabled_hover_text(language_text);
@@ -137,6 +149,65 @@ pub(super) fn meter(
         denominator: u8::try_from(denominator.map_or(meter.denominator, |value| value as u32))
             .ok()?,
     })
+}
+
+/// The signature under the pointer, until the drag ends.
+#[derive(Clone, Copy)]
+struct DraggedMeter {
+    stamp: Stamp,
+    marker: MeterMarker,
+    /// Written in this frame. A drag that wrote nothing since has ended.
+    fresh: bool,
+}
+
+impl DraggedMeter {
+    fn id() -> egui::Id {
+        egui::Id::new("dragged-time-signature")
+    }
+}
+
+/// Bar lines and bar numbers follow a signature while it is dragged (MainWindow.axaml.cs 330-337).
+/// The project changes once, when the drag ends.
+pub(super) fn follow_dragged_meter(ctx: &egui::Context, workspace: &mut Workspace) {
+    let id = DraggedMeter::id();
+    let Some(drag) = ctx.data_mut(|data| {
+        let drag = data.get_temp::<DraggedMeter>(id);
+        data.remove::<DraggedMeter>(id);
+        drag
+    }) else {
+        return;
+    };
+    // An edit has read the song again.
+    if drag.stamp != workspace.session.stamp() {
+        return;
+    }
+    let meter = if drag.fresh {
+        MeterMap::from_manifest(&serde_json::json!({"transport": {
+            "timeSigNumerator": drag.marker.numerator,
+            "timeSigDenominator": drag.marker.denominator,
+        }}))
+    } else {
+        MeterMap::from_manifest(workspace.session.document().manifest())
+    };
+    if let Ok(meter) = meter {
+        workspace.song.bars = meter.screen_bars();
+        workspace.song.meter = meter;
+    }
+    if drag.fresh {
+        let shown = DraggedMeter {
+            fresh: false,
+            ..drag
+        };
+        ctx.data_mut(|data| data.insert_temp(id, shown));
+    }
+    ctx.request_repaint();
+}
+
+fn dragged(gesture: &Option<Gesture>) -> Option<u32> {
+    match gesture {
+        Some(Gesture::Drag { bpm, .. }) => Some(*bpm as u32),
+        _ => None,
+    }
 }
 
 fn committed(gesture: Option<Gesture>) -> Option<f64> {
