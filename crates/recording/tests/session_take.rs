@@ -4,7 +4,7 @@ use ndms_media::Audio;
 use ndms_midi::{LaneOutput, MidiEvent, MidiEventKind, MidiTimeline};
 use ndms_project::ProjectDocument;
 use ndms_recording::{AudioRoute, MidiMode, MidiRoute, RecordingConfig, Source, open};
-use ndms_session::{ProjectSession, SessionTakeFollow, SessionTakeKind, SessionTakePlan};
+use ndms_session::{Command, ProjectSession, SessionTakeFollow, SessionTakeKind, SessionTakePlan};
 use ndms_transport::TempoMap;
 use serde_json::json;
 
@@ -735,6 +735,30 @@ fn f2228_a_take_into_a_midi_clip_overdubs_its_loop() {
     assert_eq!(
         (session.document().manifest().clone(), session.stamp()),
         before
+    );
+}
+
+/// A take writes into the clip that it was planned over, not into one that took its place.
+#[test]
+fn f2228_a_take_never_writes_over_another_clip_of_the_same_length() {
+    let mut session = filled(1, json!({"scene":0,"lengthBeats":4,"notes":[]}));
+    let track = session.track_id(0).unwrap();
+    let mut plan = SessionTakePlan::new(&session, track, 0, RATE, BEFORE).unwrap();
+    let copy = Command::CopySessionSlot {
+        source_track: track,
+        source_scene: 1,
+        track,
+        scene: 0,
+        move_slot: false,
+    };
+    session.apply(session.stamp(), &[copy]).unwrap();
+    assert!(plan.follow_edit(&session));
+    let replaced = (session.document().manifest().clone(), session.stamp());
+    let events = note(60, 100, 700);
+    assert!(overdub(&mut session, plan, None, &events, 60_000).is_err());
+    assert_eq!(
+        (session.document().manifest().clone(), session.stamp()),
+        replaced
     );
 }
 

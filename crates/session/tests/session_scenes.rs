@@ -3,7 +3,7 @@
 use ndms_project::ProjectDocument;
 use ndms_session::{
     Command, DeviceKind, ProjectSession, SessionLandingRule, SessionScenePatch, SessionSlotPatch,
-    SessionTakeLength, SessionTakePlan, SessionTimeSignature,
+    SessionTakeLength, SessionTakePlan, SessionTimeSignature, UndoGroup,
 };
 use serde_json::{Value, json};
 
@@ -554,4 +554,58 @@ fn a_take_moves_to_the_launch_frame_with_its_length_and_landing_rule() {
     let moved = plan.launched_at(&session, 8 * BEAT).unwrap();
     assert_ne!(session.stamp(), plan.stamp);
     assert_eq!(moved.stamp, plan.stamp);
+}
+
+/// Two rows without clips differ by their settings alone, so only the history step shows that it
+/// moves them. A running take learns it from the step, also when the step is a group of edits.
+#[test]
+fn f2418_history_remembers_which_steps_move_rows() {
+    let mut session = fixture(json!([{"type":1,"instrument":{"kind":0}}]), json!({}), 2);
+    let named = SessionScenePatch {
+        name: Some("Verse".into()),
+        ..SessionScenePatch::default()
+    };
+    apply(
+        &mut session,
+        Command::SetSessionScene {
+            scene: 0,
+            settings: named,
+        },
+    );
+    let moves_rows = |session: &ProjectSession, redo| {
+        let impact = session.history_take_impact(redo).unwrap();
+        impact.unwrap().scenes
+    };
+    assert!(!moves_rows(&session, false));
+
+    let mut group = UndoGroup::default();
+    for command in [
+        Command::SetSessionLaunchQuant { beats: 1.0 },
+        Command::MoveSessionScene { from: 0, to: 1 },
+    ] {
+        group
+            .commit(&mut session, |session| {
+                let preview = session.preview(session.stamp(), std::slice::from_ref(&command))?;
+                session.commit_preview(preview)
+            })
+            .unwrap();
+    }
+    assert_eq!(session.history_depth(), (2, 0));
+    assert!(moves_rows(&session, false));
+    session.undo(session.stamp()).unwrap();
+    assert!(moves_rows(&session, true));
+    assert!(!moves_rows(&session, false));
+    session.redo(session.stamp()).unwrap();
+    assert!(moves_rows(&session, false));
+
+    // Saving rewrites the history, the step to undo as well as the step to redo.
+    let temp = tempfile::tempdir().unwrap();
+    for (name, redo) in [("moved.nota", false), ("undone.nota", true)] {
+        if redo {
+            session.undo(session.stamp()).unwrap();
+        }
+        let saved = ndms_storage::save_as(session.document(), &temp.path().join(name)).unwrap();
+        session.mark_saved_as(saved).unwrap();
+        assert!(moves_rows(&session, redo));
+    }
 }
