@@ -104,6 +104,10 @@ fn track_summary(strip: &Strip<'_>, language: Language) -> String {
 }
 
 impl Editor {
+    pub(in crate::studio) fn shows_track_headers(&self) -> bool {
+        self.view == View::Track && !self.detached
+    }
+
     pub(super) fn toggle(&mut self, view: View) {
         self.view = if self.view == view {
             View::Routes

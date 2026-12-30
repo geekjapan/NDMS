@@ -814,6 +814,22 @@ impl DeviceEditor {
         self.plugins.select_discovered_plugin(session, format, path);
     }
 
+    /// Asks for the approval of an Audio Unit that macOS lists.
+    pub(crate) fn select_registered_unit(
+        &mut self,
+        session: &ProjectSession,
+        unit: ndms_plugins::RegisteredUnit,
+    ) {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        self.plugins.select_registered_unit(session, unit);
+    }
+
     pub(crate) fn review_discovered_plugins(
         &mut self,
         ui: &mut egui::Ui,
@@ -2155,6 +2171,16 @@ impl DeviceEditor {
                         .device_meters
                         .as_ref()
                         .and_then(|meters| meters.wheels(chain.session, chain.track));
+                    // The wheel turns the instrument itself: some do not hear a MIDI one.
+                    let track_wheel = Some(
+                        self.device_meters
+                            .as_ref()
+                            .and_then(|meters| meters.pitch_wheel(chain.session, chain.track))
+                            .map_or(
+                                volt::wheel::Route::Track(chain.track, card.id),
+                                volt::wheel::Route::Rack,
+                            ),
+                    );
                     match instrument_kind {
                         Some(0) => synth::show(ui, card, chain, &params, commands, live, true),
                         Some(1) => self.sampler.show(
@@ -2182,7 +2208,7 @@ impl DeviceEditor {
                                 chain,
                                 &params,
                                 commands,
-                                aurora::Source::Track(live, wheels),
+                                aurora::Source::Track(live, wheels, track_wheel),
                             );
                         }
                         Some(volt::KIND) => {
@@ -2190,7 +2216,7 @@ impl DeviceEditor {
                                 scope: observed,
                                 wheels,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
-                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                                pitch_wheel: track_wheel,
                             };
                             volt::show(ui, card, chain, &params, commands, live, volt_view);
                         }
@@ -2199,7 +2225,7 @@ impl DeviceEditor {
                                 scope: observed,
                                 wheels,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
-                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                                pitch_wheel: track_wheel,
                             };
                             bass::show(ui, card, chain, &params, commands, live);
                         }
@@ -2217,7 +2243,7 @@ impl DeviceEditor {
                                 scope: observed,
                                 wheels,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
-                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                                pitch_wheel: track_wheel,
                             },
                         ),
                         Some(operator::KIND) => operator::show(
@@ -2235,7 +2261,7 @@ impl DeviceEditor {
                                 }),
                                 scope: observed,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
-                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                                pitch_wheel: track_wheel,
                             },
                         ),
                         Some(rhythm::KIND) => {
@@ -2266,8 +2292,12 @@ impl DeviceEditor {
                             chain,
                             &params,
                             commands,
-                            observed,
-                            live.map(|(_, rate, audio)| (rate, audio)),
+                            volt::Live {
+                                scope: observed,
+                                wheels,
+                                spectrum: live.map(|(_, rate, audio)| (rate, audio)),
+                                pitch_wheel: track_wheel,
+                            },
                         ),
                         Some(flux::KIND) => flux::show(
                             ui,

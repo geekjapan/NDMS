@@ -317,6 +317,7 @@ pub struct Sampler {
     controls_changed: bool,
     automation_tail: u64,
     bend_offset: f64,
+    pitch_preview: Option<f32>,
     glide: f64,
     envelope: Adsr,
     filter_env: Adsr,
@@ -594,6 +595,7 @@ impl Sampler {
             controls_changed: false,
             automation_tail: 0,
             bend_offset: (f64::from(params.bend) - 0.5) * 2.0 * f64::from(bend_range),
+            pitch_preview: None,
             filter_cutoff: exp_map(params.cutoff, 20.0, 20000.0),
             filter_k: 2.0 - 1.9 * f64::from(params.resonance),
             drive: if params.filterdrive > 0.001 {
@@ -737,6 +739,7 @@ impl Sampler {
             {
                 voice.key = key;
                 voice.velocity = velocity;
+                voice.key_up = false;
                 return;
             }
             for voice in &mut self.voices {
@@ -869,6 +872,20 @@ impl Params {
 }
 
 impl VoiceEngine for Sampler {
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
+    fn sync_pitch_preview(&mut self, wheel: Option<&crate::PitchWheel>) {
+        let preview = wheel.and_then(crate::PitchWheel::read);
+        self.controls_changed |= self.pitch_preview != preview;
+        self.pitch_preview = preview;
+    }
+
+    fn has_damper(&self) -> bool {
+        true
+    }
+
     fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
         crate::dsp::can_restart_release(index, bounds, 28, [self.params.rcurve, self.params.envexp])
     }
@@ -1084,20 +1101,16 @@ impl VoiceEngine for Sampler {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        let channel = event.channel.min(15);
-        let key = |id, pitch| Key { id, pitch, channel };
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: 0.0,
+                ..
             }
-            | MidiEventKind::NoteOff { note_id, pitch, .. } => self.note_off(key(note_id, pitch)),
+            | MidiEventKind::NoteOff { pitch, .. } => self.note_off(Key { pitch }),
             MidiEventKind::NoteOn {
-                note_id,
-                pitch,
-                velocity,
-            } => self.note_on(key(note_id, pitch), velocity, false),
+                pitch, velocity, ..
+            } => self.note_on(Key { pitch }, velocity, false),
             MidiEventKind::Controller {
                 controller: 128,
                 value,
@@ -1139,11 +1152,7 @@ impl VoiceEngine for Sampler {
             | MidiEventKind::AllNotesOff => self.all_notes_off(),
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
-                    if voice.key.channel == channel
-                        && voice.key.pitch == pitch
-                        && voice.envelope.playing()
-                        && !voice.sustained
-                    {
+                    if voice.key.pitch == pitch && voice.envelope.playing() && !voice.sustained {
                         voice.expression.set(
                             ExpressionDimension::Pressure,
                             velocity(value),
@@ -1153,16 +1162,13 @@ impl VoiceEngine for Sampler {
                 }
             }
             MidiEventKind::Expression {
-                note_id,
                 pitch,
                 dimension,
                 value,
+                ..
             } => {
                 for voice in &mut self.voices {
-                    if voice.key == key(note_id, pitch)
-                        && voice.envelope.playing()
-                        && !voice.sustained
-                    {
+                    if voice.key.pitch == pitch && voice.envelope.playing() && !voice.sustained {
                         voice.expression.set(dimension, value, self.global);
                     }
                 }
@@ -1173,18 +1179,14 @@ impl VoiceEngine for Sampler {
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
         if let Some(pitch) = self.pending_audition.take() {
-            self.note_on(
-                Key {
-                    pitch,
-                    ..Key::default()
-                },
-                1.0,
-                true,
-            );
+            self.note_on(Key { pitch }, 1.0, true);
         }
         let Some(audio) = &self.sample else { return };
         let source_ratio = f64::from(audio.sample_rate) / self.sample_rate;
         let controls_changed = std::mem::take(&mut self.controls_changed);
+        let bend_offset = self.pitch_preview.map_or(self.bend_offset, |bend| {
+            (f64::from(bend) - 0.5) * 2.0 * f64::from(self.bend_range)
+        });
         let loop_len = self.loop_region.end - self.loop_region.start;
         let lfo_inc = if self.params.lfosync > 0.5 {
             const DIVISIONS: [f64; 8] = [8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625];
@@ -1252,7 +1254,7 @@ impl VoiceEngine for Sampler {
                     } else {
                         voice.note
                     };
-                    let modulation = self.bend_offset
+                    let modulation = bend_offset
                         + voice.expression.bend()
                         + f64::from(lfo) * lfo_pitch
                         + f64::from(voice.pitch_env.level) * pitch_envelope;
@@ -1591,14 +1593,7 @@ mod tests {
                 48_000.,
             )
             .unwrap();
-            sampler.note_on(
-                Key {
-                    pitch: 60,
-                    ..Key::default()
-                },
-                1.,
-                false,
-            );
+            sampler.note_on(Key { pitch: 60 }, 1., false);
             sampler.render(&mut [[0.; 2]; 16]);
             let frame = sampler.sample_playheads().unwrap()[0] * 48_004.;
             assert!((frame - expected).abs() < 0.01, "{frame}");
@@ -1618,14 +1613,7 @@ mod tests {
         let mut sampler =
             Sampler::with_sample(&Value::Null, Some(audio), Some(&program.encode()), 48_000.)
                 .unwrap();
-        sampler.note_on(
-            Key {
-                pitch: 60,
-                ..Key::default()
-            },
-            1.,
-            false,
-        );
+        sampler.note_on(Key { pitch: 60 }, 1., false);
         let mut output = vec![[0.; 2]; 24_000];
         sampler.render(&mut output);
         assert!(output.iter().flatten().any(|v| v.abs() > 0.01));

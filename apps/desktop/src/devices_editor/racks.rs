@@ -797,9 +797,7 @@ fn child_device(
         bypassed: child.bypassed,
         sidechain_kind: (stage == DeviceKind::Audio
             && child.plugin_id.is_empty()
-            && DeviceKind::builtin_sidechain_part(child.kind, |index| {
-                child.params.get(index).copied()
-            }))
+            && DeviceKind::builtin_sidechain(child.kind))
         .then_some(child.kind),
         may_activate: may_activate || custom,
         custom,

@@ -928,7 +928,7 @@ impl McpServer {
             let scoped = crate::SelectedMidiOutput {
                 project_uid: port.project_uid.clone(),
                 handle: port.handle,
-                name: String::new(),
+                name: port.name.clone(),
                 allow_edit: false,
             };
             Some((routing.generation, scoped, access))

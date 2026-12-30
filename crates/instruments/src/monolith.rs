@@ -145,8 +145,6 @@ impl Ladder {
 struct Voice {
     held: [u8; 128],
     held_count: usize,
-    pedal_channels: u16,
-    deferred: [bool; 128],
     sounding: Option<u8>,
     velocity: f32,
     target: f64,
@@ -172,8 +170,6 @@ impl Default for Voice {
         Self {
             held: [0; 128],
             held_count: 0,
-            pedal_channels: 0,
-            deferred: [false; 128],
             sounding: None,
             velocity: 0.0,
             target: 0.0,
@@ -221,6 +217,7 @@ pub(crate) struct Monolith {
     voice: Voice,
     envelope_trace: [f32; 4],
     bend: f32,
+    pitch_preview: Option<f32>,
     mod_wheel: f32,
 }
 
@@ -231,8 +228,6 @@ impl Monolith {
         self.voice.sounding = None;
         self.voice.amp = Envelope::default();
         self.voice.filter = Envelope::default();
-        self.voice.pedal_channels = 0;
-        self.voice.deferred.fill(false);
         self.envelope_trace = IDLE_ENVELOPE_PAIR;
     }
 
@@ -251,6 +246,7 @@ impl Monolith {
             amp: params.amp(sample_rate),
             filter: params.filter(sample_rate),
             bend: params.bend,
+            pitch_preview: None,
             mod_wheel: params.modwheel,
             voice: Voice::default(),
             envelope_trace: IDLE_ENVELOPE_PAIR,
@@ -262,7 +258,6 @@ impl Monolith {
     fn note_on(&mut self, pitch: u8, velocity: f32) {
         let v = &mut self.voice;
         v.asleep = false;
-        v.deferred[usize::from(pitch)] = false;
         let fresh = v.held_count == 0;
         let repeat = v.held[..v.held_count].contains(&pitch);
         if !repeat {
@@ -373,6 +368,10 @@ impl Params {
 }
 
 impl VoiceEngine for Monolith {
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
     fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
         crate::dsp::can_restart_release(
             index,
@@ -429,11 +428,7 @@ impl VoiceEngine for Monolith {
                 velocity: 0.0,
                 ..
             } if pitch < 128 => {
-                if self.voice.pedal_channels != 0 {
-                    self.voice.deferred[usize::from(pitch)] = true;
-                } else {
-                    self.note_off(pitch);
-                }
+                self.note_off(pitch);
             }
             MidiEventKind::Controller {
                 controller: 1,
@@ -443,31 +438,6 @@ impl VoiceEngine for Monolith {
                 self.voice.asleep = false;
                 self.mod_wheel = value;
             }
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
-                ..
-            } => {
-                let mask = 1 << event.channel.min(15);
-                if value >= 0.5 {
-                    self.voice.pedal_channels |= mask;
-                } else {
-                    self.voice.pedal_channels &= !mask;
-                    if self.voice.pedal_channels == 0 {
-                        let deferred = std::mem::replace(&mut self.voice.deferred, [false; 128]);
-                        for (pitch, released) in deferred.into_iter().enumerate() {
-                            if released {
-                                self.note_off(pitch as u8);
-                            }
-                        }
-                    }
-                }
-            }
-            MidiEventKind::Controller {
-                controller: 128,
-                value,
-                ..
-            } => self.bend = 0.5 + value * 0.5,
             MidiEventKind::AllNotesOff => self.clear_notes(),
             _ => {}
         }
@@ -480,10 +450,9 @@ impl VoiceEngine for Monolith {
             return;
         }
         let sr = self.sample_rate;
+        let bend = self.pitch_preview.unwrap_or(self.bend);
         let pitch = pitch_ratio((f64::from(p.tune) - 0.5) * 5.0)
-            * pitch_ratio(
-                (f64::from(self.bend) - 0.5) * 2.0 * (2.0 + f64::from(p.bendrange) * 10.0),
-            );
+            * pitch_ratio((f64::from(bend) - 0.5) * 2.0 * (2.0 + f64::from(p.bendrange) * 10.0));
         let wave = [p.o1wave, p.o2wave, p.o3wave].map(|w| steps(w, 5.0));
         let [rm1, rm2, rm3] = [p.o1range, p.o2range, p.o3range]
             .map(|r| [0.0625, 0.25, 0.5, 1.0, 2.0, 4.0][steps(r, 5.0)]);

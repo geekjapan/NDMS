@@ -11,9 +11,9 @@ use ndms_project::ProjectDocument;
 use serde_json::Value;
 
 use crate::dsp::{
-    Adsr, Envelope, Expression, FilterCoefficients, FilterState, Held, Key, Stage, Sustain, VOICES,
-    exp_map, exp2_fast, expression_coeff, glide, note_frequency, phase_wrap, pitch_ratio,
-    poly_blep, rate, sin_phase_fast, steps, subtractive_env, velocity, voice_slot, xorshift32,
+    Adsr, Envelope, Expression, FilterCoefficients, FilterState, Held, Key, Stage, VOICES, exp_map,
+    exp2_fast, expression_coeff, glide, note_frequency, phase_wrap, pitch_ratio, poly_blep, rate,
+    sin_phase_fast, steps, subtractive_env, velocity, voice_slot, xorshift32,
 };
 use crate::scope::IDLE_ENVELOPE_PAIR;
 use crate::{InstrumentError, Registration, SynthScope, VoiceEngine, decode_params};
@@ -435,7 +435,6 @@ pub(crate) struct Volt {
     last_voice: Option<usize>,
     envelope_trace: [f32; 4],
     held: Held,
-    sustain: Sustain,
     beat: f64,
     samples_per_beat: f64,
     playing: bool,
@@ -544,7 +543,6 @@ impl Volt {
             last_voice: None,
             envelope_trace: IDLE_ENVELOPE_PAIR,
             held: Held::default(),
-            sustain: crate::dsp::Sustain::default(),
             beat: 0.0,
             samples_per_beat: 0.0,
             playing: false,
@@ -625,9 +623,6 @@ impl Volt {
     }
 
     fn note_on(&mut self, key: Key, vel: f32) {
-        while let Some(previous) = self.sustain.take_for_pitch(key.pitch) {
-            self.note_off(previous);
-        }
         let held = self.held.last().is_some();
         self.held.push(key, true);
         let target = note_frequency(key.pitch);
@@ -639,9 +634,6 @@ impl Volt {
         let voice = &mut self.voices[index];
         let legato = self.mono && self.legato && held && voice.amp.playing();
         if !legato {
-            if !self.mono {
-                self.sustain.forget(voice.note);
-            }
             let pitch = if self.glide < 1.0 && self.last_pitch > 0.0 {
                 self.last_pitch
             } else {
@@ -712,7 +704,6 @@ impl Volt {
         self.last_voice = None;
         self.envelope_trace = IDLE_ENVELOPE_PAIR;
         self.held = Held::default();
-        self.sustain = Sustain::default();
         self.global = [0.0; 3];
         self.pitch_wheel = 0.0;
     }
@@ -848,42 +839,23 @@ impl VoiceEngine for Volt {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        let channel = event.channel.min(15);
-        let key = |id, pitch| Key { id, pitch, channel };
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: 0.0,
+                ..
             }
-            | MidiEventKind::NoteOff { note_id, pitch, .. } => {
-                let key = key(note_id, pitch);
-                let sounding = self.held.contains(key)
-                    || self.voices.iter().any(|v| v.note == key && v.amp.playing());
-                if sounding && !self.sustain.defer(key) {
-                    self.note_off(key);
-                }
-            }
+            | MidiEventKind::NoteOff { pitch, .. } => self.note_off(Key { pitch }),
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: vel,
-            } => self.note_on(key(note_id, pitch), vel),
+                ..
+            } => self.note_on(Key { pitch }, vel),
             MidiEventKind::Controller {
                 controller: 1,
                 value,
                 ..
             } => self.mod_wheel = value,
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
-                ..
-            } => {
-                self.sustain.pedal(channel, value);
-                while let Some(key) = self.sustain.release_next() {
-                    self.note_off(key);
-                }
-            }
             MidiEventKind::Controller {
                 controller: 74,
                 value,
@@ -904,10 +876,7 @@ impl VoiceEngine for Volt {
             } => self.global[1] = value,
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
-                    if voice.note.channel == channel
-                        && voice.note.pitch == pitch
-                        && voice.amp.playing()
-                    {
+                    if voice.note.pitch == pitch && voice.amp.playing() {
                         voice.expression.set(
                             ExpressionDimension::Pressure,
                             velocity(value),
@@ -917,13 +886,13 @@ impl VoiceEngine for Volt {
                 }
             }
             MidiEventKind::Expression {
-                note_id,
                 pitch,
                 dimension,
                 value,
+                ..
             } => {
                 for voice in &mut self.voices {
-                    if voice.note == key(note_id, pitch) && voice.amp.playing() {
+                    if voice.note.pitch == pitch && voice.amp.playing() {
                         voice.expression.set(dimension, value, self.global);
                     }
                 }

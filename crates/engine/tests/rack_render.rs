@@ -1749,7 +1749,7 @@ fn observed_rack_children_take_actions_in_the_callback_without_heap_traffic() {
     assert_eq!(
         sent,
         [
-            0, 2, 3, 4, 7, 8, 9, 10, 11, 12, 14, 15, 16, 18, 19, 22, 23, 24, 25
+            0, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 22, 23, 24, 25
         ]
     );
     HEAP_OPS.set(Some(0));

@@ -867,6 +867,14 @@ impl AudioChild {
         matches!(self, Self::Effect(effect) if effect.sounds_without_input())
     }
 
+    pub(crate) fn is_settled(&self) -> Option<bool> {
+        match self {
+            Self::Effect(effect) => Some(effect.is_idle()),
+            Self::Bypassed | Self::UnavailableHosted => Some(true),
+            Self::Hosted(_) | Self::Custom(_) => None,
+        }
+    }
+
     pub(crate) fn observe(&mut self) -> crate::observation::AudioObservation {
         match self {
             Self::Effect(effect) => (effect.enable_observation(), effect.enable_nested_actions()),

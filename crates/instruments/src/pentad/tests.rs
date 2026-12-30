@@ -183,10 +183,15 @@ fn pentad_poly_allocation_sustain_and_transport_jump() {
     synth.render(&mut [[0.0; 2]; 192]);
     assert_eq!(synth.voices[0].note.pitch, 65);
     assert!(synth.voices[..5].iter().all(|voice| voice.gate));
-    synth.event(&pedal(127));
-    synth.event(&off(65));
+    let mut pedals = crate::pedals::Pedals::default();
+    let mut send = |synth: &mut Pentad, event| {
+        let event = pedals.message(event).unwrap();
+        pedals.hold(event, |event| synth.event(event));
+    };
+    send(&mut synth, pedal(127));
+    send(&mut synth, off(65));
     assert!(synth.voices[0].gate);
-    synth.event(&pedal(0));
+    send(&mut synth, pedal(0));
     assert!(!synth.voices[0].gate);
     synth.set_transport(4.0, 24_000.0, true);
     let mut frames = [[0.0; 2]; 192];

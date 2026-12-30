@@ -34,6 +34,8 @@ pub(super) enum LiveMix {
     Input(TrackId),
     MasterVolume,
     Device(TrackId, DeviceKind, usize, DeviceValue),
+    /// A value that a playing MIDI effect wrote to its own parameter.
+    Played(crate::played::PlayedParameter),
 }
 
 /// One value of a built-in device.
@@ -205,7 +207,7 @@ impl LiveMix {
             // The source is a manifest position, so [RecordSource] follows the track instead.
             Self::Input(_) => &["inputChannels", "inputFirst", "inputWidth"],
             Self::MasterVolume => &["masterVolume"],
-            Self::Send(..) | Self::ModWheel(_) | Self::Device(..) => &[],
+            Self::Send(..) | Self::ModWheel(_) | Self::Device(..) | Self::Played(_) => &[],
         }
     }
 
@@ -227,7 +229,8 @@ impl LiveMix {
             | Self::Loop
             | Self::CueVolume
             | Self::Metronome
-            | Self::MasterVolume => return Ok(None),
+            | Self::MasterVolume
+            | Self::Played(_) => return Ok(None),
         };
         snapshot
             .ids
@@ -600,6 +603,17 @@ fn copy_fields(row: &Value, target: &mut serde_json::Map<String, Value>, fields:
 
 impl Snapshot {
     pub(super) fn keep_live_mix(&self, live: &Self, mix: &[LiveMix]) -> Result<Self, SessionError> {
+        if mix
+            .iter()
+            .any(|control| matches!(control, LiveMix::Played(_)))
+        {
+            let mixer: Vec<_> = mix
+                .iter()
+                .filter(|control| !matches!(control, LiveMix::Played(_)))
+                .copied()
+                .collect();
+            return self.keep_played(live, mix)?.keep_live_mix(live, &mixer);
+        }
         if mix.is_empty() {
             return Ok(self.clone());
         }

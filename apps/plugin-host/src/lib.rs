@@ -2,6 +2,16 @@
 
 #[cfg(target_os = "macos")]
 mod au;
+#[cfg(any(
+    target_os = "macos",
+    all(
+        test,
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[path = "au/buses.rs"]
+mod au_buses;
 #[cfg(any(target_os = "macos", test))]
 #[path = "au/registry.rs"]
 mod au_registry;
@@ -63,8 +73,8 @@ mod hosted {
     use std::time::Instant;
 
     use ndms_plugins::{
-        BLOCK_FRAMES, BinaryFormat, PluginError, PluginHost, PluginId, StagedBinary, probe,
-        probe_binary, scan, scan_binary,
+        BLOCK_FRAMES, BinaryFormat, PluginError, PluginHost, PluginId, StagedBinary, UnitKey,
+        probe, probe_binary, registered_units as list_registered, scan, scan_binary,
         wire::{self, Reply, Request, WORKER_ARGUMENT},
     };
 
@@ -85,6 +95,12 @@ mod hosted {
             ["list"] => {
                 let descriptors = scan(&env::current_exe()?, TIMEOUT)?;
                 println!("{}", serde_json::to_string(&descriptors)?);
+                Ok(())
+            }
+            // Prints what macOS lists. This loads none of the units.
+            ["registered"] => {
+                let units = list_registered(&env::current_exe()?, TIMEOUT)?;
+                println!("{}", serde_json::to_string(&units)?);
                 Ok(())
             }
             ["probe", id] => {
@@ -109,7 +125,7 @@ mod hosted {
                 Ok(())
             }
             _ => Err(PluginError::InvalidRequest(
-                "usage: ndms-plugin-scan list [<format> <path>] | probe <id> [<path>]",
+                "usage: ndms-plugin-scan list [<format> <path>] | registered | probe <id> [<path>]",
             )),
         }
     }
@@ -212,16 +228,49 @@ mod hosted {
         Err(PluginError::Rejected("Audio Units require macOS".into()))
     }
 
+    #[cfg(target_os = "macos")]
+    fn registered_units(skip: usize) -> Result<Reply, PluginError> {
+        let units = au::registered_units();
+        let page = units.into_iter().skip(skip).take(wire::MAX_LISTED_UNITS);
+        Ok(Reply::Registered(page.collect()))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn registered_units(_skip: usize) -> Result<Reply, PluginError> {
+        Err(PluginError::Rejected("Audio Units require macOS".into()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_registered(
+        unit: UnitKey,
+        sample_rate: f64,
+    ) -> Result<Box<dyn PluginBackend>, PluginError> {
+        Unit::open_registered(unit, sample_rate)
+            .map(|unit| Box::new(unit) as Box<dyn PluginBackend>)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn open_registered(
+        _unit: UnitKey,
+        _sample_rate: f64,
+    ) -> Result<Box<dyn PluginBackend>, PluginError> {
+        Err(PluginError::Rejected("Audio Units require macOS".into()))
+    }
+
+    fn info(unit: Box<dyn PluginBackend>) -> Result<Reply, PluginError> {
+        let info = unit.info().clone();
+        unit.close()?;
+        Ok(Reply::Info(info))
+    }
+
     fn scan_worker() -> Result<(), PluginError> {
         let request = wire::read(&mut io::stdin().lock())?;
         let result = match request {
             Some(Request::Scan) => stock_catalog(),
-            Some(Request::Probe { id }) => {
-                open_stock(id, f64::from(SAMPLE_RATE)).and_then(|unit| {
-                    let info = unit.info().clone();
-                    unit.close()?;
-                    Ok(Reply::Info(info))
-                })
+            Some(Request::Probe { id }) => open_stock(id, f64::from(SAMPLE_RATE)).and_then(info),
+            Some(Request::ListRegistered { skip }) => registered_units(skip),
+            Some(Request::ProbeRegistered { unit }) => {
+                open_registered(unit, f64::from(SAMPLE_RATE)).and_then(info)
             }
             Some(Request::ScanBinary { format, path }) => wire::select_binary(format, &path)
                 .and_then(|path| match format {
@@ -236,11 +285,7 @@ mod hosted {
                 })
                 .map(Reply::Catalog),
             Some(Request::ProbeBinary { id, path }) => {
-                open_binary(id, &path, f64::from(SAMPLE_RATE)).and_then(|unit| {
-                    let info = unit.info().clone();
-                    unit.close()?;
-                    Ok(Reply::Info(info))
-                })
+                open_binary(id, &path, f64::from(SAMPLE_RATE)).and_then(info)
             }
             _ => Err(PluginError::Protocol("expected a scan or probe request")),
         };
@@ -271,6 +316,9 @@ mod hosted {
                 path,
                 sample_rate,
             }) => open_binary(id, &path, sample_rate),
+            Some(Request::OpenRegistered { unit, sample_rate }) => {
+                open_registered(unit, sample_rate)
+            }
             _ => Err(PluginError::Protocol("expected an open request")),
         };
         let mut unit = match opened {

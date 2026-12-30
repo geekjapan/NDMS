@@ -14,6 +14,10 @@ use std::collections::VecDeque;
 mod values;
 
 const FAILURE_LIMIT: u8 = 3;
+/// Each listening script has a process of its own that lasts until it stops. Nota keeps them all in
+/// one process and has no such number, so this only bounds what one project can hold: about 0.5 GiB
+/// of script memory at 16 MiB each.
+pub(super) const MAX_LISTENING: usize = 32;
 static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct ListenerPlayback<'a> {
@@ -879,6 +883,11 @@ impl ScriptPanel {
         inspection: &Arc<ScriptInspection>,
         samples: Option<Arc<SamplePublication>>,
     ) -> Result<(), String> {
+        if self.listening.watches.len() >= MAX_LISTENING {
+            return Err(
+                "Up to 32 scripts can listen at once. Stop one before you start another.".into(),
+            );
+        }
         let listener = host
             .start_listeners(session, bundle, inspection)
             .map_err(|error| error.to_string())?;
@@ -1093,8 +1102,11 @@ impl ScriptPanel {
                 Some(transport),
             )
             .and_then(|run| {
-                run.map(|run| samples::attach(run, watch.samples.as_ref()))
-                    .transpose()
+                run.map(|run| {
+                    let run = super::with_runtime(run, self.session_runtime.as_ref(), session)?;
+                    samples::attach(run, watch.samples.as_ref())
+                })
+                .transpose()
             });
         let run = match run {
             Ok(Some(run)) => Pending::spawn(
@@ -1159,7 +1171,7 @@ impl ScriptPanel {
                     // A Keep handler's own tempo write is already accounted for.
                     clock.bpm = next;
                 }
-                self.console.event(&name, &outcome.log, None);
+                self.console.event(&name, (&outcome).into(), None);
                 let edited = session.stamp() != before;
                 listening.last = Some((id, Ok(Completion::run(outcome, edited))));
                 if let Err(error) = listening.refresh(session) {
@@ -1175,7 +1187,7 @@ impl ScriptPanel {
                         ScriptError::Rejected(_) | ScriptError::Timeout | ScriptError::Session(_)
                     );
                 let error = error.to_string();
-                self.console.event(&name, &[], Some(&error));
+                self.console.event(&name, Default::default(), Some(&error));
                 if ended {
                     self.feedback = Some(Err(error));
                     listening.retain(|watch| watch.id != id);

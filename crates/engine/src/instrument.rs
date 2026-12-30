@@ -255,6 +255,18 @@ impl PlayedInstrument {
         self.instrument.reset();
     }
 
+    pub(crate) fn stop_keeping_effects(&mut self) {
+        self.bypass_fade = None;
+        self.chain.reset();
+        if let Some(wire) = &mut self.wire {
+            wire.clear();
+        }
+        if let Some(wire) = &mut self.loading_midi {
+            wire.clear();
+        }
+        self.instrument.reset_voices_for_stop();
+    }
+
     pub(crate) fn reset_at_loop_boundary(&mut self) {
         if let TrackInstrument::ExternalMidi(Some(output)) = &mut self.instrument {
             self.bypass_fade = None;
@@ -1441,7 +1453,7 @@ impl MidiRender {
                     || !matches!(
                         event.kind,
                         ndms_midi::MidiEventKind::Articulation { .. }
-                            | ndms_midi::MidiEventKind::ArticulationAction(_)
+                            | ndms_midi::MidiEventKind::ArticulationAction { .. }
                     )
             };
             self.timeline.arrangement_track_events_with_phase(

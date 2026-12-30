@@ -64,6 +64,7 @@ macro_rules! parameters {
             Parameter { id: stringify!($field), default: $default, units: "normalized" }
         ),*];
 
+        #[derive(Clone, Copy)]
         struct Params { $($field: f32,)* }
         impl Params {
             const FIELDS: [fn(&mut Self) -> &mut f32; BASE_COUNT + 6] = [$(|p| &mut p.$field),*];
@@ -798,8 +799,6 @@ pub(crate) struct Consort {
     voices: [Voice; VOICES],
     keys: sequence::Pitches,
     held: sequence::Pitches,
-    pedal_channels: u16,
-    deferred: u128,
     slots: [Slot; OSCILLATORS],
     slot_count: usize,
     rotate: usize,
@@ -814,6 +813,7 @@ pub(crate) struct Consort {
     transport_known: bool,
     playing: bool,
     smoothed: Option<Smoothed>,
+    pitch_preview: Option<f32>,
     // The bend and the pressure. The mod wheel is a control and outlasts a reset.
     reset_expression: [f32; 2],
     circuit_dirty: bool,
@@ -854,8 +854,6 @@ impl Consort {
             voices: std::array::from_fn(|_| Voice::default()),
             keys: sequence::Pitches::default(),
             held: sequence::Pitches::default(),
-            pedal_channels: 0,
-            deferred: 0,
             slots: [Slot::default(); OSCILLATORS],
             slot_count,
             rotate: 0,
@@ -870,6 +868,7 @@ impl Consort {
             transport_known: false,
             playing: false,
             smoothed: None,
+            pitch_preview: None,
             reset_expression: [p.bend, p.aftertouch],
             circuit_dirty: false,
             sequence_dirty: false,
@@ -964,8 +963,6 @@ impl Consort {
         self.keys.clear();
         self.held.clear();
         self.sequence.clear();
-        self.pedal_channels = 0;
-        self.deferred = 0;
         self.slots.fill(Slot::default());
         self.rotate = 0;
     }
@@ -1190,6 +1187,10 @@ fn start_poly(
 }
 
 impl VoiceEngine for Consort {
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
     fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
         crate::dsp::can_restart_release(
             index,
@@ -1306,7 +1307,6 @@ impl VoiceEngine for Consort {
             MidiEventKind::NoteOn {
                 pitch, velocity: v, ..
             } if pitch < 128 && v > 0.0 => {
-                self.deferred &= !(1 << pitch);
                 self.keys.push(pitch);
                 if self.sequence.settings.mode == 0 {
                     self.play_on(pitch, v);
@@ -1320,30 +1320,7 @@ impl VoiceEngine for Consort {
                 velocity: 0.0,
                 ..
             } if pitch < 128 => {
-                if self.pedal_channels != 0 {
-                    self.deferred |= 1 << pitch;
-                } else {
-                    self.key_off(pitch);
-                }
-            }
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
-                ..
-            } => {
-                let mask = 1 << event.channel.min(15);
-                if value >= 0.5 {
-                    self.pedal_channels |= mask;
-                } else {
-                    self.pedal_channels &= !mask;
-                    if self.pedal_channels == 0 {
-                        let mut deferred = std::mem::take(&mut self.deferred);
-                        while deferred != 0 {
-                            self.key_off(deferred.trailing_zeros() as u8);
-                            deferred &= deferred - 1;
-                        }
-                    }
-                }
+                self.key_off(pitch);
             }
             MidiEventKind::AllNotesOff => {
                 for voice in &mut self.voices {
@@ -1352,20 +1329,10 @@ impl VoiceEngine for Consort {
                 self.clear_playback();
             }
             MidiEventKind::Controller {
-                controller: 128,
-                value,
-                ..
-            } => self.params.bend = 0.5 + value * 0.5,
-            MidiEventKind::Controller {
                 controller: 1,
                 value,
                 ..
             } => self.params.modwheel = value,
-            MidiEventKind::Controller {
-                controller: 129,
-                value,
-                ..
-            } => self.params.aftertouch = value,
             _ => {}
         }
     }
@@ -1386,7 +1353,10 @@ impl VoiceEngine for Consort {
         } else {
             f64::from(exp_map(self.params.lforate, 0.05, 30.0) as f32) / sr
         };
-        let target = Smoothed::targets(&self.params);
+        let target = Smoothed::targets(&Params {
+            bend: self.pitch_preview.unwrap_or(self.params.bend),
+            ..self.params
+        });
         let mut sm = self.smoothed.unwrap_or(target);
         let os = self.circuit.os;
         let poly = self.params.truepoly > 0.5;

@@ -51,8 +51,17 @@ impl WireState {
             kind: event.kind.with_wire_controller(),
             ..event
         };
+        // An action is no note or pedal of the player, so the books of their sources skip it.
+        if let MidiEventKind::ArticulationAction { action, addressed } = event.kind {
+            return if addressed {
+                self.send_event(event, event.channel, &mut send)
+            } else {
+                let kind = action.as_midi();
+                self.send_event(MidiEvent { kind, ..event }, self.channel, &mut send)
+            };
+        }
         let addressed = addressed || matches!(event.kind, MidiEventKind::AddressedPedal { .. });
-        let channel = if addressed || matches!(event.kind, MidiEventKind::ArticulationAction(_)) {
+        let channel = if addressed {
             event.channel
         } else {
             self.channel

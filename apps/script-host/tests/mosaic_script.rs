@@ -381,3 +381,84 @@ fn stale_mosaic_run_cannot_overwrite_a_new_revision() {
         "2 roots × 2 velocity layers · rr 2"
     );
 }
+
+// Nota.Mcp/Tools/MosaicTools.cs 148-174 (F2315-9): zone -1 adds a zone using the owner-shared
+// sampleFile (defaulting root/keyLo/keyHi to detected root or 60) and refuses unshared paths.
+#[test]
+fn f2315_set_mosaic_zone_adds_a_zone_for_a_shared_sample_only() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let (mut session, track) = project();
+    let before = session.document().manifest().clone();
+    let catalog = json!([[{
+        "id": "a1",
+        "name": "Sample 1",
+        "kind": "Unknown",
+        "bpm": 0.0,
+        "key": null,
+        "duration_sec": 0.1,
+        "bpm_source": "Unknown",
+        "timbre": null
+    }], 0])
+    .to_string();
+    let sample = || {
+        let mut wav = tempfile::tempfile().unwrap();
+        wav.write_all(b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data\x08\0\0\0\x00\x10\x00\x20\x00\x10\x00\x00")
+            .unwrap();
+        Ok(StreamedAudio::stage_wav(wav).unwrap().decode().unwrap())
+    };
+    let source = r#"
+        tool({can:'change', run() {
+            const trackId = nota.get_overview().tracks[0].id;
+            const summary = nota.set_mosaic_zone({
+                trackId,
+                zone: -1,
+                sampleFile: 'ndms-sample:a1',
+                keyHi: 'G4',
+                velLo: 10,
+                velHi: 120
+            });
+            return summary;
+        }});
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let run = host
+        .prepare(&session, source, json!({}))
+        .unwrap()
+        .with_shared_samples(catalog.clone(), || true)
+        .unwrap()
+        .with_sample_import("ndms-sample:a1".into(), Some(64), sample)
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(result.result, "3 roots × 3 velocity layers · rr 2");
+    assert_eq!(
+        summary(&session, track),
+        "3 roots × 3 velocity layers · rr 2"
+    );
+    let zones = session.mosaic_zone_layout(track).unwrap();
+    let added = zones.last().unwrap();
+    assert_eq!(
+        (added.root, added.keys, added.velocities),
+        (64, [64, 67], [10, 120])
+    );
+
+    // Undo restores the whole run cleanly.
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+
+    // An unshared path cannot be used even when a sample is shared, and cannot be caught.
+    let bad = source.replace("ndms-sample:a1", "/etc/passwd");
+    let bad_caught = "tool({can:'change', run() { try { nota.set_mosaic_zone({trackId:nota.get_overview().tracks[0].id,zone:-1,sampleFile:'/etc/passwd'}); } catch (e) { return 'caught'; } }});".to_owned();
+    for source in [bad, bad_caught] {
+        host.approve(Fingerprint::of(&source).unwrap());
+        let run = host
+            .prepare(&session, &source, json!({}))
+            .unwrap()
+            .with_shared_samples(catalog.clone(), || true)
+            .unwrap()
+            .with_sample_import("ndms-sample:a1".into(), Some(64), sample)
+            .unwrap();
+        assert!(host.execute(run, &cancel).is_err());
+    }
+}

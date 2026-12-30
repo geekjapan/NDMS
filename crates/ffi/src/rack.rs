@@ -29,7 +29,7 @@ pub(crate) mod observation;
 pub(crate) mod sampler_assets;
 mod selftest;
 
-const ROOT: i32 = -1;
+pub(crate) const ROOT: i32 = -1;
 const NESTED_BASE: i32 = -100_000;
 const MIDI_BASE: i32 = -1000;
 const BAD: NotaResult = NotaResult::InvalidArg;
@@ -183,6 +183,7 @@ pub(crate) fn edit_rack_with_manifest<T>(
     checkpoint: bool,
     edit: impl FnOnce(&mut RackState, &mut Value, LinkOwner) -> Result<T, NotaResult>,
 ) -> Result<T, NotaResult> {
+    engine.keep_played_parameters();
     let owner = owner(engine, track)?;
     let address = Address::from_host(host)?;
     engine.edit_document(checkpoint, |document| {
@@ -218,6 +219,18 @@ pub(crate) fn edit_rack_staged(
     engine.edit_document(checkpoint, |_| {
         rack_candidate(staged, owner, address, |rack, _, _| edit(rack))
     })
+}
+
+/// The document with one rack changed.
+pub(crate) fn update_rack(
+    document: &ProjectDocument,
+    owner: LinkOwner,
+    host: i32,
+    edit: impl FnOnce(&mut RackState, &mut Value) -> Result<(), NotaResult>,
+) -> Result<ProjectDocument, NotaResult> {
+    let address = Address::from_host(host)?;
+    let edit = |rack: &mut _, manifest: &mut _, _| edit(rack, manifest);
+    Ok(rack_candidate(document, owner, address, edit)?.0)
 }
 
 fn rack_candidate<T>(

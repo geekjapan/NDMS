@@ -47,7 +47,11 @@ struct Target {
 }
 
 pub(super) enum Source<'a> {
-    Track(Option<(&'a [f32], f64, &'a [f32])>, Option<[f32; 2]>),
+    Track(
+        Option<(&'a [f32], f64, &'a [f32])>,
+        Option<[f32; 2]>,
+        Option<wheel::Route<'a>>,
+    ),
     Rack(
         &'a [u8],
         &'a [f32],
@@ -134,11 +138,11 @@ impl Editor {
             self.finish_imports(|_| true, commands);
         }
         let (scope, live, wheels, wheel) = match source {
-            Source::Track(live, wheels) => (
+            Source::Track(live, wheels, wheel) => (
                 live.map_or(&[][..], |(values, _, _)| values),
                 live,
                 wheels,
-                Some(wheel::Route::Track(chain.track, card.id)),
+                wheel,
             ),
             Source::Rack(_, scope, wheels, wheel) => (scope, None, wheels, wheel),
         };

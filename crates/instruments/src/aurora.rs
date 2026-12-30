@@ -467,7 +467,6 @@ pub(crate) struct Aurora {
     table_serials: [u32; 2],
     custom_sources: u8,
     held: Held<32>,
-    sustain: crate::dsp::Sustain,
     effects: Effects,
     lfo: [Lfo; 2],
     smoothing: FilterSmoothing,
@@ -660,7 +659,6 @@ impl Aurora {
             table_serials,
             custom_sources,
             held: Held::default(),
-            sustain: crate::dsp::Sustain::default(),
             smoothing: FilterSmoothing {
                 target: [(Cutoff, Resonance), (Fil2Freq, Fil2Reso)].map(|(cutoff, reso)| {
                     FilterValues {
@@ -695,9 +693,6 @@ impl Aurora {
 
     fn note_on(&mut self, key: Key, value: f32) {
         self.quiet_frames = 0;
-        while let Some(released) = self.sustain.take_for_pitch(key.pitch) {
-            self.release(released);
-        }
         let slot = if self.patch.mono {
             0
         } else {
@@ -707,9 +702,7 @@ impl Aurora {
         let legato =
             self.patch.mono && self.held.last().is_some() && voice.envelope[0].stage != Stage::Off;
         if self.patch.mono {
-            self.held.push(key, true);
-        } else {
-            self.sustain.forget(voice.key);
+            self.held.push_repeat(key, true);
         }
         voice.retune(key);
         self.note_sequence = self.note_sequence.saturating_add(1);
@@ -732,6 +725,7 @@ impl Aurora {
     }
 
     fn release(&mut self, key: Key) {
+        self.quiet_frames = 0;
         let held = self.held.remove(key);
         for (slot, voice) in self.voices.iter_mut().enumerate() {
             if slot == 0 && self.patch.mono && held {
@@ -881,7 +875,6 @@ impl Aurora {
     fn stop_notes(&mut self) {
         self.envelope_trace = crate::scope::IDLE_ENVELOPE_PAIR;
         self.held = Held::default();
-        self.sustain = crate::dsp::Sustain::default();
         self.voices.fill(Voice::default());
         self.global = [0.0; 3];
         self.midi_bend = 0.;
@@ -1198,34 +1191,12 @@ impl VoiceEngine for Aurora {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        let key = |id, pitch| Key {
-            id,
-            pitch,
-            channel: event.channel,
-        };
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
-                pitch,
-                velocity,
-            } if velocity > 0.0 => self.note_on(key(note_id, pitch), velocity),
-            MidiEventKind::NoteOn { note_id, pitch, .. }
-            | MidiEventKind::NoteOff { note_id, pitch, .. } => {
-                let key = key(note_id, pitch);
-                self.quiet_frames = 0;
-                if !self.sustain.defer(key) {
-                    self.release(key);
-                }
-            }
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
-                ..
-            } => {
-                self.sustain.pedal(event.channel, value);
-                while let Some(key) = self.sustain.release_next() {
-                    self.release(key);
-                }
+                pitch, velocity, ..
+            } if velocity > 0.0 => self.note_on(Key { pitch }, velocity),
+            MidiEventKind::NoteOn { pitch, .. } | MidiEventKind::NoteOff { pitch, .. } => {
+                self.release(Key { pitch });
             }
             MidiEventKind::Controller {
                 controller: 1,
@@ -1258,10 +1229,7 @@ impl VoiceEngine for Aurora {
             }
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
-                    if voice.key.pitch == pitch
-                        && voice.key.channel == event.channel
-                        && voice.envelope[0].playing()
-                    {
+                    if voice.key.pitch == pitch && voice.envelope[0].playing() {
                         voice.expression.set(
                             ExpressionDimension::Pressure,
                             velocity(value),
@@ -1271,13 +1239,13 @@ impl VoiceEngine for Aurora {
                 }
             }
             MidiEventKind::Expression {
-                note_id,
                 pitch,
                 dimension,
                 value,
+                ..
             } => {
                 for voice in &mut self.voices {
-                    if voice.key == key(note_id, pitch) && voice.envelope[0].playing() {
+                    if voice.key.pitch == pitch && voice.envelope[0].playing() {
                         voice.expression.set(dimension, value, self.global);
                     }
                 }

@@ -92,9 +92,7 @@ pub(super) fn show(
                     .headers
                     .as_mut()
                     .filter(|_| !editor.detached)
-                    .and_then(|headers| {
-                        headers.show(ui, session, cards.activity.map_or(&[], |a| a.peaks), input)
-                    });
+                    .and_then(|headers| headers.show(ui, session, input));
                 if let Some(strip) = selected {
                     ui.push_id(("track-diagram", strip.id), |ui| {
                         editor.show(
