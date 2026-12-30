@@ -856,7 +856,7 @@ static TOOLS: &[Tool] = &[
     tool!("get_rhythm_macros", ["instruments"], Read, "Read the saved Rhythm macro names, values and mappings.", "trackId":"integer"),
     tool!("get_rhythm_voice_fx", ["instruments"], Read, "Read saved insert effects and parameter values on one Rhythm voice.", "trackId":"integer","voice":"string"),
     tool!("add_rhythm_voice_fx", ["instruments"], Change, "Append a supported stock insert effect to a Rhythm voice.", "trackId":"integer","voice":"string","kind":"integer"),
-    tool!("remove_rhythm_voice_fx", ["instruments"], Destroy, "Remove a Rhythm voice insert effect. A macro-mapped effect must be unmapped first.", "trackId":"integer","voice":"string","index":"integer"),
+    tool!("remove_rhythm_voice_fx", ["instruments"], Destroy, "Remove a Rhythm voice insert effect and the macro mappings that target it.", "trackId":"integer","voice":"string","index":"integer"),
     tool!("set_rhythm_voice_fx", ["instruments"], Change, "Set named Rhythm voice effect parameters in their native units or change bypass.", "trackId":"integer","voice":"string","index":"integer","values":"rhythm_values?","bypassed":"boolean?"),
     tool!("set_rhythm_macro", ["instruments"], Change, "Rename a Rhythm macro or set its normalized value and mapped targets.", "trackId":"integer","macro":"integer","value":"number?","name":"string?"),
     tool!("map_rhythm_macro", ["instruments"], Change, "Add a mapping from a Rhythm macro to a voice, kit or insert effect parameter.", "trackId":"integer","macro":"integer","voice":"string","param":"string","device":"integer?" = -1,"rangeMin":"number?","rangeMax":"number?"),

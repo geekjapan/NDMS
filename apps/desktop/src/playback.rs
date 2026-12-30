@@ -30,6 +30,7 @@ pub(crate) use output_routing::{ClickOutput, CueMonitor, MainOutput, OutputPairs
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
 pub(crate) mod piano_preview;
+mod played_parameters;
 pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
@@ -578,6 +579,15 @@ impl DeviceMeters {
     ) -> Option<&ndms_effects::ActionSender> {
         let (index, reader) = self.instrument_reader(session, track)?;
         reader.instrument_actions(index)
+    }
+
+    pub(crate) fn pitch_wheel(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<&ndms_instruments::PitchWheel> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        reader.pitch_wheel(index)
     }
 
     pub(crate) fn pendulum(

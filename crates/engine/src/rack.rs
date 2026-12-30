@@ -238,6 +238,13 @@ impl TrackInstrument {
         }
     }
 
+    pub(crate) fn pitch_wheel(&mut self) -> Option<ndms_instruments::PitchWheel> {
+        match self {
+            Self::Leaf(leaf) => leaf.enable_pitch_wheel(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn observe_synth_scope(&mut self) -> Option<ndms_instruments::InstrumentScope> {
         match self {
             Self::Leaf(leaf) => leaf.observe_synth_scope(),

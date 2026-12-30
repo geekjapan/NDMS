@@ -448,9 +448,12 @@ fn stale_or_invalid_map_commands_are_atomic_and_playback_survives_bundle_reopen(
         MidiTimeline::prepare(&reopened, &TempoMap::constant(120.).unwrap(), 1000).unwrap();
     let mut output = Vec::new();
     timeline.arrangement_track_events(0, 0, 500, |event| match event.kind {
-        MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
-            pitch, velocity, ..
-        }) => {
+        MidiEventKind::ArticulationAction {
+            action: ArticulationAction::KeyOn {
+                pitch, velocity, ..
+            },
+            ..
+        } => {
             output.push((event.frame_offset, pitch, velocity, event.channel));
         }
         MidiEventKind::NoteOn { pitch, .. } => {

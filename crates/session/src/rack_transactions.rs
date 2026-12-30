@@ -224,6 +224,11 @@ pub enum RackEdit {
         preset: crate::preset::SamplerPreset,
     },
     #[serde(skip)]
+    LoadTwinPatterns {
+        chain: usize,
+        patterns: ndms_instruments::twin_authoring::PresetPatterns,
+    },
+    #[serde(skip)]
     LoadGrainSource {
         chain: usize,
         source: crate::preset::GrainSource,
@@ -697,6 +702,9 @@ pub(crate) fn apply(
                 ));
             }
             sampler::load(rack, *chain, preset)?
+        }
+        RackEdit::LoadTwinPatterns { chain, patterns } => {
+            crate::twin::load_rack_patterns(rack, *chain, patterns)?
         }
         RackEdit::LoadGrainSource { chain, source } => {
             let input = crate::preset::GrainInput::Factory(*source);

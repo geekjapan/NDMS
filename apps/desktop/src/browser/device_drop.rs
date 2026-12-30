@@ -1025,6 +1025,12 @@ impl Request {
                 slot,
                 values,
             });
+            if let Some(patterns) = patch.twin_patterns() {
+                push(RackEdit::LoadTwinPatterns {
+                    chain,
+                    patterns: patterns.clone(),
+                });
+            }
             if let Some(sample) = sample {
                 push(RackEdit::LoadGrainSample {
                     chain,

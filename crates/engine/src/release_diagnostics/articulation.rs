@@ -15,7 +15,7 @@ struct At {
 }
 
 fn expected_action(event: MidiEvent, start: u64) -> Option<At> {
-    let MidiEventKind::ArticulationAction(action) = event.kind else {
+    let MidiEventKind::ArticulationAction { action, .. } = event.kind else {
         return None;
     };
     Some(At {
@@ -236,7 +236,7 @@ fn delivery_cases() -> Result<(), i32> {
                 Delivery::Event(event) => Some(event),
                 _ => None,
             })
-            .all(|event| !matches!(event.kind, MidiEventKind::ArticulationAction(_))),
+            .all(|event| !matches!(event.kind, MidiEventKind::ArticulationAction { .. })),
         19,
     )?;
     let (inserts, trace) = hosted::diagnostics::instrument(RATE).map_err(|_| 20)?;

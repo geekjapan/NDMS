@@ -1428,6 +1428,7 @@ impl Desktop {
         next: Option<&Transition>,
         note: Option<&str>,
     ) -> bool {
+        self.keep_played_parameters(ctx);
         let kept = self.keep_script_drafts(ctx);
         if !self.can_leave_script_text(&kept, next) {
             return false;
@@ -1795,6 +1796,7 @@ impl Desktop {
         next: Option<&Transition>,
         note: Option<&str>,
     ) -> bool {
+        self.keep_played_parameters(ctx);
         let kept = self.keep_script_drafts(ctx);
         if !self.can_leave_script_text(&kept, next) {
             return false;
@@ -2499,7 +2501,18 @@ impl Desktop {
         self.browser
             .poll_import_graph(ctx, &workspace.session, &self.playback);
         self.notice = None;
-        if workspace.session.is_dirty() {
+        self.follow_unsaved_changes(ctx);
+        if removed_write {
+            self.error(
+                "Could not keep automation recording",
+                "The control is no longer available.",
+            );
+        }
+    }
+
+    /// Start or clear the unsaved state that the crash recovery copy follows.
+    fn follow_unsaved_changes(&mut self, ctx: &Context) {
+        if (self.workspace.as_ref()).is_some_and(|workspace| workspace.session.is_dirty()) {
             let now = Instant::now();
             self.dirty_since.get_or_insert(now);
             self.autosave_at.get_or_insert(now + RECOVERY_INTERVAL);
@@ -2508,12 +2521,6 @@ impl Desktop {
             self.dirty_since = None;
             self.autosave_at = None;
             self.clear_snapshot();
-        }
-        if removed_write {
-            self.error(
-                "Could not keep automation recording",
-                "The control is no longer available.",
-            );
         }
     }
 
@@ -5740,6 +5747,7 @@ impl Desktop {
             }
         }
         self.keep_scene_clock(ctx);
+        self.keep_played_parameters(ctx);
         if was_playing && !self.playback.playing {
             self.finish_transport_automation(ctx);
         }
