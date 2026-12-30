@@ -154,6 +154,29 @@ impl Rig {
         }
     }
 
+    /// Tap another tempo and play until it sounds.
+    fn tap(&mut self, bpm: f64) {
+        super::live_tempo_tests::tap(&mut self.app, &self.ctx, bpm);
+        let session = &self.app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest()["transport"]["bpm"], bpm);
+        self.app.playback.wait_for_prepared_graph();
+        super::live_tempo_tests::tick(&mut self.app, &self.ctx);
+        for _ in 0..1_000 {
+            if self.app.playback.recording_test_snapshot().session_bpm == bpm {
+                return;
+            }
+            self.step();
+            self.app.playback.wait_for_prepared_graph();
+            super::live_tempo_tests::tick(&mut self.app, &self.ctx);
+        }
+        panic!("{bpm} BPM never sounds: {:?}", self.app.playback.error);
+    }
+
+    fn count_in_left(&mut self) -> u64 {
+        let control = self.app.playback.recording_preview_control().unwrap();
+        control.count_in_remaining()
+    }
+
     fn finish(&mut self) {
         self.app
             .dispatch(Action::Recording(RecordingAction::Stop), &self.ctx);
@@ -474,6 +497,122 @@ fn a_take_from_a_stopped_song_starts_with_the_downbeat_with_or_without_a_count_i
                     tolerance(input),
                     &format!("{what} track {track}"),
                 );
+            }
+        }
+    }
+}
+
+/// A tempo changed in a count-in moves the end of the count-in, and one changed in a punched take
+/// moves its end. The device's frames keep their place in the song: Transport.h 47-59.
+#[test]
+fn a_tempo_change_keeps_an_input_at_another_rate_in_its_place() {
+    for rates @ (output, input) in RATES {
+        for counted in [true, false] {
+            let what = format!("{input} into {output}, counted in: {counted}");
+            let mut rig = Rig::new(
+                rates,
+                song(
+                    json!([
+                        {"type":0,"audioClips":[{"sample":"tone.wav","startBeat":0}]},
+                        {"type":0,"armed":true,"inputFirst":1,"inputWidth":1},
+                        {"type":0,"armed":true,"recordInput":-1}
+                    ]),
+                    json!({"bpm":240}),
+                ),
+            );
+            let settings = &mut rig.app.recording.settings;
+            if counted {
+                settings.count_in_bars = 1;
+                rig.app.playback.beat = 1.0;
+                rig.start();
+                rig.step();
+                let host = rig.capture().test_take_host_time().unwrap();
+                rig.origin = Some((host, 0.25 - 1.0));
+                rig.steps_for(0.4);
+                // The beats that are left take 240 / 150 of their time.
+                rig.tap(150.0);
+                let length = (rig.blocks + 1) * BLOCK + rig.count_in_left();
+                let seconds = length as f64 / f64::from(output);
+                assert!((1.3..1.4).contains(&seconds), "{what}: {seconds}");
+                rig.origin = Some((host, 0.25 - seconds));
+                while rig.capture().count_in_waiting() {
+                    rig.step();
+                }
+                rig.steps_for(0.5);
+                rig.finish();
+            } else {
+                settings.punch_enabled = true;
+                // Beats from Record.
+                [settings.punch_in, settings.punch_out] = [0.5, 2.5];
+                rig.app.playback.play_recording_test_clock();
+                rig.steps_for(0.3);
+                rig.start();
+                while rig.capture().test_take_host_time().is_none() {
+                    rig.step();
+                }
+                let host = rig.capture().test_take_host_time().unwrap();
+                while rig.capture().arrangement_beat().is_none() {
+                    rig.app.recording_tick(&rig.ctx);
+                    rig.app.recording.wait_for_writers();
+                }
+                let start = rig.capture().arrangement_beat().unwrap() / 4.0;
+                rig.origin = Some((host, start));
+                rig.steps_for(0.3);
+                rig.tap(150.0);
+                // The take ends by itself.
+                for _ in 0..1_000 {
+                    if !rig.app.recording.capturing() {
+                        break;
+                    }
+                    rig.step();
+                }
+                assert!(!rig.app.recording.capturing(), "{what}: no punch-out");
+            }
+            let (saved, recording) = rig.saved();
+            assert_eq!(saved.manifest()["transport"]["bpm"], 150.0, "{what}");
+            let [take] = recording.takes() else {
+                panic!("{what}: one take");
+            };
+            let start = take.start_frame as f64 / f64::from(output);
+            let seconds = take.frame_count as f64 / f64::from(output);
+            if counted {
+                assert_eq!(take.start_frame, u64::from(output) / 4, "{what}");
+            } else {
+                // Transport.h 47-59 keeps the playhead's sample on setBpm, so punch-out lands at
+                // its beat under 150 BPM: (start * 4.0 + 2.0) * 60.0 / 150.0.
+                let expected = (start * 4.0 + 2.0) * 60.0 / 150.0 - start;
+                assert!(
+                    (seconds - expected).abs() <= 2.0 / f64::from(output),
+                    "{what}: {seconds} != {expected}"
+                );
+            }
+            for (lane, rate) in [(0, input), (1, output)] {
+                let audio = Audio::read(&take.audio[lane].path).unwrap();
+                assert_eq!(audio.sample_rate, rate, "{what}");
+                let length = audio.frames.len() as f64 / f64::from(rate);
+                assert!((length - seconds).abs() <= 1.0 / f64::from(rate), "{what}");
+            }
+            let end = start + seconds;
+            for track in [1, 2] {
+                let heard = listen(&saved, track, output, end + 0.1);
+                let before = (start * f64::from(output)) as usize - 1;
+                assert!(heard[..before].iter().all(|sample| *sample == 0.0));
+                // A punched rolling take rounds three clock positions independently to input
+                // frames: the rolling anchor, the punch-in frame, and the latency delay.
+                let limit = if !counted && track == 1 {
+                    1.6 / f64::from(input)
+                } else {
+                    tolerance(input)
+                };
+                assert_in_song(
+                    &heard,
+                    output,
+                    start + 0.01..end - 0.01,
+                    limit,
+                    &format!("{what} track {track}"),
+                );
+                let after = (end * f64::from(output)) as usize + 2;
+                assert!(heard[after + 256..].iter().all(|s| s.abs() < 1e-3));
             }
         }
     }
