@@ -4181,7 +4181,8 @@ impl Desktop {
                 self.open_envelope_command(target, command, ctx);
             }
             Action::RunPaletteTool(action) => {
-                if self.palette_available() && !self.waits_for_recording() {
+                let reads = self.reading_tool(&action);
+                if self.palette_available() && (reads.is_some() || !self.waits_for_recording()) {
                     self.scripts_visible = true;
                     let id = egui::Id::new("Scripts").with("collapsing");
                     let mut state =
@@ -4191,10 +4192,13 @@ impl Desktop {
                     state.set_open(true);
                     state.store(ctx);
                     self.dispatch(Action::Script(action), ctx);
+                    if let Some(title) = reads.filter(|_| self.recording.capturing()) {
+                        self.follow_tool_during_take(title);
+                    }
                 }
             }
             Action::Script(action) => {
-                if self.recording.capturing() {
+                if self.recording.capturing() && self.reading_tool(&action).is_none() {
                     if self.script_recorder_interaction_available() {
                         self.dispatch_active_recorder(&action, ctx);
                     }
@@ -6051,7 +6055,6 @@ impl Desktop {
         if !self.palette_available()
             || midi_monitor::ports::editing(ctx)
             || self.palette.is_some()
-            || self.recording.busy()
             || self.ime_active
             || self.ime_input
             || focused_text(ctx).is_some()

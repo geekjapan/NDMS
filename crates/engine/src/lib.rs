@@ -985,7 +985,10 @@ impl Renderer {
             source.begin_bypass_fade(output.len());
         }
         if let Some(activity) = &mut self.routing_activity {
-            activity.begin(output.len(), self.sample_rate);
+            let stamp = activity.begin(output.len(), self.sample_rate);
+            if let Some(block) = stamp {
+                self.measure_racks(block);
+            }
         }
         let player = !preview && self.midi.as_ref().is_some_and(MidiRender::uses_player);
         // Post-FX MIDI wires are produced once per span, before the mixer pulls sources.
@@ -1377,6 +1380,7 @@ impl Renderer {
                                     frames,
                                     key.connected.then_some(key.frames),
                                 );
+                                effects.report_midi_keys(id, activity);
                             }
                         }
                     }

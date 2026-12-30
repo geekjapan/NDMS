@@ -373,6 +373,8 @@ struct Pending {
     result: mpsc::Receiver<Result<(StagedRun, Option<versions::Writer>), ScriptError>>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller: Option<ScriptControllerRun>,
+    /// A reading tool that was started while a take runs.
+    take: Option<recorder::TakeRun>,
 }
 
 impl Pending {
@@ -540,6 +542,7 @@ impl Pending {
             result,
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             controller,
+            take: None,
         })
     }
 }

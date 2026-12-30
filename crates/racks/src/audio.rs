@@ -6,8 +6,9 @@ use ndms_effects::{Effect, Frame, PrepareSpec, ProcessContext, Processor, Sidech
 use serde_json::json;
 
 use crate::{
-    Child, CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects, HostedTelemetry,
-    MacroMapping, RackControl, RackError, RackHosts, RackKind, RackReadback, RackState, hosted,
+    ChainDevice, Child, CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects,
+    HostedTelemetry, MacroMapping, RackControl, RackError, RackHosts, RackKind, RackReadback,
+    RackState, hosted,
     preview::{Level, Write},
 };
 
@@ -735,7 +736,7 @@ impl AudioRack {
             for (index, chain) in self.chains.iter_mut().enumerate() {
                 let mut peak = 0.0_f32;
                 if chain.active {
-                    chain.render(index, sum, ctx, offset, sidechain);
+                    chain.render(index, sum, (ctx, self.readback.as_ref()), offset, sidechain);
                     let gain = chain.gain.get();
                     for sample in sum.iter_mut().flatten() {
                         *sample *= gain;
@@ -762,7 +763,13 @@ impl AudioRack {
                     continue;
                 }
                 scratch.copy_from_slice(input);
-                chain.render(index, scratch, ctx, offset, sidechain);
+                chain.render(
+                    index,
+                    scratch,
+                    (ctx, self.readback.as_ref()),
+                    offset,
+                    sidechain,
+                );
                 chain.delay.process(scratch);
                 let (gain, pan) = (chain.gain.get(), chain.pan.get());
                 let left = gain * (1. - pan.max(0.));
@@ -798,20 +805,26 @@ impl PreparedChain {
         &mut self,
         chain: usize,
         frames: &mut [Frame],
-        ctx: ProcessContext<'a>,
+        (ctx, readback): (ProcessContext<'a>, Option<&RackReadback>),
         offset: usize,
         sidechain: &mut impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
     ) {
         for (slot, device) in self.devices.iter_mut().enumerate() {
-            if matches!(device, AudioChild::Bypassed | AudioChild::UnavailableHosted) {
-                continue;
+            if !device.passes_through() {
+                let sidechain = sidechain(&[(chain, slot)]).and_then(|key| {
+                    key.frames
+                        .get(offset..offset + frames.len())
+                        .map(|frames| Sidechain { frames, ..key })
+                });
+                if let (Some(readback), Some(key)) = (readback, sidechain) {
+                    readback.key(chain, ChainDevice::Audio(slot), key.frames);
+                }
+                device.process(frames, ProcessContext { sidechain, ..ctx });
             }
-            let sidechain = sidechain(&[(chain, slot)]).and_then(|key| {
-                key.frames
-                    .get(offset..offset + frames.len())
-                    .map(|frames| Sidechain { frames, ..key })
-            });
-            device.process(frames, ProcessContext { sidechain, ..ctx });
+            // A bypassed device passes its input on (RackDevice.cpp 239-245, 284-290).
+            if let Some(readback) = readback {
+                readback.output(chain, ChainDevice::Audio(slot), frames);
+            }
         }
     }
 }
@@ -821,6 +834,10 @@ impl AudioChild {
         if let Self::Effect(effect) = self {
             visit(effect);
         }
+    }
+
+    pub(crate) fn passes_through(&self) -> bool {
+        matches!(self, Self::Bypassed | Self::UnavailableHosted)
     }
 
     pub(crate) fn visit_effects(

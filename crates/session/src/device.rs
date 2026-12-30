@@ -631,7 +631,7 @@ pub(crate) fn insert_instrument(
     }
     if pristine {
         remap(edit, track, DeviceKind::Instrument, &[None])?;
-    } else if !edit.document.midi_map_rows().is_empty() {
+    } else if edit.has_controller_rows() {
         edit.sync_track_sidecars()?;
         crate::rack_transactions::midi_learn::remap_devices(
             edit.document.to_mut(),
@@ -676,7 +676,7 @@ fn replace_builtin_instrument(
     } else {
         validate_builtin_instrument_replacement(edit, track)?;
     }
-    if !edit.document.midi_map_rows().is_empty() {
+    if edit.has_controller_rows() {
         edit.sync_track_sidecars()?;
         crate::rack_transactions::midi_learn::remap_devices(
             edit.document.to_mut(),
@@ -782,7 +782,7 @@ pub(crate) fn insert(
         .collect();
     if index != count {
         remap(edit, track, kind, &mapping)?;
-    } else if !edit.document.midi_map_rows().is_empty() {
+    } else if edit.has_controller_rows() {
         edit.sync_track_sidecars()?;
         crate::rack_transactions::midi_learn::remap_devices(
             edit.document.to_mut(),

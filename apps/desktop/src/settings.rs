@@ -1350,6 +1350,7 @@ impl Language {
             "Settings: Audio output and MIDI ports" => "設定：音声出力と MIDI ポート",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
+            "Tool finished" => "ツールを実行しました",
             crate::FINISH_RECORDING => {
                 "録音を終了してから、プロジェクトや再生位置を変更してください。"
             }
@@ -1976,6 +1977,9 @@ impl Language {
             }
             "Finish recording before changing input setup." => {
                 "入力設定を変更する前に録音を終了してください。"
+            }
+            "Inputs play at full level. Turn your output down before you start." => {
+                "入力はそのままの音量で鳴ります。始める前に出力の音量を下げてください。"
             }
             "Stereo pairs" => "ステレオペア",
             "Input name" => "入力名",

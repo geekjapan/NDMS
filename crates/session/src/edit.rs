@@ -146,6 +146,11 @@ impl<'a> Candidate<'a> {
         Ok((self.document, self.manifest, self.ids.shared))
     }
 
+    /// Whether any controller assignment has to follow the devices and chains it addresses.
+    pub(crate) fn has_controller_rows(&self) -> bool {
+        !self.document.midi_map_rows().is_empty() || self.document.controller_overrides().is_some()
+    }
+
     pub(crate) fn sync_track_sidecars(&mut self) -> Result<(), SessionError> {
         let before = self.sidecar_track_ids.as_deref();
         let old_count = before.map_or(self.original_ids.0.len(), <[TrackId]>::len);

@@ -26,6 +26,7 @@ use crate::{
     custom::{CustomDevice, CustomPrograms},
     prepare::custom_device,
     rack,
+    routing_activity::ActivityBlock,
 };
 #[cfg(any(
     unix,
@@ -637,6 +638,32 @@ impl Effects {
 
     pub(crate) fn action_sender(&self, id: EffectId) -> Option<&ndms_effects::ActionSender> {
         self.leaf_effect(id)?.action_sender()
+    }
+
+    pub(crate) fn measure_racks(&self, block: u32) {
+        for insert in self.tracks.iter().chain([&self.master]).flatten().flatten() {
+            if let Insert::Rack(rack) = insert
+                && let Some(readback) = rack.readback()
+            {
+                readback.measure(block);
+            }
+        }
+    }
+
+    /// Report the MIDI that this span brought to the detectors of an insert and its children.
+    pub(crate) fn report_midi_keys(&self, id: EffectId, activity: ActivityBlock<'_>) {
+        let Some(slot) = id.slot else { return };
+        for key in self.midi_keys.at(id).filter(|key| key.struck()) {
+            match (key.child, self.insert(id)) {
+                (None, _) => activity.midi_key(id.node, slot),
+                (Some((chain, child)), Some(Insert::Rack(rack))) => {
+                    if let Some(readback) = rack.readback() {
+                        readback.midi_key(chain, ndms_racks::ChainDevice::Audio(child));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn observe_audio_racks(
