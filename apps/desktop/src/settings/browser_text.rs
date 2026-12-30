@@ -655,6 +655,11 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "All channels" => "すべてのチャンネル",
         "Import preset" => "プリセットを読み込み",
         "Create track" => "トラックを作成",
+        "Open in its own window" => "別ウィンドウで表示中",
+        "The editor is open in its own window. Click to bring it forward; close the window to bring the editor back to the card." => {
+            "エディターは別ウィンドウにあります。クリックで前面に出し、ウィンドウを閉じるとカードに戻ります。"
+        }
+        "This device is no longer in the rack." => "このデバイスはラックにありません。",
         _ => return None,
     })
 }

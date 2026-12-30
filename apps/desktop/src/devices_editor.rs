@@ -1601,17 +1601,10 @@ impl DeviceEditor {
                 }
                 if elsewhere
                     && ui
-                        .button(window::controls::localized(
-                            chain.language,
-                            "Open in its own window",
-                            "別ウィンドウで表示中",
-                        ))
-                        .on_hover_text(window::controls::localized(
-                            chain.language,
+                        .button(chain.language.text("Open in its own window"))
+                        .on_hover_text(chain.language.text(
                             "The editor is open in its own window. Click to bring it forward; \
                              close the window to bring the editor back to the card.",
-                            "エディターは別ウィンドウにあります。クリックで前面に出し、\
-                             ウィンドウを閉じるとカードに戻ります。",
                         ))
                         .clicked()
                 {

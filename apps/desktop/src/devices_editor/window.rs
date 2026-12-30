@@ -1007,11 +1007,9 @@ fn show_unavailable(
     let mut open = true;
     let mut restore = false;
     let content = |ui: &mut Ui| {
-        ui.label(theme::secondary(controls::localized(
-            language,
-            "This device is no longer in the rack.",
-            "このデバイスはラックにありません。",
-        )));
+        ui.label(theme::secondary(
+            language.text("This device is no longer in the rack."),
+        ));
     };
     crate::window_chrome::MAIN_CHROME.secondary(
         ctx,
