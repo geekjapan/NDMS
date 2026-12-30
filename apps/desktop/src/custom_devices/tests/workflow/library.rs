@@ -1641,7 +1641,7 @@ fn f2402_a_device_without_one_of_its_wavs_can_be_saved_exported_added_and_switch
         assert_eq!(package["samples"], names);
         let data = package["sampleData"].as_object().unwrap();
         assert_eq!(data.keys().collect::<Vec<_>>(), [&kept.to_string()]);
-        let output = Destination::new(&root.join("Device.notadevice"));
+        let output = Destination::new(root.join("Device.notadevice"));
         library
             .export_device(&session, session.stamp(), instrument, None, &output)
             .unwrap();

@@ -957,6 +957,7 @@ raw	Approval applies to this exact compiled program for this device in the open 
 raw	Approval remembered on this computer
 raw	Approval saves this draft and switches during playback with a 10 ms crossfade.
 raw	Approval saves this draft and switches during playback. Held voices fade out over 10 ms. New notes use the approved draft.
+raw	Approval saves this draft and switches during playback. Notes of the old version end. New notes use the approved draft.
 raw	Approve and apply
 raw	Approve and remember on this computer
 raw	Approve and scan
@@ -1056,7 +1057,7 @@ raw	Choose a preset to replace this sound.
 raw	Choose a target track, or offer tools to create one.
 raw	Choose an empty instrument track first.
 raw	Choose controller profile files
-raw	Choose or drop audio here. Uses the first 10 minutes as mono, up to 128 MiB per instrument.
+raw	Choose or drop audio here. Uses the first 10 minutes as mono.
 raw	Choose project clip
 raw	Choose project sample
 raw	Choose samples, an SF2, or an SFZ together with its samples.
@@ -1195,7 +1196,6 @@ raw	Double-click to add a note. Drag either edge to resize.
 raw	Download {name}{requirements} ({size:.2} MB)?
 raw	Download {}…
 raw	Draft validated. Review and apply it now, or save without approval.
-raw	Draft validated. Save it to the project, then review it for playback.
 raw	Drag X/Y, hold for Z. Double-click or Home to center.
 raw	Drag a handle to move it. Double-click to reset a handle or add or remove a marker. Middle-drag to zoom and pan. Scroll to zoom, Shift-scroll to pan.
 raw	Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.
@@ -1551,7 +1551,6 @@ raw	Master bias %
 raw	Master offsets
 raw	Master tone %
 raw	Master width %
-raw	Master · Audio Effects
 raw	Match
 raw	Match input · Target {target:.1} {unit}
 raw	Matrix
@@ -1620,7 +1619,6 @@ raw	New subfolder
 raw	Next page
 raw	Next {next}
 raw	No approved effect plug-ins available.
-raw	No audio effects
 raw	No available controls.
 raw	No built-in parameters
 raw	No cables · normalled connections are active
@@ -2003,9 +2001,10 @@ raw	SHA-256
 raw	SHA-256  {}
 raw	SHA-256 {}
 raw	Sample PCM unavailable. Check the bound WAV files.
-raw	Sample PCM · {:.2} / {} MiB
+raw	Sample PCM · {:.2} MiB
 raw	Sample is too short for range editing
 raw	Sample region
+raw	Sample slot {} is silent. Its WAV is missing or damaged.
 raw	Sample slots
 raw	Sample {} will be cleared.
 raw	Sample {}: {}
@@ -2185,6 +2184,7 @@ raw	To clip
 raw	To save a card picture on X11, close the editor and enable capture before reopening it.
 raw	Toggle 90° stereo phase · Right-click to advance 45°
 raw	Toggle repeat
+raw	Total of all slots. Each occupied slot counts, even if it uses the same sample.
 raw	Track {} · Send {} · {value:.2}
 raw	Track {} · device {}. This replaces its saved settings. You can undo the change.
 raw	Transcribe to MIDI
@@ -2233,6 +2233,7 @@ raw	User presets
 raw	User profiles folder: {}
 raw	Validate draft
 raw	Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved.
+raw	Validate the draft, then review its source before approving it for this project.
 raw	Validated {:?} DSP · {} parameters
 raw	Vector pad
 raw	Vel → Volume
@@ -2470,7 +2471,6 @@ raw	{} is writing
 raw	{} kHz · {source}
 raw	{} kbps
 raw	{} key · detector {}
-raw	{} mono frames available. Each occupied slot counts, even if it uses the same sample. Replacing a slot frees its current frames.
 raw	{} notes · Pitch {low}–{high} · Velocity {quiet}–{loud}
 raw	{} of {count} · {}
 raw	{} of {} steps complete · expires in {}:{:02}
