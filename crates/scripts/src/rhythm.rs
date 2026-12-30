@@ -9,7 +9,7 @@ use crate::wire::DeviceAddress;
 
 pub(crate) const MAX_RHYTHM_TRACKS: usize = 8;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RhythmTrack {
     current_bank: u8,

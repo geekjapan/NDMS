@@ -249,6 +249,7 @@ struct SettingsPane {
     settings: Settings,
     output: egui::FullOutput,
     tools: Vec<PaletteTool>,
+    modifiers: Modifiers,
 }
 
 impl SettingsPane {
@@ -258,6 +259,7 @@ impl SettingsPane {
             settings: Settings::default(),
             output: egui::FullOutput::default(),
             tools: Vec::new(),
+            modifiers: Modifiers::NONE,
         };
         pane.ctx.enable_accesskit();
         theme::install_offscreen(&pane.ctx, false);
@@ -276,6 +278,7 @@ impl SettingsPane {
                     egui::vec2(1000.0, 700.0),
                 )),
                 events,
+                modifiers: self.modifiers,
                 ..Default::default()
             },
             |ctx| {
@@ -417,7 +420,7 @@ fn settings_capture_commits_on_return_and_cancels_on_escape_or_leaving_the_row()
 }
 
 #[test]
-fn tool_keyboard_shortcuts_persist_by_id_and_refuse_conflicts() {
+fn tool_keyboard_shortcuts_persist_by_id_and_ask_before_taking_a_key() {
     let mut pane = SettingsPane::new();
     let session = ndms_session::ProjectSession::new(ndms_project::ProjectDocument::new());
     let mut tool = PaletteTool::synthetic_form(
@@ -434,7 +437,9 @@ fn tool_keyboard_shortcuts_persist_by_id_and_refuse_conflicts() {
     pane.click("Synthetic timing · Primary shortcut · —");
 
     pane.press(Key::S, Modifiers::COMMAND);
-    assert!(pane.node("Confirm").unwrap().1.is_disabled());
+    // A tool's row offers Replace like any other (PreferencesWindow.Shortcuts.cs:483).
+    assert!(pane.node("Confirm").is_none());
+    assert!(!pane.node("Replace").unwrap().1.is_disabled());
     assert!(pane.matches(Save, command(Key::S)));
     pane.press(Key::K, Modifiers::COMMAND);
     pane.press(Key::Enter, Modifiers::NONE);
@@ -596,7 +601,7 @@ fn f2043_quit_is_rebindable_off_macos_and_still_uses_the_dirty_exit_guard() {
 }
 
 #[test]
-fn envelope_shortcuts_are_assignable_persistent_and_reserve_the_palette_chord() {
+fn envelope_shortcuts_are_assignable_persistent_and_ask_before_taking_the_palette_chord() {
     let mut pane = SettingsPane::new();
     pane.ctx
         .memory_mut(|memory| memory.request_focus(egui::Id::new("ndms.shortcut-filter")));
@@ -628,7 +633,11 @@ fn envelope_shortcuts_are_assignable_persistent_and_reserve_the_palette_chord() 
         Slot::Alternative,
         reserved,
     );
-    editor.confirm(&mut prefs);
+    // Nota refuses only the system's keys (KeyBindings.cs:133) and asks for the others.
+    assert_eq!(
+        prefs.conflicts_for(EnvelopeReverseTime, Slot::Alternative, reserved),
+        [(CommandPalette, Slot::Primary)]
+    );
     assert_eq!(
         prefs.envelope_bindings(),
         [(EnvelopeCommand::ReverseTime, chord)]
@@ -667,11 +676,13 @@ fn f0268_grid_shortcuts_can_be_reassigned_and_reloaded_by_command_id() {
                 shortcut
             ));
         }
-        assert!(!valid_capture(
-            shortcut,
-            Slot::Alternative,
-            KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
-        ));
+        // KeyBindings.cs:133 refuses only the system's keys. The palette's asks to be replaced.
+        let palette = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+        assert!(valid_capture(shortcut, Slot::Alternative, palette));
+        assert_eq!(
+            loaded.conflicts_for(shortcut, Slot::Alternative, palette),
+            [(CommandPalette, Slot::Primary)]
+        );
     }
 }
 
@@ -731,7 +742,12 @@ fn session_step_shortcuts_start_unbound_and_survive_capture_apply_and_reload() {
         let shortcut = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, key);
         assert!(pane.settings.current.label(&pane.ctx, id).is_empty());
         for slot in Slot::ALL {
-            assert!(!valid_capture(id, slot, reserved));
+            // KeyBindings.cs:133 refuses only the system's keys. The palette's asks first.
+            assert!(valid_capture(id, slot, reserved));
+            assert_eq!(
+                pane.settings.current.conflicts_for(id, slot, reserved),
+                [(CommandPalette, Slot::Primary)]
+            );
         }
         pane.ctx
             .memory_mut(|memory| memory.request_focus(egui::Id::new("ndms.shortcut-filter")));
@@ -1038,5 +1054,103 @@ fn f2154_context_bindings_are_independent_searchable_resettable_and_reload_both_
     }
     for id in [GroupTracks, UngroupTracks, Rename, ClipToolHoldSecondary] {
         assert!(!prefs.is_edited(id));
+    }
+}
+
+/// KeyBindings.cs:124: every key but the system's and the ones that walk a list.
+#[test]
+fn f2154_the_page_takes_any_key_and_keeps_it_after_a_restart() {
+    let bare = Modifiers::NONE;
+    for (key, modifiers) in [
+        (Key::L, bare),
+        (Key::L, Modifiers::SHIFT),
+        (Key::L, Modifiers::ALT),
+        (Key::Space, Modifiers::SHIFT | Modifiers::ALT),
+        (Key::Enter, Modifiers::ALT),
+        (Key::Tab, Modifiers::COMMAND),
+        (Key::Delete, Modifiers::SHIFT),
+        (Key::End, bare),
+        (Key::Comma, bare),
+        (Key::W, Modifiers::COMMAND),
+        (Key::H, Modifiers::COMMAND | Modifiers::SHIFT),
+        (Key::M, Modifiers::COMMAND),
+    ] {
+        let mut pane = SettingsPane::new();
+        pane.ctx
+            .memory_mut(|memory| memory.request_focus(egui::Id::new("ndms.shortcut-filter")));
+        pane.frame(vec![Event::Text("open project".into())]);
+        pane.click("Open project… · Alternative shortcut · —");
+        pane.press(key, modifiers);
+        // A key that another command has asks to be replaced.
+        let button = ["Confirm", "Replace"].map(|name| pane.node(name).map(|_| name));
+        let button = button.into_iter().flatten().next().unwrap();
+        assert!(!pane.node(button).unwrap().1.is_disabled(), "{key:?}");
+        pane.click(button);
+        pane.click("Apply");
+        let mut store = super::super::tests::Store::default();
+        eframe::set_value(&mut store, "preferences", &pane.settings.current);
+        let loaded = Preferences::load(Some(&store));
+        let binding = KeyboardShortcut::new(modifiers, key);
+        assert_eq!(loaded.bindings(Open)[1], Some(binding), "{key:?}");
+        assert!(loaded.consume(&mut input(binding), Open), "{key:?}");
+    }
+}
+
+#[test]
+fn f2154_the_page_takes_clipboard_keys_a_note_key_and_escape_from_its_button() {
+    let open = |filter: &str, row: &str| {
+        let mut pane = SettingsPane::new();
+        pane.ctx
+            .memory_mut(|memory| memory.request_focus(egui::Id::new("ndms.shortcut-filter")));
+        pane.frame(vec![Event::Text(filter.into())]);
+        pane.click(row);
+        pane
+    };
+    // egui-winit reports ⌘C as a copy. Taking it from Copy asks first.
+    let mut pane = open("open project", "Open project… · Alternative shortcut · —");
+    pane.modifiers = Modifiers::COMMAND;
+    pane.frame(vec![Event::Copy]);
+    pane.modifiers = Modifiers::NONE;
+    pane.frame(vec![]);
+    pane.click("Replace");
+    pane.click("Apply");
+    assert_eq!(
+        pane.settings.current.bindings(Open)[1],
+        Some(command(Key::C))
+    );
+    assert_eq!(pane.settings.current.bindings(EditCopy), [None, None]);
+
+    let mut pane = open("note c4", "Note C4 · Primary shortcut · A");
+    pane.press(Key::Comma, Modifiers::SHIFT);
+    pane.click("Confirm");
+    pane.click("Apply");
+    let comma = KeyboardShortcut::new(Modifiers::SHIFT, Key::Comma);
+    assert_eq!(pane.settings.current.piano_keys()[0], Some(comma));
+
+    let mut pane = open("open project", "Open project… · Alternative shortcut · —");
+    pane.click("Assign Esc");
+    pane.frame(vec![]);
+    pane.click("Replace");
+    pane.click("Apply");
+    let escape = KeyboardShortcut::new(Modifiers::NONE, Key::Escape);
+    assert_eq!(pane.settings.current.bindings(Open)[1], Some(escape));
+    assert_eq!(pane.settings.current.bindings(EditCancel), [None, None]);
+}
+
+#[test]
+fn f2154_the_page_says_why_it_refuses_a_key() {
+    let mut pane = SettingsPane::new();
+    pane.ctx
+        .memory_mut(|memory| memory.request_focus(egui::Id::new("ndms.shortcut-filter")));
+    pane.frame(vec![Event::Text("modular".into())]);
+    pane.click("Fit Modular nodes to view · Alternative shortcut · —");
+    pane.press(Key::Space, Modifiers::NONE);
+    assert!(pane.node("This key moves the selection here").is_some());
+    assert!(pane.node("Confirm").unwrap().1.is_disabled());
+    #[cfg(target_os = "linux")]
+    {
+        pane.press(Key::F2, Modifiers::COMMAND | Modifiers::ALT);
+        assert!(pane.node("Reserved shortcut · Linux").is_some());
+        assert!(pane.node("Confirm").unwrap().1.is_disabled());
     }
 }

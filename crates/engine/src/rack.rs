@@ -869,6 +869,16 @@ impl TrackMidi {
         })
     }
 
+    pub(crate) fn measure_racks(&self, block: u32) {
+        for stage in &self.stages {
+            if let MidiStage::Rack(_, rack) = stage
+                && let Some(readback) = rack.readback()
+            {
+                readback.measure(block);
+            }
+        }
+    }
+
     pub(crate) fn observe_racks(
         &mut self,
         mut register: impl FnMut(usize, ndms_racks::RackReadback),
@@ -1036,6 +1046,16 @@ impl TrackMidi {
             .all(|stage| !matches!(stage, MidiStage::Custom(..)))
     }
 
+    pub(crate) fn forget_roll(&mut self) {
+        for stage in &mut self.stages {
+            match stage {
+                MidiStage::Leaf(_, chain) => chain.forget_roll(),
+                MidiStage::Rack(_, rack) => rack.forget_roll(),
+                MidiStage::Custom(..) | MidiStage::Waiting(..) => {}
+            }
+        }
+    }
+
     pub(crate) fn set_sample_phase(&mut self, phase: f64) {
         for stage in &mut self.stages {
             match stage {
@@ -1134,7 +1154,6 @@ impl TrackMidi {
             // Keep adjacent leaves in one chain so each device sees the
             // duration produced upstream, including an unknown live duration.
             let automation = match stage {
-                _ if matches!(sampling, Sampling::Stopped) => &[][..],
                 MidiStage::Waiting(..) => &[][..],
                 MidiStage::Leaf(first, chain) => &self.automation[*first..*first + chain.len()],
                 MidiStage::Rack(slot, _) | MidiStage::Custom(slot, _) => {

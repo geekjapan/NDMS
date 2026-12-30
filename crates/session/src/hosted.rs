@@ -15,7 +15,7 @@ mod vst3_recovery;
 pub use nota_plugin::NotaPlugin;
 
 /// The largest plug-in state that NDMS sends to a plug-in.
-pub(crate) const STATE_LIMIT: usize = 32 * 1024;
+pub(crate) const STATE_LIMIT: usize = PluginState::MAX_BYTES;
 
 pub(crate) fn id(node: &Value) -> Result<Option<PluginId>, SessionError> {
     match node.get("pluginId").filter(|value| !value.is_null()) {
@@ -147,6 +147,14 @@ pub(crate) fn insert(
     plugin_id: PluginId,
     name: Option<&str>,
 ) -> Result<(), SessionError> {
+    if track == TrackId::MASTER {
+        if index != edit.ids.master_audio_devices_mut().len() {
+            return Err(SessionError::InvalidEdit(
+                "Master plug-ins are added at the end",
+            ));
+        }
+        return append_master(edit, plugin_id, name.unwrap_or_default());
+    }
     let effect = effect_row(plugin_id, name)?;
     let track = edit.track_index(track)?;
     let count = edit.ids.0[track].devices(DeviceKind::Audio).len();

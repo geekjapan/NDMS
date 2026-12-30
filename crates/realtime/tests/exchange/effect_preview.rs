@@ -95,6 +95,53 @@ fn f1022_effect_touches_override_live_audio_and_restore_without_callback_memory_
     }
 }
 
+/// A phone or a keyboard plays over a stopped song, and Nota's controls move at once.
+#[test]
+fn f0772_a_held_control_is_heard_on_live_notes_while_the_song_stands_still() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+
+    let instrument = EffectTarget::Instrument { track: 0 };
+    let insert = EffectTarget::Insert(EffectId {
+        node: NodeId::Track(0),
+        slot: Some(0),
+    });
+    // Synth gain, and Utility gain in dB, which starts at -6.
+    for (target, parameter, value) in [(instrument, 7, 0.0), (insert, 0, -24.0)] {
+        let (mut control, mut audio) = connect(graph(false), FIRST);
+        let press = LiveMidiEvent::new(MidiWireEvent {
+            track: 0,
+            kind: LiveMidiKind::NoteOn {
+                note_id: 1 << 63,
+                pitch: 60,
+                velocity: 0.75,
+            },
+            frame_offset: 0,
+            role: 0,
+            channel: 0,
+        });
+        control.enqueue_live_midi(FIRST, &[press]).unwrap();
+        let mut peak = || {
+            let mut out = [[0.0; 2]; 128];
+            let mut peak = 0.0_f32;
+            for block in 0..64 {
+                assert_eq!(memory_operations(|| audio.process(&mut out)), (0, 0));
+                if block >= 32 {
+                    peak = out.iter().flatten().fold(peak, |peak, x| peak.max(x.abs()));
+                }
+            }
+            peak
+        };
+        let open = peak();
+        assert!(open > 1e-3, "{target:?}: {open}");
+        assert!(control.preview_effect_parameters(FIRST, &[(target, parameter, value)]));
+        let held = peak();
+        assert!(held < open * 0.2, "{target:?}: {open} -> {held}");
+        assert!(control.preview_effect_parameters(FIRST, &[]));
+        assert!(peak() > open * 0.5, "{target:?}");
+        assert!(!control.snapshot().playing);
+    }
+}
+
 #[test]
 fn hosted_attach_preserves_active_and_pending_previews_in_the_first_block() {
     use ndms_realtime::HostedAttachOutcome;

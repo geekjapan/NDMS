@@ -102,11 +102,11 @@ impl ChainDetails {
                         ) {
                             continue;
                         }
-                        if ui
+                        let button = ui
                             .add(Button::selectable(active, label).min_size(vec2(21., 18.)))
-                            .on_hover_text(hint)
-                            .clicked()
-                        {
+                            .on_hover_text(hint);
+                        edit.switch_menu(&button, chain, solo);
+                        if button.clicked() {
                             edit.apply(RackEdit::SetChainMix {
                                 chain,
                                 volume: None,

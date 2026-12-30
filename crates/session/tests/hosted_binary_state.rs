@@ -207,7 +207,7 @@ fn au_effect_preserves_audio_slot_state_and_bypass_across_history_and_reopen() {
         bytes: bytes.into(),
     };
     let inserted = session.stamp();
-    for invalid in [&[0u8; 64][..], b"bplist00", &[0u8; 32769]] {
+    for invalid in [&[0u8; 64][..], b"bplist00"] {
         assert!(session.apply(inserted, &[set(invalid)]).is_err());
         assert_eq!(session.stamp(), inserted);
     }

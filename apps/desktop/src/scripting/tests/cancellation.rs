@@ -113,6 +113,20 @@ fn tempo(session: &ProjectSession) -> f64 {
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn script_cancel_click_reaps_worker_and_preserves_history() {
+    // The other tests of this process start workers of the same name. Run in a process that has
+    // only this test's worker.
+    const ALONE: &str = "NDMS_SCRIPT_CANCEL_TEST_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::script_cancel_click_reaps_worker_and_preserves_history");
+        let status = process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", &test, "--nocapture"])
+            .env(ALONE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let (_directory, _, mut session) = fixture(SOURCE);
     let mut panel = ScriptPanel::default();
     let ctx = Context::default();

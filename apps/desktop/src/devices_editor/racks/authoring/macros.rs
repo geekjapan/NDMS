@@ -432,8 +432,9 @@ impl Macros {
                             Scale::PERCENT,
                         );
                         level.hold(edit.held(RackControl::Macro), index);
-                        let response = level.response.clone().labelled_by(label.id);
+                        let response = level.response.labelled_by(label.id);
                         edit.macro_lane(ui, &response, index, default);
+                        edit.press_macro(ui, &response, index);
                         if let Some(value) = level.committed {
                             edit.apply(RackEdit::SetMacro {
                                 index,
@@ -455,7 +456,7 @@ impl Macros {
                     }
                     let held = (edit.held(RackControl::Macro), index);
                     let value = self.values[index];
-                    let field =
+                    let response =
                         indexed_scalar(ui, "Macro value", value, 0.0..=1.0, held, |value| {
                             edit.apply(RackEdit::SetMacro {
                                 index,
@@ -463,7 +464,8 @@ impl Macros {
                                 name: None,
                             });
                         });
-                    edit.macro_lane(ui, &field, index, default);
+                    edit.macro_lane(ui, &response, index, default);
+                    edit.press_macro(ui, &response, index);
                     ui.horizontal_wrapped(|ui| {
                         if graphs
                             && ui
