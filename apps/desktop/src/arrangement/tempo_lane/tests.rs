@@ -241,6 +241,10 @@ fn tempo_range_reads_the_original_track_view_and_ignores_invalid_bounds() {
 fn desktop_tempo_lane_adds_snapped_points_bends_moves_and_removes_with_undo() {
     let mut ui = Harness::new(ProjectDocument::new());
     ui.rows_of_72();
+    // The target is on the lane, so the lane opens first (ArrangementView.Controls.cs:506).
+    let initial = ui.frame(vec![], Modifiers::NONE);
+    let switch = rect(&initial, "Master automation lane").center();
+    ui.click(switch, PointerButton::Primary);
     let initial = ui.frame(vec![], Modifiers::NONE);
     ui.click(rect(&initial, "Volume").center(), PointerButton::Primary);
     let expanded = ui.frame(vec![], Modifiers::NONE);
@@ -282,6 +286,88 @@ fn desktop_tempo_lane_adds_snapped_points_bends_moves_and_removes_with_undo() {
     assert_eq!(ui.tempo_points()[1]["beat"], 5.0);
     ui.app.dispatch(Action::Redo, &ui.ctx);
     assert_eq!(ui.tempo_points().len(), 1);
+}
+
+#[test]
+fn f1014_a_double_press_on_the_tempo_lane_keeps_hold_of_the_new_point() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["master"] = json!({"automation":[{"target":6,"points":[
+        {"beat":0.0,"value":120.0,"curve":0.0},{"beat":8.0,"value":120.0,"curve":0.0}]}]});
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    let canvas = ui.canvas();
+    let original = ui.session().document().manifest().clone();
+    let hold = |ui: &mut Harness, from: Pos2, to: Pos2| {
+        ui.time += 1.;
+        ui.click(from, PointerButton::Primary);
+        ui.frame(
+            vec![pointer(from, PointerButton::Primary, true, Modifiers::NONE)],
+            Modifiers::NONE,
+        );
+        ui.frame(vec![Event::PointerMoved(to)], Modifiers::NONE);
+    };
+    let release = |ui: &mut Harness, at: Pos2| {
+        ui.frame(
+            vec![pointer(at, PointerButton::Primary, false, Modifiers::NONE)],
+            Modifiers::NONE,
+        );
+    };
+    let (from, to) = (
+        position(&ui, canvas, 4., 100.),
+        position(&ui, canvas, 6., 150.),
+    );
+    hold(&mut ui, from, to);
+    assert_eq!(ui.session().document().manifest(), &original);
+    ui.frame(
+        vec![key(egui::Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    release(&mut ui, to);
+    assert_eq!(ui.session().document().manifest(), &original);
+
+    hold(&mut ui, from, to);
+    release(&mut ui, to);
+    assert_eq!(ui.tempo_points().len(), 3);
+    assert_eq!(ui.tempo_points()[1]["beat"], 6.);
+    assert!((ui.tempo_points()[1]["value"].as_f64().unwrap() - 150.).abs() < 0.1);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &original);
+    assert!(!ui.session().can_undo());
+
+    let point = position(&ui, canvas, 8., 120.);
+    let beat = ui.app.playback.beat;
+    hold(&mut ui, point, point);
+    assert_eq!(ui.tempo_points().len(), 1);
+    release(&mut ui, point);
+    assert_eq!(ui.tempo_points().len(), 1);
+    assert_eq!(ui.app.playback.beat, beat);
+}
+
+#[test]
+fn f1014_the_a_key_starts_no_draw_mode_on_a_lane() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"name":"Keys","volume":0.5,
+        "automation":[{"target":0,"points":[{"beat":8.0,"value":0.5}]}]}]);
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    let track = ui.session().track_id(0).unwrap();
+    ui.app.dispatch(Action::SelectTrack(track), &ui.ctx);
+    ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
+    ui.frame(vec![], Modifiers::NONE);
+    let canvas = rect(
+        &ui.frame(vec![], Modifiers::NONE),
+        "Keys automation · Volume",
+    );
+    let original = ui.session().document().manifest().clone();
+    let at = |beat: f32, y: f32| pos2(canvas.left() + beat * 48., canvas.top() + y);
+    ui.click(at(2., 12.), PointerButton::Primary);
+
+    // KeyActionCatalog.cs:183 gives A to Note C4 alone, whatever FEATURES.md:1014 calls it.
+    ui.frame(vec![key(egui::Key::A, Modifiers::NONE)], Modifiers::NONE);
+    ui.time += 1.;
+    ui.drag(at(1., 10.), at(5., 30.), Modifiers::NONE);
+    assert_eq!(ui.session().document().manifest(), &original);
+    assert!(!ui.session().can_undo());
 }
 
 #[test]

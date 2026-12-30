@@ -100,6 +100,10 @@ impl Store {
         let Some(directory) = &self.directory else {
             return;
         };
+        // macOS lists these units itself, so there is no file to check at the next start.
+        if binary.unit().is_some() {
+            return;
+        }
         let record = Record {
             source: binary.source_path().to_owned(),
             format: binary.format(),

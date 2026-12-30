@@ -143,7 +143,10 @@ impl ClipWarpMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClipEnvelopeLane {
     Volume,
+    /// An audio clip only.
     Pan,
+    /// A MIDI clip only. It scales the velocity of the notes.
+    Velocity,
 }
 
 impl ClipEnvelopeLane {
@@ -151,6 +154,7 @@ impl ClipEnvelopeLane {
         match self {
             Self::Volume => "volumeEnvelope",
             Self::Pan => "panEnvelope",
+            Self::Velocity => "velocityEnvelope",
         }
     }
 }
@@ -473,6 +477,12 @@ pub enum Command {
     LoadRhythmVoiceSample {
         track: TrackId,
         voice: u8,
+        sample: PreparedDeviceSample,
+    },
+    #[serde(skip)]
+    AddMosaicZone {
+        track: TrackId,
+        changes: crate::MosaicZoneEdit,
         sample: PreparedDeviceSample,
     },
     #[serde(skip)]
@@ -1662,6 +1672,21 @@ impl Command {
             track,
             voice,
             sample: PreparedDeviceSample::new(asset, 60, name),
+        }
+    }
+
+    /// Add a new zone with owner-approved audio to a native Mosaic instrument (F2315-9).
+    pub fn add_mosaic_zone(
+        track: TrackId,
+        changes: crate::MosaicZoneEdit,
+        asset: PreparedAudio,
+        root: u8,
+        name: String,
+    ) -> Self {
+        Self::AddMosaicZone {
+            track,
+            changes,
+            sample: PreparedDeviceSample::new(asset, root, name),
         }
     }
 

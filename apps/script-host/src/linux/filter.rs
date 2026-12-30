@@ -12,8 +12,9 @@ const ARGS: u32 = 16;
 const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
 const DENY: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
 
-pub(super) fn install() -> io::Result<()> {
-    let mut filter = program();
+/// `timer` is the one timer that a listening worker may set again.
+pub(super) fn install(timer: Option<libc::c_int>) -> io::Result<()> {
+    let mut filter = program(timer);
     let descriptor = libc::sock_fprog {
         len: filter.len().try_into().expect("bounded syscall table"),
         filter: filter.as_mut_ptr(),
@@ -37,7 +38,7 @@ pub(super) fn install() -> io::Result<()> {
     }
 }
 
-fn program() -> Vec<libc::sock_filter> {
+fn program(timer: Option<libc::c_int>) -> Vec<libc::sock_filter> {
     let mut filter = vec![
         load(ARCH),
         equal(AUDIT_ARCH, 1, 0),
@@ -85,6 +86,15 @@ fn program() -> Vec<libc::sock_filter> {
         libc::SYS_exit_group,
     ] {
         rule(&mut filter, syscall, &[]);
+    }
+    if let Some(timer) = timer {
+        let own_timer = guard(arg(0), !0, timer as u32);
+        let relative = guard(arg(1), !0, 0);
+        rule(
+            &mut filter,
+            libc::SYS_timer_settime,
+            &[own_timer, relative].concat(),
+        );
     }
     filter.push(verdict(DENY));
     filter

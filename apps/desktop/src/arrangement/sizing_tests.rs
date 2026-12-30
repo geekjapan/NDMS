@@ -708,11 +708,11 @@ fn f1006_compact_lane_keys_toggle_independently_and_survive_reopen() {
         let shown = ui.frame(vec![]);
         assert_eq!(widget(&shown, &format!("{name} automation · Pan")), row);
         lane(&shown, "Other");
+        // ArrangementView.AutoEditor.cs 87-96: every open lane shows its target pill at top left.
         let picker = widget(&shown, &format!("{name} automation destination"));
-        assert!(picker.top() >= row.top() && picker.bottom() <= row.bottom() - 6.);
-        // Mute and solo take the last 62 px of the header.
-        assert!(picker.right() <= row.left() - 62.);
-        assert!(!picker.intersects(widget(&shown, &format!("{name} automation lane"))));
+        assert_eq!(picker.min, row.min + vec2(4., 3.));
+        assert!(picker.bottom() <= row.bottom() - 6.);
+        assert!(!picker.intersects(toggle));
     }
     let frame = ui.frame(vec![]);
     assert!(

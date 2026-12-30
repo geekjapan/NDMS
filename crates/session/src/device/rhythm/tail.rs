@@ -214,24 +214,29 @@ impl MacroBlock<'_> {
         self.records.chunks_exact(MAP_RECORD).enumerate()
     }
 
-    fn remove_device(&mut self, voice: usize, index: usize) -> Result<(), SessionError> {
-        let mut changes = Vec::new();
-        for (mapping, raw) in self.mappings() {
-            if number(raw, 4) == voice as u32 {
-                let target = number(raw, 8) as i32;
-                if target == index as i32 {
-                    return Err(SessionError::InvalidEdit("Rhythm insert is a macro target"));
+    /// A mapping follows its device: the removed one's go, later ones shift
+    /// (RhythmMachine.cpp:314).
+    fn remove_device(&mut self, voice: usize, index: usize) {
+        let device = |raw: &[u8]| {
+            (number(raw, 4) == voice as u32).then_some(i64::from(number(raw, 8) as i32))
+        };
+        let index = index as i64;
+        if !self.mappings().any(|(_, raw)| device(raw) >= Some(index)) {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.records.len());
+        for (_, raw) in self.mappings() {
+            let at = kept.len() + 8;
+            match device(raw) {
+                Some(target) if target == index => continue,
+                Some(target) if target > index => {
+                    kept.extend_from_slice(raw);
+                    kept[at..at + 4].copy_from_slice(&(target as i32 - 1).to_le_bytes());
                 }
-                if target > index as i32 {
-                    changes.push((mapping, target - 1));
-                }
+                _ => kept.extend_from_slice(raw),
             }
         }
-        for (mapping, target) in changes {
-            let offset = mapping * MAP_RECORD + 8;
-            self.records.to_mut()[offset..offset + 4].copy_from_slice(&target.to_le_bytes());
-        }
-        Ok(())
+        self.records = Cow::Owned(kept);
     }
 }
 
@@ -619,7 +624,7 @@ impl<'a> Tail<'a> {
             return Err(SessionError::InvalidEdit("unknown Rhythm insert"));
         }
         if let Some(macros) = &mut self.macros {
-            macros.remove_device(voice, index)?;
+            macros.remove_device(voice, index);
         }
         effects.remove(index);
         Ok(())

@@ -2,6 +2,7 @@
 // Adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::{Account, Error, JobContext, Token};
+use ndms_network::Network;
 use serde_json::Value;
 use std::{
     sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError},
@@ -14,6 +15,17 @@ use ureq::{
 
 pub(super) const DEVICE_PAGE: &str = "https://github.com/login/device";
 
+/// The OAuth app's client ID: the one NDMS was started with, or the one it was built with
+/// (GitHubThemeRegistry.Connection.cs:19). An unusable value counts as none.
+pub(super) fn client_id(start: Option<&str>, build: Option<&str>) -> Option<String> {
+    [start, build]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|id| valid_code(id))
+        .map(str::to_owned)
+}
+
 pub(super) trait Http: Send + Sync {
     fn send(&self, request: Request<Vec<u8>>) -> Result<Response<Body>, Error>;
 
@@ -25,24 +37,20 @@ pub(super) trait Http: Send + Sync {
     }
 }
 
-pub(super) fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .https_only(true)
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(25)))
-        .build()
-        .new_agent()
-}
-
-impl Http for ureq::Agent {
+impl Http for Network {
     fn send(&self, request: Request<Vec<u8>>) -> Result<Response<Body>, Error> {
+        let config = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(25)));
+        let agent = self.agent(&request.uri().to_string(), config);
         let response = if request.method() == Method::GET {
-            self.run(request.map(|_| ()))
+            agent.run(request.map(|_| ()))
         } else {
-            self.run(request)
+            agent.run(request)
         };
+        // The reason may name the proxy, so it goes no further.
         response.map_err(|_| Error::Failed)
     }
 }

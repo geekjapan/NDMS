@@ -24,6 +24,9 @@ mod inventory;
 #[cfg(all(test, target_os = "linux"))]
 mod rescan_tests;
 
+#[cfg(all(test, unix))]
+mod registered_tests;
+
 use inventory::{Classes, Counts, Event, Job, Outcome, Scan};
 
 #[cfg(all(test, target_os = "linux"))]
@@ -88,6 +91,27 @@ impl BinaryInspector {
             self.candidate = None;
             self.notice = None;
         }
+    }
+
+    /// Offers a listed Audio Unit for approval. Nothing is copied, so this needs no wait.
+    pub(super) fn select_registered(
+        &mut self,
+        session: &ProjectSession,
+        unit: ndms_plugins::RegisteredUnit,
+    ) {
+        if !self.can_choose() {
+            return;
+        }
+        let request = BinarySelection {
+            stamp: session.stamp(),
+            track: None,
+            format: BinaryFormat::Au,
+            expected: None,
+            from_settings: true,
+        };
+        self.awaiting = Some(request);
+        let staged = StagedBinary::registered(unit).map_err(|error| error.to_string());
+        self.set_candidate(request, staged, Some(session));
     }
 
     pub(super) fn set_candidate(
@@ -649,22 +673,26 @@ impl BinaryInspector {
             .as_ref()
             .filter(|(request, _)| matches(request))
         {
-            let path = candidate.source_path().display().to_string();
-            ui.label(theme::secondary(
-                "Approve this exact binary before loading its code.",
-            ));
-            ui.add(egui::Label::new(theme::secondary(&path)).truncate())
-                .on_hover_text(path);
-            ui.label(theme::secondary("SHA-256"));
-            let digest = candidate.digest();
-            for bytes in digest.chunks(8) {
-                ui.label(theme::digits(
-                    bytes
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>(),
-                    11.0,
+            if let Some(unit) = candidate.unit() {
+                describe_unit(ui, unit);
+            } else {
+                let path = candidate.source_path().display().to_string();
+                ui.label(theme::secondary(
+                    "Approve this exact binary before loading its code.",
                 ));
+                ui.add(egui::Label::new(theme::secondary(&path)).truncate())
+                    .on_hover_text(path);
+                ui.label(theme::secondary("SHA-256"));
+                let digest = candidate.digest();
+                for bytes in digest.chunks(8) {
+                    ui.label(theme::digits(
+                        bytes
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>(),
+                        11.0,
+                    ));
+                }
             }
             if ui.button("Approve and scan").clicked() {
                 self.confirmed = true;
@@ -690,6 +718,33 @@ impl BinaryInspector {
             ui.label(egui::RichText::new(error).color(theme::WARNING));
         }
     }
+}
+
+/// Shows what the user approves when macOS supplies the unit, so there is no file to compare.
+fn describe_unit(ui: &mut Ui, unit: &ndms_plugins::RegisteredUnit) {
+    let tr = crate::settings::Translation::shared(ui.ctx());
+    let plugin = &unit.descriptor;
+    ui.label(theme::secondary(
+        tr.text("Approve this Audio Unit before loading its code."),
+    ));
+    let vendor = plugin
+        .vendor
+        .as_deref()
+        .unwrap_or(tr.text("Unknown vendor"));
+    ui.label(format!("{} · {vendor}", plugin.name));
+    let [major, minor, patch] = [
+        plugin.version >> 16,
+        plugin.version >> 8 & 0xff,
+        plugin.version & 0xff,
+    ];
+    ui.label(theme::secondary(format!(
+        "{} · {} {major}.{minor}.{patch}",
+        plugin.id,
+        tr.text("Version")
+    )));
+    ui.label(theme::secondary(tr.text(
+        crate::settings::plugin_scan::registered::origin(&unit.source),
+    )));
 }
 
 fn matches_selection(session: &ProjectSession, request: BinarySelection) -> bool {

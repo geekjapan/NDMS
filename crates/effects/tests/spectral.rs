@@ -127,6 +127,29 @@ fn lens_is_transparent_with_legacy_settings_and_key() {
 }
 
 #[test]
+fn strata_opens_a_loop_saved_at_a_higher_rate_by_keeping_its_first_sixteen_seconds() {
+    // At 2 Hz a layer holds 32 frames. Strata.cpp:391 clamps the saved length instead of failing.
+    let mut state = Vec::new();
+    for word in [1_i32, 3, 40, 2, 2, 0, 0, 1, 0, 0, 1] {
+        state.extend_from_slice(&word.to_le_bytes());
+    }
+    let layers = [0.25_f32, 0.5].map(|level| {
+        let frame = |i| [level + i as f32 / 1024.0, -level];
+        (0..40).map(frame).collect::<Vec<_>>()
+    });
+    for value in layers.iter().flatten().flatten() {
+        state.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut effect =
+        Effect::prepare_with_state(&json!({"builtinKind":15}), Some(&state), 2.0, 64).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    for (index, layer) in layers.iter().enumerate() {
+        let (rate, kept) = observer.read_strata_layer(index).unwrap();
+        assert_eq!((rate, kept.as_slice()), (2, &layer[..32]));
+    }
+}
+
+#[test]
 fn strata_plays_native_layers_and_records_overdub_without_heap_ops() {
     let mut state = Vec::new();
     for word in [1_i32, 48_000, 4, 1, 1, 0, 0, 0] {
@@ -523,6 +546,73 @@ fn render_fusion(effect: &mut Effect, frames: &mut [[f32; 2]], block: usize) {
     }
     PROCESSING.set(false);
     assert_eq!(HEAP_OPS.get(), 0);
+}
+
+#[test]
+fn fusion_fracture_stops_sixteenth_cue_when_transport_is_stopped() {
+    // Pinned Nota FusionProcess.cpp:52, FusionMorphPath.cpp:501:
+    // Fracture derives 16th-note beat pulses only while transportPlaying is true.
+    let render_case = |playing: bool, advance_beat: bool| {
+        let mut effect = fusion(10);
+        let total = 24_000;
+        let block = 128;
+        let mut audio: Vec<[f32; 2]> = (0..total)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                let a = 0.4 * (std::f32::consts::TAU * 220.0 * t).sin();
+                [a, a]
+            })
+            .collect();
+        let key: Vec<[f32; 2]> = (0..total)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                let b = 0.4 * (std::f32::consts::TAU * 330.0 * t).sin();
+                [b, b]
+            })
+            .collect();
+        for (block_index, (chunk, key)) in
+            audio.chunks_mut(block).zip(key.chunks(block)).enumerate()
+        {
+            let beat = if advance_beat {
+                (block_index * block) as f64 / 24_000.0
+            } else {
+                0.0
+            };
+            effect.process(
+                chunk,
+                ProcessContext {
+                    sidechain: Some(Sidechain {
+                        frames: key,
+                        gain_db: 0.0,
+                        mix: 1.0,
+                    }),
+                    start_frame: (block_index * block) as u64,
+                    beat,
+                    playing,
+                    ..context()
+                },
+            );
+        }
+        audio
+    };
+
+    let stopped_advancing = render_case(false, true);
+    let stopped_parked = render_case(false, false);
+    let playing = render_case(true, true);
+
+    assert_eq!(
+        stopped_advancing, stopped_parked,
+        "stopped Fracture must not emit 16th-note transport pulses"
+    );
+    let playing_diff = playing
+        .iter()
+        .flatten()
+        .zip(stopped_advancing.iter().flatten())
+        .fold(0.0_f32, |acc, (a, b)| acc.max((a - b).abs()));
+    assert!(
+        playing_diff > 1e-4,
+        "playing Fracture should emit 16th-note pulses (max diff={playing_diff})"
+    );
 }
 
 #[test]

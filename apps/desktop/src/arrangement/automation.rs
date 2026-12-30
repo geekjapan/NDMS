@@ -384,6 +384,13 @@ impl Arrangement {
             self.playhead,
             &mut output.commands,
         );
+        self.lanes.target_label(
+            ui,
+            session,
+            Some(track),
+            rect,
+            crate::editor::LaneKind::Parameter,
+        );
         if !self.was_playing && pressed.is_some() {
             output.seek = pressed;
         }

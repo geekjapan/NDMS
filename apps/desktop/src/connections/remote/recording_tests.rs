@@ -129,12 +129,11 @@ fn f0772_a_phone_with_control_stops_a_take_which_lands_as_one_step() {
             .handle(Intent::Access(id.clone(), Access::Control))
             .unwrap();
         let stamp = app.workspace.as_ref().unwrap().session.stamp();
-        phone.send(json!({"t":"seek","v":64}));
-        phone.send(json!({"t":"vol","id":1,"v":0.1,"ph":2}));
-        phone.send(json!({"t":"undo"}));
-        phone.send(json!({"t":"ping","c":1}));
-        for _ in 0..5 {
-            fixture.frame(&mut app, None);
+        // What the computer refuses during a take, it refuses the phone, and says so.
+        for edit in [json!({"t":"seek","v":64}), json!({"t":"undo"})] {
+            phone.send(edit);
+            let reason = toast(&fixture, &mut app, &mut phone);
+            assert_eq!(reason, crate::FINISH_RECORDING);
         }
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
         assert!(app.recording.accepts_live_input() && app.playback.beat < 32.0);
@@ -218,4 +217,135 @@ fn f0772_phones_show_and_turn_off_a_record_button_lit_before_playback() {
         phone.send(json!({"t":"rec","on":false}));
         fixture.until(&mut app, "the button", |app| !app.record_button_active());
     }
+}
+
+/// Nota RemoteHub.Apply.cs 118-134 opens the automation write in front of every step of a fader.
+#[test]
+fn f0772_a_phones_fader_writes_into_the_running_take() {
+    let fixture = Fixture::new();
+    let (mut app, mut phone, id) = studio(&fixture, None);
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
+    let before = manifest(&app).clone();
+    app.dispatch(Action::Recording(RecordingAction::Start), &fixture.ctx);
+    fixture.until(&mut app, "the take", |app| {
+        app.recording.arrangement_parameter_position().is_some()
+    });
+    play_note(&fixture, &mut app, &mut phone);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let (stamp, track) = (session.stamp(), session.track_id(0).unwrap());
+    for (phase, value) in [(1, 0.9), (0, 0.6), (0, 0.4), (2, 0.25)] {
+        phone.send(json!({"t":"vol","id":track,"v":value,"ph":phase}));
+        for _ in 0..4 {
+            fixture.frame(&mut app, None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fixture.until(&mut app, "the fader in the take", |app| {
+        app.parameter_recording_pending()
+    });
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    phone.send(json!({"t":"stop"}));
+    fixture.until(&mut app, "the end of the take", |app| {
+        !app.recording.capturing() && app.dirty()
+    });
+    let lane = &manifest(&app)["tracks"][0]["automation"][0]["points"];
+    let values: Vec<_> = lane
+        .as_array()
+        .expect("the take holds the fader")
+        .iter()
+        .map(|point| point["value"].as_f64().unwrap())
+        .collect();
+    assert!(
+        values.contains(&0.25) && values.iter().any(|&v| v > 0.3),
+        "{values:?}"
+    );
+    app.dispatch(Action::Undo, &fixture.ctx);
+    assert_eq!(manifest(&app), &before);
+}
+
+/// Nota RemoteHub.Apply.cs 200-216 launches, stops and cancels clips whether or not it records.
+#[test]
+fn f0795_a_phone_launches_and_stops_clips_during_a_take() {
+    let fixture = Fixture::new();
+    let (mut app, mut phone, id) = studio(&fixture, None);
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let insert = ndms_session::Command::CreateSessionMidiClip {
+        track,
+        scene: 0,
+        length_beats: 4.0,
+    };
+    session.apply(session.stamp(), &[insert]).unwrap();
+    app.revision_changed(&fixture.ctx);
+    fixture.until(&mut app, "the audio of this revision", |app| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback.studio_ready(session)
+    });
+    let before = manifest(&app).clone();
+    app.dispatch(Action::Recording(RecordingAction::Start), &fixture.ctx);
+    fixture.until(&mut app, "the take", |app| {
+        app.recording.arrangement_parameter_position().is_some()
+    });
+    phone.send(json!({"t":"sub","s":"Scenes"}));
+    // Nota RemoteHub.State.cs 697-712: 3 is a playing clip, 1 a stopped one.
+    for (packet, wanted) in [
+        (json!({"t":"launch","id":track,"i":0}), 3),
+        (json!({"t":"stopSlot","id":track}), 1),
+    ] {
+        phone.send(packet);
+        let reached = (0..400).any(|_| {
+            fixture.frame(&mut app, None);
+            let packet = phone.receive();
+            assert_ne!(packet["t"], "toast", "{packet}");
+            packet["t"] == "ses" && packet["tr"][0]["c"][0][0] == wanted
+        });
+        assert!(reached, "the clip never reached {wanted}");
+    }
+    assert!(app.recording.capturing());
+    assert_eq!(manifest(&app), &before);
+    phone.send(json!({"t":"stop"}));
+    fixture.until(&mut app, "the end of the take", |app| {
+        !app.recording.capturing()
+    });
+}
+
+/// Nota RemoteHub.cs 125-200 plays a phone's notes as they arrive, whatever the computer shows.
+/// Edits wait for the dialog, which was prepared from the project as it is.
+#[test]
+fn f0772_a_phone_plays_on_under_a_dialog_while_its_edits_wait() {
+    let fixture = Fixture::new();
+    let (mut app, mut phone, id) = studio(&fixture, None);
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
+    let session = &app.workspace.as_ref().unwrap().session;
+    let (stamp, track) = (session.stamp(), session.track_id(0).unwrap());
+    app.modal = Some(crate::Modal::Rename {
+        track,
+        value: "Keys".into(),
+        initial_focus: false,
+    });
+    play_note(&fixture, &mut app, &mut phone);
+    for edit in [
+        json!({"t":"vol","id":track,"v":0.2,"ph":2}),
+        json!({"t":"mute","id":track,"on":true}),
+        json!({"t":"undo"}),
+        json!({"t":"play"}),
+    ] {
+        phone.send(edit);
+        let reason = toast(&fixture, &mut app, &mut phone);
+        assert_eq!(reason, crate::FINISH_DIALOG);
+    }
+    assert!(app.modal.is_some() && !app.playback.playing);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+
+    app.modal = None;
+    phone.send(json!({"t":"vol","id":track,"v":0.2,"ph":2}));
+    fixture.until(&mut app, "the phone's edit", Desktop::dirty);
+    assert_eq!(manifest(&app)["tracks"][0]["volume"], 0.2);
 }

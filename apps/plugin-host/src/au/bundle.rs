@@ -34,6 +34,13 @@ fn components(info: &Info) -> Result<Registry, PluginError> {
     Ok(components)
 }
 
+/// Reads what the bundle declares. This loads no code.
+pub(super) fn declared_ids(path: &Path) -> Result<Vec<PluginId>, PluginError> {
+    let path = path.canonicalize()?;
+    let info = mac_bundle::info(&path)?;
+    Ok(components(&info)?.ids().collect())
+}
+
 fn register(executable: &Path, component: &Component) -> Result<AudioComponent, PluginError> {
     // Core Audio retains the factory in this worker's local registry until process exit.
     let library = unsafe {
@@ -71,8 +78,11 @@ pub(super) fn scan(path: &Path, sample_rate: f64) -> Result<Vec<PluginDescriptor
     let executable = mac_bundle::executable(path, &info)?;
     components(&info)?.scan(|component| {
         let registration = register(&executable, component)?;
-        super::Unit::open_component(registration, component.descriptor.clone(), sample_rate)?
-            .close()
+        let unit =
+            super::Unit::open_component(registration, component.descriptor.clone(), sample_rate)?;
+        let sidechain = unit.info.descriptor.sidechain;
+        unit.close()?;
+        Ok(sidechain)
     })
 }
 

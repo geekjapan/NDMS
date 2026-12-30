@@ -8,7 +8,7 @@ use ndms_engine::MidiEffectObserver;
 use ndms_session::Stamp;
 
 use super::{Panel, graphs, pitch};
-use crate::devices_editor::parameters::child_touch;
+use crate::devices_editor::parameters::{child_touch, cv_control, record_touch};
 
 const LANES: &[&str] = &["Velocity", "Length", "Chance", "Ratchet", "Transpose"];
 const RATES: &[&str] = &["1/1", "1/2", "1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"];
@@ -74,22 +74,33 @@ pub(super) fn show(
     if panel.on(1) {
         panel.choice(ui, 0, "Rate", RATES);
     } else {
-        let mut ms = 1000.0 / panel.p(2).clamp(0.1, 50.0);
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label(loc("Rate"));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut ms)
-                        .range(20.0..=10_000.0)
-                        .suffix(" ms")
-                        .speed(2.0)
-                        .fixed_decimals(0),
-                )
-                .labelled_by(label.id)
-                .changed()
-            {
-                panel.set(2, 1000.0 / ms);
-            }
+        let original = 1000.0 / f64::from(panel.p(2).clamp(0.1, 50.0));
+        let rate = loc("Rate");
+        ui.push_id(2, |ui| {
+            ui.horizontal(|ui| {
+                let (changed, response, touch) = crate::mixer::number_response_with_touch(
+                    ui,
+                    original,
+                    20.0..=10_000.0,
+                    2.0,
+                    0,
+                    rate,
+                );
+                panel.automation(ui, &response, 2);
+                let to_hz = |ms: f64| (1000.0 / ms.round().clamp(20.0, 10_000.0)) as f32;
+                record_touch(
+                    ui,
+                    panel.card,
+                    panel.chain,
+                    2,
+                    touch.map(|(ms, released)| (f64::from(to_hz(ms)), released)),
+                );
+                let label = ui.add(egui::Label::new(format!("{rate} · ms")).truncate());
+                cv_control(ui, &label, 2);
+                if let Some(ms) = changed {
+                    panel.set(2, to_hz(ms));
+                }
+            })
         });
     }
     panel.number(ui, 3, "Gate", 100.0, "%", 0);

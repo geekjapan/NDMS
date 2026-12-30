@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -169,13 +172,7 @@ fn malformed_or_privileged_input_edits_reject_the_run() {
             }}}});
         "#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{edit}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
     }
     assert_eq!(
         session.document().manifest()["tracks"][0]["name"],

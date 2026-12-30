@@ -6,6 +6,8 @@ use super::*;
 use egui::accesskit::{Action, ActionRequest, NodeId};
 use egui::{FullOutput, Vec2};
 
+mod envelopes;
+
 const SAMPLE: &str = "samples/synthetic-panel.wav";
 
 struct ClipView {
@@ -1012,19 +1014,19 @@ fn shape_heights_read_and_take_the_unit_of_the_envelope() {
         assert!(view.frame(vec![press(Key::Enter)]).1.is_empty());
         view.idle();
     };
-    assert_eq!(texts(&mut view), ["-14.0 dB", "-0.9 dB"]);
+    assert_eq!(texts(&mut view), ["−14.0 dB", "−0.9 dB"]);
     type_height(&mut view, 0, "-20 dB");
     type_height(&mut view, 1, "−6");
-    assert_eq!(texts(&mut view), ["-20.0 dB", "-6.0 dB"]);
+    assert_eq!(texts(&mut view), ["−20.0 dB", "−6.0 dB"]);
     // Low stays at or below High, and High ends at the top of the range.
     type_height(&mut view, 0, "0");
-    assert_eq!(texts(&mut view), ["-6.0 dB", "-6.0 dB"]);
+    assert_eq!(texts(&mut view), ["−6.0 dB", "−6.0 dB"]);
     type_height(&mut view, 0, "-∞");
     type_height(&mut view, 1, "12");
     assert_eq!(texts(&mut view), ["−∞ dB", "0.0 dB"]);
     type_height(&mut view, 0, "-20");
     type_height(&mut view, 1, "loud");
-    assert_eq!(texts(&mut view), ["-20.0 dB", "0.0 dB"]);
+    assert_eq!(texts(&mut view), ["−20.0 dB", "0.0 dB"]);
     let edits = view.click("Insert shape");
     let points = apply_points(&mut view, edits);
     let levels = points.iter().map(|p| p.value);

@@ -686,6 +686,14 @@ impl PluginInspector {
         self.binaries.select_discovered(session, format, path);
     }
 
+    pub(super) fn select_registered_unit(
+        &mut self,
+        session: &ProjectSession,
+        unit: ndms_plugins::RegisteredUnit,
+    ) {
+        self.binaries.select_registered(session, unit);
+    }
+
     pub(super) fn review_discovered_plugins(
         &mut self,
         ui: &mut Ui,

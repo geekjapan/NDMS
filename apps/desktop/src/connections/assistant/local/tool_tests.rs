@@ -409,6 +409,19 @@ pub(super) fn suggest(stream: TcpStream, id: &str, name: &str, args: Value) {
     reply(stream, suggestion(id, name, args));
 }
 
+/// Answer a request that has ended. The panel can hang up before the model answers.
+pub(super) fn suggest_late(stream: TcpStream, bpm: u32) {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+
+    let late = suggestion("late", "set_tempo", json!({"bpm":bpm}));
+    if let Err(error) = try_reply(stream, late) {
+        assert!(
+            matches!(error.kind(), BrokenPipe | ConnectionReset),
+            "{error}"
+        );
+    }
+}
+
 impl Fixture {
     pub(super) fn prepare_connection(&mut self, question: &str) -> TcpListener {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -584,15 +597,7 @@ fn delayed_tool_reply_cannot_cross_cancel_edit_or_expiry() {
             _ => unreachable!(),
         }
         let stamp = f.session.stamp();
-        let late = suggestion("late", "set_tempo", json!({"bpm":175}));
-        if let Err(error) = try_reply(stream, late) {
-            // The panel can hang up before the model answers a request that has ended.
-            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
-            assert!(
-                matches!(error.kind(), BrokenPipe | ConnectionReset),
-                "{error}"
-            );
-        }
+        suggest_late(stream, 175);
         f.wait_for_model_idle();
         let view = f.frame(vec![]);
         for text in ["Review tool call", "Apply as one edit", "Set tempo"] {

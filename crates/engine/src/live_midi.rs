@@ -130,7 +130,9 @@ impl LiveMidiEvent {
             MidiEventKind::ProgramChange { program } => program <= 127,
             MidiEventKind::Expression { pitch, value, .. } => pitch <= 127 && value.is_finite(),
             MidiEventKind::Articulation { .. } | MidiEventKind::AllNotesOff => true,
-            MidiEventKind::ArticulationAction(_) | MidiEventKind::AddressedPedal { .. } => false,
+            MidiEventKind::ArticulationAction { .. } | MidiEventKind::AddressedPedal { .. } => {
+                false
+            }
         }
     }
 
@@ -190,6 +192,7 @@ struct TrackReadback {
     grain_scope: Option<Box<GrainScope>>,
     synth_scope: Option<ndms_instruments::InstrumentScope>,
     actions: Option<ndms_effects::ActionSender>,
+    pitch_wheel: Option<ndms_instruments::PitchWheel>,
     output: Option<OutputTap>,
     mosaic: Option<MosaicReadback>,
 }
@@ -202,10 +205,14 @@ impl TrackReadback {
         let actions = instrument
             .as_deref_mut()
             .and_then(TrackInstrument::instrument_actions);
+        let pitch_wheel = instrument
+            .as_deref_mut()
+            .and_then(TrackInstrument::pitch_wheel);
         let instrument = instrument.as_deref();
         Self {
             synth_scope,
             actions,
+            pitch_wheel,
             twin: Default::default(),
             sounding: Default::default(),
             playheads: std::array::from_fn(|_| AtomicU32::new((-1.0_f32).to_bits())),
@@ -249,6 +256,11 @@ impl InstrumentReadback {
 
     pub fn instrument_actions(&self, track: usize) -> Option<&ndms_effects::ActionSender> {
         self.tracks.get(track)?.actions.as_ref()
+    }
+
+    /// The pitch wheel on the card of a track's own instrument.
+    pub fn pitch_wheel(&self, track: usize) -> Option<&ndms_instruments::PitchWheel> {
+        self.tracks.get(track)?.pitch_wheel.as_ref()
     }
 
     pub fn instrument_scope(&self, track: usize) -> Option<&ndms_instruments::InstrumentScope> {
@@ -410,7 +422,8 @@ pub(crate) struct LiveMidi {
     instruments: Option<InstrumentObserver>,
     block_start: u64,
     block_len: usize,
-    pub(crate) preview: bool,
+    /// The transport frame held while only live input plays.
+    pub(crate) parked: Option<u64>,
     engaged: bool,
 }
 
@@ -452,7 +465,7 @@ impl LiveMidi {
             instruments: None,
             block_start: 0,
             block_len: 0,
-            preview: false,
+            parked: None,
             engaged: false,
         })
     }
@@ -710,9 +723,14 @@ impl LiveMidi {
 }
 
 impl crate::instrument::MidiRender {
-    pub(crate) fn begin_live_block(&mut self, start: u64, preview: bool, tracks: &[TrackSource]) {
+    pub(crate) fn begin_live_block(
+        &mut self,
+        start: u64,
+        parked: Option<u64>,
+        tracks: &[TrackSource],
+    ) {
         self.live.block_start = start;
-        self.live.preview = preview;
+        self.live.parked = parked;
         // A tap at offset zero needs one whole callback of attack. Keep everything
         // after its release in FIFO order, even if modulation splits the callback.
         self.live.block_len = self.live.pending.len();
@@ -977,7 +995,11 @@ impl Renderer {
                 };
                 match &source.instrument {
                     TrackInstrument::Leaf(instrument) => instrument.audition_active(),
-                    TrackInstrument::Rack(rack, _) => rack.audition_active(),
+                    TrackInstrument::Rack(rack, _) => {
+                        rack.audition_active()
+                            || rack.sounds_without_input()
+                            || rack.has_ringing_effects()
+                    }
                     _ => false,
                 }
             })
@@ -1046,7 +1068,8 @@ impl Renderer {
             Some(transport_frame),
             (monitor, false),
         );
-        if !audible {
+        // A command taken in this span can start a loop.
+        if !audible && !self.has_audible_preview() {
             main.fill([0.0; 2]);
             if let Some(cue) = cue {
                 cue.fill([0.0; 2]);

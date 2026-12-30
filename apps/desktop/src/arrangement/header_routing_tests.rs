@@ -230,7 +230,7 @@ fn f0442_small_arrangement_header_fits_cue_and_keeps_midi_sources_in_the_menu() 
     );
 }
 
-/// ArrangementView.AutoEditor.cs 87-96 shows the target of every open lane.
+/// ArrangementView.AutoEditor.cs 87-96 places the target pill at the lane's top left (x+4, y+3, h=16).
 #[test]
 fn f1006_the_smallest_header_with_a_cue_key_still_picks_the_lanes_target() {
     let mut ui = Harness::new(48.);
@@ -257,9 +257,10 @@ fn f1006_the_smallest_header_with_a_cue_key_still_picks_the_lanes_target() {
     let picker = bounds(control(&frame, "Lead automation destination").1);
     let key = bounds(control(&frame, "Lead automation lane").1);
     let cue = bounds(control(&frame, "Cue Lead").1);
-    assert!(picker.width() >= 12., "{picker:?}");
-    assert!(key.right() <= picker.left() && picker.right() <= cue.left());
-    assert!(picker.top() >= row.top() && picker.bottom() <= row.bottom());
+    assert_eq!(picker.min, row.min + vec2(4., 3.), "{picker:?} in {row:?}");
+    assert!((picker.height() - 16.).abs() <= 0.5, "{picker:?}");
+    assert!(picker.bottom() <= row.bottom() - 6., "{picker:?}");
+    assert!(!picker.intersects(key) && !picker.intersects(cue));
 }
 
 /// ArrangementView.cs 2449 and 3203-3228: the type follows the name on its line, and the name gives
@@ -417,8 +418,12 @@ fn f1006_group_keys_stay_apart_in_pinned_order_at_every_header_size() {
                     let strip = [key("M"), key("S"), key("Cue Bus"), key(LINK)];
                     let mut keys = vec![fold, automation];
                     keys.extend(strip);
-                    if contains(&frame, "Bus automation destination") {
-                        keys.push(key("Bus automation destination"));
+                    if lanes {
+                        // The lane's target is at its top left (ArrangementView.AutoEditor.cs:96).
+                        let target = bounds(control(&frame, "Bus automation destination").1);
+                        let lane = bounds(control(&frame, "Bus automation · Pan").1);
+                        assert_eq!(target.min, lane.min + vec2(4., 3.), "{at}");
+                        assert!(!covered(target, row), "{at}: {target:?} in {row:?}");
                     }
                     for (i, &a) in keys.iter().enumerate() {
                         assert!(

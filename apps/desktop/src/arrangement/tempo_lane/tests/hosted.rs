@@ -531,7 +531,7 @@ fn learn_in_the_menu_asks_for_the_plug_in_and_a_touch_picks_its_parameter() {
 }
 
 #[cfg(target_os = "linux")]
-mod vst;
+pub(super) mod vst;
 
 #[test]
 fn f1016_master_focus_replaces_tempo_and_respects_hidden_lanes() {

@@ -238,6 +238,13 @@ impl TrackInstrument {
         }
     }
 
+    pub(crate) fn pitch_wheel(&mut self) -> Option<ndms_instruments::PitchWheel> {
+        match self {
+            Self::Leaf(leaf) => leaf.enable_pitch_wheel(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn observe_synth_scope(&mut self) -> Option<ndms_instruments::InstrumentScope> {
         match self {
             Self::Leaf(leaf) => leaf.observe_synth_scope(),
@@ -454,6 +461,13 @@ impl TrackInstrument {
             Self::Hosted(hosted) => hosted.reset(),
             Self::Custom(custom) => custom.reset(),
             Self::Rack(rack, _) => rack.reset(),
+        }
+    }
+
+    pub(crate) fn reset_voices_for_stop(&mut self) {
+        match self {
+            Self::Rack(rack, _) => rack.reset_voices_for_stop(),
+            _ => self.reset(),
         }
     }
 
@@ -696,6 +710,19 @@ impl TrackMidi {
         })
     }
 
+    pub(crate) fn visit_devices(
+        &self,
+        mut visit: impl FnMut(usize, ndms_midi_effects::MidiEffectKind),
+    ) {
+        for stage in &self.stages {
+            if let MidiStage::Leaf(first, chain) = stage {
+                for (offset, kind) in (0..).map_while(|i| Some((i, chain.kind(i)?))) {
+                    visit(first + offset, kind);
+                }
+            }
+        }
+    }
+
     pub(crate) fn visit_racks(&self, mut visit: impl FnMut(usize, &MidiRack)) {
         for stage in &self.stages {
             if let MidiStage::Rack(slot, rack) = stage {
@@ -763,6 +790,16 @@ impl TrackMidi {
             MidiStage::Rack(index, rack) if *index == target => rack.readback(),
             _ => None,
         })
+    }
+
+    pub(crate) fn measure_racks(&self, block: u32) {
+        for stage in &self.stages {
+            if let MidiStage::Rack(_, rack) = stage
+                && let Some(readback) = rack.readback()
+            {
+                readback.measure(block);
+            }
+        }
     }
 
     pub(crate) fn observe_racks(
@@ -930,6 +967,16 @@ impl TrackMidi {
             .all(|stage| !matches!(stage, MidiStage::Custom(..)))
     }
 
+    pub(crate) fn forget_roll(&mut self) {
+        for stage in &mut self.stages {
+            match stage {
+                MidiStage::Leaf(_, chain) => chain.forget_roll(),
+                MidiStage::Rack(_, rack) => rack.forget_roll(),
+                MidiStage::Custom(..) => {}
+            }
+        }
+    }
+
     pub(crate) fn set_sample_phase(&mut self, phase: f64) {
         for stage in &mut self.stages {
             match stage {
@@ -1026,7 +1073,6 @@ impl TrackMidi {
             // Keep adjacent leaves in one chain so each device sees the
             // duration produced upstream, including an unknown live duration.
             let automation = match stage {
-                _ if matches!(sampling, Sampling::Stopped) => &[][..],
                 MidiStage::Leaf(first, chain) => &self.automation[*first..*first + chain.len()],
                 MidiStage::Rack(slot, _) | MidiStage::Custom(slot, _) => {
                     std::slice::from_ref(&self.automation[*slot])

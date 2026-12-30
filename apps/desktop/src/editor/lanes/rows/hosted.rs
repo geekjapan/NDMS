@@ -225,7 +225,9 @@ pub(super) fn menu<'a>(
         .ui(ui, |ui| {
             ui.set_width(260.);
             learn = ui
-                .button("Learn (touch a control in the plug-in)")
+                .button(crate::settings::loc(
+                    "Learn (touch a control in the plug-in)",
+                ))
                 .on_hover_text(LEARN_HELP)
                 .clicked();
             if learn {

@@ -1353,43 +1353,38 @@ impl Arrangement {
             - self.sections.height()
             - RULER
             - self.meter_track.height();
-        let master_height = self.sizing.master_height(body_height);
-        let footer = Rect::from_min_max(
-            pos2(bounds.left(), bounds.bottom() - master_height),
-            bounds.right_bottom(),
-        );
         let mut outline = Outline::new(session, song);
         outline.apply_folds(song, &self.folded_groups);
         self.takes.sync(session, ui);
         self.sizing.follow(song);
         let open = self.selection.map(|selection| selection.track);
         self.sizing.slim_groups(ui, song, open);
-        // The Returns stay above Master at the bottom and scroll on their own when they do not
-        // fit (ArrangementView.cs:223).
+        // The Returns and Master stay below the tracks and scroll together when they do not fit
+        // (ArrangementView.cs:479).
         let return_rows = Rows::new(
             &self.sizing,
             &outline.rows[outline.regular_count..],
             song,
             |_| 0.,
         );
-        let returns = Rect::from_min_max(
-            pos2(
-                bounds.left(),
-                footer.top()
-                    - self
-                        .sizing
-                        .returns_height(body_height, master_height, return_rows.bottom()),
+        let footer = self.sizing.footer(
+            Rect::from_min_max(
+                pos2(bounds.left(), bounds.bottom() - body_height),
+                bounds.max,
             ),
-            footer.right_top(),
+            return_rows.bottom(),
         );
-        let (footer_header, footer_canvas) = columns.split(footer);
+        let (footer_header, footer_canvas) = columns.split(footer.view);
         self.lanes.begin(session);
         self.apply_touch(session, song);
         self.lanes.set_paste_ruler(ui.id().with("time-ruler"));
         let tempo_response = (self.master_lane_visible(session) && self.tempo_lane.showing_tempo(session)).then(|| {
-            let response = ui.interact(footer_canvas, ui.id().with("master-tempo-lane"), Sense::click_and_drag())
+            let clip = ui.clip_rect();
+            ui.set_clip_rect(clip.intersect(footer.view));
+            let response = ui.interact(columns.split(footer.master).1, ui.id().with("master-tempo-lane"), Sense::click_and_drag())
                 .on_hover_text(loc("Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead."));
             response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, loc("Master tempo automation lane")));
+            ui.set_clip_rect(clip);
             response
         });
         let initial = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);
@@ -1601,7 +1596,7 @@ impl Arrangement {
                 self.snap_beat(song, scale.beat(timeline.x_range().clamp(point.x)))
             });
         let header_mix =
-            header_mix::HeaderMix::read(ui, session, song, position, Some(mixer.tracks), playing);
+            header_mix::HeaderMix::read(ui, session, song, position, mixer.tracks, playing);
         let pending_audio_track = placeholder
             .as_ref()
             .filter(|pending| pending.track.is_none());
@@ -1624,14 +1619,16 @@ impl Arrangement {
                               range: std::ops::Range<usize>,
                               top: f32| {
             let (first, rows, pane) = if pinned {
-                (outline.regular_count, &return_rows, returns)
+                (outline.regular_count, &return_rows, footer.view)
             } else {
                 (0, &rows, body)
             };
             let mut canvas = body_canvas.intersect(ui.clip_rect());
-            canvas.max.y = canvas
-                .bottom()
-                .min(if pinned { pane.bottom() } else { returns.top() });
+            canvas.max.y = canvas.bottom().min(if pinned {
+                pane.bottom()
+            } else {
+                footer.view.top()
+            });
             let last = top + rows.bottom() + pending_height;
             let over_new_rows = !pinned
                 && ui
@@ -1805,8 +1802,10 @@ impl Arrangement {
                         length_beats: meter.beats_per_bar(),
                     });
                 }
-                if (track.kind == "Audio"
-                    || !egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx()))
+                // Files and samples belong on tracks, not on a Return (ArrangementView.cs:1644-1645).
+                if !pinned
+                    && (track.kind == "Audio"
+                        || !egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx()))
                     && let Some((drop, pointer)) = take_arrangement_audio_drop(ui, lane, clips_row)
                 {
                     result.audio_drop = Some((
@@ -1815,7 +1814,7 @@ impl Arrangement {
                         self.snap_beat(song, canonical_scale.beat(pointer.x)),
                     ));
                 }
-                if let Some((drop, pointer)) = crate::midi_drop::take(ui, row) {
+                if !pinned && let Some((drop, pointer)) = crate::midi_drop::take(ui, row) {
                     result.midi_drop = Some((
                         drop,
                         Some(track.id),
@@ -1939,6 +1938,31 @@ impl Arrangement {
                 self.row_resize_handles(ui, (header, lane), track, song, &outline, (top, pinned));
             }
             if pinned {
+                let master = egui::UiBuilder::new().id(ui.id().with("master-row"));
+                ui.scope_builder(master, |ui| {
+                    self.show_master_lane(
+                        ui,
+                        session,
+                        song,
+                        scale,
+                        canonical_scale,
+                        footer.master,
+                        columns,
+                        tempo_response.as_ref(),
+                        &tempo_mapping,
+                        playing,
+                        mixer,
+                        track_menu.language,
+                        &mut result,
+                    );
+                    let (header, canvas) = columns.split(footer.master);
+                    let visible = footer.master.intersect(footer.view);
+                    let target = device_drop::Target::Master;
+                    if device_drop::drop_on(ui, visible, session, target, None, None) {
+                        device_drop::highlight(ui, header.intersect(visible), None);
+                    }
+                    self.sizing.master_handles(ui, header, canvas);
+                });
                 return;
             }
             if let Some(drag) = self.drag.filter(|drag| drag.moving()) {
@@ -1985,36 +2009,32 @@ impl Arrangement {
         let mut scroll = rows.show(
             egui::ScrollArea::vertical()
                 .id_salt("arrangement-tracks")
-                .max_height((returns.top() - body.top()).max(0.0))
+                .max_height((footer.view.top() - body.top()).max(0.0))
                 .auto_shrink([false, false]),
             ui,
             pending_height + ghost_height,
             |ui, range, top| paint_rows(ui, false, range, top),
         );
-        if returns.is_positive() {
-            let mut pane = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt("arrangement-returns")
-                    .max_rect(returns),
-            );
-            pane.set_clip_rect(ui.clip_rect().intersect(returns));
-            pane.painter()
-                .rect_filled(columns.split(returns).0, 0.0, themed(PANEL));
-            return_rows.show(
-                egui::ScrollArea::vertical()
-                    .id_salt("arrangement-return-rows")
-                    .max_height(returns.height())
-                    .auto_shrink([false, false]),
-                &mut pane,
-                0.,
-                |ui, range, top| paint_rows(ui, true, range, top),
-            );
-            ui.painter().hline(
-                returns.x_range(),
-                returns.top(),
-                Stroke::new(1.0, themed(LINE)),
-            );
-        }
+        let mut pane = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("arrangement-returns")
+                .max_rect(footer.view),
+        );
+        pane.set_clip_rect(ui.clip_rect().intersect(footer.view));
+        pane.painter()
+            .rect_filled(footer_header, 0.0, themed(PANEL));
+        let shown = return_rows.show(
+            footer.scroll("arrangement-return-rows"),
+            &mut pane,
+            footer.master.height(),
+            |ui, range, top| paint_rows(ui, true, range, top),
+        );
+        self.sizing.footer_offset = shown.state.offset.y;
+        ui.painter().hline(
+            footer.view.x_range(),
+            footer.view.top(),
+            Stroke::new(1.0, themed(LINE)),
+        );
         let sample_target = egui::DragAndDrop::payload::<ClipSample>(ui.ctx())
             .map(|source| source.stamp)
             .or_else(|| egui::DragAndDrop::payload::<kit_samples::Drag>(ui.ctx()).map(|source| source.stamp))
@@ -2196,25 +2216,6 @@ impl Arrangement {
         if let Some(tip) = self.drag_tip.take() {
             tip.paint(&painter);
         }
-        self.show_master_lane(
-            ui,
-            session,
-            song,
-            scale,
-            canonical_scale,
-            footer,
-            columns,
-            tempo_response.as_ref(),
-            &tempo_mapping,
-            playing,
-            mixer,
-            track_menu.language,
-            &mut result,
-        );
-        if device_drop::drop_on(ui, footer, session, device_drop::Target::Master, None, None) {
-            device_drop::highlight(ui, footer_header, None);
-        }
-        self.sizing.master_handles(ui, footer_header, footer_canvas);
         tempo_mapping.paint(
             ui,
             Rect::from_min_max(ruler_canvas.min, footer_canvas.max),
@@ -2270,13 +2271,14 @@ impl Arrangement {
         language: crate::settings::Language,
         paste: &mut Option<(TrackId, f64)>,
     ) {
-        let able = self
+        let blocked = self
             .freeze_availability
-            .blocked(crate::freeze::Edit::Freeze)
-            .is_none();
+            .paste_blocked()
+            .map(|reason| language.text(reason));
         let label = language.text("Paste bounced audio");
         let key = shown_key(ui.ctx(), Shortcut::PasteBounced);
-        if self.can_paste_bounced(session, track) && menu::item(ui, Glyph::Paste, label, able, &key)
+        if self.can_paste_bounced(session, track)
+            && menu::item_unless(ui, Glyph::Paste, label, blocked, &key)
         {
             *paste = Some((track, self.paste_cursor));
         }
@@ -2467,16 +2469,7 @@ impl Arrangement {
         // Nota heads a group with its fold mark, name and one row of keys: automation, M, S, Cue
         // and Link (ArrangementView.cs:2318-2329). Only the name gives way in a narrow column.
         // They take its key size and spacing too (3258, 2641), which leaves the name more room.
-        // Narrow compact rows with an open automation lane also use Nota's 18 px keys so the
-        // inline lane target picker keeps room until it moves onto the lane.
-        let narrow_lane_row = compact
-            && self.automation.shows(self.automation_mode, Some(track.id))
-            && rect.width() < 180.0;
-        let (side, gap) = if group || narrow_lane_row {
-            (18.0, 4.0)
-        } else {
-            (22.0, 5.0)
-        };
+        let (side, gap) = if group { (18.0, 4.0) } else { (22.0, 5.0) };
         let pitch = side + gap;
         let lane_key = if group && show_key { pitch } else { 0.0 };
         let keys = 2 + usize::from(recordable || group) + usize::from(show_cue);
@@ -2601,28 +2594,7 @@ impl Arrangement {
         } else {
             (rect.height() - 42.) / 2. + 9.
         };
-        let mut picker = Rect::from_min_max(
-            rect.min
-                + if compact {
-                    vec2(6., 24.)
-                } else {
-                    vec2(if show_key && !group { 33. } else { 12. }, upper + 9.)
-                },
-            // A group's keys stay on its title row, so the picker has the row below to itself.
-            pos2(
-                if group {
-                    content_right
-                } else {
-                    target.right() - 3.
-                },
-                if large {
-                    rect.top() + upper + 38.
-                } else {
-                    content_bottom
-                },
-            ),
-        );
-        let title_center = if picker.height() >= 20. || frozen {
+        let title_center = if frozen {
             12.
         } else {
             (content_bottom - rect.top()) / 2.
@@ -2641,16 +2613,10 @@ impl Arrangement {
             };
             self.lane_switch(ui, key, button, session, &track.title);
         }
-        let lane_shown = !frozen && self.automation.shows(self.automation_mode, key);
-        let mut show_picker = lane_shown && picker.width() >= 44. && picker.height() >= 20.;
-        // A row this low has one line, which the name and the lane's target share.
-        let one_line = lane_shown && picker.height() < 20.;
         let title_y = if !compact {
             upper
         } else if frozen {
             6.
-        } else if show_picker {
-            title_center
         } else {
             (content_bottom - rect.top()) / 2.
         };
@@ -2761,6 +2727,13 @@ impl Arrangement {
                     );
                 }
                 if track.kind == "MIDI" {
+                    crate::midi_monitor::ports::menu::show(
+                        ui,
+                        session,
+                        track.id,
+                        route,
+                        &mut result.commands,
+                    );
                     midi_source_picker(ui, track, route, session, song, &mut result.commands);
                 }
             }
@@ -2898,19 +2871,6 @@ impl Arrangement {
             crate::mixer::group_link::linked_mark(&mut badge, &track.title);
             name_x += 18.;
         }
-        if one_line {
-            // Without room for both, the target stays and the name goes.
-            let room = title_right - name_x;
-            let width = (room - 34.0).clamp(36.0, 110.0).min(room);
-            let left = title_right - 3.0 - width;
-            if width >= 12.0 {
-                let center = rect.top() + title_y;
-                picker =
-                    Rect::from_x_y_ranges(left..=title_right - 3.0, center - 10.0..=center + 10.0);
-                title_right = left;
-                show_picker = true;
-            }
-        }
         // Nota ArrangementView.cs 2407-2409: who plays the track takes the place of its type, which
         // follows the name here. The name gives way first as in NameTagPanel.
         if let Some(names) = players.as_deref() {
@@ -2931,12 +2891,8 @@ impl Arrangement {
         let size = if compact { 11.0 } else { 13.0 };
         // One line under the levels says that a track is frozen, where the row has it.
         let status = live_status.or(frozen.then(|| track_menu.language.text("Frozen")));
-        let levels_y = if !show_picker {
-            Some(rect.top() + title_y + 24.0)
-        } else {
-            large.then_some(rect.top() + title_y + 50.0)
-        };
-        let mut below = levels_y.map_or(picker.bottom(), |y| y + 8.0);
+        let levels_y = rect.top() + title_y + 24.0;
+        let mut below = levels_y + 8.0;
         let status_line =
             (status.is_some() && !compact && below + 15.0 <= rect.bottom()).then_some(below + 8.0);
         if self.naming(session, track) {
@@ -3032,33 +2988,6 @@ impl Arrangement {
             }
         }
         let commands = &mut result.commands;
-        if show_picker {
-            let mut picker_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt(("lane-parameter", track.id))
-                    .max_rect(picker)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
-            picker_ui.spacing_mut().interact_size.y =
-                ui.spacing().interact_size.y.min(picker.height());
-            if one_line {
-                let spacing = picker_ui.spacing_mut();
-                spacing.button_padding.y = 1.0;
-                if picker.width() < 36.0 {
-                    // The arrow alone. Its tip names the target.
-                    spacing.button_padding.x = 1.0;
-                    spacing.icon_width = picker.width().min(14.0) - 2.0;
-                    spacing.icon_spacing = 0.0;
-                }
-            }
-            self.lanes.picker(
-                &mut picker_ui,
-                session,
-                Some(track),
-                picker.width(),
-                crate::editor::LaneKind::Parameter,
-            );
-        }
         let mut mix_ui = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt(("header-levels", track.id))
@@ -3076,15 +3005,11 @@ impl Arrangement {
                 levels.values[track.number - 1][0],
                 commands,
             );
-        } else if let Some(y) = levels_y.filter(|_| !compact) {
-            let left = if show_key && !group && !show_picker {
-                34.0
-            } else {
-                12.0
-            };
+        } else if !compact {
+            let left = if show_key && !group { 34.0 } else { 12.0 };
             let line = Rect::from_min_max(
-                pos2(rect.left() + left, y - 8.0),
-                pos2(content_right, y + 8.0),
+                pos2(rect.left() + left, levels_y - 8.0),
+                pos2(content_right, levels_y + 8.0),
             );
             source = levels.levels(
                 &mut mix_ui,
