@@ -6,8 +6,9 @@ use ndms_effects::{Effect, Frame, PrepareSpec, ProcessContext, Processor, Sidech
 use serde_json::json;
 
 use crate::{
-    Child, CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects, HostedTelemetry,
-    MacroMapping, RackControl, RackError, RackHosts, RackKind, RackReadback, RackState, hosted,
+    ChainDevice, Child, CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects,
+    HostedTelemetry, MacroMapping, RackControl, RackError, RackHosts, RackKind, RackReadback,
+    RackState, hosted,
     preview::{Level, Write},
 };
 
@@ -33,6 +34,7 @@ pub struct AudioRack {
     selector: Level,
     selector_follow: bool,
     mappings: [Vec<Binding>; 8],
+    skipped: Vec<SkippedMacro>,
     macros: [Level; 8],
     buffers: [Vec<Frame>; 3],
     dry_delay: Compensation,
@@ -42,6 +44,24 @@ pub struct AudioRack {
     sample_rate: f64,
     ramp_frames: usize,
     readback: Option<RackReadback>,
+}
+
+/// A saved macro link that playback leaves out because its control does not move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedMacro {
+    pub index: usize,
+    pub control: String,
+}
+
+/// How a notice names a built-in effect's control.
+pub fn control_name(effect: &Effect, parameter: u32) -> String {
+    effect
+        .parameter_name(parameter)
+        .map_or_else(|| numbered(parameter), str::to_string)
+}
+
+fn numbered(parameter: u32) -> String {
+    format!("Parameter {}", u64::from(parameter) + 1)
 }
 
 struct PreparedChain {
@@ -85,21 +105,21 @@ enum Target {
 }
 
 #[derive(Default)]
-struct Compensation {
+pub(crate) struct Compensation {
     ring: Vec<Frame>,
     head: usize,
     filled: usize,
 }
 
 impl Compensation {
-    fn new(frames: usize) -> Self {
+    pub(crate) fn new(frames: usize) -> Self {
         Self {
             ring: vec![[0.; 2]; frames.min(MAX_COMPENSATION)],
             ..Self::default()
         }
     }
 
-    fn process(&mut self, frames: &mut [Frame]) {
+    pub(crate) fn process(&mut self, frames: &mut [Frame]) {
         if self.ring.is_empty() {
             return;
         }
@@ -125,7 +145,7 @@ impl Compensation {
         }
     }
 
-    fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         self.filled = 0;
     }
 }
@@ -198,17 +218,6 @@ impl AudioRack {
         self.chains.iter().any(|chain| has_strata(&chain.devices))
     }
 
-    /// See [`Effect::finish_capture`].
-    pub fn finish_captures(&mut self) {
-        for chain in &mut self.chains {
-            for child in &mut chain.devices {
-                if let AudioChild::Effect(effect) = child {
-                    effect.finish_capture();
-                }
-            }
-        }
-    }
-
     /// Keep every running Strata loop when only the tempo changed. The loops move with their
     /// readback and queued actions.
     pub fn continue_strata_from(&mut self, previous: &mut Self) {
@@ -253,6 +262,41 @@ impl AudioRack {
                     .iter()
                     .any(AudioChild::needs_stopped_idle_render)
         })
+    }
+
+    /// Whether every built-in effect in the rack has gone to sleep.
+    pub fn is_settled(&self) -> bool {
+        self.chains
+            .iter()
+            .filter(|chain| chain.active)
+            .flat_map(|chain| &chain.devices)
+            .all(|child| !matches!(child, AudioChild::Effect(effect) if !effect.is_idle()))
+    }
+
+    fn any_effect_heard_in_silence(&self, test: fn(&Effect) -> bool) -> bool {
+        let selector = if self.selector_follow {
+            0.0
+        } else {
+            self.selector.get()
+        };
+        self.chains.iter().any(|chain| {
+            chain.active
+                && (self.mode != Mode::Select
+                    || (chain.zone[0]..=chain.zone[1]).contains(&selector))
+                && chain
+                    .devices
+                    .iter()
+                    .any(|child| matches!(child, AudioChild::Effect(effect) if test(effect)))
+        })
+    }
+
+    /// Visits the running built-in effects of every chain.
+    pub fn visit_effects_mut(&mut self, visit: &mut dyn FnMut(&mut Effect)) {
+        for chain in &mut self.chains {
+            for child in &mut chain.devices {
+                child.visit_effect_mut(visit);
+            }
+        }
     }
 
     pub fn readback(&self) -> Option<&RackReadback> {
@@ -364,6 +408,7 @@ impl AudioRack {
         let any_solo = state.chains.iter().any(|chain| chain.solo);
         let mut latency = 0usize;
         let mut reported = 0usize;
+        let mut workers = 0usize;
         let mut tail = 0u64;
         let mut timings = Vec::with_capacity(state.chains.len());
         let mut chains = Vec::with_capacity(state.chains.len());
@@ -401,17 +446,29 @@ impl AudioRack {
             let chain_tail = devices.iter().fold(chain_latency as u64, |sum, dev| {
                 sum.saturating_add(dev.tail())
             });
+            let chain_workers = if hosts.align_workers {
+                chain_latency.saturating_sub(chain_reported)
+            } else {
+                0
+            };
             if mode == Mode::Series {
                 if active {
                     latency = latency.saturating_add(chain_latency);
                     reported = reported.saturating_add(chain_reported);
+                    workers = workers.saturating_add(chain_workers);
                     tail = tail.saturating_add(chain_tail);
                 }
             } else {
                 latency = latency.max(chain_latency);
                 reported = reported.max(chain_reported);
+                workers = workers.max(chain_workers);
             }
-            timings.push((chain_latency, chain_tail));
+            let aligned = if state.pdc {
+                chain_latency
+            } else {
+                chain_workers
+            };
+            timings.push((aligned, chain_tail));
             chains.push(PreparedChain {
                 ramp_limits: vec![usize::MAX; devices.len()],
                 devices,
@@ -424,19 +481,20 @@ impl AudioRack {
             });
         }
         if !state.pdc {
-            latency = 0;
+            // The switch leaves what the plug-ins report in the sound, but not the workers' time.
+            latency = workers;
             reported = 0;
         }
         if mode != Mode::Series {
-            for (chain, (chain_latency, chain_tail)) in chains.iter_mut().zip(timings) {
-                let delay = latency.saturating_sub(chain_latency);
+            for (chain, (aligned, chain_tail)) in chains.iter_mut().zip(timings) {
+                let delay = latency.saturating_sub(aligned);
                 chain.delay = Compensation::new(delay);
                 if chain.active {
                     tail = tail.max(chain_tail.saturating_add(delay.min(MAX_COMPENSATION) as u64));
                 }
             }
         }
-        let bindings = make_bindings(&mut chains, &state.mappings)?;
+        let (bindings, skipped) = make_bindings(&mut chains, &state.mappings)?;
         for (index, bindings) in bindings.iter().enumerate() {
             for binding in bindings {
                 if let Target::Parameter {
@@ -456,7 +514,7 @@ impl AudioRack {
                 } = binding.target
                     && let AudioChild::Hosted(host) = &mut chains[chain].devices[slot]
                 {
-                    host.set_macro_parameter(
+                    host.start_macro_parameter(
                         parameter,
                         binding.mapping.value(state.macro_values[index]),
                     );
@@ -471,6 +529,7 @@ impl AudioRack {
             selector: Level::new(state.selector),
             selector_follow: state.selector_follow,
             mappings: bindings,
+            skipped,
             macros: std::array::from_fn(|index| Level::new(state.macro_values[index])),
             buffers: std::array::from_fn(|_| vec![[0.; 2]; cap]),
             dry_delay: Compensation::new(latency),
@@ -603,6 +662,19 @@ impl AudioRack {
             .is_some_and(|device| device.supports_parameter(parameter))
     }
 
+    /// Missing for a child that is gone or bypassed.
+    pub fn chain_control_name(&self, chain: usize, slot: usize, parameter: u32) -> Option<String> {
+        self.chains
+            .get(chain)?
+            .devices
+            .get(slot)?
+            .control_name(parameter)
+    }
+
+    pub fn skipped_macros(&self) -> &[SkippedMacro] {
+        &self.skipped
+    }
+
     pub fn set_chain_parameter(&mut self, chain: usize, slot: usize, parameter: u32, value: f32) {
         if let Some(device) = self
             .chains
@@ -711,7 +783,7 @@ impl AudioRack {
             for (index, chain) in self.chains.iter_mut().enumerate() {
                 let mut peak = 0.0_f32;
                 if chain.active {
-                    chain.render(index, sum, ctx, offset, sidechain);
+                    chain.render(index, sum, (ctx, self.readback.as_ref()), offset, sidechain);
                     let gain = chain.gain.get();
                     for sample in sum.iter_mut().flatten() {
                         *sample *= gain;
@@ -738,7 +810,13 @@ impl AudioRack {
                     continue;
                 }
                 scratch.copy_from_slice(input);
-                chain.render(index, scratch, ctx, offset, sidechain);
+                chain.render(
+                    index,
+                    scratch,
+                    (ctx, self.readback.as_ref()),
+                    offset,
+                    sidechain,
+                );
                 chain.delay.process(scratch);
                 let (gain, pan) = (chain.gain.get(), chain.pan.get());
                 let left = gain * (1. - pan.max(0.));
@@ -774,25 +852,41 @@ impl PreparedChain {
         &mut self,
         chain: usize,
         frames: &mut [Frame],
-        ctx: ProcessContext<'a>,
+        (ctx, readback): (ProcessContext<'a>, Option<&RackReadback>),
         offset: usize,
         sidechain: &mut impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
     ) {
         for (slot, device) in self.devices.iter_mut().enumerate() {
-            if matches!(device, AudioChild::Bypassed | AudioChild::UnavailableHosted) {
-                continue;
+            if !device.passes_through() {
+                let sidechain = sidechain(&[(chain, slot)]).and_then(|key| {
+                    key.frames
+                        .get(offset..offset + frames.len())
+                        .map(|frames| Sidechain { frames, ..key })
+                });
+                if let (Some(readback), Some(key)) = (readback, sidechain) {
+                    readback.key(chain, ChainDevice::Audio(slot), key.frames);
+                }
+                device.process(frames, ProcessContext { sidechain, ..ctx });
             }
-            let sidechain = sidechain(&[(chain, slot)]).and_then(|key| {
-                key.frames
-                    .get(offset..offset + frames.len())
-                    .map(|frames| Sidechain { frames, ..key })
-            });
-            device.process(frames, ProcessContext { sidechain, ..ctx });
+            // A bypassed device passes its input on (RackDevice.cpp 239-245, 284-290).
+            if let Some(readback) = readback {
+                readback.output(chain, ChainDevice::Audio(slot), frames);
+            }
         }
     }
 }
 
 impl AudioChild {
+    pub(crate) fn visit_effect_mut(&mut self, visit: &mut dyn FnMut(&mut Effect)) {
+        if let Self::Effect(effect) = self {
+            visit(effect);
+        }
+    }
+
+    pub(crate) fn passes_through(&self) -> bool {
+        matches!(self, Self::Bypassed | Self::UnavailableHosted)
+    }
+
     pub(crate) fn visit_effects(
         devices: &[Self],
         drum: Option<usize>,
@@ -814,6 +908,18 @@ impl AudioChild {
 
     pub(crate) fn needs_stopped_idle_render(&self) -> bool {
         matches!(self, Self::Effect(effect) if effect.needs_stopped_idle_render())
+    }
+
+    pub(crate) fn sounds_without_input(&self) -> bool {
+        matches!(self, Self::Effect(effect) if effect.sounds_without_input())
+    }
+
+    pub(crate) fn is_settled(&self) -> Option<bool> {
+        match self {
+            Self::Effect(effect) => Some(effect.is_idle()),
+            Self::Bypassed | Self::UnavailableHosted => Some(true),
+            Self::Hosted(_) | Self::Custom(_) => None,
+        }
     }
 
     pub(crate) fn observe(&mut self) -> crate::observation::AudioObservation {
@@ -942,13 +1048,22 @@ impl AudioChild {
         }
     }
 
+    pub(crate) fn control_name(&self, parameter: u32) -> Option<String> {
+        match self {
+            Self::Effect(effect) => Some(control_name(effect, parameter)),
+            Self::Hosted(_) => Some(numbered(parameter)),
+            _ => None,
+        }
+    }
+
+    /// Whether automation, a macro, CV or a controller can move this control.
     pub(crate) fn supports_parameter(&self, parameter: u32) -> bool {
         match self {
             Self::Bypassed | Self::UnavailableHosted => true,
             Self::Hosted(_) => false,
             // A removed Custom knob leaves a dormant automation slot.
             Self::Custom(_) => parameter < 64,
-            Self::Effect(effect) => effect.supports_parameter(parameter),
+            Self::Effect(effect) => effect.automates_parameter(parameter),
         }
     }
 
@@ -978,21 +1093,24 @@ impl AudioChild {
         match self {
             Self::Bypassed | Self::UnavailableHosted => {}
             Self::Custom(effect) => effect.reset(),
-            Self::Effect(effect) => effect.reset(),
+            Self::Effect(effect) => effect.reset_for_seek(),
             Self::Hosted(host) => host.reset(),
         }
     }
 }
 
+/// Nota ignores a link whose device is gone or whose control does not move (RackState.cpp:405).
 fn make_bindings(
     chains: &mut [PreparedChain],
     mappings: &[MacroMapping],
-) -> Result<[Vec<Binding>; 8], RackError> {
+) -> Result<([Vec<Binding>; 8], Vec<SkippedMacro>), RackError> {
     let mut bindings: [Vec<Binding>; 8] = std::array::from_fn(|_| Vec::new());
+    let mut skipped = Vec::new();
     for mapping in mappings {
-        let bucket = bindings
-            .get_mut(mapping.macro_index as usize)
-            .ok_or(RackError::Invalid("audio rack macro index"))?;
+        let index = mapping.macro_index as usize;
+        let Some(bucket) = bindings.get_mut(index) else {
+            continue;
+        };
         if !(mapping.max - mapping.min).is_finite() {
             return Err(RackError::Invalid("audio rack macro range"));
         }
@@ -1003,39 +1121,42 @@ fn make_bindings(
             (-2, 1) if chain < chains.len() => Target::Pan(chain),
             (d, p) if d >= 0 && p >= 0 => {
                 let (slot, parameter) = (d as usize, p as u32);
-                let device = chains
-                    .get_mut(chain)
-                    .and_then(|c| c.devices.get_mut(slot))
-                    .ok_or(RackError::Invalid("audio rack macro child reference"))?;
-                match device {
-                    AudioChild::Hosted(host) => {
-                        if !host.bind_macro_parameter(parameter) {
-                            return Err(RackError::Unsupported(
-                                "hosted audio rack macro parameter",
-                            ));
-                        }
-                        Target::HostedParameter {
-                            chain,
-                            slot,
-                            parameter,
-                        }
-                    }
-                    device if device.supports_parameter(parameter) => Target::Parameter {
+                let Some(device) = chains.get_mut(chain).and_then(|c| c.devices.get_mut(slot))
+                else {
+                    continue;
+                };
+                let hosted = matches!(device, AudioChild::Hosted(_));
+                let moves = match &mut *device {
+                    AudioChild::Hosted(host) => host.bind_macro_parameter(parameter),
+                    device => device.supports_parameter(parameter),
+                };
+                if !moves {
+                    let control = device.control_name(parameter);
+                    skipped.extend(control.map(|control| SkippedMacro { index, control }));
+                    continue;
+                }
+                if hosted {
+                    Target::HostedParameter {
                         chain,
                         slot,
                         parameter,
-                    },
-                    _ => return Err(RackError::Unsupported("audio rack macro child parameter")),
+                    }
+                } else {
+                    Target::Parameter {
+                        chain,
+                        slot,
+                        parameter,
+                    }
                 }
             }
-            _ => return Err(RackError::Unsupported("audio rack macro target")),
+            _ => continue,
         };
         bucket.push(Binding {
             target,
             mapping: *mapping,
         });
     }
-    Ok(bindings)
+    Ok((bindings, skipped))
 }
 
 fn level_selector(input: &[Frame]) -> f32 {
@@ -1051,18 +1172,11 @@ fn level_selector(input: &[Frame]) -> f32 {
 
 impl Processor for AudioRack {
     fn has_pending_update(&self) -> bool {
-        let selector = if self.selector_follow {
-            0.0
-        } else {
-            self.selector.get()
-        };
-        self.chains.iter().any(|chain| {
-            chain.active
-                && (self.mode != Mode::Select || (chain.zone[0]..=chain.zone[1]).contains(&selector))
-                && chain.devices.iter().any(|child| {
-                    matches!(child, AudioChild::Effect(effect) if effect.has_pending_update())
-                })
-        })
+        self.any_effect_heard_in_silence(Effect::has_pending_update)
+    }
+
+    fn sounds_without_input(&self) -> bool {
+        self.any_effect_heard_in_silence(Effect::sounds_without_input)
     }
 
     fn prepare_offline_span(&mut self, span: &mut usize) {

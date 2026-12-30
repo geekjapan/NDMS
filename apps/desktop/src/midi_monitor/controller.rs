@@ -5,7 +5,7 @@ mod handshake;
 mod pages;
 pub(crate) use pages::{EditedPages, editor::menu as page_menu};
 pub(super) mod song;
-pub(super) use song::controller_menu;
+pub(super) use song::{controller_menu, target_item, target_menu};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -90,6 +90,7 @@ pub(super) struct Controller {
     pub(super) profile_action: Option<(ProfileAction, u64)>,
     pub(super) applying_profile_at: Option<u64>,
     pub(super) profile_actions_enabled: bool,
+    pub(super) tools_enabled: bool,
     pub(super) transport: super::profiles::Transport,
     pub(super) test: Option<TestPort>,
     pub(super) listening_paused: bool,
@@ -1854,9 +1855,12 @@ impl Controller {
                 });
         let profile_actions =
             self.profile_actions_enabled && self.test.is_none() && !self.listening_paused;
+        let tools_only =
+            self.tools_enabled && !mapping && !self.listening_paused && !capturing_profile;
         let session = session.filter(|_| {
             mapping
                 || profile_actions
+                || tools_only
                 || launch_routing.is_some_and(|route| !route.recording.is_empty())
         });
         let input_available = self.input.is_some() || self.test.is_some();
@@ -2129,7 +2133,7 @@ impl Controller {
                         }
                         continue;
                     }
-                    if enabled && signal.control.launch_source().is_some() {
+                    if (enabled || tools_only) && signal.control.launch_source().is_some() {
                         incoming(
                             signal.control.kind == Kind::Note,
                             signal.control.channel,
@@ -2211,7 +2215,10 @@ impl Controller {
                                     &mut edits.launches,
                                 )
                             });
-                        if (mapping || profile_actions) && !captured {
+                        // A pinned pad can still end the slot that is recording.
+                        let launching =
+                            launch_routing.is_some_and(|route| !route.recording.is_empty());
+                        if (mapping || profile_actions || launching) && !captured {
                             let explicit = self
                                 .preferences
                                 .binding(port, signal.control, session)
@@ -2285,9 +2292,9 @@ impl Controller {
                                         target,
                                         profile_input,
                                         &mut self.profile,
-                                        session,
-                                        &mut edits,
+                                        (session, &mut edits),
                                         mapping,
+                                        launch_routing,
                                     ) && (enabled || action.available_while_recording())
                                         && profile_actions
                                     {
@@ -2381,6 +2388,14 @@ impl Controller {
                                 self.profile_action = Some((action, packet.host_time));
                                 break;
                             }
+                        } else if tools_only && !captured {
+                            self.preferences.apply_tools(
+                                port,
+                                signal,
+                                session,
+                                was_pressed,
+                                &mut edits,
+                            );
                         }
                     }
                 }

@@ -689,6 +689,39 @@ fn project_save_keeps_the_window_and_a_missing_view_falls_back_to_parameters() {
     assert!(!fixture.session().is_dirty());
 }
 
+/// Each hardware move begins an automation write in Nota, and the arrangement shows its lane
+/// (ControlApplier.cs:231-254, ArrangementView.Automation.cs:158 at ea4778c2).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f1016_a_hardware_move_shows_the_lane_of_its_plugin_control() {
+    let mut fixture = Fixture::new();
+    let editor = fixture.app.device_editor.plugins.editor.as_mut().unwrap();
+    editor.parameters.info = Some(synthetic_editor_info());
+    let device = editor.target.midi_device();
+    let edit = |parameter, normalized| hosted::Edit {
+        address: hosted::Address { device, parameter },
+        normalized,
+    };
+    for (edits, shown) in [
+        (
+            vec![edit(98, 0.0), edit(98, 0.25), edit(99, 1.0)],
+            Some(0.25),
+        ),
+        (vec![edit(99, 1.0)], None),
+        (vec![], None),
+    ] {
+        let session = &fixture.app.workspace.as_ref().unwrap().session;
+        let editor = &mut fixture.app.device_editor;
+        editor.stage_hosted_midi(&fixture.ctx, session, edits);
+        let focus = editor.take_hosted_focus();
+        assert_eq!(focus.as_ref().map(|focus| focus.normalized), shown);
+        if let Some(focus) = focus {
+            assert_eq!((focus.device, focus.parameter), (device.id, 98));
+            assert_eq!(focus.name, "Synthetic parameter");
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn hosted_midi_held_values_reach_the_editor_before_a_project_snapshot() {

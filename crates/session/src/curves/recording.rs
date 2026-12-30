@@ -821,17 +821,18 @@ fn record(
         crate::edit::validate_position(beat)?;
         validate_point(Some(AutomationPoint { value, curve }), min, max)?;
     }
-    let before = match target {
+    let before = if matches!(target, HostedDevice { .. }) {
         // The value plays in the plug-in and not in the project, so the recorder reports it.
-        HostedDevice { .. } => match *command {
+        match *command {
             Command::RecordHostedParameter { before, .. } => before.unwrap_or(captured[0].value),
             _ => {
                 return Err(SessionError::InvalidEdit(
                     "unsupported automation recording target",
                 ));
             }
-        },
-        _ => saved_value(edit, target, address.as_ref())?,
+        }
+    } else {
+        saved_value(edit, target, address.as_ref())?
     };
     let simplified = if let Some(address) = address {
         let owner = automation_owner(&edit.manifest, address.track);

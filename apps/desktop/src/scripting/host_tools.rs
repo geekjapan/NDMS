@@ -249,6 +249,7 @@ impl Running {
                     return Some(Ok(HostStep::Complete(
                         value,
                         std::mem::take(&mut self.outcome.log),
+                        std::mem::take(&mut self.outcome.warnings),
                     )));
                 };
                 self.outcome.result = value;
@@ -337,13 +338,17 @@ impl ScriptPanel {
                 }
                 Err(error) => Err(error.to_string()),
             },
-            Some(Ok(HostStep::Complete(value, log))) => {
+            Some(Ok(HostStep::Complete(value, log, warnings))) => {
                 job.outcome.log = log;
+                job.outcome.warnings = warnings;
                 if !value.is_null() && value != job.outcome.result {
                     if !job.outcome.result.is_null() {
                         job.outcome
                             .log
                             .insert(0, format!("Host result · {}", job.outcome.result));
+                        for line in &mut job.outcome.warnings {
+                            *line += 1;
+                        }
                     }
                     job.outcome.result = value;
                 }

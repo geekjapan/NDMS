@@ -30,6 +30,7 @@ mod binaries;
 mod card;
 mod editors;
 mod follow;
+mod lane_learn;
 mod live;
 mod mcp;
 mod picture;
@@ -68,6 +69,7 @@ pub(super) struct PluginInspector {
     parameter_job: Option<mcp::parameters::Job>,
     pending_open: Option<(Target, bool)>,
     live: live::Live,
+    learn: lane_learn::LaneLearn,
     pub(super) focus: Option<super::HostedFocus>,
     approval: Option<(HostedApproval, HostedProcessing)>,
     pub(super) rack_request: Option<(super::RackHostedRequest, Option<ApprovedBinary>)>,
@@ -155,6 +157,8 @@ struct EditorRequests {
 
 enum HostCommand {
     Claims(u64, Vec<i32>),
+    /// Report the next parameter that the plug-in's own editor touches.
+    Learn,
     Reopen,
     CloseWindow,
     ReadParameters(Vec<u32>),
@@ -179,6 +183,7 @@ enum HostEvent {
     Parameters(Vec<(u32, Option<ParameterReading>)>),
     /// The window changed the plug-in, after the counted number of `Restore`.
     Moved(u64, ndms_plugins::EditorMoves),
+    Touched(u32),
     EditorUnavailable,
     PictureUnavailable,
     Closed,
@@ -342,12 +347,39 @@ impl super::DeviceEditor {
         editor.parameters.midi_surface(editor.target.midi_device())
     }
 
+    /// The control that hardware or a phone moves. Nota begins an automation write there, and the
+    /// arrangement shows its lane (ControlApplier.cs:231-254, ControlParams.cs:97-121,
+    /// ArrangementView.Automation.cs:158).
+    fn moved_control(
+        &self,
+        session: &ProjectSession,
+        edit: &hosted::Edit,
+    ) -> Option<super::HostedFocus> {
+        let surfaces = self.hosted_midi_surfaces(session)?;
+        let device = edit.address.device;
+        let surface = surfaces.iter().find(|surface| surface.device == device)?;
+        surface.value(edit)?;
+        Some(super::HostedFocus {
+            stamp: session.stamp(),
+            track: device.track,
+            device: device.id,
+            plugin: device.plugin,
+            parameter: edit.address.parameter,
+            name: surface.parameter(edit.address)?.name.clone(),
+            normalized: edit.normalized,
+        })
+    }
+
     pub(crate) fn stage_hosted_midi(
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
         edits: Vec<hosted::Edit>,
     ) {
+        let mut moved = edits.iter().rev();
+        if let Some(focus) = moved.find_map(|edit| self.moved_control(session, edit)) {
+            self.plugins.focus = Some(focus);
+        }
         let now = Instant::now();
         for edit in &edits {
             if !self.record_playing(session, edit) {
@@ -708,6 +740,14 @@ impl PluginInspector {
         self.binaries.select_discovered(session, format, path);
     }
 
+    pub(super) fn select_registered_unit(
+        &mut self,
+        session: &ProjectSession,
+        unit: ndms_plugins::RegisteredUnit,
+    ) {
+        self.binaries.select_registered(session, unit);
+    }
+
     pub(super) fn review_discovered_plugins(
         &mut self,
         ui: &mut Ui,
@@ -909,6 +949,10 @@ impl PluginInspector {
             }
             Ok(HostEvent::Parameters(values)) => {
                 editor.parameters.receive(values);
+                ctx.request_repaint();
+            }
+            Ok(HostEvent::Touched(parameter)) => {
+                self.learn.touched = Some((editor.target.learn(), parameter));
                 ctx.request_repaint();
             }
             Ok(HostEvent::EditorUnavailable) => {
@@ -1857,6 +1901,7 @@ fn run_editor(
     let (mut claimed, mut version) = (Vec::new(), 0);
     let mut loads = 0;
     let mut serviced = Instant::now();
+    let mut learn = None;
     loop {
         let interval = if !open {
             POLL
@@ -1883,6 +1928,7 @@ fn run_editor(
                 version = next;
                 claimed = tokens;
             }
+            Ok(HostCommand::Learn) => learn = Some(lane_learn::Listener::start(&mut host)?),
             Ok(HostCommand::Reopen) => {
                 if remember {
                     host.set_editor_preview_capture(true)
@@ -1988,6 +2034,12 @@ fn run_editor(
                 take_card_picture(&mut host, event, &mut picture);
             }
             if !send_moves(&mut host, loads, event, ctx)? {
+                break;
+            }
+            if let Some(id) = lane_learn::Listener::hear(&mut learn, &mut host)?
+                && (!send_parameters(&mut host, [id], event)?
+                    || event.send(HostEvent::Touched(id)).is_err())
+            {
                 break;
             }
             if !open {

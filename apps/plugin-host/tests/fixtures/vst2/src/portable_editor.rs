@@ -105,7 +105,14 @@ impl FixtureEditor {
                     };
                     report(HostOp::BeginEdit, 0.0);
                     *bytes = gain.to_le_bytes();
-                    report(HostOp::Automate, gain);
+                    // An editor may report its edits from a thread of its own.
+                    let address = effect as usize;
+                    std::thread::spawn(move || {
+                        let effect = address as *mut AEffect;
+                        host(effect, HostOp::Automate as i32, 0, 0, ptr::null_mut(), gain)
+                    })
+                    .join()
+                    .unwrap();
                     report(HostOp::EndEdit, 0.0);
                     if host(
                         effect,

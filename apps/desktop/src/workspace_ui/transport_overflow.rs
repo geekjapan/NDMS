@@ -142,6 +142,8 @@ pub(super) struct Bar<'a> {
     pub app: &'a mut Desktop,
     pub clock: transport_readouts::Clock,
     pub blocked: bool,
+    /// A take that follows the project tempo leaves its field open.
+    pub tempo_blocked: bool,
     pub collapsed: bool,
     pub overrides: usize,
     pub now: f64,
@@ -382,13 +384,13 @@ impl Bar<'_> {
             }
             Group::Secondary => {
                 self.app
-                    .transport_secondary(ui, &self.clock, self.blocked, actions);
+                    .transport_secondary(ui, &self.clock, self.tempo_blocked, actions);
                 self.app.metronome.show(
                     ui,
                     self.app.workspace.as_ref().unwrap(),
                     &mut self.app.playback,
                     &mut self.app.settings,
-                    self.blocked,
+                    (!self.blocked).then_some(&mut self.app.recording),
                     actions,
                 );
                 self.app
@@ -965,17 +967,23 @@ impl Bar<'_> {
                             .data(|data| data.get_temp::<f64>(key))
                             .unwrap_or(original);
                         let fader = master_fader(ui, &mut volume, &translation, menu_item);
-                        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                        // Escape ends the drag without a release, even if a guide took the key.
+                        let cancelled = ctx.input(|input| {
+                            input.key_pressed(egui::Key::Escape)
+                                || fader.drag_stopped() && !input.pointer.primary_released()
+                        });
+                        if cancelled {
                             ui.data_mut(|data| data.remove::<f64>(key));
-                        } else if let Some(volume) =
+                            return;
+                        }
+                        mixer::touch_master_volume(ui, stamp, &fader, volume, original);
+                        if let Some(volume) =
                             mixer::finish_gesture(ui, key, original, volume, &fader)
                         {
                             actions.push(Action::PanelCommands(
                                 stamp,
                                 vec![Command::SetMasterVolume { volume }],
                             ));
-                        } else if fader.dragged() && volume != original {
-                            mixer::hold_master_volume(&ctx, stamp, volume);
                         }
                     });
                 });
@@ -1152,11 +1160,19 @@ fn master_fader(
         ui.spacing_mut().slider_width = 56.0;
     }
     let caption = if menu_item { "Master" } else { "Master volume" };
+    let max = ndms_engine::MAX_MASTER_VOLUME;
+    let shown = mixer::gain_text(*volume);
+    // Without a limit on the decimals. The slider would round a value that it only shows.
     ui.add(
-        egui::Slider::new(volume, 0.0..=ndms_engine::MAX_MASTER_VOLUME)
+        egui::Slider::new(volume, 0.0..=max)
             .text(translation.text(caption))
             .show_value(menu_item)
             .trailing_fill(true)
-            .fixed_decimals(2),
+            .custom_formatter(|volume, _| mixer::gain_text(volume))
+            .custom_parser(move |text| {
+                (text != shown)
+                    .then(|| mixer::parse_gain(text, max, -60.0))
+                    .flatten()
+            }),
     )
 }

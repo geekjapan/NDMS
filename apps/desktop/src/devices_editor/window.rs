@@ -254,6 +254,7 @@ impl DeviceEditor {
             });
         }
         self.refresh(session, track);
+        let area = ui.max_rect();
         self.show_chain(
             ui,
             session,
@@ -266,6 +267,13 @@ impl DeviceEditor {
                 restore_mode,
             }),
         );
+        // A sample dropped beside the cards goes where the track takes one
+        // (DeviceChainView.Drop.cs:108).
+        if let Some(target) =
+            track.and_then(|track| crate::arrangement::clip_sample_target(session, track))
+        {
+            super::sampler::FileDrop::drop_on(ui, area, session.stamp(), target);
+        }
     }
 
     pub(crate) fn script_target(
@@ -290,7 +298,7 @@ impl DeviceEditor {
                     .then_some(crate::custom_devices::Device { track, id, stage })
             })
             .min_by_key(|d| Some(d.id) != focused)?;
-        self.custom.can_edit_script(device).then_some(device)
+        self.custom.can_edit_script().then_some(device)
     }
 
     pub(crate) fn edit_script(
@@ -1007,11 +1015,9 @@ fn show_unavailable(
     let mut open = true;
     let mut restore = false;
     let content = |ui: &mut Ui| {
-        ui.label(theme::secondary(controls::localized(
-            language,
-            "This device is no longer in the rack.",
-            "このデバイスはラックにありません。",
-        )));
+        ui.label(theme::secondary(
+            language.text("This device is no longer in the rack."),
+        ));
     };
     crate::window_chrome::MAIN_CHROME.secondary(
         ctx,

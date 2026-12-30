@@ -266,6 +266,57 @@ fn f0903_an_import_plays_the_first_two_of_any_number_of_channels() {
     assert!(stage_import(&path, root.path()).is_err());
 }
 
+/// SampleAnalysis.cpp:40-49 and TempoDetect.cpp:35-39.
+#[test]
+fn f0903_measurements_hear_every_channel_of_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    let rate = 8_000;
+    // Only the third of four channels sounds: a G major chord and two clicks a second.
+    let mono: Vec<f32> = (0..rate * 8)
+        .map(|frame| {
+            let beat = (frame % (rate / 2)) as f32 / rate as f32;
+            let turn = frame as f32 / rate as f32 * 400.0 * std::f32::consts::TAU;
+            let tone: f32 = [1.0, 1.25, 1.5]
+                .map(|ratio| (turn * ratio).sin())
+                .iter()
+                .sum();
+            tone * 0.05 + if beat < 0.005 { 0.2 } else { 0.0 }
+        })
+        .collect();
+    let quad: Vec<_> = mono
+        .iter()
+        .flat_map(|&s| [0.0, 0.0, s * 4.0, 0.0])
+        .collect();
+    let write = |name: &str, channels, samples: &[f32]| {
+        let path = root.path().join(name);
+        let mut source = float_wav(channels, rate, samples);
+        source.rewind().unwrap();
+        std::io::copy(&mut source, &mut File::create(&path).unwrap()).unwrap();
+        path
+    };
+    let (quad, mono) = (write("quad.wav", 4, &quad), write("mono.wav", 1, &mono));
+    let measured = |path: &std::path::Path| {
+        let (summary, head) = ndms_import::inspect_sample(path, || false).unwrap();
+        let tempo = stage_import(path, root.path()).unwrap().tempo_bpm;
+        assert_eq!(tempo, Some(summary.bpm));
+        let head: Vec<_> = head
+            .frames
+            .iter()
+            .map(|frame| frame[0] * 0.5 + frame[1] * 0.5)
+            .collect();
+        (
+            summary.duration,
+            summary.bpm,
+            summary.key,
+            summary.tail_ratio,
+            head,
+        )
+    };
+    let expected = measured(&mono);
+    assert_eq!((expected.0, expected.1, expected.2.0), (8.0, 120.0, 7));
+    assert_eq!(measured(&quad), expected);
+}
+
 #[test]
 fn mono_wav_keeps_first_frames_and_rejects_a_prefix_over_budget() {
     let root = tempfile::tempdir().unwrap();
@@ -804,6 +855,41 @@ fn one_minute_stereo_import_latency() {
     eprintln!("P15 decode={elapsed:?} import to waveform + tempo={ready:?}");
     assert!(elapsed < Duration::from_secs(1));
     assert!(ready < Duration::from_secs(5));
+}
+
+/// Nota streams a file of any size (AudioImport.cpp:147).
+#[test]
+#[ignore = "release-mode import that writes 4.4 GB"]
+fn f0903_an_import_past_4_gib_keeps_its_last_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("long.wav");
+    let frames = 1_100_000_000_u32;
+    let mut header = Vec::new();
+    Audio::write_wav_header(&mut header, 192_000, 0, 1).unwrap();
+    // 16-bit PCM, silent up to its last four frames.
+    header[20..22].copy_from_slice(&1_u16.to_le_bytes());
+    header[28..32].copy_from_slice(&384_000_u32.to_le_bytes());
+    header[32..36].copy_from_slice(&[2, 0, 16, 0]);
+    header[4..8].copy_from_slice(&(36 + frames * 2).to_le_bytes());
+    header[40..].copy_from_slice(&(frames * 2).to_le_bytes());
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.set_len(44 + u64::from(frames) * 2).unwrap();
+    file.seek(SeekFrom::End(-8)).unwrap();
+    for sample in [4096_i16, -8192, 12_288, -16_384] {
+        file.write_all(&sample.to_le_bytes()).unwrap();
+    }
+    drop(file);
+
+    let staged = stage_import(&path, root.path()).unwrap();
+    assert_eq!(staged.source.frames, Some(u64::from(frames)));
+    let file = File::open(&staged.wav_path).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 80 + u64::from(frames) * 4);
+    let mut reader = ndms_media::WavReader::open(file).unwrap();
+    assert_eq!(reader.len(), frames as usize);
+    let mut tail = [[0.0; 2]; 4];
+    reader.read_frames(frames as usize - 4, &mut tail).unwrap();
+    assert_eq!(tail.map(|frame| frame[0]), [0.125, -0.25, 0.375, -0.5]);
 }
 
 #[test]

@@ -483,17 +483,7 @@ impl<'a> Compiler<'a> {
                     .transpose()
                     .map(|value| value.unwrap_or(default))
             };
-            let maximum_arity = match helper.as_str() {
-                "number" => 4,
-                "db" | "hz" | "ms" | "int" => 3,
-                "choice" => 2,
-                _ => 1,
-            };
-            if args.len() > maximum_arity {
-                return Err(parameter
-                    .at
-                    .error(format!("{helper} takes at most {maximum_arity} arguments")));
-            }
+            // Nota ignores further arguments, and its own starter has some (DspCompiler.cs:344-358).
             let (minimum, maximum, default, curve, unit) = match helper.as_str() {
                 "percent" => (0.0, 1.0, field(0, 0.0)? / 100.0, Curve::Linear, "%"),
                 "db" => (

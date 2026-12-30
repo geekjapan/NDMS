@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::settings::loc;
-use eframe::egui::Context;
-use ndms_session::{Command, ProjectSession, TrackId};
+use eframe::egui::{Context, Key, Modifiers, Popup, Response, SetOpenCommand, Ui};
+use ndms_session::{Command, ControllerTarget, ProjectSession, TrackId};
 
 pub(crate) mod card_learn;
 pub(crate) mod cue_learn;
@@ -31,6 +31,32 @@ pub(crate) fn controller_menu(
 ) {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller::controller_menu(_ui, _control);
+}
+
+/// The Controller submenu of a control that already has a menu.
+pub(crate) fn target_item(_ui: &mut Ui, _target: ControllerTarget) {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    controller::target_item(_ui, _target);
+}
+
+/// The Controller menu of a control without one (ControllerContextMenu.cs 43-68).
+pub(crate) fn target_menu(_response: &Response, _target: ControllerTarget) {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    controller::target_menu(_response, _target);
+}
+
+/// A menu that opens on a right-click, or on Shift+F10 while the control has the focus.
+fn context_menu(response: &Response, contents: impl FnOnce(&mut Ui)) {
+    let mut popup = Popup::context_menu(response);
+    if response.enabled()
+        && response.has_focus()
+        && response
+            .ctx
+            .input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::F10))
+    {
+        popup = popup.open_memory(SetOpenCommand::Bool(true));
+    }
+    popup.show(contents);
 }
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
@@ -221,7 +247,6 @@ impl Monitor {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn invalidate_device_locations(&mut self, session: &ProjectSession) {
         self.controller
             .preferences
@@ -578,6 +603,12 @@ impl Monitor {
         let tools = std::mem::take(&mut edits.tools);
         edits.read_latches(ctx, session);
         (activity, edits.commands_for(session), launches, tools)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn set_tools_enabled(&mut self, enabled: bool) {
+        self.controller.tools_enabled = enabled;
+        self.companion.tools_enabled = enabled;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1092,7 +1123,7 @@ impl crate::Desktop {
         }
     }
 
-    fn dispatch_profile_action(
+    pub(crate) fn dispatch_profile_action(
         &mut self,
         ctx: &Context,
         action: profiles::ProfileAction,
@@ -1316,9 +1347,13 @@ impl crate::Desktop {
                 Action::Studio(studio::StudioPlayback::StopSlot(track))
             }
             StopAll => Action::Studio(studio::StudioPlayback::StopAll),
-            Tempo(direction) => Action::ControllerCommands(vec![Command::SetTempo {
-                bpm: (workspace.song.base_bpm + f64::from(direction)).clamp(20.0, 300.0),
-            }]),
+            Tempo(direction) => {
+                let stamp = workspace.session.stamp();
+                let bpm = self
+                    .stepped_tempo_bpm(direction)
+                    .unwrap_or(workspace.song.base_bpm);
+                Action::TempoGesture(stamp, Some(crate::record::tempo::Gesture::Set(bpm)))
+            }
             Save => Action::Save,
             Undo => Action::Undo,
             Redo => Action::Redo,

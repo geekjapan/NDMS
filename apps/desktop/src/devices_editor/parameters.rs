@@ -16,8 +16,9 @@ use super::{Card, Chain, array, builtin_kind, effect_panel::preview::Audition, m
 use crate::{mixer, theme};
 
 pub(super) mod focus;
-pub(super) mod graph_entry;
+pub(crate) mod graph_entry;
 pub(super) mod numbers;
+pub(super) mod patch;
 pub(super) mod units;
 use focus::Scope;
 use units::Quantity;
@@ -124,6 +125,14 @@ impl Parameter {
             value: self.value,
             low: self.low,
             high: self.high,
+        }
+    }
+
+    /// How a stored value of this control reads.
+    pub(super) fn text(&self, value: f64) -> String {
+        match self.control {
+            Control::Physical(quantity, _) => quantity.format(value),
+            _ => format!("{value:.3}"),
         }
     }
 
@@ -295,9 +304,16 @@ pub(super) fn record_touch(
     }
 }
 
-/// A graph held on a rack child. On a track, the same drag is heard when it is saved.
+/// A graph that is heard while held. On a track, only its release reaches the recorder.
 pub(super) fn child_touch(ui: &Ui, card: Card<'_>, chain: Chain<'_>, index: usize, value: f64) {
-    if chain.session.device_id(chain.track, card.stage, card.slot) != Some(card.id) {
+    if chain.session.device_id(chain.track, card.stage, card.slot) == Some(card.id) {
+        let command = Command::SetDeviceParameter {
+            device: card.id,
+            index,
+            value,
+        };
+        super::audition(ui.ctx(), chain.session.stamp(), command);
+    } else {
         record_touch(ui, card, chain, index, Some((value, false)));
     }
 }
@@ -362,19 +378,25 @@ pub(super) fn parameter_groups(
     }
 }
 
+/// A number in the control's own unit: the value to write, the field, and the drag so far.
 pub(super) fn instrument_number(
     ui: &mut Ui,
     card: Card<'_>,
     chain: Chain<'_>,
-    index: usize,
-    value: f64,
+    parameter: &Parameter,
     label: &str,
-) -> Option<f64> {
-    let (changed, response, touch) =
-        mixer::number_response_with_touch(ui, value, 0.0..=1.0, 0.004, 3, label);
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
+    let index = parameter.index;
+    let (changed, response, touch) = match parameter.control {
+        Control::Physical(quantity, default) => {
+            let numbers = Scope::new(ui, card.id, chain.session.stamp());
+            numbers.field(ui, index, label, quantity, parameter.value, default)
+        }
+        _ => mixer::number_response_with_touch(ui, parameter.value, 0.0..=1.0, 0.004, 3, label),
+    };
     record_touch(ui, card, chain, index, touch);
     instrument_control(ui, &response, card, chain, index);
-    changed
+    (changed, response, touch)
 }
 
 pub(super) fn instrument_control(
@@ -482,6 +504,17 @@ pub(super) fn parameters(
     value: &Value,
     native: Option<&Result<Vec<f32>, String>>,
 ) -> Result<Vec<Parameter>, String> {
+    let hidden = ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE;
+    parameters_without(hidden, stage, value, native)
+}
+
+/// The parameters of a device, without the effect controls that carry a hidden flag.
+fn parameters_without(
+    hidden: u32,
+    stage: DeviceKind,
+    value: &Value,
+    native: Option<&Result<Vec<f32>, String>>,
+) -> Result<Vec<Parameter>, String> {
     let kind = match stage {
         DeviceKind::Instrument if native.is_some() => super::instrument_control_kind(value),
         _ => builtin_kind(stage, value),
@@ -498,8 +531,7 @@ pub(super) fn parameters(
             .iter()
             .enumerate()
             .filter(|(_, parameter)| {
-                parameter.flags & (ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE) == 0
-                    && parameter.minimum < parameter.maximum
+                parameter.flags & hidden == 0 && parameter.minimum < parameter.maximum
             })
             .map(|(index, p)| Parameter {
                 index,
@@ -630,6 +662,9 @@ pub(super) fn parameters(
                     } else if kind == pentad::KIND {
                         let (name, format) = pentad::definition(p.id, synced);
                         (name, "", Control::Pentad(format, f64::from(p.default)))
+                    } else if let Some(quantity) = patch::quantity(kind, p.id, &values) {
+                        let name = ndms_instruments::parameter_name(kind, index).unwrap_or(p.id);
+                        (name, "", Control::Physical(quantity, f64::from(p.default)))
                     } else {
                         (p.id, "normalized", Control::Number { integral: false })
                     };
@@ -845,12 +880,14 @@ pub(super) fn automatable_controls(
             ndms_instruments::read_parameter_values(document, node)
                 .map_err(|error| error.to_string())
         });
-        parameters(stage, node, native.as_ref()).unwrap_or_default()
+        // A lane can also move a display control, such as the solo of a band.
+        parameters_without(ParameterInfo::EDITOR_VIEW, stage, node, native.as_ref())
+            .unwrap_or_default()
     };
     params.into_iter().filter(move |p| {
         support.contains(&p.index)
             && p.high > p.low
-            && (stage == DeviceKind::Midi || p.snapshot)
+            && (stage != DeviceKind::Instrument || p.snapshot)
             && p.value.is_finite()
     })
 }
@@ -887,13 +924,16 @@ fn audio_automation_support(
     device["bypassed"] = false.into();
     let prepared = ndms_effects::Effect::prepare_with_state(&device, bytes.as_deref(), 48_000, 128)
         .map_err(|error| error.to_string())?;
-    let hidden = ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE | ParameterInfo::CONFIG;
+    let hidden = ParameterInfo::EDITOR_VIEW | ParameterInfo::CONFIG;
     Ok(ndms_effects::builtin_parameters(kind)
         .unwrap_or_default()
         .iter()
         .enumerate()
         .filter(|(index, parameter)| {
-            parameter.flags & hidden == 0 && prepared.supports_parameter(*index as u32)
+            // Shutter writes Pattern Out itself, and Complexity only steers its dice.
+            parameter.flags & hidden == 0
+                && !(kind == 19 && matches!(parameter.name, "Pattern Out" | "Pattern Complexity"))
+                && prepared.supports_parameter(*index as u32)
         })
         .map(|(index, _)| index)
         .collect())

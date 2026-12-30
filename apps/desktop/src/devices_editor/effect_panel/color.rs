@@ -123,7 +123,7 @@ fn display(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, compact: boo
     let source = panel.card.value["sidechainSource"]
         .as_u64()
         .map(|i| i as usize);
-    if let Some(owner) = controls.track.filter(|id| *id != TrackId::MASTER) {
+    if let Some(owner) = panel.key_owner().filter(|id| *id != TrackId::MASTER) {
         note_source(ui, panel, owner, source);
     }
     if source.is_none() && !compact {

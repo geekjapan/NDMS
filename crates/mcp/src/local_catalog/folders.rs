@@ -7,7 +7,7 @@ use std::sync::RwLock;
 use tokio::sync::watch;
 
 /// The desktop owns this grant. Dropping it invalidates even an in-flight read.
-/// This view contains metadata only and cannot authorize loading or preview.
+/// This view contains metadata only. Loading a sample needs a separate grant and the owner's review.
 pub struct SampleFolderIndex {
     rows: Arc<RwLock<Rows>>,
     progress: watch::Sender<()>,
@@ -29,6 +29,9 @@ struct Rows {
     by_id: BTreeMap<String, Arc<Row>>,
     ordered: BTreeMap<(String, String), Arc<Row>>,
     pending: BTreeMap<String, Box<dyn Fn() + Send + Sync>>,
+    /// Each file's own folder, and every file below each folder. All keys are hashed paths.
+    parents: BTreeMap<String, String>,
+    members: BTreeMap<String, BTreeSet<String>>,
 }
 
 struct Row {
@@ -91,6 +94,19 @@ impl SampleFolderIndex {
         Ok(())
     }
 
+    /// Record the folders that hold a shared or queued file, starting with its own.
+    pub fn place<'a>(&mut self, path: &str, folders: impl IntoIterator<Item = &'a str>) {
+        let id = self.id_for(path);
+        let mut rows = self.rows.write().expect("sample index");
+        for folder in folders {
+            let folder = path_id(&self.ids, folder);
+            rows.parents
+                .entry(id.clone())
+                .or_insert_with(|| folder.clone());
+            rows.members.entry(folder).or_default().insert(id.clone());
+        }
+    }
+
     /// Only files from the owner's scan may be moved to the front of the queue.
     pub fn queue(&mut self, path: &str, prioritize: impl Fn() + Send + Sync + 'static) {
         let id = self.id_for(path);
@@ -136,6 +152,51 @@ impl View {
         // Client paths are only lookup keys. They never reach the filesystem.
         path.strip_prefix(SAMPLE_PREFIX)
             .map_or_else(|| path_id(&self.ids, path), str::to_owned)
+    }
+
+    /// The reference and the file name of an indexed sample. With `current`, the file on disk must
+    /// still be the indexed one.
+    pub(super) fn sample(&self, path: &str, current: bool) -> Option<(String, String)> {
+        self.progress.has_changed().ok()?;
+        let id = self.reference(path);
+        let row = self
+            .rows
+            .read()
+            .expect("sample index")
+            .by_id
+            .get(&id)
+            .cloned()?;
+        (!current || (row.current)())
+            .then(|| (format!("{SAMPLE_PREFIX}{id}"), row.sample.name.clone()))
+    }
+
+    /// Every sample below a shared folder, in path order. The folder is named by its path or by
+    /// a sample that lies in it.
+    pub(super) fn folder(&self, path: &str) -> Result<Vec<String>, String> {
+        self.progress
+            .has_changed()
+            .map_err(|_| "Sample folder sharing was revoked")?;
+        let id = self.reference(path);
+        let rows = self.rows.read().expect("sample index");
+        let members = rows
+            .members
+            .get(rows.parents.get(&id).unwrap_or(&id))
+            .ok_or("Unknown shared folder")?;
+        let pending = members
+            .iter()
+            .filter(|id| rows.pending.contains_key(*id))
+            .count();
+        if pending > 0 {
+            return Err(format!(
+                "The shared folder is still being analysed ({pending} files left)"
+            ));
+        }
+        Ok(rows
+            .ordered
+            .keys()
+            .filter(|(_, id)| members.contains(id))
+            .map(|(_, id)| format!("{SAMPLE_PREFIX}{id}"))
+            .collect())
     }
 
     pub(super) async fn wait_for(&self, path: &str) {

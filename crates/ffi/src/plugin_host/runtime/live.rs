@@ -168,7 +168,7 @@ impl Runtime {
             |node, rack_slot, address, id, bytes, editor_hold| {
                 let start = start()?;
                 let (endpoint, control) = if id == PluginId::AppleLowPass {
-                    if bytes.len() > 32 * 1024 {
+                    if bytes.len() > PluginState::MAX_BYTES {
                         return Err(NotaResult::InvalidArg);
                     }
                     let worker = self.worker.as_ref().ok_or(NotaResult::AudioDevice)?;

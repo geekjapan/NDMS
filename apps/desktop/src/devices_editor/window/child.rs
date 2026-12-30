@@ -14,7 +14,7 @@ use ndms_project::ProjectDocument;
 use ndms_racks::{HostedEffectAddress, RackKind};
 use ndms_session::{
     Command, DeviceId, DeviceKind, ProjectSession, RackChildAddress, RackChildId, RackEdit,
-    RhythmEdit, Stamp,
+    RhythmEdit, Stamp, TrackId,
 };
 use serde_json::{Value, json};
 
@@ -25,7 +25,7 @@ use crate::{
         effect_panel::preview::Audition,
         grain, mosaic,
         parameters::{Parameter, parameter_groups, parameters},
-        registered_slug, rhythm, sampler, twin,
+        registered_slug, rhythm, sampler, sidechain, twin,
     },
     settings::Language,
     theme,
@@ -244,8 +244,7 @@ enum NativePanel {
     Strata(Arc<[u8]>),
     Mosaic(Option<usize>, usize),
     Aurora(Vec<u8>),
-    /// The program and the rack gates in front of it.
-    Twin(Vec<u8>, Vec<twin::Gate>),
+    Twin(Vec<u8>),
     Sampler(sampler::RackSample),
     Rhythm(ndms_session::RackRhythm),
 }
@@ -379,6 +378,12 @@ impl Page {
                     }
                     _ => None,
                 };
+                if address.key_host(parent).is_some()
+                    && sidechain::card_picks_source(self.builtin)
+                    && !effect_panel::is_compact(card, None)
+                {
+                    sidechain::card(ui, chain.session, chain.track, card, &mut edits);
+                }
                 let audition = address.audition(parent, chain);
                 let view = match destination.clone() {
                     Some(destination) => {
@@ -594,28 +599,6 @@ impl Page {
                         rack.map(|_| scope),
                         false,
                     ),
-                    twin::KIND => {
-                        envelope::show(ui, card, chain, params, &mut edits, scope);
-                        if let Some(NativePanel::Twin(state, gates)) = &self.panel {
-                            let live = twin::Live {
-                                scope,
-                                keys: rack.and(meters).and_then(|meters| {
-                                    let (track, reader) =
-                                        meters.instrument_reader(chain.session, chain.track)?;
-                                    let input = reader.twin_input(track)?;
-                                    Some(twin::Keys { input, gates })
-                                }),
-                                actions,
-                                lfos: twin::lfos(|part, lfo| {
-                                    rack.and_then(|(rack, chain)| {
-                                        rack.lfo_playback(chain, part, lfo)
-                                    })
-                                }),
-                            };
-                            let source = ndms_session::twin::TwinSource::Chain(state);
-                            twin::show(ui, card, chain, params, &mut edits, source, live);
-                        }
-                    }
                     operator::KIND => {
                         let wheel = rack
                             .and_then(|(rack, i)| rack.pitch_wheel(i))
@@ -653,10 +636,37 @@ impl Page {
                         );
                     }
                     consort::KIND => {
-                        consort::show(ui, card, chain, params, &mut edits, scope, None);
+                        let live = volt::Live {
+                            scope,
+                            spectrum: None,
+                            pitch_wheel: rack
+                                .and_then(|(rack, i)| rack.pitch_wheel(i))
+                                .map(volt::wheel::Route::Rack),
+                        };
+                        consort::show(ui, card, chain, params, &mut edits, live);
                     }
                     keys::KIND => {
                         keys::show(ui, card, chain, params, &mut edits, scope);
+                    }
+                    twin::KIND => {
+                        envelope::show(ui, card, chain, params, &mut edits, scope);
+                        if let Some(NativePanel::Twin(state)) = &self.panel {
+                            let live = twin::Live {
+                                scope,
+                                input: rack.and_then(|(rack, i)| rack.twin_input(i)),
+                                actions,
+                                lfos: twin::lfos(|part, lfo| {
+                                    rack.and_then(|(rack, i)| rack.lfo_playback(i, part, lfo))
+                                }),
+                            };
+                            let source = ndms_session::twin::TwinSource::Chain(state);
+                            twin::show(ui, card, chain, params, &mut edits, source, live);
+                        }
+                        let graph = filter_graph::Live {
+                            spectrum: None,
+                            scope,
+                        };
+                        filter_graph::show(ui, card, chain, params, &mut edits, graph);
                     }
                     rhythm::KIND => {
                         if let Some(NativePanel::Rhythm(state)) = &self.panel {
@@ -746,6 +756,39 @@ impl Page {
                         commands.push(rack_command(parent.id, outer_chain, edit));
                     }
                 }
+                Command::SetDeviceSidechain { device, source } if device == id => {
+                    address.write_key(parent, source, (None, None), commands);
+                }
+                Command::SetTrackSidechain {
+                    device_index: Some(_),
+                    source,
+                    part,
+                    tap_pre,
+                    gain_db,
+                    ..
+                } if self.stage == DeviceKind::Audio => {
+                    address.write_key(parent, source, (part, tap_pre), commands);
+                    if let (
+                        Some(gain_db),
+                        ChildAddress::Rack {
+                            outer_chain,
+                            chain,
+                            slot,
+                            ..
+                        },
+                    ) = (gain_db, address)
+                    {
+                        commands.push(rack_command(
+                            parent.id,
+                            outer_chain,
+                            RackEdit::SetSidechainGain {
+                                chain,
+                                slot,
+                                gain_db,
+                            },
+                        ));
+                    }
+                }
                 Command::EditAuroraWavetable { device, osc, edit }
                     if device == id && matches!(self.panel, Some(NativePanel::Aurora(_))) =>
                 {
@@ -770,6 +813,53 @@ impl Page {
                     {
                         let edit = RackEdit::EditRhythm { chain, edit };
                         commands.push(rack_command(parent.id, outer_chain, edit));
+                    }
+                }
+                Command::SetTrackSidechain {
+                    source,
+                    part,
+                    tap_pre,
+                    ..
+                } => {
+                    if let ChildAddress::Rack {
+                        outer_chain,
+                        chain,
+                        stage: DeviceKind::Audio,
+                        slot,
+                    } = address
+                    {
+                        commands.push(rack_command(
+                            parent.id,
+                            outer_chain,
+                            RackEdit::SetSidechain {
+                                chain,
+                                slot,
+                                source,
+                                part,
+                                tap_pre,
+                            },
+                        ));
+                    }
+                }
+                Command::SetDeviceSidechain { device, source } if device == id => {
+                    if let ChildAddress::Rack {
+                        outer_chain,
+                        chain,
+                        stage: DeviceKind::Audio,
+                        slot,
+                    } = address
+                    {
+                        commands.push(rack_command(
+                            parent.id,
+                            outer_chain,
+                            RackEdit::SetSidechain {
+                                chain,
+                                slot,
+                                source,
+                                part: None,
+                                tap_pre: None,
+                            },
+                        ));
                     }
                 }
                 Command::SetSampleRoot { root: note, .. } => root = Some(note),
@@ -932,6 +1022,7 @@ impl ChildAddress {
                     )
                 };
                 let mut value = json!({"kind": child.kind, "builtinKind": child.kind, "params": child.params, "bypassed": child.bypassed});
+                self.project_key(parent, context, &mut value);
                 let (params, view) =
                     if stage == DeviceKind::Instrument && child.payload.rack().is_none() {
                         let state = child.payload.bytes().filter(|bytes| !bytes.is_empty());
@@ -1000,16 +1091,9 @@ impl ChildAddress {
                             aurora::KIND => {
                                 Some(NativePanel::Aurora(child.payload.bytes()?.to_vec()))
                             }
-                            twin::KIND => {
-                                let gates = outer_chain
-                                    .map(|outer| twin::Gate::new(root.kind, &root.chains[outer]))
-                                    .into_iter()
-                                    .chain([twin::Gate::new(rack.kind, part)]);
-                                Some(NativePanel::Twin(
-                                    child.payload.bytes().unwrap_or_default().to_vec(),
-                                    gates.collect(),
-                                ))
-                            }
+                            twin::KIND => Some(NativePanel::Twin(
+                                child.payload.bytes().unwrap_or_default().to_vec(),
+                            )),
                             sampler::KIND => Some(NativePanel::Sampler(sampler::RackSample::new(
                                 part.sampler.clone(),
                                 &value["sampler"],
@@ -1207,6 +1291,70 @@ impl ChildAddress {
                     root,
                     program,
                     values,
+                },
+            ));
+        }
+    }
+
+    /// The rack whose saved keys (`nestedSidechains`) this audio child uses.
+    fn key_host(self, parent: Card<'_>) -> Option<i32> {
+        match self.rack_audio(parent)?.0 {
+            ndms_engine::RackAddress::Audio(slot) => i32::try_from(slot).ok(),
+            ndms_engine::RackAddress::Instrument => Some(-1),
+            ndms_engine::RackAddress::Drum(outer) => {
+                Some(ndms_racks::grouping::DRUM_BASE - i32::try_from(outer).ok()?)
+            }
+            ndms_engine::RackAddress::Midi(_) => None,
+        }
+    }
+
+    /// Shows the child's saved key under the names that a track insert uses.
+    fn project_key(self, parent: Card<'_>, context: Chain<'_>, value: &mut Value) {
+        let (Some(host), Some((_, chain, slot))) = (self.key_host(parent), self.rack_audio(parent))
+        else {
+            return;
+        };
+        let manifest = context.session.document().manifest();
+        let bus = match context.session.track_index(context.track) {
+            Some(index) => &manifest["tracks"][index],
+            None => &manifest["master"],
+        };
+        let Some(row) = sidechain::rack_row(bus, host, chain, slot) else {
+            return;
+        };
+        for (from, to) in [
+            ("source", "sidechainSource"),
+            ("part", "sidechainPart"),
+            ("tapPre", "sidechainTapPre"),
+            ("gainDb", "sidechainGain"),
+        ] {
+            value[to] = row[from].clone();
+        }
+    }
+
+    fn write_key(
+        self,
+        parent: Card<'_>,
+        source: Option<TrackId>,
+        (part, tap_pre): (Option<u8>, Option<bool>),
+        commands: &mut Vec<Command>,
+    ) {
+        if let Self::Rack {
+            outer_chain,
+            chain,
+            stage: DeviceKind::Audio,
+            slot,
+        } = self
+        {
+            commands.push(rack_command(
+                parent.id,
+                outer_chain,
+                RackEdit::SetSidechain {
+                    chain,
+                    slot,
+                    source,
+                    part,
+                    tap_pre,
                 },
             ));
         }

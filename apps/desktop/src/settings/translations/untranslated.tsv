@@ -33,8 +33,8 @@ open	After approval, new Mosaic presets are written outside project undo. Existi
 open	All MIDI channels
 open	All messages and tools to send
 open	Allow MIDI Learn and controller changes
-open	Allow MIDI input edits while stopped
-open	Allow MIDI output role edits while stopped
+open	Allow MIDI input edits
+open	Allow MIDI output role edits
 open	Allow Session playback commands, including starting the clock
 open	Allow built-in device commands for this project
 open	Allow offscreen theme previews
@@ -91,6 +91,7 @@ open	Back to setup
 open	Backup route
 open	Bank
 open	Bend output
+open	Bend range
 open	Both
 open	Bytes
 open	CC74 replaces slide.
@@ -166,6 +167,7 @@ open	Clip scope
 open	Close custom device review
 open	Close library
 open	Close pairing
+open	Close patch window
 open	Close the review and keep the draft with your edits.
 open	Closing the old Remote connections…
 open	Closing the panel ends access and temporary try-ons.
@@ -201,6 +203,7 @@ open	Copy reply
 open	Copy the client address without a pairing code
 open	Copy the original Markdown
 open	Copy the saved clip in this slot.
+open	Copy the saved map into the library.
 open	Copy to empty .nota folder…
 open	Copy tool call
 open	Could not read version history
@@ -228,6 +231,7 @@ open	Disconnect input
 open	Dismiss preview
 open	Do not allow
 open	Dock clip editor
+open	Double-click for 0 dB
 open	Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead.
 open	Download a model or install it from a local folder. NDMS checks file sizes and SHA-256 before installation. Analysis runs on this computer.
 open	Download and install
@@ -236,6 +240,7 @@ open	Drag to adjust, or press Enter to confirm an entered value
 open	Drag to resize. Up and Down resize the focused divider.
 open	Drag to scroll the arrangement
 open	Drag vertically. Double-click or Alt-click to type. Enter confirms. Esc cancels.
+open	Draw length
 open	Drop one map file here to preview it.
 open	Duplicate map
 open	Duplicate notes
@@ -344,6 +349,7 @@ open	Kept on local MCP until withdrawn, edited, or MCP stops
 open	LILT
 open	LILT controls
 open	Label all notes
+open	Last used
 open	Latching sends the switch when the technique changes. Momentary holds the switch with each note.
 open	Layer
 open	Learn at least one control to save this profile.
@@ -477,7 +483,6 @@ open	One channel per note (2–16)
 open	Only checked ports share a name and ID with MCP. Reconnects require sharing again.
 open	Only shared presets, plug-ins, downloads, fonts and model status. No installation or state access.
 open	Only the result IDs and count are sent to the local MCP client.
-open	Open MPE & CC to edit this loop’s source controllers.
 open	Open a project to preview an edit.
 open	Open a script
 open	Open clip editor in a separate window
@@ -485,6 +490,7 @@ open	Open clips
 open	Open local index…
 open	Open or create a project first.
 open	Open or create a project to connect an output.
+open	Open patch window
 open	Open saved project…
 open	Open script library
 open	Open the project page in the browser.
@@ -630,6 +636,7 @@ open	Revoke model status
 open	Route to Cue
 open	Routes off the grid
 open	Routing unavailable for this endpoint.
+open	Run
 open	Run only. Paths, labels and notes stay private. No MCP access.
 open	Run with reviewed sources
 open	Run with selected plug-in state
@@ -654,6 +661,7 @@ open	Save presets and copies of their samples in new library folders.
 open	Save scene
 open	Save slot
 open	Save the current edits as a version in a new project copy?
+open	Save the open project. Version recording is off.
 open	Save the selected text locally and recheck it when this project opens.
 open	Save this Browser preset?
 open	Save to the library and update all tracks that use this map in one undo step.
@@ -710,7 +718,7 @@ open	Share and edit automation for approved running plug-in effects
 open	Share and restore saved plug-in state
 open	Share audio analysis with local MCP clients
 open	Share candidates
-open	Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Audio and full paths stay private.
+open	Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Full paths stay private, and audio is used only by the loads that you approve.
 open	Share installed font families
 open	Share live track and master levels
 open	Share metadata for approved instrument samples, including detected root notes
@@ -723,7 +731,7 @@ open	Share saved MIDI routes
 open	Share the approved plug-in catalog
 open	Share the approved plug-in catalog and enable catalog reads for local scripts.
 open	Share the channels here and allow live input monitoring in Recording.
-open	Share the current sample\'s duration, format and sound boundaries. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.
+open	Share the current sample\'s duration, format, sound boundaries and the root note in its name. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.
 open	Share the names of all MIDI controller ports, including ports connected later
 open	Share this controller input, loaded profile information, and the Session and device selections
 open	Share this output with approved local scripts
@@ -777,13 +785,13 @@ open	Temporary project preview
 open	The client only receives a receipt or a file count. It cannot choose a path.
 open	The first armed audio track chooses the input mode.
 open	The history index could not be read.
+open	The length of the last note you touched
 open	The next Run can import this instrument once using ndms-mosaic:selection. Only numeric instrument settings and import counts are shared. Confirm the target before applying the run.
 open	The next run can request a preview on the active output after confirmation, place this sample in a vacant Session audio slot or load it into Sampler, Grain, a rack Sampler, a Rhythm voice or Chamber. The script receives no audio bytes or file paths.
 open	The previous pack stays in a hidden .ndms-retired folder in Downloaded. Modified packs cannot be replaced or removed.
 open	The project already has these values.
 open	The project changed. Import the file again.
 open	The project changed. Open a new review.
-open	The project changed. Reload the map before saving.
 open	The report includes the file names shown below and the estimated notes.
 open	The request then goes out with that summary and the messages below. Without a summary, the newest messages that fit go along.
 open	The sample will play through the active audio output.
@@ -864,15 +872,11 @@ open	Zoom out piano roll
 open	bar.beat
 open	chain
 open	device
-open	duplicate
 open	file
 open	http://127.0.0.1:PORT/index.json
 open	layer
 open	macro
-open	note
-open	preset
 open	root
-open	zone
 open	{0} line
 open	{0} tools are waiting.
 open	{:.0} dB
@@ -899,9 +903,11 @@ raw	8 kHz
 raw	8 kHz · Your tail
 raw	A MIDI Effect Rack needs at least one chain.
 raw	A Script box runs alone. Select it to edit its code.
+raw	A cable into a normalled input breaks its normal
 raw	A clip on this track would play every chain of the rack
 raw	A new “{}” folder will be created.
 raw	A take uses the inputs chosen in Recording, which can include a microphone.
+raw	A {a} · B {b} · now {now}
 raw	AI models
 raw	API key in the system\'s password store
 raw	API key {} · In the system\'s password store
@@ -927,7 +933,6 @@ raw	Add pad
 raw	Add parameter
 raw	Add role
 raw	Add samples or includes…
-raw	Add section here
 raw	Add voice effect
 raw	Add warp marker
 raw	Add {title}
@@ -983,6 +988,7 @@ raw	Approval applies to this exact compiled program for this device in the open 
 raw	Approval remembered on this computer
 raw	Approval saves this draft and switches during playback with a 10 ms crossfade.
 raw	Approval saves this draft and switches during playback. Held voices fade out over 10 ms. New notes use the approved draft.
+raw	Approval saves this draft and switches during playback. Notes of the old version end. New notes use the approved draft.
 raw	Approve and apply
 raw	Approve and remember on this computer
 raw	Approve and scan
@@ -999,6 +1005,7 @@ raw	Asset: {asset}
 raw	Asset: {}
 raw	Asymmetry {:.0}%
 raw	Attach skill {}
+raw	Attenuators scale whatever is patched into them. Sum adds its cables
 raw	Audible inputs {} · Meter only {}
 raw	Audio
 raw	Audio clip envelope
@@ -1021,7 +1028,6 @@ raw	Back to the patch
 raw	Balance C
 raw	Balance {side} {:.0} %
 raw	Ball count · {count}
-raw	Ball {} · {} · {:+.0}% rate · {:.0}% phase · {}
 raw	Balls
 raw	Band input
 raw	Band label
@@ -1029,7 +1035,6 @@ raw	Band label unavailable
 raw	Band labels
 raw	Band timing
 raw	Bar {:.0} · beat {:.1}
-raw	Bar {:.0} · {:.0} notes · {:.0} changed · {:.0} dropped
 raw	Bark H2 {bark:.0} dB
 raw	Basic Pitch converts the selected audio into editable MIDI notes.
 raw	Beat division
@@ -1082,7 +1087,7 @@ raw	Choose a preset to replace this sound.
 raw	Choose a target track, or offer tools to create one.
 raw	Choose an empty instrument track first.
 raw	Choose controller profile files
-raw	Choose or drop audio here. Uses the first 10 minutes as mono, up to 128 MiB per instrument.
+raw	Choose or drop audio here. Uses the first 10 minutes as mono.
 raw	Choose project clip
 raw	Choose project sample
 raw	Choose samples, an SF2, or an SFZ together with its samples.
@@ -1112,12 +1117,12 @@ raw	Click for next target, right-click for previous
 raw	Click or drag to edit start and end · Alt-click to type · Double-click to replace · Drop audio to load
 raw	Click the waveform or drop audio to replace the missing sample
 raw	Click to add a note. Drag either edge to resize.
+raw	Click to add a point. Drag to move it. Drag a line to bend it.
 raw	Click to add or drag onto the card
 raw	Click to audition on a Sampler track. Double-click to add or remove a cut. Drag a cut to move it.
 raw	Click to clear peak hold
 raw	Clients need the new address. Optional access is granted again.
 raw	Clients reconnect without a code until you revoke access or they stay away for {} days.
-raw	Clip edit
 raw	Close XL
 raw	Close the native editor for {plugin}?
 raw	Closing editor…
@@ -1152,10 +1157,8 @@ raw	Correction {:+.1} dB · Δ {:+.1} LU
 raw	Correction {cents:+.0} ¢
 raw	Correlation {correlation:+.2}
 raw	Could not verify local addresses. Refresh to try again.
-raw	Count-in bars
 raw	Counting in
 raw	Create MIDI clip
-raw	Create multisample
 raw	Create multisample…
 raw	Crest {:.1} dB
 raw	Ctrl+S to save and review. Ctrl+Enter runs approved source.
@@ -1184,23 +1187,20 @@ raw	Delay L {l:.0} · R {r:.0} ms
 raw	Delay compensation
 raw	Delay · digital
 raw	Delete
-raw	Delete all sections
 raw	Delete point at beat {beat:.3}
-raw	Delete with content
 raw	Deletes the source track “{}”.
 raw	Delta · input minus output
-raw	Depth (cents)
 raw	Depth {:.0}% · Floor {floor} dB
 raw	Depth ×  ·  {} {:.2}…{:.2}
 raw	Description
 raw	Destructive operations in this run: {}
-raw	Detected
-raw	Detecting…
 raw	Detector idle
 raw	Detune
+raw	Detune works in Unison
 raw	Device dropouts: {} frames
 raw	Device dropouts: {} frames    ·    Audio queue: {} lost frames    ·    MIDI queue: {} lost events
 raw	Dice
+raw	Dice range −{range} to +{range} semitones
 raw	Dim amber shows added content below Nyquist.
 raw	Discard draft
 raw	Discard selection
@@ -1212,21 +1212,22 @@ raw	Disconnect {}
 raw	Disconnected
 raw	Disk WAV · {} clips · {} KiB cache · {} underruns · {} read errors
 raw	Dismiss editor and discard its unsaved settings
+raw	Distribution {}
+raw	Distribution: Gauss, Even or Walk. Click for the next, Shift-click for the previous
 raw	Documentation
 raw	Done editing card
 raw	Double-click to add a note. Drag either edge to resize.
 raw	Download {name}{requirements} ({size:.2} MB)?
 raw	Download {}…
 raw	Draft validated. Review and apply it now, or save without approval.
-raw	Draft validated. Save it to the project, then review it for playback.
 raw	Drag X/Y, hold for Z. Double-click or Home to center.
 raw	Drag a handle to move it. Double-click to reset a handle or add or remove a marker. Middle-drag to zoom and pan. Scroll to zoom, Shift-scroll to pan.
-raw	Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.
 raw	Drag across for decay, up for tune · Shift for fine · Alt-click to type
 raw	Drag across steps to paint · Alt erases
 raw	Drag an operator onto another operator or out
 raw	Drag horizontally for symmetry and vertically for distance
 raw	Drag or scroll to pan · Ctrl/Command + scroll to zoom
+raw	Drag sideways to change the wave
 raw	Drag sideways to pan or vertically to zoom. Double-click to fit.
 raw	Drag to blend the four timbres. Option-click to type X and Y. Double-click to reset.
 raw	Drag to change. Double-click to reset.
@@ -1237,7 +1238,6 @@ raw	Drag to set gain. Double-click to reset.\n{readings}
 raw	Drag vertically by a beat (Shift: a sixteenth). Double-click or Alt-click to type bars.beats.sixteenths.
 raw	Drag vertically · Shift for fine steps · Alt-click or double-click to reset
 raw	Drag vertically · Shift for fine steps · Option-click to type · Double-click to reset
-raw	Draw length
 raw	Draw {} values across steps
 raw	Drive {:+.1} dB{folds} · {:.0} levels
 raw	Drive {:.0}%
@@ -1249,11 +1249,9 @@ raw	Dry/wet · wet only
 raw	Dual ladder · 24 dB/oct
 raw	Ducking −{ducking:.1} dB
 raw	Duo {count}/2
-raw	Duplicate
 raw	Duplicate box
 raw	Duplicate device
 raw	Duplicate linked
-raw	Duplicate with content
 raw	EQ
 raw	EQ Match
 raw	EQ at {} · Click to move
@@ -1286,7 +1284,6 @@ raw	Enter a preset name, number or CC manually…
 raw	Enter the AppImage SHA-256 from an independent trusted source. The verified update applies when you quit.
 raw	Enter the Windows installer SHA-256 from an independent trusted source. The verified update applies when you quit.
 raw	Enter the artifact.json SHA-256 from an independent trusted source. The verified update applies when you quit.
-raw	Envelope
 raw	Envelope · Transients · Tilt · {per_bar}/bar
 raw	Erase step
 raw	Every {interval} → {} repeat{}
@@ -1318,7 +1315,6 @@ raw	Find a box to add
 raw	Find controls or parameters
 raw	Find patch nodes
 raw	Find similar samples
-raw	Finding notes in the samples… {done} / {total}
 raw	Finish reviewing the current preview first.
 raw	Finishing sandbox verification…
 raw	First
@@ -1352,11 +1348,12 @@ raw	Gain {:+.1} dB
 raw	Gain {db:+.1} dB
 raw	Gain {gain:.1}
 raw	Gaps · {}
+raw	Gate / clock
 raw	Gate open
 raw	Gate preview
 raw	Gate shut
 raw	Gate · input / output
-raw	Generated notes · Bar {}
+raw	Generated notes · bar · quantize {} · {} · {} {}
 raw	GitHub · @{}
 raw	Glide
 raw	Grant a Mosaic instrument
@@ -1366,7 +1363,6 @@ raw	Group into rack
 raw	Group routing
 raw	Group {group} · Take {}
 raw	Group · {label}
-raw	Groups
 raw	HOLD · Tail held · input muted
 raw	HP
 raw	HP {hp:.0} · LP {lp:.0} Hz · Q {q:.2}
@@ -1383,6 +1379,8 @@ raw	High {:.0} Hz
 raw	Hiss floor {db:.0} dBFS · {relative:.0} dBc
 raw	Hit contour
 raw	Hold a chord to generate notes
+raw	Hold a chord to play the arpeggio
+raw	Hold a key or start playback to hear the pattern
 raw	Hold to repeat the current slice
 raw	Host request {}
 raw	Host requests completed. Undo applies separately to project edits.
@@ -1390,7 +1388,6 @@ raw	Host time {}
 raw	Hover the keyboard to probe at velocity 100.
 raw	IR waveform unavailable
 raw	IR {:.3} s
-raw	Ignored on import
 raw	Images
 raw	Images above {:.0} Hz {}
 raw	Import a Mosaic instrument
@@ -1459,7 +1456,7 @@ raw	LFO 2
 raw	LFO off
 raw	LFO · Delay
 raw	LP
-raw	LP · BP · HP · Notch
+raw	LP · BP · HP · notch
 raw	LRA {} · PLR {plr}
 raw	LU
 raw	LUFS
@@ -1482,7 +1479,6 @@ raw	Learn assignment
 raw	Learn {label}
 raw	Left
 raw	Legacy file ·
-raw	Length  ·  {length} beats
 raw	Let clients with Control start recording
 raw	Level
 raw	Level match {:+.1} dB
@@ -1498,7 +1494,6 @@ raw	Listen for a key and scale
 raw	Listen while recording, or allow live input monitoring to listen at any time.
 raw	Listening · {}
 raw	Live
-raw	Live ball and note readouts appear when the instrument is running
 raw	Live {:.0} Hz · {:.0}% resonance
 raw	Load DSP file into draft…
 raw	Load IR…
@@ -1522,7 +1517,6 @@ raw	Lock clip
 raw	Lookahead · {} buffered / {} live tracks · {} hits / {} misses · {} invalidations · {} drops
 raw	Loop
 raw	Loop recording needs Strata on a track or in a rack
-raw	Loop section
 raw	Loop · {}
 raw	Low
 raw	Low / high
@@ -1546,7 +1540,6 @@ raw	MIDI note {}
 raw	MIDI output
 raw	MIDI output roles
 raw	MIDI passes through.
-raw	MIDI retrigger needs a whole-track sidechain source
 raw	MIDI source
 raw	MIDI {}
 raw	MIDI {} · {:+.2} {unit}
@@ -1558,9 +1551,9 @@ raw	Macro name
 raw	Macro {}
 raw	Macro {} · {} mappings
 raw	Macros
+raw	Macros are sources in the matrix
 raw	Mallet
 raw	Map
-raw	Map selector to macro
 raw	Map the samples of this folder by their names
 raw	Mapping Macro {}
 raw	Mapping range
@@ -1571,7 +1564,6 @@ raw	Master bias %
 raw	Master offsets
 raw	Master tone %
 raw	Master width %
-raw	Master · Audio Effects
 raw	Match
 raw	Match input · Target {target:.1} {unit}
 raw	Matrix
@@ -1614,8 +1606,6 @@ raw	Motion recorder unavailable
 raw	Move a Remote knob, XY or tilt axis, or a MIDI control.
 raw	Move a control or press a button.
 raw	Move a controller or press a button.
-raw	Move earlier
-raw	Move later
 raw	Move one fader or knob. Turn an encoder right, then left.
 raw	Move {item} down
 raw	Move {item} up
@@ -1640,7 +1630,6 @@ raw	New subfolder
 raw	Next page
 raw	Next {next}
 raw	No approved effect plug-ins available.
-raw	No audio effects
 raw	No available controls.
 raw	No built-in parameters
 raw	No cables · normalled connections are active
@@ -1650,7 +1639,6 @@ raw	No cue output
 raw	No detected pitch
 raw	No devices.
 raw	No editable parameters.
-raw	No generated notes in this bar
 raw	No group
 raw	No images above {:.0} Hz
 raw	No input
@@ -1687,13 +1675,13 @@ raw	Nota はグループとメンバーを交互にミュートするため、�
 raw	Note map
 raw	Note source · manual notes or MIDI from another instrument track
 raw	Note: {note}
-raw	Nothing to map.
 raw	Now ±{:.0} ¢ · {band} · {hiss}
 raw	Nyquist {nyquist:.0} Hz
 raw	Nyquist {nyquist:.0} Hz · filter above
 raw	OVERSAMPLE
 raw	Octave +
 raw	Off
+raw	Off bypasses all three
 raw	Offer {}
 raw	Offset pan
 raw	Offset {:.0}/16 · Gate {:.0}/16
@@ -1748,10 +1736,8 @@ raw	Pass input through
 raw	Patch JSON
 raw	Patch bay
 raw	Patch board
-raw	Patch from
 raw	Patch overview
 raw	Patch overview · click or drag to pan
-raw	Patch to
 raw	Patch wires
 raw	Pattern shape
 raw	Pattern · played notes
@@ -1817,7 +1803,6 @@ raw	Preparing the reviewed replacement for playback…
 raw	Preset bank:program or name (optional)
 raw	Preset · {name}
 raw	Preset · {preset}
-raw	Presets will appear in Nota Mosaic → Packs → {}. {destination}
 raw	Press the button you want to assign.
 raw	Preview DSP code
 raw	Preview · {} clips
@@ -1842,7 +1827,6 @@ raw	Rack mode
 raw	Rack plug-ins are added bypassed.
 raw	Rack selector
 raw	Rack settings
-raw	Random output preview · waiting for MIDI
 raw	Randomize using Complexity
 raw	Range (frames)
 raw	Range moves are unavailable when points share a beat.
@@ -1863,8 +1847,6 @@ raw	Reading plug-in settings for project save…
 raw	Reading plug-in settings…
 raw	Reading saved rack…
 raw	Reading saved waveforms…
-raw	Reading the files…
-raw	Reading the files… {done}
 raw	Reading {} / {} files · {:.1} MiB
 raw	Reading…
 raw	Reads the project
@@ -1874,7 +1856,6 @@ raw	Record Session launches
 raw	Record a rest and advance
 raw	Record arms the selected track or the last recordable track.
 raw	Record opens the selected inputs.
-raw	Recorded tempo. Drag to adjust or click to enter BPM.
 raw	Recorder request completed.
 raw	Recorder request completed. {}
 raw	Recording
@@ -1922,11 +1903,9 @@ raw	Remove {endpoint} {title}
 raw	Remove {label}
 raw	Remove {name}
 raw	Remove {title} and its wires
-raw	Remove {} · {}
 raw	Remove {} → {}
 raw	Remove {}…
 raw	Rename
-raw	Rename pad
 raw	Render workers · {} / {} selected · {} inserts · {} dry fallbacks · {} failures
 raw	Repeats to −48 dB · {count}
 raw	Repeats {low} — {high}
@@ -1958,11 +1937,10 @@ raw	Reset gain
 raw	Reset match
 raw	Reset meters
 raw	Reset peak
+raw	Reset peaks
 raw	Reset phase
 raw	Reset queue is busy
 raw	Reset spread and scale
-raw	Reset to default
-raw	Reset to default name
 raw	Reset vector
 raw	Reset wear
 raw	Reset {label}
@@ -2017,9 +1995,10 @@ raw	SHA-256
 raw	SHA-256  {}
 raw	SHA-256 {}
 raw	Sample PCM unavailable. Check the bound WAV files.
-raw	Sample PCM · {:.2} / {} MiB
+raw	Sample PCM · {:.2} MiB
 raw	Sample is too short for range editing
 raw	Sample region
+raw	Sample slot {} is silent. Its WAV is missing or damaged.
 raw	Sample slots
 raw	Sample {} will be cleared.
 raw	Sample {}: {}
@@ -2039,24 +2018,20 @@ raw	Save to the project and keep editing. Subsequent graph edits save automatica
 raw	Saved target is read-only.
 raw	Saved waveforms unavailable
 raw	Saved {}
-raw	Saving the presets and loading the samples…
 raw	Scan Apple Lowpass
 raw	Scan required · {name}
 raw	Script completed without edits.
 raw	Section
 raw	Section {}
 raw	Sections
-raw	Segment BPM. Drag up or down to adjust, or click to enter BPM.
 raw	Segment shape toward the next point. Zero is linear.
 raw	Select
-raw	Select a device
 raw	Select a launch button in the Session grid.
 raw	Select a step. Drag vertically for velocity or drag the bottom bar for gate. Drag past the right edge to tie.
 raw	Select a track to edit its devices.
 raw	Select a zone and change its layer to add it here.
 raw	Select an ASIO driver
 raw	Select an active band and leave one band off to split
-raw	Select section
 raw	Select {}
 raw	Selected driver unavailable
 raw	Selected folder
@@ -2087,6 +2062,7 @@ raw	Share folder · {label}
 raw	Share the current desktop appearance
 raw	Share version IDs and dates with this local script
 raw	Shift + wheel
+raw	Shift {} (off)
 raw	Shift {} ({interval})
 raw	Short-term · 3 s
 raw	Show XL editor above
@@ -2100,7 +2076,6 @@ raw	Side panel
 raw	Side {label} · {} / {SLOTS} routes
 raw	Sidechain
 raw	Sidechain collision
-raw	Sidechain source
 raw	Signal
 raw	Signal history window
 raw	Skip
@@ -2123,7 +2098,6 @@ raw	Source BPM is unknown. Set a starting tempo to edit.
 raw	Source digest: {}
 raw	Source: {}
 raw	Speed
-raw	Split key
 raw	Spread by
 raw	Src → dst
 raw	Stage {}
@@ -2154,6 +2128,7 @@ raw	Strength %
 raw	Structure
 raw	Sub
 raw	Suggested file · {}.{}
+raw	Sum
 raw	Sum bus {label}
 raw	Sum {db:.1} dB
 raw	Sum −∞ dB
@@ -2171,7 +2146,6 @@ raw	Tap tempo
 raw	Target {target:.1} {unit}
 raw	Target {}
 raw	Targets: {count}
-raw	Tempo
 raw	Test controller · {name}
 raw	TextHeading
 raw	TextStrong
@@ -2179,12 +2153,13 @@ raw	The collection is unavailable.
 raw	The destination collides with an existing breakpoint or starts before zero.
 raw	The editor is open in its own window. Click to bring it forward; close the window to bring the editor back to the card.
 raw	The model asked for {waiting} more {calls} after this one. Declining ends the request.
-raw	The morph as it sounds now
+raw	The notes the balls play land here, one cell per sixteenth
+raw	The pattern is empty. Add a note to a step, or record one
 raw	The picture may show private names or paths. Applies to this editor session. Set the default in Plug-ins preferences.
 raw	The preset with this name would move to Preset Trash.
 raw	The primary input skipped {} armed audio tracks.
 raw	The project changed during editing. Copy the draft before reopening the source.
-raw	There are no audio files here. Use WAV, AIFF, FLAC or MP3 samples.
+raw	The shape of the roll: how often each step comes up
 raw	These samples could not be read, so their zones are silent.
 raw	This approval applies only to the open project.
 raw	This box is already on the board.
@@ -2199,6 +2174,8 @@ raw	To clip
 raw	To save a card picture on X11, close the editor and enable capture before reopening it.
 raw	Toggle 90° stereo phase · Right-click to advance 45°
 raw	Toggle repeat
+raw	Tool patch
+raw	Total of all slots. Each occupied slot counts, even if it uses the same sample.
 raw	Track {} · device {}. This replaces its saved settings. You can undo the change.
 raw	Transcribe to MIDI
 raw	Transfer curve
@@ -2246,6 +2223,7 @@ raw	User presets
 raw	User profiles folder: {}
 raw	Validate draft
 raw	Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved.
+raw	Validate the draft, then review its source before approving it for this project.
 raw	Validated {:?} DSP · {} parameters
 raw	Vector pad
 raw	Vel → Volume
@@ -2254,6 +2232,7 @@ raw	Verified. The update applies on clean exit. Restart now or continue working.
 raw	Verifying the script sandbox…
 raw	Verifying…
 raw	Version annotation applied.
+raw	Vibrato: LFO 1 × mod wheel
 raw	Vintage drift
 raw	Virtual test port · {}
 raw	Voice / Output
@@ -2263,6 +2242,7 @@ raw	Voice · {state}
 raw	Voices and output
 raw	Voices {active}/{limit}
 raw	Voices {active}/{}
+raw	Voices {voices}
 raw	Volume
 raw	WAV, FLAC or MP3, up to {MAX_SECONDS} seconds.
 raw	Waiting for Strata
@@ -2274,10 +2254,7 @@ raw	Waiting for the recorder…
 raw	Waiting for the selected binary…
 raw	Waiting for {} · {waited} s
 raw	Warp markers
-raw	Warp mode
-raw	Warp waveform
 raw	Waveform unavailable
-raw	Waveform unavailable · {error}
 raw	Wavetable
 raw	Wear {:.0}% · {loudest}
 raw	Wet only · Dry and Dry/wet bypassed
@@ -2305,6 +2282,7 @@ raw	Zone
 raw	Zones left out because their sample could not be read
 raw	aarch64
 raw	all matching Custom DSP in the open project.
+raw	attack · decay · sustain · release
 raw	bar
 raw	bars
 raw	bendrange
@@ -2316,6 +2294,7 @@ raw	custom-dsp-preview
 raw	dB
 raw	dBFS
 raw	dBTP
+raw	down
 raw	env → freq off
 raw	env → freq {octaves:+.1} oct
 raw	fx
@@ -2330,6 +2309,9 @@ raw	latching
 raw	length
 raw	line
 raw	linux
+raw	low to high is pitch · 1 note held
+raw	low to high is pitch · hold a chord
+raw	low to high is pitch · {held} notes held
 raw	macos
 raw	midi-input-{}
 raw	midi-output-{}
@@ -2338,6 +2320,8 @@ raw	modwheel
 raw	mono
 raw	ms
 raw	none
+raw	note
+raw	notes
 raw	of {bars} {}
 raw	open-recent-project
 raw	outpan
@@ -2353,8 +2337,11 @@ raw	title
 raw	tone
 raw	tune
 raw	type
+raw	type · cutoff · resonance · envelope
 raw	ui:mixer
 raw	unknown track
+raw	up
+raw	wave · pulse width · detune
 raw	{:+.1} dB
 raw	{:.0} openings/bar
 raw	{:.0} px/beat
@@ -2430,6 +2417,7 @@ raw	{pair} unavailable
 raw	{pitch:+.1} → {:+.1} st by repeat {later}
 raw	{rate} Hz
 raw	{rate} kbps
+raw	{rate} · ms
 raw	{reduction:.1} dB GR
 raw	{routes} active routes per voice
 raw	{routing} · {:.1} s IR
@@ -2482,7 +2470,6 @@ raw	{} is writing
 raw	{} kHz · {source}
 raw	{} kbps
 raw	{} key · detector {}
-raw	{} mono frames available. Each occupied slot counts, even if it uses the same sample. Replacing a slot frees its current frames.
 raw	{} notes · Pitch {low}–{high} · Velocity {quiet}–{loud}
 raw	{} of {count} · {}
 raw	{} of {} steps complete · expires in {}:{:02}

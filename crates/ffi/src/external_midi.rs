@@ -230,7 +230,9 @@ impl Producer {
 fn wire_word(channel: u8, kind: MidiEventKind) -> Option<u32> {
     let (status, first, second) = match kind {
         MidiEventKind::Controller { .. } => return wire_word(channel, kind.with_wire_controller()),
-        MidiEventKind::ArticulationAction(action) => return wire_word(channel, action.as_midi()),
+        MidiEventKind::ArticulationAction { action, .. } => {
+            return wire_word(channel, action.as_midi());
+        }
         MidiEventKind::NoteOn {
             pitch, velocity, ..
         } => (
@@ -962,6 +964,7 @@ mod tests {
     use super::*;
     use crate::{NotaEngine, access, nota_engine_create, nota_engine_destroy};
     use ndms_engine::LiveMidiEvent;
+    use ndms_midi::ArticulationAction;
     use serde_json::json;
 
     unsafe extern "C" {
@@ -1129,6 +1132,69 @@ mod tests {
                 0x20e2_0060,
                 0x20d2_5f00,
                 0x20b2_4a20,
+            ]
+        );
+    }
+
+    /// ExternalMidi.cpp:220-243: an action without a channel of its own follows the device,
+    /// in an MPE zone through a member like any note. A named channel bypasses both.
+    #[test]
+    fn articulation_actions_follow_the_device_unless_their_map_names_a_channel() {
+        let play = |channel| {
+            let mut wire = WireState::new(channel, false);
+            let mut sent = Vec::new();
+            let on = |pitch| ArticulationAction::KeyOn {
+                note_id: u64::from(pitch),
+                pitch,
+                velocity: 100,
+            };
+            let off = |pitch| ArticulationAction::KeyOff {
+                note_id: u64::from(pitch),
+                pitch,
+            };
+            for (channel, addressed, action) in [
+                (2, true, ArticulationAction::Program { program: 12 }),
+                (0, false, ArticulationAction::Program { program: 13 }),
+                (0, true, on(24)),
+                (0, false, on(25)),
+                (0, true, off(24)),
+                (0, false, off(25)),
+            ] {
+                let mut event = note(MidiEventKind::ArticulationAction { action, addressed });
+                event.channel = channel;
+                let routed = RoutedEvent {
+                    event,
+                    source: 1,
+                    replayed: false,
+                    addressed: false,
+                };
+                assert!(wire.event(routed, |word| {
+                    sent.push(word);
+                    true
+                }));
+            }
+            sent
+        };
+        assert_eq!(
+            play(5),
+            [
+                0x20c2_0c00,
+                0x20c4_0d00,
+                0x2090_1864,
+                0x2094_1964,
+                0x2080_1800,
+                0x2084_1900,
+            ]
+        );
+        assert_eq!(
+            play(0)[5..],
+            [
+                0x20c2_0c00,
+                0x20c0_0d00,
+                0x2090_1864,
+                0x2091_1964,
+                0x2080_1800,
+                0x2081_1900,
             ]
         );
     }

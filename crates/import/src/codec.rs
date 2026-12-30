@@ -455,14 +455,37 @@ impl AudioBlocks {
         mut emit: impl FnMut(&[f32]) -> Result<(), ImportError>,
     ) -> Result<u64, ImportError> {
         let channels = usize::from(self.metadata.channels);
-        let scale = 1.0 / channels as f32;
         let mut mono = Vec::new();
         self.read_interleaved_up_to(max_frames, |samples| {
             mono.clear();
-            // Scaling first keeps loud float samples from overflowing.
-            let mean = |frame: &[f32]| frame.iter().map(|sample| sample * scale).sum::<f32>();
             mono.extend(samples.chunks_exact(channels).map(mean));
             emit(&mono).map(ControlFlow::Continue)
+        })
+    }
+
+    /// Like `read`. The second block holds the mean of every channel for measurements
+    /// (SampleAnalysis.cpp:40), or the same frames when there are at most two.
+    pub(crate) fn read_measured(
+        mut self,
+        mut emit: impl FnMut(&Audio, &Audio) -> Result<(), ImportError>,
+    ) -> Result<u64, ImportError> {
+        let channels = self.metadata.source_channels;
+        if channels <= 2 {
+            return self.read(|block| emit(block, block));
+        }
+        self.metadata.channels = channels;
+        let empty = || Audio {
+            sample_rate: self.metadata.sample_rate,
+            frames: Vec::new(),
+        };
+        let (mut block, mut measured) = (empty(), empty());
+        self.read_interleaved(|samples| {
+            block.frames.clear();
+            append_frames(samples, channels, &mut block.frames)?;
+            measured.frames.clear();
+            let frames = samples.chunks_exact(channels.into());
+            measured.frames.extend(frames.map(|frame| [mean(frame); 2]));
+            emit(&block, &measured).map(ControlFlow::Continue)
         })
     }
 
@@ -512,6 +535,12 @@ impl AudioBlocks {
         }
         Ok(frames)
     }
+}
+
+/// Scaling first keeps loud float samples from overflowing.
+fn mean(frame: &[f32]) -> f32 {
+    let scale = 1.0 / frame.len() as f32;
+    frame.iter().map(|sample| sample * scale).sum()
 }
 
 fn read_pcm_blocks(

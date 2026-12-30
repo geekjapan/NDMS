@@ -5,6 +5,7 @@ use ndms_engine::{
     EffectId, EffectTarget, EffectTouch, NodeId, RackAddress, RackControl, Renderer,
 };
 use ndms_racks::{Chain, Child, EmbeddedSample, MacroMapping, Payload, RackKind, RackState};
+use ndms_session::RhythmEdit;
 use serde_json::{Value, json};
 
 use super::super::child::{ChildAddress, Context as PageContext, Editors, PageMode};
@@ -13,7 +14,8 @@ use super::{
     Action, Command, DesktopTest, DeviceKind, Duration, Event, Instant, Language, Modifiers,
     ProjectDocument, ProjectSession, RackEdit, egui,
 };
-use crate::devices_editor::{Card, rack_macros, take_effect_previews};
+use crate::control_automation::Request;
+use crate::devices_editor::{Card, DeviceEditor, rack_macros, take_effect_previews};
 
 const TRACK: NodeId = NodeId::Track(0);
 const EFFECT_RACK: &str = "Audio Effect Rack";
@@ -171,7 +173,7 @@ fn song(place: Place) -> ProjectDocument {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Place {
+pub(super) enum Place {
     Keys,
     Kit,
     Nested,
@@ -181,7 +183,7 @@ enum Place {
     Master,
 }
 
-fn open(place: Place, path: &[&str]) -> DesktopTest {
+pub(super) fn open(place: Place, path: &[&str]) -> DesktopTest {
     let mut test = DesktopTest::with_project(song(place));
     test.app.settings.current.language = Language::English;
     if place == Place::Rhythm {
@@ -190,7 +192,7 @@ fn open(place: Place, path: &[&str]) -> DesktopTest {
             test.session().stamp(),
             vec![Command::EditRhythm {
                 track,
-                edit: ndms_session::RhythmEdit::AddVoiceFx { voice: 0, kind: 4 },
+                edit: RhythmEdit::AddVoiceFx { voice: 0, kind: 4 },
             }],
         )]);
     }
@@ -212,7 +214,7 @@ fn open(place: Place, path: &[&str]) -> DesktopTest {
 }
 
 /// Scroll the numbered field or bar into the window and return its settled center.
-fn reveal(test: &mut DesktopTest, label: &str) -> egui::Pos2 {
+pub(super) fn reveal(test: &mut DesktopTest, label: &str) -> egui::Pos2 {
     let mut last = egui::Pos2::ZERO;
     let deadline = Instant::now() + Duration::from_secs(3);
     for _ in 0..1000 {
@@ -275,6 +277,8 @@ fn hold(test: &mut DesktopTest, from: egui::Pos2, to: egui::Pos2) -> Vec<EffectT
         match actions.first() {
             None => {}
             Some(Action::PanelCommands(_, commands)) => panic!("saved while held: {commands:?}"),
+            // The lane display follows the control that is touched. It changes no project data.
+            Some(Action::ControlAutomation(_, Request::Follow(_))) if actions.len() == 1 => {}
             Some(_) => panic!("another action while held"),
         }
         touches = values;
@@ -282,7 +286,7 @@ fn hold(test: &mut DesktopTest, from: egui::Pos2, to: egui::Pos2) -> Vec<EffectT
     touches
 }
 
-fn play(document: &ProjectDocument, touches: &[EffectTouch]) -> Vec<[f32; 2]> {
+pub(super) fn play(document: &ProjectDocument, touches: &[EffectTouch]) -> Vec<[f32; 2]> {
     let mut renderer = Renderer::prepare(document, 48_000).unwrap();
     for &(target, parameter, value) in touches {
         let index = renderer
@@ -350,7 +354,7 @@ fn check(place: Place, path: &[&str], label: &str, target: EffectTarget, paramet
     assert_eq!(test.session().document().manifest(), &edited, "{name}");
 }
 
-fn at(rack: RackAddress, control: RackControl) -> EffectTarget {
+pub(super) fn at(rack: RackAddress, control: RackControl) -> EffectTarget {
     EffectTarget::RackControl {
         node: TRACK,
         rack,
@@ -488,7 +492,8 @@ fn rack_instruments_and_midi_devices_are_heard_while_held() {
     let window = [&lead[..], &["Synth: Device parameters"]].concat();
     let gui = [&lead[..], &["Synth: Dedicated device editor"]].concat();
     for path in [&inline, &window] {
-        check(Place::Keys, path, "cutoff", rack(Instrument(0)), 5);
+        // The name in Synth.cpp:66 at ea4778c2.
+        check(Place::Keys, path, "Cutoff", rack(Instrument(0)), 5);
     }
     check(Place::Keys, &gui, "Cutoff", rack(Instrument(0)), 5);
     let inline = [&lead[..], &["Velocity"]].concat();
@@ -553,6 +558,16 @@ fn a_held_rack_control_drops_out_when_the_project_changes() {
 
 /// Every number and graph on the panel of a chain's instrument or MIDI device.
 fn panels_send_the_values_they_save(stage: DeviceKind, kinds: &[i32]) {
+    sweep_panels(stage, kinds, false, None);
+}
+
+/// The same panels on a device of its own on a track, where Nota writes the engine as they move.
+fn track_panels_send_the_values_they_save(stage: DeviceKind, kinds: &[i32]) {
+    sweep_panels(stage, kinds, true, None);
+}
+
+/// With `pages`, only what these buttons add to the panel.
+fn sweep_panels(stage: DeviceKind, kinds: &[i32], track: bool, pages: Option<&[&str]>) {
     let mut missing = Vec::new();
     for &kind in kinds {
         let mut state = keys();
@@ -574,17 +589,36 @@ fn panels_send_the_values_they_save(stage: DeviceKind, kinds: &[i32]) {
             DeviceKind::Midi => RackControl::Midi { chain: 0, slot: 0 },
             _ => RackControl::Instrument(0),
         };
-        let target = at(RackAddress::Instrument, target);
+        let target = match stage {
+            _ if !track => at(RackAddress::Instrument, target),
+            DeviceKind::Midi => EffectTarget::Midi { track: 0, slot: 0 },
+            _ => EffectTarget::Instrument { track: 0 },
+        };
+        let new = || {
+            if track {
+                Panel::on_track(stage, kind)
+            } else {
+                Panel::new(stage, &state)
+            }
+        };
         let name = format!("{stage:?} {kind}");
         let (mut seen, mut known) = (0, Vec::new());
         // Every button may be a tab. Its own command, if any, never reaches this session.
-        let mut panel = Panel::new(stage, &state);
+        let mut panel = new();
         assert!(panel.draw(vec![]).2, "{name} has a panel");
-        let tabs = panel.tabs();
-        for tab in std::iter::once(None).chain(tabs.into_iter().map(Some)) {
-            let mut panel = Panel::new(stage, &state);
+        let mut tabs = panel.tabs();
+        if let Some(pages) = pages {
+            tabs.retain(|(label, _)| pages.contains(&label.as_str()));
+            assert_eq!(tabs.len(), pages.len(), "{name}: {tabs:?}");
+            if !pages.is_empty() {
+                known = panel.handles();
+            }
+        }
+        let first = pages.is_none_or(<[_]>::is_empty).then_some(None);
+        for tab in first.into_iter().chain(tabs.into_iter().map(Some)) {
+            let mut panel = new();
             panel.settle();
-            if let Some(at) = tab {
+            if let Some((_, at)) = tab {
                 panel.commands(vec![Event::PointerMoved(at), button(at, true)]);
                 panel.commands(vec![button(at, false)]);
             }
@@ -601,7 +635,12 @@ fn panels_send_the_values_they_save(stage: DeviceKind, kinds: &[i32]) {
                 for from in handle.points {
                     for by in [egui::vec2(18., -14.), egui::vec2(-18., 14.)] {
                         let label = &handle.label;
-                        let (early, held, saved) = panel.drag(from, from + by);
+                        let (early, held, mut saved) = panel.drag(from, from + by);
+                        // Let go, the Twin's pad drops Z for a quarter of a second and then
+                        // saves (TwinViews.cs:28,91-103 at ea4778c2).
+                        if label.starts_with("Expression pad") {
+                            saved.extend((0..3).flat_map(|_| panel.commands(vec![])));
+                        }
                         if !saved_values(&early).is_empty() {
                             missing.push(format!("{name} {label:?} saved while held"));
                         }
@@ -670,6 +709,65 @@ fn midi_panels_in_a_rack_send_the_values_they_save() {
     panels_send_the_values_they_save(DeviceKind::Midi, &[0, 1, 2, 3, 4, 5]);
 }
 
+#[test]
+fn synth_and_wavetable_panels_on_a_track_send_the_values_they_save() {
+    track_panels_send_the_values_they_save(DeviceKind::Instrument, &[0, 5, 13]);
+}
+
+#[test]
+fn sample_panels_on_a_track_send_the_values_they_save() {
+    track_panels_send_the_values_they_save(DeviceKind::Instrument, &[1, 10, 17]);
+}
+
+#[test]
+fn modeled_and_vector_panels_on_a_track_send_the_values_they_save() {
+    track_panels_send_the_values_they_save(DeviceKind::Instrument, &[2, 11]);
+}
+
+/// Twin's pages one by one: its panel is too large to sweep again behind each of its buttons.
+#[test]
+fn twin_panel_on_a_track_sends_the_values_it_saves() {
+    sweep_panels(DeviceKind::Instrument, &[18], true, Some(&[]));
+}
+
+#[test]
+fn twin_sound_pages_on_a_track_send_the_values_they_save() {
+    let pages = ["Osc", "Filter"];
+    sweep_panels(DeviceKind::Instrument, &[18], true, Some(&pages));
+}
+
+#[test]
+fn twin_envelope_and_lfo_pages_on_a_track_send_the_values_they_save() {
+    let pages = ["Env", "LFO"];
+    sweep_panels(DeviceKind::Instrument, &[18], true, Some(&pages));
+}
+
+#[test]
+fn twin_effect_and_voice_pages_on_a_track_send_the_values_they_save() {
+    let pages = ["FX", "Seq", "Voice", "Matrix"];
+    sweep_panels(DeviceKind::Instrument, &[18], true, Some(&pages));
+}
+
+#[test]
+fn analog_panels_on_a_track_send_the_values_they_save() {
+    track_panels_send_the_values_they_save(DeviceKind::Instrument, &[6, 7, 8, 14]);
+}
+
+#[test]
+fn operator_and_consort_panels_on_a_track_send_the_values_they_save() {
+    track_panels_send_the_values_they_save(DeviceKind::Instrument, &[9, 15]);
+}
+
+#[test]
+fn keys_and_rhythm_panels_on_a_track_send_the_values_they_save() {
+    track_panels_send_the_values_they_save(DeviceKind::Instrument, &[12, 16]);
+}
+
+#[test]
+fn midi_panels_on_a_track_send_the_values_they_save() {
+    track_panels_send_the_values_they_save(DeviceKind::Midi, &[0, 1, 2, 3, 4, 5]);
+}
+
 fn saved_values(commands: &[Command]) -> Vec<(usize, f32)> {
     let mut values = Vec::new();
     for command in commands {
@@ -682,15 +780,27 @@ fn saved_values(commands: &[Command]) -> Vec<(usize, f32)> {
         {
             values.extend(list);
         }
+        match command {
+            &Command::SetDeviceParameter { index, value, .. } => {
+                values.push((index, value as f32));
+            }
+            Command::EditRhythm {
+                edit: RhythmEdit::SetParameters { values: list },
+                ..
+            } => values.extend(list),
+            _ => {}
+        }
     }
     values
 }
 
-/// One child page without the surrounding window, so that nothing is scrolled out of reach.
+/// One device page without the surrounding window, so that nothing is scrolled out of reach.
 struct Panel {
     ctx: egui::Context,
     session: ProjectSession,
     address: ChildAddress,
+    track: Option<Box<DeviceEditor>>,
+    _samples: Option<tempfile::TempDir>,
     aurora: crate::devices_editor::aurora::Editor,
     grain: crate::devices_editor::grain::Editor,
     sampler: crate::devices_editor::sampler::Editor,
@@ -715,6 +825,8 @@ impl Panel {
                 stage,
                 slot: 0,
             },
+            track: None,
+            _samples: None,
             aurora: Default::default(),
             grain: Default::default(),
             sampler: Default::default(),
@@ -722,7 +834,77 @@ impl Panel {
         }
     }
 
+    fn on_track(stage: DeviceKind, kind: i32) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("held.nota");
+        std::fs::create_dir_all(root.join("samples")).unwrap();
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: (0..9_600)
+                .map(|i| [(i as f32 * 0.05).sin() * 0.5; 2])
+                .collect(),
+        }
+        .write_wav(&root.join("samples/tone.wav"))
+        .unwrap();
+        let track = match stage {
+            DeviceKind::Midi => {
+                json!({"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":kind}]})
+            }
+            _ if kind == 1 => json!({"type":1,"instrument":{"kind":1,
+                "sampler":{"sample":"samples/tone.wav","loop":true}}}),
+            _ => json!({"type":1,"instrument":{"kind":kind}}),
+        };
+        let manifest = json!({"formatVersion":39,"tracks":[track]});
+        std::fs::write(root.join("project.json"), manifest.to_string()).unwrap();
+        Self {
+            session: ProjectSession::new(ProjectDocument::open(&root).unwrap()),
+            track: Some(Box::default()),
+            _samples: Some(temp),
+            ..Self::new(stage, &keys())
+        }
+    }
+
+    fn draw_track(&mut self, events: Vec<Event>) -> (egui::FullOutput, Vec<Command>, bool) {
+        let ChildAddress::Rack { stage, .. } = self.address else {
+            unreachable!()
+        };
+        let editor = self.track.as_mut().unwrap();
+        let session = &self.session;
+        let tracks = session.document().manifest()["tracks"].as_array().unwrap();
+        let track = session.track_id(0).unwrap();
+        let chain = crate::devices_editor::Chain {
+            session,
+            track,
+            tracks,
+            node: &tracks[0],
+            len: 1,
+            language: Language::English,
+        };
+        let card = Card {
+            id: session.device_id(track, stage, 0).unwrap(),
+            stage,
+            slot: 0,
+            value: match stage {
+                DeviceKind::Midi => &tracks[0]["midiEffects"][0],
+                _ => &tracks[0]["instrument"],
+            },
+        };
+        editor.refresh_device(session, Some(track), Some(card.id));
+        let mut commands = Vec::new();
+        let input = page_input(&self.ctx, events);
+        let output = self.ctx.run(input, |ctx| {
+            commands.clear();
+            egui::CentralPanel::default().show(ctx, |ui| {
+                editor.card_body(ui, card, chain, &mut commands, Default::default());
+            });
+        });
+        (output, commands, true)
+    }
+
     fn draw(&mut self, events: Vec<Event>) -> (egui::FullOutput, Vec<Command>, bool) {
+        if self.track.is_some() {
+            return self.draw_track(events);
+        }
         let tracks = self.session.document().manifest()["tracks"]
             .as_array()
             .unwrap();
@@ -745,40 +927,30 @@ impl Panel {
         };
         let page = self.address.resolve(parent, chain).expect("rack child");
         let mut commands = Vec::new();
-        let output = self.ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(520., 3000.),
-                )),
-                time: Some(self.ctx.input(|input| input.time) + 0.1),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                commands.clear();
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    page.show(
-                        ui,
-                        PageMode::Gui,
-                        PageContext {
-                            address: self.address,
-                            chain,
-                            parent,
-                            effect_request: &mut None,
-                            meters: None,
-                        },
-                        &mut commands,
-                        Editors {
-                            aurora: &mut self.aurora,
-                            grain: &mut self.grain,
-                            sampler: &mut self.sampler,
-                            mosaic: &mut self.mosaic,
-                        },
-                    );
-                });
-            },
-        );
+        let input = page_input(&self.ctx, events);
+        let output = self.ctx.run(input, |ctx| {
+            commands.clear();
+            egui::CentralPanel::default().show(ctx, |ui| {
+                page.show(
+                    ui,
+                    PageMode::Gui,
+                    PageContext {
+                        address: self.address,
+                        chain,
+                        parent,
+                        effect_request: &mut None,
+                        meters: None,
+                    },
+                    &mut commands,
+                    Editors {
+                        aurora: &mut self.aurora,
+                        grain: &mut self.grain,
+                        sampler: &mut self.sampler,
+                        mosaic: &mut self.mosaic,
+                    },
+                );
+            });
+        });
         (output, commands, page.has_gui())
     }
 
@@ -792,11 +964,14 @@ impl Panel {
         output.platform_output.accesskit_update.unwrap().nodes
     }
 
-    fn tabs(&mut self) -> Vec<egui::Pos2> {
+    fn tabs(&mut self) -> Vec<(String, egui::Pos2)> {
         self.settle()
             .iter()
             .filter(|(_, node)| node.role() == egui::accesskit::Role::Button && !node.is_disabled())
-            .filter_map(|(_, node)| Some(rect(node)?.center()))
+            .filter_map(|(_, node)| {
+                let label = node.label().unwrap_or_default().to_owned();
+                Some((label, rect(node)?.center()))
+            })
             .collect()
     }
 
@@ -840,6 +1015,16 @@ impl Panel {
                 })
             })
             .collect()
+    }
+}
+
+fn page_input(ctx: &egui::Context, events: Vec<Event>) -> egui::RawInput {
+    let size = egui::vec2(520., 3000.);
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        time: Some(ctx.input(|input| input.time) + 0.1),
+        events,
+        ..Default::default()
     }
 }
 

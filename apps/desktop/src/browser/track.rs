@@ -7,12 +7,12 @@ use ndms_session::{Command, MidiInputRouting, RecordInput, Stamp, TrackId};
 use serde_json::Value;
 
 use super::BrowserTarget;
-use crate::record::input_setup::SharedInputs;
 use crate::{
     Action,
     arrangement::Arrangement,
     editor::articulation,
     freeze,
+    record::input_setup::{InputLayout, SharedInputs},
     settings::{Language, Translation},
     song::track_title,
     theme,
@@ -26,7 +26,7 @@ pub(crate) struct Controls<'a> {
     pub(crate) language: Language,
     pub(crate) can_edit: bool,
     pub(crate) cue_output: crate::mixer::CueOutput,
-    pub(crate) input_layout: Option<crate::record::input_setup::InputLayout<'a>>,
+    pub(crate) input_layout: Option<InputLayout<'a>>,
 }
 
 #[derive(Default)]
@@ -274,7 +274,7 @@ fn audio_input(
     target: &BrowserTarget<'_>,
     (track, index): (TrackId, usize),
     tracks: &[Value],
-    layout: Option<crate::record::input_setup::InputLayout<'_>>,
+    layout: Option<InputLayout<'_>>,
     language: Language,
     commands: &mut Vec<Command>,
 ) {
@@ -283,7 +283,7 @@ fn audio_input(
         target.session,
         (track, index),
         tracks,
-        (layout, None),
+        InputList::Inspector(layout),
         language,
         commands,
     ) {
@@ -313,7 +313,7 @@ pub(crate) fn record_input_menu(
         session,
         target,
         tracks,
-        (None, None),
+        InputList::Menu,
         language,
         commands,
     );
@@ -335,10 +335,19 @@ pub(crate) fn record_input_picker(
         session,
         target,
         tracks,
-        (None, Some(name)),
+        InputList::Header(name),
         language,
         commands,
     );
+}
+
+/// Where a track's inputs are listed.
+#[derive(Clone, Copy)]
+enum InputList<'a> {
+    Inspector(Option<InputLayout<'a>>),
+    Menu,
+    /// In a header, under this name.
+    Header(&'a str),
 }
 
 fn record_input_choices(
@@ -346,10 +355,7 @@ fn record_input_choices(
     session: &ndms_session::ProjectSession,
     (track, index): (TrackId, usize),
     tracks: &[Value],
-    (layout, header): (
-        Option<crate::record::input_setup::InputLayout<'_>>,
-        Option<&str>,
-    ),
+    list: InputList<'_>,
     language: Language,
     commands: &mut Vec<Command>,
 ) -> bool {
@@ -365,7 +371,11 @@ fn record_input_choices(
         .filter(|&source| source != index)
         .filter(|&source| source < tracks.len());
     let hardware = crate::record::hardware_channels(node).ok();
-    // The menus have no layout of their own. They share the chosen device's.
+    let layout = match list {
+        InputList::Inspector(layout) => layout,
+        InputList::Menu | InputList::Header(_) => None,
+    };
+    // Menus and headers have no layout of their own. They share the chosen device's.
     let shared = SharedInputs::get(ui.ctx()).filter(|_| layout.is_none());
     let caption = match source {
         Some(0) => layout
@@ -373,7 +383,12 @@ fn record_input_choices(
             .map(|(layout, (first, width))| layout.track_caption(first, width, language))
             .or_else(|| {
                 let (first, width) = hardware?;
-                Some(shared.as_ref()?.caption(first, width, language))
+                let shared = shared.as_ref()?;
+                if matches!(list, InputList::Header(_)) {
+                    Some(shared.layout().short_label(first, width, tr))
+                } else {
+                    Some(shared.caption(first, width, language))
+                }
             })
             .unwrap_or_else(|| tr.text("Hardware channels").into()),
         Some(-1) => tr.text("Master output").into(),
@@ -386,7 +401,25 @@ fn record_input_choices(
 
     let choices = |ui: &mut Ui| {
         let mut pick = None;
-        if let Some(layout) = layout {
+        if let (InputList::Header(_), Some(shared)) = (list, &shared) {
+            // Every input alone, then the pairs (ArrangementView.cs:3038-3060, 2934-2949).
+            let layout = shared.layout();
+            let own = hardware.filter(|_| source == Some(0));
+            for (first, width) in layout.choices_with(own) {
+                if ui
+                    .selectable_label(
+                        own == Some((first, width)),
+                        layout.short_label(first, width, tr),
+                    )
+                    .clicked()
+                {
+                    pick = Some(RecordInput::Hardware {
+                        first: first + 1,
+                        width,
+                    });
+                }
+            }
+        } else if let Some(layout) = layout {
             egui::ScrollArea::vertical()
                 .max_height(200.0)
                 .show(ui, |ui| {
@@ -459,7 +492,7 @@ fn record_input_choices(
     if menu {
         let short = shared.as_ref().zip(hardware.filter(|_| source == Some(0)));
         let caption = match short {
-            Some((shared, (first, width))) => shared.layout().short_label(first, width),
+            Some((shared, (first, width))) => shared.layout().short_label(first, width, tr),
             None if source == Some(0) => language.text("Ext").into(),
             None => caption,
         };
@@ -474,12 +507,7 @@ fn record_input_choices(
                 ui.close();
             }
         });
-    } else if let Some(name) = header {
-        let short = match hardware.filter(|_| source == Some(0)) {
-            Some((first, 2)) => format!("In {}/{}", first + 1, first + 2),
-            Some((first, _)) => format!("In {}", first + 1),
-            None => caption,
-        };
+    } else if let InputList::Header(name) = list {
         ui.scope(|ui| {
             let spacing = ui.spacing_mut();
             spacing.interact_size.y = 14.0;
@@ -488,7 +516,7 @@ fn record_input_choices(
             let response = ComboBox::from_id_salt("header-record-input")
                 .width(ui.available_width())
                 .truncate()
-                .selected_text(egui::RichText::new(&short).size(10.0))
+                .selected_text(egui::RichText::new(&caption).size(10.0))
                 .show_ui(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(200.0)

@@ -329,19 +329,14 @@ impl Panel<'_> {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(50.);
-                let response = wheel::show(
+                let bend = self.value("bend");
+                wheel::bend(
                     ui,
-                    self.chain.session,
+                    (self.card, self.chain),
                     route,
                     range,
-                    wheel::Pitch::Stored(self.value("bend")),
-                );
-                parameters::instrument_control(
-                    ui,
-                    &response,
-                    self.card,
-                    self.chain,
-                    self.index("bend"),
+                    (self.index("bend"), bend, bend),
+                    self.commands,
                 );
             });
             ui.vertical(|ui| {

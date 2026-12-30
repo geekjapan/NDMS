@@ -22,6 +22,7 @@ use crate::{
     files,
 };
 
+mod auto_shift;
 pub(crate) mod rack_sample;
 pub(crate) mod rhythm;
 mod strata;
@@ -30,6 +31,7 @@ pub(super) use strata::{Capture, Take as StrataTake};
 pub(super) struct Job {
     storing_loop: bool,
     rack_sample: Option<PreparedSampleTarget>,
+    custom_sample: Option<ndms_session::DeviceId>,
     result: Receiver<Result<Completed, String>>,
 }
 
@@ -182,6 +184,7 @@ impl Desktop {
             result,
             storing_loop,
             rack_sample: None,
+            custom_sample: None,
         });
         Ok(())
     }
@@ -295,6 +298,9 @@ impl Desktop {
                 edit: Box::new(edit),
             })
         })?;
+        if let Some(job) = &mut self.card_job {
+            job.custom_sample = Some(device);
+        }
         self.status("Preparing the instrument sample…");
         Ok(())
     }
@@ -434,7 +440,7 @@ impl Desktop {
         let Some(path) = path.or_else(|| {
             crate::chooser::FileDialog::new()
                 .set_title("Load a Chamber impulse response")
-                .add_filter("Audio", &["wav", "aif", "aiff", "flac", "mp3"])
+                .add_filter("Audio", crate::browser::AUDIO_EXTENSIONS)
                 .pick_file()
         }) else {
             return Ok(());
@@ -566,7 +572,7 @@ impl Desktop {
                 let root = path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .and_then(crate::analysis::detect_root)
+                    .and_then(ndms_instruments::detect_root)
                     .unwrap_or(60);
                 // The approved display label keeps local filenames out of shareable projects.
                 let assignment = session
@@ -670,10 +676,10 @@ impl Desktop {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Device file processing stopped.".into()),
         };
-        let (storing_loop, rack_sample) = self
-            .card_job
-            .take()
-            .map_or((false, None), |job| (job.storing_loop, job.rack_sample));
+        let (storing_loop, rack_sample, custom_sample) =
+            self.card_job.take().map_or((false, None, None), |job| {
+                (job.storing_loop, job.rack_sample, job.custom_sample)
+            });
         match result {
             Ok(Completed::Wave(path)) => self.status(format!("Exported {}", path.display())),
             Ok(Completed::Edit {
@@ -722,6 +728,14 @@ impl Desktop {
                 };
                 let routing = (change == crate::GraphChange::Replace && self.playback.has_graph())
                     .then(|| crate::RoutingEdit::before(&workspace.session));
+                if let Some(device) = custom_sample {
+                    self.playback.custom_approvals().cover_own_edit(
+                        &workspace.session,
+                        device,
+                        edit.document(),
+                        crate::custom_devices::OwnEdit::Samples,
+                    );
+                }
                 match workspace.session.commit_preview(*edit) {
                     Ok(after) => {
                         if after != expected {

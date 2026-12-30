@@ -156,6 +156,8 @@ pub struct Vst3Unit {
     sleep_status: ProcessingStatus,
     quiet_frames: u64,
     sleep_after: Option<u64>,
+    touched: Option<u32>,
+    signals: EditorMoves,
 }
 
 fn required_quiet_frames(sample_rate: f64, timing: PluginTiming) -> Option<u64> {
@@ -169,6 +171,42 @@ fn required_quiet_frames(sample_rate: f64, timing: PluginTiming) -> Option<u64> 
 }
 
 impl Vst3Unit {
+    /// Drains plug-in parameter notices into both the last-touched record and the editor signals.
+    fn note_touch(&mut self) {
+        let batch = HostedPlugin::take_parameter_events(&mut self.plugin);
+        self.signals.state_changed |= batch.resync_required;
+        for notice in batch.events {
+            match notice {
+                NativeParameterEvent::BeginEdit { id } => {
+                    if let Ok(id) = u32::try_from(id) {
+                        self.touched = Some(id);
+                        if self.info.parameters.iter().any(|info| info.id == id)
+                            && self.signals.gestures.len() < MAX_EDITOR_MOVES
+                        {
+                            self.signals.gestures.push((id, true));
+                        }
+                    }
+                }
+                NativeParameterEvent::EndEdit { id } => {
+                    if let Ok(id) = u32::try_from(id)
+                        && self.info.parameters.iter().any(|info| info.id == id)
+                        && self.signals.gestures.len() < MAX_EDITOR_MOVES
+                    {
+                        self.signals.gestures.push((id, false));
+                    }
+                }
+                NativeParameterEvent::Value { id, .. } => {
+                    self.touched = u32::try_from(id).ok();
+                }
+                NativeParameterEvent::ValuesChanged
+                | NativeParameterEvent::Dirty { dirty: true } => {
+                    self.signals.state_changed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn open(path: &Path, id: PluginId, sample_rate: f64) -> Result<Self, PluginError> {
         if !(8_000.0..=192_000.0).contains(&sample_rate) {
             return Err(PluginError::InvalidRequest("sample rate outside 8–192 kHz"));
@@ -261,6 +299,8 @@ impl Vst3Unit {
             },
             quiet_frames: 0,
             sleep_after: None,
+            touched: None,
+            signals: EditorMoves::default(),
         })
     }
 
@@ -478,9 +518,11 @@ impl PluginBackend for Vst3Unit {
 
     fn set_parameter(&mut self, id: u32, value: f32) -> Result<(), PluginError> {
         self.validate_value(id, value)?;
-        self.plugin
-            .set_parameter(u64::from(id), f64::from(value))
-            .map_err(native_error)?;
+        self.note_touch();
+        let result = self.plugin.set_parameter(u64::from(id), f64::from(value));
+        // The library reports the host's own change like an edit in the plug-in's editor.
+        let _ = self.plugin.take_parameter_events();
+        result.map_err(native_error)?;
         self.wake_processing();
         Ok(())
     }
@@ -499,30 +541,13 @@ impl PluginBackend for Vst3Unit {
     }
 
     fn take_editor_signals(&mut self) -> EditorMoves {
-        let batch = HostedPlugin::take_parameter_events(&mut self.plugin);
-        let mut signals = EditorMoves {
-            state_changed: batch.resync_required,
-            ..Default::default()
-        };
-        for event in batch.events {
-            let (id, held) = match event {
-                NativeParameterEvent::BeginEdit { id } => (id, true),
-                NativeParameterEvent::EndEdit { id } => (id, false),
-                NativeParameterEvent::ValuesChanged
-                | NativeParameterEvent::Dirty { dirty: true } => {
-                    signals.state_changed = true;
-                    continue;
-                }
-                _ => continue,
-            };
-            if let Ok(id) = u32::try_from(id)
-                && self.info.parameters.iter().any(|info| info.id == id)
-                && signals.gestures.len() < MAX_EDITOR_MOVES
-            {
-                signals.gestures.push((id, held));
-            }
-        }
-        signals
+        self.note_touch();
+        std::mem::take(&mut self.signals)
+    }
+
+    fn take_last_touched(&mut self) -> Option<u32> {
+        self.note_touch();
+        self.touched.take()
     }
 
     fn set_automatic_sleep(&mut self, automatic: bool) -> Result<(), PluginError> {

@@ -155,6 +155,24 @@ pub enum PreparedSampleTarget {
     },
 }
 
+impl PreparedSampleTarget {
+    pub(crate) fn pad_above(&self, notes: u8) -> Result<Self, SessionError> {
+        let mut target = self.clone();
+        let (Self::RackInsert {
+            drum_pad: Some(note),
+            ..
+        }
+        | Self::NestedDrumPad { note, .. }) = &mut target
+        else {
+            return Err(SessionError::InvalidEdit("expected a drum pad"));
+        };
+        *note = note
+            .checked_add(notes)
+            .ok_or(SessionError::InvalidEdit("no drum pad that high"))?;
+        Ok(target)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedSampleInfo {
@@ -255,6 +273,7 @@ pub(crate) fn info(
     document: &ProjectDocument,
     track: usize,
     kind: SampleInstrumentKind,
+    read: Option<&PreparedAudio>,
 ) -> Result<Option<PreparedSampleInfo>, SessionError> {
     let track = &document.manifest()["tracks"][track];
     if track["type"].as_u64() != Some(1) {
@@ -274,15 +293,20 @@ pub(crate) fn info(
         Value::String(reference) => reference,
         _ => return Err(SessionError::MalformedField("sampler.sample")),
     };
-    if sampler[SAMPLE_METADATA].is_null() {
-        return Err(SessionError::InvalidEdit(
-            "existing sample has no prepared asset receipt",
-        ));
-    }
-    let receipt: Receipt = serde_json::from_value(sampler[SAMPLE_METADATA].clone())
-        .map_err(|_| SessionError::MalformedField("sampler.ndmsPreparedSample"))?;
+    let receipt = match (&sampler[SAMPLE_METADATA], read) {
+        (Value::Null, Some(audio)) => Receipt::new("Sample 1", audio.info(), None),
+        (Value::Null, None) => {
+            return Err(SessionError::InvalidEdit(
+                "existing sample has no prepared asset receipt",
+            ));
+        }
+        (receipt, _) => Receipt::deserialize(receipt)
+            .map_err(|_| SessionError::MalformedField("sampler.ndmsPreparedSample"))?,
+    };
     let actual = if let Some(asset) = document.prepared_audio(Path::new(reference)) {
         asset.info()
+    } else if let Some(audio) = read {
+        audio.info()
     } else {
         if reference.as_str() != ndms_project::sample_reference(&receipt.digest)
             || !(1..=2).contains(&receipt.channels)
@@ -359,30 +383,18 @@ pub(crate) fn assign(
             slot,
         } => {
             let pos = device::position(candidate, rack)?;
-            let row = device::get(candidate, pos);
-            let mut state = rack_edit::read_at(&candidate.document, row, pos)?;
-            if state.kind == RackKind::Midi
-                || row["pluginId"].as_str().is_some_and(|id| !id.is_empty())
-                || device::read_native_state_from(&candidate.document, row)?
-                    .is_some_and(|bytes| state.encode().ok().as_ref() != Some(&bytes))
-            {
-                return Err(SessionError::InvalidEdit(
-                    "existing rack state cannot be safely rewritten",
-                ));
-            }
-            let child =
-                crate::rack_transactions::builtin_effect(&mut state, outer_chain, chain, slot, 20)?;
-            let defaults = ndms_effects::builtin_parameters(20).expect("Chamber parameters");
-            child
-                .params
-                .extend(defaults.iter().skip(child.params.len()).map(|p| p.default));
-            child.params[USER_IR_MODE] = 1.0;
-            let effect = json!({"builtinKind": child.kind, "params": child.params});
-            child.payload = Payload::Bytes(chamber_state(&asset, name, &effect)?);
-            if let Some(previous) = row["state"].as_str() {
-                candidate.state_prune_candidates.insert(previous.to_owned());
-            }
-            rack_edit::stage_with_hosted(candidate, pos, rack, &state, None)?;
+            rack_edit::edit_effect(candidate, rack, |state| {
+                let child =
+                    crate::rack_transactions::builtin_effect(state, outer_chain, chain, slot, 20)?;
+                let defaults = ndms_effects::builtin_parameters(20).expect("Chamber parameters");
+                child
+                    .params
+                    .extend(defaults.iter().skip(child.params.len()).map(|p| p.default));
+                child.params[USER_IR_MODE] = 1.0;
+                let effect = json!({"builtinKind": child.kind, "params": child.params});
+                child.payload = Payload::Bytes(chamber_state(&asset, name, &effect)?);
+                Ok(())
+            })?;
             Ok(candidate.ids.0[pos.track].id)
         }
         PreparedSampleTarget::SessionAudioSlot { track, scene, beat } => {
@@ -419,7 +431,7 @@ pub(crate) fn assign(
             Ok(track)
         }
         PreparedSampleTarget::MosaicZone { track, changes } => {
-            crate::mosaic_authoring::assign_zone(candidate, track, &changes, asset, root)?;
+            crate::mosaic_authoring::assign_zone(candidate, track, &changes, asset, root, name)?;
             Ok(track)
         }
         PreparedSampleTarget::RhythmVoice { track, voice } => {
@@ -950,7 +962,7 @@ pub(crate) fn slice_to_drum_rack(
     let length = offset(end).max(0.25);
     crate::edit::validate_span(start_beat, length)?;
     let name = name.to_owned();
-    let rack_state = edit.stage_tracked_state(&rack.encode()?)?;
+    let rack_state = edit.stage_rack_state(&rack)?;
     crate::track_authoring::instrument(edit, 4, None)?;
     let index = edit.ids.0.len() - 1;
     let track = edit.track_mut(edit.ids.0[index].id)?;

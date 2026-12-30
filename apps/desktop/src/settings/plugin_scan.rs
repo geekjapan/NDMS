@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::Language;
 
 mod catalog;
+pub(crate) mod registered;
 pub(crate) use catalog::Store;
 
 const FORMAT_COUNT: usize = if cfg!(target_os = "macos") { 3 } else { 2 };
@@ -348,9 +349,17 @@ impl Drop for Discovery {
     }
 }
 
+/// What the user picked for a review.
+pub(crate) enum Candidate {
+    File(BinaryFormat, PathBuf),
+    /// An Audio Unit that macOS supplies or checks, so no file needs a review.
+    Unit(ndms_plugins::RegisteredUnit),
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     selected: usize,
+    units: registered::List,
     catalog: catalog::View,
     rescan: bool,
     all_formats: bool,
@@ -405,6 +414,9 @@ impl Editor {
         let cancellation = Arc::clone(&cancelled);
         self.error = None;
         self.results = None;
+        if cfg!(target_os = "macos") {
+            self.units.search(registered::installed);
+        }
         match std::thread::Builder::new()
             .name("ndms-plugin-discovery".into())
             .spawn(move || {
@@ -421,6 +433,23 @@ impl Editor {
     }
 
     pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: Language,
+        paths: &mut Paths,
+        can_review: bool,
+        state_root: Option<&Path>,
+    ) -> Option<Candidate> {
+        let file = self.show_files(ui, lang, paths, can_review, state_root);
+        let unit = self.units.show(ui, lang, can_review);
+        unit.map(|unit| match unit.source {
+            ndms_plugins::UnitSource::Bundle(path) => Candidate::File(BinaryFormat::Au, path),
+            _ => Candidate::Unit(unit),
+        })
+        .or(file.map(|(format, path)| Candidate::File(format, path)))
+    }
+
+    fn show_files(
         &mut self,
         ui: &mut egui::Ui,
         lang: Language,

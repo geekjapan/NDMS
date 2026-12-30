@@ -1300,6 +1300,93 @@ fn f0463_master_headers_move_copy_reorder_and_restore_master_in_the_dock() {
 }
 
 #[test]
+fn f0317_modular_headers_take_browser_effects_on_tracks_returns_and_master() {
+    // Modular shows the Arrangement's own column, which takes drops on the tracks, on the
+    // footer and below the tracks (ArrangementView.cs:426-429, 473-476).
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[
+            {"type":0,"name":"Shown"},
+            {"type":0,"name":"Other"},
+            {"type":2,"name":"Room","returnIndex":0}
+        ]}),
+        Tab::AudioEffects,
+    );
+    app.view = crate::View::Modular;
+    let shown = session(&app).track_id(0).unwrap();
+    app.dispatch(Action::SelectTrack(shown), &ctx);
+    let frame = desktop_draw(&ctx, &mut app, Vec::new());
+    let diagram = text_position(&frame, "Track diagram").unwrap();
+    desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, true));
+    desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, false));
+    app.browser.tab = Tab::AudioEffects;
+    let frame = search(&ctx, &mut app, "Master Til");
+    let effect = text_position(&frame, "Master Tilt").unwrap();
+    for (name, path) in [
+        ("Other", "/tracks/1/devices/0/preset/id"),
+        ("Room", "/tracks/2/devices/0/preset/id"),
+        ("Master", "/master/devices/0/preset/id"),
+    ] {
+        let before = session(&app).stamp();
+        let frame = desktop_draw(&ctx, &mut app, Vec::new());
+        let header = bounds(&frame, &format!("Arrangement volume {name}")).center();
+        drop(&ctx, &mut app, effect, header);
+        let manifest = session(&app).document().manifest();
+        assert_eq!(
+            manifest.pointer(path).and_then(|id| id.as_str()),
+            Some("eq/Master Tilt"),
+            "{name}"
+        );
+        assert_eq!(session(&app).stamp().revision, before.revision + 1);
+    }
+    assert!(
+        session(&app).document().manifest()["tracks"][0]["devices"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "the shown track keeps its own devices"
+    );
+}
+
+#[test]
+fn f0317_modular_headers_refuse_instruments_on_returns_and_add_tracks_below() {
+    // An instrument has no home on a Return, while dropping below the tracks starts a new one
+    // (ArrangementView.cs:426-429, 1644-1645).
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[
+            {"type":0,"name":"Shown"},
+            {"type":2,"name":"Room","returnIndex":0}
+        ]}),
+        Tab::Instruments,
+    );
+    app.view = crate::View::Modular;
+    let shown = session(&app).track_id(0).unwrap();
+    app.dispatch(Action::SelectTrack(shown), &ctx);
+    let frame = desktop_draw(&ctx, &mut app, Vec::new());
+    let diagram = text_position(&frame, "Track diagram").unwrap();
+    desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, true));
+    desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, false));
+    app.browser.tab = Tab::Instruments;
+    let frame = search(&ctx, &mut app, "Vol");
+    let volt = text_position(&frame, "Volt").unwrap();
+    let before = session(&app).document().manifest().clone();
+    let room = bounds(&frame, "Arrangement volume Room").center();
+    drop(&ctx, &mut app, volt, room);
+    assert_eq!(session(&app).document().manifest(), &before);
+
+    let frame = desktop_draw(&ctx, &mut app, Vec::new());
+    let shown = bounds(&frame, "Arrangement volume Shown");
+    let room = bounds(&frame, "Arrangement volume Room");
+    let below = egui::pos2(shown.center().x, shown.bottom().midpoint(room.top()));
+    drop(&ctx, &mut app, volt, below);
+    let after = session(&app).document().manifest();
+    assert_eq!(after["tracks"].as_array().unwrap().len(), 3);
+    assert_eq!(after["tracks"][2]["instrument"]["kind"], 6);
+}
+
+#[test]
 fn f0463_browser_master_drop_still_selects_master_and_reopens_its_headers_in_inspector() {
     let ctx = context();
     let mut app = desktop(
@@ -1679,6 +1766,45 @@ fn f1613_external_instrument_drag_layers_over_empty_and_populated_racks_without_
     }
 }
 
+/// PresetService.cs:191-200 loads the notes and motion of a sequence in a chain too.
+#[test]
+fn a_twin_sequence_dropped_on_a_rack_brings_its_notes() {
+    use ndms_instruments::twin_authoring::TwinProgram;
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[{"type":1,"name":"Layers","instrument":{"kind":3}}]}),
+        Tab::Instruments,
+    );
+    app.view = View::Session;
+    let track = session(&app).track_id(0).unwrap();
+    let rack = session(&app)
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let before = session(&app).document().manifest().clone();
+    search(&ctx, &mut app, "Morph Seq");
+    let output = desktop_draw(&ctx, &mut app, Vec::new());
+    let source = text_position(&output, "Morph Sequence").unwrap();
+    let slot = bounds(&output, "Edit slot on Layers in scene 1").center();
+    drop(&ctx, &mut app, source, slot);
+    let state = session(&app).rack_state(rack).unwrap();
+    let chain = &state.chains.last().unwrap().instrument;
+    assert_eq!(chain.kind, 18);
+    let program = TwinProgram::read(chain.payload.bytes()).unwrap();
+    let preset = ndms_session::preset::factory_catalog()
+        .iter()
+        .find(|preset| preset.id == "twin/Morph Sequence")
+        .unwrap();
+    assert_eq!(
+        Some(&program.preset_patterns().unwrap()),
+        preset.patch(true).unwrap().twin_patterns()
+    );
+    let pattern = program.pattern(0).unwrap();
+    assert!(pattern.sequencer_on && !pattern.motion.is_empty());
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+}
+
 #[test]
 fn f1613_external_instrument_dropped_on_a_rack_lane_starts_an_unapproved_track() {
     for kind in [3, 4] {
@@ -1965,6 +2091,325 @@ fn f1659_master_rack_chains_accept_effect_drops_and_keep_master_selected() {
     assert_eq!(session(&app).rack_state(rack).unwrap(), after);
 }
 
+/// Nota inserts a plug-in effect on a chain of any rack; only a Rhythm voice and a MIDI rack
+/// refuse it (RackCardView.cs:806-816, IRackAccess.cs:76, 329, 388).
+#[test]
+fn f1613_a_plugin_effect_lands_bypassed_on_instrument_drum_and_nested_chains() {
+    use device_drop::{RackPlacement, RackTarget, Request, Source, Target};
+    use ndms_racks::RackKind;
+    use ndms_session::{RackEdit, RackHostedAddress};
+    let plugin = PluginId::Vst3([77; 16]);
+    for (code, outer_chain, placement) in [
+        (3, None, RackPlacement::Chain(0)),
+        (3, None, RackPlacement::NewChain { pad: None }),
+        (4, None, RackPlacement::Chain(0)),
+        (3, Some(1), RackPlacement::Chain(0)),
+    ] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[{"type":1,"name":"Rack","instrument":{"kind":code}}]}),
+            Tab::AudioEffects,
+        );
+        app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+            id: plugin,
+            name: "Fixture FX".into(),
+            instrument: false,
+            sidechain: None,
+            vendor: None,
+            category: None,
+            version: 1,
+        }];
+        let track = session(&app).track_id(0).unwrap();
+        let rack = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let mut setup = vec![RackEdit::AddChain {
+            instrument_kind: Some(6),
+        }];
+        if code == 4 {
+            setup.push(RackEdit::SetChainTrigger { chain: 0, note: 36 });
+        }
+        if outer_chain.is_some() {
+            setup.push(RackEdit::AddChain {
+                instrument_kind: Some(4),
+            });
+        }
+        let mut setup: Vec<_> = setup
+            .into_iter()
+            .map(|edit| Command::EditRack { rack, edit })
+            .collect();
+        if let Some(outer_chain) = outer_chain {
+            setup.push(Command::EditNestedDrumRack {
+                rack,
+                outer_chain,
+                edit: RackEdit::AddChain {
+                    instrument_kind: Some(1),
+                },
+            });
+        }
+        app.dispatch(Action::Commands(setup), &ctx);
+        let before = session(&app).rack_state(rack).unwrap();
+        let kind = if code == 4 || outer_chain.is_some() {
+            RackKind::Drum
+        } else {
+            RackKind::Instrument
+        };
+        Source::Plugin(DeviceKind::Audio, plugin, "Fixture FX".into()).queue(
+            &ctx,
+            session(&app).stamp(),
+            Target::Rack {
+                track,
+                rack: RackTarget {
+                    device: rack,
+                    outer_chain,
+                    kind,
+                    placement,
+                },
+            },
+        );
+        app.browser_device_drop(&ctx, Request::take(&ctx).unwrap(), false);
+
+        let after = session(&app).rack_state(rack).unwrap();
+        let chain = match placement {
+            RackPlacement::Chain(chain) => chain,
+            RackPlacement::NewChain { .. } => before.chains.len(),
+        };
+        let address = RackHostedAddress {
+            drum: outer_chain,
+            chain,
+            slot: Some(0),
+        };
+        let child = address
+            .child(&after)
+            .unwrap_or_else(|| panic!("no effect on {kind:?} {outer_chain:?} chain {chain}"));
+        assert_eq!(child.plugin_id, plugin.to_string());
+        assert!(child.bypassed, "a new plug-in waits for its approval");
+        assert!(session(&app).rack_hosted_id(rack, address).is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rack.nota");
+        ndms_storage::save_as(session(&app).document(), &path).unwrap();
+        let loaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let id = loaded
+            .device_id(loaded.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(loaded.rack_state(id).unwrap(), after);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), after);
+    }
+}
+
+/// The add menu of a chain lists the installed effect plug-ins in every rack that hosts them
+/// (RackCardView.cs:209-223).
+#[test]
+fn f1613_the_add_menu_of_an_instrument_rack_chain_lists_effect_plugins() {
+    use device_drop::Request;
+    use ndms_session::RackEdit;
+    let plugin = PluginId::Vst3([77; 16]);
+    for kind in [3, 4] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[{"type":1,"name":"Rack","instrument":{"kind":kind}}]}),
+            Tab::AudioEffects,
+        );
+        app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+            id: plugin,
+            name: "Fixture FX".into(),
+            instrument: false,
+            sidechain: None,
+            vendor: None,
+            category: None,
+            version: 1,
+        }];
+        let track = session(&app).track_id(0).unwrap();
+        let rack = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let mut setup = vec![
+            RackEdit::AddChain {
+                instrument_kind: Some(6),
+            },
+            RackEdit::SetChainName {
+                chain: 0,
+                name: "First row".into(),
+            },
+        ];
+        if kind == 4 {
+            setup.push(RackEdit::SetChainTrigger { chain: 0, note: 36 });
+        }
+        let setup = setup
+            .into_iter()
+            .map(|edit| Command::EditRack { rack, edit });
+        app.dispatch(Action::Commands(setup.collect()), &ctx);
+        app.dispatch(Action::SelectTrack(track), &ctx);
+        app.settings.current.dock_placement.detail =
+            crate::workspace_ui::dock::DetailPlacement::Center;
+        app.show_devices_detail();
+        let stamp = session(&app).stamp();
+        app.device_editor.select_palette_device(stamp, track, rack);
+        let mut output = desktop_draw(&ctx, &mut app, Vec::new());
+        let press = |at| [pointer(at, PRIMARY, true), pointer(at, PRIMARY, false)].concat();
+        let row = rack_drop_target(&ctx, &mut app, &mut output, "First row");
+        desktop_draw(&ctx, &mut app, press(row));
+        if kind == 4 {
+            let view = rack_drop_target(&ctx, &mut app, &mut output, "Chain");
+            desktop_draw(&ctx, &mut app, press(view));
+        }
+        let add = rack_drop_target(&ctx, &mut app, &mut output, "Add chain audio effect");
+        desktop_draw(&ctx, &mut app, press(add));
+        let output = desktop_draw(&ctx, &mut app, Vec::new());
+        let menu = text_position(&output, "Plug-ins").expect("a plug-in submenu");
+        desktop_draw(&ctx, &mut app, press(menu));
+        let output = desktop_draw(&ctx, &mut app, Vec::new());
+        let entry = text_position(&output, "Fixture FX (VST3)").expect("the installed effect");
+        desktop_draw(&ctx, &mut app, press(entry));
+        assert!(Request::take(&ctx).is_none(), "the request was carried out");
+        let after = session(&app).rack_state(rack).unwrap();
+        assert_eq!(after.chains[0].effects[0].plugin_id, plugin.to_string());
+        assert!(after.chains[0].effects[0].bypassed);
+    }
+}
+
+/// Several files from the system fill the pad under the pointer and the ones after it, up to
+/// the last pad of the bank, as one undo step (RackCardView.Drum.cs:301-311).
+#[test]
+fn f1621_several_dropped_files_fill_the_pads_after_the_first_as_one_step() {
+    use ndms_session::RackEdit;
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[{"type":1,"name":"Kit","instrument":{"kind":4}}]}),
+        Tab::Files,
+    );
+    let track = session(&app).track_id(0).unwrap();
+    let rack = session(&app)
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let setup = [
+        RackEdit::AddChain {
+            instrument_kind: Some(6),
+        },
+        RackEdit::SetChainTrigger { chain: 0, note: 48 },
+        RackEdit::SetChainName {
+            chain: 0,
+            name: "First pad".into(),
+        },
+        RackEdit::SetChainPad {
+            chain: 0,
+            choke: Some(3),
+            tune: None,
+            decay: None,
+        },
+        RackEdit::AddChild {
+            chain: 0,
+            kind: DeviceKind::Audio,
+            builtin_kind: 4,
+        },
+    ];
+    app.dispatch(
+        Action::Commands(
+            setup
+                .into_iter()
+                .map(|edit| Command::EditRack { rack, edit })
+                .collect(),
+        ),
+        &ctx,
+    );
+    app.dispatch(Action::SelectTrack(track), &ctx);
+    app.settings.current.dock_placement.detail = crate::workspace_ui::dock::DetailPlacement::Center;
+    app.show_devices_detail();
+    let stamp = session(&app).stamp();
+    app.device_editor.select_palette_device(stamp, track, rack);
+    let before = session(&app).rack_state(rack).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    // The third file cannot be read. The fifth would land past the bank.
+    let files: Vec<_> = (0..5)
+        .map(|index: usize| {
+            let path = dir.path().join(format!("hit-{index}.wav"));
+            if index == 2 {
+                std::fs::write(&path, b"not audio").unwrap();
+            } else {
+                ndms_media::Audio {
+                    sample_rate: 48_000,
+                    frames: vec![[0.25, -0.5]; 100 * (index + 1)],
+                }
+                .write_wav(&path)
+                .unwrap();
+            }
+            path
+        })
+        .collect();
+    let drop_files = |app: &mut Desktop, paths: &[std::path::PathBuf]| {
+        let mut output = desktop_draw(&ctx, app, Vec::new());
+        let at = rack_drop_target(&ctx, app, &mut output, "First pad");
+        let raw = egui::RawInput {
+            dropped_files: paths
+                .iter()
+                .map(|path| egui::DroppedFile {
+                    path: Some(path.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..input(vec![Event::PointerMoved(at)], 1200.0)
+        };
+        let _ = ctx.run(raw, |ctx| {
+            let mut actions = Vec::new();
+            app.draw(ctx, &mut actions);
+            for action in actions {
+                app.dispatch(action, ctx);
+            }
+        });
+        app.tick_card_job(&ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.card_job.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            app.tick_card_job(&ctx);
+            std::thread::yield_now();
+        }
+    };
+
+    drop_files(&mut app, &files[2..3]);
+    assert_eq!(
+        session(&app).stamp(),
+        stamp,
+        "an unreadable file edits nothing"
+    );
+
+    drop_files(&mut app, &files);
+    assert_eq!(session(&app).stamp().revision, stamp.revision + 1);
+    let after = session(&app).rack_state(rack).unwrap();
+    let pads: Vec<_> = after
+        .chains
+        .iter()
+        .map(|chain| {
+            let sample = chain.sampler.as_ref().unwrap();
+            (chain.trigger, sample.root, sample.frames)
+        })
+        .collect();
+    assert_eq!(pads, [(48, 48, 100), (49, 49, 200), (51, 51, 400)]);
+    assert_eq!(after.chains[0].choke_group, 3);
+    assert_eq!(after.chains[0].effects, before.chains[0].effects);
+    let notice = &app.notice.as_ref().unwrap().message;
+    assert!(notice.contains("could not be read"), "{notice}");
+
+    let path = dir.path().join("kit.nota");
+    ndms_storage::save_as(session(&app).document(), &path).unwrap();
+    let loaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let id = loaded
+        .device_id(loaded.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    assert_eq!(loaded.rack_state(id).unwrap(), after);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).rack_state(rack).unwrap(), before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).rack_state(rack).unwrap(), after);
+}
+
 /// Import a preset file that Nota could have written.
 fn import_preset(app: &mut Desktop, folder: &std::path::Path, file: serde_json::Value) {
     let name = file["DisplayName"].as_str().unwrap();
@@ -2229,5 +2674,74 @@ fn dragged_custom_presets_wait_for_approval_or_a_script() {
         whole(preset).queue(&ctx, session(&app).stamp(), target);
         app.browser_device_drop(&ctx, Request::take(&ctx).unwrap(), false);
         assert_eq!(session(&app).document().manifest(), &before);
+    }
+}
+
+/// DeviceInsertService.cs:237-297: a saved device lands on a lane or a Session column like
+/// any other device. An instrument replaces one, or starts its own track.
+#[test]
+fn f2402_patch_rows_drop_on_lanes_and_session_columns() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    for (tab, kind, program) in [
+        (
+            Tab::AudioEffects,
+            "audioEffect",
+            "process(l,r){return [l,r];}",
+        ),
+        (
+            Tab::Instruments,
+            "instrument",
+            "kind:'instrument',voice:{process(){return [0,0];}}",
+        ),
+    ] {
+        let path = root.join(format!("{kind}.notadevice"));
+        let package = json!({
+            "format":"nota.device", "formatVersion":1, "id":"cb188481-6179-457a-a53b-cd1c824961c0",
+            "kind":kind, "name":"Saved Fixture", "source":format!("export default device({{{program}}});"),
+        });
+        std::fs::write(&path, package.to_string()).unwrap();
+        for (view, to, label) in [
+            (View::Arrangement, 0, "Keys arrangement lane"),
+            (View::Arrangement, 1, "Voice arrangement lane"),
+            (View::Session, 0, "Edit slot on Keys in scene 1"),
+            (View::Session, 1, "Edit slot on Voice in scene 1"),
+        ] {
+            let ctx = context();
+            let manifest = json!({"formatVersion":39,"tracks":[
+                {"type":1,"name":"Keys","instrument":{"kind":0}},
+                {"type":0,"name":"Voice"},
+                {"type":0,"name":"Last"},
+            ]});
+            let mut app = desktop(&ctx, manifest, tab);
+            let library = &mut app.browser.saved_devices;
+            library.configure(Some(&root.join(kind))).unwrap();
+            if library.entries().is_empty() {
+                library.import(&path).unwrap();
+            }
+            app.view = view;
+            let before = session(&app).document().manifest().clone();
+            let frame = search(&ctx, &mut app, "Saved Fix");
+            let row = text_position(&frame, "Saved Fixture").unwrap();
+            drop(&ctx, &mut app, row, bounds(&frame, label).center());
+            desktop_draw(&ctx, &mut app, vec![]);
+            let after = session(&app).document().manifest().clone();
+            let tracks = after["tracks"].as_array().unwrap();
+            if kind == "audioEffect" {
+                assert_eq!(tracks.len(), 3, "{label}");
+                assert_eq!(kinds(session(&app), to), [28], "{label}");
+            } else {
+                let landed = match (to, view) {
+                    (0, _) => 0,
+                    (_, View::Session) => 2,
+                    _ => 3,
+                };
+                assert_eq!(tracks.len(), 3 + to, "{label}");
+                assert_eq!(tracks[landed]["instrument"]["kind"], 20, "{label}");
+            }
+            app.dispatch(Action::Undo, &ctx);
+            assert_eq!(session(&app).document().manifest(), &before);
+            assert!(!session(&app).can_undo());
+        }
     }
 }

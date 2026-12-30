@@ -14,11 +14,6 @@ use ndms_session::{AutomationLaneKey, AutomationTarget};
 
 const TOUCH: &str = "mixer-strip-touch";
 
-/// Let the output follow a fader while it is held. The edit is saved on release.
-pub(super) fn hold(ctx: &egui::Context, stamp: Stamp, fader: Fader, value: f64) {
-    ctx.data_mut(|data| data.insert_temp(Id::new(TOUCH), Some((stamp, fader, value))));
-}
-
 pub(super) fn take_touch(ctx: &egui::Context, stamp: Stamp) -> Option<(Fader, f64)> {
     ctx.data_mut(|data| data.remove_temp::<Option<(Stamp, Fader, f64)>>(Id::new(TOUCH)))
         .flatten()
@@ -28,7 +23,7 @@ pub(super) fn take_touch(ctx: &egui::Context, stamp: Stamp) -> Option<(Fader, f6
 
 /// Hold a fader in the running mix until its edit is committed.
 pub(super) fn preview_touch(ui: &Ui, stamp: Stamp, fader: Fader, value: f64) {
-    hold(ui.ctx(), stamp, fader, value);
+    ui.data_mut(|data| data.insert_temp(Id::new(TOUCH), Some((stamp, fader, value))));
 }
 
 pub(super) fn automated(

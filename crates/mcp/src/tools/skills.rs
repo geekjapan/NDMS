@@ -76,6 +76,15 @@ pub fn bundled_skills() -> impl Iterator<Item = BundledSkill> {
     })
 }
 
+/// The bundled guide for a built-in device. Adapted from Nota SkillLibrary.ForDevice.
+pub(super) fn device_skill(family: &str, kind: i64) -> Option<&'static str> {
+    let targets = |skill: &&Skill<'_>| {
+        let target = skill.entry.targets.device.as_ref();
+        target.is_some_and(|target| target.family == family && i64::from(target.kind) == kind)
+    };
+    SKILLS.iter().find(targets).map(|skill| skill.entry.id)
+}
+
 #[derive(Clone, Serialize)]
 struct DeviceTarget<'a> {
     family: &'a str,

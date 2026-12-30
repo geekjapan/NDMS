@@ -30,6 +30,11 @@ pub enum RackEdit {
         part: Option<u8>,
         tap_pre: Option<bool>,
     },
+    SetSidechainGain {
+        chain: usize,
+        slot: usize,
+        gain_db: f64,
+    },
     SetRackGain {
         volume: f64,
     },
@@ -222,6 +227,11 @@ pub enum RackEdit {
     LoadSamplerPreset {
         chain: usize,
         preset: crate::preset::SamplerPreset,
+    },
+    #[serde(skip)]
+    LoadTwinPatterns {
+        chain: usize,
+        patterns: ndms_instruments::twin_authoring::PresetPatterns,
     },
     #[serde(skip)]
     LoadGrainSource {
@@ -498,9 +508,18 @@ pub(crate) fn apply(
                 .and_then(|chain| chain.effects.get(*slot))
                 .ok_or(SessionError::InvalidEdit("unknown rack sidechain effect"))?;
             let accepts = if leaf.plugin_id.is_empty() {
-                DeviceKind::builtin_sidechain_part(leaf.kind, |index| {
-                    leaf.params.get(index).copied()
-                })
+                // A key heard as MIDI follows the notes of a whole track (EngineRack.cpp:314).
+                if part.is_some()
+                    && DeviceKind::builtin_sidechain(leaf.kind)
+                    && !DeviceKind::builtin_sidechain_part(leaf.kind, |index| {
+                        leaf.params.get(index).copied()
+                    })
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "MIDI sidechain keys require a whole track",
+                    ));
+                }
+                DeviceKind::builtin_sidechain(leaf.kind)
             } else {
                 use ndms_plugins::PluginId;
                 leaf.is_hosted_effect()
@@ -521,6 +540,15 @@ pub(crate) fn apply(
                 ));
             }
             if let Some(part) = part {
+                if leaf.plugin_id.is_empty()
+                    && !DeviceKind::builtin_sidechain_part(leaf.kind, |index| {
+                        leaf.params.get(index).copied()
+                    })
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "MIDI sidechain keys require a whole track",
+                    ));
+                }
                 device::validate_sidechain_part(batch, source, *part)?;
             }
             let bus = device::bus_mut(&mut batch.manifest, owner);
@@ -556,6 +584,29 @@ pub(crate) fn apply(
             }
             device::validate_sidechain_capacity(batch, source)?;
             batch.validate_audio_routes = true;
+            false
+        }
+        RackEdit::SetSidechainGain {
+            chain,
+            slot,
+            gain_db,
+        } => {
+            if !gain_db.is_finite() {
+                return Err(SessionError::InvalidEdit("sidechain gain must be finite"));
+            }
+            let bus = device::bus_mut(&mut batch.manifest, owner);
+            let row = crate::edit::list(bus, "nestedSidechains")?
+                .iter_mut()
+                .find(|row| {
+                    row["host"].as_i64().unwrap_or(0) == i64::from(host)
+                        && row["chain"].as_u64().unwrap_or(0) == *chain as u64
+                        && row["slot"].as_u64().unwrap_or(0) == *slot as u64
+                })
+                .ok_or(SessionError::InvalidEdit("rack sidechain has no source"))?;
+            crate::edit::object(row, "nested sidechain")?.insert(
+                "gainDb".into(),
+                serde_json::json!(gain_db.clamp(-24.0, 24.0)),
+            );
             false
         }
         RackEdit::SetRackGain { volume } => {
@@ -704,6 +755,9 @@ pub(crate) fn apply(
                 ));
             }
             sampler::load(rack, *chain, preset)?
+        }
+        RackEdit::LoadTwinPatterns { chain, patterns } => {
+            crate::twin::load_rack_patterns(rack, *chain, patterns)?
         }
         RackEdit::LoadGrainSource { chain, source } => {
             let input = crate::preset::GrainInput::Factory(*source);

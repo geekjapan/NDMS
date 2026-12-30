@@ -54,6 +54,24 @@ fn filter_graph_response_uses_actual_cutoff_ranges_modes_and_slopes() {
         }
     }
 
+    // DbSpan in VoltFilter (the base), SamplerViews.cs:716, PentadViews.cs:73, ConsortViews.cs:187,
+    // MonolithViews.cs:86 and TwinViews.cs:252 at ea4778c2.
+    for (slug, decibels) in [
+        ("volt", [12.0, -48.0]),
+        ("aurora", [12.0, -48.0]),
+        ("operator", [12.0, -48.0]),
+        ("bass", [12.0, -48.0]),
+        ("synth", [12.0, -48.0]),
+        ("sampler", [18.0, -42.0]),
+        ("mosaic", [18.0, -42.0]),
+        ("consort", [18.0, -42.0]),
+        ("pentad", [18.0, -42.0]),
+        ("monolith", [24.0, -36.0]),
+        ("twin", [18.0, -36.0]),
+    ] {
+        assert_eq!(filter(slug, 0, &[]).decibels, decibels, "{slug}");
+    }
+
     let changes = [("filfreq", 0.5), ("filreso", 0.0)];
     let low = filter("bass", 0, &changes);
     let fc = 540_000.0_f64.sqrt();
@@ -76,6 +94,51 @@ fn filter_graph_response_uses_actual_cutoff_ranges_modes_and_slopes() {
     );
     let notch = filter("sampler", 0, &[("filtertype", 0.0), ("filternotch", 1.0)]);
     assert!(notch.response(notch.hz(notch.cutoff.1)).gain_db < -90.0);
+}
+
+/// At its cutoff a four-pole ladder with feedback k passes 1/|k - 4|.
+#[test]
+fn twin_and_consort_ladders_draw_the_pinned_resonance_at_their_cutoff() {
+    let at_cutoff = |filter: Filter| {
+        let response = filter.response(filter.hz(filter.cutoff.1));
+        (response.gain_db, response.edited_db.unwrap())
+    };
+    let db = |gain: f64| 20.0 * gain.log10();
+    // TwinViews.cs:299-316 at ea4778c2: k = 4 res, and Osc 1 alone goes through the ladder.
+    let twin = [
+        ("lo.a.ldcut", 0.5),
+        ("lo.a.ldres", 0.5),
+        ("lo.a.ldslope", 1.0),
+        ("lo.a.o1bal", 1.0),
+    ];
+    let (sum, ladder) = at_cutoff(filter("twin", 0, &twin));
+    assert!((sum - db(0.5)).abs() < 1e-9, "{sum}");
+    assert!((ladder - db(0.5)).abs() < 1e-9, "{ladder}");
+    // ConsortViews.cs:215-225 at ea4778c2: k = 4.3 * 0.95 reso.
+    let consort = [
+        ("cutoff", 0.5),
+        ("reso", 0.5),
+        ("spacing", 0.5),
+        ("filtmode", 0.5),
+        ("basscomp", 0.0),
+    ];
+    let (right, left) = at_cutoff(filter("consort", 0, &consort));
+    assert!((right + db(1.9575)).abs() < 1e-9, "{right}");
+    assert!((left + db(1.9575)).abs() < 1e-9, "{left}");
+}
+
+/// SynthViz.cs:361-368 at ea4778c2: the envelope opens the cutoff by up to four octaves.
+#[test]
+fn synth_graph_draws_where_the_envelope_takes_the_cutoff() {
+    let low_pass = [("filtype", 1.0 / 3.0), ("cutoff", 0.3), ("resonance", 0.0)];
+    let sweep = |amount| filter("synth", 0, &[&low_pass[..], &[("filenv", amount)]].concat());
+    let swept = sweep(0.75);
+    let opened = swept.hz(0.3) * 4.0;
+    let level = swept.response(opened).secondary_db.unwrap();
+    assert!((level - 20.0 * 0.5_f64.log10()).abs() < 1e-9, "{level}");
+    assert!(sweep(0.5).response(opened).secondary_db.is_none());
+    let off = filter("synth", 0, &[("filtype", 0.0), ("filenv", 1.0)]);
+    assert!(off.response(1_000.0).secondary_db.is_none());
 }
 
 #[test]
@@ -468,6 +531,8 @@ fn filter_menu_includes_numeric_entry_and_automation_for_the_same_pad() {
     editor::text_position(&menu, "Show automation");
     editor::text_position(&menu, "Reset to default");
     let entry = editor::text_position(&menu, "Type value…");
+    let header = editor::text_position(&menu, "Parameter");
+    assert!(header.y < entry.y);
     assert!(
         frame(click(entry, PointerButton::Primary, Modifiers::NONE))
             .1

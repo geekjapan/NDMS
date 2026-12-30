@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub(crate) mod children;
+pub(crate) mod direct;
 pub(crate) mod hosted;
 
 use ndms_midi_effects::MidiEffectKind;
@@ -15,6 +16,9 @@ use crate::device::{self, Location};
 use crate::edit::{Candidate, object, validate_number};
 use crate::identity::{DevicePosition, Identities};
 use crate::{Command, DeviceId, DeviceKind, RackEdit, SessionError, TrackId, rack_transactions};
+
+/// Why a device that is no rack has no rack state.
+pub const NOT_A_RACK: &str = "device is not a supported rack";
 
 pub(crate) fn read(
     document: &ProjectDocument,
@@ -39,23 +43,40 @@ pub(super) fn read_at(
     read_bounded(document, node, position.into(), &mut Default::default())
 }
 
+fn rack_kind(node: &Value, position: Location) -> Option<RackKind> {
+    match (
+        position.kind(),
+        node["kind"].as_i64(),
+        node["builtinKind"].as_i64(),
+    ) {
+        (DeviceKind::Audio, _, Some(5)) => Some(RackKind::Audio),
+        (DeviceKind::Midi, Some(6), _) => Some(RackKind::Midi),
+        (DeviceKind::Instrument, Some(3), _) => Some(RackKind::Instrument),
+        (DeviceKind::Instrument, Some(4), _) => Some(RackKind::Drum),
+        _ => None,
+    }
+}
+
+/// Like [`read`], but `None` for a device that is not a rack.
+pub(crate) fn find(
+    document: &ProjectDocument,
+    ids: &Identities,
+    device: DeviceId,
+) -> Result<Option<RackState>, SessionError> {
+    let position = Location::resolve(ids, device)?;
+    let node = position.node(document.manifest());
+    rack_kind(node, position)
+        .map(|_| read_bounded(document, node, position, &mut Default::default()))
+        .transpose()
+}
+
 pub(crate) fn read_bounded(
     document: &ProjectDocument,
     node: &Value,
     position: Location,
     budget: &mut ndms_racks::RackReadBudget,
 ) -> Result<RackState, SessionError> {
-    let kind = match (
-        position.kind(),
-        node["kind"].as_i64(),
-        node["builtinKind"].as_i64(),
-    ) {
-        (DeviceKind::Audio, _, Some(5)) => RackKind::Audio,
-        (DeviceKind::Midi, Some(6), _) => RackKind::Midi,
-        (DeviceKind::Instrument, Some(3), _) => RackKind::Instrument,
-        (DeviceKind::Instrument, Some(4), _) => RackKind::Drum,
-        _ => return Err(SessionError::InvalidEdit("device is not a supported rack")),
-    };
+    let kind = rack_kind(node, position).ok_or(SessionError::InvalidEdit(NOT_A_RACK))?;
     let state = node
         .get("state")
         .filter(|state| !state.is_null())
@@ -291,10 +312,8 @@ pub(super) fn apply_operation(
                 }
                 Ok::<_, SessionError>(changed)
             };
-            let (changed, trigger) = match operation {
-                RackEdit::SetDeviceParameter { index, value, .. } => {
-                    (apply(*index, *value)?, matches!(*index, 16 | 24))
-                }
+            let changed = match operation {
+                RackEdit::SetDeviceParameter { index, value, .. } => apply(*index, *value)?,
                 RackEdit::SetDeviceParameters { values, .. } => {
                     let mut seen = [false; 4096];
                     let mut changed = false;
@@ -309,30 +328,10 @@ pub(super) fn apply_operation(
                         }
                         changed |= apply(index, f64::from(value))?;
                     }
-                    (changed, seen[16] || seen[24])
+                    changed
                 }
                 _ => unreachable!(),
             };
-            if changed
-                && trigger
-                && *kind == DeviceKind::Audio
-                && child.kind == 19
-                && !DeviceKind::builtin_sidechain_part(child.kind, |index| {
-                    child.params.get(index).copied()
-                })
-                && links::nested_sidechains(device::bus_mut(manifest, owner))?
-                    .iter()
-                    .any(|route| {
-                        route.host == host
-                            && route.chain == *chain
-                            && usize::try_from(route.slot) == Ok(*slot)
-                            && route.part.is_some()
-                    })
-            {
-                return Err(SessionError::InvalidEdit(
-                    "MIDI sidechain keys require a whole track",
-                ));
-            }
             return Ok(changed);
         }
         _ => unreachable!(),
@@ -360,7 +359,7 @@ pub(super) fn stage(
     position: impl Into<Location>,
     state: &RackState,
 ) -> Result<(), SessionError> {
-    let reference = edit.stage_tracked_state(&state.encode()?)?;
+    let reference = edit.stage_rack_state(state)?;
     object(position.into().get_mut(edit)?, "rack")?.insert("state".into(), json!(reference));
     Ok(())
 }
@@ -384,6 +383,30 @@ pub(super) fn stage_with_hosted(
     Ok(())
 }
 
+/// Changes one effect and leaves the rest of the stored rack byte for byte.
+pub(crate) fn edit_effect(
+    edit: &mut Candidate<'_>,
+    rack: DeviceId,
+    change: impl FnOnce(&mut RackState) -> Result<(), SessionError>,
+) -> Result<(), SessionError> {
+    let position = Location::resolve(&edit.ids, rack)?;
+    let row = position.node(&edit.manifest);
+    let mut state = read_at(&edit.document, row, position)?;
+    if state.kind == RackKind::Midi
+        || row["pluginId"].as_str().is_some_and(|id| !id.is_empty())
+        || device::read_native_state_from(&edit.document, row)?
+            .is_some_and(|bytes| state.encode().ok().as_ref() != Some(&bytes))
+    {
+        return Err(SessionError::InvalidEdit(
+            "existing rack state cannot be safely rewritten",
+        ));
+    }
+    let previous = row["state"].as_str().map(str::to_owned);
+    change(&mut state)?;
+    edit.state_prune_candidates.extend(previous);
+    stage_with_hosted(edit, position, rack, &state, None)
+}
+
 fn is_midi_insert(kind: DeviceKind) -> Result<bool, SessionError> {
     match kind {
         DeviceKind::Audio => Ok(false),
@@ -394,7 +417,7 @@ fn is_midi_insert(kind: DeviceKind) -> Result<bool, SessionError> {
     }
 }
 
-fn child_at(
+pub(crate) fn child_at(
     state: &mut RackState,
     chain: usize,
     kind: DeviceKind,
@@ -413,7 +436,7 @@ fn child_at(
     .ok_or(SessionError::InvalidEdit("unknown rack child"))
 }
 
-fn set_parameter(
+pub(crate) fn set_parameter(
     child: &mut Child,
     kind: DeviceKind,
     index: usize,

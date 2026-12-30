@@ -69,13 +69,15 @@ impl Roll {
         crate::theme::install_offscreen(&ctx, false);
         let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
         let track = session.track_id(0).unwrap();
+        let mut editor = Editor {
+            page,
+            ..Editor::default()
+        };
+        editor.controller_lanes.add(74);
         Self {
             ctx,
             session,
-            editor: Editor {
-                page,
-                ..Editor::default()
-            },
+            editor,
             selection: Selection {
                 track,
                 clip: Some(0),
@@ -358,7 +360,23 @@ fn controller_lanes_edit_hide_and_restore_independent_data_and_heights() {
     assert!(roll.lane("Sustain · CC 64").height() > 48.0);
     let output = roll.frame(Vec::new()).0;
     text(&output, "Track automation overrides this lane");
-    assert!(text(&output, "On").bottom() < text(&output, "Off").top());
+    // A pedal has the scale of every controller (PianoRollView.ControllerLanes.cs:265-269).
+    let lane = graph(&output, "Sustain · CC 64");
+    let mut scale: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Text(text)
+                if text.pos.x < lane.left() && lane.y_range().contains(text.pos.y) =>
+            {
+                Some((text.pos.y, text.galley.text().to_owned()))
+            }
+            _ => None,
+        })
+        .collect();
+    scale.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let scale: Vec<_> = scale.into_iter().map(|(_, text)| text).collect();
+    assert_eq!(scale, ["127", "64", "0"]);
     assert_eq!(
         roll.clip(0),
         &before_move,
@@ -418,11 +436,6 @@ fn controller_lanes_cancel_stale_gestures_and_delete_only_the_focused_controller
 #[test]
 fn controller_lanes_scroll_in_a_short_piano_roll() {
     let mut roll = Roll::new(Page::Clip, [440.0, 255.0]);
-    roll.button("Lanes");
-    assert!(
-        roll.editor.controller_lanes.roll_open,
-        "the Lanes toggle opens the stack"
-    );
     roll.button("+ lane");
     roll.button("+ lane");
     // Scrolling back to the first lane leaves the note grid and add button in place.
@@ -589,7 +602,6 @@ fn controller_lanes_draw_move_resize_and_delete_pedal_blocks() {
 #[test]
 fn controller_lanes_piano_tools_commit_curve_and_erasure_in_single_edits() {
     let mut roll = Roll::new(Page::Clip, [980.0, 900.0]);
-    roll.button("Lanes");
     let rect = roll.lane(BRIGHTNESS);
     let point = at(rect, 1.0, 0.35);
     assert!(roll.click(point).is_empty());
@@ -622,25 +634,307 @@ fn controller_lanes_piano_tools_commit_curve_and_erasure_in_single_edits() {
     assert_eq!(roll.clip(0), &before_erase);
 }
 
-#[test]
-fn controller_lanes_fold_with_the_divider_and_reopen_at_the_saved_height() {
-    let mut roll = Roll::new(Page::Clip, [980.0, 900.0]);
-    roll.button("Lanes");
-    let original = roll.lane(BRIGHTNESS).height();
-    let grip = divider(&roll.frame(Vec::new()).0, BRIGHTNESS);
-    assert!(drag(&mut roll, grip, &[], grip + vec2(0.0, original)).is_empty());
-    assert!(!roll.editor.controller_lanes.roll_open);
+/// The plot of the velocity lane.
+fn velocity(output: &FullOutput) -> Rect {
+    let label = text(output, "Velocity");
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Rect(mark)
+                if mark.fill == crate::theme::color(WELL)
+                    && mark.rect.left() >= label.right()
+                    && (mark.rect.center().y - label.center().y).abs() < 1.0 =>
+            {
+                Some(mark.rect)
+            }
+            _ => None,
+        })
+        .unwrap()
+}
 
+fn grip(output: &FullOutput, label: &str) -> Pos2 {
+    let nodes = &output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes;
+    let node = nodes.iter().find(|(_, node)| node.label() == Some(label));
+    let bounds = node
+        .unwrap_or_else(|| panic!("{label}"))
+        .1
+        .bounds()
+        .unwrap();
+    pos2(
+        bounds.x0 as f32 + 40.0,
+        (bounds.y0 + bounds.y1) as f32 / 2.0,
+    )
+}
+
+fn reopened(editor: &Editor) -> Editor {
     let mut preferences = Preferences::default();
-    preferences.controller_lanes = roll.editor.controller_lanes.clone();
+    preferences.controller_lanes = editor.controller_lanes.clone();
     let mut storage = Store::default();
     eframe::set_value(&mut storage, "preferences", &preferences);
-    roll.editor = Editor {
+    Editor {
         page: Page::Clip,
         controller_lanes: Preferences::load(Some(&storage)).controller_lanes,
         ..Editor::default()
+    }
+}
+
+/// Settings.cs:355-358, PianoRollView.ControllerLanes.cs:32-33, 142-157 and LaneGrip.cs:75-134.
+#[test]
+fn f0706_the_velocity_lane_starts_open_resizes_folds_and_reopens_at_its_height() {
+    let mut roll = Roll::new(Page::Clip, [980.0, 900.0]);
+    roll.editor = Editor {
+        page: Page::Clip,
+        // A profile of a version that started with the lanes closed.
+        controller_lanes: serde_json::from_value(json!({"heights": {}, "roll_open": false}))
+            .unwrap(),
+        ..Editor::default()
     };
-    assert!(!roll.editor.controller_lanes.roll_open);
-    roll.button("▴");
-    assert_eq!(roll.lane(BRIGHTNESS).height(), original);
+    let output = roll.frame(Vec::new()).0;
+    text(&output, "+ lane");
+    assert!(output.shapes.iter().all(|shape| !matches!(
+        &shape.shape, Shape::Text(text) if text.galley.text().ends_with("controller lane")
+    )));
+    let height = |roll: &mut Roll| velocity(&roll.frame(Vec::new()).0).height();
+    assert_eq!(height(&mut roll), 92.0);
+
+    let divider = |roll: &mut Roll| grip(&roll.frame(Vec::new()).0, "Resize Velocity");
+    let from = divider(&mut roll);
+    assert!(drag(&mut roll, from, &[], from - vec2(0.0, 40.0)).is_empty());
+    assert_eq!(height(&mut roll), 132.0);
+    roll.editor = reopened(&roll.editor);
+    assert_eq!(height(&mut roll), 132.0);
+
+    // 68 px and more stay open, at no less than 92 px.
+    let from = divider(&mut roll);
+    assert!(drag(&mut roll, from, &[], from + vec2(0.0, 60.0)).is_empty());
+    assert_eq!(height(&mut roll), 92.0);
+    let from = divider(&mut roll);
+    assert!(drag(&mut roll, from, &[], from - vec2(0.0, 30.0)).is_empty());
+    assert_eq!(height(&mut roll), 122.0);
+
+    let from = divider(&mut roll);
+    assert!(drag(&mut roll, from, &[], from + vec2(0.0, 60.0)).is_empty());
+    assert!(roll.editor.controller_lanes.collapsed);
+    let output = roll.frame(Vec::new()).0;
+    assert!(output.shapes.iter().all(|shape| !matches!(
+        &shape.shape, Shape::Text(text) if ["Velocity", "+ lane"].contains(&text.galley.text())
+    )));
+    roll.editor = reopened(&roll.editor);
+    assert!(roll.editor.controller_lanes.collapsed);
+    let handle = grip(&roll.frame(Vec::new()).0, "Expand controller lanes");
+    assert!(roll.click(handle).is_empty());
+    assert_eq!(height(&mut roll), 122.0);
+
+    // One drag folds the lanes and lifts them again.
+    let from = divider(&mut roll);
+    let folded = from + vec2(0.0, 70.0);
+    assert!(drag(&mut roll, from, &[folded], folded - vec2(0.0, 10.0)).is_empty());
+    assert_eq!(height(&mut roll), 122.0);
+}
+
+/// PianoRollView.Controllers.cs:357-380.
+#[test]
+fn f0706_a_pedal_shows_each_value_at_its_own_height() {
+    let mut roll = Roll::new(Page::Expression, [806.0, 780.0]);
+    let clip = roll
+        .session
+        .clip_id(roll.selection.track, ClipKind::Midi, 0)
+        .unwrap();
+    roll.apply(
+        [(0.0, 0.3), (1.0, 0.6), (2.0, 1.0), (3.0, 0.0)]
+            .map(|(beat, value)| Command::SetControllerPoint {
+                clip,
+                controller: 64,
+                beat,
+                value: Some(value),
+            })
+            .into(),
+    );
+    roll.editor.controller_lanes.show(0, Some(64));
+    let output = roll.frame(Vec::new()).0;
+    let plot = graph(&output, "Sustain · CC 64");
+    let mut fills: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Rect(mark) if plot.contains_rect(mark.rect) && mark.rect != plot => {
+                Some((mark.rect, mark.fill))
+            }
+            _ => None,
+        })
+        .collect();
+    fills.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
+    let close = |a: Pos2, b: Pos2| a.distance(b) < 0.1;
+    assert_eq!(fills.len(), 3, "{fills:?}");
+    for (index, value) in [0.3, 0.6, 1.0].into_iter().enumerate() {
+        let from = at(plot, index as f32, value);
+        let to = at(plot, index as f32 + 1.0, 0.0);
+        let fill = fills[index].0;
+        assert!(
+            close(fill.min, from) && close(fill.max, to),
+            "{index}: {fill:?}"
+        );
+    }
+    assert!(fills[0].1.a() < fills[1].1.a());
+    assert_eq!(fills[1].1, fills[2].1);
+}
+
+/// PianoRollView.ControllerLanes.cs:169-190 and PianoRollView.Controllers.cs:77-142.
+#[test]
+fn f0706_two_lanes_show_and_edit_one_controller() {
+    let mut roll = Roll::new(Page::Expression, [806.0, 900.0]);
+    roll.button("+ lane");
+    roll.editor.controller_lanes.show(0, Some(1));
+    let lanes = |roll: &mut Roll| {
+        let output = roll.frame(Vec::new()).0;
+        let captions: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == format!("{MOD} controller lane") => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .collect();
+        captions
+            .into_iter()
+            .map(|caption| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        Shape::Rect(mark)
+                            if mark.fill == crate::theme::color(WELL)
+                                && mark.rect.contains(caption) =>
+                        {
+                            Some(mark.rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let circles = |output: &FullOutput, center: Pos2| {
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Circle(mark) if mark.center.distance(center) < 1.0)
+        })
+    };
+    let [first, second] = lanes(&mut roll)[..] else {
+        panic!()
+    };
+    let output = roll.frame(Vec::new()).0;
+    assert!(circles(&output, at(first, 1.0, 0.25)) && circles(&output, at(second, 1.0, 0.25)));
+
+    let (from, to) = (at(second, 1.0, 0.25), at(second, 2.5, 0.5));
+    assert!(roll.pointer(from, true).is_empty());
+    assert!(roll.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+    assert!(circles(&roll.frame(Vec::new()).0, at(first, 2.5, 0.5)));
+    let edits = roll.pointer(to, false);
+    assert!(matches!(
+        edits.as_slice(),
+        [Command::ReplaceClipControllerCurve { controller: 1, .. }]
+    ));
+    roll.apply(edits);
+    let output = roll.frame(Vec::new()).0;
+    assert!(circles(&output, at(first, 2.5, 0.5)) && circles(&output, at(second, 2.5, 0.5)));
+
+    // Each lane keeps its own height.
+    let top = pos2(first.left() + 60.0, second.bottom());
+    let grips: Vec<_> = {
+        let output = roll.frame(Vec::new()).0;
+        let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+        nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some("Resize Mod wheel · CC 1"))
+            .map(|(_, node)| node.bounds().unwrap())
+            .map(|rect| pos2(top.x, (rect.y0 + rect.y1) as f32 / 2.0))
+            .collect()
+    };
+    assert_eq!(grips.len(), 2);
+    let upper = grips
+        .into_iter()
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap();
+    assert!(drag(&mut roll, upper, &[], upper - vec2(0.0, 30.0)).is_empty());
+    let heights = |roll: &mut Roll| -> Vec<f32> {
+        lanes(roll)
+            .iter()
+            .map(|lane| lane.height().round())
+            .collect()
+    };
+    assert_eq!(heights(&mut roll), [142.0, 112.0]);
+    roll.editor = Editor {
+        page: Page::Expression,
+        ..reopened(&roll.editor)
+    };
+    assert_eq!(heights(&mut roll), [142.0, 112.0]);
+}
+
+#[test]
+fn f0706_the_picker_groups_every_controller_by_sixteen() {
+    let mut roll = Roll::new(Page::Expression, [806.0, 780.0]);
+    let labels = |roll: &mut Roll| -> Vec<String> {
+        let output = roll.frame(Vec::new()).0;
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+    let output = roll.frame(Vec::new()).0;
+    assert!(roll.click(text(&output, BRIGHTNESS).center()).is_empty());
+    let output = roll.frame(Vec::new()).0;
+    let common = [
+        "Mod wheel · CC 1",
+        "Sustain · CC 64",
+        "Pitch wheel",
+        "Channel pressure",
+        "Expression · CC 11",
+        "Breath · CC 2",
+        "Other CC",
+    ]
+    .map(|label| text(&output, label).top());
+    assert!(common.is_sorted(), "{common:?}");
+    let click = |roll: &mut Roll, label: &str| {
+        let output = roll.frame(Vec::new()).0;
+        assert!(roll.click(text(&output, label).center()).is_empty());
+        for _ in 0..4 {
+            roll.frame(Vec::new());
+        }
+    };
+    click(&mut roll, "Other CC");
+    let groups: Vec<_> = labels(&mut roll)
+        .into_iter()
+        .filter(|label| label.contains('–'))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            "CC 0–15",
+            "CC 16–31",
+            "CC 32–47",
+            "CC 48–63",
+            "CC 64–79",
+            "CC 80–95",
+            "CC 102–111",
+            "CC 112–119",
+        ]
+    );
+    click(&mut roll, "CC 0–15");
+    let shown = labels(&mut roll);
+    assert!(shown.contains(&"CC 1 — Mod wheel".into()) && shown.contains(&"CC 3".into()));
+    click(&mut roll, "CC 3");
+    assert!(roll.lane("CC 3").height() > 48.0);
+    assert_eq!(roll.editor.controller_lanes.controllers, [3]);
 }

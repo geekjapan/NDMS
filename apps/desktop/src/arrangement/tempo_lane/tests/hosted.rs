@@ -380,16 +380,22 @@ fn a_point_beyond_the_event_budget_preserves_the_last_playable_curve() {
     panel.filter("Channel", "Gain");
     panel.select("Gain · 11");
     let at = panel.find("Channel automation · Gain");
+    panel.double_click(at);
+    let beat = panel.ui.session().document().manifest()["tracks"][0]["automation"][0]["points"][0]
+        ["beat"]
+        .as_f64()
+        .unwrap();
+    panel.ui.app.dispatch(Action::Undo, &panel.ui.ctx);
     let target = AutomationTarget::HostedEffect {
         effect: HostedEffect::Track(panel.device()),
         plugin: PLUGIN,
         parameter: 11,
     };
-    // One lane needs two events per block, so 62 breakpoints fill the 64 events beside beat 8.5.
+    // One lane needs two events per block, so 62 breakpoints fill the 64 events beside `beat`.
     let points: Vec<_> = (1..=62)
         .map(|frame| Command::SetAutomationPoint {
             target,
-            beat: 8.5 + f64::from(frame) / 24_000.0,
+            beat: beat + f64::from(frame) / 24_000.0,
             point: Some(AutomationPoint {
                 value: 0.0,
                 curve: 0.0,
@@ -500,6 +506,63 @@ fn f1016_followed_effect_uses_the_same_editable_lane_as_the_picker() {
         panel.ui.app.dispatch(Action::Redo, &panel.ui.ctx);
         assert_eq!(panel.ui.session().document().manifest(), &empty);
     }
+}
+
+/// ArrangementView.Automation.cs 1013-1024 and 1060-1089.
+#[test]
+fn learn_in_the_menu_asks_for_the_plug_in_and_a_touch_picks_its_parameter() {
+    use crate::editor::LearnTarget;
+    const LEARN: &str = "Learn (touch a control in the plug-in)";
+    let mut panel = Panel::new();
+    let session = panel.ui.session();
+    let target = LearnTarget {
+        track: session.track_id(0).unwrap(),
+        device: panel.device(),
+        plugin: PLUGIN,
+    };
+    let master = LearnTarget {
+        track: ndms_session::TrackId::MASTER,
+        device: session.master_audio_device_id(0).unwrap(),
+        plugin: PLUGIN,
+    };
+    let touch = |panel: &mut Panel, target, parameter| {
+        let ws = panel.ui.app.workspace.as_mut().unwrap();
+        ws.arrangement.lanes.touched(target, parameter);
+        panel.frame(vec![]);
+    };
+    for (owner, expected) in [("Channel", target), ("Master", master)] {
+        panel.select(&format!("{owner} automation destination"));
+        let menu = panel.find("Audio FX 1 · Test effect");
+        panel.frame(vec![Event::PointerMoved(menu)]);
+        panel.frame(vec![]);
+        panel.select(LEARN);
+        let lanes = &mut panel.ui.app.workspace.as_mut().unwrap().arrangement.lanes;
+        assert_eq!(lanes.take_learn(), Some(expected), "{owner}");
+        assert_eq!(lanes.take_learn(), None);
+        assert!(!visible(&panel.frame(vec![]), LEARN), "the menu closes");
+        panel.find(&format!("{owner} automation · Volume"));
+        touch(&mut panel, expected, 77);
+        panel.find(&format!("{owner} automation · Cutoff"));
+        // The list has no parameter 78, so the lane keeps its target.
+        touch(&mut panel, expected, 78);
+        panel.find(&format!("{owner} automation · Cutoff"));
+    }
+    assert!(!panel.ui.session().can_undo());
+
+    // The plug-in moves to the second slot while Learn listens.
+    panel.dispatch(Command::InsertDevice {
+        track: target.track,
+        kind: DeviceKind::Audio,
+        builtin_kind: 4,
+        index: 0,
+    });
+    panel.frame(vec![]);
+    touch(&mut panel, target, 95);
+    let at = panel.find("Channel automation · Mix");
+    panel.double_click(at);
+    let lane = panel.ui.session().document().manifest()["tracks"][0]["automation"][0].clone();
+    assert_eq!(lane["deviceIndex"], 1);
+    assert_eq!(lane["pluginParamId"], "vst2-p95");
 }
 
 #[cfg(target_os = "linux")]

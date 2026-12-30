@@ -27,7 +27,7 @@ use crate::devices_editor::{available_devices, device_name, stage_values};
 use crate::settings::Translation;
 use crate::settings::plugin_visibility::{Format, Visibility, duplicate_key, known_vendor};
 use crate::theme;
-use crate::workspace_ui::project_focus;
+use crate::workspace_ui::{project_focus, rows_rest};
 
 const OTHER: &str = "Other";
 const UNKNOWN_VENDOR: &str = "Unknown vendor";
@@ -123,9 +123,10 @@ pub(super) enum SavedAction {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) query: String,
+    /// The next frame puts the keyboard in the search with its text selected.
+    pub(super) focus_search: bool,
     pages: [Page; 3],
     last_instrument: Option<(u64, TrackId)>,
-    pub(super) focus_search: bool,
     filter: tags::Filter,
     notice: Option<String>,
     pub(super) tag_editor: tags::Editor,
@@ -781,20 +782,22 @@ impl State {
         }
         if options.category_chips {
             let has_other = offers_other(&rows, target.plugin_visibility);
-            ui.horizontal_wrapped(|ui| {
-                for category in categories
-                    .iter()
-                    .map(|(name, _)| *name)
-                    .chain(has_other.then_some(OTHER))
-                {
-                    let chip = ui.selectable_label(
-                        page.category == Some(category),
-                        category_text(tr, category),
-                    );
-                    if project_focus(ui, chip).clicked() {
-                        page.category = (page.category != Some(category)).then_some(category);
+            ui.push_id("device-category-chips", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for category in categories
+                        .iter()
+                        .map(|(name, _)| *name)
+                        .chain(has_other.then_some(OTHER))
+                    {
+                        let chip = ui.selectable_label(
+                            page.category == Some(category),
+                            category_text(tr, category),
+                        );
+                        if project_focus(ui, chip).clicked() {
+                            page.category = (page.category != Some(category)).then_some(category);
+                        }
                     }
-                }
+                });
             });
         } else {
             page.category = None;
@@ -960,7 +963,16 @@ impl State {
                 }
                 let group_by_vendor = page.plugins.group_by_vendor;
                 let group_by_source = options.group_by_source;
+                let rest = rows_rest(ui);
                 let mut show_row = |ui: &mut Ui, row: &Row| {
+                    if rest && row.plugin() {
+                        let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
+                        if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
+                            // It counts as one widget, so the ids of the other rows stay.
+                            ui.allocate_space(size);
+                            return;
+                        }
+                    }
                     ui.push_id(&row.key, |ui| {
                         let device_terms = if row.matches_query(options, &terms) {
                             &[][..]
@@ -1049,6 +1061,12 @@ impl State {
                                 }
                             }
                             response.context_menu(|ui| {
+                                let kind = match stage {
+                                    DeviceKind::Instrument => "Instrument",
+                                    DeviceKind::Audio => "Audio effect",
+                                    DeviceKind::Midi => "MIDI effect",
+                                };
+                                super::results::menu_header(ui, &row.name, kind);
                                 changed |= row_menu(ui, &row.key, options, &mut self.tag_editor);
                             });
                         };
@@ -1145,11 +1163,12 @@ impl State {
                                         entry.name
                                     ));
                                 let row = project_focus(ui, row);
+                                let stamp = target.session.stamp();
                                 if !target.blocked
                                     && row.drag_started()
-                                    && let Some(drag) = saved.drag(entry, target.session.stamp())
+                                    && let Some(drag) = saved.drag(entry, stamp)
                                 {
-                                    row.dnd_set_drag_payload(drag);
+                                    device_drop::Source::Saved(drag).start(&row, stamp);
                                 }
                                 preview_rows.record(
                                     &row,
@@ -1159,6 +1178,7 @@ impl State {
                                 let activation = preview_rows.activation(&row);
                                 let mut add = activation.is_some();
                                 row.context_menu(|ui| {
+                                    super::results::menu_header(ui, &entry.name, "Custom device");
                                     changed |= row_menu(ui, &key, options, &mut self.tag_editor);
                                     ui.separator();
                                     if ui
@@ -1212,31 +1232,27 @@ impl State {
                                 if !add || target.blocked {
                                     return;
                                 }
-                                if stage == DeviceKind::Instrument {
-                                    if let Some(payload) = saved.drag(entry, target.session.stamp())
-                                    {
-                                        device_drop::Source::SavedInstrument(payload).queue(
-                                            ui.ctx(),
-                                            target.session.stamp(),
-                                            device_drop::Target::instrument_activation(
-                                                target,
-                                                activation.is_some_and(|modifiers| modifiers.alt),
-                                            ),
-                                        );
-                                        self.notice = None;
-                                    }
+                                self.notice = None;
+                                let to = if stage == DeviceKind::Instrument {
+                                    device_drop::Target::instrument_activation(
+                                        target,
+                                        activation.is_some_and(|modifiers| modifiers.alt),
+                                    )
+                                } else if stage == DeviceKind::Audio && target.master_selected {
+                                    device_drop::Target::Master
+                                } else if new_audio {
+                                    device_drop::Target::NewAudioTrack
                                 } else {
-                                    match saved.activate(
-                                        target.session,
-                                        target.selected_track.filter(|_| !target.master_selected),
-                                        entry,
-                                    ) {
-                                        Ok(command) => {
-                                            commands.push(command);
-                                            self.notice = None;
+                                    match destination {
+                                        Ok((track, _)) => device_drop::Target::track(track),
+                                        Err(error) => {
+                                            self.notice = Some(error.into());
+                                            return;
                                         }
-                                        Err(error) => self.notice = Some(error),
                                     }
+                                };
+                                if let Some(drag) = saved.drag(entry, stamp) {
+                                    device_drop::Source::Saved(drag).queue(ui.ctx(), stamp, to);
                                 }
                             });
                         }
@@ -1412,6 +1428,8 @@ impl State {
     }
 }
 
+const ROW_HEIGHT: f32 = 20.0;
+
 fn device_row(
     ui: &mut Ui,
     stage: DeviceKind,
@@ -1434,7 +1452,7 @@ fn device_row(
     } else {
         detail
     };
-    let size = egui::vec2(width.max(0.0), 20.0);
+    let size = egui::vec2(width.max(0.0), ROW_HEIGHT);
     if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
         // Like the virtual list of Nota, a row outside the view costs no text layout. It still
         // takes the focus, so that the keys and a screen reader reach every row. It is placed as

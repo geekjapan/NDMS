@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, f64::consts::TAU};
 use serde_json::{Value, json};
 
 use super::{Candidate, NoteEdit, items, note_length, object, validate_number};
-use crate::{ClipId, NoteId, SessionError};
+use crate::{AutomationPoint, ClipId, ClipKind, NoteId, SessionError};
 
 const SAMPLES_PER_SECOND: f64 = 200.0;
 const MAX_FRAMES_PER_NOTE: f64 = 120_000.0;
@@ -171,6 +171,168 @@ pub(super) fn generate(
         )?;
     }
     Ok(())
+}
+
+/// Write a trapezoidal vibrato depth envelope to an unused continuous MIDI CC lane on `clip`
+/// (Nota PianoRollView.Vibrato.cs:63-99).
+pub(super) fn generate_controller(
+    edit: &mut Candidate<'_>,
+    clip: ClipId,
+    notes: &[NoteId],
+    controller: u8,
+    depth_percent: f64,
+    delay: f64,
+    fade: f64,
+) -> Result<(), SessionError> {
+    validate_number(
+        depth_percent,
+        0.0,
+        100.0,
+        "vibrato depth must be between 0 and 100 percent",
+    )?;
+    if depth_percent <= 0.0 {
+        return Err(SessionError::InvalidEdit(
+            "vibrato depth must be greater than zero",
+        ));
+    }
+    validate_number(delay, 0.0, 1.0, "vibrato delay out of range")?;
+    validate_number(fade, 0.01, 1.0, "vibrato fade out of range")?;
+    if notes.is_empty() || notes.len() > 4096 {
+        return Err(SessionError::InvalidEdit(
+            "vibrato selection must contain between 1 and 4096 notes",
+        ));
+    }
+    // MidiController.IsReserved / IsSwitch in Nota.Application/Midi/MidiController.cs:20-24.
+    if controller > 119 || matches!(controller, 6 | 38 | 64..=69 | 96..=101) {
+        return Err(SessionError::InvalidEdit(
+            "vibrato controller must be a continuous MIDI CC",
+        ));
+    }
+
+    let pos = edit.clip_position(clip)?;
+    if pos.kind != ClipKind::Midi {
+        return Err(SessionError::InvalidEdit(
+            "vibrato controller requires a MIDI clip",
+        ));
+    }
+    let cc = u16::from(controller);
+    let track = &edit.manifest["tracks"][pos.track];
+    let clip_value = edit.clip(pos);
+    let automated = items(&track["automation"]).iter().any(|lane| {
+        lane["target"] == 7
+            && lane["paramIndex"] == cc
+            && lane["deviceIndex"].as_i64().unwrap_or(-1) == -1
+            && lane["chain"].is_null()
+            && lane["slot"].is_null()
+            && !items(&lane["points"]).is_empty()
+    });
+    let has_points = items(&clip_value["controllers"]).iter().any(|lane| {
+        lane["ctl"] == cc
+            && (lane["channel"].is_null() || matches!(lane["channel"].as_u64(), Some(0 | 1)))
+            && !items(&lane["beats"]).is_empty()
+            && !items(&lane["values"]).is_empty()
+    });
+    if automated || has_points {
+        return Err(SessionError::InvalidEdit(
+            "vibrato controller lane is already in use",
+        ));
+    }
+
+    let clip_length = clip_value["loop"]["end"]
+        .as_f64()
+        .or_else(|| clip_value["lengthBeats"].as_f64())
+        .ok_or(SessionError::MalformedField("clip length"))?;
+    let seconds = seconds_per_beat(&edit.manifest);
+    let beats_per_second = 1.0 / seconds;
+
+    let mut selected = Vec::new();
+    for note in notes.iter().copied().collect::<BTreeSet<_>>() {
+        let (note_pos, index) = edit.note_position(note)?;
+        if edit.ids.clip(note_pos).id != clip {
+            return Err(SessionError::InvalidEdit(
+                "vibrato controller selection spans multiple clips",
+            ));
+        }
+        let source = &edit.clip(note_pos)["notes"][index];
+        if source["muted"].as_bool() == Some(true) {
+            continue;
+        }
+        let start = source["start"].as_f64().unwrap_or(0.0);
+        let length = note_length(source)?;
+        selected.push((start, length, index));
+    }
+    if selected.is_empty() {
+        return Err(SessionError::InvalidEdit(
+            "no eligible notes for vibrato controller",
+        ));
+    }
+    selected.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+    let all_notes = items(&clip_value["notes"]);
+    let depth = depth_percent / 100.0;
+    let mut points: Vec<(f64, AutomationPoint)> = Vec::new();
+    for &(start, length, index) in &selected {
+        let stop = start + length;
+        let overlaps = all_notes.iter().enumerate().any(|(i, other)| {
+            if i == index || other["muted"].as_bool() == Some(true) {
+                return false;
+            }
+            let other_start = other["start"].as_f64().unwrap_or(0.0);
+            let other_end = other_start + other["length"].as_f64().unwrap_or(0.0);
+            other_start < stop && other_end > start
+        });
+        if overlaps {
+            return Err(SessionError::InvalidEdit(
+                "vibrato controller notes must not overlap",
+            ));
+        }
+        let duration = length * seconds;
+        if duration <= delay + 2.0 * fade {
+            continue;
+        }
+        if start < 0.0 || stop > clip_length + 1e-9 {
+            return Err(SessionError::InvalidEdit(
+                "vibrato controller notes must stay inside the clip",
+            ));
+        }
+        let onset = start + delay * beats_per_second;
+        if points.last().is_none_or(|(beat, _)| *beat < onset) {
+            points.push((
+                onset,
+                AutomationPoint {
+                    value: 0.0,
+                    curve: 0.0,
+                },
+            ));
+        }
+        points.push((
+            start + (delay + fade) * beats_per_second,
+            AutomationPoint {
+                value: depth,
+                curve: 0.0,
+            },
+        ));
+        points.push((
+            stop - fade * beats_per_second,
+            AutomationPoint {
+                value: depth,
+                curve: 0.0,
+            },
+        ));
+        points.push((
+            stop,
+            AutomationPoint {
+                value: 0.0,
+                curve: 0.0,
+            },
+        ));
+    }
+    if points.is_empty() {
+        return Err(SessionError::InvalidEdit(
+            "no selected notes are long enough for vibrato controller",
+        ));
+    }
+    crate::curves::replace_controller(edit, clip, cc, &points)
 }
 
 pub(super) fn store(

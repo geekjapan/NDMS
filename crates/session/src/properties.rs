@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    Command, SessionError,
+    Command, SessionError, TrackId,
     edit::{
         Candidate, object, set_bool, set_number, validate_number, validate_position, validate_span,
     },
@@ -112,12 +112,21 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                     "track color must be -1 or a palette index",
                 ));
             }
-            set_integer(
-                edit.track_mut(*track)?,
-                "colorIndex",
-                i64::from(*color_index),
-                -1,
-            )?;
+            let node = if *track == TrackId::MASTER {
+                if *color_index == -1 && manifest["master"].is_null() {
+                    return Ok(());
+                }
+                let master = object(manifest, "project")?
+                    .entry("master")
+                    .or_insert_with(|| json!({}));
+                if master.is_null() {
+                    *master = json!({});
+                }
+                master
+            } else {
+                edit.track_mut(*track)?
+            };
+            set_integer(node, "colorIndex", i64::from(*color_index), -1)?;
         }
         SetPianoFold { track, on } => set_piano_fold(edit.track_mut(*track)?, *on)?,
         SetGroupLink { track, on } => {

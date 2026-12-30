@@ -47,7 +47,9 @@ fn f1926_startup_paints_progress_only_while_preparation_is_pending() {
     assert!(!has_label(&pending, "Open a project"));
     assert!(app.workspace.is_none());
 
-    send.send(Prepared::read(Vec::new(), None)).ok().unwrap();
+    send.send(Prepared::read(Vec::new(), None, None))
+        .ok()
+        .unwrap();
     let ready = frame(&ctx, &mut app, RawInput::default());
     assert!(!has_label(&ready, "Preparing workspace…"));
     assert!(has_label(&ready, "Open a project"));
@@ -213,7 +215,9 @@ fn startup_keeps_window_controls_and_honors_quit_while_preparing() {
     );
     assert!(app.exit_approved);
 
-    send.send(Prepared::read(Vec::new(), None)).ok().unwrap();
+    send.send(Prepared::read(Vec::new(), None, None))
+        .ok()
+        .unwrap();
     let approved = frame(&ctx, &mut app, close_input());
     assert!(
         approved.viewport_output[&ViewportId::ROOT]

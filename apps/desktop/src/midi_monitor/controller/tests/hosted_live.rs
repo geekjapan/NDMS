@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ndms_plugins::{ApprovedBinary, BinaryFormat, PluginId};
 use ndms_project::ProjectDocument;
-use ndms_session::{Command, DeviceId, DeviceKind};
+use ndms_session::{AutomationTarget, Command, DeviceId, DeviceKind};
 use serde_json::json;
 
 use super::*;
@@ -353,14 +353,11 @@ impl Rig {
 
     /// Values of the lane on one device's first parameter.
     fn lane(&self, index: usize) -> Vec<f64> {
-        self.lane_points(index, "value")
+        self.points(index).map(|(_, value)| value).collect()
     }
 
-    fn lane_beats(&self, index: usize) -> Vec<f64> {
-        self.lane_points(index, "beat")
-    }
-
-    fn lane_points(&self, index: usize, key: &str) -> Vec<f64> {
+    /// The beats and values of a device's lane.
+    fn points(&self, index: usize) -> impl Iterator<Item = (f64, f64)> {
         let device = [-1, 0][index];
         self.owner(index)["automation"]
             .as_array()
@@ -369,8 +366,58 @@ impl Rig {
             .find(|lane| lane["deviceIndex"] == device)
             .into_iter()
             .flat_map(|lane| lane["points"].as_array().unwrap())
-            .map(|point| point[key].as_f64().unwrap())
-            .collect()
+            .map(|point| ["beat", "value"].map(|key| point[key].as_f64().unwrap()))
+            .map(|[beat, value]| (beat, value))
+    }
+
+    /// The lane that the arrangement shows on a device's track.
+    fn shown_lane(&mut self, index: usize) -> String {
+        let owner = if self.on_master(index) {
+            "Master"
+        } else {
+            self.session().document().manifest()["tracks"][0]["name"]
+                .as_str()
+                .unwrap()
+        };
+        let prefix = format!("{owner} automation · ");
+        // The arrangement follows a move once it has been drawn, so the lane changes a frame later.
+        self.frame();
+        let app = &mut self.app;
+        self.ctx.enable_accesskit();
+        let output = self.ctx.run(Default::default(), |ctx| {
+            eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
+        });
+        self.ctx.disable_accesskit();
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let mut labels = tree.nodes.iter().filter_map(|(_, node)| node.label());
+        let shown = labels.find_map(|label| label.strip_prefix(&prefix));
+        shown.unwrap().to_owned()
+    }
+
+    /// Show automation, with the volume lane of the effect's track.
+    fn show_volume(&mut self) {
+        let target = if self.on_master(1) {
+            AutomationTarget::MasterVolume
+        } else {
+            AutomationTarget::Volume {
+                track: self.track(1),
+            }
+        };
+        let workspace = self.app.workspace.as_mut().unwrap();
+        workspace.arrangement.set_automation_mode(true);
+        (workspace.arrangement).follow_automation_control(
+            &workspace.session,
+            &workspace.song,
+            target,
+        );
+        assert_eq!(self.shown_lane(1), "Volume");
+    }
+
+    fn parameter_name(&self, index: usize) -> String {
+        let device = self.device(index);
+        let mut playing = self.app.playback.playing_devices(self.session());
+        let playing = playing.find(|playing| playing.device.id == device).unwrap();
+        playing.info.parameters[0].name.clone()
     }
 
     #[track_caller]
@@ -480,6 +527,7 @@ impl Rig {
     #[track_caller]
     fn level(&mut self) -> f32 {
         let deadline = Instant::now() + WAIT;
+        let mut spoiled = 0;
         loop {
             self.until("the graph", |rig| {
                 rig.app.playback.studio_ready(rig.session())
@@ -489,7 +537,11 @@ impl Rig {
             let mut capture = self.app.playback.capture_test_master(session);
             let mut frames = [[0.0; 2]; 4096];
             while capture.available_frames() < frames.len() {
-                assert!(Instant::now() < deadline, "the output stopped");
+                assert!(
+                    Instant::now() < deadline,
+                    "only {} frames in time, after {spoiled} readings with missed blocks",
+                    capture.available_frames()
+                );
                 std::thread::sleep(Duration::from_millis(2));
             }
             capture.read(&mut frames);
@@ -498,6 +550,7 @@ impl Rig {
             if self.underruns() == underruns {
                 return frames[4095][0];
             }
+            spoiled += 1;
             assert!(Instant::now() < deadline, "the worker keeps missing blocks");
         }
     }
@@ -534,6 +587,24 @@ impl Rig {
         }
         // The new worker is heard shortly before the next frame can reach its controls.
         self.until("both plug-ins to accept controls", |rig| rig.all_play());
+    }
+
+    /// The level that plays from `beat`. The transport moves on while a busy machine misses blocks,
+    /// so every reading starts there again.
+    #[track_caller]
+    fn settle_from(&mut self, beat: f64, expected: f32) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.act(Action::Seek(beat));
+            let level = self.level();
+            if (level - expected).abs() < 1.0e-4 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected level {expected} from beat {beat}, played {level}"
+            );
+        }
     }
 
     fn underruns(&self) -> u64 {
@@ -609,11 +680,13 @@ fn moves_play_without_an_editor(format: BinaryFormat, place: Place) {
     let full = rig.full();
     let before = rig.session().stamp();
     let states = [0, 1].map(|index| rig.state(index).unwrap().to_owned());
+    rig.show_volume();
 
     // A move plays at once and stays out of the project until the movement ends.
     for value in (64..127).rev() {
         rig.turn(EFFECT_CC, value);
     }
+    assert_eq!(rig.shown_lane(1), rig.parameter_name(1));
     assert_eq!(rig.session().stamp(), before);
     assert!(rig.app.dirty());
     let moved = Instant::now();
@@ -625,7 +698,9 @@ fn moves_play_without_an_editor(format: BinaryFormat, place: Place) {
     assert_ne!(rig.state(1), Some(states[1].as_str()));
     assert_eq!(rig.state(0), Some(states[0].as_str()));
     rig.settle(full * norm(64));
+    rig.show_volume();
     rig.turn(INSTRUMENT_CC, 32);
+    assert_eq!(rig.shown_lane(0), rig.parameter_name(0));
     rig.settle(full * norm(64) * norm(32));
     rig.commit();
 
@@ -667,6 +742,8 @@ fn moves_play_without_an_editor(format: BinaryFormat, place: Place) {
     let mut frames = vec![[0.0; 2]; 32_768];
     let count = capture.read(&mut frames);
     assert!(count > 0);
+    // Count the blocks missed up to the end of this reading.
+    rig.frame();
     if rig.underruns() == underruns {
         assert_eq!(capture.dropped_frames(), 0);
         assert!(frames[..count].iter().all(|frame| *frame == frames[0]));
@@ -948,17 +1025,10 @@ fn moves_record_into_a_lane(format: BinaryFormat, place: Place) {
     rig.app
         .replace(ProjectDocument::open(&path).unwrap(), &rig.ctx);
     rig.play();
-    rig.settle(full);
-    // A busy machine records the lanes over a longer time, and they need as long to play.
-    let end = [0, 1]
-        .into_iter()
-        .flat_map(|index| rig.lane_beats(index))
-        .fold(0.0, f64::max);
-    while rig.app.playback.playing && rig.app.playback.beat < end {
-        rig.frame();
-        std::thread::sleep(Duration::from_millis(4));
-    }
-    rig.settle(level);
+    let recorded: Vec<_> = (0..2).flat_map(|index| rig.points(index)).collect();
+    let end = recorded.iter().map(|(beat, _)| *beat).fold(0.0, f64::max);
+    rig.settle_from(0.0, full);
+    rig.settle_from(end + 1.0, level);
 }
 
 #[test]
@@ -1025,7 +1095,9 @@ fn master_moves_play_without_an_editor(format: BinaryFormat) {
     assert!(!rig.app.device_editor.has_plugin_editor());
     let full = rig.full();
     let saved = rig.state(1).unwrap().to_owned();
+    rig.show_volume();
     rig.turn(EFFECT_CC, 64);
+    assert_eq!(rig.shown_lane(1), rig.parameter_name(1));
     rig.settle(full * norm(64));
     rig.commit();
     assert_ne!(rig.state(1), Some(saved.as_str()));

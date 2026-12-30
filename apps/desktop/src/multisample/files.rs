@@ -14,7 +14,10 @@ use std::sync::{Arc, mpsc};
 use eframe::egui::Context;
 use ndms_instruments::mosaic_sfz;
 use ndms_mcp::{SfzSamples, multisample_pitch, multisample_pitches_wanted};
-use ndms_session::PreparedFactoryMosaicPreset;
+use ndms_session::{
+    Command, CommandSnapshot, DeviceKind, EditPreview, PreparedFactoryMosaicPreset, TrackId,
+    TrackKind, TrackReservation,
+};
 
 use crate::devices_editor::open_sample;
 
@@ -297,10 +300,21 @@ pub(super) struct Load {
     pub(super) samples: Vec<PathBuf>,
 }
 
+pub(super) enum PreviewDestination {
+    Replace(TrackId),
+    NewTrack(TrackReservation),
+}
+
+pub(super) struct PreviewTarget {
+    pub(super) snapshot: CommandSnapshot,
+    pub(super) destination: PreviewDestination,
+}
+
 pub(super) struct Created {
     pub(super) count: usize,
     pub(super) name: String,
     pub(super) preset: Result<PreparedFactoryMosaicPreset, String>,
+    pub(super) preview: Option<(EditPreview, TrackId)>,
 }
 
 /// Write the presets as Nota does. A preset of the same name is replaced (PresetService.Save).
@@ -308,6 +322,7 @@ pub(super) fn create(
     folder: &Path,
     drafts: &[Draft],
     load: &Load,
+    target: Option<PreviewTarget>,
     progress: &Progress,
 ) -> Result<Created, String> {
     let failed = |error: std::io::Error| format!("Could not save the presets: {error}");
@@ -317,13 +332,19 @@ pub(super) fn create(
         save(folder, draft).map_err(failed)?;
         progress.step();
     }
+    let (preset, preview) =
+        match prepare_with_preview(&load.program, &load.samples, target, progress) {
+            Ok((preset, preview)) => (Ok(preset), preview),
+            Err(error) => (Err(error), None),
+        };
     Ok(Created {
         count: drafts.len(),
         name: drafts
             .first()
             .map(|draft| draft.name.clone())
             .unwrap_or_default(),
-        preset: prepare(&load.program, &load.samples, progress),
+        preset,
+        preview,
     })
 }
 
@@ -399,12 +420,14 @@ pub(super) fn reference(path: &Path, samples: Option<&Path>) -> String {
 }
 
 /// Convert the samples one at a time, so that a large instrument does not fill the memory. The
-/// zones of a file that cannot be read are left out and counted.
-pub(super) fn prepare(
+/// zones of a file that cannot be read are left out and counted. When `target` is given, also
+/// build the session `EditPreview` on this background thread so the UI thread only commits.
+fn prepare_with_preview(
     program: &str,
     paths: &[PathBuf],
+    target: Option<PreviewTarget>,
     progress: &Progress,
-) -> Result<PreparedFactoryMosaicPreset, String> {
+) -> Result<(PreparedFactoryMosaicPreset, Option<(EditPreview, TrackId)>), String> {
     let mut samples = SfzSamples::default();
     let mut slots = Vec::with_capacity(paths.len());
     let mut next = 0..;
@@ -420,13 +443,72 @@ pub(super) fn prepare(
     if !slots.iter().any(Option::is_some) {
         return Err("None of the samples could be read.".into());
     }
+    let names: Vec<_> = paths.iter().map(|path| name(path)).collect();
+    let program = ndms_instruments::mosaic_program_with_named_roots(program, &names);
     let program = if slots.contains(&None) {
-        ndms_instruments::mosaic_program_with_samples(program, &slots)
+        ndms_instruments::mosaic_program_with_samples(&program, &slots)
     } else {
-        program.to_owned()
+        program
     };
-    PreparedFactoryMosaicPreset::from_import(program, samples.into_files(), Vec::new())
-        .map_err(|error| error.to_string())
+    let preset =
+        PreparedFactoryMosaicPreset::from_import(program, samples.into_files(), Vec::new())
+            .map_err(|error| error.to_string())?;
+    let preview = target.and_then(|target| {
+        let (track, commands) = match target.destination {
+            PreviewDestination::Replace(track) => (
+                track,
+                vec![Command::LoadFactoryMosaicPreset {
+                    track,
+                    chain: None,
+                    preset: preset.clone(),
+                }],
+            ),
+            PreviewDestination::NewTrack(reservation) => {
+                let track = reservation.id();
+                (
+                    track,
+                    vec![
+                        Command::CreateReservedTrack {
+                            reservation,
+                            kind: TrackKind::Instrument,
+                            name: TrackKind::DEFAULT_INSTRUMENT_NAME.to_owned(),
+                        },
+                        Command::InsertDevice {
+                            track,
+                            kind: DeviceKind::Instrument,
+                            builtin_kind: 17,
+                            index: 0,
+                        },
+                        Command::LoadFactoryMosaicPreset {
+                            track,
+                            chain: None,
+                            preset: preset.clone(),
+                        },
+                        Command::CreateMidiClip {
+                            track,
+                            start_beat: 0.0,
+                            length_beats: 4.0,
+                        },
+                    ],
+                )
+            }
+        };
+        target
+            .snapshot
+            .preview(&commands)
+            .ok()
+            .map(|preview| (preview, track))
+    });
+    Ok((preset, preview))
+}
+
+#[cfg(test)]
+pub(super) fn prepare(
+    program: &str,
+    paths: &[PathBuf],
+    progress: &Progress,
+) -> Result<PreparedFactoryMosaicPreset, String> {
+    prepare_with_preview(program, paths, None, progress).map(|(preset, _)| preset)
 }
 
 /// One sample across the whole keyboard, at the note its name gives (MosaicProgram.Single).
@@ -435,13 +517,15 @@ pub(crate) fn prepare_single(
     cancelled: impl Fn() -> bool,
 ) -> Result<PreparedFactoryMosaicPreset, String> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let file_name = name(path);
     let program = format!(
         "mosaic 1\nname {}\nsource sample {}\ngroup name=Sample\nfile {}0\nzone f=0 root={}\n",
         ndms_mcp::mosaic_escape(&stem),
-        ndms_mcp::mosaic_escape(&name(path)),
+        ndms_mcp::mosaic_escape(&file_name),
         ndms_instruments::MOSAIC_SAMPLE_PREFIX,
-        crate::analysis::detect_root(&name(path)).unwrap_or(60),
+        ndms_instruments::detect_root(&file_name).unwrap_or(60),
     );
+    let program = ndms_instruments::mosaic_program_with_named_roots(&program, &[file_name]);
     let mut samples = SfzSamples::default();
     let file = open_sample(path).map_err(|error| format!("{} · {error}", name(path)))?;
     if !samples.add(file, cancelled)? {

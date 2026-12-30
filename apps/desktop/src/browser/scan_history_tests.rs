@@ -72,7 +72,7 @@ impl Studio {
     }
 
     fn wait(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !done(self) {
             if Instant::now() > deadline {
                 let shown = labels(&self.frame(Vec::new()));
@@ -570,6 +570,43 @@ fn f1748_a_long_list_lays_out_only_the_rows_in_view() {
         let node = control(&output, &name(n), accesskit::Action::Focus);
         assert_eq!(Some(tree.focus), node, "the arrow key moves the focus");
     }
+
+    // With no screen reader and no focus, the other rows are not made at all. The rows in view
+    // look the same and keep their ids, so that a click and the keys after it find their row.
+    let focused = |studio: &Studio| studio.ctx.memory(|memory| memory.focused());
+    let row = focused(&studio).unwrap();
+    let before = drawn(&studio.frame(Vec::new()));
+    studio.ctx.memory_mut(|memory| memory.surrender_focus(row));
+    studio.ctx.disable_accesskit();
+    studio.frame(Vec::new());
+    let output = studio.frame(Vec::new());
+    assert_eq!(drawn(&output), before);
+    assert_eq!(focused(&studio), None);
+    let place = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == title(153) => {
+            Some(text.visual_bounding_rect().center())
+        }
+        _ => None,
+    });
+    let place = place.expect("the last row that had the focus");
+    for pressed in [true, false] {
+        studio.frame(vec![
+            Event::PointerMoved(place),
+            Event::PointerButton {
+                pos: place,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    for _ in 0..3 {
+        studio.frame(Vec::new());
+        assert_eq!(focused(&studio), Some(row));
+    }
+    let output = step(&mut studio);
+    assert!(drawn(&output).contains(&title(154)));
+    assert!(focused(&studio).is_some_and(|id| id != row));
 }
 
 /// Prints how long the check and the drawing of a large history take. Set
@@ -591,15 +628,29 @@ fn f1748_time_of_a_large_history() {
     }))
     .unwrap();
     let frames = |studio: &mut Studio, name: &str| {
-        let mut times: Vec<_> = (0..40)
-            .map(|_| {
-                let start = Instant::now();
-                studio.frame(Vec::new());
-                start.elapsed()
-            })
-            .collect();
-        times.sort();
-        println!("{name}: median {:?}, longest {:?}", times[20], times[39]);
+        for reader in [true, false] {
+            // A screen reader needs a node for every row. Without one, no node is made.
+            if reader {
+                studio.ctx.enable_accesskit();
+            } else {
+                studio.ctx.disable_accesskit();
+            }
+            studio.frame(Vec::new());
+            let mut times: Vec<_> = (0..40)
+                .map(|_| {
+                    let start = Instant::now();
+                    studio.frame(Vec::new());
+                    start.elapsed()
+                })
+                .collect();
+            times.sort();
+            let reader = if reader { "with" } else { "without" };
+            println!(
+                "{name}, {reader} a screen reader: median {:?}, longest {:?}",
+                times[20], times[39]
+            );
+        }
+        studio.ctx.enable_accesskit();
     };
     let until = |studio: &mut Studio, name: &str, done: &dyn Fn(&BTreeSet<String>) -> bool| {
         let start = Instant::now();

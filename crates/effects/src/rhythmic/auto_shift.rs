@@ -137,6 +137,25 @@ impl AutoShiftScale {
     }
 }
 
+/// Key and Scale as Auto holds them now, if they differ from the saved controls. Auto writes the
+/// key that it follows into both (AutoShift.cpp:757-770). None while another source leads.
+pub fn auto_shift_followed_key(
+    saved: &[f32],
+    observer: &crate::EffectObserver,
+) -> Option<[f32; 2]> {
+    let control = |index: usize| saved.get(index).copied().unwrap_or(DEFAULTS[index]);
+    if control(8) >= 0.25 || control(17) >= 0.5 {
+        return None;
+    }
+    let scope = crate::device_text::scope::<28>(Some(observer))?;
+    let key = (0..12).find(|&key| scope[27] == key as f32)?;
+    let scale = SCALE
+        .iter()
+        .position(|&mask| rotate_mask(mask, key) == scope[26] as u16)?;
+    ((key, scale) != (steps(control(0), 11), steps(control(1), 4)))
+        .then_some([key as f32 / 11.0, scale as f32 * 0.25])
+}
+
 pub(super) fn prepare(
     state: &DeviceState<'_>,
     rate: f64,
@@ -420,6 +439,7 @@ impl Detector {
         let loud = rms > 1.0e-6 && (20.0 * rms.log10()) as f32 > -60.0;
         let mut peak_lag = None;
         let mut global = 0.0_f64;
+        let mut clarity = 0.0;
         if loud {
             self.spectrum[window..nfft].fill([0.0; 2]);
             self.fft(nfft, false);
@@ -441,13 +461,15 @@ impl Detector {
                 }
             }
             let threshold = (0.95 - 0.64 * f64::from(params[15])).clamp(0.3, 0.95);
-            if global > threshold {
-                peak_lag = (min_lag..=max_lag).find(|&lag| {
+            if global > 0.0 {
+                let best = (min_lag..=max_lag).find(|&lag| {
                     let value = self.nsdf[lag];
                     f64::from(value) > global * 0.90
                         && value >= self.nsdf[lag - 1]
                         && value >= self.nsdf[lag + 1]
                 });
+                clarity = best.map_or(0.0, |lag| self.nsdf[lag]);
+                peak_lag = best.filter(|_| global > threshold);
             }
         }
 
@@ -456,9 +478,8 @@ impl Detector {
         let manual_shift =
             (f64::from(params[4]) - 0.5) * 24.0 + (f64::from(params[11]) - 0.5) * 2.0;
         decision.semitones = manual_shift;
-        let mut detected = [0.0_f32; 7];
+        let mut detected = [0.0, 0.0, 0.0, 0.0, clarity, 0.0, 0.0];
         if let Some(lag) = peak_lag {
-            let confidence = self.nsdf[lag];
             let [prev, center, next] =
                 [self.nsdf[lag - 1], self.nsdf[lag], self.nsdf[lag + 1]].map(f64::from);
             let denominator = prev - 2.0 * center + next;
@@ -484,7 +505,7 @@ impl Detector {
                 0.0,
                 (pitch.smoothed + applied) as f32,
                 0.0,
-                confidence,
+                clarity,
                 hz as f32,
                 1.0,
             ];
@@ -725,7 +746,52 @@ impl LevelMatch {
     }
 }
 
+/// Decodes the live `(key, scale)` published in Auto Shift's scope while not learning.
+pub fn auto_shift_live_key(scope: &[f32]) -> Option<(usize, usize)> {
+    if scope.len() < 28 || !scope[15].is_finite() || scope[15] > 0.5 {
+        return None;
+    }
+    let key = scope[27];
+    let mask = scope[26];
+    if !key.is_finite()
+        || !mask.is_finite()
+        || !(0.0..=11.0).contains(&key)
+        || key.fract() != 0.0
+        || !(1.0..=4095.0).contains(&mask)
+    {
+        return None;
+    }
+    let key = key as usize;
+    let rel = rotate_mask(mask.round() as u16, 12 - key);
+    let scale = SCALE.iter().position(|&preset| preset == rel)?;
+    Some((key, scale))
+}
+
 impl AutoShift {
+    fn commit_learn(&mut self) -> Option<crate::AutoShiftKey> {
+        let key = &mut self.detector.key;
+        let learned = if key.learning && key.total >= 0.4 {
+            let (best, scale, _) = key.best_key();
+            self.params[0] = best as f32 / 11.0;
+            self.params[1] = scale as f32 * 0.25;
+            self.params[17] = 0.0;
+            let manual = self.params[8] < 0.25;
+            if manual {
+                self.params[8] = 0.5;
+            }
+            Some(crate::AutoShiftKey {
+                key: best as u8,
+                scale: scale as u8,
+                manual,
+            })
+        } else {
+            None
+        };
+        key.learning = false;
+        self.quiet = QuietFrames::default();
+        learned
+    }
+
     fn grain(&mut self, to: i64, mark: f64, half: f64, formant: f64) {
         let center = self.synthesis.next;
         let first = ((center - half).ceil() as i64).max(to);
@@ -1200,6 +1266,10 @@ impl Processor for AutoShift {
         self.quiet = QuietFrames::default();
     }
 
+    fn commit_auto_shift_learn(&mut self) -> Option<crate::AutoShiftKey> {
+        self.commit_learn()
+    }
+
     fn device_action(&mut self, id: u32, index: i32, _value: f32) -> bool {
         if matches!((id, index), (0, _) | (1, 1))
             && let Some(meter) = &mut self.detector.meter
@@ -1208,32 +1278,24 @@ impl Processor for AutoShift {
                 history.fill(0.);
             }
         }
-        let key = &mut self.detector.key;
         match (id, index) {
             (0, _) => {
+                let key = &mut self.detector.key;
                 *key = KeyAnalysis {
                     learning: key.learning,
                     ..KeyAnalysis::default()
-                }
+                };
             }
             (1, 1) => {
-                *key = KeyAnalysis {
+                self.detector.key = KeyAnalysis {
                     learning: true,
                     ..KeyAnalysis::default()
-                }
+                };
             }
-            (1, 2) => key.learning = false,
-            (1, 0) => {
-                if key.learning && key.total >= 0.4 {
-                    let (best, scale, _) = key.best_key();
-                    self.params[0] = best as f32 / 11.0;
-                    self.params[1] = scale as f32 * 0.25;
-                    self.params[17] = 0.0;
-                    if self.params[8] < 0.25 {
-                        self.params[8] = 0.5;
-                    }
-                }
-                key.learning = false;
+            (1, 2) => self.detector.key.learning = false,
+            (1, _) => {
+                let _ = self.commit_learn();
+                return true;
             }
             _ => return false,
         }

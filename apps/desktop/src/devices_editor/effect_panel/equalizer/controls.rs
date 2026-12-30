@@ -10,7 +10,7 @@ pub(super) const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
 const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
 
 pub(super) fn sidechain(ui: &mut Ui, panel: &mut Panel<'_>) {
-    if let Some(track) = super::super::compact::Controls::new(panel).track {
+    if let Some(track) = panel.key_owner() {
         let label = ui.label(crate::theme::secondary(loc("Sidechain source")));
         panel
             .commands
@@ -65,6 +65,17 @@ pub(super) fn header(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: O
             toggle(ui, panel, collision, "Sidechain collision");
             toggle(ui, panel, layout.piano, "Piano ruler");
             toggle(ui, panel, layout.labels, "Band labels");
+            ui.separator();
+            if ui
+                .add_enabled(
+                    panel.observer.is_some() && panel.card.value["bypassed"] != true,
+                    egui::Button::new("Reset peaks"),
+                )
+                .clicked()
+            {
+                panel.device_action(0, 0, 0.0);
+                ui.close();
+            }
         });
     });
 }
@@ -173,7 +184,7 @@ pub(super) fn band(
                 let thr = panel.value(base + 6);
                 number(ui, panel, base + 6, "Thresh", thr, (1, " dB"), 0.15);
                 toggle(ui, panel, 109 + selected, "Auto threshold");
-                menu(ui, panel, 84 + selected, "Band key", &["Self", "External"]);
+                band_key_menu(ui, panel, selected);
             });
             if view == VIEW_XL {
                 timing(ui, panel, selected);
@@ -194,6 +205,32 @@ pub(super) fn band(
             }
         }
     });
+}
+
+pub(super) fn band_key_menu(ui: &mut Ui, panel: &mut Panel<'_>, selected: usize) {
+    let global_ext = panel.value(81) >= 0.5;
+    let old = usize::from(global_ext || panel.value(84 + selected) >= 0.5);
+    let mut next = old;
+    let response = choice_box(ui, "Band key", &["Self", "External"], 0..2, &mut next);
+    panel.automation(ui, 84 + selected, &response);
+    if next == old {
+        return;
+    }
+    // DynamicEqDeviceBody.cs:331-343: selecting Self while global External key is active
+    // moves all other bands to External and clears the global switch in one edit.
+    if next == 0 {
+        if global_ext {
+            for other in 0..8 {
+                if other != selected {
+                    panel.set(84 + other, 1.0);
+                }
+            }
+            panel.set(81, 0.0);
+        }
+        panel.set(84 + selected, 0.0);
+    } else {
+        panel.set(84 + selected, 1.0);
+    }
 }
 
 fn timing(ui: &mut Ui, panel: &mut Panel<'_>, selected: usize) {

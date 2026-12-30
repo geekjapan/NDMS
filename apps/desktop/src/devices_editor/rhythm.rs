@@ -353,14 +353,21 @@ pub(super) fn show(
                     if let Some((index, value)) = parameter(id) {
                         let (changed, response, touch) =
                             number_with_touch(ui, stamp, label, value, Scale::Normalized);
-                        super::parameters::instrument_control(ui, &response, card, *chain, index);
-                        super::parameters::record_touch(
-                            ui,
-                            card,
-                            *chain,
-                            index,
-                            touch.map(|(value, released)| (f64::from(value as f32), released)),
-                        );
+                        if chain.rack.is_none() {
+                            super::parameters::instrument_control(
+                                ui, &response, card, *chain, index,
+                            );
+                        }
+                        if let Some((value, released)) = touch {
+                            record_drag(
+                                ui,
+                                chain,
+                                RhythmEdit::SetParameters {
+                                    values: vec![(index, value as f32)],
+                                },
+                                released,
+                            );
+                        }
                         if let Some(value) = changed {
                             edit(RhythmEdit::SetParameters {
                                 values: vec![(index, value as f32)],
@@ -500,7 +507,9 @@ fn number(
 ) -> Option<RhythmEdit> {
     let (changed, response, touch) =
         number_with_touch(ui, chain.session.stamp(), label, value, scale);
-    super::parameters::instrument_control(ui, &response, card, *chain, index);
+    if chain.rack.is_none() {
+        super::parameters::instrument_control(ui, &response, card, *chain, index);
+    }
     if let Some((value, released)) = touch {
         record_drag(ui, chain, change(value as f32), released);
     }
@@ -754,7 +763,9 @@ fn sound(
         if sample && let Some((index, value)) = lookup("reverse") {
             let mut reverse = value >= 0.5;
             let response = ui.checkbox(&mut reverse, "Reverse");
-            super::parameters::instrument_control(ui, &response, card, *chain, index);
+            if chain.rack.is_none() {
+                super::parameters::instrument_control(ui, &response, card, *chain, index);
+            }
             if response.changed() {
                 edit(RhythmEdit::SetParameters {
                     values: vec![(index, if reverse { 1.0 } else { 0.0 })],
@@ -934,21 +945,21 @@ fn sound_graph(
                 ];
             }
         }
-        if crate::record::parameters::graph_recording(ui.ctx(), stamp) {
-            // Each axis has its own lane. Keep the release in the same pointer take.
-            for (i, index) in [a, b].into_iter().enumerate() {
-                gesture.moved[i] |= values[i] != gesture.values[i];
-                if gesture.moved[i] {
-                    let change = || RhythmEdit::SetParameters {
-                        values: vec![(index, values[i])],
-                    };
-                    record_drag(ui, chain, change(), input.released);
-                    if input.released {
-                        edit(change());
-                    }
+        let recording = crate::record::parameters::graph_recording(ui.ctx(), stamp);
+        // Each axis has its own lane. Keep the release in the same pointer take.
+        for (i, index) in [a, b].into_iter().enumerate() {
+            gesture.moved[i] |= values[i] != gesture.values[i];
+            if gesture.moved[i] {
+                let change = || RhythmEdit::SetParameters {
+                    values: vec![(index, values[i])],
+                };
+                record_drag(ui, chain, change(), input.released);
+                if recording && input.released {
+                    edit(change());
                 }
             }
-        } else if input.released && values != [x as f32, y as f32] {
+        }
+        if !recording && input.released && values != [x as f32, y as f32] {
             edit(RhythmEdit::SetParameters {
                 values: [(a, values[0], x), (b, values[1], y)]
                     .into_iter()
