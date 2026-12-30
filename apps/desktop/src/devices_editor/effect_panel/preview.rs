@@ -87,6 +87,34 @@ impl Audition {
         }
     }
 
+    pub(super) fn nested_sidechain(
+        &self,
+        session: &ProjectSession,
+        kind: i32,
+    ) -> Option<(TrackId, crate::devices_editor::sidechain::Nested)> {
+        let EffectTarget::Rack { host, child } = self.target? else {
+            return None;
+        };
+        let owner = match host.node {
+            NodeId::Track(index) => session.track_id(index)?,
+            NodeId::Master => TrackId::MASTER,
+        };
+        let host_index = match (child.drum, host.slot) {
+            (Some(outer), _) => ndms_racks::grouping::DRUM_BASE - outer as i32,
+            (None, Some(slot)) => slot as i32,
+            (None, None) => -1,
+        };
+        Some((
+            owner,
+            crate::devices_editor::sidechain::Nested {
+                host: host_index,
+                chain: child.chain,
+                slot: child.slot,
+                kind,
+            },
+        ))
+    }
+
     /// A rack's own control, or a chain's instrument or MIDI device.
     pub(in crate::devices_editor) fn rack_control(
         session: &ProjectSession,

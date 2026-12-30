@@ -351,10 +351,34 @@ impl<'a> RackEditor<'a> {
             slot,
             kind,
         };
-        let label = ui.label(theme::secondary("Sidechain source"));
-        let caption = (label.id, "Internal");
+        let (title, empty) = match kind {
+            26 => ("Carrier track", "None"),
+            10 | 30 => ("MIDI source", "None"),
+            _ => ("Sidechain source", "Internal"),
+        };
+        let label = ui.label(theme::secondary(title));
+        let caption = (label.id, empty);
         if let Some(edit) = sidechain::nested(ui, self.session, self.track, at, caption) {
+            let activate_vocoder_track = kind == 26
+                && matches!(
+                    &edit,
+                    RackEdit::SetSidechain {
+                        source: Some(_),
+                        tap_pre: None,
+                        ..
+                    }
+                );
             self.apply(edit);
+            if activate_vocoder_track {
+                // VocoderDeviceBody.cs:222-223: picking a carrier track switches Carrier to Track.
+                self.apply(RackEdit::SetDeviceParameter {
+                    chain,
+                    kind: DeviceKind::Audio,
+                    slot,
+                    index: 8,
+                    value: 1.0,
+                });
+            }
         }
     }
 
