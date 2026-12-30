@@ -1300,6 +1300,85 @@ fn f0463_master_headers_move_copy_reorder_and_restore_master_in_the_dock() {
 }
 
 #[test]
+fn f0317_modular_headers_take_browser_effects_on_tracks_returns_and_master() {
+    // Modular shows the Arrangement's own column, which takes drops on the tracks, on the
+    // footer and below the tracks (ArrangementView.cs:426-429, 473-476).
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[
+            {"type":0,"name":"Shown"},
+            {"type":0,"name":"Other"},
+            {"type":2,"name":"Room","returnIndex":0}
+        ]}),
+        Tab::AudioEffects,
+    );
+    app.view = crate::View::Modular;
+    let shown = session(&app).track_id(0).unwrap();
+    app.dispatch(Action::SelectTrack(shown), &ctx);
+    let frame = desktop_draw(&ctx, &mut app, Vec::new());
+    let diagram = text_position(&frame, "Track diagram").unwrap();
+    desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, true));
+    desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, false));
+    let frame = search(&ctx, &mut app, "Master Til");
+    let effect = text_position(&frame, "Master Tilt").unwrap();
+    for (name, path) in [
+        ("Other", "/tracks/1/devices/0/preset/id"),
+        ("Room", "/tracks/2/devices/0/preset/id"),
+        ("Master", "/master/devices/0/preset/id"),
+    ] {
+        let before = session(&app).stamp();
+        let frame = desktop_draw(&ctx, &mut app, Vec::new());
+        let header = bounds(&frame, &format!("Arrangement volume {name}")).center();
+        drop(&ctx, &mut app, effect, header);
+        let manifest = session(&app).document().manifest();
+        assert_eq!(
+            manifest.pointer(path).and_then(|id| id.as_str()),
+            Some("eq/Master Tilt"),
+            "{name}"
+        );
+        assert_eq!(session(&app).stamp().revision, before.revision + 1);
+    }
+    assert!(
+        session(&app).document().manifest()["tracks"][0]["devices"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "the shown track keeps its own devices"
+    );
+}
+
+#[test]
+fn f0317_modular_headers_refuse_instruments_on_returns_and_add_tracks_below() {
+    // An instrument has no home on a Return, while dropping below the tracks starts a new one
+    // (ArrangementView.cs:426-429, 1644-1645).
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[
+            {"type":0,"name":"Shown"},
+            {"type":2,"name":"Room","returnIndex":0}
+        ]}),
+        Tab::Instruments,
+    );
+    app.view = crate::View::Modular;
+    let frame = search(&ctx, &mut app, "Vol");
+    let volt = text_position(&frame, "Volt").unwrap();
+    let before = session(&app).document().manifest().clone();
+    let room = bounds(&frame, "Arrangement volume Room").center();
+    drop(&ctx, &mut app, volt, room);
+    assert_eq!(session(&app).document().manifest(), &before);
+
+    let frame = desktop_draw(&ctx, &mut app, Vec::new());
+    let shown = bounds(&frame, "Arrangement volume Shown");
+    let room = bounds(&frame, "Arrangement volume Room");
+    let below = egui::pos2(shown.center().x, shown.bottom().midpoint(room.top()));
+    drop(&ctx, &mut app, volt, below);
+    let after = session(&app).document().manifest();
+    assert_eq!(after["tracks"].as_array().unwrap().len(), 3);
+    assert_eq!(after["tracks"][2]["instrument"]["kind"], 6);
+}
+
+#[test]
 fn f0463_browser_master_drop_still_selects_master_and_reopens_its_headers_in_inspector() {
     let ctx = context();
     let mut app = desktop(

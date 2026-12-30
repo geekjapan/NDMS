@@ -109,6 +109,17 @@ impl ModularHeaders<'_> {
                         }) {
                             hovered = Some((track.id, visible));
                         }
+                        // The column takes drops as it does beside the timeline (ArrangementView.cs:426).
+                        let beat = arrangement.first_beat;
+                        if device_drop::timeline_drop(
+                            ui, visible, session, track.id, 0, beat, false,
+                        ) {
+                            device_drop::highlight(ui, visible, None);
+                        }
+                        if track.kind == "MIDI" {
+                            let drop = KitDrop::take(ui, visible, session.stamp(), Some(track.id));
+                            result.kit_drop = drop.or(result.kit_drop.take());
+                        }
                         let edge = Rect::from_min_size(rect.right_bottom(), egui::Vec2::ZERO);
                         arrangement.row_resize_handles(
                             ui,
@@ -140,6 +151,11 @@ impl ModularHeaders<'_> {
                             row.top(),
                             Stroke::new(1.0, themed(LINE)),
                         );
+                        let visible = row.intersect(footer.view);
+                        let target = device_drop::Target::Master;
+                        if device_drop::drop_on(ui, visible, session, target, None, None) {
+                            device_drop::highlight(ui, visible, None);
+                        }
                         let edge = Rect::from_min_size(row.right_bottom(), egui::Vec2::ZERO);
                         arrangement.sizing.master_handles(ui, row, edge);
                     });
@@ -153,6 +169,22 @@ impl ModularHeaders<'_> {
                     0.,
                     |ui, range, top| cards(ui, false, range, top),
                 );
+                let below = Rect::from_min_max(
+                    pos2(
+                        body.left(),
+                        (scroll.inner + rows.bottom()).max(scroll.inner_rect.top()),
+                    ),
+                    scroll.inner_rect.max,
+                );
+                if below.is_positive() {
+                    let target = device_drop::Target::NewTrack {
+                        beat: arrangement.first_beat,
+                        after: None,
+                    };
+                    device_drop::drop_on(ui, below, session, target, None, None);
+                    let drop = KitDrop::take(ui, below, session.stamp(), None);
+                    result.kit_drop = drop.or(result.kit_drop.take());
+                }
                 let mut pane = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt("modular-returns")
@@ -187,6 +219,7 @@ impl ModularHeaders<'_> {
             });
         arrangement.sizing.column_handle(ui, bounds, columns);
         input.commands.extend(result.commands);
+        input.kit_drop = result.kit_drop;
         input.add_track = result.add_track;
         input.track_navigation = result.track_navigation;
         if let Some((edit, tracks)) = result.track_edit {

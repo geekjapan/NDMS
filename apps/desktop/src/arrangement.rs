@@ -1777,8 +1777,10 @@ impl Arrangement {
                         length_beats: meter.beats_per_bar(),
                     });
                 }
-                if (track.kind == "Audio"
-                    || !egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx()))
+                // Files and samples belong on tracks, not on a Return (ArrangementView.cs:1644-1645).
+                if !pinned
+                    && (track.kind == "Audio"
+                        || !egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx()))
                     && let Some((drop, pointer)) = take_arrangement_audio_drop(ui, lane, clips_row)
                 {
                     result.audio_drop = Some((
@@ -1787,7 +1789,7 @@ impl Arrangement {
                         self.snap_beat(song, canonical_scale.beat(pointer.x)),
                     ));
                 }
-                if let Some((drop, pointer)) = crate::midi_drop::take(ui, row) {
+                if !pinned && let Some((drop, pointer)) = crate::midi_drop::take(ui, row) {
                     result.midi_drop = Some((
                         drop,
                         Some(track.id),
