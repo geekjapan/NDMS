@@ -449,9 +449,7 @@ fn f2315_set_mosaic_zone_adds_a_zone_for_a_shared_sample_only() {
 
     // An unshared path cannot be used even when a sample is shared, and cannot be caught.
     let bad = source.replace("ndms-sample:a1", "/etc/passwd");
-    let bad_caught = format!(
-        "tool({{can:'change', run() {{ try {{ nota.set_mosaic_zone({{trackId:nota.get_overview().tracks[0].id,zone:-1,sampleFile:'/etc/passwd'}}); }} catch (e) {{ return 'caught'; }} }}}});"
-    );
+    let bad_caught = "tool({can:'change', run() { try { nota.set_mosaic_zone({trackId:nota.get_overview().tracks[0].id,zone:-1,sampleFile:'/etc/passwd'}); } catch (e) { return 'caught'; } }});".to_owned();
     for source in [bad, bad_caught] {
         host.approve(Fingerprint::of(&source).unwrap());
         let run = host

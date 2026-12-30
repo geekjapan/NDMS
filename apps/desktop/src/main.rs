@@ -419,9 +419,6 @@ impl Modal {
             | Self::ExportFailed { .. }
             | Self::Recovery
             | Self::Rename { .. } => false,
-            // It saves the project as it stands when the owner agrees.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            Self::ReplaceProject { .. } => false,
         }
     }
 }

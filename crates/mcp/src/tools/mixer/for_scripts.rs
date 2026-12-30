@@ -22,6 +22,9 @@ pub struct ControllerReadSnapshot {
     pub focus: Value,
 }
 
+pub type SharedMidiInputRoute = (String, String, String, &'static str);
+pub type SharedMidiOutputRoute = (String, String, String);
+
 pub struct LiveReadPublication {
     output: Option<(crate::SelectedMidiOutput, crate::ScriptMidiAccess)>,
     midi_inputs: Vec<crate::SelectedMidiInput>,
@@ -171,12 +174,7 @@ impl LiveReadPublication {
     /// Shared MIDI input and output ports visible to scripts under the current grant (F2315-7).
     /// Returns `(inputs, outputs)` where each input is `(project_uid, handle, name, availability)`
     /// and each output is `(project_uid, handle, name)`.
-    pub fn shared_midi_routes(
-        &self,
-    ) -> (
-        Vec<(String, String, String, &'static str)>,
-        Vec<(String, String, String)>,
-    ) {
+    pub fn shared_midi_routes(&self) -> (Vec<SharedMidiInputRoute>, Vec<SharedMidiOutputRoute>) {
         if !self.is_current() {
             return (Vec::new(), Vec::new());
         }

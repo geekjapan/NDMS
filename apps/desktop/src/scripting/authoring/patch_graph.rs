@@ -715,10 +715,10 @@ impl Editor {
                                 query.is_empty() && self.folded_groups.contains(group_name);
                             let caret = if folded { "▸" } else { "▾" };
                             let header = format!("{caret} {group_name} ({})", items.len());
-                            if ui.selectable_label(false, header).clicked() {
-                                if !self.folded_groups.remove(group_name) {
-                                    self.folded_groups.insert(group_name.to_owned());
-                                }
+                            if ui.selectable_label(false, header).clicked()
+                                && !self.folded_groups.remove(group_name)
+                            {
+                                self.folded_groups.insert(group_name.to_owned());
                             }
                             if folded {
                                 continue;
