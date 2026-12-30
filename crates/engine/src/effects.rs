@@ -375,6 +375,20 @@ impl Effects {
                 rack,
                 control,
             } => self.touch_rack_control(tracks, (node, rack, control), parameter, value),
+            EffectTarget::Instrument { track } => {
+                if let Some(TrackSource::Instrument(source)) = tracks.get_mut(track)
+                    && let crate::rack::TrackInstrument::Leaf(leaf) = &mut source.instrument
+                {
+                    leaf.preview_parameter(parameter as usize, value);
+                }
+            }
+            EffectTarget::Midi { track, slot } => {
+                if let Some(TrackSource::Instrument(source)) = tracks.get_mut(track)
+                    && let Some((chain, slot)) = source.chain.leaf_mut_at(slot)
+                {
+                    chain.preview_parameter(slot, parameter as usize, value);
+                }
+            }
             EffectTarget::RhythmVoice { track, voice, slot } => {
                 if let Some(TrackSource::Instrument(source)) = tracks.get_mut(track)
                     && let crate::rack::TrackInstrument::Leaf(leaf) = &mut source.instrument

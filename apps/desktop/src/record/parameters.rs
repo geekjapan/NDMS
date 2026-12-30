@@ -351,20 +351,8 @@ impl ParameterRecording {
             .chain(&self.pointer)
             .filter(|pass| pass.stamp == stamp)
             .filter_map(|pass| {
-                let (device, param) = match pass.target {
-                    AutomationTarget::Device { device, param } => (device, param),
-                    AutomationTarget::MasterDevice { index, param } => {
-                        (session.master_audio_device_id(index)?, param)
-                    }
-                    _ => return None,
-                };
-                Some((
-                    ndms_engine::EffectTarget::Insert(crate::devices_editor::insert_id(
-                        session, device,
-                    )?),
-                    u32::try_from(param).ok()?,
-                    pass.samples.last()?.value as f32,
-                ))
+                let (target, index) = crate::devices_editor::lane_target(session, pass.target)?;
+                Some((target, index, pass.samples.last()?.value as f32))
             })
             .collect()
     }

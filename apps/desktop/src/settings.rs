@@ -1357,6 +1357,8 @@ impl Language {
             crate::FINISH_RECORDING => {
                 "録音を終了してから、プロジェクトや再生位置を変更してください。"
             }
+            crate::FINISH_DIALOG => "先にコンピューターのダイアログを閉じてください。",
+            crate::FINISH_STRATA => "Strata の録音を終了してから、プロジェクトを変更してください。",
             "Finish recording before running this command." => {
                 "録音を終了してから、このコマンドを実行してください。"
             }
