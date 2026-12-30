@@ -63,9 +63,34 @@ pub(crate) fn map_mix_previews(
     stereo_map::mix_previews(ctx, stamp).chain(track_faders::take_touch(ctx, stamp))
 }
 
-/// Let the output follow a master fader while it is held, as `CreateMasterFader` in Nota does.
-pub(crate) fn hold_master_volume(ctx: &egui::Context, stamp: Stamp, volume: f64) {
-    track_faders::hold(ctx, stamp, ndms_remote::Fader::MasterVolume, volume);
+/// Let the output and an armed automation pass follow a master fader while it is held, as
+/// `CreateMasterFader` in Nota does for the bar and the menu.
+pub(crate) fn touch_master_volume(
+    ui: &Ui,
+    stamp: Stamp,
+    response: &egui::Response,
+    volume: f64,
+    original: f64,
+) {
+    if let Some((volume, released)) = pointer_touch(ui, response, volume, original) {
+        write_master_volume(ui, stamp, volume, released);
+    }
+}
+
+fn write_master_volume(ui: &Ui, stamp: Stamp, volume: f64, released: bool) {
+    if !released {
+        track_faders::hold(ui.ctx(), stamp, ndms_remote::Fader::MasterVolume, volume);
+    }
+    let command = Command::SetMasterVolume { volume };
+    crate::record::parameters::touch(ui.ctx(), stamp, command, released);
+}
+
+pub(crate) fn gain_text(gain: f64) -> String {
+    numeric::Scale::Gain.format(gain)
+}
+
+pub(crate) fn parse_gain(text: &str, max: f64) -> Option<f64> {
+    numeric::Scale::Gain.parse(text, max)
 }
 
 pub(crate) fn view_selector(ui: &mut Ui) {
@@ -1479,15 +1504,7 @@ fn master(
                 stamp,
             );
             if let Some((volume, released)) = touch {
-                if !released {
-                    hold_master_volume(ui.ctx(), stamp, volume);
-                }
-                crate::record::parameters::touch(
-                    ui.ctx(),
-                    stamp,
-                    Command::SetMasterVolume { volume },
-                    released,
-                );
+                write_master_volume(ui, stamp, volume, released);
             }
             Control {
                 session,

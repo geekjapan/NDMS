@@ -12,7 +12,7 @@ pub(super) enum Scale {
 }
 
 impl Scale {
-    fn format(self, value: f64) -> String {
+    pub(super) fn format(self, value: f64) -> String {
         match self {
             Self::Gain if value <= 0.001 => "−∞ dB".into(),
             Self::Gain => format!("{:+.1} dB", 20.0 * value.log10()).replace('-', "−"),
@@ -28,7 +28,7 @@ impl Scale {
         }
     }
 
-    fn parse(self, text: &str, max: f64) -> Option<f64> {
+    pub(super) fn parse(self, text: &str, max: f64) -> Option<f64> {
         match self {
             Self::Gain => parse_gain(text, max, -60.0),
             Self::Pan => parse_pan(text, 100.0),
