@@ -1958,8 +1958,13 @@ impl Language {
             "Audio input" => "オーディオ入力",
             "Refresh input devices" => "入力デバイスを更新",
             "Select a device" => "デバイスを選択",
+            "System default" => "システムの既定",
+            "Selected device unavailable" => "選択したデバイスは利用できません",
             "Select an audio input device to configure its channels." => {
                 "チャンネルを設定するオーディオ入力デバイスを選択してください。"
+            }
+            "Select or refresh an audio input device to configure its channels." => {
+                "チャンネルを設定するには、オーディオ入力デバイスを選択するか更新してください。"
             }
             "Finish recording before changing input setup." => {
                 "入力設定を変更する前に録音を終了してください。"
