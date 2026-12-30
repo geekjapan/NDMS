@@ -283,6 +283,12 @@ pub(super) fn picker(
                         }
                     });
                 }
+                if parts && selected && current.part == -2 {
+                    ui.indent(("sidechain-missing-part", source), |ui| {
+                        let reason = "The part that this device listened to was deleted.";
+                        choice(ui, true, false, "Missing part", false, reason);
+                    });
+                }
             }
             if change.is_some() {
                 ui.close();

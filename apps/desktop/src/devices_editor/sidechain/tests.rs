@@ -220,8 +220,25 @@ fn f2249_the_picker_offers_bypassed_parts_and_only_the_whole_of_a_frozen_track()
     session.apply(session.stamp(), &[clear]).unwrap();
     click(&mut editor, &session, "Internal");
     assert!(click(&mut editor, &session, "Ghost pad").is_empty());
+    click(&mut editor, &session, "Internal");
     let picked = click(&mut editor, &session, "Drums");
-    assert!(matches!(&picked[..], [command] if key(None)(command)));
+    assert!(matches!(
+        &picked[..],
+        [Command::SetDeviceSidechain {
+            source: Some(source),
+            ..
+        }] if *source == drums
+    ));
+
+    // Back to the key on the pad. Once its part is gone, the key has a row of its own that
+    // cannot be picked (:182-183).
+    for _ in 0..2 {
+        session.undo(session.stamp()).unwrap();
+    }
+    let removal = Command::RemoveDevice { device: instrument };
+    session.apply(session.stamp(), &[removal]).unwrap();
+    click(&mut editor, &session, "Drums · Missing part");
+    assert!(click(&mut editor, &session, "Missing part").is_empty());
 }
 
 #[test]
