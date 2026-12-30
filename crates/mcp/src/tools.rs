@@ -1532,14 +1532,6 @@ pub(crate) fn edit(
                 .map_err(session_error)?;
             Ok(Value::Null)
         }
-        // Live levels and switches, not undo steps (TrackTools.cs:57-78).
-        "set_track_mute" | "set_track_solo" | "set_track_arm" | "set_track_monitor"
-        | "set_send" => {
-            session
-                .apply_manual(expected, &[project_command(name, args)?])
-                .map_err(session_error)?;
-            Ok(Value::Null)
-        }
         _ => {
             apply(session, &[project_command(name, args)?])?;
             Ok(Value::Null)

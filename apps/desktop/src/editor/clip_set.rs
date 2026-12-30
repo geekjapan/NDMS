@@ -1017,6 +1017,13 @@ impl Editor {
             pos2(grid.canvas.left(), first_y),
             pos2(grid.canvas.right(), grid.canvas.top()),
         );
+        // The strip sits inside the already-allocated roll area, so keep the parent cursor below
+        // the roll for the lane divider and controller lanes.
+        let strip_area = Rect::from_min_max(
+            pos2(grid.canvas.left() - PIANO_GUTTER, first_y),
+            pos2(grid.canvas.right(), grid.canvas.top()),
+        );
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(strip_area));
         ui.painter().rect_filled(bounds, 0.0, themed(CONTROL));
         let tracks = clips.strip_tracks().collect::<Vec<_>>();
         for (row, &track) in tracks.iter().take(STRIP_ROWS).enumerate() {

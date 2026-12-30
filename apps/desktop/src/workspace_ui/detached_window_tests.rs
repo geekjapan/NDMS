@@ -211,7 +211,12 @@ fn control<'a>(output: &'a FullOutput, label: &str) -> (NodeId, &'a Node) {
         .iter()
         .filter(|(_, node)| node.label().or(node.value()).map(str::trim_end) == Some(label))
         // The status line can say what a button is called, such as "Undo".
-        .min_by_key(|(_, node)| node.role() == egui::accesskit::Role::Label)
+        .min_by_key(|(_, node)| {
+            matches!(
+                node.role(),
+                egui::accesskit::Role::Label | egui::accesskit::Role::TextRun
+            )
+        })
         .map(|(id, node)| (*id, node))
         .unwrap_or_else(|| panic!("missing {label:?}"))
 }

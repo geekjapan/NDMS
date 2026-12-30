@@ -84,7 +84,7 @@ impl Preferences {
         self.controllers.push(cc);
     }
 
-    fn resize(&mut self, lane: usize, height: f32) {
+    pub(in crate::editor) fn resize(&mut self, lane: usize, height: f32) {
         self.lane_heights[lane] = height;
         self.heights.insert(self.controllers[lane], height);
     }
@@ -209,7 +209,7 @@ impl Lanes {
             if folded {
                 WidgetInfo::labeled(WidgetType::Button, true, loc("Expand controller lanes"))
             } else {
-                WidgetInfo::labeled(WidgetType::Other, true, "Resize Velocity")
+                WidgetInfo::labeled(WidgetType::Other, true, loc("Resize Velocity"))
             }
         });
         let grip = grip.on_hover_and_drag_cursor(CursorIcon::ResizeVertical);
@@ -572,16 +572,22 @@ fn picker(ui: &mut Ui, existing: &[u16]) -> Option<u16> {
             let (Some(first), Some(last)) = (ids.first(), ids.last()) else {
                 continue;
             };
-            ui.menu_button(format!("CC {first}–{last}"), |ui| {
+            ui.menu_button(cc_group_label(*first, *last), |ui| {
                 for &cc in &ids {
-                    let caption = name(cc)
-                        .map_or_else(|| format!("CC {cc}"), |name| format!("CC {cc} — {name}"));
-                    item(ui, cc, &caption);
+                    item(ui, cc, &cc_item_label(cc));
                 }
             });
         }
     });
     chosen
+}
+
+fn cc_group_label(first: u16, last: u16) -> String {
+    format!("CC {first}–{last}")
+}
+
+fn cc_item_label(cc: u16) -> String {
+    name(cc).map_or_else(|| format!("CC {cc}"), |name| format!("CC {cc} — {name}"))
 }
 
 fn controller_id(lane: &serde_json::Value) -> Option<u16> {

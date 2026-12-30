@@ -81,7 +81,7 @@ fn append(root: &Path, now: DateTime<Utc>, level: Level, message: &dyn Display) 
     let end = if cfg!(windows) { "\r\n" } else { "\n" };
     let line = format!(
         "{} {level} {message}{end}",
-        now.format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
     );
     let path = folder(root)?.join(format!("ndms-{}.log", now.format("%Y%m%d")));
     open(&path)?.write_all(line.as_bytes())

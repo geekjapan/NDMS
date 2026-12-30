@@ -389,6 +389,14 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     assert!(paints_text(&track_details, "Add audio effect", SCREEN));
     let clip = bounds(control(&track_details, "Phrase").1).center();
     click(&mut restarted, clip);
+    restarted.frame(vec![]);
+    restarted
+        .app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .editor
+        .scroll_to_key(62);
     let clip_details = restarted.frame(vec![]);
     assert!(paints_text(&clip_details, "Lead / Phrase", SCREEN));
     assert!(paints_text(&clip_details, "C4", SCREEN));

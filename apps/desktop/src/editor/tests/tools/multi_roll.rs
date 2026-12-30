@@ -779,14 +779,33 @@ fn f0706_the_controller_lane_of_a_shifted_loop_lines_up_with_the_notes() {
     let other = roll.session.document().manifest()["tracks"][0]["midiClips"][1].clone();
     assert!(roll.control("Lanes").1.is_empty());
     assert!(roll.control("+ lane").1.is_empty());
-    let (canvas, shapes) = grid(&mut roll);
+    roll.editor.controller_lanes.resize(0, 56.0);
+    let (canvas, _) = grid(&mut roll);
+    let (output, _) = roll.frame(Vec::new());
+    let lane = output
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find_map(|(_, node)| {
+            node.label()?
+                .contains("controller lane")
+                .then(|| node.bounds())?
+        })
+        .expect("the controller lane");
+    let lane = Rect::from_min_max(
+        pos2(lane.x0 as f32, lane.y0 as f32),
+        pos2(lane.x1 as f32, lane.y1 as f32),
+    );
     // The clip starts at beat 2, so source beat 2.5 is at beat 2.5 of the roll.
     let note = canvas.left() + canvas.width() * 2.5 / 11.0;
-    let point = shapes
+    let point = output
+        .shapes
         .iter()
         .find_map(|shape| match &shape.shape {
             Shape::Circle(mark)
-                if mark.center.y > canvas.bottom() && (mark.center.x - note).abs() < 1.0 =>
+                if lane.contains(mark.center) && (mark.center.x - note).abs() < 1.0 =>
             {
                 Some(mark.center)
             }
@@ -1049,7 +1068,7 @@ fn track_mode_preference_round_trip_and_one_clip_use_the_arrangement_axis() {
     roll.apply(&[Command::DeleteClip { clip: untouched }]);
     assert!(roll.control("Track mode").1.is_empty());
     let preferences = serde_json::to_string(&roll.editor.clip_panel).unwrap();
-    roll.editor = Editor::default();
+    roll.editor = Editor::folded();
     roll.editor.clip_panel = serde_json::from_str(&preferences).unwrap();
 
     let output = roll.frame(Vec::new()).0;

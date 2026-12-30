@@ -1656,6 +1656,8 @@ impl Language {
             "mute" => "ミュートの色",
             "solo" => "ソロの色",
             "the meter green" => "メーターの緑",
+            "Play the whole sample at full level" => "サンプル全体を最大音量で再生",
+            "Resize Velocity" => "ベロシティの高さを変更",
 
             "General" => "一般",
             "Phrase lines" => "フレーズ区切り線",

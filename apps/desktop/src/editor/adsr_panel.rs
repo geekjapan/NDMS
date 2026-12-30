@@ -467,7 +467,7 @@ pub(super) fn show(
         );
         if ui
             .button("Reset")
-            .on_hover_text("Play the whole sample at full level")
+            .on_hover_text(crate::settings::loc("Play the whole sample at full level"))
             .clicked()
         {
             change.commit = Some(ClipAdsr::default());

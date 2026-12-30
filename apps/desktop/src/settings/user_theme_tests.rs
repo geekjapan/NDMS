@@ -1162,7 +1162,7 @@ fn f2080_catalog_themes_are_copied_only_on_explicit_duplicate_and_survive_remova
     let page = click(&mut reopened, &page, "Catalog Night");
     assert_eq!(
         reopened.current.user_dark_theme.as_deref(),
-        Some("catalog-night")
+        Some("catalog:catalog-night")
     );
     click(&mut reopened, &page, "Cancel");
     reopened.open();

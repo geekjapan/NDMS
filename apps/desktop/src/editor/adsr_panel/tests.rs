@@ -427,7 +427,7 @@ fn f0915_a_lane_handle_types_and_resets_from_its_own_menu() {
     view.press(attack, PointerButton::Secondary, Modifiers::NONE);
     view.frame(vec![]);
     assert!(view.shows("Type value…") && view.shows("Reset to default"));
-    assert!(!view.shows("Duplicate linked"));
+    assert!(!view.shows("Duplicate clip"));
     let reset = view.node("Reset to default").0;
     let commands = view.request(reset, Action::Click, None);
     assert_eq!(view.apply(&commands), ClipAdsr::default());
@@ -448,5 +448,5 @@ fn f0915_a_lane_handle_types_and_resets_from_its_own_menu() {
     let body = attack + vec2(120., 30.);
     view.press(body, PointerButton::Secondary, Modifiers::NONE);
     view.frame(vec![]);
-    assert!(view.shows("Duplicate linked") && !view.shows("Type value…"));
+    assert!(view.shows("Duplicate clip") && !view.shows("Type value…"));
 }

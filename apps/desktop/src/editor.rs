@@ -1583,7 +1583,7 @@ impl Editor {
         let show_velocity = show_velocity
             && available - strip
                 >= if self.controller_lanes.has_lanes() {
-                    164.0
+                    240.0
                 } else {
                     120.0
                 };
@@ -4676,13 +4676,13 @@ mod tests {
         );
     }
 
+    /// Folded lanes keep a row of 12 points under the notes (LaneGrip.cs:21).
+    pub(super) const EDITOR_SCREEN: egui::Vec2 = vec2(940.0, 372.0);
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Headless frames use the real editor entry point"
     )]
-    /// Folded lanes keep a row of 12 points under the notes (LaneGrip.cs:21).
-    pub(super) const EDITOR_SCREEN: Vec2 = vec2(940.0, 372.0);
-
     fn edit_frame(
         ctx: &Context,
         frame: u32,
