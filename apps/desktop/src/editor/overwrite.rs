@@ -13,6 +13,8 @@ pub(super) struct Placement {
     expected: Option<Stamp>,
     pending: Option<Pending>,
     pub(super) quantize: Option<(Stamp, ClipId, Vec<Command>)>,
+    /// A duplicate that waits until the placement before it has landed.
+    duplicate: Option<(Stamp, ClipId)>,
 }
 
 struct Pending {
@@ -62,22 +64,8 @@ fn resolve(
     target: SelectedClip<'_>,
     spans: &Spans,
     placed: &BTreeSet<usize>,
-    expand: bool,
 ) -> Result<Vec<(usize, f64)>, &'static str> {
-    let check = |clip: &Value| {
-        if placed.is_empty() && !expand {
-            let length = midi_loop(clip)
-                .map_or_else(|| number(&clip["lengthBeats"], 0.), |region| region.end);
-            if spans
-                .iter()
-                .filter_map(|s| s.last())
-                .any(|&(_, end)| end > length + EPS)
-            {
-                return Err(DUPLICATE_OUTSIDE);
-            }
-        }
-        fates(clip, spans, placed)
-    };
+    let check = |clip: &Value| fates(clip, spans, placed);
     let result = check(target.data)?;
     // Linked clips share note edits by ordinal. Never delete a different peer note.
     if let Some(group) = target.data["clipSourceId"].as_u64().filter(|&id| id != 0) {
@@ -134,13 +122,12 @@ pub(super) fn duplicate(
     target: SelectedClip<'_>,
     ids: &[NoteId],
     spans: &Spans,
-    expand: bool,
     edits: &mut Vec<Command>,
 ) -> Result<Vec<NoteId>, &'static str> {
     if ids.len() != array(&target.data["notes"]).len() {
         return Err(DUPLICATE_STALE);
     }
-    let cuts = resolve(target, spans, &BTreeSet::new(), expand)?;
+    let cuts = resolve(target, spans, &BTreeSet::new())?;
     apply_cuts(target, ids, &cuts, edits);
     let removed: BTreeSet<_> = cuts
         .iter()
@@ -153,7 +140,79 @@ pub(super) fn duplicate(
         .collect())
 }
 
+/// A copied note that the next frame looks for at the end of its clip.
+pub(super) struct Copied {
+    value: Value,
+    /// Its length where the clip's end cut it. The session retimes its expression.
+    cut: Option<f64>,
+}
+
+impl Copied {
+    pub(super) fn found(expected: &[Self], notes: Option<&[Value]>) -> bool {
+        notes.is_some_and(|notes| {
+            notes.len() == expected.len()
+                && notes.iter().zip(expected).all(|(note, copy)| {
+                    copy.cut.map_or_else(
+                        || *note == copy.value,
+                        |length| {
+                            MidiNoteGeometry::start_and_length(note)
+                                == (copy.value["start"].as_f64(), Some(length))
+                                && note["pitch"] == copy.value["pitch"]
+                        },
+                    )
+                })
+        })
+    }
+}
+
 impl Editor {
+    /// Copies a note to `start` in `clip`. The end of that clip shortens a copy that would pass
+    /// it, to a grid step at least (DuplicateSelection).
+    pub(super) fn copy_note(
+        &self,
+        target: SelectedClip<'_>,
+        (note, data): (NoteId, &Value),
+        (clip, start, end): (ClipId, f64, f64),
+    ) -> Result<(Command, Copied, f64), &'static str> {
+        let mut value = data.clone();
+        if data
+            .get("start")
+            .map_or(start != 0., |old| old.as_f64() != Some(start))
+        {
+            value["start"] = Value::from(start);
+        }
+        let (_, Some(length)) = MidiNoteGeometry::start_and_length(data) else {
+            return Err("A selected note has no valid length.");
+        };
+        if start + length <= end + EPS {
+            let command = if target.id == clip {
+                Command::DuplicateNote { note, start }
+            } else {
+                Command::TransferMidiNote {
+                    note,
+                    clip,
+                    start,
+                    copy: true,
+                }
+            };
+            return Ok((command, Copied { value, cut: None }, start + length));
+        }
+        let length = (end - start).max(self.shortest_note(target, false));
+        let mut copy = target
+            .session
+            .copy_note(note)
+            .map_err(|_| DUPLICATE_STALE)?;
+        copy.start = start;
+        copy.length = length;
+        let command = Command::PasteNotes {
+            clip,
+            notes: vec![copy],
+            duplicate: true,
+        };
+        let cut = Some(length);
+        Ok((command, Copied { value, cut }, start + length))
+    }
+
     pub(super) fn prepare_placement(&mut self, clips: &ClipSet<'_>) {
         let stamp = clips.active.target.session.stamp();
         if self
@@ -200,7 +259,7 @@ impl Editor {
                     span.1 = end;
                 }
             }
-            let Ok(cuts) = resolve(clip.target, &spans, &placed, false) else {
+            let Ok(cuts) = resolve(clip.target, &spans, &placed) else {
                 self.duplicate_feedback =
                     Some("Cannot resolve overlapping notes. Check linked clip timing.");
                 continue;
@@ -219,6 +278,28 @@ impl Editor {
             .take()
             .filter(|p| p.stamp == stamp)
             .map_or_else(Vec::new, |p| p.edits)
+    }
+
+    /// Lands the notes that still lie over others before they are duplicated, as an undo step of
+    /// its own (DuplicateSelection). The duplicate follows on the next frame.
+    pub(super) fn settle_before_duplicate(
+        &mut self,
+        target: SelectedClip<'_>,
+        out: &mut Vec<Command>,
+    ) -> bool {
+        let stamp = target.session.stamp();
+        let edits = self.settle_note_placement(stamp);
+        if edits.is_empty() {
+            return false;
+        }
+        out.extend(edits);
+        let revision = stamp.revision.saturating_add(1);
+        self.placement.duplicate = Some((Stamp { revision, ..stamp }, target.id));
+        true
+    }
+
+    pub(super) fn take_waiting_duplicate(&mut self, target: SelectedClip<'_>) -> bool {
+        self.placement.duplicate.take() == Some((target.session.stamp(), target.id))
     }
 
     pub(super) fn finish_placement(
@@ -251,6 +332,9 @@ impl Editor {
                 .iter()
                 .any(|c| matches!(c,Command::DeleteNote{note} if p.placed.contains(note)))
         });
+        // A duplicate has overwritten what it landed on, also where the clip's end cut it.
+        let copies =
+            !commands.is_empty() && (self.note_copy.is_some() || self.multi_clip.copying());
         let move_or_create = commands.iter().any(|c| {
             matches!(
                 c,
@@ -264,12 +348,7 @@ impl Editor {
                     | Command::TransferMidiNote { copy: false, .. }
                     | Command::TransformMidiNotes { .. }
             )
-        }) && !commands.iter().any(|c| {
-            matches!(
-                c,
-                Command::DuplicateNote { .. } | Command::TransferMidiNote { copy: true, .. }
-            )
-        });
+        }) && !copies;
         if discard {
             self.placement.pending = None;
         } else if pending.is_some_and(|p| {
@@ -277,14 +356,15 @@ impl Editor {
                 || p.placed != self.selected_notes
                 || lost_focus
                 || self.page != Page::Clip
-                || commands.iter().any(|c| {
-                    matches!(
-                        c,
-                        Command::CreateNote { .. }
-                            | Command::AppendMidiNotes { .. }
-                            | Command::PasteNotes { .. }
-                    )
-                })
+                || !copies
+                    && commands.iter().any(|c| {
+                        matches!(
+                            c,
+                            Command::CreateNote { .. }
+                                | Command::AppendMidiNotes { .. }
+                                | Command::PasteNotes { .. }
+                        )
+                    })
         }) {
             // A second paste can settle the preceding one in the same transaction.
             // The old IDs for confirming the new selection must exclude its victims.

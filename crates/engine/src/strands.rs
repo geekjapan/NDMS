@@ -259,6 +259,8 @@ impl Song<'_> {
             && let Some(slot) = id.slot
         {
             activity.audio_effect(id.node, slot, frames, key.connected.then_some(key.frames));
+            // SAFETY: guaranteed by the caller.
+            unsafe { self.effects.report_midi_keys(id, activity) };
         }
     }
 

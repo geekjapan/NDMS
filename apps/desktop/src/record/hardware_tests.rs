@@ -172,9 +172,10 @@ fn f0859_armed_recording_monitors_all_available_lanes_but_keeps_raw_channels() {
         assert_eq!(
             pcm,
             [if index == 0 {
-                [0.125, -0.1875]
+                // Nota RenderSessionAndMonitor.cpp:277-289 copies monitored input unscaled.
+                [0.5, -0.75]
             } else {
-                [0.03125; 2]
+                [0.125; 2]
             }; 512]
         );
     }

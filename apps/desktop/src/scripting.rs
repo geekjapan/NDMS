@@ -49,9 +49,7 @@ static NEXT_CONFIRMATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub(crate) struct ScriptPanel {
-    #[cfg(unix)]
     multisample_destination: Option<Arc<crate::mcp_host::mosaic_packs::generated::Destination>>,
-    #[cfg(unix)]
     generated_multisample: bool,
     pub(crate) record_version_history: bool,
     scope: Option<(u64, PathBuf)>,
@@ -375,6 +373,8 @@ struct Pending {
     result: mpsc::Receiver<Result<(StagedRun, Option<versions::Writer>), ScriptError>>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller: Option<ScriptControllerRun>,
+    /// A reading tool that was started while a take runs.
+    take: Option<recorder::TakeRun>,
 }
 
 impl Pending {
@@ -542,6 +542,7 @@ impl Pending {
             result,
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             controller,
+            take: None,
         })
     }
 }
@@ -2083,7 +2084,6 @@ impl ScriptPanel {
                             analysis,
                             session.stamp(),
                             &mut review.multisample,
-                            #[cfg(unix)]
                             self.multisample_destination.as_ref(),
                         );
                     });
@@ -2915,7 +2915,6 @@ impl ScriptPanel {
                     .approval
                     .as_ref()
                     .ok_or("Script approval was revoked.")?;
-                #[cfg(unix)]
                 let saves_presets = staged.saves_multisample_presets();
                 let outcome = if staged.history_action().is_some() {
                     host.commit_history_action(session, staged, &run.cancel)
@@ -2928,7 +2927,6 @@ impl ScriptPanel {
                     )
                 }
                 .map_err(|error| error.to_string())?;
-                #[cfg(unix)]
                 if saves_presets {
                     self.generated_multisample = true;
                 }
@@ -3461,7 +3459,6 @@ impl ScriptPanel {
             .transport_action()
     }
 
-    #[cfg(unix)]
     pub(crate) fn sync_multisample_destination(
         &mut self,
         destination: Option<crate::mcp_host::mosaic_packs::generated::Destination>,
@@ -3476,7 +3473,6 @@ impl ScriptPanel {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn take_generated_multisample(&mut self) -> bool {
         std::mem::take(&mut self.generated_multisample)
     }

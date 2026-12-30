@@ -451,6 +451,11 @@ impl Shortcut {
             EnvelopeCommand::Reset => Self::EnvelopeReset,
             EnvelopeCommand::ResetRange => Self::EnvelopeResetRange,
             EnvelopeCommand::ResetAll => Self::EnvelopeResetAll,
+            EnvelopeCommand::Cut => Self::EditCut,
+            EnvelopeCommand::Copy => Self::EditCopy,
+            EnvelopeCommand::Paste => Self::EditPaste,
+            EnvelopeCommand::Duplicate => Self::EditDuplicate,
+            EnvelopeCommand::Delete => Self::EditDelete,
         }
     }
 
@@ -1350,6 +1355,7 @@ impl Language {
             "Settings: Audio output and MIDI ports" => "設定：音声出力と MIDI ポート",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
+            "Tool finished" => "ツールを実行しました",
             crate::FINISH_RECORDING => {
                 "録音を終了してから、プロジェクトや再生位置を変更してください。"
             }
@@ -1976,6 +1982,9 @@ impl Language {
             }
             "Finish recording before changing input setup." => {
                 "入力設定を変更する前に録音を終了してください。"
+            }
+            "Inputs play at full level. Turn your output down before you start." => {
+                "入力はそのままの音量で鳴ります。始める前に出力の音量を下げてください。"
             }
             "Stereo pairs" => "ステレオペア",
             "Input name" => "入力名",
@@ -2677,11 +2686,12 @@ pub(crate) struct McpListenerPreferences {
 }
 
 impl Default for McpListenerPreferences {
-    /// The port and the closed state of Nota `Settings.McpPort`.
+    /// The port and the closed state of Nota `Settings.McpPort`, and the whole catalog that its
+    /// server offers without a selection (McpToolsets.cs:39-43).
     fn default() -> Self {
         Self {
             port: 3900,
-            toolsets: "core".into(),
+            toolsets: "all".into(),
             keep_on: None,
         }
     }
@@ -2836,6 +2846,7 @@ pub struct Preferences {
     pub(crate) session_inspector: bool,
     pub(crate) dock_placement: crate::workspace_ui::dock::Placement,
     pub(crate) clip_panel: crate::editor::ClipPanelPreferences,
+    pub(crate) clip_tools: crate::editor::ToolOptions,
     pub(crate) dock_sizes: crate::workspace_ui::dock::Sizes,
     pub(crate) metronome_sounds: crate::workspace_ui::metronome::SoundFiles,
     pub(crate) metronome_patterns: BTreeMap<String, crate::workspace_ui::metronome::Preset>,
@@ -2907,6 +2918,7 @@ impl Default for Preferences {
             session_inspector: false,
             dock_placement: Default::default(),
             clip_panel: Default::default(),
+            clip_tools: Default::default(),
             dock_sizes: Default::default(),
             metronome_sounds: Default::default(),
             metronome_patterns: BTreeMap::new(),
@@ -4856,6 +4868,7 @@ impl Settings {
                 remote_listener: self.current.remote_listener,
                 last_update_check: self.current.last_update_check,
                 clip_panel: self.current.clip_panel,
+                clip_tools: self.current.clip_tools,
                 dock_sizes: std::mem::take(&mut self.current.dock_sizes),
                 recent_instruments: std::mem::take(&mut self.current.recent_instruments),
                 ..self.draft.take().unwrap()

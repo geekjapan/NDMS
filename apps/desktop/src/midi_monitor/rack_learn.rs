@@ -74,25 +74,35 @@ impl Target {
     }
 
     pub fn label(self, session: &ProjectSession, track: TrackId) -> String {
-        let track = super::mapping::track_name(session, track).unwrap_or("Unnamed track");
-        let chain = session
-            .rack_state(self.rack)
-            .ok()
-            .and_then(|rack| {
-                let pad = rack.kind == ndms_racks::RackKind::Drum;
-                let chain = rack.chains.get(self.chain)?;
-                Some(if !chain.name.is_empty() {
-                    chain.name.clone()
-                } else if pad && chain.trigger >= 0 {
-                    format!("Pad {}", chain.trigger)
-                } else {
-                    format!("Chain {}", self.chain + 1)
-                })
-            })
-            .unwrap_or_else(|| format!("Missing chain {}", self.chain + 1));
         let action = if self.solo { "Solo" } else { "Mute" };
-        format!("{track} · {chain} · {action}")
+        chain_label(session, track, self.rack, self.chain, action)
     }
+}
+
+pub(super) fn chain_label(
+    session: &ProjectSession,
+    track: TrackId,
+    rack: DeviceId,
+    index: usize,
+    action: &str,
+) -> String {
+    let track = super::mapping::track_name(session, track).unwrap_or("Unnamed track");
+    let chain = session
+        .rack_state(rack)
+        .ok()
+        .and_then(|rack| {
+            let pad = rack.kind == ndms_racks::RackKind::Drum;
+            let chain = rack.chains.get(index)?;
+            Some(if !chain.name.is_empty() {
+                chain.name.clone()
+            } else if pad && chain.trigger >= 0 {
+                format!("Pad {}", chain.trigger)
+            } else {
+                format!("Chain {}", index + 1)
+            })
+        })
+        .unwrap_or_else(|| format!("Missing chain {}", index + 1));
+    format!("{track} · {chain} · {action}")
 }
 
 #[derive(Clone, Copy)]

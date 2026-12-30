@@ -28,6 +28,7 @@ mod rail_tests;
 mod result_tests;
 mod results;
 mod sample_index;
+pub(crate) use sample_index::SharedFile;
 mod sample_player;
 mod spectrum;
 pub(crate) mod system_trash;
@@ -6129,19 +6130,27 @@ mod tests {
             click_label(&ctx, &mut desktop, "Audition preset");
             let session = &mut desktop.workspace.as_mut().unwrap().session;
             let mut block = None;
-            let changed = desktop
-                .browser
-                .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
-                    audition.wait_until_prepared();
-                    block = audition.render_prepared()?;
-                    Ok(block.is_none())
-                })
-                .unwrap();
-            assert!(!changed);
-            assert_eq!(session.stamp(), stamp);
-            assert_eq!(*session.document().manifest(), expected);
-            assert!(!session.is_dirty());
-            assert!(session.can_undo() && session.can_redo());
+            // Look once while the worker still renders, then once more when it is done.
+            for wait in [false, true] {
+                if block.is_some() {
+                    break;
+                }
+                let changed = desktop
+                    .browser
+                    .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
+                        if wait {
+                            audition.wait_until_prepared();
+                        }
+                        block = audition.render_prepared()?;
+                        Ok(block.is_none())
+                    })
+                    .unwrap();
+                assert!(!changed);
+                assert_eq!(session.stamp(), stamp);
+                assert_eq!(*session.document().manifest(), expected);
+                assert!(!session.is_dirty());
+                assert!(session.can_undo() && session.can_redo());
+            }
             let pcm = block.unwrap_or_else(|| {
                 panic!("preset \"{label}\" did not reach the synthetic endpoint")
             });

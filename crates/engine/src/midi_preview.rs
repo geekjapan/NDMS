@@ -11,8 +11,9 @@ use ndms_transport::TempoMap;
 
 use crate::{
     MIX_FRAMES, RenderError, Renderer, TrackSource, WarpClipId,
+    instrument::ClipVolume,
     instrument_automation::{self, Address},
-    prepare::loop_window,
+    prepare::{loop_window, prepare_midi_clip_volume},
 };
 
 /// A staged playback edit prepared without opening assets, instruments or plug-ins.
@@ -29,6 +30,11 @@ enum PreviewEdit {
     Clip {
         target: WarpClipId,
         curves: ClipEnvelopes,
+        preview: bool,
+    },
+    MidiVolume {
+        track: usize,
+        volume: Vec<ClipVolume>,
         preview: bool,
     },
     Mixer {
@@ -176,10 +182,7 @@ impl MidiPreview {
         sample_rate: f64,
         manual_tempo: Option<f64>,
     ) -> Result<Self, RenderError> {
-        let tempo = match manual_tempo {
-            Some(bpm) => TempoMap::constant(bpm)?,
-            None => TempoMap::from_manifest(document.manifest())?,
-        };
+        let tempo = preview_tempo(document, manual_tempo)?;
         let mut prepared = Self::prepare_at_tempo(document, sample_rate, &tempo)?;
         if let PreviewEdit::Midi(schedule) = prepared.edit {
             prepared.edit = PreviewEdit::Controllers(schedule);
@@ -384,6 +387,26 @@ impl MidiPreview {
         })
     }
 
+    /// The volume envelopes of the MIDI clips on one track.
+    pub fn prepare_midi_clip_volume(
+        document: &ProjectDocument,
+        sample_rate: f64,
+        manual_tempo: Option<f64>,
+        track: usize,
+    ) -> Result<Self, RenderError> {
+        let tempo = preview_tempo(document, manual_tempo)?;
+        let tracks = &document.manifest()["tracks"];
+        Ok(Self {
+            edit: PreviewEdit::MidiVolume {
+                track,
+                volume: prepare_midi_clip_volume(&tracks[track], &tempo, sample_rate)?,
+                preview: true,
+            },
+            sample_rate,
+            tracks: tracks.as_array().map_or(0, Vec::len),
+        })
+    }
+
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
     }
@@ -396,6 +419,9 @@ impl MidiPreview {
             | (PreviewEdit::Controllers(_), PreviewEdit::Controllers(_)) => true,
             (PreviewEdit::Clip { target, .. }, PreviewEdit::Clip { target: old, .. }) => {
                 target == old
+            }
+            (PreviewEdit::MidiVolume { track, .. }, PreviewEdit::MidiVolume { track: old, .. }) => {
+                track == old
             }
             (PreviewEdit::Mixer { target, .. }, PreviewEdit::Mixer { target: old, .. }) => {
                 target == old
@@ -449,6 +475,13 @@ pub(crate) fn lane_curve(lane: &serde_json::Value) -> Option<Automation> {
         return None;
     }
     Automation::new(points).ok()
+}
+
+fn preview_tempo(document: &ProjectDocument, manual: Option<f64>) -> Result<TempoMap, RenderError> {
+    Ok(match manual {
+        Some(bpm) => TempoMap::constant(bpm)?,
+        None => TempoMap::from_manifest(document.manifest())?,
+    })
 }
 
 impl Renderer {
@@ -566,6 +599,18 @@ impl Renderer {
                         ahead.swap_clip_preview(track, preview);
                     }
                 }
+                true
+            }
+            PreviewEdit::MidiVolume {
+                track,
+                volume,
+                preview,
+            } => {
+                let Some(TrackSource::Instrument(source)) = self.tracks.get_mut(*track) else {
+                    return false;
+                };
+                source.swap_clip_volume(volume);
+                swap(&mut self.midi_preview, preview);
                 true
             }
             PreviewEdit::Device { target, curve } => match *target {
