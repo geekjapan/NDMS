@@ -191,6 +191,7 @@ enum Intent {
     ReviewLibrary(library::Entry),
     ReviewProject,
     ApproveProject,
+    AllowAllProject,
     KeepProjectScriptsOff,
     Approve,
     ApproveAndRemember,
@@ -2782,6 +2783,9 @@ impl ScriptPanel {
             Intent::ReviewProject => self.review_project(session)?,
             Intent::ApproveProject => {
                 self.begin_project_approval(session, ctx, project_trust::verify_hosts)?
+            }
+            Intent::AllowAllProject => {
+                self.begin_project_allow_all(session, ctx, project_trust::verify_hosts)?
             }
             Intent::KeepProjectScriptsOff => self.project_trust.close(),
             Intent::Review(_) | Intent::ReviewLibrary(_) => {

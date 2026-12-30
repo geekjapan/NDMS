@@ -203,9 +203,41 @@ impl ProjectTrust {
             View::Reviewing(batch) => {
                 let count = batch.items.len();
                 let selected = batch.items.iter().filter(|item| item.selected).count();
+                let valid_count = batch
+                    .items
+                    .iter()
+                    .filter(|item| item.review.validation_error.is_none())
+                    .count();
                 ui.label(format!(
                     "{selected} of {count} sources selected for approval"
                 ));
+                // Show every target in the project on the same screen so the user can inspect any
+                // source before approving one or all (Nota TrustReviewWindow.cs:56-57).
+                egui::ScrollArea::vertical()
+                    .id_salt("project-trust-list")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        for (index, entry) in batch.items.iter().enumerate() {
+                            let status = if entry.review.validation_error.is_some() {
+                                "Invalid"
+                            } else if entry.selected {
+                                "Reviewed"
+                            } else {
+                                "Pending"
+                            };
+                            let label = format!(
+                                "{} · {}",
+                                display_source(entry.review.bundle.name()),
+                                status
+                            );
+                            if ui
+                                .selectable_label(batch.selected == index, label)
+                                .clicked()
+                            {
+                                batch.selected = index;
+                            }
+                        }
+                    });
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
@@ -274,19 +306,30 @@ impl ProjectTrust {
                 } else {
                     batch.remember = false;
                 }
-                if ui
-                    .add_enabled(
-                        selected > 0,
-                        theme::primary_button(if partial {
-                            "Approve selected scripts"
-                        } else {
-                            "Approve all reviewed scripts"
-                        }),
-                    )
-                    .clicked()
-                {
-                    intent = Some(Intent::ApproveProject);
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            selected > 0,
+                            theme::primary_button(if partial {
+                                "Approve selected scripts"
+                            } else {
+                                "Approve all reviewed scripts"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        intent = Some(Intent::ApproveProject);
+                    }
+                    if ui
+                        .add_enabled(valid_count > 0, theme::primary_button(loc("Allow all")))
+                        .on_hover_text(loc(
+                            "Approve every valid source listed above for its exact current content. Changing any source revokes its approval.",
+                        ))
+                        .clicked()
+                    {
+                        intent = Some(Intent::AllowAllProject);
+                    }
+                });
             }
         }
         if ui.add(theme::quiet_button(loc("Keep off"))).clicked() {
@@ -492,6 +535,25 @@ impl ScriptPanel {
         ctx: &Context,
         verify_worker: impl FnOnce(usize) -> Result<Vec<ScriptHost>, String> + Send + 'static,
     ) -> Result<(), String> {
+        self.begin_project_approval_with(session, ctx, false, verify_worker)
+    }
+
+    pub(super) fn begin_project_allow_all(
+        &mut self,
+        session: &ProjectSession,
+        ctx: &Context,
+        verify_worker: impl FnOnce(usize) -> Result<Vec<ScriptHost>, String> + Send + 'static,
+    ) -> Result<(), String> {
+        self.begin_project_approval_with(session, ctx, true, verify_worker)
+    }
+
+    fn begin_project_approval_with(
+        &mut self,
+        session: &ProjectSession,
+        ctx: &Context,
+        allow_all: bool,
+        verify_worker: impl FnOnce(usize) -> Result<Vec<ScriptHost>, String> + Send + 'static,
+    ) -> Result<(), String> {
         if self.busy() || self.draft.is_some() {
             return Err("Finish the current script operation first.".into());
         }
@@ -502,11 +564,21 @@ impl ScriptPanel {
         let bundles: Vec<_> = batch
             .items
             .iter()
-            .filter(|item| item.selected)
+            .filter(|item| {
+                if allow_all {
+                    item.review.validation_error.is_none()
+                } else {
+                    item.selected
+                }
+            })
             .map(|item| item.review.bundle.clone())
             .collect();
         if bundles.is_empty() {
-            return Err("Review and select a source before approving.".into());
+            return Err(if allow_all {
+                "There are no valid scripts to allow.".into()
+            } else {
+                "Review and select a source before approving.".into()
+            });
         }
         if let Err(error) = verify_batch(session, stamp, &bundles, &self.script_calls) {
             self.project_trust.close();
@@ -517,7 +589,7 @@ impl ScriptPanel {
         self.project_trust.view = Some(View::Checking {
             stamp,
             bundles,
-            mode: if batch.remember {
+            mode: if !allow_all && batch.remember {
                 Mode::Remember
             } else {
                 Mode::Session

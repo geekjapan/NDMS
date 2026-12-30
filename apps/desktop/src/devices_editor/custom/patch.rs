@@ -942,10 +942,12 @@ mod tests {
                     replacement: None,
                     draft: Some(Draft {
                         stamp,
+                        baseline_source: Some(source.to_owned()),
                         source: source.to_owned(),
                         samples: None,
                         patch_editor: super::Editor::new(Some(source)),
                         validation: None,
+                        live_validation: None,
                         submitted: false,
                     }),
                     knobs: Default::default(),
@@ -975,7 +977,7 @@ mod tests {
                     self.app.shortcuts(ctx, &mut actions);
                     assert!(actions.is_empty(), "wiring activated a desktop shortcut");
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        edit_source(ui, &mut self.selection, self.kind, &mut commands);
+                        edit_source(ui, None, &mut self.selection, self.kind, &mut commands);
                     });
                 },
             );
