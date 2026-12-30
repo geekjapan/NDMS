@@ -610,6 +610,7 @@ pub(super) fn paste(
             let location = Location::resolve(&edit.ids, rack)?;
             let row = location.node(&edit.manifest);
             let mut root = rack_edit::read_at(&edit.document, row, location)?;
+            let devices = rack_edit::children::Shape::of(&root);
             let (state, host) = match outer_chain {
                 Some(outer) => (nested_drum(&mut root, outer)?, DRUM_BASE - outer as i32),
                 None => (&mut root, rack_edit::host(location)?),
@@ -642,6 +643,14 @@ pub(super) fn paste(
             if !midi && let Some(identities) = edit.ids.1.get_mut(&rack) {
                 identities.insert_effect(outer_chain, chain, index);
             }
+            let address = crate::RackChildAddress {
+                outer_chain,
+                chain,
+                kind: clip.kind,
+                slot: index,
+            };
+            let after = rack_edit::children::Shape::of(&root);
+            rack_edit::children::follow_insert(edit, rack, &devices, address, &after);
             rack_edit::stage_with_hosted(edit, location, rack, &root, None)
         }
     }

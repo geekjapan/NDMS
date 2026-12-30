@@ -118,7 +118,8 @@ impl Page {
                     meters: self.meters.as_ref(),
                 };
                 let editors = Editors {
-                    own: &mut Default::default(),
+                    aurora: &mut Default::default(),
+                    grain: &mut Default::default(),
                     sampler: &mut Default::default(),
                     mosaic: &mut Default::default(),
                 };

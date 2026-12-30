@@ -270,6 +270,33 @@ impl RackInspector {
         }
     }
 
+    /// The Custom Audio Effect of a chain in a window of its own, with the same review.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show_detached_custom(
+        &mut self,
+        ui: &mut Ui,
+        chain: Chain<'_>,
+        card: Card<'_>,
+        (outer_chain, index, slot): (Option<usize>, usize, usize),
+        bypassed: bool,
+        commands: &mut Vec<Command>,
+        surface: RackSurface<'_>,
+    ) {
+        let mut root = RackEditor::new(
+            card,
+            chain.session,
+            chain.track,
+            commands,
+            &mut self.confirmation,
+            &mut self.pending_custom,
+            &surface,
+        );
+        match outer_chain {
+            Some(outer) => root.nested(outer).show_custom(ui, index, slot, bypassed),
+            None => root.show_custom(ui, index, slot, bypassed),
+        }
+    }
+
     pub(super) fn request_removal(
         &mut self,
         stamp: Stamp,
@@ -763,7 +790,7 @@ fn child_device(
                         .iter()
                         .any(|entry| entry.kind == child.kind)
             }
-            _ => parameters.as_ref().is_ok_and(|values| !values.is_empty()),
+            _ => custom || parameters.as_ref().is_ok_and(|values| !values.is_empty()),
         };
     let address = (can_detach
         || stage != DeviceKind::Instrument

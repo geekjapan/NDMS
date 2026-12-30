@@ -1523,12 +1523,12 @@ impl PresetState {
             Some(PresetDialog::ConfirmReplace { preset, .. }) => {
                 let modal = egui::Modal::new("confirm-preset-replacement".into()).show(ctx, |ui| {
                     ui.set_max_width(420.0);
-                    ui.heading("Replace the saved preset?");
+                    ui.heading(tr.text("Replace the saved preset?"));
                     ui.label(&preset.name);
-                    ui.label("A preset with this name exists. It moves to Preset Trash, and you can restore it from there.");
+                    ui.label(tr.text("A preset with this name exists. It moves to Preset Trash, and you can restore it from there."));
                     ui.horizontal_wrapped(|ui| {
-                        let cancel = ui.button("Cancel");
-                        let confirm = ui.button("Replace preset");
+                        let cancel = ui.button(tr.text("Cancel"));
+                        let confirm = ui.button(tr.text("Replace preset"));
                         (
                             project_focus(ui, cancel).clicked(),
                             project_focus(ui, confirm).clicked(),

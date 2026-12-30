@@ -253,6 +253,12 @@ pub enum RackEdit {
         chain: usize,
         edit: crate::MosaicEdit,
     },
+    /// The pattern and the voices of a Rhythm in a chain, as its card in a track edits them.
+    #[serde(skip)]
+    EditRhythm {
+        chain: usize,
+        edit: crate::RhythmEdit,
+    },
     SetMacroCurve {
         index: usize,
         curve: RackMappingCurve,
@@ -318,6 +324,7 @@ pub(crate) fn apply(
 ) -> Result<(), SessionError> {
     let position = device::Location::resolve(&batch.ids, id)?;
     let mut root = rack_edit::read_at(&batch.document, position.node(&batch.manifest), position)?;
+    let devices = rack_edit::children::before(edit, &root);
     let (rack, host) = if let Some(index) = outer_chain {
         (nested_drum(&mut root, index)?, DRUM_BASE - index as i32)
     } else {
@@ -780,6 +787,24 @@ pub(crate) fn apply(
             }
             crate::mosaic_authoring::apply_rack(rack, *chain, edit)?
         }
+        RackEdit::EditRhythm { chain, edit } => {
+            let node = position.node(&batch.manifest);
+            if !node["pluginId"].is_null() && node["pluginId"] != "" {
+                return Err(SessionError::InvalidEdit(
+                    "expected a native instrument rack",
+                ));
+            }
+            let changed = device::rhythm::apply_rack(rack, *chain, edit)?;
+            for &(index, value) in changed.iter().flatten() {
+                ndms_racks::links::CvTarget::Child {
+                    host,
+                    chain: *chain,
+                    slot: -1,
+                }
+                .set_base(&mut batch.manifest, owner, index, value);
+            }
+            changed.is_some()
+        }
         RackEdit::SetMacroCurve { .. }
         | RackEdit::AddMapping { .. }
         | RackEdit::RemoveMapping { .. }
@@ -809,6 +834,10 @@ pub(crate) fn apply(
             }
         }
         rack_edit::stage_with_hosted(batch, position, id, &root, Some((outer_chain, edit)))?;
+        if let Some(devices) = devices {
+            let after = rack_edit::children::Shape::of(&root);
+            rack_edit::children::follow(batch, id, &devices, outer_chain, edit, &after);
+        }
     }
     Ok(())
 }

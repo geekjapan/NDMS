@@ -110,7 +110,7 @@ pub use command::{
 };
 pub use curves::RackCustomParameter;
 pub use device::rhythm::{
-    RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
+    RackRhythm, RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
     RhythmMacroTarget, RhythmRow, RhythmState, RhythmStep, ScriptRhythmControls,
     ScriptRhythmPattern, can_audition_rhythm,
 };
@@ -127,6 +127,7 @@ pub use ndms_project::{PatternRow, PatternRowEdit, PatternScale, PatternTrack};
 pub use ndms_racks::MacroMapping as RackMacroMapping;
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
+pub use rack_edit::children::{RackChildAddress, RackChildId};
 pub use rack_edit::hosted::{RackEffectPosition, RackHostedAddress, RackHostedPosition};
 pub use rack_edit::{NOT_A_RACK, parse_rack_midi_note};
 pub use rack_transactions::{

@@ -2238,6 +2238,30 @@ impl Language {
             "The approved plug-in scan stopped." => "承認済みプラグインのスキャンが停止しました。",
             "The scan log could not be saved." => "スキャンログを保存できませんでした。",
             "Refresh" => "再検査",
+            "Refresh list" => "一覧を更新",
+            "{name} needs {needed} of free space in your Samples folder, which has {free}." => {
+                "「{name}」にはサンプルのフォルダーに {needed} の空き容量が必要です。空きは {free} です。"
+            }
+            "Catalog operation cancelled" => "ダウンロードの操作を取り消しました。",
+            "Catalog store is busy" => "ダウンロードの保存先を別の処理が使用中です。",
+            "Installed packages changed. Review the selection again." => {
+                "導入済みの項目が変わりました。選択を確認し直してください。"
+            }
+            "Samples location changed. Review the selection again." => {
+                "サンプルの保存先が変わりました。選択を確認し直してください。"
+            }
+            "The selected package cannot be acquired from this catalog" => {
+                "選んだ項目は、この一覧から取得できません。"
+            }
+            "Asset size does not match the catalog" => "ダウンロードした大きさが一覧と違います。",
+            "Asset SHA-256 does not match the catalog" => {
+                "ダウンロードした内容が一覧の SHA-256 と違います。"
+            }
+            "Downloads worker stopped." => "ダウンロードの処理が停止しました。",
+            "This list was saved on {time}." => "{time} に保存した一覧です。",
+            "Could not reach the registry. This list was saved on {time}." => {
+                "配布元に接続できません。{time} に保存した一覧を表示しています。"
+            }
             "Refreshed" => "更新",
             "Removed" => "削除",
             "Failed" => "失敗",
