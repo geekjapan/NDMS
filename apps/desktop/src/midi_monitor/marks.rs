@@ -20,6 +20,7 @@ use super::{
     surface::{master, send_level},
 };
 use crate::{
+    devices_editor::RackChild,
     settings::Translation,
     theme::{AMBER, INK, MUTED, PANEL, RadiusStep, color, numeric, radius, role_color},
 };
@@ -324,6 +325,12 @@ pub(crate) fn rack_macro(ui: &Ui, response: &Response, rack: DeviceId, index: us
     let target = Target::Macro { rack, index };
     learn(ui, response, OnScreen::Known(target));
     mark(ui, response, |known| known == target);
+}
+
+pub(crate) fn rack_child(ui: &Ui, response: &Response, child: RackChild, index: usize) {
+    mark(ui, response, |known| {
+        known == Target::Child { child, index }
+    });
 }
 
 /// PluginCard.cs 448.

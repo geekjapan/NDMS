@@ -12,7 +12,7 @@ mod mcp;
 mod monitor;
 pub(crate) use mcp::{ScriptRecorderRequest, ScriptRecorderSnapshot};
 mod retry;
-pub(crate) use capture::{hardware_channels, midi_source_uid};
+pub(crate) use capture::{hardware_channels, host_time, midi_source_uid};
 pub(crate) mod parameters;
 mod slot;
 #[cfg(test)]
@@ -300,9 +300,21 @@ impl RecordingState {
         )
     }
 
-    pub(crate) fn record_virtual_midi(&mut self, host_time: u64, event: ndms_midi::MidiEvent) {
+    /// Start new takes with the computer keys that stay down.
+    pub(crate) fn hold_keyboard(&mut self, presses: &[crate::held_input::Press]) {
         for capture in self.captures_mut() {
-            capture.virtual_midi(host_time, event);
+            capture.hold_keyboard(presses);
+        }
+    }
+
+    pub(crate) fn record_virtual_midi(
+        &mut self,
+        host_time: u64,
+        input: crate::held_input::Input,
+        event: ndms_midi::MidiEvent,
+    ) {
+        for capture in self.captures_mut() {
+            capture.virtual_midi(host_time, input, event);
         }
     }
 
@@ -506,8 +518,9 @@ impl RecordingState {
             )
     }
 
-    pub(crate) fn preparing_arm(&self) -> bool {
-        matches!(self.phase, Phase::Preparing(..))
+    /// Whether Record is about to start a take with the keys that are down now.
+    pub(crate) fn preparing(&self) -> bool {
+        matches!(self.phase, Phase::Preparing(..) | Phase::Authorizing(..))
     }
 
     pub(crate) fn accepts_live_input(&self) -> bool {
@@ -864,10 +877,13 @@ impl Desktop {
             } else {
                 Intent::Existing
             };
+            let before = crate::playback::RoutingEdit::before(session);
             let stamp = session
                 .apply_manual(session.stamp(), &[Command::SetArmed { track, value: true }])
                 .map_err(|error| error.to_string())?;
-            self.revision_changed(ctx);
+            let change = Self::classify_edit(Some(before), session, self.playback.playing, false);
+            self.revision_changed_for_graph(ctx, change);
+            self.playback.record_armed_a_track();
             if connected {
                 self.recording.phase = Phase::Preparing(stamp, intent);
                 return Ok(());
@@ -1039,7 +1055,7 @@ impl Desktop {
                 self.playback.accept_scene_snapshot_event(event);
             }
         }
-        let capture = if self.playback.playing {
+        let mut capture = if self.playback.playing {
             let plan = self
                 .playback
                 .plan_arrangement_rolling(&workspace.session, rolling_retake.then_some(beat))?;
@@ -1111,6 +1127,7 @@ impl Desktop {
         if capture.takes_parameters() {
             self.midi_monitor.end_automation_pass();
         }
+        capture.hold(&self.playback.held_presses());
         self.recording.phase = Phase::Capturing(Box::new(capture));
         Ok(())
     }

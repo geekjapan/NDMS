@@ -12,6 +12,7 @@ mod diagnostics;
 mod dsp_monitor;
 pub(crate) mod external_midi;
 mod followed_key;
+mod held_keys;
 #[cfg(not(test))]
 mod host;
 #[cfg(any(
@@ -52,7 +53,6 @@ pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
 mod remote;
-pub(crate) use remote::PHONE_NOTES;
 #[cfg(test)]
 pub(crate) use remote::preview_mix;
 mod routing_edit;
@@ -974,6 +974,8 @@ pub struct Playback {
     midi_input: midi_input::Inputs,
     piano_preview: piano_preview::PianoPreview,
     remote_input: remote::Input,
+    held_keys: held_keys::HeldKeys,
+    rolling_since: Option<u64>,
     output: Option<Output>,
     dropouts: status_audio::DropoutCounter,
     diagnostics: diagnostics::Diagnostics,
@@ -2874,6 +2876,7 @@ impl Playback {
         }
         self.dsp_monitor.stream_changed();
         self.remote_input = remote::Input::default();
+        self.held_keys = Default::default();
         self.route.attempt = None;
         self.playing = false;
         self.peak = [0.0; 2];
@@ -2969,6 +2972,7 @@ impl Playback {
         }
         self.graph_target = Some(target);
         self.typing.advance_fold(old, target);
+        self.held_keys.advance_fold(old, target);
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         self.midi_input.advance_fold(old, target);
         for stamp in [

@@ -161,6 +161,8 @@ struct Trace {
     key: [f32; TRACE],
     last_scope: Option<(Instant, usize)>,
     last_trigger: Option<usize>,
+    /// The trigger before the newest audio, which holds off the ones in it.
+    prior_trigger: Option<usize>,
     single_done: bool,
     reset: u32,
     capture_epoch: u32,
@@ -503,6 +505,10 @@ impl Trace {
         if head < window {
             return;
         }
+        // A later read of the same audio looks for the same trigger, which cannot hold itself off.
+        if self.last_scope.is_none_or(|(_, sample)| sample != head) {
+            self.prior_trigger = self.last_trigger;
+        }
         self.last_scope = Some((now, head));
         let pre = window / 4;
         let earliest = RING - head.min(RING);
@@ -523,7 +529,7 @@ impl Trace {
             let at = absolute(index);
             if holdoff > 0
                 && self
-                    .last_trigger
+                    .prior_trigger
                     .is_some_and(|prior| at.abs_diff(prior) < holdoff)
             {
                 return false;
@@ -922,6 +928,7 @@ impl Processor for Lens {
                     key: [0.0; TRACE],
                     last_scope: None,
                     last_trigger: None,
+                    prior_trigger: None,
                     single_done: false,
                     reset: 0,
                     capture_epoch: 0,
@@ -984,6 +991,70 @@ impl Processor for Lens {
             if let Some(capture) = &self.capture {
                 capture.view.config[index as usize].store(parameter.to_bits(), Ordering::Relaxed);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lens.h:270-271 analyses a block once. Lens.cpp:460 also starts again when the time is up,
+    /// and Lens.cpp:655 then lets the trigger that it found hold itself off.
+    #[test]
+    fn f1490_reading_the_same_audio_later_finds_the_same_trigger() {
+        const RATE: f64 = 48_000.0;
+        for mode in [0.0, 0.5] {
+            let mut lens = Lens {
+                params: DEFAULTS,
+                rate: RATE,
+                capture: None,
+            };
+            lens.enable_scope_sampling();
+            lens.set_parameter(17, mode);
+            let feed = |lens: &mut Lens, block: usize| {
+                let mut frames: [Frame; 256] = std::array::from_fn(|index| {
+                    let phase = (256 * block + index) as f32 / 96.0;
+                    [0.5 * (std::f32::consts::TAU * phase).sin(); 2]
+                });
+                let context = ProcessContext {
+                    start_frame: (256 * block) as u64,
+                    beat: 0.0,
+                    bpm: 120.0,
+                    playing: true,
+                    beats_per_bar: 4.0,
+                    sidechain: None,
+                };
+                lens.process(&mut frames, context);
+            };
+            let read = |lens: &Lens| {
+                let view = &lens.capture.as_ref().unwrap().view;
+                let mut scope = [0.0; 22];
+                let mut trace = [0.0; TRACE];
+                assert_eq!(view.scope(&mut scope), scope.len());
+                assert_eq!(view.read(2, &mut trace), trace.len());
+                (scope[7], scope[16..18].to_vec(), trace)
+            };
+            let mut triggered = 0;
+            for block in 0..12 {
+                feed(&mut lens, block);
+                if block < 3 {
+                    continue;
+                }
+                let first = read(&lens);
+                triggered += usize::from(first.0 == 1.0);
+                for _ in 0..3 {
+                    // The frame is due again and no audio has come.
+                    let view = &lens.capture.as_ref().unwrap().view;
+                    view.trace.lock().unwrap().last_scope.as_mut().unwrap().0 -=
+                        std::time::Duration::from_millis(20);
+                    assert!(
+                        read(&lens) == first,
+                        "block {block} moved without new audio"
+                    );
+                }
+            }
+            assert!(triggered > 1, "the sound has edges to find");
         }
     }
 }

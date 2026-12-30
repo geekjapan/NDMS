@@ -148,3 +148,20 @@ fn f1037_a_pad_learned_from_the_stop_button_ends_playback_and_a_take() {
         std::thread::yield_now();
     }
 }
+
+/// MainWindow.axaml.cs:219 binds Play without asking whether the song has anything to play.
+#[test]
+fn f1037_play_is_learned_from_its_button_in_an_empty_song() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, vec![]);
+    app.show_welcome = false;
+    app.settings.current.language = Language::English;
+    app.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    let mut window = Window { app, ctx };
+    window.midi(&[]);
+    assert!(node(&window.frame(vec![]), "Play").1.is_disabled());
+    window.learn("Play", "MIDI Learn Play", PLAY_PAD);
+    assert_eq!(window.app.midi_monitor.learned_labels_for_test(), ["Play"]);
+}

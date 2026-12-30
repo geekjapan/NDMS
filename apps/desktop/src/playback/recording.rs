@@ -32,6 +32,8 @@ pub(crate) struct ArrangementCountIn {
 pub(crate) struct ArrangementRolling {
     pub(crate) rate: u32,
     retake_frame: Option<u64>,
+    /// When the transport started, unless this take starts it over.
+    pub(crate) playing_since: Option<u64>,
     pub(crate) clock: ndms_io::RecordingClock,
     stamp: ndms_realtime::GraphStamp,
 }
@@ -299,6 +301,7 @@ impl Playback {
         Ok(ArrangementRolling {
             rate,
             stamp,
+            playing_since: self.rolling_since.filter(|_| retake_frame.is_none()),
             retake_frame,
             clock: ndms_io::RecordingClock::default(),
         })

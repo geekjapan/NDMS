@@ -983,7 +983,7 @@ impl Renderer {
         self.effects.has_ringing_inserts()
             || self.bypass_fade_track.is_some()
             || self.modulation.is_some()
-            || self.midi.as_ref().is_some_and(|midi| midi.live.engaged)
+            || self.has_live_input()
             || self.tracks.iter().any(|source| {
                 let TrackSource::Instrument(source) = source else {
                     return false;
@@ -1012,6 +1012,13 @@ impl Renderer {
                     _ => false,
                 }
             })
+    }
+
+    /// Whether a player has used this renderer since it last released its voices.
+    pub fn has_live_input(&self) -> bool {
+        self.midi
+            .as_ref()
+            .is_some_and(|midi| midi.live.has_engaged_input())
     }
 
     pub fn has_live_preview(&self) -> bool {

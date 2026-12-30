@@ -809,6 +809,9 @@ impl Language {
             "Add stop button" => "停止ボタンを追加",
             "Remove stop button" => "停止ボタンを外す",
             "Duplicate below" => "下に複製",
+            "Share local gamepad MIDI Learn mappings and allow gamepad MIDI Learn" => {
+                "ローカルのゲームパッド MIDI Learn 割り当てを共有し、ゲームパッドでの学習を許可する"
+            }
             "Delete clip" => "クリップを削除",
             "Choose a folder for the stems" => "ステムの保存先フォルダーを選択",
             "The open plug-in editor may have unsaved settings." => {
@@ -1371,6 +1374,21 @@ impl Language {
             }
             "Open detail in its own window" => "詳細を別ウィンドウで表示",
             "MIDI Learn" => "MIDI学習",
+            "MIDI Learn {0}" => "{0} を MIDI 学習",
+            "Learn {0}" => "{0} を学習",
+            "Add an audio effect" => "オーディオエフェクトを追加",
+            "Add an audio effect: search the browser" => {
+                "オーディオエフェクトを追加: ブラウザーで検索"
+            }
+            "Remove device" => "デバイスを削除",
+            "Remove {0}" => "{0} を削除",
+            "Output {0} on this device. Main plays on its first pair." => {
+                "このデバイスでは出力 {0}。メインは最初のペアで鳴ります。"
+            }
+            "Sum bus {0}" => "合計バス {0}",
+            "The version history or a copy beside this project keeps its previous files." => {
+                "以前のファイルは、バージョン履歴か、プロジェクトの隣のコピーに残ります。"
+            }
             "No track" => "トラックなし",
             "No device" => "デバイスなし",
             "Show device" => "デバイスを表示",
@@ -4289,6 +4307,13 @@ impl Settings {
         self.performance_midi_connections.extend(connections);
     }
 
+    pub(crate) fn set_performance_midi_input(&mut self, id: i32, enabled: bool) {
+        self.current.set_performance_midi_input(id, enabled);
+        if let Some(draft) = &mut self.draft {
+            draft.set_performance_midi_input(id, enabled);
+        }
+    }
+
     pub(crate) fn set_midi_inventory(&mut self, inventory: Result<ndms_io::MidiInventory, String>) {
         self.midi_refreshed = Some(std::time::Instant::now());
         self.current.midi_inventory = Some(Arc::new(MidiSnapshot::refresh(
@@ -4612,6 +4637,11 @@ impl Settings {
 
     pub fn is_open(&self) -> bool {
         self.draft.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft_for_test(&self) -> Option<&Preferences> {
+        self.draft.as_ref()
     }
 
     #[cfg(test)]

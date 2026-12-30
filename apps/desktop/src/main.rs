@@ -20,6 +20,7 @@ mod editor;
 mod file_reveal;
 mod files;
 mod freeze;
+mod held_input;
 #[cfg(target_os = "macos")]
 mod mac_menu;
 #[cfg(target_os = "macos")]

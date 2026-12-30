@@ -373,6 +373,14 @@ pub mod warp_preparation {
     };
 }
 
+/// What a seek leaves sounding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    Nothing,
+    Effects,
+    Voices,
+}
+
 /// Address of an arrangement clip or a Session cell in the document being prepared.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum WarpClipId {
@@ -1776,15 +1784,21 @@ impl Renderer {
 
     fn seek_for_graph_install_with_phase(&mut self, position: (u64, f64)) {
         self.preview_frame = None;
-        self.seek_inner(position, false, false, false, |_| {});
+        self.seek_inner(position, false, Keep::Nothing, false, |_| {});
     }
 
     pub fn seek_with_session_changes(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
-        self.seek_inner((frame, 0.0), false, false, true, emit);
+        self.seek_inner((frame, 0.0), false, Keep::Nothing, true, emit);
     }
 
     pub fn seek_while_playing(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
-        self.seek_inner((frame, 0.0), true, false, true, emit);
+        self.seek_inner((frame, 0.0), true, Keep::Nothing, true, emit);
+    }
+
+    /// Move a transport at rest. Its only voices are the ones that a player holds, and Nota
+    /// releases voices only when a rolling transport stops or jumps (RenderBlockLoop.cpp:441-445).
+    pub fn seek_under_live_input(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
+        self.seek_inner((frame, 0.0), false, Keep::Voices, true, emit);
     }
 
     /// Rewind the transport and release instruments while leaving audio inserts ringing.
@@ -1794,20 +1808,20 @@ impl Renderer {
 
     pub fn stop_with_phase(&mut self, frame: u64, phase: f64, emit: impl FnMut(SessionTransition)) {
         let tail_frame = self.preview_frame.unwrap_or(self.position);
-        self.seek_inner((frame, phase), false, true, true, emit);
+        self.seek_inner((frame, phase), false, Keep::Effects, true, emit);
         self.preview_frame = Some(tail_frame);
     }
 
     /// Seek to the nearest output frame and its signed distance from the song position.
     pub fn seek_with_phase(&mut self, frame: u64, phase: f64, rolling: bool) {
-        self.seek_inner((frame, phase), rolling, false, true, |_| {});
+        self.seek_inner((frame, phase), rolling, Keep::Nothing, true, |_| {});
     }
 
     fn seek_inner(
         &mut self,
         (frame, phase): (u64, f64),
         rolling: bool,
-        keep_effects: bool,
+        keep: Keep,
         clear_scope_history: bool,
         emit: impl FnMut(SessionTransition),
     ) {
@@ -1820,6 +1834,55 @@ impl Renderer {
         if !session_seek && let Some(midi) = &mut self.midi {
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
+        if keep == Keep::Voices {
+            if let Some(midi) = &mut self.midi {
+                midi.seek_schedule(frame, phase);
+            }
+        } else {
+            self.release_for_seek((frame, phase), rolling, session_seek, keep == Keep::Effects);
+            if let Some(modulation) = &mut self.modulation {
+                modulation.reset(clear_scope_history);
+            }
+        }
+        if let Some(metronome) = &mut self.metronome {
+            metronome.seek(
+                self.tempo.frame_to_beat(frame, self.sample_rate),
+                self.midi
+                    .as_ref()
+                    .and_then(|midi| midi.player.scene_meter()),
+            );
+        }
+        self.loop_armed = self
+            .loop_window
+            .as_ref()
+            .is_some_and(|window| frame < window.end_frame(phase));
+        self.loop_fade.cancel();
+        self.faulted = false;
+        self.custom_fault = false;
+        self.arrangement_running |= !session_seek;
+        self.position = frame;
+        if let Some(hybrid) = &self.hybrid {
+            hybrid.seek(frame);
+        }
+        if self.streams.is_some() {
+            for clip in self.arrangement_audio_clips() {
+                if let Some((pages, window)) =
+                    clip.stream_window(frame..frame.saturating_add(MIX_FRAMES as u64))
+                {
+                    pages.request(window, false);
+                }
+            }
+        }
+    }
+
+    /// Release the voices of the position that a seek leaves.
+    fn release_for_seek(
+        &mut self,
+        (frame, phase): (u64, f64),
+        rolling: bool,
+        session_seek: bool,
+        keep_effects: bool,
+    ) {
         if self.preview_frame.is_some() {
             self.forget_roll();
         }
@@ -1856,38 +1919,6 @@ impl Renderer {
         }
         if !session_seek && let Some(midi) = &mut self.midi {
             midi.seek(frame, phase, rolling, keep_effects);
-        }
-        if let Some(modulation) = &mut self.modulation {
-            modulation.reset(clear_scope_history);
-        }
-        if let Some(metronome) = &mut self.metronome {
-            metronome.seek(
-                self.tempo.frame_to_beat(frame, self.sample_rate),
-                self.midi
-                    .as_ref()
-                    .and_then(|midi| midi.player.scene_meter()),
-            );
-        }
-        self.loop_armed = self
-            .loop_window
-            .as_ref()
-            .is_some_and(|window| frame < window.end_frame(phase));
-        self.loop_fade.cancel();
-        self.faulted = false;
-        self.custom_fault = false;
-        self.arrangement_running |= !session_seek;
-        self.position = frame;
-        if let Some(hybrid) = &self.hybrid {
-            hybrid.seek(frame);
-        }
-        if self.streams.is_some() {
-            for clip in self.arrangement_audio_clips() {
-                if let Some((pages, window)) =
-                    clip.stream_window(frame..frame.saturating_add(MIX_FRAMES as u64))
-                {
-                    pages.request(window, false);
-                }
-            }
         }
     }
 
