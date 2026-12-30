@@ -17,10 +17,12 @@ const CHANNELS: usize = 2;
 
 pub(crate) struct SteppedClock {
     output: ndms_io::StepClock,
-    position: u64,
-    // Frames of input. Unlike the transport, live input doesn't go back when a loop wraps.
-    input: u64,
     heard: Vec<f32>,
+}
+
+/// The time of keyboard and gamepad input that is played now.
+pub(crate) fn host_time() -> u64 {
+    capture::host_time()
 }
 
 impl SteppedClock {
@@ -28,25 +30,17 @@ impl SteppedClock {
         let session = &app.workspace.as_ref().expect("open project").session;
         let mut clock = Self {
             output: app.playback.connect_stepped_test_clock(session),
-            position: 0,
-            input: 0,
             heard: Vec::new(),
         };
-        clock.step(app);
+        clock.step();
         clock
     }
 
     /// Render blocks while the UI thread is busy, before it can look at the transport again.
     pub(crate) fn render(&mut self, blocks: usize) {
         for _ in 0..blocks {
-            self.block();
+            self.step();
         }
-    }
-
-    fn block(&mut self) {
-        self.output.step();
-        self.heard
-            .extend(self.output.output().iter().step_by(CHANNELS));
     }
 
     /// The left channel of every block since the clock was connected.
@@ -54,13 +48,12 @@ impl SteppedClock {
         &self.heard
     }
 
-    /// Render one block. Keyboard and gamepad input reaches the same frame.
-    pub(crate) fn step(&mut self, app: &mut Desktop) {
-        self.block();
-        let position = app.playback.test_clock_position();
-        self.input += position.checked_sub(self.position).unwrap_or(BLOCK);
-        self.position = position;
-        capture::set_input_frame(Some(self.input));
+    /// Render one block. Keyboard and gamepad input reaches the same time.
+    pub(crate) fn step(&mut self) {
+        self.output.step();
+        self.heard
+            .extend(self.output.output().iter().step_by(CHANNELS));
+        capture::set_host_time(Some(self.output.host_time()));
     }
 
     /// Step until `done` holds. Journals and graphs finish between blocks, however long they take.
@@ -76,7 +69,7 @@ impl SteppedClock {
             if done(app) {
                 return;
             }
-            self.step(app);
+            self.step();
         }
         panic!(
             "{expected} did not happen in {MAX_BLOCKS} blocks: {:?}, {:?}",
@@ -87,7 +80,7 @@ impl SteppedClock {
 
 impl Drop for SteppedClock {
     fn drop(&mut self) {
-        capture::set_input_frame(None);
+        capture::set_host_time(None);
     }
 }
 
@@ -102,6 +95,19 @@ pub(crate) fn wait_for_result<T>(receiver: &mut mpsc::Receiver<T>) {
 }
 
 impl Desktop {
+    /// Tick until the stopped take is sealed, or a save has ended. A stopped take ends by itself, and its writer
+    /// always answers, so this does not need a time limit.
+    pub(crate) fn finish_take(&mut self, ctx: &Context) {
+        while self.recording.capturing() {
+            if let Phase::Capturing(capture) = &self.recording.phase {
+                assert!(capture.stopping(), "{:?}", self.recording.message);
+                capture.flush_writer();
+            }
+            self.recording.wait_for_writers();
+            self.recording_tick(ctx);
+        }
+    }
+
     /// Tick the recording and seal a take that ends in this tick before the next one can land it.
     /// Returns true in that tick.
     pub(crate) fn recording_tick_until_take_ends(&mut self, ctx: &Context) -> bool {
@@ -116,13 +122,15 @@ impl Desktop {
 }
 
 impl RecordingState {
-    /// Block until the writers have placed a started take and sealed every stopped one.
+    /// Block until the writers have placed a started take, sealed every stopped one and saved.
     pub(super) fn wait_for_writers(&mut self) {
         if let Phase::Capturing(capture) = &self.phase {
             capture.wait_for_placement();
         }
-        if let Phase::Finishing(receiver, _) = &mut self.phase {
-            wait_for_result(receiver);
+        match &mut self.phase {
+            Phase::Finishing(receiver, _) => wait_for_result(receiver),
+            Phase::Saving(receiver, _) => wait_for_result(receiver),
+            _ => {}
         }
         for receiver in self
             .joined_slots

@@ -90,7 +90,7 @@ impl Studio {
     /// Render one block, then let the window look at its inputs.
     fn step(&mut self) {
         let before = self.clock.heard().len();
-        self.clock.step(&mut self.app);
+        self.clock.step();
         if self.origin.is_none()
             && let Phase::Capturing(capture) = &self.app.recording.phase
             && let Some(host) = capture.test_take_host_time()
@@ -152,7 +152,7 @@ impl Studio {
     fn host_time(&self) -> u64 {
         match self.origin {
             Some((host, start)) => host_time_after(host, (self.clock.heard().len() - start) as i64),
-            None => ndms_io::midi_host_time(),
+            None => crate::record::stepped::host_time(),
         }
     }
 
@@ -689,9 +689,9 @@ fn f0863_a_key_held_on_a_running_transport_keeps_the_time_it_went_down() {
         studio.connect_pad();
         studio.app.playback.play_recording_test_clock();
         studio.run(20);
-        let before = ndms_io::midi_host_time();
+        let before = crate::record::stepped::host_time();
         studio.key(player, true);
-        let after = ndms_io::midi_host_time();
+        let after = crate::record::stepped::host_time();
         studio.run(5);
         studio.record();
         let first = studio.app.playback.test_clock_position() as i64;
@@ -787,6 +787,7 @@ fn f0863_a_take_starts_with_the_input_that_moved_a_controller_last() {
         let mut studio = Studio::new(json!([track(json!({}))]), json!({}));
         for &(port, bytes) in &moves {
             studio.send(port, bytes);
+            studio.step();
         }
         studio.run(5);
         studio.record();

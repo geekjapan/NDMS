@@ -158,9 +158,10 @@ fn ordinary_pressure_stays_polyphonic_without_a_routed_bend() {
     assert_eq!(
         wire(&sink),
         [
-            (0, [0x96, 60, 127], Some(0)),
-            (0, [0xa6, 60, 64], None),
-            (8, [0x86, 60, 0], Some(0)),
+            // A note without a bend route plays on channel 1 (MidiClip.h:67).
+            (0, [0x90, 60, 127], Some(0)),
+            (0, [0xa0, 60, 64], None),
+            (8, [0x80, 60, 0], Some(0)),
             (16, [0x90, 61, 127], Some(0)),
             (16, [0xa0, 61, 127], None),
             (24, [0x80, 61, 0], Some(0)),

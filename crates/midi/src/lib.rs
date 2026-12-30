@@ -22,8 +22,8 @@ use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 
 pub use player::{
-    MidiPlayer, RecordingBoundary, SceneClockChange, SessionAudioSegment, SessionAudioSource,
-    SessionClock, SessionMeter, SlotCapture, SlotChange,
+    MidiPlayer, SceneClockChange, SessionAudioSegment, SessionAudioSource, SessionClock,
+    SessionMeter, SlotCapture, SlotChange,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,8 +187,6 @@ pub enum MidiError {
     SlotTrack(usize),
     #[error("audio Session playback requires an audio segment consumer")]
     SessionAudioSink,
-    #[error("the Session recording boundary has passed")]
-    RecordingBoundaryMissed,
 }
 
 #[derive(Clone, Copy)]

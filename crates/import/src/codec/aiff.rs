@@ -64,8 +64,8 @@ impl AiffReader {
         let (data_offset, data_len) =
             sound.ok_or(ImportError::InvalidAudio("missing AIFF sound chunk"))?;
         let channels = u16::from_be_bytes(common[..2].try_into().unwrap());
-        if !matches!(channels, 1 | 2) {
-            return Err(ImportError::Unsupported("expected mono or stereo"));
+        if !(1..=256).contains(&channels) {
+            return Err(ImportError::Unsupported("expected 1 to 256 channels"));
         }
         let frames = u64::from(be_u32(&common[2..6]));
         let bits = u16::from_be_bytes(common[6..8].try_into().unwrap());
@@ -82,7 +82,8 @@ impl AiffReader {
             sample_bytes,
             metadata: AudioMetadata {
                 format: InputFormat::Aiff,
-                channels,
+                channels: channels.min(2),
+                source_channels: channels,
                 sample_rate: sample_rate(&common[8..])?,
                 frames: Some(frames),
                 delay_frames: None,
@@ -100,23 +101,52 @@ impl AiffReader {
         start: u64,
         out: &mut [[f32; 2]],
     ) -> Result<usize, ImportError> {
-        let remaining = self.metadata.frames.unwrap().saturating_sub(start);
-        let count = remaining.min(out.len() as u64) as usize;
+        let right = usize::from(self.metadata.channels - 1) * self.sample_bytes;
+        let width = self.sample_bytes;
+        let count = out.len();
+        self.read(start, count, out.iter_mut(), |samples, frame| {
+            *frame = [0, right].map(|at| signed_pcm(&samples[at..at + width]));
+        })
+    }
+
+    /// Every channel in file order. `out` holds whole frames.
+    pub(super) fn read_interleaved(
+        &mut self,
+        start: u64,
+        out: &mut [f32],
+    ) -> Result<usize, ImportError> {
+        let frames = out.chunks_exact_mut(usize::from(self.metadata.source_channels));
+        let width = self.sample_bytes;
+        self.read(start, frames.len(), frames, |samples, frame| {
+            for (sample, bytes) in frame.iter_mut().zip(samples.chunks_exact(width)) {
+                *sample = signed_pcm(bytes);
+            }
+        })
+    }
+
+    fn read<T>(
+        &mut self,
+        start: u64,
+        count: usize,
+        mut out: impl Iterator<Item = T>,
+        decode: impl Fn(&[u8], T),
+    ) -> Result<usize, ImportError> {
+        let left = self.metadata.frames.unwrap().saturating_sub(start);
+        let count = left.min(count as u64) as usize;
         if count == 0 {
             return Ok(0);
         }
-
-        let stride = self.sample_bytes * usize::from(self.metadata.channels);
+        let stride = self.sample_bytes * usize::from(self.metadata.source_channels);
         self.input
             .seek(SeekFrom::Start(self.data_offset + start * stride as u64))?;
         let mut buffer = [0; 8192];
-        for output in out[..count].chunks_mut(buffer.len() / stride) {
-            let bytes = &mut buffer[..output.len() * stride];
-            self.input.read_exact(bytes)?;
-            for (samples, frame) in bytes.chunks_exact(stride).zip(output) {
-                let left = signed_pcm(&samples[..self.sample_bytes]);
-                let right = signed_pcm(&samples[stride - self.sample_bytes..]);
-                *frame = [left, right];
+        let mut bytes = count * stride;
+        while bytes > 0 {
+            let block = &mut buffer[..(8192 / stride * stride).min(bytes)];
+            self.input.read_exact(block)?;
+            bytes -= block.len();
+            for (samples, frame) in block.chunks_exact(stride).zip(&mut out) {
+                decode(samples, frame);
             }
         }
         Ok(count)

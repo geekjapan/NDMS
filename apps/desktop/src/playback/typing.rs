@@ -88,7 +88,15 @@ fn presses(input: Input, presses: &Presses) -> impl Iterator<Item = Press> + '_ 
 
 /// The clock that stamps live input.
 pub(super) fn host_time() -> u64 {
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(all(
+        test,
+        any(target_os = "macos", target_os = "windows", target_os = "linux")
+    ))]
+    return crate::record::stepped::host_time();
+    #[cfg(all(
+        not(test),
+        any(target_os = "macos", target_os = "windows", target_os = "linux")
+    ))]
     return ndms_io::midi_host_time();
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     0

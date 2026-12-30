@@ -10,6 +10,8 @@
     )
 ))]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -243,17 +245,20 @@ fn listener_matches_filters_and_restores_on_stop_revoke_or_edit() {
             .unwrap()
             .is_none()
     );
-    let run = listener
-        .prepare_event(&host, &session, "beat", json!({"beat":2}))
-        .unwrap()
-        .unwrap();
-    assert!(
-        listener
+    let staged = common::in_time(|| {
+        let run = listener
             .prepare_event(&host, &session, "beat", json!({"beat":2}))
             .unwrap()
-            .is_none()
-    );
-    let staged = host.execute(run, listener.cancellation()).unwrap();
+            .unwrap();
+        assert!(
+            listener
+                .prepare_event(&host, &session, "beat", json!({"beat":2}))
+                .unwrap()
+                .is_none()
+        );
+        host.execute(run, listener.cancellation())
+    })
+    .unwrap();
     listener.apply_event(&host, &mut session, staged).unwrap();
     assert_eq!(tempo(&session), 120.);
     assert_eq!(
@@ -261,20 +266,26 @@ fn listener_matches_filters_and_restores_on_stop_revoke_or_edit() {
         122.
     );
     assert!(!session.can_undo());
-    let run = listener
-        .prepare_event(&host, &session, "bar", json!({"bar":3}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(run, listener.cancellation()).unwrap();
+    let staged = common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "bar", json!({"bar":3}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .unwrap();
     listener.apply_event(&host, &mut session, staged).unwrap();
     assert_eq!(tempo(&session), 133.);
     assert!(listener.preview(&session).is_none());
 
-    let run = listener
-        .prepare_event(&host, &session, "beat", json!({"beat":2}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(run, listener.cancellation()).unwrap();
+    let staged = common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "beat", json!({"beat":2}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .unwrap();
     listener.apply_event(&host, &mut session, staged).unwrap();
     host.revoke(review.fingerprint());
     assert!(listener.preview(&session).is_none());
@@ -325,20 +336,26 @@ fn listener_mixer_preview_restores_on_stop() {
     let mut listener = host
         .start_listeners(&session, &review, &inspect(&host, &session, &review))
         .unwrap();
-    let run = listener
-        .prepare_event(&host, &session, "transportStart", json!({"beat": 0}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(run, listener.cancellation()).unwrap();
+    let staged = common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "transportStart", json!({"beat": 0}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .unwrap();
     listener.apply_event(&host, &mut session, staged).unwrap();
     let preview = listener.preview(&session).unwrap().manifest();
     assert_eq!(preview["tracks"][0]["sends"][0], 0.5);
     assert_eq!(preview["tracks"][0]["colorIndex"], 4);
-    let run = listener
-        .prepare_event(&host, &session, "bar", json!({"bar": 2}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(run, listener.cancellation()).unwrap();
+    let staged = common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "bar", json!({"bar": 2}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .unwrap();
     listener.apply_event(&host, &mut session, staged).unwrap();
     let preview = listener.preview(&session).unwrap().manifest();
     assert_eq!(preview["transport"]["bpm"], 135.);
@@ -402,11 +419,14 @@ fn listener_execution_budget_excludes_process_startup() {
     let listener = host
         .start_listeners(&session, &review, &inspect(&host, &session, &review))
         .unwrap();
-    let run = listener
-        .prepare_event(&host, &session, "beat", json!({}))
-        .unwrap()
-        .unwrap();
-    host.execute(run, listener.cancellation()).unwrap();
+    common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "beat", json!({}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .unwrap();
 }
 
 #[test]
@@ -433,11 +453,14 @@ fn stopped_or_over_budget_listener_cannot_apply_edits() {
         Err(ScriptError::Rejected(reason))
             if reason == "interpreter work limit reached" || reason == "time limit reached"
     ));
-    let run = listener
-        .prepare_event(&host, &session, "beat", json!({}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(run, listener.cancellation()).unwrap();
+    let staged = common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "beat", json!({}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .unwrap();
     listener.stop();
     assert!(matches!(
         listener.apply_event(&host, &mut session, staged),
@@ -549,11 +572,14 @@ fn listeners_cannot_stage_track_creation_even_with_keep() {
     let listener = host
         .start_listeners(&session, &review, &declaration)
         .unwrap();
-    let run = listener
-        .prepare_event(&host, &session, "bar", json!({"beat": 4, "bar": 1}))
-        .unwrap()
-        .unwrap();
-    let result = host.execute(run, listener.cancellation()).map(|_| ());
+    let result = common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "bar", json!({"beat": 4, "bar": 1}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .map(|_| ());
     assert!(
         matches!(result, Err(ScriptError::Rejected(_))),
         "{result:?}"
@@ -679,21 +705,27 @@ fn stopping_event_watch_preserves_full_history_and_rejects_late_events() {
             let mut watch = host
                 .start_listeners(&session, &review, &inspection)
                 .unwrap();
-            let run = watch
-                .prepare_event(&host, &session, "beat", json!({"beat":2}))
-                .unwrap()
-                .unwrap();
-            let staged = host.execute(run, watch.cancellation()).unwrap();
+            let staged = common::in_time(|| {
+                let run = watch
+                    .prepare_event(&host, &session, "beat", json!({"beat":2}))
+                    .unwrap()
+                    .unwrap();
+                host.execute(run, watch.cancellation())
+            })
+            .unwrap();
             watch.apply_event(&host, &mut session, staged).unwrap();
             assert_eq!(
                 watch.preview(&session).unwrap().manifest()["transport"]["bpm"],
                 200.0
             );
-            let next = watch
-                .prepare_event(&host, &session, "beat", json!({"beat":3}))
-                .unwrap()
-                .unwrap();
-            let late = host.execute(next, watch.cancellation()).unwrap();
+            let late = common::in_time(|| {
+                let next = watch
+                    .prepare_event(&host, &session, "beat", json!({"beat":3}))
+                    .unwrap()
+                    .unwrap();
+                host.execute(next, watch.cancellation())
+            })
+            .unwrap();
 
             let start = Instant::now();
             watch.stop();

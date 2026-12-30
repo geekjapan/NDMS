@@ -68,7 +68,7 @@ const PROOFS: &[(&str, &[Proof])] = &[
         ("Click a group's Link button", &["mixer_and_session_share_nested_group_links_through_undo_and_nota_reopen"]),
         ("Alt+click a clip or Arm in a linked group", &[
             "f0357_alt_after_select_all_narrows_to_one_clip_and_its_duplicate_stays_isolated",
-            "f0377_arrangement_arm_uses_shared_linked_buttons_and_one_undo",
+            "f0377_arrangement_arm_uses_shared_linked_buttons_and_no_undo_step",
         ]),
         ("Drag an audio clip out", &["f0897_arrangement_drag_peeks_and_assigns_the_reversed_trim_in_one_undo"]),
     ]),

@@ -107,7 +107,7 @@ impl Song {
 
     fn steps(&mut self, blocks: usize) {
         for _ in 0..blocks {
-            self.clock.step(&mut self.app);
+            self.clock.step();
             Self::tick(&mut self.app, &self.ctx);
         }
     }
@@ -517,13 +517,8 @@ fn f0694_a_slot_take_records_its_source_from_the_stop_and_across_loop_wraps() {
                 && app.playback.test_clock_position() > 0
         });
         let from = song.app.playback.test_clock_position();
-        for step in 1..=2 * 47 + 10 {
-            song.clock.step(&mut song.app);
-            // The stepped input stands still through a count-in. Live input does not.
-            let played = u64::from(bars) * 4 * BEAT + step * 512;
-            if bars != 0 {
-                set_input_frame(Some(played));
-            }
+        for _ in 1..=2 * 47 {
+            song.clock.step();
             Song::tick(&mut song.app, &song.ctx);
         }
         song.stop();

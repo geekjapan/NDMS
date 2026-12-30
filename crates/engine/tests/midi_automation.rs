@@ -678,20 +678,19 @@ fn a_gate_after_automated_length_uses_the_generated_note_pair() {
     let effects = json!([{"kind":3,"params":[1,1,1,20]}, {"kind":3,"params":[1,1,2,20,150]}]);
     let reference = fixture(&doc, effects.clone(), json!([]), 64);
     let automated = fixture(&doc, effects, json!([constant_lane(3, 20.)]), 64);
-    let manual = |second: f64| {
-        let mut manual = fixture(&doc, json!([]), json!([]), 64).manifest().clone();
-        let notes = &mut manual["tracks"][0]["midiClips"][0]["notes"];
-        notes[0]["length"] = json!(0.06);
-        notes[1]["length"] = json!(second);
-        doc.with_manifest(manual).unwrap()
-    };
-    // The second release falls due a rounding error before frame 1920. Nota sends it inside the
-    // call that ends there and one sample later in a call that spans it (MidiNoteLength.h 134-139).
-    for (block, second) in [(31, 0.06), (128, 0.06 - 0.5 / 24_000.)] {
-        let expected = render(&reference, block);
-        match_pcm(&expected, &render(&manual(second), block));
-        match_pcm(&render(&automated, block), &expected);
+    // At 120 BPM / 48 kHz, 0.02 + (0.06 - 0.02) * 1.5 is 1 ULP below 0.08 (frame 1920),
+    // which MidiNoteLength.cpp flushes at the end of a block ending on 1920 (15 * 128).
+    let expected = render(&reference, 256);
+    let mut manual = fixture(&doc, json!([]), json!([]), 64).manifest().clone();
+    for note in manual["tracks"][0]["midiClips"][0]["notes"]
+        .as_array_mut()
+        .unwrap()
+    {
+        note["length"] = json!(0.06);
     }
+    match_pcm(&expected, &render(&doc.with_manifest(manual).unwrap(), 128));
+    match_pcm(&render(&automated, 31), &expected);
+    match_pcm(&render(&automated, 128), &render(&reference, 128));
 }
 
 #[test]

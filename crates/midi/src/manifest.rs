@@ -365,6 +365,7 @@ fn read_clip(
     let mut notes = Vec::new();
     let mut max_shift_ms = shift_ms.abs();
     let mut tail = 0.0_f64;
+    let mut unrouted_channels = 0_u16;
     for note in array(value, "notes")? {
         let id = bend_routes.len();
         if id > MAX_EVENTS {
@@ -388,13 +389,15 @@ fn read_clip(
         {
             bend_routes[id] = BendRoute::from_packed(point.value as u32);
         }
-        let channel = (integer(note, "channel", 0, 16)? as u8)
-            .checked_sub(1)
-            .or_else(|| {
-                routes
-                    .first()
-                    .and_then(|point| ((point.value as u32 & 31) as u8).checked_sub(1))
-            })
+        // Only a bend route selects a channel (MidiTypes.h:16). Older imports stored the file's
+        // channel beside the note. Nota does not read it.
+        let stored = integer(note, "channel", 0, 16)?;
+        if stored > 0 && routes.is_empty() {
+            unrouted_channels |= 1 << (stored - 1);
+        }
+        let channel = routes
+            .first()
+            .and_then(|point| ((point.value as u32 & 31) as u8).checked_sub(1))
             .filter(|channel| *channel < 16)
             .unwrap_or(0);
         let articulation =
@@ -456,7 +459,10 @@ fn read_clip(
     }
     let mut events = Vec::new();
     for event in array(value, "events")? {
-        let channel = (integer(event, "channel", 1, 16)? as u8).saturating_sub(1);
+        // Controls imported with such notes follow them to channel 1.
+        let channel = Some((integer(event, "channel", 1, 16)? as u8).saturating_sub(1))
+            .filter(|channel| unrouted_channels & (1 << channel) == 0)
+            .unwrap_or(0);
         let kind = if !event["program"].is_null() {
             MidiEventKind::ProgramChange {
                 program: integer(event, "program", 0, 127)? as u8,

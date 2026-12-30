@@ -990,6 +990,15 @@ impl RemotePanel {
     fn handle(&mut self, intent: Intent) -> Result<(), String> {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if matches!(intent, Intent::StartLoopback(_) | Intent::StartPrivate(..)) {
+            #[cfg(all(
+                test,
+                any(target_os = "macos", target_os = "windows", target_os = "linux")
+            ))]
+            self.hub.set_input_clock(crate::record::stepped::host_time);
+            #[cfg(not(all(
+                test,
+                any(target_os = "macos", target_os = "windows", target_os = "linux")
+            )))]
             self.hub.set_input_clock(ndms_io::midi_host_time);
         }
         match intent {

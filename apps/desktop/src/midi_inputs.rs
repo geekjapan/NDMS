@@ -190,6 +190,9 @@ impl Subscription {
     }
 
     fn open_reader(id: i32, musical: bool) -> Result<Self, IoError> {
+        #[cfg(test)]
+        let since = crate::record::stepped::host_time();
+        #[cfg(not(test))]
         let since = ndms_io::midi_host_time();
         SOURCES.with(|sources| {
             let mut sources = sources.borrow_mut();
@@ -244,6 +247,9 @@ impl Subscription {
     }
 
     pub(crate) fn set_surface_claim(&self, active: bool) {
+        #[cfg(test)]
+        self.set_surface_claim_at(active, crate::record::stepped::host_time);
+        #[cfg(not(test))]
         self.set_surface_claim_at(active, ndms_io::midi_host_time);
     }
 

@@ -7,7 +7,6 @@ use std::{
 };
 
 use eframe::egui::Context;
-use ndms_engine::SceneError;
 use ndms_mcp::{HostOutcome, TakeRetryResult};
 use ndms_realtime::{SessionOutcome, SessionRequestId, Snapshot};
 use ndms_recording::RecordingError;
@@ -36,6 +35,8 @@ pub(super) struct Active {
     pub(super) plan: SessionTakePlan,
     pub(super) cancelled: bool,
     boundary_stamp: Option<Stamp>,
+    /// The callback has not yet reported the quantum of this launch.
+    launch: Option<SessionRequestId>,
     pub(super) retry_boundary: Option<RetryBoundary>,
     pub(super) count_in_clock: Option<ndms_io::RecordingClock>,
     suppress_landing: bool,
@@ -85,31 +86,7 @@ impl Joined {
 
 pub(super) struct RetryBoundary {
     request: SessionRequestId,
-    // How many reserved quanta the callback has already refused for this retake.
-    missed: usize,
     pub(super) host: Option<super::mcp::Request>,
-}
-
-/// Why a slot take did not start.
-#[derive(Debug)]
-pub(super) enum StartError {
-    /// Playback passed the reserved quantum while the inputs were opening.
-    QuantumPassed(String),
-    Failed(String),
-}
-
-impl From<String> for StartError {
-    fn from(error: String) -> Self {
-        Self::Failed(error)
-    }
-}
-
-impl From<StartError> for String {
-    fn from(error: StartError) -> Self {
-        match error {
-            StartError::QuantumPassed(error) | StartError::Failed(error) => error,
-        }
-    }
 }
 
 pub(super) struct SlotRetry {
@@ -131,6 +108,7 @@ impl Active {
             plan,
             cancelled: false,
             boundary_stamp: queued.then_some(plan.stamp),
+            launch: None,
             retry_boundary: None,
             count_in_clock: None,
             suppress_landing: false,
@@ -155,14 +133,102 @@ impl Active {
             playback.cancel_slot_count_in(self.plan);
         } else if self.pending(capture) || self.retry_boundary.is_some() {
             self.cancelled = true;
+            self.launch = None;
             if let Some(queued) = self.boundary_stamp {
-                playback.cancel_recording_boundary(self.plan, queued);
+                let plan = self.plan;
+                playback.cancel_recording_boundaries(
+                    plan,
+                    queued,
+                    !capture.unplaced(),
+                    &[(plan.track_index, plan.scene)],
+                );
             }
         }
         if let Some(boundary) = self.retry_boundary.take() {
             boundary.finish(self.plan.stamp, TakeRetryResult::Failed);
         }
     }
+}
+
+impl Active {
+    /// Start the open input on the frame where the callback launched the slot.
+    fn place(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        capture: &mut Capture,
+        outcome: SessionOutcome,
+    ) -> Result<(), String> {
+        let (SessionOutcome::SlotQueued { frame, .. } | SessionOutcome::SlotGroupQueued { frame }) =
+            outcome
+        else {
+            return Err("Playback did not accept the Session recording boundary.".into());
+        };
+        // The callback counts on through song loops, as the plan does from its own first lap.
+        let frame = frame
+            .checked_sub(self.plan.looped_frames)
+            .ok_or("Playback changed before the Session recording started.")?;
+        self.plan = self
+            .plan
+            .launched_at(session, frame)
+            .map_err(|error| error.to_string())?;
+        capture.place_slot(&self.plan);
+        Ok(())
+    }
+}
+
+fn with_journal(error: &str, capture: &Capture) -> String {
+    let journal = capture.directory().display();
+    format!("{error} Recovery journal: {journal}")
+}
+
+fn recording_clock(
+    playback: &mut Playback,
+    session: &ndms_session::ProjectSession,
+) -> Result<Snapshot, String> {
+    playback
+        .slot_recording_clock(session)
+        .ok_or_else(|| "Playback changed before the Session recording started.".into())
+}
+
+/// Playback runs on while the inputs open, so a quantum that has passed moves to the next one.
+fn next_quantum(
+    session: &ndms_session::ProjectSession,
+    plan: SessionTakePlan,
+    clock: &Snapshot,
+) -> Result<SessionTakePlan, String> {
+    let position =
+        elapsed(&plan, clock).ok_or("Playback changed before the Session recording started.")?;
+    if position <= plan.start_frame {
+        return Ok(plan);
+    }
+    SessionTakePlan::new(session, plan.track, plan.scene, plan.rate, clock.position)
+        .and_then(|next| {
+            let wait = next.start_frame - clock.position;
+            plan.launched_at(session, position + wait)
+        })
+        .map_err(|error| error.to_string())
+}
+
+/// Launch the slot of a take once its input is open. The callback picks the quantum when it
+/// has to stop what the track plays.
+fn launch_slot(
+    playback: &mut Playback,
+    session: &ndms_session::ProjectSession,
+    mut plan: SessionTakePlan,
+    capture: &mut Capture,
+    quantized: bool,
+) -> Result<Active, String> {
+    let quantized = quantized && plan.start_frame > plan.capture_frame;
+    if quantized {
+        plan = next_quantum(session, plan, &recording_clock(playback, session)?)?;
+    }
+    let request = playback.queue_recording_boundary(session, plan, quantized)?;
+    let mut active = Active::new(plan, request.is_some());
+    active.launch = request.filter(|_| quantized);
+    if active.launch.is_none() {
+        capture.place_slot(&plan);
+    }
+    Ok(active)
 }
 
 /// The output's frame counted from the plan's clock, with later song loop wraps added back.
@@ -283,6 +349,38 @@ impl RecordingState {
         self.capturing() || !self.slot_landings.is_empty()
     }
 
+    /// Every slot take has ended and only its file is still being written. The callback follows
+    /// none of them any more, so clips can start and stop as they do without a recording.
+    pub(crate) fn only_writing_slot_takes(&self) -> bool {
+        self.joining_slot.is_none()
+            && self.retry.is_none()
+            && self
+                .joined_slots
+                .iter()
+                .all(|slot| slot.capture().is_none())
+            && match &self.phase {
+                Phase::Finishing(..) => self.active_slot.is_some(),
+                Phase::Idle => !self.joined_slots.is_empty(),
+                _ => false,
+            }
+    }
+
+    /// A launch after a take has ended replaces the clip that the take would start.
+    pub(crate) fn supersede_landings(&mut self, track: Option<TrackId>) {
+        let covers = |other: TrackId| track.is_none_or(|track| track == other);
+        self.slot_landings.retain(|landing| !covers(landing.track));
+        if matches!(self.phase, Phase::Finishing(..))
+            && let Some(active) = &mut self.active_slot
+        {
+            active.suppress_landing |= covers(active.plan.track);
+        }
+        for slot in &mut self.joined_slots {
+            if matches!(slot.phase, JoinPhase::Finishing(..)) {
+                slot.active.suppress_landing |= covers(slot.active.plan.track);
+            }
+        }
+    }
+
     /// Journals on their way into the project, from one track's slot or the whole recording.
     pub(super) fn unsettled_takes(&self, track: Option<TrackId>) -> Vec<PathBuf> {
         if self.retry.is_some() {
@@ -397,9 +495,6 @@ impl RecordingState {
     }
 }
 
-/// How often a retake reserves a quantum before it reports that playback keeps passing them.
-const RETAKE_ATTEMPTS: usize = 4;
-
 impl Desktop {
     pub(super) fn authorize_slot(
         &mut self,
@@ -499,7 +594,7 @@ impl Desktop {
             .unwrap_or_else(|| std::env::temp_dir().join("ndms-recordings"));
         let clock = ndms_io::RecordingClock::default();
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        clock.start(ndms_io::midi_host_time());
+        clock.start(super::capture::host_time());
         let monitor_busy = matches!(&self.recording.phase, Phase::Capturing(capture) if capture.monitoring())
             || self
                 .recording
@@ -518,21 +613,14 @@ impl Desktop {
             Target::Slot(plan, Some(clock)),
         )?;
         capture.hold(&self.playback.held_presses());
-        let immediate = plan.kind == ndms_session::SessionTakeKind::Audio;
-        let boundary_queued = self
-            .playback
-            .queue_recording_boundary(session, plan, immediate)
-            .map_err(|error| {
-                format!(
-                    "{error} Recovery journal: {}",
-                    capture.directory().display()
-                )
-            })?;
+        let quantized = plan.kind == SessionTakeKind::Midi;
+        let active = launch_slot(&mut self.playback, session, plan, &mut capture, quantized)
+            .map_err(|error| with_journal(&error, &capture))?;
         if let Some(monitor) = monitor {
             capture.monitor_result(self.playback.set_record_monitor(Some(monitor)));
         }
         self.recording.joined_slots.push(Joined {
-            active: Active::new(plan, boundary_queued),
+            active,
             phase: JoinPhase::Capturing(Box::new(capture)),
         });
         Ok(())
@@ -683,35 +771,17 @@ impl Desktop {
     ) -> Result<(), String> {
         let (plan, count_in) = self.plan_slot(track, scene)?;
         self.start_slot_plan(expected, plan, count_in, None, Capture::start)
-            .map_err(String::from)
     }
 
     /// Record again from the next launch quantum, or at once when launching is unquantized.
-    /// Opening the inputs writes to disk while playback runs on. A retake that misses its
-    /// quantum that way takes the next one, as EngineTakeRetry.cpp plans it from the playhead.
+    /// The inputs open once while playback runs on. The callback then picks the quantum, so a
+    /// slow input moves the take to a later one (SessionPlayer.cpp maybeApply).
     pub(super) fn start_slot_retry(
         &mut self,
-        mut plan: SessionTakePlan,
+        plan: SessionTakePlan,
         others: Vec<(TrackId, usize)>,
         open: OpenSlotCapture,
     ) -> Result<(), String> {
-        let mut attempts = RETAKE_ATTEMPTS;
-        loop {
-            let (next, retry) = self.plan_slot_retry(plan, &others)?;
-            plan = next;
-            attempts -= 1;
-            match self.start_slot_plan(plan.stamp, plan, None, Some(retry), open) {
-                Err(StartError::QuantumPassed(_)) if attempts > 0 => {}
-                result => return result.map_err(String::from),
-            }
-        }
-    }
-
-    fn plan_slot_retry(
-        &mut self,
-        plan: SessionTakePlan,
-        others: &[(TrackId, usize)],
-    ) -> Result<(SessionTakePlan, SlotRetry), String> {
         let session = &self
             .workspace
             .as_ref()
@@ -729,7 +799,7 @@ impl Desktop {
             .as_f64()
             .unwrap_or(4.0)
             > 0.0;
-        // A retry reserves the same quantum for audio and MIDI. An audio take started by hand
+        // A retry launches audio and MIDI on the same quantum. An audio take started by hand
         // begins at once, so it cannot be used to plan a retried lane.
         let lane = |track, scene| {
             SessionTakePlan::new(session, track, scene, plan.rate, clock.position)
@@ -737,58 +807,12 @@ impl Desktop {
                 .map_err(|error| error.to_string())
         };
         let others = others
-            .iter()
-            .map(|&(track, scene)| lane(track, scene))
+            .into_iter()
+            .map(|(track, scene)| lane(track, scene))
             .collect::<Result<_, _>>()?;
         let plan = lane(plan.track, plan.scene)?;
-        Ok((plan, SlotRetry { quantized, others }))
-    }
-
-    /// The callback refused the reserved quantum because a block had already passed it.
-    fn reserve_retry_again(&mut self, missed: RetryBoundary, open: OpenSlotCapture) {
-        let plan = self
-            .recording
-            .active_slot
-            .take()
-            .expect("polled retry")
-            .plan;
-        let Phase::Capturing(capture) = std::mem::take(&mut self.recording.phase) else {
-            unreachable!("a pending retry has a live input");
-        };
-        let joined = std::mem::take(&mut self.recording.joined_slots);
-        if capture.monitoring()
-            || joined
-                .iter()
-                .filter_map(Joined::capture)
-                .any(Capture::monitoring)
-        {
-            let _ = self.playback.set_record_monitor(None);
-        }
-        let others = joined
-            .iter()
-            .map(|slot| (slot.active.plan.track, slot.active.plan.scene))
-            .collect();
-        // Release the inputs before opening them again. The journals stay on disk.
-        drop((capture, joined));
-        match self.start_slot_retry(plan, others, open) {
-            Ok(()) => {
-                if let Some(boundary) = self
-                    .recording
-                    .active_slot
-                    .as_mut()
-                    .and_then(|active| active.retry_boundary.as_mut())
-                {
-                    boundary.host = missed.host;
-                    boundary.missed = missed.missed + 1;
-                }
-            }
-            Err(error) => {
-                self.recording.mcp_slots.clear();
-                self.recording.clear_finished_slot_take();
-                self.recording.message = Some(format!("Take could not restart. {error}"));
-                missed.finish(plan.stamp, TakeRetryResult::Failed);
-            }
-        }
+        let retry = SlotRetry { quantized, others };
+        self.start_slot_plan(plan.stamp, plan, None, Some(retry), open)
     }
 
     pub(super) fn start_slot_plan(
@@ -798,13 +822,10 @@ impl Desktop {
         count_in: Option<SlotCountIn>,
         retry: Option<SlotRetry>,
         open: OpenSlotCapture,
-    ) -> Result<(), StartError> {
+    ) -> Result<(), String> {
         if plan.stamp != expected {
-            return Err(StartError::Failed(
-                "The recording target changed. Choose the slot again.".into(),
-            ));
+            return Err("The recording target changed. Choose the slot again.".into());
         }
-        let quantized_retry = retry.as_ref().is_some_and(|retry| retry.quantized);
         let session = &self.workspace.as_ref().expect("validated session").session;
         let origin = Origin::from_session(session);
         let root = self
@@ -813,10 +834,12 @@ impl Desktop {
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("ndms-recordings"));
         let clock = count_in.map(|_| ndms_io::RecordingClock::default());
-        let input_clock = if retry.is_some() {
+        let waits_for_quantum = plan.start_frame > plan.capture_frame;
+        // Playback runs on while the input opens, so its frames follow the host time.
+        let input_clock = if clock.is_none() && (retry.is_some() || waits_for_quantum) {
             let shared = ndms_io::RecordingClock::default();
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-            shared.start(ndms_io::midi_host_time());
+            shared.start(super::capture::host_time());
             Some(shared)
         } else {
             clock.clone()
@@ -834,11 +857,14 @@ impl Desktop {
         capture.hold(&held);
         let mut joined = Vec::new();
         let mut monitor_lane = None;
-        let (boundary_queued, retry_boundary) = match (count_in.zip(clock.clone()), retry) {
+        let launched = match (count_in.zip(clock.clone()), retry) {
             (Some((count, clock)), _) => self
                 .playback
                 .start_slot_count_in(session, plan, count, clock)
-                .map(|()| (false, None)),
+                .map(|()| {
+                    capture.place_slot(&plan);
+                    Active::new(plan, false)
+                }),
             (None, Some(retry)) => {
                 let mut slots = vec![(plan.track_index, plan.scene)];
                 for lane in retry.others {
@@ -865,56 +891,47 @@ impl Desktop {
                         phase: JoinPhase::Capturing(Box::new(capture)),
                     });
                 }
-                self.playback
-                    .reserve_recording_boundary(session, plan, &slots, retry.quantized)
-                    .map(|request| {
-                        (
-                            true,
-                            Some(RetryBoundary {
-                                request,
-                                missed: 0,
-                                host: None,
-                            }),
-                        )
+                recording_clock(&mut self.playback, session).and_then(|clock| {
+                    let plan = next_quantum(session, plan, &clock)?;
+                    for slot in &mut joined {
+                        slot.active.plan = next_quantum(session, slot.active.plan, &clock)?;
+                    }
+                    let request = self.playback.queue_recording_boundaries(
+                        session,
+                        plan,
+                        &slots,
+                        retry.quantized,
+                    )?;
+                    Ok(Active {
+                        retry_boundary: Some(RetryBoundary {
+                            request,
+                            host: None,
+                        }),
+                        ..Active::new(plan, true)
                     })
+                })
             }
-            (None, None) => self
-                .playback
-                .queue_recording_boundary(session, plan, false)
-                .map(|queued| (queued, None)),
-        }
-        .map_err(|error| {
-            let error = format!(
-                "{error} Recovery journal: {}",
-                capture.directory().display()
-            );
-            if quantized_retry
-                && self
-                    .playback
-                    .slot_recording_clock(session)
-                    .and_then(|clock| elapsed(&plan, &clock))
-                    .is_some_and(|frame| frame > plan.start_frame)
-            {
-                StartError::QuantumPassed(error)
-            } else {
-                StartError::Failed(error)
-            }
-        })?;
+            (None, None) => launch_slot(
+                &mut self.playback,
+                session,
+                plan,
+                &mut capture,
+                waits_for_quantum,
+            ),
+        };
+        let mut active = launched.map_err(|error| with_journal(&error, &capture))?;
+        active.count_in_clock = clock;
         if let Some(monitor) = monitor {
             let source = monitor_lane
                 .and_then(|i| joined[i].capture_mut())
                 .unwrap_or(&mut capture);
             source.monitor_result(self.playback.set_record_monitor(Some(monitor)));
         }
-        if retry_boundary.is_none() {
+        if active.retry_boundary.is_none() {
             self.recording.slot_landings.clear();
         }
         self.recording.joined_slots = joined;
-        self.recording.active_slot = Some(Active {
-            retry_boundary,
-            count_in_clock: clock,
-            ..Active::new(plan, boundary_queued)
-        });
+        self.recording.active_slot = Some(active);
         self.playback.hold_slot_recording_transport();
         self.recording.slot_take_start = Some(plan.stamp);
         self.recording.previous_slot_landing = None;
@@ -922,7 +939,37 @@ impl Desktop {
         Ok(())
     }
 
-    pub(super) fn poll_slot_recording(&mut self, open: OpenSlotCapture) {
+    /// Start each take on the quantum where the callback launched its slot.
+    pub(super) fn place_launched_slots(&mut self) {
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let primary = match (&mut self.recording.active_slot, &mut self.recording.phase) {
+            (Some(active), Phase::Capturing(capture)) => Some((active, capture.as_mut())),
+            _ => None,
+        };
+        let joined = self.recording.joined_slots.iter_mut().filter_map(|slot| {
+            let JoinPhase::Capturing(capture) = &mut slot.phase else {
+                return None;
+            };
+            Some((&mut slot.active, capture.as_mut()))
+        });
+        for (active, capture) in primary.into_iter().chain(joined) {
+            let Some(outcome) = active
+                .launch
+                .and_then(|request| self.playback.recording_boundary_outcome(request))
+            else {
+                continue;
+            };
+            active.launch = None;
+            if let Err(error) = active.place(&workspace.session, capture, outcome) {
+                active.suppress_landing = true;
+                capture.fail_slot(&error);
+            }
+        }
+    }
+
+    pub(super) fn poll_slot_recording(&mut self) {
         let retry_cancelled = self
             .recording
             .active_slot
@@ -974,35 +1021,26 @@ impl Desktop {
                 active.count_in_clock = None;
                 active.frame = frame;
                 if let Some(boundary) = &active.retry_boundary
-                    && let Some(outcome) = self
-                        .playback
-                        .retry_recording_boundary_outcome(boundary.request)
+                    && let Some(outcome) =
+                        self.playback.recording_boundary_outcome(boundary.request)
+                    && let Some(workspace) = &self.workspace
                 {
                     let boundary = active
                         .retry_boundary
                         .take()
                         .expect("matching retry boundary");
-                    let live = !active.cancelled
-                        && !capture.stopping()
-                        && self.recording.joined_slots.iter().all(|slot| {
-                            !slot.active.cancelled
-                                && slot.capture().is_some_and(|capture| !capture.stopping())
-                        });
-                    if live
-                        && boundary.missed + 1 < RETAKE_ATTEMPTS
-                        && outcome == SessionOutcome::Rejected(SceneError::RecordingBoundaryMissed)
-                    {
-                        self.reserve_retry_again(boundary, open);
-                        return;
+                    let mut placed = active.place(&workspace.session, capture, outcome);
+                    for slot in &mut self.recording.joined_slots {
+                        if let JoinPhase::Capturing(capture) = &mut slot.phase {
+                            placed = placed.and_then(|()| {
+                                slot.active.place(&workspace.session, capture, outcome)
+                            });
+                        }
                     }
-                    if !matches!(
-                        outcome,
-                        SessionOutcome::SlotQueued { .. } | SessionOutcome::SlotGroupQueued { .. }
-                    ) {
+                    if let Err(error) = placed {
                         boundary.finish(active.plan.stamp, TakeRetryResult::Failed);
                         self.cancel_restarted_slots();
-                        self.recording.message =
-                            Some("Playback did not accept the Session recording boundary.".into());
+                        self.recording.message = Some(error);
                         return;
                     }
                     boundary.finish(active.plan.stamp, TakeRetryResult::Session);
@@ -1103,17 +1141,20 @@ impl Desktop {
             && let Some(active) = self.recording.active_slot.as_mut()
             && let Some(queued) = active.boundary_stamp.take()
         {
+            let unplaced =
+                matches!(&self.recording.phase, Phase::Capturing(capture) if capture.unplaced());
             let mut slots = vec![(active.plan.track_index, active.plan.scene)];
             for slot in &mut self.recording.joined_slots {
                 if slot.active.boundary_stamp == Some(queued)
                     && slot.active.plan.start_frame == active.plan.start_frame
+                    && slot.capture().is_some_and(Capture::unplaced) == unplaced
                 {
                     slot.active.boundary_stamp = None;
                     slots.push((slot.active.plan.track_index, slot.active.plan.scene));
                 }
             }
             self.playback
-                .cancel_recording_boundaries(active.plan, queued, &slots);
+                .cancel_recording_boundaries(active.plan, queued, !unplaced, &slots);
         }
         if let Some(active) = &mut self.recording.active_slot
             && matches_track(active.plan.track)
@@ -1329,6 +1370,7 @@ mod tests {
             plan,
             cancelled: false,
             boundary_stamp: None,
+            launch: None,
             retry_boundary: None,
             count_in_clock: None,
             suppress_landing: false,
@@ -1465,7 +1507,7 @@ mod tests {
         });
         let mut clock = SteppedClock::connect(&mut app);
         app.playback.play_recording_test_clock();
-        clock.step(&mut app);
+        clock.step();
         app.start_slot_plan(stamp, plans[0], None, None, Capture::synthetic_slot)
             .unwrap();
         for &plan in &plans[1..] {
@@ -1645,9 +1687,7 @@ mod tests {
     ) -> Result<(Capture, Option<Vec<ndms_io::OutputMonitor>>), String> {
         OPENING.with_borrow_mut(|opening| {
             let (clock, blocks) = opening.as_mut().unwrap();
-            if let Some(blocks) = blocks.pop() {
-                clock.render(blocks);
-            }
+            clock.render(blocks.pop().expect("each input opens once"));
         });
         Capture::synthetic_slot(root, origin, session, settings, monitor_rate, target)
     }
@@ -1656,7 +1696,7 @@ mod tests {
     /// the transport plays on for `opening` blocks each.
     fn retake_two_slots(
         opening: Vec<usize>,
-        check: impl FnOnce(&mut Desktop, &Context, SteppedClock, usize),
+        check: impl FnOnce(&mut Desktop, &Context, SteppedClock),
     ) {
         retake_two_slots_in(json!({"bpm":120}), 1, opening, check);
     }
@@ -1665,7 +1705,7 @@ mod tests {
         transport: serde_json::Value,
         quantum: u32,
         opening: Vec<usize>,
-        check: impl FnOnce(&mut Desktop, &Context, SteppedClock, usize),
+        check: impl FnOnce(&mut Desktop, &Context, SteppedClock),
     ) {
         let ctx = Context::default();
         crate::theme::install_offscreen(&ctx, false);
@@ -1691,21 +1731,21 @@ mod tests {
         });
         let mut clock = SteppedClock::connect(&mut app);
         app.playback.play_recording_test_clock();
-        clock.step(&mut app);
+        clock.step();
         app.start_slot_plan(stamp, plans[0], None, None, Capture::synthetic_slot)
             .unwrap();
         app.start_slot_join(plans[1], Capture::synthetic_slot)
             .unwrap();
         crate::record::retry_shortcut_tests::press_retry(&mut app, &ctx);
-        let openings = opening.len();
         OPENING.set(Some((clock, opening)));
         app.recording_tick_with(&ctx, slow_slot, |finalize, _| {
             let (send, receive) = mpsc::channel();
             send.send(finalize.finish()).ok().unwrap();
             receive
         });
-        let (clock, unused) = OPENING.take().unwrap();
-        check(&mut app, &ctx, clock, openings - unused.len());
+        let (clock, unopened) = OPENING.take().unwrap();
+        assert!(unopened.is_empty(), "each input opens once");
+        check(&mut app, &ctx, clock);
     }
 
     fn land_both_retakes(app: &mut Desktop, ctx: &Context, mut clock: SteppedClock, start: u64) {
@@ -1748,10 +1788,11 @@ mod tests {
             // The first input alone, or both together, outlast the 23,488 frames left.
             (vec![0, 50], 48_000),
             (vec![25, 25], 48_000),
-            // The second attempt is late as well.
-            (vec![0, 0, 0, 50, 0, 50], 72_000),
+            // Each input alone outlasts a whole quantum.
+            (vec![60, 60], 72_000),
+            (vec![200, 200], 216_000),
         ] {
-            retake_two_slots(opening, |app, ctx, clock, _| {
+            retake_two_slots(opening, |app, ctx, clock| {
                 land_both_retakes(app, ctx, clock, start);
             });
         }
@@ -1763,99 +1804,119 @@ mod tests {
         // SessionPlayer.cpp:47 starts a waiting slot at the seam.
         let transport = json!({"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":1});
         for (opening, laps) in [(vec![0, 0], 0), (vec![0, 50], 1), (vec![0, 100], 2)] {
-            retake_two_slots_in(transport.clone(), 4, opening, |app, ctx, clock, _| {
+            // The inputs stay open, so the frames count on from the lap where they opened.
+            let seam = (laps + 1) * 24_000;
+            retake_two_slots_in(transport.clone(), 4, opening, |app, ctx, clock| {
                 for take in app.recording.live_slot_takes() {
-                    assert_eq!(take.plan.looped_frames, laps * 24_000);
+                    assert_eq!(take.plan.looped_frames, 0);
                 }
-                land_both_retakes(app, ctx, clock, 24_000);
+                land_both_retakes(app, ctx, clock, seam);
             });
         }
     }
 
-    #[test]
-    fn f0152_retake_gives_up_when_inputs_never_open_within_a_quantum() {
-        retake_two_slots(vec![60; 40], |app, _, _, opened| {
-            assert_eq!(opened, 2 * RETAKE_ATTEMPTS);
-            assert!(!app.recording.capturing() && !app.recording.slot_take_in_progress());
-            assert!(app.playback.playing);
-            let message = app.recording.message.as_deref().unwrap();
-            assert!(message.contains("Take could not restart."), "{message}");
-            let session = &app.workspace.as_ref().unwrap().session;
-            assert!(!session.can_undo());
-        });
-    }
-
-    #[test]
-    fn f0152_retake_missed_by_the_callback_is_reserved_again() {
-        retake_two_slots(vec![], |app, ctx, mut clock, _| {
-            clock = miss_quantum(app, ctx, clock);
-            land_both_retakes(app, ctx, clock, 24_000);
-        });
-    }
-
-    #[test]
-    fn f0152_retake_gives_up_when_the_callback_never_accepts_a_quantum() {
-        retake_two_slots(vec![], |app, ctx, mut clock, _| {
-            for _ in 1..RETAKE_ATTEMPTS {
-                clock = miss_quantum(app, ctx, clock);
-            }
-            refuse_quantum(app, &mut clock);
-            let mut discarded = Vec::new();
-            app.recording_tick_with(ctx, slow_slot, |finalize, _| {
-                let (send, receive) = mpsc::channel();
-                discarded.push((send, finalize));
-                receive
-            });
-            assert!(
-                app.recording
-                    .active_slot
-                    .as_ref()
-                    .is_none_or(|a| a.cancelled)
-            );
-            assert_eq!(
-                app.recording.message.as_deref(),
-                Some("Playback did not accept the Session recording boundary.")
-            );
-            for (send, finalize) in discarded {
-                send.send(finalize.finish()).unwrap();
-            }
-            clock.run_until(app, "the discarded lanes", |app| {
-                app.recording_tick(ctx);
-                !app.recording.capturing()
-            });
-            assert!(!app.workspace.as_ref().unwrap().session.can_undo());
-        });
-    }
-
     /// A block can pass the quantum after the UI read the transport and before the request
-    /// arrives. The callback then refuses the frame.
-    fn refuse_quantum(app: &mut Desktop, clock: &mut SteppedClock) {
-        let missed = app
-            .playback
-            .reserve_passed_test_boundary(&[(0, 0), (1, 0)], 512);
-        let active = app.recording.active_slot.as_mut().unwrap();
-        active.retry_boundary.as_mut().unwrap().request = missed;
-        clock.step(app);
-        app.playback.poll_recording_test_receipts();
+    /// arrives. The callback then launches at the next one and reports its frame.
+    #[test]
+    fn f0152_retake_follows_the_quantum_that_the_callback_reports() {
+        retake_two_slots(vec![0, 0], |app, ctx, mut clock| {
+            let journals = journals(app);
+            clock.render(50);
+            let late = app.playback.launch_empty_test_slots(&[(0, 0), (1, 0)]);
+            let active = app.recording.active_slot.as_mut().unwrap();
+            active.retry_boundary.as_mut().unwrap().request = late;
+            clock.step();
+            app.playback.poll_recording_test_receipts();
+            app.recording_tick_with(ctx, slow_slot, |_, _| panic!("no take has finished"));
+            assert_eq!(self::journals(app), journals);
+            land_both_retakes(app, ctx, clock, 48_000);
+        });
     }
 
-    fn miss_quantum(app: &mut Desktop, ctx: &Context, mut clock: SteppedClock) -> SteppedClock {
-        let journals: Vec<_> = app
-            .recording
+    fn journals(app: &Desktop) -> Vec<std::path::PathBuf> {
+        app.recording
             .live_slot_takes()
             .map(|take| take.directory().to_owned())
-            .collect();
-        refuse_quantum(app, &mut clock);
-        OPENING.set(Some((clock, vec![])));
-        app.recording_tick_with(ctx, slow_slot, |_, _| panic!("no take has finished"));
-        let (clock, _) = OPENING.take().unwrap();
-        assert_eq!(app.recording.live_slot_takes().count(), 2);
-        assert!(
-            app.recording
-                .live_slot_takes()
-                .all(|take| !journals.contains(&take.directory().to_owned()))
-        );
-        clock
+            .collect()
+    }
+
+    /// Record into empty slots while their inputs take `opening` blocks to open. The first track
+    /// already plays a clip when `playing` is set. The launch quantum is 24,000 frames.
+    #[test]
+    fn f0885_slot_take_whose_input_opens_past_the_quantum_records_from_the_next_one() {
+        for playing in [false, true] {
+            for (opening, start) in [(0, 24_000), (50, 48_000), (120, 72_000)] {
+                let ctx = Context::default();
+                crate::theme::install_offscreen(&ctx, false);
+                let root = tempfile::tempdir().unwrap();
+                let document = ProjectDocument::new()
+                    .with_manifest(json!({
+                        "formatVersion":39,"transport":{"bpm":120},"sceneCount":2,
+                        "session":{"launchQuant":1},
+                        "tracks":[
+                            {"type":1,"armed":true,"instrument":{"kind":0},
+                             "sessionSlots":[{"scene":1,"lengthBeats":4,"notes":[]}]},
+                            {"type":1,"armed":true,"instrument":{"kind":0},
+                             "sessionSlots":[{"scene":1,"lengthBeats":4,"notes":[]}]}
+                        ]
+                    }))
+                    .unwrap();
+                let mut app = Desktop::empty(None, vec![]);
+                app.show_welcome = false;
+                app.workspace = Some(Workspace::new(document, &ctx, false));
+                app.recording.recovery_root = Some(root.path().to_owned());
+                let session = &app.workspace.as_ref().unwrap().session;
+                let stamp = session.stamp();
+                let tracks = [0, 1].map(|index| session.track_id(index).unwrap());
+                let mut clock = SteppedClock::connect(&mut app);
+                app.playback.play_recording_test_clock();
+                if playing {
+                    app.playback.play_test_slots(&[(0, 1), (1, 1)]);
+                }
+                clock.step();
+
+                // The first lane, then a second one that joins it.
+                let (plan, _) = app.plan_slot(tracks[0], 0).unwrap();
+                OPENING.set(Some((clock, vec![opening])));
+                app.start_slot_plan(stamp, plan, None, None, slow_slot)
+                    .unwrap();
+                let (mut clock, _) = OPENING.take().unwrap();
+                let lanes = |app: &Desktop| {
+                    app.recording
+                        .live_slot_takes()
+                        .map(|take| (take.plan.start_frame, take.pending))
+                        .collect::<Vec<_>>()
+                };
+                clock.run_until(&mut app, "the first lane", |app| {
+                    app.playback.poll_recording_test_receipts();
+                    app.recording_tick(&ctx);
+                    lanes(app) == [(start, false)]
+                });
+                let plan = app.plan_slot_join(tracks[1], 0).unwrap();
+                OPENING.set(Some((clock, vec![opening])));
+                app.start_slot_join(plan, slow_slot).unwrap();
+                let (mut clock, _) = OPENING.take().unwrap();
+                clock.run_until(&mut app, "the joined lane", |app| {
+                    app.playback.poll_recording_test_receipts();
+                    app.recording_tick(&ctx);
+                    lanes(app).len() == 2 && lanes(app).iter().all(|(_, pending)| !pending)
+                });
+                assert_eq!(lanes(&app), [(start, false), (2 * start, false)]);
+                app.stop_slot_capture(None);
+                clock.run_until(&mut app, "both landings", |app| {
+                    app.recording_tick(&ctx);
+                    !app.recording.capturing()
+                });
+                let session = &app.workspace.as_ref().unwrap().session;
+                for track in session.document().manifest()["tracks"].as_array().unwrap() {
+                    let slots = track["sessionSlots"].as_array().unwrap();
+                    let take = slots.iter().find(|slot| slot["scene"] == 0).unwrap();
+                    assert_eq!(take["notes"].as_array().unwrap().len(), 1);
+                    let onset = take["notes"][0]["start"].as_f64().unwrap();
+                    assert!((onset - 0.005).abs() < 1e-12);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1888,6 +1949,7 @@ mod tests {
                 .unwrap(),
             cancelled: false,
             boundary_stamp: None,
+            launch: None,
             retry_boundary: None,
             count_in_clock: None,
             suppress_landing: false,
@@ -2008,7 +2070,7 @@ mod tests {
             let track = session.track_id(index).unwrap();
             let mut clock = SteppedClock::connect(&mut app);
             app.playback.play_recording_test_clock();
-            clock.step(&mut app);
+            clock.step();
             let session = &app.workspace.as_ref().unwrap().session;
             let pressed = app.playback.slot_recording_clock(session).unwrap().position;
             assert!((1..96_000).contains(&pressed));
@@ -2023,7 +2085,7 @@ mod tests {
             assert_eq!((plan.capture_frame, plan.start_frame), (pressed, start));
             app.start_slot_plan(stamp, plan, None, None, Capture::synthetic_slot)
                 .unwrap();
-            clock.step(&mut app);
+            clock.step();
             app.recording_tick(&ctx);
             assert_eq!(
                 app.recording.slot_indicators().collect::<Vec<_>>(),
@@ -2059,7 +2121,7 @@ mod tests {
         let stamp = session.stamp();
         let mut clock = SteppedClock::connect(&mut app);
         app.playback.play_recording_test_clock();
-        clock.step(&mut app);
+        clock.step();
 
         let tick = |app: &mut Desktop| {
             let workspace = app.workspace.as_mut().unwrap();
@@ -2085,7 +2147,7 @@ mod tests {
         assert!(!app.recording.can_join_slot(tracks[0]));
         assert!(app.plan_slot_join(tracks[3], 0).is_err());
 
-        clock.step(&mut app);
+        clock.step();
         let second = app.plan_slot_join(tracks[1], 1).unwrap();
         assert!(second.start_frame > first.start_frame);
         app.start_slot_join(second, Capture::synthetic_slot)

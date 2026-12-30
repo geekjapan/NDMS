@@ -63,11 +63,16 @@ fn visible_mixer_reads_post_fader_stereo_pcm_and_recovers_after_a_polling_gap() 
     let _ = meters.poll(&mut tracks);
     assert!(tracks[0].unwrap().true_peak[0] > tracks[0].unwrap().peak[0] * 1.35);
 
-    for _ in 0..72 {
-        renderer.process(&mut output);
+    // Nota's meters hold the last block however rarely the interface reads them,
+    // Track.cpp lines 98 to 103 and EngineLifecycle.cpp lines 881 to 903.
+    for _ in 0..2 {
+        for _ in 0..72 {
+            renderer.process(&mut output);
+        }
+        assert_eq!(meters.poll(&mut tracks).unwrap().peak, expected_main);
+        assert_eq!(tracks[0].unwrap().peak, expected);
+        assert_eq!(tracks[1], Some(MixerLevel::default()));
     }
-    assert_eq!(meters.poll(&mut tracks), None);
-    assert_eq!(tracks, [None, None]);
     renderer.process(&mut output);
     assert_eq!(meters.poll(&mut tracks).unwrap().peak, expected_main);
 
