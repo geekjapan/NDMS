@@ -17,7 +17,7 @@ use crate::custom_devices::{
     source_edit,
 };
 use crate::scripting::DraftOrigin;
-use crate::theme::{self, WARNING};
+use crate::theme;
 
 mod faceplate;
 mod patch;
@@ -639,14 +639,15 @@ impl Inspector {
                         "Sample slot {} is silent. Its WAV is missing or damaged.",
                         slot + 1
                     ))
-                    .color(WARNING),
+                    .color(theme::role("Warning")),
                 );
             }
             if let Some(status) =
                 crate::custom_devices::fault_status(telemetry).filter(|status| !status.waiting)
             {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(status.message).color(WARNING));
+                    // CustomDeviceCard.cs:174
+                    ui.label(RichText::new(status.message).color(theme::role("TextSecondary")));
                     if status.can_clear && ui.button("Clear DSP fault").clicked() {
                         self.request = Some(Action::ClearFault {
                             stamp,
@@ -854,7 +855,7 @@ impl Inspector {
         if let Some(message) = &selection.feedback {
             match message {
                 Ok(text) => ui.label(*text),
-                Err(error) => ui.label(RichText::new(error).color(WARNING)),
+                Err(error) => ui.label(RichText::new(error).color(theme::role("Warning"))),
             };
         }
         if let Some(review) = &selection.replacement {
@@ -955,7 +956,7 @@ impl Inspector {
                 }
             }
             Err(error) => {
-                ui.label(RichText::new(error).color(WARNING));
+                ui.label(RichText::new(error).color(theme::role("Danger")));
             }
         }
         if kind == Kind::Instrument
@@ -968,7 +969,7 @@ impl Inspector {
                     ui.label(format!("Sample PCM · {:.2} MiB", bytes as f64 / MIB as f64))
                         .on_hover_text("Total of all slots. Each occupied slot counts, even if it uses the same sample.");
                 } else {
-                    ui.label(RichText::new("Sample PCM unavailable. Check the bound WAV files.").color(WARNING));
+                    ui.label(RichText::new("Sample PCM unavailable. Check the bound WAV files.").color(theme::role("Warning")));
                 }
                 for (slot, fingerprint) in review.samples.iter().enumerate() {
                     let declared = review.sample_labels.get(slot);
@@ -1149,7 +1150,7 @@ fn edit_source(
                     RichText::new(loc(
                         "This device's saved source changed during editing. Keep editing against the current version, or discard the draft.",
                     ))
-                    .color(WARNING),
+                    .color(theme::role("Warning")),
                 );
                 if ui.button(loc("Keep editing against current")).clicked() {
                     draft.baseline_source = current_saved;
@@ -1184,12 +1185,13 @@ fn edit_source(
                     "Draft validated. Review and apply it now, or save without approval.",
                 ));
             }
+            // DeviceEditorWindow.cs:300
             Err(error) => {
                 let text = match draft.live_validation.as_ref().and_then(|(_, line)| *line) {
                     Some(line) => format!("Line {line}: {error}"),
                     None => error.clone(),
                 };
-                ui.label(RichText::new(text).color(WARNING));
+                ui.label(RichText::new(text).color(theme::role("Danger")));
             }
         }
     } else if let Some((Err(error), line)) = &draft.live_validation {
@@ -1197,7 +1199,7 @@ fn edit_source(
             Some(line) => format!("Line {line}: {error}"),
             None => error.clone(),
         };
-        ui.label(RichText::new(text).color(WARNING));
+        ui.label(RichText::new(text).color(theme::role("Danger")));
     }
     let live_ok = !reverted
         && draft
@@ -1343,7 +1345,7 @@ fn source_text(
                         let label = if is_error {
                             RichText::new(format!("●{line:>3}"))
                                 .monospace()
-                                .color(WARNING)
+                                .color(theme::role("Warning"))
                         } else {
                             RichText::new(format!(" {line:>3}"))
                                 .monospace()
@@ -1642,6 +1644,7 @@ mod editor_tests {
             .apply(session.stamp(), &[Command::SetTempo { bpm: 135.0 }])
             .unwrap();
         let _ = run(&mut inspector, &session, first, vec![]);
+        while inspector.take_action().is_some() {}
 
         // Ctrl+S triggers ReviewReplacement cleanly even after the unrelated edit!
         let _ = run(

@@ -10,11 +10,13 @@ use serde_json::Value;
 
 use crate::browser::device_drop;
 use crate::settings::Language;
-use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
+use crate::theme::{self, PANEL};
 use crate::workspace_ui::documentation;
 
 mod aurora;
 mod bass;
+#[cfg(test)]
+mod card_colour_tests;
 #[cfg(test)]
 mod card_tests;
 mod clipboard;
@@ -1423,10 +1425,12 @@ impl DeviceEditor {
         let border = if highlighted {
             ui.visuals().selection.stroke.color
         } else {
-            theme::role_color("BorderDefault", LINE)
+            // NotaThemeService.cs:290
+            theme::role("Seam")
         };
-        let fill = if highlighted {
-            theme::color(SELECTED)
+        // DeviceChainView.Fold.cs:81, DeviceChainView.Shell.cs:518-520: picking only adds the ring.
+        let fill = if folded {
+            theme::role("DeviceHeader")
         } else {
             theme::role_color("SurfaceCard", theme::color(PANEL))
         };
@@ -1983,7 +1987,11 @@ impl DeviceEditor {
             return;
         }
         if let Some(reason) = unsupported(card) {
-            ui.label(RichText::new(reason).color(WARNING).size(12.0));
+            ui.label(
+                RichText::new(reason)
+                    .color(theme::role("Warning"))
+                    .size(12.0),
+            );
             return;
         }
         if !in_window && card.stage == DeviceKind::Instrument && kind(card) == Some(mosaic::KIND) {
@@ -2364,7 +2372,11 @@ impl DeviceEditor {
                             .show(ui, card, chain, &params, eligible, commands),
                         Err(error) => {
                             ui.collapsing(crate::settings::loc("Automation"), |ui| {
-                                ui.label(RichText::new(error).color(WARNING).size(12.0));
+                                ui.label(
+                                    RichText::new(error)
+                                        .color(theme::role("Warning"))
+                                        .size(12.0),
+                                );
                             });
                         }
                     }
@@ -2412,7 +2424,11 @@ impl DeviceEditor {
             }
             Ok(_) => {}
             Err(reason) => {
-                ui.label(RichText::new(reason).color(WARNING).size(12.0));
+                ui.label(
+                    RichText::new(reason)
+                        .color(theme::role("Warning"))
+                        .size(12.0),
+                );
             }
         }
     }

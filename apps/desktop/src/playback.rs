@@ -4780,7 +4780,7 @@ impl Playback {
                 .route
                 .fallback_notice()
                 .unwrap_or_else(|| message.into());
-            ui.label(RichText::new(message).color(WARNING));
+            ui.label(RichText::new(message).color(crate::theme::role("Warning")));
             return;
         }
         let Some(output) = &self.output else {
@@ -4800,7 +4800,7 @@ impl Playback {
             ui.label(secondary(self.route.mode.wasapi_label()));
         }
         if let Some(reason) = self.route.fallback_notice() {
-            ui.label(RichText::new(reason).color(WARNING));
+            ui.label(RichText::new(reason).color(crate::theme::role("Warning")));
         }
         let buffer = status.callback_frames.or(cfg.buffer_frames);
         let latency = status.latency_frames.or(cfg.latency_frames);

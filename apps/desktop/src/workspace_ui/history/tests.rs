@@ -104,7 +104,8 @@ fn join_visible(output: &FullOutput) -> bool {
     fn joins(shape: &egui::Shape) -> bool {
         match shape {
             egui::Shape::Path(path) => {
-                matches!(&path.stroke.color, egui::epaint::ColorMode::Solid(color) if *color == SUBTLE)
+                // HistoryView.cs:232.
+                matches!(&path.stroke.color, egui::epaint::ColorMode::Solid(color) if *color == role("TextDisabled"))
                     && path
                         .points
                         .windows(2)

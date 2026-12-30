@@ -3975,7 +3975,7 @@ impl Page {
 }
 
 pub(crate) fn settings_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
-    use theme::{RadiusStep, color, radius, role_color};
+    use theme::{RadiusStep, color, radius, role, role_color};
 
     let track = egui::Id::new("settings-switch-track");
     let mut row = egui::AtomLayout::new((egui::Atom::custom(track, [28.0, 16.0]), label))
@@ -4005,10 +4005,10 @@ pub(crate) fn settings_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> 
     let track_fill = match (*on, ui.is_enabled()) {
         (true, true) => role_color("TextSecondary", color(theme::MUTED)),
         (true, false) => role_color("TextDisabled", color(theme::SUBTLE)),
-        (false, _) => role_color("WellTrack", palette.extreme_bg_color),
+        (false, _) => role("WellTrack"),
     };
     let knob_fill = if *on {
-        role_color("SurfaceDeep", palette.panel_fill)
+        role("SurfaceDeep") // SwitchTrack.cs:23,25
     } else {
         color(theme::SUBTLE)
     };
@@ -4502,14 +4502,24 @@ impl Settings {
             worn != stored_skin
                 || (worn.is_none() && draft.appearance.active(self.system_theme) != stored_palette)
         });
+        // A theme that is not shared leaves the built-in under it, as a missing one does.
+        let selection = |id: Option<&str>, light, base: Option<theme::Palette>| {
+            id.filter(|id| catalog.find(id, light).is_some())
+                .or(base.map(theme::Palette::id))
+                .map(str::to_owned)
+        };
+        let stored = self.current.base_appearance();
+        let shown = self.preview().base_appearance();
         ndms_mcp::UserThemeView {
             themes: catalog.choices.clone(),
             problems: catalog.shared_problems.clone(),
-            stored_dark: self.current.user_dark_theme.clone(),
-            stored_light: self.current.user_light_theme.clone(),
-            worn: worn
-                .filter(|id| catalog.find(id, light).is_some())
-                .map(str::to_owned),
+            stored_dark: selection(self.current.user_dark_theme.as_deref(), false, stored.dark),
+            stored_light: selection(
+                self.current.user_light_theme.as_deref(),
+                true,
+                Some(stored.light),
+            ),
+            worn: selection(worn, light, shown.active(self.system_theme)),
             follow_system: self.current.appearance.color_mode == theme::ColorMode::System,
             light_mode: self.current.appearance.color_mode == theme::ColorMode::Light,
             try_on,
@@ -4725,7 +4735,7 @@ impl Settings {
         ctx: &Context,
         action: &ndms_mcp::AppearanceAction,
     ) -> bool {
-        use ndms_mcp::AppearanceAction::{ApplyTheme, ApplyUserTheme, SetLook};
+        use ndms_mcp::AppearanceAction::{ApplyBuiltIn, ApplyTheme, ApplyUserTheme, SetLook};
 
         if self.is_open() {
             return false;
@@ -4737,6 +4747,18 @@ impl Settings {
                 self.current.appearance.dark = None;
                 self.current.user_dark_theme = None;
                 return self.apply_mcp_look(ctx, *look);
+            }
+            ApplyBuiltIn(theme) => {
+                let appearance = &mut self.current.appearance;
+                if theme.is_light() {
+                    appearance.color_mode = theme::ColorMode::Light;
+                    appearance.light = (*theme).into();
+                    self.current.user_light_theme = None;
+                } else {
+                    appearance.color_mode = theme::ColorMode::Dark;
+                    appearance.dark = Some((*theme).into());
+                    self.current.user_dark_theme = None;
+                }
             }
             ApplyUserTheme(draft) => {
                 let light = theme::user::is_light(draft);
@@ -4763,7 +4785,7 @@ impl Settings {
     }
 
     pub(crate) fn supports_mcp_theme(&self, theme: &ndms_mcp::ThemeDraft) -> bool {
-        !self.is_open() && theme::SkinPreview::applicable(self.mcp_appearance_view().stored, theme)
+        !self.is_open() && theme::SkinPreview::applicable(theme)
     }
 
     pub(crate) fn try_mcp_theme(&mut self, ctx: &Context, theme: &ndms_mcp::ThemeDraft) -> bool {
@@ -4772,8 +4794,13 @@ impl Settings {
         }
         self.revert_script_theme();
         self.revert_mcp_theme();
-        self.mcp_preview =
-            theme::SkinPreview::apply(ctx, self.mcp_appearance_view().stored, theme, true);
+        // The user's accent stays on (NotaThemeService.cs:71).
+        self.mcp_preview = theme::SkinPreview::apply(
+            ctx,
+            self.mcp_appearance_view().stored,
+            theme,
+            self.current.appearance.accent == theme::Accent::Orange,
+        );
         self.mcp_preview.is_some()
     }
 
@@ -6212,7 +6239,7 @@ mod tests {
             shown.visuals.window_fill,
             egui::Color32::from_rgb(245, 242, 239)
         );
-        assert_eq!(shown.visuals.window_corner_radius.nw, 12);
+        assert_eq!(shown.visuals.window_corner_radius.nw, 14); // SkinGeometry.cs:34,61
         assert_eq!(shown.visuals.widgets.inactive.corner_radius.nw, 2);
         assert!(settings.try_mcp_theme(&ctx, &theme::templates().studio));
         assert_eq!(ctx.theme(), egui::Theme::Dark);
@@ -6245,8 +6272,10 @@ mod tests {
             egui::CornerRadius::same(14)
         );
         data["colors"]["MiniKeyWhite"] = serde_json::json!("#999999");
-        assert!(!settings.try_mcp_theme(&ctx, &ndms_mcp::theme_template(data).unwrap()));
+        // ThemeAccess.cs:165-171 wears every valid theme.
+        assert!(settings.try_mcp_theme(&ctx, &ndms_mcp::theme_template(data).unwrap()));
         assert_eq!(ctx.style().visuals.window_fill, shown.visuals.window_fill);
+        assert_eq!(theme::role("MiniKeyWhite"), egui::Color32::from_gray(0x99));
         settings.revert_mcp_theme();
         assert_eq!(settings.mcp_preview_id(), None);
         assert_eq!(ctx.style().visuals.window_fill, original);

@@ -11,7 +11,7 @@ use super::{
         Scale::{Linear, Log},
     },
 };
-use crate::theme::{AMBER, INK, MUTED};
+use crate::theme::role;
 
 mod scope;
 mod spectrum;
@@ -158,12 +158,19 @@ fn x_fraction(rect: Rect, x: f32) -> f32 {
     ((x - rect.left()) / rect.width()).clamp(0.0, 1.0)
 }
 
-fn mark(painter: &Painter, rect: Rect, x: f32) {
-    painter.vline(x, rect.y_range(), Stroke::new(1.0, AMBER));
+fn mark(painter: &Painter, rect: Rect, x: f32, alpha: u8) {
+    let ink = role("AccentBright").gamma_multiply_u8(alpha);
+    painter.vline(x, rect.y_range(), Stroke::new(1.0, ink));
 }
 
 fn text(painter: &Painter, position: Pos2, align: egui::Align2, label: impl ToString) {
-    painter.text(position, align, label, egui::FontId::monospace(10.0), MUTED);
+    painter.text(
+        position,
+        align,
+        label,
+        egui::FontId::monospace(10.0),
+        role("TextAxis"),
+    );
 }
 
 fn message(painter: &Painter, rect: Rect, label: &str) {
@@ -172,7 +179,7 @@ fn message(painter: &Painter, rect: Rect, label: &str) {
         egui::Align2::CENTER_CENTER,
         label,
         egui::FontId::proportional(12.0),
-        INK,
+        role("TextPrimary"),
     );
 }
 

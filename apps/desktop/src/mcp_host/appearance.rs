@@ -246,6 +246,9 @@ pub(crate) fn prompt(action: &HostAction) -> (String, &'static str) {
                 AppearanceAction::ApplyTheme(look) => {
                     format!("Wear and store {}", look.label())
                 }
+                AppearanceAction::ApplyBuiltIn(theme) => {
+                    format!("Wear and store {}", theme.label())
+                }
                 AppearanceAction::ApplyUserTheme(draft) => {
                     format!("Wear and store {} ({})", name(draft), draft.id())
                 }

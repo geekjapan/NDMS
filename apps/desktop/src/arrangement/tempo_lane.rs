@@ -926,11 +926,7 @@ fn tempo_range_labels(ui: &mut Ui, canvas: Rect, range: &mut [f64; 2]) -> bool {
         field.set_clip_rect(ui.clip_rect().intersect(rect));
         field.spacing_mut().interact_size = rect.size();
         field.spacing_mut().button_padding = vec2(2., 0.);
-        field.style_mut().drag_value_text_style = egui::TextStyle::Small;
-        field
-            .style_mut()
-            .text_styles
-            .insert(egui::TextStyle::Small, readable(9.));
+        number_fields(field.style_mut(), 9.0);
         let limits = if index == 1 {
             range[0] + 1.0..=300.
         } else {

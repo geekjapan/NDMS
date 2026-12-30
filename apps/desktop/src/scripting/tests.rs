@@ -1856,12 +1856,18 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
             .then_some((text, bounds))
     });
     let (number, number_bounds) = error_number.expect("error line number should be visible");
-    assert_eq!(number.galley.job.sections[0].format.color, theme::DANGER);
+    // CodeEditor.cs:39
+    assert_eq!(
+        number.galley.job.sections[0].format.color,
+        theme::role("TextTertiary")
+    );
     assert!(output.shapes.iter().any(|shape| {
         let Shape::Rect(mark) = &shape.shape else {
             return false;
         };
-        mark.fill == theme::DANGER.gamma_multiply(0.20) && mark.rect.intersects(number_bounds)
+        // CodeEditor.cs:151
+        mark.fill == theme::role("Danger").gamma_multiply_u8(0x38)
+            && mark.rect.intersects(number_bounds)
     }));
     assert!(output.shapes.iter().any(|shape| {
         matches!(&shape.shape, Shape::Text(text) if text.galley.text().contains("Page 2 of 2"))

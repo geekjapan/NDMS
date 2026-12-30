@@ -1551,10 +1551,7 @@ impl Palette {
                 let enabled = item.enabled() && !matches!(destination, Some(Err(_)));
                 let mut label = egui::RichText::new(label).font(theme::readable(12.0));
                 if !enabled {
-                    label = label.color(theme::role_color(
-                        "TextDisabled",
-                        theme::color(theme::SUBTLE),
-                    ));
+                    label = label.color(theme::role("TextMuted")); // CommandPaletteView.cs:379
                 }
                 let mut button = egui::Button::selectable(index == self.index, label)
                     .min_size(egui::vec2(ui.available_width(), 32.0))
@@ -1788,7 +1785,7 @@ impl Form {
             Err("The reviewed tool changed or its approval ended.".into())
         };
         if let Err(error) = &arguments {
-            ui.colored_label(theme::DANGER, error);
+            ui.colored_label(theme::role("Danger"), error);
         }
         ui.horizontal(|ui| {
             if ui.button(loc("Cancel")).clicked() {

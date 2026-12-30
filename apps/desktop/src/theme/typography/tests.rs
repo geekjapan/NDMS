@@ -130,17 +130,37 @@ fn skin_fonts_apply_to_labels_headings_and_values_and_revert_live() {
 
     theme::apply(&ctx, true);
     let values_only = skin(json!({"family":"/untrusted/path.ttf", "values":"Example Values"}));
-    assert!(!theme::SkinPreview::applicable(
-        AppearanceLook::Classic,
-        &values_only
-    ));
+    assert!(!theme::SkinPreview::applicable(&values_only));
     let path = skin(json!({"values": "C:\\untrusted.ttf"}));
-    assert!(!theme::SkinPreview::applicable(AppearanceLook::New, &path));
+    assert!(!theme::SkinPreview::applicable(&path));
     let active =
         theme::SkinPreview::wear_user(&ctx, AppearanceLook::Classic, &values_only, true).unwrap();
     assert_eq!(widths(&ctx, root), [words, heading, words, code]);
     drop(active);
     assert_eq!(widths(&ctx, root), [words, heading, code, code]);
+}
+
+#[test]
+fn f1916_number_fields_wear_the_values_typeface() {
+    let ctx = egui::Context::default();
+    theme::install_offscreen(&ctx, false);
+    for size in [13.0, 9.0] {
+        let output = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if size != 13.0 {
+                    theme::number_fields(ui.style_mut(), size);
+                }
+                ui.add(egui::DragValue::new(&mut 12.5));
+            });
+        });
+        let fonts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "12.5" => {
+                Some(text.galley.job.sections[0].format.font_id.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(fonts.collect::<Vec<_>>(), [theme::numeric(size)]);
+    }
 }
 
 #[test]

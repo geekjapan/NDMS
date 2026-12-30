@@ -142,28 +142,29 @@ fn draw(
     painter.rect(
         bounds,
         4.0,
-        theme::WELL,
-        Stroke::new(1.0, theme::LINE),
+        theme::role("BgSunken"),
+        Stroke::new(1.0, theme::role("GraphBorder")),
         StrokeKind::Inside,
     );
     painter.hline(
         plot.x_range(),
         plot.center().y,
-        Stroke::new(1.0, theme::GRID),
+        Stroke::new(1.0, theme::role("VizGrid")),
     );
     painter.vline(
         plot.center().x,
         plot.y_range(),
-        Stroke::new(1.0, theme::GRID),
+        Stroke::new(1.0, theme::role("VizGrid")),
     );
     if plot.width() >= 57.0 {
+        let ink = theme::role("TextSecondary");
         for (corner, align, label) in [
             (plot.left_top(), Align2::LEFT_TOP, "Warm"),
             (plot.right_top(), Align2::RIGHT_TOP, "Glass"),
             (plot.left_bottom(), Align2::LEFT_BOTTOM, "Moog"),
             (plot.right_bottom(), Align2::RIGHT_BOTTOM, "Grain"),
         ] {
-            painter.text(corner, align, label, theme::readable(10.0), theme::MUTED);
+            painter.text(corner, align, label, theme::readable(10.0), ink);
         }
     }
     let at = |[x, y]: [f32; 2]| {
@@ -188,7 +189,8 @@ fn draw(
                 base_at.lerp(bend, t).lerp(bend.lerp(ghost, t), t)
             })
             .collect();
-        let ink = Stroke::new(1.3, theme::TRACKS[0]);
+        // FluxVectorPad.cs:121-123
+        let ink = Stroke::new(1.3, theme::role("TextTertiary"));
         painter.extend(Shape::dashed_line(&arc, ink, 3.0, 2.0));
         let ring: Vec<Pos2> = (0..=24)
             .map(|i| {
@@ -198,10 +200,7 @@ fn draw(
             .collect();
         painter.extend(Shape::dashed_line(&ring, ink, 2.5, 1.5));
     }
-    let fill = if active {
-        ui.visuals().selection.stroke.color
-    } else {
-        theme::color(theme::AMBER)
-    };
+    // FluxVectorPad.cs:127
+    let fill = theme::role(if active { "AccentBright" } else { "Accent" });
     painter.circle_filled(base_at, 5.0, fill);
 }

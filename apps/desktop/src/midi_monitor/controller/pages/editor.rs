@@ -287,7 +287,7 @@ impl Controller {
             if self.pages.blocked {
                 let blocked =
                     "The pages in this project could not be read, so they cannot be changed.";
-                ui.label(secondary(language.text(blocked)).color(WARNING));
+                ui.label(secondary(language.text(blocked)).color(crate::theme::role("Warning")));
             }
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| editor.list(ui, language));

@@ -31,7 +31,7 @@ mod rhythmic;
 mod song_clock;
 pub use rhythmic::{AutoShiftScale, auto_shift_followed_key, auto_shift_live_key};
 mod spectral;
-pub use spectral::{ShifterReadback, shifter_lfo_preview};
+pub use spectral::{ShifterReadback, lens_trace, shifter_lfo_preview};
 mod utility;
 pub use utility::UtilityGain;
 
@@ -313,7 +313,6 @@ pub trait Processor: Send + std::any::Any {
     fn enable_scope_sampling(&mut self) {}
 
     /// Exchange independently prepared observation state without touching DSP history.
-    /// An effect that keeps the default restarts when a rack around it is replaced.
     fn swap_prepared_observation(&mut self, _previous: &mut dyn Processor) -> bool {
         false
     }
@@ -1055,14 +1054,14 @@ impl Effect {
             .chain(&previous.observation)
             .any(observation::Observation::tracks_processor)
         {
-            let (Some(next), Some(old), Some(_)) = (
-                &mut self.processor,
-                &mut previous.processor,
-                &self.observation,
-            ) else {
+            let (Some(next), Some(old)) = (&mut self.observation, &mut previous.observation) else {
                 return;
             };
-            if !next.swap_prepared_observation(old.as_mut()) {
+            if !old.readback().is_strata() {
+                next.take_over(old);
+            } else if let (Some(next), Some(old)) = (&mut self.processor, &mut previous.processor)
+                && !next.swap_prepared_observation(old.as_mut())
+            {
                 return;
             }
         }

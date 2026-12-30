@@ -7,6 +7,7 @@ mod accelerate;
 pub(crate) mod fft;
 mod fusion;
 mod lens;
+pub use lens::lens_trace;
 pub(crate) mod linear_fft;
 mod prism;
 mod shifter;

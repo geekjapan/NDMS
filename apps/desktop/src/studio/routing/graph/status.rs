@@ -139,7 +139,7 @@ impl Refusal {
         let galley = painter.layout(
             text.to_owned(),
             theme::readable(12.0),
-            theme::INK,
+            theme::role("TextPrimary"),
             (diagram.width() - 40.0).max(0.0),
         );
         let corner = diagram.left_bottom() + egui::vec2(8.0, -8.0);
@@ -147,11 +147,11 @@ impl Refusal {
         painter.rect(
             rect,
             3.0,
-            theme::PANEL,
-            Stroke::new(1.0, theme::LINE),
+            theme::role("SurfaceCard"), // ModularView.cs:1962
+            Stroke::new(1.0, theme::role("BorderStrong")),
             egui::StrokeKind::Inside,
         );
-        painter.galley(rect.min + padding, galley, theme::INK);
+        painter.galley(rect.min + padding, galley, theme::role("TextPrimary"));
         ui.interact(rect, id, Sense::hover())
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
     }

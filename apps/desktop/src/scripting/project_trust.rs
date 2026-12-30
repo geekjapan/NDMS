@@ -247,7 +247,7 @@ impl ProjectTrust {
             }
             View::Reviewing(batch) if batch.stamp != stamp => {
                 ui.colored_label(
-                    theme::DANGER,
+                    theme::role("Danger"),
                     loc("The project changed. Open a new review."),
                 );
             }
@@ -320,7 +320,7 @@ impl ProjectTrust {
                         .show_source(ui, remembered.previous(session, &item.review.bundle));
                 });
                 if let Some(error) = &item.review.validation_error {
-                    ui.colored_label(theme::DANGER, display_source(error));
+                    ui.colored_label(theme::role("Danger"), display_source(error));
                 }
                 let len = item.review.bundle.source().len();
                 let last_page =

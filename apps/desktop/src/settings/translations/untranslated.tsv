@@ -810,7 +810,6 @@ open	The script runs again on its original snapshot with each confirmed result. 
 open	The script used earlier results. Cancelling stops here and keeps completed operations.
 open	The selected address changed or is unavailable. Check it and confirm again.
 open	The server may still be loading the model. This can take a few minutes.
-open	The version history or a copy beside this project keeps its previous files.
 open	The voice will play through the active audio output.
 open	Theme preview
 open	This MIDI address is already assigned to another function.
@@ -933,8 +932,6 @@ raw	Active ASIO inputs · {channels}
 raw	Adaptive fit
 raw	Add
 raw	Add a Volt track with the detected notes.
-raw	Add an audio effect
-raw	Add an audio effect: search the browser
 raw	Add box
 raw	Add chain
 raw	Add control
@@ -1193,7 +1190,6 @@ raw	Cutoff {:.0} Hz · Resonance {:.0}%
 raw	Cutoff {:.0} → {:.0} Hz
 raw	DSP {}
 raw	Damping {:.0} Hz
-raw	DangerBright
 raw	Deactivate this version. If remembered, also forget it on this computer and deactivate all matching devices.
 raw	Decoded audio / estimated total in memory
 raw	Delay (ms)
@@ -1215,7 +1211,7 @@ raw	Device dropouts: {} frames
 raw	Device dropouts: {} frames    ·    Audio queue: {} lost frames    ·    MIDI queue: {} lost events
 raw	Dice
 raw	Dice range −{range} to +{range} semitones
-raw	Dim amber shows added content below Nyquist.
+raw	Dim grey shows added content below Nyquist.
 raw	Discard draft
 raw	Discard selection
 raw	Discard update
@@ -1266,13 +1262,11 @@ raw	Duo {count}/2
 raw	Duplicate box
 raw	Duplicate device
 raw	Duplicate linked
-raw	EQ
 raw	EQ Match
 raw	EQ at {} · Click to move
 raw	EXT · VCA feedback
 raw	EXT · patched
 raw	Echo spectrum
-raw	Edit
 raw	Edit card
 raw	Edit matching clips together. Hold Alt to pick one clip.
 raw	Edit point
@@ -1589,7 +1583,7 @@ raw	Medium
 raw	Merge MIDI chains
 raw	Metadata only
 raw	Middle
-raw	Middle {y_value:.1} · {mid_hz:.0} Hz
+raw	Middle {y_value:.1} · {marker:.0} Hz
 raw	Missing on import · {}
 raw	Missing sample · Playing synth
 raw	Missing table · {}
@@ -1728,7 +1722,6 @@ raw	Out {}
 raw	Output
 raw	Output of {name} · {text}
 raw	Output stage
-raw	Output {label} on this device. Main plays on its first pair.
 raw	Output {port}
 raw	Output {}
 raw	Output · {output}
@@ -1854,7 +1847,6 @@ raw	Re-arm
 raw	Re-roll
 raw	React
 raw	React source
-raw	Read
 raw	Read and clear virtual test port feedback
 raw	Read only
 raw	Reading IR…
@@ -1901,7 +1893,6 @@ raw	Remove chain instrument
 raw	Remove command
 raw	Remove control
 raw	Remove cut {}
-raw	Remove device
 raw	Remove effect
 raw	Remove from approval
 raw	Remove mapping
@@ -1917,7 +1908,6 @@ raw	Remove this saved chat?
 raw	Remove warp marker {}
 raw	Remove {endpoint} {title}
 raw	Remove {label}
-raw	Remove {name}
 raw	Remove {title} and its wires
 raw	Remove {} → {}
 raw	Remove {}…
@@ -1933,8 +1923,6 @@ raw	Replace the Mosaic program on track {} ({name})?
 raw	Replace the Mosaic program on {name}.
 raw	Replace the existing file at {}?
 raw	Replace the graph with its DSP script. Use Back to the patch to restore the graph before saving.
-raw	Replace the layout with parameter columns. Undo restores the original layout.
-raw	Replace the saved preset?
 raw	Replace this draft with a starter graph. Undo restores the script.
 raw	Replaces {instrument} on the destination track.
 raw	Request Mosaic presets for installed packs
@@ -2149,7 +2137,6 @@ raw	Structure
 raw	Sub
 raw	Suggested file · {}.{}
 raw	Sum
-raw	Sum bus {label}
 raw	Sum {db:.1} dB
 raw	Sum −∞ dB
 raw	Sustain pedal
@@ -2167,8 +2154,6 @@ raw	Target {target:.1} {unit}
 raw	Target {}
 raw	Targets: {count}
 raw	Test controller · {name}
-raw	TextHeading
-raw	TextStrong
 raw	The collection is unavailable.
 raw	The destination collides with an existing breakpoint or starts before zero.
 raw	The model asked for {waiting} more {calls} after this one. Declining ends the request.
@@ -2303,7 +2288,6 @@ raw	bar
 raw	bars
 raw	bendrange
 raw	bypass
-raw	carrier → out
 raw	cc{}={}
 raw	core
 raw	custom-dsp-preview
@@ -2331,7 +2315,6 @@ raw	low to high is pitch · {held} notes held
 raw	macos
 raw	midi-input-{}
 raw	midi-output-{}
-raw	mod → {}
 raw	modwheel
 raw	mono
 raw	ms
@@ -2390,7 +2373,6 @@ raw	{duration_ms} ms
 raw	{error} Open JSON to repair the source.
 raw	{events} {unit} · −24 dBFS
 raw	{help}\nDouble-click to open
-raw	{hz:.1} Hz · {} · {:.1} dB · bin {bin:.1}
 raw	{hz:.1} Hz · {} · {age:.2} s ago
 raw	{hz:.2} Hz · 2 × {:.2} s
 raw	{hz:.2} Hz · Period {:.0} ms
