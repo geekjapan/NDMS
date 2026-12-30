@@ -385,7 +385,7 @@ mod tests {
             value,
         };
         send(&mut control, 1, on.clone());
-        send(&mut control, 2, on);
+        send(&mut control, 2, on.clone());
         send(
             &mut control,
             1,
@@ -398,9 +398,15 @@ mod tests {
         );
         assert!(render(&mut audio, 4) > 1e-3);
         assert_eq!(control.pressed_pitches(stamp(&session), 0), 1 << 69);
+        // Every client's note-off goes straight to the instrument (RemoteHub.cs:153,
+        // EngineRecordingMidi.cpp:343-346), and Synth ends each voice of that pitch
+        // (Synth.cpp:153-154). The second client's key stays down.
         send(&mut control, 1, off.clone());
-        assert!(render(&mut audio, 1300) > 1e-3);
+        assert!(render(&mut audio, 1300) < 1e-6);
         assert_eq!(control.pressed_pitches(stamp(&session), 0), 1 << 69);
+        send(&mut control, 2, off.clone());
+        send(&mut control, 2, on);
+        assert!(render(&mut audio, 4) > 1e-3);
         send(&mut control, 2, pedal(127));
         send(&mut control, 2, off);
         assert!(render(&mut audio, 1300) > 1e-3);

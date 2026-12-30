@@ -48,6 +48,10 @@ impl Input {
         self.device >> 61 == PHONES >> 61
     }
 
+    fn is_phone_client(self) -> bool {
+        self.is_phone() && self.device != PHONES
+    }
+
     /// Who plays this input. Phones address a track, so all of them are one player
     /// (render/RenderLiveMidi.cpp:610).
     pub(crate) fn player(self) -> Self {
@@ -171,9 +175,9 @@ impl Down {
 }
 
 struct Key {
-    note_id: u64,
     channel: u8,
     owners: Vec<Input>,
+    active: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -226,9 +230,9 @@ impl Held {
                 velocity,
             } => {
                 let key = self.keys.entry(pitch).or_insert_with(|| Key {
-                    note_id,
                     channel: input.channel,
                     owners: Vec::new(),
+                    active: Vec::new(),
                 });
                 let sounding = !key.owners.is_empty();
                 if !key.owners.contains(&input) {
@@ -237,13 +241,23 @@ impl Held {
                     }
                     key.owners.push(input);
                 }
-                // The only player that holds a key strikes it again.
+                // The only player that holds a key strikes it again. Remote clients keep their
+                // own note IDs so each phone's release reaches the instrument directly while
+                // another phone's key stays pressed (RemoteHub.cs:153, Synth.cpp:153-154).
                 let player = input.player();
                 if !sounding || key.owners.iter().all(|owner| owner.player() == player) {
+                    let id = if !sounding || input.is_phone_client() {
+                        if !key.active.contains(&note_id) {
+                            key.active.push(note_id);
+                        }
+                        note_id
+                    } else {
+                        key.active[0]
+                    };
                     emit(
                         key.channel,
                         MidiEventKind::NoteOn {
-                            note_id: key.note_id,
+                            note_id: id,
                             pitch,
                             velocity,
                         },
@@ -258,11 +272,17 @@ impl Held {
             } => {
                 if let Some(key) = self.keys.get(&pitch)
                     && key.owners.contains(&input)
+                    && let Some(id) = key
+                        .active
+                        .iter()
+                        .copied()
+                        .find(|&id| id == input.note_id(pitch))
+                        .or_else(|| key.active.first().copied())
                 {
                     emit(
                         key.channel,
                         MidiEventKind::Expression {
-                            note_id: key.note_id,
+                            note_id: id,
                             pitch,
                             dimension,
                             value,
@@ -308,17 +328,25 @@ impl Held {
             return;
         };
         let key = self.keys.entry(pitch).or_insert_with(|| Key {
-            note_id,
             channel: input.channel,
             owners: Vec::new(),
+            active: Vec::new(),
         });
         if !key.owners.contains(&input) && key.owners.len() < OWNERS {
             key.owners.push(input);
         }
+        let id = if key.active.is_empty() || input.is_phone_client() {
+            if !key.active.contains(&note_id) {
+                key.active.push(note_id);
+            }
+            note_id
+        } else {
+            key.active[0]
+        };
         emit(
             key.channel,
             MidiEventKind::NoteOn {
-                note_id: key.note_id,
+                note_id: id,
                 pitch,
                 velocity,
             },
@@ -337,10 +365,31 @@ impl Held {
         mut emit: impl FnMut(u8, MidiEventKind),
     ) {
         self.keys.retain(|&pitch, key| {
-            key.owners.retain(|&owner| !leaves(owner));
+            let mut left_phones = Vec::new();
+            key.owners.retain(|&owner| {
+                if leaves(owner) {
+                    if owner.is_phone_client() {
+                        left_phones.push(owner.note_id(pitch));
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
             let held = !key.owners.is_empty();
             if !held {
-                emit(key.channel, note_off(key.note_id, pitch, 0));
+                for id in key.active.drain(..) {
+                    emit(key.channel, note_off(id, pitch, 0));
+                }
+            } else if !left_phones.is_empty()
+                && key.owners.iter().all(|owner| owner.is_phone_client())
+            {
+                for id in left_phones {
+                    if let Some(pos) = key.active.iter().position(|&active| active == id) {
+                        key.active.remove(pos);
+                        emit(key.channel, note_off(id, pitch, 0));
+                    }
+                }
             }
             held
         });
@@ -373,10 +422,22 @@ impl Held {
         let Some(key) = self.keys.get_mut(&pitch) else {
             return;
         };
+        let had = key.owners.contains(&input);
         key.owners.retain(|&owner| owner != input);
         if key.owners.is_empty() {
-            emit(key.channel, note_off(key.note_id, pitch, velocity));
+            for id in key.active.drain(..) {
+                emit(key.channel, note_off(id, pitch, velocity));
+            }
             self.keys.remove(&pitch);
+        } else if had
+            && input.is_phone_client()
+            && key.owners.iter().all(|owner| owner.is_phone_client())
+        {
+            let id = input.note_id(pitch);
+            if let Some(pos) = key.active.iter().position(|&active| active == id) {
+                key.active.remove(pos);
+                emit(key.channel, note_off(id, pitch, velocity));
+            }
         }
     }
 }

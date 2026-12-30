@@ -129,7 +129,7 @@ impl Settings {
         let id = self
             .audio_device
             .as_deref()
-            .ok_or("Select an audio input device.")?;
+            .ok_or("No audio input was found. Connect one or select it in Recording.")?;
         let port = self.input_port.as_ref();
         #[cfg(test)]
         let port = port.or(self.test_device.as_ref());
@@ -147,6 +147,11 @@ impl Settings {
 
 fn armed_audio(track: &Value) -> bool {
     track["armed"] == true && track["type"].as_i64().unwrap_or_default() == 0
+}
+
+/// Whether a take on this track reads an input of the audio device.
+pub(super) fn records_hardware(track: &Value) -> bool {
+    track["type"].as_i64().unwrap_or_default() == 0 && physical_input(track)
 }
 
 fn physical_input(track: &Value) -> bool {

@@ -341,7 +341,7 @@ fn collect(
             && let Err(Failure::Source(mut diagnostic)) = result
             && diagnostic.message == reason
         {
-            diagnostic.log = std::mem::take(&mut state.log);
+            state.give_log(&mut diagnostic);
             return Err(Failure::Source(diagnostic));
         }
         return Err(reason.into());
@@ -355,7 +355,7 @@ fn collect(
             && state.project.patch_diagnostics
             && let Err(Failure::Source(mut diagnostic)) = result
         {
-            diagnostic.log = std::mem::take(&mut state.log);
+            state.give_log(&mut diagnostic);
             return Err(Failure::Source(diagnostic));
         }
         return Err((*reason).into());
@@ -411,7 +411,7 @@ fn collect(
         if state.local_run
             && let Failure::Source(diagnostic) = &mut failure
         {
-            diagnostic.log = std::mem::take(&mut state.log);
+            state.give_log(diagnostic);
         }
         failure
     })?;
@@ -438,6 +438,7 @@ fn collect(
             .map(|used| used.into_iter().collect()),
         result,
         log: std::mem::take(&mut state.log),
+        warnings: std::mem::take(&mut state.warnings),
         // A listening script registers once and reports the same handlers with every event.
         declaration: if listener {
             state.declaration.clone()
@@ -565,6 +566,8 @@ struct Staging {
     user_presets: Option<std::collections::BTreeMap<String, ndms_session::preset::PresetPatch>>,
     new_track_ids: Option<std::vec::IntoIter<u32>>,
     log: Vec<String>,
+    /// The lines of the log that `warn` wrote.
+    warnings: Vec<usize>,
     log_bytes: usize,
     log_full: bool,
     base: Option<Box<Checkpoint>>,
@@ -590,6 +593,11 @@ struct Staging {
 }
 
 impl Staging {
+    fn give_log(&mut self, diagnostic: &mut crate::SourceDiagnostic) {
+        diagnostic.log = std::mem::take(&mut self.log);
+        diagnostic.warnings = std::mem::take(&mut self.warnings);
+    }
+
     /// Leave a catalogue operation out of the time limit, CatalogBridge.cs line 115. Its arguments
     /// can run a getter of the script, so call this once they are encoded.
     fn operation(&self) -> Option<Paused> {
@@ -1462,14 +1470,57 @@ fn stage_operation<'js>(
         if state.listener || state.accepting_declarations {
             return Err(state.deny(&ctx, "this edit requires a change tool run"));
         }
-        let (track_id, edit) = crate::mosaic::parse(&operation, fields)
+        let (track_id, parsed) = crate::mosaic::parse(&operation, fields)
             .map_err(|reason| state.reject(&ctx, reason))?;
-        let summary = state
-            .project
-            .stage_mosaic(track_id, &edit)
-            .map_err(|reason| state.refuse(&ctx, &reason.to_string(), "invalid Mosaic edit"))?;
-        state.edits.push(Edit::Mosaic { track_id, edit });
-        return summary.into_js(&ctx);
+        match parsed {
+            crate::mosaic::ParsedEdit::Edit(edit) => {
+                let summary = state
+                    .project
+                    .stage_mosaic(track_id, &edit)
+                    .map_err(|reason| {
+                        state.refuse(&ctx, &reason.to_string(), "invalid Mosaic edit")
+                    })?;
+                state.edits.push(Edit::Mosaic { track_id, edit });
+                return summary.into_js(&ctx);
+            }
+            crate::mosaic::ParsedEdit::AddZone { path, changes } => {
+                if !state.local_run
+                    || !matches!(
+                        state.access(),
+                        Some(ToolAccess::Change | ToolAccess::Destroy)
+                    )
+                {
+                    return Err(state.deny(&ctx, "sample import requires a local change tool run"));
+                }
+                if state
+                    .project
+                    .sample_import
+                    .as_ref()
+                    .and_then(|source| source.preview_id(&path))
+                    .is_none()
+                {
+                    return Err(state.deny(&ctx, "sample is not approved for this local run"));
+                }
+                let mut used = state.sample_frames;
+                let mut preview = state.project.clone();
+                let summary = crate::sample_info::import::stage_mosaic_zone(
+                    &mut preview,
+                    track_id,
+                    &path,
+                    &changes,
+                    &mut used,
+                )
+                .map_err(|reason| state.reject(&ctx, reason))?;
+                state.project = preview;
+                state.sample_frames = used;
+                state.edits.push(Edit::AddMosaicZone {
+                    track_id,
+                    path,
+                    changes,
+                });
+                return summary.into_js(&ctx);
+            }
+        }
     }
     if rhythm {
         let access = state.access();
@@ -1787,7 +1838,10 @@ fn install_bridge<'js>(
                             .borrow_mut()
                             .reject(&ctx, "expected plain edit arguments")
                     })?;
-                if !sample.is_null() && !sample.is_undefined() {
+                if !sample.is_null()
+                    && !sample.is_undefined()
+                    && (state.borrow().project.sample_import.is_none() || !sample.is_string())
+                {
                     return Err(state
                         .borrow_mut()
                         .deny(&ctx, "sampleFile is unavailable in scripts"));
@@ -2076,11 +2130,15 @@ fn install_bridge<'js>(
     })?;
     let write_log = Function::new(ctx.clone(), {
         let state = state.clone();
-        move |line: String| {
+        move |line: String, warning: bool| {
             let mut state = state.borrow_mut();
             // A long log loses its last lines. The run goes on, as with Nota's console.
             state.log_bytes = state.log_bytes.saturating_add(line.len());
             if state.log_bytes <= MAX_LOG_BYTES && state.log.len() < MAX_LOG_LINES {
+                if warning {
+                    let index = state.log.len();
+                    state.warnings.push(index);
+                }
                 state.log.push(line);
             } else if !state.log_full {
                 state.log_full = true;
@@ -3325,7 +3383,7 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     }
     if name == "get_session" {
         tool["description"] =
-            "Read the authored Session grid. Filled slots are saved clips. Live playback status is unavailable."
+            "Read the Session grid: the scenes, every slot with a clip or a take and its state (filled, queued, playing, recording or record pending), and the scene and loop position that each track plays. States and positions are those of the start of the run."
                 .into();
     }
     if name == "capture_scene" {
@@ -3641,15 +3699,14 @@ fn registered_argument_names_match_their_published_contracts() {
         .chain(DESTROY_OPERATIONS)
     {
         assert!(registered.insert(name), "duplicate registration for {name}");
-        if !matches!(name, "annotate_version" | "save_version" | "switch_version") {
-            let block = format!("op.{name}");
-            assert!(blocks.remove(&block), "missing {block}");
-            assert_eq!(
-                crate::tool_patch_ports(&block).unwrap().value_inputs,
-                fields,
-                "{block}"
-            );
-        }
+        // F2344-4 (HistoryTools.cs 48, 64, 85): version operations are now patch blocks too.
+        let block = format!("op.{name}");
+        assert!(blocks.remove(&block), "missing {block}");
+        assert_eq!(
+            crate::tool_patch_ports(&block).unwrap().value_inputs,
+            fields,
+            "{block}"
+        );
         let definition = if name == project_samples::SIMILAR.0 {
             catalog.definition(name)
         } else {

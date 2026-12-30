@@ -131,7 +131,32 @@ impl Rows {
     }
 }
 
+/// The pane of the Returns and Master, and where Master's row is in it.
+#[derive(Clone, Copy)]
+pub(super) struct Footer {
+    pub(super) view: Rect,
+    pub(super) master: Rect,
+    offset: f32,
+}
+
+impl Footer {
+    pub(super) fn scroll(&self, id: &str) -> egui::ScrollArea {
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .vertical_scroll_offset(self.offset)
+            // The Master lane is registered before the pane, which would take its drags.
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: false,
+                ..egui::scroll_area::ScrollSource::ALL
+            })
+            .max_height(self.view.height())
+            .auto_shrink([false, false])
+    }
+}
+
 pub(super) struct Sizing {
+    /// How far the footer is scrolled.
+    pub(super) footer_offset: f32,
     header: f32,
     master: f32,
     heights: BTreeMap<TrackId, f32>,
@@ -146,6 +171,7 @@ pub(super) struct Sizing {
 impl Default for Sizing {
     fn default() -> Self {
         Self {
+            footer_offset: 0.,
             header: HEADER,
             master: ROW,
             heights: BTreeMap::new(),
@@ -186,20 +212,23 @@ impl Sizing {
             .min((available - 1.0).max(0.0))
     }
 
-    pub(super) fn master_height(&self, body_height: f32) -> f32 {
-        let cap = (body_height * 0.5)
-            .min(body_height - ROW)
-            .max(MIN_ROW)
-            .min(body_height.max(0.0));
-        self.master.min(cap)
-    }
-
-    /// The Returns take what they need, up to half of the space together with Master
-    /// (CapFooterHeight), and always keep one low row in view.
-    pub(super) fn returns_height(&self, body: f32, master: f32, wanted: f32) -> f32 {
-        let most = (body * 0.5).floor() - master;
-        let room = (body - master - MIN_ROW).max(0.);
-        wanted.min(most.max(MIN_ROW)).min(room)
+    /// The Returns and Master take what they need, up to half of the height they share with the
+    /// tracks, and scroll past that (ArrangementView.cs:3331-3336).
+    pub(super) fn footer(&self, body: Rect, returns: f32) -> Footer {
+        let wanted = returns + self.master;
+        let most = (body.height() * 0.5).floor().max(MIN_ROW);
+        let height = wanted.min(most).min(body.height().max(0.));
+        let view = Rect::from_min_max(pos2(body.left(), body.bottom() - height), body.max);
+        let offset = self.footer_offset.clamp(0., wanted - height);
+        let master = Rect::from_min_size(
+            pos2(view.left(), view.top() - offset + returns),
+            vec2(view.width(), self.master),
+        );
+        Footer {
+            view,
+            master,
+            offset,
+        }
     }
 
     pub(super) fn set_master_height(&mut self, height: f32) -> bool {

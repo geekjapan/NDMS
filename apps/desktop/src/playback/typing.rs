@@ -369,6 +369,8 @@ impl super::Playback {
 
 impl Desktop {
     pub(crate) fn typing_input(&mut self, ctx: &Context) {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.follow_hosted_recording();
         let previous = self.playback.keyboard_pitches();
         let keys = self.settings.current.piano_keys();
         let detached = TypingInput::take_detached(ctx);
@@ -667,6 +669,8 @@ impl Desktop {
                 Some("Gamepad input overflowed. Held notes were released.".into());
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.record_hosted_moves();
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         for launch in launches {
             self.controller_launch(ctx, launch);
         }
@@ -898,8 +902,10 @@ mod tests {
             .unwrap();
         peak(&mut audio, 5);
         assert_eq!(control.pressed_pitches(graph, 0), 0);
+        // The audition's note-off ends the key's voice too (PatternView.cs:432,
+        // Synth.cpp:153-154). The key stays down.
         typing.audition(Some(&mut control), None).unwrap();
-        assert!(peak(&mut audio, 1300) > 1e-3);
+        assert!(peak(&mut audio, 1300) < 1e-6);
         assert_eq!(control.pressed_pitches(graph, 1), 1 << 60);
         typing.release(Some(&mut held.on(&mut control)), LOCAL);
         typing

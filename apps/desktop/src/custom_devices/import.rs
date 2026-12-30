@@ -16,6 +16,7 @@ pub(crate) fn draft(path: &Path, expected: Kind) -> Result<DraftFile, String> {
     Ok(DraftFile {
         source: source(path)?,
         samples: None,
+        absent: Vec::new(),
     })
 }
 
@@ -47,24 +48,18 @@ pub(crate) fn sample(path: &Path) -> Result<Vec<u8>, String> {
     }
     let file = open_regular(path)
         .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
-    // Bound the encoded stereo file separately from the mono PCM kept by the instrument.
-    let limit = ndms_custom::MAX_SAMPLE_PCM_BYTES * 2 + ndms_custom::sample_wav::HEADER;
-    if !file
-        .metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.len() <= limit as u64)
-    {
-        return Err("Select a regular audio file of at most 256 MiB plus its WAV header.".into());
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err("Select a regular audio file.".into());
     }
     ndms_import::decode_mono_wav_prefix(
         file,
-        ndms_custom::MAX_SAMPLE_SECONDS,
+        ndms_custom::LOADED_SAMPLE_SECONDS,
         ndms_custom::MAX_SAMPLE_PCM_BYTES,
     )
     .map_err(|error| match error {
-        ndms_import::ImportError::TooLarge => format!(
-            "Could not fit the sample in memory. All slots share {} MiB of mono PCM. Shorten the sample or lower its sample rate.",
-            ndms_custom::MAX_SAMPLE_PCM_BYTES / (1024 * 1024)
-        ),
+        ndms_import::ImportError::TooLarge => {
+            "Could not fit the sample in memory. Shorten it or lower its sample rate.".into()
+        }
         other => other.to_string(),
     })
 }

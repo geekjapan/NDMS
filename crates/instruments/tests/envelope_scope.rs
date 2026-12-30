@@ -10,6 +10,9 @@ use serde_json::json;
 
 const IDLE: [f32; 4] = [4.0, 0.0, 4.0, 0.0];
 const HELD: [f32; 4] = [2.0, 0.0, 2.0, 0.0];
+const MONOLITH: i32 = 13;
+const PENTAD: i32 = 14;
+const CONSORT: i32 = 15;
 
 fn instrument(kind: i32, values: &[(&str, f32)]) -> Instrument {
     instrument_at_rate(kind, values, 48_000)
@@ -174,7 +177,7 @@ fn local_wheel_matches_the_patch_and_releases_to_the_latest_midi_state() {
     };
     let mut audio = [[0.0; 2]; 1024];
     let mut expected = [[0.0; 2]; 1024];
-    for kind in [5, 6, 7] {
+    for kind in [5, 6, 7, PENTAD, MONOLITH, CONSORT] {
         let patch = |bend| instrument(kind, &[("bend", bend), ("bendrange", 1.0)]);
         let mut live = patch(0.375);
         let wheel = live.enable_pitch_wheel().unwrap();
@@ -200,7 +203,9 @@ fn local_wheel_matches_the_patch_and_releases_to_the_latest_midi_state() {
         patch(0.375).process(&mut expected, &[bend, key]);
         assert_eq!(audio, expected);
         patch(0.375).process(&mut expected, &[key]);
-        assert_ne!(audio, expected);
+        // These have a wheel on their cards only: they do not hear the MIDI one
+        // (BassSynth.cpp:78-82, Monolith.cpp and Consort.cpp likewise).
+        assert_eq!(audio == expected, [7, MONOLITH, CONSORT].contains(&kind));
     }
 }
 
@@ -245,8 +250,8 @@ fn bass_wheels_match_authored_audio_and_report_live_positions() {
     };
     let mut audio = [[0.0; 2]; 1024];
     let mut expected = [[0.0; 2]; 1024];
-    // Nota divides the centred wheel by 8191 (MpeInput.cpp:39).
-    for (raw, position) in [(0, 0.0), (12288, 0.5 + 0.5 * 4096.0 / 8191.0), (16383, 1.0)] {
+    // Only the card's wheel bends Bass. It takes the mod wheel from MIDI (BassSynth.cpp:78-82).
+    for (raw, position) in [(0, 0.5), (12288, 0.5), (16383, 0.5)] {
         live.reset();
         allocation::assert_no_heap(|| live.process(&mut audio, &[bend(raw), cc, key]));
         scope.read(&mut readout);
@@ -262,7 +267,7 @@ fn bass_wheels_match_authored_audio_and_report_live_positions() {
         .process(&mut expected, &[key]);
         assert_eq!(audio, expected);
         instrument(7, &[("modwheel", 101.0 / 127.0)]).process(&mut expected, &[key]);
-        assert_ne!(audio, expected);
+        assert_eq!(audio, expected);
         live.process(&mut audio, &[bend(8192)]);
         scope.read(&mut readout);
         assert_eq!(readout[4], 0.5);

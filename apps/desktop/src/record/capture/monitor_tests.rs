@@ -88,7 +88,7 @@ impl Studio {
 
     /// Render one block, then let the window look at its inputs.
     fn step(&mut self) {
-        let before = self.clock.heard().len();
+        let before = self.clock.heard_left().len();
         self.clock.step();
         if self.origin.is_none()
             && let Phase::Capturing(capture) = &self.app.recording.phase
@@ -171,7 +171,7 @@ impl Studio {
 
     /// Press or let go of middle C.
     fn key(&mut self, player: Player, down: bool) -> usize {
-        let now = self.clock.heard().len();
+        let now = self.clock.heard_left().len();
         match player {
             Player::Port => return self.send(PORT, [if down { 0x90 } else { 0x80 }, 60, 100]),
             Player::Keyboard => self.window(vec![Event::Key {
@@ -217,7 +217,7 @@ impl Studio {
 
     /// Send a message now, between two blocks.
     fn send(&mut self, port: i32, bytes: [u8; 3]) -> usize {
-        let now = self.clock.heard().len();
+        let now = self.clock.heard_left().len();
         let word = u32::from_be_bytes([0x20, bytes[0], bytes[1], bytes[2]]);
         let packet = ndms_io::MidiEvent::new(host_time(), &[word]).unwrap();
         self.ports[&port].queue_packet_for_test(packet);
@@ -301,7 +301,7 @@ fn played_at_rest(tracks: Value, down: usize, after: usize) -> Vec<f32> {
     studio.run(down);
     studio.send(PORT, [0x80, 60, 0]);
     studio.run(after);
-    let heard = studio.clock.heard()[from..].to_vec();
+    let heard = studio.clock.heard_left()[from..].to_vec();
     assert!(loudness(&heard) > 1e-3);
     heard
 }
@@ -316,9 +316,9 @@ fn play_a_key(studio: &mut Studio, port: i32) -> (usize, usize) {
 }
 
 fn assert_silent(studio: &mut Studio) {
-    let from = studio.clock.heard().len() + BLOCK as usize;
+    let from = studio.clock.heard_left().len() + BLOCK as usize;
     studio.run(50);
-    assert_eq!(loudness(&studio.clock.heard()[from..]), 0.);
+    assert_eq!(loudness(&studio.clock.heard_left()[from..]), 0.);
 }
 
 #[test]
@@ -332,7 +332,7 @@ fn f0863_a_port_sounds_at_the_recorded_time_of_each_note() {
         studio.record();
         studio.run(10);
         let (from, until) = play_a_key(&mut studio, PORT);
-        let heard = studio.clock.heard();
+        let heard = studio.clock.heard_left();
         assert_eq!(loudness(&heard[..from]), 0.);
         assert_eq!(difference(&heard[from..], &expected), (0., 0));
         studio.stop();
@@ -357,7 +357,7 @@ fn f0863_each_track_of_a_take_sounds_from_its_own_ports() {
         studio.record();
         studio.run(10);
         let (from, until) = play_a_key(&mut studio, port);
-        let (gap, at) = difference(&studio.clock.heard()[from..], &two);
+        let (gap, at) = difference(&studio.clock.heard_left()[from..], &two);
         assert!(gap < 1e-6, "{gap} at {at}");
         studio.stop();
         for index in 0..4 {
@@ -379,7 +379,7 @@ fn f0863_a_port_sounds_over_a_count_in() {
         studio.app.recording.settings.count_in_bars = 1;
         studio.record();
         studio.run(10);
-        let from = studio.clock.heard().len();
+        let from = studio.clock.heard_left().len();
         let mut key = (from, from);
         if play {
             key = play_a_key(&mut studio, PORT);
@@ -387,7 +387,7 @@ fn f0863_a_port_sounds_over_a_count_in() {
             studio.run(40);
         }
         assert!(studio.app.playback.slot_count_pending());
-        (studio.clock.heard()[from..].to_vec(), key, studio)
+        (studio.clock.heard_left()[from..].to_vec(), key, studio)
     };
     let expected = played_at_rest(json!([track(json!({}))]), 20, 20);
     let (click, ..) = take(false);
@@ -416,12 +416,12 @@ fn f0863_a_loop_take_sounds_each_pass_once() {
     studio.run(blocks(1.));
     let (from, until) = play_a_key(&mut studio, PORT);
     assert_eq!(
-        difference(&studio.clock.heard()[from..], &expected),
+        difference(&studio.clock.heard_left()[from..], &expected),
         (0., 0)
     );
     // The next pass plays the note that the first one recorded, and nothing else.
     studio.run(blocks(4.));
-    let heard = studio.clock.heard();
+    let heard = studio.clock.heard_left();
     let again = from + 4 * BEAT;
     assert_eq!(loudness(&heard[from + expected.len()..again]), 0.);
     let (gap, at) = difference(&heard[again..again + expected.len()], &expected);
@@ -436,10 +436,10 @@ fn f0863_a_key_held_through_record_and_stop_ends_when_it_is_let_go() {
     let mut studio = Studio::new(json!([track(json!({}))]), json!({}));
     studio.send(PORT, [0x90, 60, 100]);
     studio.run(10);
-    let before = studio.clock.heard().len();
+    let before = studio.clock.heard_left().len();
     studio.record();
     studio.run(20);
-    let heard = &studio.clock.heard()[before..];
+    let heard = &studio.clock.heard_left()[before..];
     for (block, samples) in heard.chunks(BLOCK as usize).enumerate() {
         assert!(
             loudness(samples) > 1e-3,
@@ -457,7 +457,7 @@ fn f0863_a_key_held_through_record_and_stop_ends_when_it_is_let_go() {
 
 /// Every player presses the key in turn, and `last` lets go last.
 fn share_a_key(studio: &mut Studio, players: &[Player], last: Player) -> (usize, usize) {
-    let from = studio.clock.heard().len();
+    let from = studio.clock.heard_left().len();
     for &player in players {
         studio.key(player, true);
         studio.run(5);
@@ -480,7 +480,7 @@ fn f0863_every_player_on_a_key_shares_one_note_at_rest() {
         let mut studio = Studio::new(tracks.clone(), json!({}));
         studio.connect_pad();
         let (from, _) = share_a_key(&mut studio, &PLAYERS, last);
-        let heard = &studio.clock.heard()[from..];
+        let heard = &studio.clock.heard_left()[from..];
         assert_eq!(difference(heard, &expected), (0., 0), "{last:?}");
         assert_silent(&mut studio);
     }
@@ -498,7 +498,7 @@ fn f0863_players_on_a_key_record_the_note_they_play() {
         studio.record();
         studio.run(10);
         let key = share_a_key(&mut studio, &players, last);
-        let heard = &studio.clock.heard()[key.0..];
+        let heard = &studio.clock.heard_left()[key.0..];
         assert_eq!(difference(heard, &expected), (0., 0), "{last:?}");
         studio.stop();
         assert_eq!(studio.notes(0), [studio.landed(key, 0)], "{last:?}");
@@ -506,42 +506,49 @@ fn f0863_players_on_a_key_record_the_note_they_play() {
     }
 }
 
-/// Phones address a track, so they are one player (RenderLiveMidi.cpp:610): the second phone
-/// strikes the held key again, as one phone that repeats it would.
+/// Two phones on the same key keep their own client note IDs for live audio (RemoteHub.cs:153,
+/// Synth.cpp:153-154) and share one player in recording (RenderLiveMidi.cpp:610): both strikes
+/// sound identically at rest and during a take, and both land in the recorded clip.
 #[test]
 fn f0772_two_phones_on_one_key_sound_and_record_both_strikes() {
-    let play = |phones: [u64; 2], recording: bool| {
+    let play = |phones: &[u64], recording: bool| {
         let mut studio = Studio::new(json!([track(json!({}))]), json!({}));
         if recording {
             studio.record();
         }
         studio.run(10);
-        let at = phones.map(|phone| {
-            let at = studio.clock.heard().len();
-            studio.phone(phone, true);
-            studio.run(8);
-            at
-        });
-        let end = studio.clock.heard().len();
-        for phone in phones {
+        let at: Vec<_> = phones
+            .iter()
+            .map(|&phone| {
+                let at = studio.clock.heard_left().len();
+                studio.phone(phone, true);
+                studio.run(8);
+                at
+            })
+            .collect();
+        let end = studio.clock.heard_left().len();
+        for &phone in phones {
             studio.phone(phone, false);
         }
         studio.run(20);
         (studio, at, end)
     };
-    let (alone, [from, _], _) = play([1, 1], false);
-    for recording in [false, true] {
-        let (mut studio, [first, second], end) = play([1, 2], recording);
-        let expected = &alone.clock.heard()[from..];
-        let heard = &studio.clock.heard()[first..];
-        assert_eq!(difference(heard, expected), (0., 0), "{recording}");
-        if recording {
-            studio.stop();
-            let strikes = [(first, second), (second, end)].map(|key| studio.landed(key, 0));
-            assert_eq!(studio.notes(0), strikes);
-        }
-        assert_silent(&mut studio);
-    }
+    let (single, single_at, _) = play(&[1], false);
+    let (mut stopped, stopped_at, _) = play(&[1, 2], false);
+    let (mut recorded, recorded_at, end) = play(&[1, 2], true);
+    let expected = &stopped.clock.heard_left()[stopped_at[0]..];
+    let heard = &recorded.clock.heard_left()[recorded_at[0]..];
+    assert_eq!(difference(heard, expected), (0., 0));
+    let second_offset = stopped_at[1] - stopped_at[0];
+    let single_tail = &single.clock.heard_left()[single_at[0] + second_offset..];
+    let two_tail = &expected[second_offset..second_offset + single_tail.len()];
+    assert!(difference(two_tail, single_tail).0 > 1e-3);
+    assert_silent(&mut stopped);
+    recorded.stop();
+    let strikes = [(recorded_at[0], recorded_at[1]), (recorded_at[1], end)]
+        .map(|key| recorded.landed(key, 0));
+    assert_eq!(recorded.notes(0), strikes);
+    assert_silent(&mut recorded);
 }
 
 /// Two phones that hold one key are one key to a take that starts now.
@@ -554,7 +561,7 @@ fn f0772_a_key_that_two_phones_hold_starts_the_take_once() {
     studio.run(3);
     studio.record();
     studio.run(20);
-    let until = studio.clock.heard().len();
+    let until = studio.clock.heard_left().len();
     studio.phone(1, false);
     studio.phone(2, false);
     studio.run(5);
@@ -837,7 +844,7 @@ fn f0863_arming_and_a_new_input_keep_the_graph_and_every_other_note() {
         studio.run(20);
         studio.key(Player::Port, false);
         studio.run(20);
-        (studio.clock.heard()[from..].to_vec(), studio)
+        (studio.clock.heard_left()[from..].to_vec(), studio)
     };
     let (expected, _) = take(false);
     let (heard, mut studio) = take(true);
@@ -846,7 +853,7 @@ fn f0863_arming_and_a_new_input_keep_the_graph_and_every_other_note() {
     let from = studio.key(Player::Port, true);
     studio.run(5);
     let once = loudness(&expected[..5 * BLOCK as usize]);
-    let thrice = loudness(&studio.clock.heard()[from..]);
+    let thrice = loudness(&studio.clock.heard_left()[from..]);
     assert!((thrice / once - 3.).abs() < 1e-3, "{once} {thrice}");
     studio.key(Player::Port, false);
     assert_silent(&mut studio);
@@ -1024,7 +1031,7 @@ fn f0820_remote_phone_sounds_expresses_and_records_regardless_of_track_midi_inpu
             .session
             .track_id(track_index)
             .unwrap();
-        let from = studio.clock.heard().len();
+        let from = studio.clock.heard_left().len();
         send_remote(
             &mut studio,
             track_index,
@@ -1036,7 +1043,7 @@ fn f0820_remote_phone_sounds_expresses_and_records_regardless_of_track_midi_inpu
         );
         studio.run(8);
         assert!(
-            loudness(&studio.clock.heard()[from..]) > 1e-3,
+            loudness(&studio.clock.heard_left()[from..]) > 1e-3,
             "track {track_index} did not sound from Remote"
         );
         send_remote(
@@ -1124,7 +1131,7 @@ fn f0824_keyboard_and_gamepad_sound_and_record_when_all_inputs_excludes_channel_
         let from = studio.key(player, true);
         studio.run(8);
         assert!(
-            loudness(&studio.clock.heard()[from..]) > 1e-3,
+            loudness(&studio.clock.heard_left()[from..]) > 1e-3,
             "{player:?} silent at rest on All-Inputs ch 2 track"
         );
         studio.key(player, false);

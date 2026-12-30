@@ -553,7 +553,7 @@ fn f1257_pitch_preview_recenters_and_mixer_drag_has_one_undo() {
         bounds.y0 as f32 + 7.,
     );
     for pressed in [true, false] {
-        let (_, edits) = h.frame_with_preview(
+        let (out, edits) = h.frame_with_preview(
             vec![Event::PointerMoved(pos), pointer(pos, pressed)],
             |ctx, session| {
                 preview.update(ctx, Some(&mut control), Some(session), true);
@@ -561,11 +561,18 @@ fn f1257_pitch_preview_recenters_and_mixer_drag_has_one_undo() {
         );
         assert!(edits.is_empty());
         audio.process(&mut [[0.; 2]; 128]);
-        let bend = control.delivered_controller(0, 128).unwrap();
+        // The wheel writes `bend` itself, not a MIDI wheel (ConsortInstrumentCard.cs:354).
+        assert_eq!(control.delivered_controller(0, 128), None);
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let bend = tree.nodes.iter().find_map(|(_, node)| {
+            (node.label() == Some("Pitch bend"))
+                .then(|| node.value()?.strip_suffix(" st"))
+                .flatten()
+        });
         if pressed {
-            assert!(bend > 0.5);
+            assert!(bend.unwrap().parse::<f64>().unwrap() > 1.0, "{bend:?}");
         } else {
-            assert_eq!(bend, 0.);
+            assert_eq!(bend, Some("±2"));
         }
     }
     assert_eq!(h.session.stamp(), stamp);

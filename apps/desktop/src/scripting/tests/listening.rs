@@ -156,6 +156,84 @@ fn f2337_every_remembered_script_listens_at_once() {
     assert_eq!(song.saved(1, "pan"), -0.25);
 }
 
+/// Every listener holds a process of its own, so a project can start only so many.
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2337_a_project_has_a_limit_of_listening_scripts() {
+    let limit = super::super::event_watch::MAX_LISTENING;
+    let sources: Vec<_> = (0..=limit)
+        .map(|index| format!("on('midiCc', () => log({index}), {{cc: 1}});"))
+        .collect();
+    let mut song = Song::new(
+        &sources[..limit]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(song.panel.listening.watches.len(), limit);
+
+    song.edit(&[Command::PutScript {
+        asset: ScriptAsset {
+            id: format!("11111111-0000-4000-8000-{limit:012}"),
+            name: "One more".into(),
+            kind: ScriptAssetKind::Script,
+            source: sources[limit].clone(),
+            version: 1,
+            enabled: true,
+            author: None,
+            description: None,
+        },
+    }]);
+    song.frame(false, 0.);
+    song.send(Intent::Review(limit)).unwrap();
+    song.send(Intent::ApproveAndRemember).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(&song.panel.feedback, Some(Err(error)) if error.contains("Up to 32 scripts")) {
+        assert!(Instant::now() < deadline, "the limit was not reported");
+        song.frame(false, 0.);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(song.panel.listening.watches.len(), limit);
+
+    // Stopping one makes room for the next.
+    song.panel.feedback = None;
+    song.send(Intent::Review(0)).unwrap();
+    song.send(Intent::StopWatch).unwrap();
+    song.send(Intent::Review(limit)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while song.panel.review.as_ref().unwrap().inspection.is_none() {
+        assert!(Instant::now() < deadline, "the script was not inspected");
+        song.frame(false, 0.);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    song.send(Intent::StartWatch).unwrap();
+    assert_eq!(song.panel.listening.watches.len(), limit);
+}
+
+/// A handler that never ends stops with its approval, long before its own time limit.
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2337_revoking_approval_ends_a_running_handler_at_once() {
+    let mut song = Song::new(&["on('midiCc', () => { while (true) nota.list(); }, {cc: 1});"]);
+    song.panel.midi_event(&song.ctx, None, false, 0, 1, 40);
+    song.frame(false, 0.);
+    assert!(song.panel.handlers_busy());
+    song.send(Intent::Review(0)).unwrap();
+    let revoked = Instant::now();
+    song.send(Intent::Revoke).unwrap();
+    assert!(song.panel.listening.watches.is_empty());
+    while song.panel.handlers_busy() {
+        assert!(
+            revoked.elapsed() < Duration::from_secs(1),
+            "handler still runs"
+        );
+        song.frame(false, 0.);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(song.panel.listener_preview(&song.session).is_none());
+    assert!(!song.panel.listens());
+}
+
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn f2337_remembered_scripts_listen_again_after_a_restart() {

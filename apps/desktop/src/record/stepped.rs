@@ -18,6 +18,7 @@ const CHANNELS: usize = 2;
 
 pub(crate) struct SteppedClock {
     output: ndms_io::StepClock,
+    channels: usize,
     heard: Vec<f32>,
 }
 
@@ -29,12 +30,32 @@ pub(crate) fn host_time() -> u64 {
 impl SteppedClock {
     pub(crate) fn connect(app: &mut Desktop) -> Self {
         let session = &app.workspace.as_ref().expect("open project").session;
+        let output = app.playback.connect_stepped_test_clock(session);
+        Self::start(output, CHANNELS)
+    }
+
+    /// Play into a synthetic device with this many outputs.
+    pub(crate) fn connect_device(app: &mut Desktop, id: &str, channels: u16) -> Self {
+        let session = &app.workspace.as_ref().expect("open project").session;
+        let output = app
+            .playback
+            .connect_stepped_test_device(session, id, channels);
+        Self::start(output, usize::from(channels).max(1))
+    }
+
+    fn start(output: ndms_io::StepClock, channels: usize) -> Self {
         let mut clock = Self {
-            output: app.playback.connect_stepped_test_clock(session),
+            output,
+            channels,
             heard: Vec::new(),
         };
         clock.step();
         clock
+    }
+
+    /// The interleaved samples that the last step sent to the device.
+    pub(crate) fn heard(&self) -> &[f32] {
+        self.output.block()
     }
 
     /// Render blocks while the UI thread is busy, before it can look at the transport again.
@@ -45,7 +66,7 @@ impl SteppedClock {
     }
 
     /// The left channel of every block since the clock was connected.
-    pub(crate) fn heard(&self) -> &[f32] {
+    pub(crate) fn heard_left(&self) -> &[f32] {
         &self.heard
     }
 
@@ -53,7 +74,7 @@ impl SteppedClock {
     pub(crate) fn step(&mut self) {
         self.output.step();
         self.heard
-            .extend(self.output.output().iter().step_by(CHANNELS));
+            .extend(self.output.block().iter().step_by(self.channels));
         capture::set_host_time(Some(self.output.host_time()));
     }
 

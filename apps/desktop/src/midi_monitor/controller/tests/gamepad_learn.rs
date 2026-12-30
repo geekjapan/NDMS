@@ -19,7 +19,7 @@ pub(super) fn pad(token: usize, pressed: &[usize], axes: [f32; AXES]) -> Sample<
 }
 
 pub(super) struct Input {
-    source: Gamepad,
+    pub(super) source: Gamepad,
     ticks_per_ms: u64,
     now: u64,
 }

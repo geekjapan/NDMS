@@ -137,7 +137,6 @@ fn quit_dialog_reports_first_edit_age_and_supports_safe_cancel_and_explicit_disc
     assert!(app.exit_approved);
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn quit_dialog_return_saves_the_working_copy_even_when_discard_is_focused() {
     let root = tempfile::tempdir().unwrap();
@@ -184,7 +183,6 @@ fn quit_dialog_return_saves_the_working_copy_even_when_discard_is_focused() {
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn quit_dialog_failed_write_keeps_the_edited_session_open() {
     let root = tempfile::tempdir().unwrap();

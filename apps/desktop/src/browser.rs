@@ -4064,19 +4064,6 @@ fn file_location_menu(
     false
 }
 
-/// Bytes in NotaNum.cs:84-90, with a plain space.
-pub(crate) fn format_size(bytes: u64) -> String {
-    const K: f64 = 1024.0;
-    let size = bytes as f64;
-    if size < K * K {
-        format!("{} KB", (size / K).round_ties_even().max(1.0))
-    } else if size < K * K * K {
-        format!("{:.1} MB", size / (K * K))
-    } else {
-        format!("{:.2} GB", size / (K * K * K))
-    }
-}
-
 /// FileSize in BrowserView.cs:981-989.
 fn file_size(tr: &Translation, bytes: u64) -> String {
     const K: f64 = 1024.0;
