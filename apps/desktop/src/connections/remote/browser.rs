@@ -49,14 +49,15 @@ fn remote_chromium_controls_the_desktop_and_follows_hardware() {
                     .handle(Intent::Access(phone.device.id, Access::Control))
                     .unwrap();
             }
-            "suspend" => {
+            "take" => {
                 pending = Some(app.recording.test_pending_slot(session.stamp(), a, 0));
                 app.tick_remote(&ctx, false);
             }
-            "resume" => {
+            // Nota lets a phone change tracks during a take (RemoteHub.Apply.cs 200).
+            "moved" => {
                 assert!(app.recording.capturing());
-                assert_eq!(workspace.selected_track(), Some(a));
-                assert_eq!(app.remote.hub.active_clients()[0].track, Some(a));
+                assert_eq!(workspace.selected_track(), Some(b));
+                assert_eq!(app.remote.hub.active_clients()[0].track, Some(b));
                 app.recording = Default::default();
                 drop(pending.take());
                 app.tick_remote(&ctx, false);
@@ -94,7 +95,7 @@ fn remote_chromium_controls_the_desktop_and_follows_hardware() {
     });
     assert_eq!(
         steps,
-        ["grant", "suspend", "resume", "edited", "redo", "hardware"]
+        ["grant", "take", "moved", "edited", "redo", "hardware"]
     );
     let workspace = app.workspace.as_ref().unwrap();
     assert_eq!(workspace.selected_track(), Some(a));

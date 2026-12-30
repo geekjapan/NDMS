@@ -41,8 +41,7 @@ impl AltTap {
                         | Event::MouseWheel { .. }
                         | Event::Touch { .. }
                         | Event::Text(_)
-                        | Event::Ime(_)
-                )
+                ) || crate::holds_ime_input(event)
             });
         match (self, input.modifiers, interrupted) {
             (Self::Chord, modifiers, _) if modifiers.alt => Self::Chord,
@@ -79,6 +78,14 @@ impl MenuKey {
 }
 
 impl Desktop {
+    /// Whether the system's own menu bar holds the menus.
+    pub(super) fn in_system_menu_bar(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.mac_menu.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     pub(super) fn collapsed_app_menu(&self, ctx: &Context) -> bool {
         enabled(ctx) && !self.settings.current.show_menu_bar
     }
@@ -101,6 +108,7 @@ impl Desktop {
         }
         let mut state = MenuKey::load(ctx);
         if !self.menu_key_available(ctx)
+            || self.ime_active
             || !input.focused
             || input.events.contains(&Event::WindowFocused(false))
         {
@@ -124,8 +132,7 @@ impl Desktop {
             return;
         }
         let mut state = MenuKey::load(ctx);
-        let shortcut =
-            ctx.input_mut(|input| self.settings.current.consume(input, Shortcut::OpenMenu));
+        let shortcut = self.settings.current.consume_menu_key(ctx);
         if (shortcut || matches!(state.alt, AltTap::Released)) && !Popup::is_any_open(ctx) {
             state.previous_focus = ctx.memory(|memory| memory.focused());
             state.keyboard = true;
@@ -573,32 +580,39 @@ impl Desktop {
                     Action::Redo,
                     actions,
                 );
-                self.command_menu(ui, EditDuplicate, None, actions);
-                self.command_menu(ui, InsertScene, None, actions);
-                self.command_menu(ui, EditCopyAcross, None, actions);
-                if self.view == View::Arrangement && !self.clip_maximized {
-                    ui.separator();
-                    for id in [EditSplit, Consolidate, EditDuplicateTime, EditInsertSilence] {
-                        self.command_menu(ui, id, None, actions);
-                    }
-                    self.command_menu(ui, PasteBounced, None, actions);
-                    self.command_menu(
-                        ui,
-                        Shortcut::LockEnvelopes,
-                        Some(workspace.session.automation_locked()),
-                        actions,
-                    );
-                    for id in [
-                        EditCut,
-                        EditCopy,
-                        EditPaste,
-                        EditPasteLinked,
-                        EditDelete,
-                        EditSelectAll,
-                        EditToggleActive,
-                    ] {
-                        self.command_menu(ui, id, None, actions);
-                    }
+                ui.separator();
+                // Every view shows the whole menu and greys what it cannot do
+                // (MainWindow.axaml:43 to 76).
+                for id in [
+                    EditDuplicate,
+                    InsertScene,
+                    EditSplit,
+                    Consolidate,
+                    EditDuplicateTime,
+                    EditInsertSilence,
+                ] {
+                    self.command_menu(ui, id, None, actions);
+                }
+                ui.separator();
+                self.command_menu(
+                    ui,
+                    LockEnvelopes,
+                    Some(workspace.session.automation_locked()),
+                    actions,
+                );
+                ui.separator();
+                for id in [
+                    EditCut,
+                    EditCopy,
+                    EditPaste,
+                    PasteBounced,
+                    EditPasteLinked,
+                    EditCopyAcross,
+                    EditDelete,
+                    EditSelectAll,
+                    EditToggleActive,
+                ] {
+                    self.command_menu(ui, id, None, actions);
                 }
                 ui.separator();
                 if let Some((target, grid)) = &mut grid {
@@ -671,6 +685,7 @@ impl Desktop {
             MidiLearn => {
                 crate::midi_monitor::card_learn::toggle(ctx);
                 self.browser.reveal_manual_tab("ui:browser.tab.midi-map");
+                self.browser.set_folded(false, true);
                 self.browser_visible = true;
                 self.clip_maximized = false;
             }

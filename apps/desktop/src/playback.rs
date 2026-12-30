@@ -513,11 +513,7 @@ impl DeviceMeters {
             return None;
         }
         let id = ndms_engine::EffectId {
-            node: if track == TrackId::MASTER {
-                ndms_engine::NodeId::Master
-            } else {
-                ndms_engine::NodeId::Track(session.track_index(track)?)
-            },
+            node: crate::devices_editor::node_id(session, track)?,
             slot: Some(slot),
         };
         Some((self.rate, self.effects.get(&id)?))
@@ -676,11 +672,7 @@ impl DeviceMeters {
         if self.graph != stamp(session) {
             return None;
         }
-        let node = if track == TrackId::MASTER {
-            ndms_engine::NodeId::Master
-        } else {
-            ndms_engine::NodeId::Track(session.track_index(track)?)
-        };
+        let node = crate::devices_editor::node_id(session, track)?;
         self.racks
             .iter()
             .find(|rack| rack.node == node && rack.address == address)
@@ -2375,6 +2367,26 @@ impl Playback {
             OutputRoute::default(),
             start_at,
         )
+    }
+
+    /// The renderer plays only while the returned workers live.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn prepare_test_renderer(
+        &self,
+        session: &ProjectSession,
+    ) -> (Renderer, impl Sized + use<>) {
+        let graph = self
+            .hosted_plan(session)
+            .unwrap()
+            .prepare_live(
+                session.document(),
+                48_000,
+                Some(64),
+                Vec::new(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        (graph.renderer, graph.workers)
     }
 
     #[cfg(all(

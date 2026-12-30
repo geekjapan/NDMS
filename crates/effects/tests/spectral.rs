@@ -127,6 +127,29 @@ fn lens_is_transparent_with_legacy_settings_and_key() {
 }
 
 #[test]
+fn strata_opens_a_loop_saved_at_a_higher_rate_by_keeping_its_first_sixteen_seconds() {
+    // At 2 Hz a layer holds 32 frames. Strata.cpp:391 clamps the saved length instead of failing.
+    let mut state = Vec::new();
+    for word in [1_i32, 3, 40, 2, 2, 0, 0, 1, 0, 0, 1] {
+        state.extend_from_slice(&word.to_le_bytes());
+    }
+    let layers = [0.25_f32, 0.5].map(|level| {
+        let frame = |i| [level + i as f32 / 1024.0, -level];
+        (0..40).map(frame).collect::<Vec<_>>()
+    });
+    for value in layers.iter().flatten().flatten() {
+        state.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut effect =
+        Effect::prepare_with_state(&json!({"builtinKind":15}), Some(&state), 2.0, 64).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    for (index, layer) in layers.iter().enumerate() {
+        let (rate, kept) = observer.read_strata_layer(index).unwrap();
+        assert_eq!((rate, kept.as_slice()), (2, &layer[..32]));
+    }
+}
+
+#[test]
 fn strata_plays_native_layers_and_records_overdub_without_heap_ops() {
     let mut state = Vec::new();
     for word in [1_i32, 48_000, 4, 1, 1, 0, 0, 0] {

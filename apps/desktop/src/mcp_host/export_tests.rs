@@ -205,6 +205,23 @@ fn f2259_picker_reuses_only_the_current_projects_last_successful_parent() {
 }
 
 #[test]
+fn f2259_a_song_of_returns_writes_no_stems_without_a_review() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = project(temp.path(), &ctx);
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{"type":2, "name":"Echo", "volume":1.0}]);
+    let song = ProjectDocument::new().with_manifest(manifest).unwrap();
+    app.workspace.as_mut().unwrap().session.replace(song);
+    app.mcp.host.allow_export = true;
+    let args = json!({"folder":"Stems", "totalBeats":1});
+    let reply = http_tests::call(&mut app, &ctx, "export_stems", args, |app| {
+        assert!(app.mcp.host.pending.is_none());
+    });
+    assert_eq!(http_tests::result(&reply), 0);
+}
+
+#[test]
 fn f2259_render_rate_follows_the_output_and_mp3_supported_rates() {
     let mut spec = ExportRequest {
         kind: ExportKind::Master,

@@ -217,3 +217,95 @@ fn f2195_stop_reports_a_strata_loop_that_could_not_be_stored() {
     assert_eq!(stamp(&app), before);
     assert!(!stored(&app) && !app.strata_busy());
 }
+
+/// Record in a Strata inside an Audio Rack, whose commands bypass the insert's queue.
+#[test]
+fn an_approved_stop_stores_a_loop_recorded_inside_a_rack() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains = vec![Chain {
+        effects: vec![Child {
+            kind: 15,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    }];
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let document = document
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":1,"instrument":{"kind":0},
+                "midiClips":[{"startBeat":0,"lengthBeats":64,"notes":[
+                    {"pitch":60,"start":0,"length":32,"velocity":0.8}
+                ]}],
+                "devices":[{"builtinKind":5,"state":state}]}]
+        }))
+        .unwrap();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    app.mcp.port = 0;
+    app.mcp.toolsets = "all".into();
+    app.mcp.allow_transport = true;
+    app.mcp.host.allow_recorder = true;
+    app.dispatch(Action::StartMcp, &ctx);
+    app.playback
+        .prepare_test_output(&ctx, &app.workspace.as_ref().unwrap().session, Some(0.0))
+        .unwrap();
+    until(&mut app, &ctx, |app| {
+        app.playback.playing && app.playback.beat > 0.0 && settled(app)
+    });
+    let session = &app.workspace.as_ref().unwrap().session;
+    let device = strata(&app);
+    let target = ndms_session::StrataTarget::Rack {
+        rack: device,
+        outer_chain: None,
+        chain: 0,
+        slot: 0,
+    };
+    let request = EffectTarget {
+        stamp: session.stamp(),
+        track: session.track_id(0).unwrap(),
+        device,
+        slot: 0,
+        request: EffectRequest::RackStrata {
+            target,
+            rack: ndms_engine::RackAddress::Audio(0),
+            bypassed: false,
+            action: ndms_effects::DeviceAction {
+                id: 0,
+                index: 0,
+                value: 0.0,
+            },
+        },
+    };
+    app.card_request(&ctx, request).unwrap();
+    let recording = |app: &Desktop| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        app.playback
+            .device_meters(session)
+            .and_then(|meters| {
+                let address = ndms_engine::RackAddress::Audio(0);
+                meters
+                    .rack_effect(session, track, address, 0, 0)?
+                    .observer
+                    .strata_status()
+            })
+            .is_some_and(|status| status.recording)
+    };
+    until(&mut app, &ctx, recording);
+    let refused = at_once(&mut app, &ctx, "undo", json!({}));
+    assert_eq!(text(&refused), BLOCKED);
+
+    let reply = stop(&mut app, &ctx, |app| choose(app, &ctx, "Approve stop"));
+    assert!(result(&reply).is_null());
+    assert!(!app.playback.playing && !app.strata_busy());
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(session.strata_state(target).unwrap().is_some());
+}

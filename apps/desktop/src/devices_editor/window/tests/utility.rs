@@ -4,7 +4,7 @@ use eframe::egui::{self, Event, Modifiers, RawInput, Rect};
 use ndms_engine::Renderer;
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_racks::{Chain, Child, RackKind, RackState};
-use ndms_session::{Command, DeviceKind, ProjectSession};
+use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde_json::json;
 
 use super::super::{self as window, ChildAddress, ChildOpen, PageMode};
@@ -44,10 +44,31 @@ fn press(
     outer_chain: Option<usize>,
     button: &str,
 ) -> Vec<Command> {
-    let track = session.track_id(0).unwrap();
+    press_on(
+        session,
+        session.track_id(0).unwrap(),
+        stage,
+        outer_chain,
+        button,
+    )
+}
+
+fn press_on(
+    session: &ProjectSession,
+    track: TrackId,
+    stage: DeviceKind,
+    outer_chain: Option<usize>,
+    button: &str,
+) -> Vec<Command> {
     let device = session.device_id(track, stage, 0).unwrap();
-    let tracks = window::array(&session.document().manifest()["tracks"]);
-    let parent = window::find_card(session, track, &tracks[0], device).unwrap();
+    let manifest = session.document().manifest();
+    let tracks = window::array(&manifest["tracks"]);
+    let node = if track == TrackId::MASTER {
+        &manifest["master"]
+    } else {
+        &tracks[0]
+    };
+    let parent = window::find_card(session, track, node, device).unwrap();
     let ctx = test_context();
     ctx.set_embed_viewports(true);
     let mut editor = DeviceEditor::default();
@@ -65,7 +86,7 @@ fn press(
             session,
             track,
             tracks,
-            node: &tracks[0],
+            node,
             len: 1,
             language: Language::English,
         },
@@ -189,6 +210,47 @@ fn rack_child_utility_matches_its_own_measurement_and_reopens_with_the_saved_gai
     );
     opened.undo(opened.stamp()).unwrap();
     assert_eq!(opened.rack_state(id).unwrap(), matched);
+}
+
+#[test]
+fn a_master_rack_utility_matches_and_resets_from_its_window() {
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(utility_chain());
+    let clip = PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 96_000],
+        }),
+        2,
+    )
+    .unwrap();
+    let (doc, state) = ProjectDocument::new()
+        .with_prepared_audio_asset(clip.clone())
+        .unwrap()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,
+        "audioClips":[{"sample":clip.path(),"startBeat":0,"lengthFrames":96_000}]}]);
+    manifest["master"] = json!({"devices":[{"builtinKind":5,"state":state}]});
+    let mut song = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let id = song.master_audio_device_id(0).unwrap();
+    let gain = |song: &ProjectSession| song.rack_state(id).unwrap().chains[0].effects[1].params[0];
+    let press = |song: &ProjectSession, button| {
+        press_on(song, TrackId::MASTER, DeviceKind::Audio, None, button)
+    };
+
+    // The centre pan takes 3.01 dB off the clip before it reaches the Master.
+    let commands = press(&song, "Gain match");
+    song.apply(song.stamp(), &commands).unwrap();
+    assert!((gain(&song) - 9.0309).abs() < 0.001, "{}", gain(&song));
+    let commands = press(&song, "Reset");
+    song.apply(song.stamp(), &commands).unwrap();
+    assert_eq!(gain(&song), 0.0);
+    song.undo(song.stamp()).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.rack_state(id).unwrap(), rack);
+    assert!(!song.can_undo());
 }
 
 #[test]

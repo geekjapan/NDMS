@@ -252,12 +252,12 @@ extern "C" fn dispatch(
         }
         Ok(OpCode::SetData)
             if index == 0
-                && (value == 11 || (32744..=32764).contains(&value))
+                && (value == 11 || (32744..=u16::MAX as isize).contains(&value))
                 && !data.is_null() =>
         {
             let header = unsafe { data.cast::<[u8; 11]>().read() };
             let length = u16::from_le_bytes([header[8], header[9]]) as usize;
-            if !(32744..=32764).contains(&length) {
+            if length < 32744 {
                 return -1;
             }
             gain.presets = unsafe { data.cast::<[[u8; 4]; 2]>().read() };

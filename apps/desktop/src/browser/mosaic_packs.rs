@@ -53,7 +53,6 @@ impl PackPreset {
     }
 }
 
-#[cfg(unix)]
 fn installed(samples: &Path, cancelled: &AtomicBool) -> Vec<PackPreset> {
     use crate::mcp_host::mosaic_packs::installed;
 
@@ -72,12 +71,6 @@ fn installed(samples: &Path, cancelled: &AtomicBool) -> Vec<PackPreset> {
         .collect()
 }
 
-/// Reading a pack without following links needs the Unix folder calls.
-#[cfg(not(unix))]
-fn installed(_: &Path, _: &AtomicBool) -> Vec<PackPreset> {
-    Vec::new()
-}
-
 fn saved(sources: &Arc<Sources>, cancelled: &AtomicBool) -> Vec<PackPreset> {
     let presets = saved::list(sources, &|| cancelled.load(Relaxed));
     let preset = |preset: Saved| PackPreset {
@@ -92,7 +85,6 @@ fn saved(sources: &Arc<Sources>, cancelled: &AtomicBool) -> Vec<PackPreset> {
     };
     presets.into_iter().map(preset).collect()
 }
-
 struct Scan {
     cancel: Arc<AtomicBool>,
     presets: mpsc::Receiver<Vec<PackPreset>>,

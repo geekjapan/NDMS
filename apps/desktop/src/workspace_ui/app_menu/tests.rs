@@ -324,7 +324,8 @@ fn f1946_keyboard_focus_alt_chords_and_ime_keep_text_editing() {
     assert!(labeled(&ui.idle(), "File").is_none());
     ui.frame(Modifiers::NONE, vec![Event::Ime(ImeEvent::Disabled)]);
 
-    let before = ui.frame(Modifiers::ALT, vec![]);
+    // X11 can report the end of text input together with the key.
+    let before = ui.frame(Modifiers::ALT, vec![Event::Ime(ImeEvent::Disabled)]);
     assert!(labeled(&before, "File").is_none());
     ui.idle();
     let opened = ui.idle();
@@ -570,4 +571,44 @@ fn f1941_full_screen_starts_with_the_transport_or_the_menu_bar_that_is_shown() {
     show(&mut ui, true);
     let welcome = show(&mut ui, true);
     assert!(labeled(&welcome, "Open…").is_some());
+}
+
+#[test]
+fn f1946_the_edit_menu_lists_every_command_in_every_view() {
+    for (view, maximized) in [
+        (View::Arrangement, false),
+        (View::Session, false),
+        (View::Modular, false),
+        (View::Arrangement, true),
+    ] {
+        let mut ui = Harness::new();
+        ui.app.settings.current.show_menu_bar = true;
+        ui.app.view = view;
+        ui.app.clip_maximized = maximized;
+        let tree = ui.idle();
+        ui.click(&tree, "Edit");
+        ui.idle();
+        let tree = ui.idle();
+        for label in [
+            "Duplicate",
+            "Insert scene",
+            "Split",
+            "Consolidate",
+            "Duplicate time",
+            "Insert silence",
+            "Lock envelopes",
+            "Cut",
+            "Copy",
+            "Paste",
+            "Paste bounced audio",
+            "Delete",
+        ] {
+            let found = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label())
+                .any(|name| name == label || name.starts_with(label));
+            assert!(found, "{label} is missing, maximized: {maximized}");
+        }
+    }
 }
