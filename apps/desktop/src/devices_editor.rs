@@ -218,8 +218,7 @@ pub(crate) struct DeviceEditor {
     last_header_click: Option<DeviceId>,
     /// A control in the body of a card that the keyboard has just reached.
     focused_control: Option<egui::Rect>,
-    location: window::EditorLocation,
-    child_window: Option<window::ChildWindow>,
+    windows: window::Windows,
     compare: Compare,
     instrument_menu: Option<(Stamp, TrackId, Option<InstrumentMenu>)>,
     instrument_transfer: Option<transfer::InstrumentTransfer>,
@@ -564,7 +563,7 @@ impl DeviceEditor {
         self.grain = grain::Editor::default();
         self.other_instrument = None;
         self.external = external_midi::Editor::default();
-        self.close_window();
+        self.close_windows();
     }
 
     pub(crate) fn reveal_manual_device(
@@ -613,7 +612,7 @@ impl DeviceEditor {
                 self.plugins.open_from_mixer(session, track, _card);
             }
         }
-        self.close_window();
+        self.cancel_dialogs();
         self.track_selection(Some((session.stamp().generation, track)));
         self.select_one(device);
         self.reveal = device;
@@ -690,6 +689,7 @@ impl DeviceEditor {
                 self.other_racks
                     .values_mut()
                     .chain(self.modular_racks.values_mut())
+                    .chain(self.windows.surfaces().map(|surface| &mut surface.racks))
                     .find_map(|rack| rack.pending_custom.take())
             })
             .or_else(|| self.custom.take_action())
@@ -1061,8 +1061,8 @@ impl DeviceEditor {
 
     /// Forgets the editors of devices that neither the row nor the separate window shows.
     fn retain_cards(&mut self, cards: &[Card<'_>]) {
-        let window = self.window_device();
-        let shown = |id: &DeviceId| window == Some(*id) || cards.iter().any(|card| card.id == *id);
+        let shown =
+            |id: &DeviceId| self.windows.has_device(*id) || cards.iter().any(|card| card.id == *id);
         self.other_racks.retain(|id, _| shown(id));
         self.other_instrument.take_if(|(id, _)| !shown(id));
         self.automation_support.retain(|id, _| shown(id));
@@ -1215,8 +1215,10 @@ impl DeviceEditor {
 
     pub(crate) fn has_docked_xl(&self, session: &ProjectSession, track: Option<TrackId>) -> bool {
         track.is_some_and(|track| {
-            device_owner(session, track)
-                .is_some_and(|(node, _)| xl::active(session, track, node).is_some())
+            device_owner(session, track).is_some_and(|(node, _)| {
+                xl::active(session, track, node)
+                    .is_some_and(|card| !self.windows.hold(track, card.id))
+            })
         })
     }
 
@@ -1281,7 +1283,7 @@ impl DeviceEditor {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let panel = xl::active(session, track, node)
-                    .filter(|card| !self.is_in_window(track, card.id))
+                    .filter(|card| !self.windows.hold(track, card.id))
                     .map(|card| {
                         let height = (available - row - row::GAP).max(xl::MIN_HEIGHT);
                         let margin = egui::Margin {
@@ -1335,7 +1337,10 @@ impl DeviceEditor {
         let instrument = session.device_id(track, DeviceKind::Instrument, 0);
         if let Some(device) = instrument {
             self.focus_instrument(device);
-        } else if self.window_device() == self.instrument_owner {
+        } else if self
+            .instrument_owner
+            .is_some_and(|id| self.windows.has_device(id))
+        {
             return;
         }
         self.aurora.retain(session.stamp(), Some(track), instrument);
@@ -1361,10 +1366,11 @@ impl DeviceEditor {
         dock: Option<window::DockControls>,
         placement: xl::Placement,
     ) -> egui::Rect {
-        let id = if matches!(placement, xl::Placement::Panel) {
-            "device-card-xl"
-        } else {
-            "device-card"
+        // A window has the ID of the card that it replaces, so that open chains stay open.
+        let id = match placement {
+            xl::Placement::Panel => "device-card-xl",
+            xl::Placement::Away => "device-card-elsewhere",
+            _ => "device-card",
         };
         let rect = ui
             .scope_builder(
@@ -1392,7 +1398,7 @@ impl DeviceEditor {
     ) {
         self.refresh_card(chain.session, card);
         let expanded = matches!(placement, xl::Placement::Panel);
-        let in_window = matches!(placement, xl::Placement::Window);
+        let in_window = self.windows.drawing || matches!(placement, xl::Placement::Window);
         let in_row = !expanded && !in_window;
         let stacked = in_row && row::is_stacked(ui);
         let dock = dock.map(|dock| dock.for_card(card, chain));
@@ -1464,6 +1470,7 @@ impl DeviceEditor {
                 }
                 if self.reveal == Some(card.id)
                     && (!in_row || stacked)
+                    && !in_window
                     && !matches!(placement, xl::Placement::Placeholder(_))
                 {
                     title.scroll_to_me(Some(egui::Align::Center));
@@ -1544,11 +1551,7 @@ impl DeviceEditor {
                         }
                         ui.ctx().request_repaint();
                     }
-                    if title.has_focus() {
-                        ui.data_mut(|data| {
-                            data.insert_temp(egui::Id::new("palette-chain-focus"), title.id);
-                        });
-                    }
+                    keep_palette_focus(ui, &title);
                     if in_row {
                         self.header_drag(ui, &title, card, chain);
                     }
@@ -1933,43 +1936,9 @@ impl DeviceEditor {
         if card.stage == DeviceKind::Audio
             && !compact_effect
             && !expanded_eq
-            && kind(card).is_some_and(|kind| {
-                !matches!(kind, 10 | 19 | 22 | 26 | 27 | 29) && DeviceKind::builtin_sidechain(kind)
-            })
+            && kind(card).is_some_and(sidechain::card_picks_source)
         {
-            let label = ui.label(theme::secondary(loc("Sidechain source")));
-            let change = sidechain::effect(
-                ui,
-                chain.session,
-                chain.track,
-                card.id,
-                card.slot,
-                card.value,
-                (label.id, "Internal"),
-            );
-            let enable_key = kind(card) == Some(1)
-                && card.value["params"][19].as_f64().is_some_and(|v| v < 0.5)
-                && matches!(
-                    &change,
-                    Some(
-                        Command::SetDeviceSidechain {
-                            source: Some(_),
-                            ..
-                        } | Command::SetTrackSidechain {
-                            source: Some(_),
-                            tap_pre: None,
-                            ..
-                        }
-                    )
-                );
-            commands.extend(change);
-            if enable_key {
-                commands.push(Command::SetDeviceParameter {
-                    device: card.id,
-                    index: 19,
-                    value: 1.,
-                });
-            }
+            sidechain::card(ui, chain.session, chain.track, card, commands);
         }
         if card.stage == DeviceKind::Instrument && kind(card) == Some(11) {
             let label = ui.label(theme::secondary("React source"));
@@ -2181,8 +2150,9 @@ impl DeviceEditor {
                                     meters.instrument_actions(chain.session, chain.track)
                                 }),
                             };
+                            let host = rhythm::Host::Track(dock);
                             if let Some(address) =
-                                rhythm::show(ui, card, chain, &params, commands, live, dock)
+                                rhythm::show(ui, card, chain, &params, commands, live, host)
                             {
                                 self.open_child(
                                     ui.ctx(),
@@ -2561,15 +2531,29 @@ fn array(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
+/// Tells the command palette that a chain card, not a view, has the keyboard.
+fn keep_palette_focus(ui: &Ui, title: &egui::Response) {
+    if title.has_focus() {
+        ui.data_mut(|data| data.insert_temp(egui::Id::new("palette-chain-focus"), title.id));
+    }
+}
+
 /// Master holds devices without a row in the track array.
-fn device_owner(session: &ProjectSession, track: TrackId) -> Option<(&Value, String)> {
+pub(crate) fn device_owner(session: &ProjectSession, track: TrackId) -> Option<(&Value, String)> {
     let manifest = session.document().manifest();
     if track == TrackId::MASTER {
-        return Some((&manifest["master"], "Master".into()));
+        let master = &manifest["master"];
+        return Some((master, master_name(master).unwrap_or("Master").into()));
     }
     let index = session.track_index(track)?;
     let node = manifest["tracks"].get(index)?;
     Some((node, track_name(node, index)))
+}
+
+/// The name the project gives its Master, when it has one of its own.
+pub(crate) fn master_name(master: &Value) -> Option<&str> {
+    let name = master["name"].as_str();
+    name.filter(|name| !name.trim().is_empty())
 }
 
 fn track_name(track: &Value, index: usize) -> String {

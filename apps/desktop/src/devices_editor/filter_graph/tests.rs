@@ -531,6 +531,8 @@ fn filter_menu_includes_numeric_entry_and_automation_for_the_same_pad() {
     editor::text_position(&menu, "Show automation");
     editor::text_position(&menu, "Reset to default");
     let entry = editor::text_position(&menu, "Type value…");
+    let header = editor::text_position(&menu, "Parameter");
+    assert!(header.y < entry.y);
     assert!(
         frame(click(entry, PointerButton::Primary, Modifiers::NONE))
             .1

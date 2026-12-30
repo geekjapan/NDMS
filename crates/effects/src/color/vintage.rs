@@ -3,7 +3,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::oversample::Oversampler;
-use super::{Biquad, Coeff, Ramp, SongClock, exp_map, parameter_index, random, tanh_fused};
+use super::{Biquad, Coeff, Ramp, exp_map, parameter_index, random, tanh_fused};
+use crate::song_clock::{SongClock, rolls};
 use crate::{DeviceState, EffectError, Frame, Fused, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
@@ -502,6 +503,7 @@ impl Processor for Vintage {
         ];
         let (spb, jump) = self.clock.update(context, rate, frames.len());
         let sync = spb > 0.0 && wow_sync >= 0.5;
+        let locked = sync && rolls(context);
         let beats = [16.0, 8.0, 4.0, 2.0, 1.0, 0.5][(wow_rate * 5.0).round() as usize];
         let wow_inc = if sync {
             1.0 / (spb * beats)
@@ -516,7 +518,7 @@ impl Processor for Vintage {
             self.wander_target = 0.0;
             self.click = [0.0; 2];
         } else if let Some(sample) = jump {
-            if !sync {
+            if !locked {
                 self.phase[0] = (sample * wow_inc).rem_euclid(1.0);
             }
             self.phase[1] = (sample * flutter_inc).rem_euclid(1.0);
@@ -543,7 +545,7 @@ impl Processor for Vintage {
         let silent = frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
         self.os.set((os * 3.0).round() as usize);
         if silent && idle_rng && self.is_idle() {
-            if !sync {
+            if !locked {
                 self.phase[0] = (self.phase[0] + wow_inc * frames.len() as f64).fract();
             }
             self.phase[1] = (self.phase[1] + flutter_inc * frames.len() as f64).fract();
@@ -579,7 +581,7 @@ impl Processor for Vintage {
             } else {
                 1.0
             };
-            if sync {
+            if locked {
                 self.phase[0] = ((context.beat + i as f64 / spb) / beats).rem_euclid(1.0);
             }
             if wander > 0.0 {

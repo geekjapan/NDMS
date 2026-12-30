@@ -95,77 +95,122 @@ impl Fft {
 type Spectrum = [Complex; PARTITION];
 type StereoSpectrum = [Spectrum; 2];
 
+/// The partitions of one filter.
+struct Kernel {
+    parts: Vec<[Spectrum; 4]>,
+    matrix: bool,
+}
+
+/// Buffers that turn a magnitude response into a kernel without using the heap.
+struct Design {
+    fft: Fft,
+    window: Vec<f32>,
+    cosines: Vec<f64>,
+    response: Vec<[f32; 4]>,
+    impulse: Vec<Complex>,
+}
+
 pub(super) struct Linear {
     fft: Fft,
-    kernel: Vec<[Spectrum; 4]>,
+    design: Design,
+    kernels: [Kernel; 2],
+    active: usize,
+    /// The next partition fades from the other kernel to the active one.
+    fade: bool,
     input: Vec<StereoSpectrum>,
-    scratch: StereoSpectrum,
     latest: [Frame; PARTITION],
     output: [Frame; HOP],
     part: usize,
     offset: usize,
     latency: usize,
-    matrix: bool,
 }
 
 impl Linear {
-    pub(super) fn prepare(
-        quality: usize,
-        matrix: bool,
-        mut response: impl FnMut(usize, usize) -> [f32; 4],
-    ) -> Self {
+    /// Allocate a filter that stays silent until the first [`Self::update`].
+    pub(super) fn prepare(quality: usize) -> Self {
         let latency: usize = 512 << quality;
         let size = latency * 4;
         let center = latency - HOP;
         let taps = 2 * center + 1;
         let parts = taps.div_ceil(HOP);
-        let mut kernel = vec![[[Complex::default(); PARTITION]; 4]; parts];
-        let fft = Fft::new(PARTITION);
-        let synthesis_fft = Fft::new(size);
-        let mut theoretical = vec![[0.0; 4]; size / 2 + 1];
-        for (bin, magnitude) in theoretical.iter_mut().enumerate() {
-            *magnitude = response(bin, size);
-        }
         let denominator = bessel_i0(7.5);
-        let window: Vec<_> = (0..taps)
-            .map(|tap| {
-                let offset = (tap as f64 - center as f64) / center as f64;
-                (bessel_i0(7.5 * (1.0 - offset * offset).sqrt()) / denominator) as f32
-            })
-            .collect();
-        let mut synthesized = vec![Complex::default(); size];
-        for channel in if matrix { &[0, 1, 2, 3][..] } else { &[0][..] } {
-            for (bin, spec) in synthesized.iter_mut().enumerate() {
-                *spec = Complex {
-                    real: theoretical[bin.min(size - bin)][*channel],
+        Self {
+            fft: Fft::new(PARTITION),
+            design: Design {
+                fft: Fft::new(size),
+                window: (0..taps)
+                    .map(|tap| {
+                        let offset = (tap as f64 - center as f64) / center as f64;
+                        (bessel_i0(7.5 * (1.0 - offset * offset).sqrt()) / denominator) as f32
+                    })
+                    .collect(),
+                cosines: (0..=size / 2)
+                    .map(|bin| (TAU * bin as f64 / size as f64).cos())
+                    .collect(),
+                response: vec![[0.0; 4]; size / 2 + 1],
+                impulse: vec![Complex::default(); size],
+            },
+            kernels: std::array::from_fn(|_| Kernel {
+                parts: vec![[[Complex::default(); PARTITION]; 4]; parts],
+                matrix: false,
+            }),
+            active: 0,
+            fade: false,
+            input: vec![[[Complex::default(); PARTITION]; 2]; parts],
+            latest: [[0.0; 2]; PARTITION],
+            output: [[0.0; 2]; HOP],
+            part: 0,
+            offset: 0,
+            latency,
+        }
+    }
+
+    /// Write the kernel that is not in use and change to it at the next partition, with a fade.
+    /// `response` gets the bin, the cosine of its angular frequency and the synthesis size.
+    /// Without `matrix`, both channels use the first of its four gains.
+    pub(super) fn update(
+        &mut self,
+        matrix: bool,
+        mut response: impl FnMut(usize, f64, usize) -> [f32; 4],
+    ) {
+        let size = self.design.impulse.len();
+        let taps = self.design.window.len();
+        let center = self.latency - HOP;
+        for (bin, (gains, cosine)) in self
+            .design
+            .response
+            .iter_mut()
+            .zip(&self.design.cosines)
+            .enumerate()
+        {
+            *gains = response(bin, *cosine, size);
+        }
+        self.active = 1 - self.active;
+        self.fade = true;
+        let kernel = &mut self.kernels[self.active];
+        kernel.matrix = matrix;
+        for channel in 0..if matrix { 4 } else { 1 } {
+            for (bin, value) in self.design.impulse.iter_mut().enumerate() {
+                *value = Complex {
+                    real: self.design.response[bin.min(size - bin)][channel],
                     imaginary: 0.0,
                 };
             }
-            synthesis_fft.transform(&mut synthesized, true);
-            for (part, kernels) in kernel.iter_mut().enumerate() {
-                let spectrum = &mut kernels[*channel];
+            self.design.fft.transform(&mut self.design.impulse, true);
+            for (part, kernels) in kernel.parts.iter_mut().enumerate() {
+                let spectrum = &mut kernels[channel];
+                spectrum.fill(Complex::default());
                 let base = part * HOP;
                 for (tap, coef) in spectrum[..HOP].iter_mut().enumerate() {
                     let index = base + tap;
                     if index >= taps {
                         break;
                     }
-                    coef.real = synthesized[(index + size - center) % size].real * window[index];
+                    coef.real = self.design.impulse[(index + size - center) % size].real
+                        * self.design.window[index];
                 }
-                fft.transform(spectrum, false);
+                self.fft.transform(spectrum, false);
             }
-        }
-        Self {
-            fft,
-            kernel,
-            input: vec![[[Complex::default(); PARTITION]; 2]; parts],
-            scratch: [[Complex::default(); PARTITION]; 2],
-            latest: [[0.0; 2]; PARTITION],
-            output: [[0.0; 2]; HOP],
-            part: 0,
-            offset: 0,
-            latency,
-            matrix,
         }
     }
 
@@ -177,12 +222,20 @@ impl Linear {
         (self.latency - HOP) as u64
     }
 
-    pub(super) fn reset(&mut self) {
+    /// Forget the audio and fade in from silence, as after preparation. Without `keep`, also
+    /// forget the kernel. The filter is then silent until the next [`Self::update`].
+    pub(super) fn reset(&mut self, keep: bool) {
         self.latest.fill([0.0; 2]);
         self.output.fill([0.0; 2]);
         self.input.fill([[Complex::default(); PARTITION]; 2]);
         self.part = 0;
         self.offset = 0;
+        for (index, kernel) in self.kernels.iter_mut().enumerate() {
+            if !keep || index != self.active {
+                kernel.parts.fill([[Complex::default(); PARTITION]; 4]);
+            }
+        }
+        self.fade = true;
     }
 
     pub(super) fn run(&mut self, input: Frame) -> Frame {
@@ -208,32 +261,46 @@ impl Linear {
             self.fft.transform(spectrum, false);
         }
         self.latest.copy_within(HOP.., 0);
-        for spectrum in &mut self.scratch {
-            spectrum.fill(Complex::default());
-        }
-        let parts = self.input.len();
-        for (delay, kernel) in self.kernel.iter().enumerate() {
-            let input = &self.input[(parts + self.part - delay) % parts];
-            for bin in 0..PARTITION {
-                let left = input[0][bin];
-                let right = input[1][bin];
-                self.scratch[0][bin].accumulate(kernel[0][bin].multiply(left));
-                if self.matrix {
-                    self.scratch[0][bin].accumulate(kernel[1][bin].multiply(right));
-                    self.scratch[1][bin].accumulate(kernel[2][bin].multiply(left));
-                    self.scratch[1][bin].accumulate(kernel[3][bin].multiply(right));
-                } else {
-                    self.scratch[1][bin].accumulate(kernel[0][bin].multiply(right));
+        self.output = self.convolve(self.active);
+        if std::mem::take(&mut self.fade) {
+            let previous = self.convolve(1 - self.active);
+            for (index, (frame, previous)) in self.output.iter_mut().zip(previous).enumerate() {
+                let t = (index + 1) as f32 / HOP as f32;
+                for (sample, previous) in frame.iter_mut().zip(previous) {
+                    *sample = previous * (1.0 - t) + *sample * t;
                 }
             }
         }
-        for (channel, spectrum) in self.scratch.iter_mut().enumerate() {
+        self.part = (self.part + 1) % self.input.len();
+    }
+
+    /// Filter the newest partition with one of the kernels.
+    fn convolve(&self, kernel: usize) -> [Frame; HOP] {
+        let Kernel { parts, matrix } = &self.kernels[kernel];
+        let mut sums: StereoSpectrum = [[Complex::default(); PARTITION]; 2];
+        for (delay, kernel) in parts.iter().enumerate() {
+            let input = &self.input[(parts.len() + self.part - delay) % parts.len()];
+            for bin in 0..PARTITION {
+                let left = input[0][bin];
+                let right = input[1][bin];
+                sums[0][bin].accumulate(kernel[0][bin].multiply(left));
+                if *matrix {
+                    sums[0][bin].accumulate(kernel[1][bin].multiply(right));
+                    sums[1][bin].accumulate(kernel[2][bin].multiply(left));
+                    sums[1][bin].accumulate(kernel[3][bin].multiply(right));
+                } else {
+                    sums[1][bin].accumulate(kernel[0][bin].multiply(right));
+                }
+            }
+        }
+        let mut output = [[0.0; 2]; HOP];
+        for (channel, spectrum) in sums.iter_mut().enumerate() {
             self.fft.transform(spectrum, true);
-            for (frame, value) in self.output.iter_mut().zip(&spectrum[HOP..]) {
+            for (frame, value) in output.iter_mut().zip(&spectrum[HOP..]) {
                 frame[channel] = value.real;
             }
         }
-        self.part = (self.part + 1) % parts;
+        output
     }
 }
 

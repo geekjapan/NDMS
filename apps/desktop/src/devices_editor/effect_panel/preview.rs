@@ -92,6 +92,8 @@ pub(in crate::devices_editor) struct Audition {
     stamp: Stamp,
     /// The device whose automation lanes a held control may record.
     lanes: Option<Lanes>,
+    /// The track or the Master around a rack child, whose other tracks can key it.
+    rack_track: Option<TrackId>,
     pub(in crate::devices_editor) target: Option<EffectTarget>,
 }
 
@@ -106,6 +108,7 @@ impl Audition {
         Self {
             stamp: session.stamp(),
             lanes: Some(Lanes::Parameters(device)),
+            rack_track: None,
             target: insert_id(session, device).map(EffectTarget::Insert),
         }
     }
@@ -126,6 +129,7 @@ impl Audition {
                 })
         });
         Self {
+            rack_track: Some(track),
             target: host.map(|host| EffectTarget::Rack { host, child }),
             ..Self::silent(session)
         }
@@ -135,6 +139,7 @@ impl Audition {
         &self,
         session: &ProjectSession,
         kind: i32,
+        parts: bool,
     ) -> Option<(TrackId, crate::devices_editor::sidechain::Nested)> {
         let EffectTarget::Rack { host, child } = self.target? else {
             return None;
@@ -155,6 +160,7 @@ impl Audition {
                 chain: child.chain,
                 slot: child.slot,
                 kind,
+                parts,
             },
         ))
     }
@@ -202,11 +208,16 @@ impl Audition {
         }
     }
 
+    pub(super) fn rack_track(&self) -> Option<TrackId> {
+        self.rack_track
+    }
+
     /// Cancel and stale-release rules still apply where the playing graph has no address.
     pub(in crate::devices_editor) fn silent(session: &ProjectSession) -> Self {
         Self {
             stamp: session.stamp(),
             lanes: None,
+            rack_track: None,
             target: None,
         }
     }

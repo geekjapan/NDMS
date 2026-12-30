@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::settings::Language;
 use crate::song::array;
+use crate::theme::menu::{self, Glyph};
 
 pub(crate) const VOLT: u32 = 6;
 const RECENT_LIMIT: usize = 5;
@@ -166,46 +167,25 @@ impl TrackMenu<'_> {
             .filter(|menu| egui::Popup::is_id_open(ctx, menu.popup))
     }
 
-    pub(crate) fn caption(ui: &mut Ui, caption: String, color: Option<egui::Color32>) {
-        ui.horizontal(|ui| {
-            if let Some(color) = color {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.0, color);
-            }
-            ui.add(egui::Label::new(crate::theme::strong(&caption, 13.0)).truncate())
-                .on_hover_text(caption);
-        });
-        ui.separator();
-    }
-
     pub(crate) fn command(
         ui: &mut Ui,
-        label: impl Into<egui::WidgetText>,
+        (icon, ink): (Glyph, Option<egui::Color32>),
+        label: &str,
         shortcut: &str,
         enabled: bool,
     ) -> egui::Response {
-        let label = label.into();
-        let response = ui.add_enabled(
-            enabled,
-            egui::Button::new(label.clone()).shortcut_text(shortcut),
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label.text())
-        });
-        if !shortcut.is_empty() {
-            ui.ctx().accesskit_node_builder(response.id, |node| {
-                node.set_keyboard_shortcut(shortcut);
-            });
-        }
+        let response = menu::command(ui, icon, label, ink, enabled, shortcut);
         crate::workspace_ui::project_focus(ui, response)
     }
 
     pub(crate) fn navigation(self, ui: &mut Ui, rename: &str) -> Option<TrackNavigation> {
-        for (label, shortcut, action) in [
-            ("Rename track…", rename, TrackNavigation::Rename),
-            ("Show in Modular", "", TrackNavigation::ShowInModular),
+        use TrackNavigation::{Rename, ShowInModular};
+        for (icon, label, shortcut, action) in [
+            (Glyph::Edit, "Rename track…", rename, Rename),
+            (Glyph::Patch, "Show in Modular", "", ShowInModular),
         ] {
-            if Self::command(ui, self.language.text(label), shortcut, true).clicked() {
+            let label = self.language.text(label);
+            if Self::command(ui, (icon, None), label, shortcut, true).clicked() {
                 ui.close();
                 return Some(action);
             }
@@ -215,7 +195,8 @@ impl TrackMenu<'_> {
 
     pub(crate) fn items(self, ui: &mut Ui, after: Option<TrackId>, output: &mut Option<AddTrack>) {
         for (kind, label, _) in KINDS {
-            if Self::command(ui, self.language.text(label), "", true).clicked() {
+            let label = self.language.text(label);
+            if Self::command(ui, (Glyph::Plus, None), label, "", true).clicked() {
                 *output = Some(AddTrack { kind, after });
                 ui.close();
             }
@@ -223,7 +204,7 @@ impl TrackMenu<'_> {
         if !self.recent.is_empty() {
             let recent = ui.menu_button(self.language.text("Recent"), |ui| {
                 for (instrument, label) in self.recent {
-                    if Self::command(ui, label, "", true).clicked() {
+                    if Self::command(ui, (Glyph::Plus, None), label, "", true).clicked() {
                         *output = Some(AddTrack {
                             kind: NewTrack::Instrument(*instrument),
                             after,
@@ -237,10 +218,9 @@ impl TrackMenu<'_> {
     }
 
     pub(crate) fn button(self, ui: &mut Ui, after: Option<TrackId>, output: &mut Option<AddTrack>) {
-        let button = ui.menu_button(self.language.text("Add track"), |ui| {
-            self.items(ui, after, output)
-        });
-        crate::workspace_ui::project_focus(ui, button.response);
+        let label = self.language.text("Add track");
+        let button = menu::submenu(ui, Glyph::Plus, label, |ui| self.items(ui, after, output));
+        crate::workspace_ui::project_focus(ui, button);
     }
 }
 

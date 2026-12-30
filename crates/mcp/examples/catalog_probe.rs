@@ -175,6 +175,7 @@ fn publish(
             stamp,
             saved: true,
             history_enabled: true,
+            saves_in_place: true,
             allow_requests: true,
             allow_annotation: true,
             versions: vec![version].into(),

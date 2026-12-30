@@ -958,6 +958,131 @@ fn drum_banks_mixer_chain_and_macro_preserve_pad_samples_and_undo() {
 }
 
 #[test]
+fn f1933_a_pads_menu_opens_with_its_name_and_ends_with_the_red_remove() {
+    let (session, track, rack) = drum_project();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    let ctx = test_context();
+    load(&mut editor, &session, track);
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let pad = text_position(&shapes, "Low pad");
+    let mut events = vec![egui::Event::PointerMoved(pad)];
+    events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+        pos: pad,
+        pressed,
+        button: egui::PointerButton::Secondary,
+        modifiers: egui::Modifiers::NONE,
+    }));
+    crate::devices_editor::tests::frame_with_events(&ctx, &mut editor, &session, track, events);
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let rows = [
+        "Pad",
+        "Rename pad",
+        "Choke group",
+        "Open chain",
+        "Remove pad",
+    ];
+    for pair in rows.windows(2) {
+        let [above, below] = [pair[0], pair[1]].map(|row| text_position(&shapes, row).y);
+        assert!(above < below, "{pair:?}");
+    }
+    let ink = shapes.iter().rev().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "Remove pad" => {
+            Some(text.galley.job.sections[0].format.color)
+        }
+        _ => None,
+    });
+    assert_eq!(ink, Some(crate::theme::color(crate::theme::DANGER)));
+}
+
+#[test]
+fn f1933_a_chains_menu_renames_duplicates_and_deletes_it() {
+    use crate::devices_editor::tests::frame_with_events;
+
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let edit = |edit| Command::EditRack { rack, edit };
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    let ctx = test_context();
+    let open = |editor: &mut DeviceEditor, session: &ProjectSession, chain: &str| {
+        load(editor, session, track);
+        let (shapes, _) = frame(&ctx, editor, session, track, None);
+        let pos = text_position(&shapes, chain);
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Secondary,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        frame_with_events(&ctx, editor, session, track, events);
+        frame(&ctx, editor, session, track, None).0
+    };
+    let shapes = open(&mut editor, &session, "Chain 1");
+    assert!(find_text_position(&shapes, "Rename").is_some());
+    assert!(find_text_position(&shapes, "Delete chain").is_none());
+    let edits = click(&ctx, &mut editor, &session, track, "Duplicate");
+    assert!(
+        matches!(
+            edits[..],
+            [Command::DuplicateRackChain {
+                chain: 0,
+                index: 1,
+                ..
+            }]
+        ),
+        "{edits:?}"
+    );
+    apply(&mut session, &edits);
+    let names = [(0, "Lead"), (1, "Pad")];
+    let names = names.map(|(chain, name)| {
+        edit(RackEdit::SetChainName {
+            chain,
+            name: name.into(),
+        })
+    });
+    apply(&mut session, &names);
+
+    let shapes = open(&mut editor, &session, "Pad");
+    let rows = ["Chain 2", "Rename", "Duplicate", "Paste", "Delete chain"];
+    for pair in rows.windows(2) {
+        let [above, below] = [pair[0], pair[1]].map(|row| text_position(&shapes, row).y);
+        assert!(above < below, "{pair:?}");
+    }
+    assert!(click(&ctx, &mut editor, &session, track, "Rename").is_empty());
+    let (mut shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    // The field is painted over the chain's own row.
+    shapes.reverse();
+    let field = text_position(&shapes, "Pad");
+    frame(&ctx, &mut editor, &session, track, Some(field));
+    let enter = [true, false].map(|pressed| egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let typed = vec![egui::Event::Text("Low ".into())];
+    frame_with_events(&ctx, &mut editor, &session, track, typed);
+    let (_, edits) = frame_with_events(&ctx, &mut editor, &session, track, enter.into());
+    apply(&mut session, &edits);
+    let name = |session: &ProjectSession| session.rack_state(rack).unwrap().chains[1].name.clone();
+    assert!(name(&session).contains("Low "), "{}", name(&session));
+
+    open(&mut editor, &session, "Lead");
+    assert!(click(&ctx, &mut editor, &session, track, "Delete chain").is_empty());
+    let edits = click(&ctx, &mut editor, &session, track, "Confirm remove");
+    apply(&mut session, &edits);
+    let chains = session.rack_state(rack).unwrap().chains;
+    assert_eq!(chains.len(), 1);
+    assert!(chains[0].name.contains("Low "));
+}
+
+#[test]
 fn drum_pointer_audition_releases_when_hidden_or_focus_is_lost() {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
 

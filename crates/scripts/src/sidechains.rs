@@ -526,13 +526,9 @@ impl Sidechains {
         Ok(cleared)
     }
 
-    pub(crate) fn device_parameters(
-        &mut self,
-        address: crate::wire::DeviceAddress,
-        raw: &Value,
-    ) -> Result<(), &'static str> {
+    pub(crate) fn device_parameters(&mut self, address: crate::wire::DeviceAddress, raw: &Value) {
         if self.displaced.contains(&address.track) || address.chain != DeviceKind::Audio {
-            return Ok(());
+            return;
         }
         let Some(effect) = self
             .tracks
@@ -540,17 +536,13 @@ impl Sidechains {
             .and_then(|input| input.effects.get_mut(address.index))
             .filter(|effect| effect.kind == 19)
         else {
-            return Ok(());
+            return;
         };
         for change in items(raw) {
             if let Some(index) = [16, 24].iter().position(|&index| change[0] == index) {
                 effect.shutter[index] = change[1].as_f64().map(|value| value as f32);
             }
         }
-        if effect.key.part >= 0 && !effect.accepts_part() {
-            return Err("MIDI sidechain keys require a whole track");
-        }
-        Ok(())
     }
 
     pub(crate) fn observe_edit(&mut self, edit: &Edit) {

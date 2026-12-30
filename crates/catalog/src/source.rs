@@ -11,7 +11,7 @@ use ndms_network::Network;
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
-use crate::{Cancellation, Error, Kind};
+use crate::{Cancellation, Error, Kind, catalog::MAX_CATALOG_BYTES, payload::plugin::Format};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source(Location);
@@ -115,6 +115,19 @@ impl Source {
         }
     }
 
+    pub(crate) fn index(&self, cancel: &Cancellation) -> Result<Vec<u8>, Error> {
+        cancel.check()?;
+        let mut bytes = Vec::new();
+        copy(
+            &mut *self.reader(cancel)?,
+            &mut bytes,
+            MAX_CATALOG_BYTES,
+            cancel,
+            |_| {},
+        )?;
+        Ok(bytes)
+    }
+
     pub(crate) fn reader(&self, cancel: &Cancellation) -> Result<Box<dyn Read>, Error> {
         match &self.0 {
             Location::File { path, .. } => Ok(Box::new(regular_file(path)?)),
@@ -162,12 +175,12 @@ fn archive_url(kind: Kind, location: &str) -> Result<Url, Error> {
     const BAD: Error = Error::Invalid("Expected a GitHub archive for this Nota registry");
     let url = Url::parse(location).map_err(|_| BAD)?;
     let path = location.strip_prefix("https://github.com/").ok_or(BAD)?;
-    if location != url.as_str()
-        || !(path.ends_with(".zip")
-            || kind == Kind::Plugin && crate::payload::plugin::Format::of(path).is_some())
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    let known = match (kind, Format::of(path)) {
+        (Kind::Plugin, format) => format.is_some(),
+        (Kind::SamplePack, Some(Format::Tar)) => true,
+        _ => path.ends_with(".zip"),
+    };
+    if location != url.as_str() || !known || url.query().is_some() || url.fragment().is_some() {
         return Err(BAD);
     }
     let parts: Vec<_> = path.split('/').collect();
@@ -208,9 +221,16 @@ fn archive_redirect(initial: &str, location: &str) -> Result<Url, Error> {
         .strip_prefix("https://github.com/")
         .ok_or(Error::Unavailable)?;
     let trusted = match path.split('/').collect::<Vec<_>>().as_slice() {
-        [owner, repo, "archive", _] => {
+        [owner, repo, "archive", file] => {
+            let folder = if file.ends_with(".zip") {
+                "zip"
+            } else {
+                "tar.gz"
+            };
             url.host_str() == Some("codeload.github.com")
-                && url.path().starts_with(&format!("/{owner}/{repo}/zip/"))
+                && url
+                    .path()
+                    .starts_with(&format!("/{owner}/{repo}/{folder}/"))
         }
         [_, _, "releases", "download", _, _] => {
             url.host_str() == Some("release-assets.githubusercontent.com")
@@ -359,7 +379,7 @@ pub fn sha256(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod plugin_tests;
+pub(crate) mod plugin_tests;
 
 #[cfg(test)]
 mod public_tests {
@@ -379,6 +399,13 @@ mod public_tests {
             pack.asset("https://github.com/example/audio/archive/1.2.3.zip")
                 .is_ok()
         );
+        for tar in [
+            "https://github.com/example/audio/archive/1.2.3.tar.gz",
+            "https://github.com/example/audio/releases/download/v1/demo.tar.xz",
+        ] {
+            assert_eq!(pack.asset(tar).unwrap().description(), tar);
+            assert!(skill.asset(tar).is_err());
+        }
         assert!(Source::nota(Kind::Theme).asset(file).is_err());
         assert!(Source::nota(Kind::Plugin).asset(foreign).is_ok());
         assert!(
@@ -522,6 +549,11 @@ mod public_tests {
         let asset = "https://release-assets.githubusercontent.com/example/demo.zip?part=1";
         let snapshot = "https://codeload.github.com/example/repo/zip/v1";
         assert!(archive_redirect(release, asset).is_ok());
+        let tar = "https://github.com/example/repo/archive/v1.tar.gz";
+        let tar_snapshot = "https://codeload.github.com/example/repo/tar.gz/v1";
+        assert!(archive_redirect(tar, tar_snapshot).is_ok());
+        assert!(archive_redirect(tar, snapshot).is_err());
+        assert!(archive_redirect(archive, tar_snapshot).is_err());
         assert!(
             archive_redirect(
                 "https://github.com/example/archive/releases/download/archive/demo.zip",

@@ -355,7 +355,7 @@ fn a_master_card_opens_in_its_own_window_and_returns() {
     pair.click("Delay");
     let docked = pair.click("Delay: Open this device in a separate window");
     assert!(docked.iter().any(|name| name == "Dock device editor"));
-    // In the row, a popped-out card leaves a 260 px placeholder (DeviceChainView.Window.cs:164-187).
+    // DeviceChainView.Window.cs / RackCardView.cs:263: the chain stays usable and the card links to its window.
     assert!(docked.iter().any(|name| name == "Open in its own window"));
     // Both the row placeholder and the separate window have Bypass; click the window's control.
     pair.click_lower("Bypass Delay");

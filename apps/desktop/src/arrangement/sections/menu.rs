@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::theme::menu::{self, Glyph};
 
 #[derive(Clone, Copy)]
 pub(super) enum Target {
@@ -39,7 +40,8 @@ impl Arrangement {
             };
             let index = match target {
                 Target::Empty(start) => {
-                    if ui.button("Add section here").clicked() {
+                    menu::dense(ui);
+                    if menu::item(ui, Glyph::Plus, "Add section here", true, "") {
                         let mut sections = sections.to_vec();
                         sections.push(Section {
                             start_beat: start,
@@ -51,7 +53,7 @@ impl Arrangement {
                     }
                     if !sections.is_empty() {
                         ui.separator();
-                        if ui.button("Delete all sections").clicked() {
+                        if menu::danger(ui, "Delete all sections", true) {
                             result.commands.push(Command::SetSections {
                                 sections: Vec::new(),
                             });
@@ -65,26 +67,20 @@ impl Arrangement {
             let free = !overlaps(sections, index);
             let bar = song.bars.at_beat(section.start_beat).marker.beats_per_bar();
             let bars = (section.length_beats / bar).round() as usize;
-            ui.strong(format!(
-                "{} · {} {}",
-                display_name(section, index),
-                bars,
-                if bars == 1 { "bar" } else { "bars" }
-            ));
-            ui.separator();
-            if ui.button("Rename").clicked() {
+            let unit = if bars == 1 { "bar" } else { "bars" };
+            let name = display_name(section, index);
+            menu::header(ui, &name, None, &format!("{bars} {unit}"));
+            if menu::item(ui, Glyph::Edit, "Rename", true, "") {
                 self.sections.rename(stamp, index, section);
             }
-            if ui
-                .add_enabled(!section.automatic, Button::new("Reset to default name"))
-                .clicked()
-            {
+            let named = !section.automatic;
+            if menu::item(ui, Glyph::Cycle, "Reset to default name", named, "") {
                 result
                     .commands
                     .extend(rename::rename_command(section, index, ""));
             }
             ui.separator();
-            if ui.button("Loop section").clicked() {
+            if menu::item(ui, Glyph::Cycle, "Loop section", true, "") {
                 result.commands.push(
                     loop_brace::LoopRegion::from_span(
                         self.edit_grid(song),
@@ -94,10 +90,8 @@ impl Arrangement {
                     .command(),
                 );
             }
-            if ui
-                .add_enabled(!song.tracks.is_empty(), Button::new("Select section"))
-                .clicked()
-            {
+            let tracks = !song.tracks.is_empty();
+            if menu::item(ui, Glyph::Grid, "Select section", tracks, "") {
                 self.select(song.tracks[0].id);
                 self.time_range = Some(TimeRange {
                     rows: (0..song.tracks.len()).collect(),
@@ -113,29 +107,21 @@ impl Arrangement {
                 self.sections.pending = Some(stamp);
                 result.commands.push(command);
             };
-            if ui
-                .add_enabled(free && index > 0, Button::new("Move earlier"))
-                .clicked()
-            {
+            if menu::item(ui, Glyph::Back, "Move earlier", free && index > 0, "") {
                 content(Command::MoveSectionWithContent {
                     index,
                     to_boundary: index - 1,
                 });
             }
-            if ui
-                .add_enabled(
-                    free && index + 1 < sections.len(),
-                    Button::new("Move later"),
-                )
-                .clicked()
-            {
+            let later = free && index + 1 < sections.len();
+            if menu::item(ui, Glyph::Arrow, "Move later", later, "") {
                 content(Command::MoveSectionWithContent {
                     index,
                     to_boundary: index + 2,
                 });
             }
             ui.separator();
-            if ui.button("Duplicate").clicked() {
+            if menu::item(ui, Glyph::Duplicate, "Duplicate", true, "") {
                 if free {
                     content(Command::DuplicateEmptySection { index });
                 } else {
@@ -149,19 +135,13 @@ impl Arrangement {
                     return;
                 }
             }
-            if ui
-                .add_enabled(free, Button::new("Duplicate with content"))
-                .clicked()
-            {
+            if menu::item(ui, Glyph::Duplicate, "Duplicate with content", free, "") {
                 content(Command::DuplicateSectionWithContent { index });
             }
             ui.separator();
-            if ui.button("Delete").clicked() {
+            if menu::danger(ui, "Delete", true) {
                 result.commands.push(Command::DeleteSectionMarker { index });
-            } else if ui
-                .add_enabled(free, Button::new("Delete with content"))
-                .clicked()
-            {
+            } else if menu::danger(ui, "Delete with content", free) {
                 content(Command::DeleteSectionWithContent { index });
             }
         });

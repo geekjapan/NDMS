@@ -10,6 +10,11 @@ use serde_json::{Value, json};
 use super::appearance::http_tests::{call, result, start};
 use crate::Desktop;
 
+/// AutoShift.cpp:285-305 without a voice: DeviceInterfaceTools.cs:98-107 reads the text of the
+/// insert whether the song plays or not.
+const REST: &str =
+    "unvoiced - ratio 1.000 - in -120.0 dB - 0 % in scale over 0.0 s - latency 768 smp";
+
 fn read(app: &mut Desktop, ctx: &Context, track: TrackId, index: usize) -> Value {
     let args = json!({
         "device":{"track":track,"chain":"audio","index":index},
@@ -94,7 +99,7 @@ fn auto_shift_mcp_reads_the_current_insert_through_replacement_undo_and_stop() {
     let original = session.device_id(a, DeviceKind::Audio, 0).unwrap();
     let before = read(&mut app, &ctx, a, 0);
     assert_eq!(before["live"], false);
-    assert_eq!(before["reading"], "");
+    assert_eq!(before["reading"], REST);
     assert!(before["summary"].as_str().unwrap().starts_with("F Minor"));
     assert_eq!(before["parameters"][0]["value"], 0.);
     let session = &app.workspace.as_ref().unwrap().session;
@@ -127,7 +132,7 @@ fn auto_shift_mcp_reads_the_current_insert_through_replacement_undo_and_stop() {
             .unwrap()
             .starts_with("voiced - E4")
     );
-    assert_eq!(read(&mut app, &ctx, a, 4)["reading"], "");
+    assert_eq!(read(&mut app, &ctx, a, 4)["reading"], REST);
     let utility = read(&mut app, &ctx, a, 2);
     assert!(
         utility["reading"]
@@ -149,7 +154,10 @@ fn auto_shift_mcp_reads_the_current_insert_through_replacement_undo_and_stop() {
         )
         .unwrap();
     let pending = read(&mut app, &ctx, a, 0);
-    assert_eq!(pending["reading"], "");
+    assert_eq!(
+        pending["reading"],
+        REST.replace("0 % in", "MIDI none held - 0 % in")
+    );
     assert!(
         pending["summary"]
             .as_str()
@@ -169,7 +177,7 @@ fn auto_shift_mcp_reads_the_current_insert_through_replacement_undo_and_stop() {
     );
     let session = &mut app.workspace.as_mut().unwrap().session;
     session.undo(session.stamp()).unwrap();
-    assert_eq!(read(&mut app, &ctx, a, 0)["reading"], "");
+    assert_eq!(read(&mut app, &ctx, a, 0)["reading"], REST);
     app.revision_changed(&ctx);
     wait_for_pitch(&mut app, &ctx, a, 0, 440.);
     let restored = read(&mut app, &ctx, a, 0);
@@ -181,7 +189,13 @@ fn auto_shift_mcp_reads_the_current_insert_through_replacement_undo_and_stop() {
     );
     assert!(!restored["reading"].as_str().unwrap().contains("MIDI"));
     app.playback.stop();
-    assert_eq!(read(&mut app, &ctx, a, 0), before);
+    // The meters keep the last block, and only `live` tells that the song stopped.
+    let stopped = read(&mut app, &ctx, a, 0);
+    assert_eq!(stopped["live"], false);
+    assert!(!stopped["reading"].as_str().unwrap().contains("MIDI"));
+    for field in ["summary", "parameters", "name"] {
+        assert_eq!(stopped[field], before[field], "{field}");
+    }
     let doc = app.workspace.as_ref().unwrap().session.document();
     let path = dir.path().join("saved.nota");
     ndms_storage::save_as(doc, &path).unwrap();

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::settings::loc;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{self, RichText, Ui};
 use ndms_custom::{Kind, ProgramDigest};
 use ndms_engine::custom::CustomTelemetry;
-use ndms_session::{Command, DeviceId, ProjectSession, Stamp};
+use ndms_session::{Command, ProjectSession, Stamp};
 
 use crate::custom_devices::{
     Action, Device, Notice, ReplacementReview, Review, SampleSlots, Target,
@@ -76,43 +76,21 @@ fn parameter_control(
         .then(|| command(normalized))
 }
 
-/// The card outside racks that a notice answers.
-fn notice_device(notice: &Notice) -> Option<Device> {
-    let target = match notice {
-        Notice::Inspected { review, .. } | Notice::ReplacementApplied { review, .. } => {
-            &review.target
-        }
-        Notice::ReplacementReviewed(review) => &review.successor.target,
-        Notice::ReplacementQueued(target)
-        | Notice::Approved { device: target, .. }
-        | Notice::Revoked(target) => target,
-        Notice::LibrarySaved(device, _)
-        | Notice::LibraryUsed(device)
-        | Notice::Exported(device) => return Some(*device),
-        _ => return None,
-    };
-    match target {
-        Target::Track(device) => Some(*device),
-        _ => None,
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Inspector {
     pub(super) edit_script: Option<(Stamp, Device)>,
     request: Option<Action>,
+    /// What the cards of one frame asked for. One action runs in each frame.
+    requests: VecDeque<Action>,
+    /// The device whose action runs. Its card shows an error.
+    acting: Option<Device>,
     file_request: Option<(Stamp, Device, Asset)>,
-    /// The card that is being drawn, or that the last answer was for.
+    /// The device that a card showed last.
     current: Option<Selection>,
-    /// The other cards of the row, each with its draft and its faceplate.
-    others: BTreeMap<DeviceId, (Selection, faceplate::Editor)>,
-    /// The card that made the last request.
-    asked: Option<Device>,
-    /// Cards whose saved source is to be read again after an edit.
-    inspect: Vec<(Stamp, Device)>,
+    /// The other devices, which the dock or another window may show in the same frame.
+    others: Vec<Selection>,
     proposal: Option<Proposal>,
     pending_replacement: Option<Device>,
-    faceplate: faceplate::Editor,
 }
 
 struct Proposal {
@@ -132,6 +110,7 @@ enum Asset {
 struct Selection {
     stamp: Stamp,
     device: Device,
+    faceplate: faceplate::Editor,
     review: Option<Arc<Review>>,
     inspected: bool,
     telemetry: Option<Arc<CustomTelemetry>>,
@@ -143,6 +122,7 @@ struct Selection {
     export: Option<Confirmation<Option<Arc<Review>>>>,
     feedback: Option<Result<&'static str, String>>,
     draft: Option<Draft>,
+    recheck: bool,
     replacement: Option<Box<ReplacementReview>>,
     knobs: BTreeMap<u32, f64>,
 }
@@ -156,45 +136,68 @@ struct Draft {
     submitted: bool,
 }
 
+fn on_track(target: Target) -> Option<Device> {
+    match target {
+        Target::Track(device) => Some(device),
+        _ => None,
+    }
+}
+
+fn acting_on(action: &Action) -> Option<Device> {
+    match action {
+        Action::Inspect { device, .. }
+        | Action::Revoke { device, .. }
+        | Action::ClearFault { device, .. } => on_track(*device),
+        Action::Approve { review, .. } | Action::Remember { review, .. } => on_track(review.target),
+        Action::ApplyReviewed(review) => on_track(review.successor.target),
+        Action::LoadSample { device, .. }
+        | Action::ClearSample { device, .. }
+        | Action::Export { device, .. }
+        | Action::Library { device, .. }
+        | Action::ReviewReplacement { device, .. } => Some(*device),
+    }
+}
+
+fn told_about(notice: &Notice) -> Option<Device> {
+    match notice {
+        Notice::Inspected { review, .. } | Notice::ReplacementApplied { review, .. } => {
+            on_track(review.target)
+        }
+        Notice::ReplacementReviewed(review) => on_track(review.successor.target),
+        Notice::Approved { device, .. }
+        | Notice::ReplacementQueued(device)
+        | Notice::Revoked(device) => on_track(*device),
+        Notice::LibrarySaved(device, _)
+        | Notice::LibraryUsed(device)
+        | Notice::Exported(device) => Some(*device),
+        Notice::Forgotten | Notice::Inactive | Notice::FaultCleared => None,
+    }
+}
+
 impl Inspector {
     pub(super) fn can_edit_script(&self) -> bool {
         self.pending_replacement.is_none() && self.proposal.is_none()
     }
 
-    /// Brings the state of this card to the front, if it has been drawn before.
-    fn focus(&mut self, device: Device) -> bool {
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|current| current.device == device)
-        {
-            return true;
+    /// Go on with what is known about a device. The device before it keeps its own draft.
+    fn turn_to(&mut self, device: Device) {
+        if self.current.as_ref().is_some_and(|s| s.device == device) {
+            return;
         }
-        let Some((selection, faceplate)) = self.others.remove(&device.id) else {
-            return false;
-        };
-        self.put_aside();
-        self.current = Some(selection);
-        self.faceplate = faceplate;
-        true
-    }
-
-    fn put_aside(&mut self) {
-        if let Some(previous) = self.current.take() {
-            let faceplate = std::mem::take(&mut self.faceplate);
-            self.others
-                .insert(previous.device.id, (previous, faceplate));
+        if let Some(index) = self.others.iter().position(|s| s.device == device) {
+            let next = self.others.swap_remove(index);
+            self.others.extend(self.current.replace(next));
         }
     }
 
     /// Whether the card's controls stand where its author put them. Such a card is as wide as
     /// FreeCard whatever it processes (CustomDeviceCard.cs:43).
-    pub(super) fn has_free_card(&self, device: DeviceId) -> bool {
-        let faceplate = match &self.current {
-            Some(current) if current.device.id == device => Some(&self.faceplate),
-            _ => self.others.get(&device).map(|(_, faceplate)| faceplate),
-        };
-        faceplate.is_some_and(faceplate::Editor::is_placed)
+    pub(super) fn has_free_card(&self, device: ndms_session::DeviceId) -> bool {
+        self.current
+            .iter()
+            .chain(&self.others)
+            .find(|state| state.device.id == device)
+            .is_some_and(|state| state.faceplate.is_placed())
     }
 
     pub(super) fn clear_stale_proposal(&mut self, stamp: Option<Stamp>) {
@@ -270,17 +273,24 @@ impl Inspector {
 
     fn replacement_pending(&self, device: Device) -> bool {
         self.pending_replacement == Some(device)
-            || matches!(&self.request, Some(Action::ApplyReviewed(review))
-                if review.successor.target == Target::Track(device))
+            || self.request.iter().chain(&self.requests).any(|request| {
+                matches!(request, Action::ApplyReviewed(review)
+                    if review.successor.target == Target::Track(device))
+            })
     }
 
     fn take_action_with_picker(
         &mut self,
         pick: impl FnOnce(Asset) -> Option<PathBuf>,
     ) -> Option<Action> {
+        let action = self.next_action(pick);
+        self.acting = action.as_ref().and_then(acting_on);
+        action
+    }
+
+    fn next_action(&mut self, pick: impl FnOnce(Asset) -> Option<PathBuf>) -> Option<Action> {
         if let Some((_, device, _)) = self.file_request {
-            self.asked = Some(device);
-            self.focus(device);
+            self.turn_to(device);
         }
         if let Some((stamp, device, asset)) = self.file_request.take()
             && (!matches!(asset, Asset::Source(_)) || !self.replacement_pending(device))
@@ -333,20 +343,11 @@ impl Inspector {
                 }
             }
         }
-        self.request.take().or_else(|| {
-            let (stamp, device) = self.inspect.pop()?;
-            self.asked = Some(device);
-            Some(Action::Inspect {
-                stamp,
-                device: device.into(),
-            })
-        })
+        self.request.take().or_else(|| self.requests.pop_front())
     }
 
     pub(super) fn finish_replacement(&mut self, result: Result<Notice, String>) {
-        if let Some(device) = self.pending_replacement.take() {
-            self.asked = Some(device);
-        }
+        self.acting = self.pending_replacement.take();
         self.receive(result.map(Some));
     }
 
@@ -354,12 +355,21 @@ impl Inspector {
         if let Ok(Some(Notice::ReplacementQueued(Target::Track(device)))) = &result {
             self.pending_replacement = Some(*device);
         }
-        let answered = match &result {
-            Ok(Some(notice)) => notice_device(notice),
+        let acting = self.acting.take();
+        let named = match &result {
+            Ok(Some(notice)) => told_about(notice),
             _ => None,
         };
-        if let Some(device) = answered.or(self.asked) {
-            self.focus(device);
+        if let Some(device) = named.or(acting) {
+            self.turn_to(device);
+        }
+        if let Ok(Some(Notice::Forgotten)) = &result {
+            // Their cards read the approval again when they are drawn.
+            for other in &mut self.others {
+                other.recheck |= other.review.is_some();
+                other.telemetry = None;
+                other.remembered = false;
+            }
         }
         let Some(current) = &mut self.current else {
             return;
@@ -416,7 +426,7 @@ impl Inspector {
                 current.save_name = None;
                 current.remembered = remembered;
                 current.knobs.clear();
-                self.faceplate.refresh();
+                current.faceplate.refresh();
                 current.inspected = true;
                 current.feedback = Some(Ok(if live {
                     "Approved and switched during playback."
@@ -493,16 +503,15 @@ impl Inspector {
         saved: bool,
         commands: &mut Vec<Command>,
     ) {
-        let asks =
-            |inspector: &Self| inspector.request.is_some() || inspector.file_request.is_some();
-        let asked = asks(self);
-        self.show_card(ui, session, device, kind, saved, commands);
-        if !asked && asks(self) {
-            self.asked = Some(device);
+        self.turn_to(device);
+        self.show_device(ui, session, device, kind, saved, commands);
+        self.requests.extend(self.request.take());
+        if !self.requests.is_empty() {
+            ui.ctx().request_repaint();
         }
     }
 
-    fn show_card(
+    fn show_device(
         &mut self,
         ui: &mut Ui,
         session: &ProjectSession,
@@ -512,20 +521,20 @@ impl Inspector {
         commands: &mut Vec<Command>,
     ) {
         let stamp = session.stamp();
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|state| state.stamp.generation != stamp.generation)
-        {
-            self.current = None;
-            self.others.clear();
-        }
-        if !self.focus(device) {
-            self.put_aside();
-            self.faceplate = faceplate::Editor::default();
+        if self.current.as_ref().is_none_or(|state| {
+            state.stamp.generation != stamp.generation || state.device != device
+        }) {
+            self.others.extend(self.current.take());
+            self.others.retain(|other| {
+                other.stamp.generation == stamp.generation
+                    && other.device != device
+                    && session.track_index(other.device.track).is_some()
+            });
             self.current = Some(Selection {
                 stamp,
                 device,
+                faceplate: faceplate::Editor::default(),
+                recheck: false,
                 review: None,
                 inspected: false,
                 telemetry: None,
@@ -542,7 +551,9 @@ impl Inspector {
         }
         self.clear_stale_proposal(Some(stamp));
         let pending_replacement = self.replacement_pending(device);
-        let edit = self.edit_script.take() == Some((stamp, device));
+        self.edit_script.take_if(|(when, _)| *when != stamp);
+        let edit = self.edit_script == Some((stamp, device));
+        self.edit_script.take_if(|(_, owner)| *owner == device);
         let selection = self.current.as_mut().expect("device selection");
         if selection.stamp != stamp {
             selection.stamp = stamp;
@@ -553,9 +564,10 @@ impl Inspector {
                 .as_ref()
                 .is_some_and(|draft| draft.submitted);
             if saved && (selection.inspected || submitted) {
-                self.inspect
-                    .retain(|(asked, other)| *asked == stamp && *other != device);
-                self.inspect.push((stamp, device));
+                self.request = Some(Action::Inspect {
+                    stamp,
+                    device: device.into(),
+                });
                 ui.ctx().request_repaint();
             }
             selection.library = CardLibrary::default();
@@ -566,7 +578,13 @@ impl Inspector {
             selection.remembered = false;
             selection.feedback = None;
             selection.knobs.clear();
-            self.faceplate.refresh();
+            selection.faceplate.refresh();
+        }
+        if std::mem::take(&mut selection.recheck) && saved {
+            self.request = Some(Action::Inspect {
+                stamp,
+                device: device.into(),
+            });
         }
         // The grant outlives this card, so a reselected device still knows why it stopped.
         if let Some((telemetry, _)) = Target::from(device).readback(ui.ctx(), stamp) {
@@ -627,7 +645,7 @@ impl Inspector {
                     }
                 });
             }
-        } else if self.faceplate.source_missing(ui, session, device) {
+        } else if selection.faceplate.source_missing(ui, session, device) {
             // The faceplate below says that the program is gone. There is nothing to approve.
         } else {
             ui.label(theme::secondary(
@@ -847,7 +865,7 @@ impl Inspector {
             return;
         }
         let has_faceplate = saved
-            && self.faceplate.show(
+            && selection.faceplate.show(
                 ui,
                 session,
                 device,
@@ -1173,14 +1191,14 @@ fn starter(kind: Kind) -> &'static str {
 
 impl super::DeviceEditor {
     pub(crate) fn capture_patch_shortcuts(&mut self, ctx: &egui::Context) {
-        let Some(current) = self.custom.current.as_mut() else {
-            return;
-        };
-        if current.replacement.is_none()
-            && let Some(draft) = current.draft.as_mut()
-            && !draft.submitted
-        {
-            draft.patch_editor.capture(ctx);
+        let shown = self.custom.current.iter_mut();
+        for selection in shown.chain(&mut self.custom.others) {
+            if selection.replacement.is_none()
+                && let Some(draft) = selection.draft.as_mut()
+                && !draft.submitted
+            {
+                draft.patch_editor.capture(ctx);
+            }
         }
     }
 }
