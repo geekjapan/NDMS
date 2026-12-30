@@ -4230,6 +4230,37 @@ impl Desktop {
     }
 }
 
+/// Whether a primary press is the second of a double-click, known as it goes down
+/// (Avalonia's ClickCount == 2). Call it once for every press on the widget.
+pub(crate) fn pointer_double_press(response: &egui::Response, position: egui::Pos2) -> bool {
+    let ctx = &response.ctx;
+    let (time, since_click) =
+        ctx.input(|input| (input.time, f64::from(input.pointer.time_since_last_click())));
+    let (delay, distance) = ctx.options(|options| {
+        (
+            options.input_options.max_double_click_delay,
+            options.input_options.max_click_dist,
+        )
+    });
+    let key = egui::Id::new("ndms.press-count");
+    ctx.data_mut(|data| {
+        let count = data
+            .get_temp::<(egui::Id, egui::Pos2, f64, u32)>(key)
+            .filter(|(widget, origin, pressed, _)| {
+                let elapsed = time - pressed;
+                *widget == response.id
+                    && position.distance(*origin) <= distance
+                    // The first press ended as a click, not a drag, and egui times from its release.
+                    && since_click <= elapsed
+                    && since_click < delay
+                    && elapsed < 2. * delay
+            })
+            .map_or(1, |(.., count)| count + 1);
+        data.insert_temp(key, (response.id, position, time, count));
+        count == 2
+    })
+}
+
 pub(crate) fn pointer_double_click(response: &egui::Response) -> bool {
     if !response.clicked_by(egui::PointerButton::Primary) {
         return false;

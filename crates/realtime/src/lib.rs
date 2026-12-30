@@ -1014,6 +1014,11 @@ impl Control {
         self.midi_preview.cancel();
     }
 
+    /// False once a transport or Session request dropped the last preview.
+    pub fn midi_preview_wanted(&self) -> bool {
+        self.midi_preview.wanted()
+    }
+
     pub fn midi_preview_rejected(&self) -> bool {
         self.midi_preview.rejected()
     }

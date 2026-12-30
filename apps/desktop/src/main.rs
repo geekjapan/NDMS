@@ -6793,10 +6793,7 @@ impl WindowApp for Desktop {
             }
             let mut previews = Vec::new();
             previews.extend_from_slice(self.scripts.mix_previews(&workspace.session));
-            let mut effects = devices_editor::take_effect_previews(ctx, &workspace.session);
-            if self.device_editing_blocked() {
-                effects.clear();
-            }
+            let mut effects = self.effect_touches(ctx, &workspace.session);
             // A live gesture wins while the user is touching that fader.
             if self.remote.running() {
                 previews.extend(self.remote.mix_previews());
