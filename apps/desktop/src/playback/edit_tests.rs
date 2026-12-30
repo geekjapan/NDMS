@@ -5,7 +5,8 @@
 use eframe::egui::{Context, Event, Key, RawInput};
 use ndms_project::ProjectDocument;
 use ndms_session::{
-    AutomationTarget, Command, DeviceId, DeviceKind, ProjectSession, TrackId, TrackKind,
+    AutomationTarget, Command, DeviceId, DeviceKind, ProjectSession, SessionScenePatch,
+    SessionSlotPatch, TrackId, TrackKind,
 };
 use serde_json::{Value, json};
 
@@ -319,6 +320,139 @@ fn a_launched_slot_follows_its_track_and_its_scene() {
         assert_eq!(run.slots(), [slot], "{name}");
     }
     assert!(run.audio == plain.audio);
+}
+
+/// Nota edits the slot that plays, and its player reads the new settings
+/// (session/EngineSessionSlots.cpp 277-292).
+#[test]
+fn edits_of_a_launched_slot_leave_its_notes_sounding() {
+    let launched = || {
+        let mut manifest = song();
+        manifest["tracks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": 2, "returnIndex": 0, "volume": 0.0}));
+        let mut run = Run::new(manifest);
+        run.play(1);
+        let track = run.track(1);
+        run.app.dispatch(
+            Action::Studio(StudioPlayback::LaunchSlot { track, scene: 1 }),
+            &run.ctx,
+        );
+        run.play(BEFORE);
+        assert_eq!(run.slots(), [(1, Some(1))]);
+        run
+    };
+    let mut plain = launched();
+    plain.play(3 * AFTER);
+    let edits: Vec<(&str, fn(TrackId) -> Vec<Action>)> = vec![
+        ("follow enabled", |_| {
+            vec![
+                Action::Commands(vec![Command::SetSessionFollowEnabled { enabled: false }]),
+                Action::Undo,
+                Action::Redo,
+            ]
+        }),
+        ("scene follow", |_| {
+            vec![
+                Action::Commands(vec![Command::SetSessionScene {
+                    scene: 1,
+                    settings: SessionScenePatch {
+                        follow_next_after_beats: Some(60.0),
+                        ..Default::default()
+                    },
+                }]),
+                Action::Undo,
+                Action::Redo,
+            ]
+        }),
+        ("slot follow", |track| {
+            vec![
+                Action::Commands(vec![Command::SetSessionSlot {
+                    track,
+                    scene: 1,
+                    settings: SessionSlotPatch {
+                        follow_a: Some(4),
+                        follow_b: Some(9),
+                        jump_scene: Some(2),
+                        chance_a: Some(75),
+                        chance_b: Some(25),
+                        follow_beats: Some(60.0),
+                        follow_bypass: Some(true),
+                        ..Default::default()
+                    },
+                }]),
+                Action::Undo,
+                Action::Redo,
+            ]
+        }),
+        ("slot loop", |track| {
+            vec![
+                Action::Commands(vec![Command::SetSessionSlot {
+                    track,
+                    scene: 1,
+                    settings: SessionSlotPatch {
+                        loop_enabled: Some(false),
+                        ..Default::default()
+                    },
+                }]),
+                Action::Undo,
+                Action::Redo,
+            ]
+        }),
+        ("slot length", |track| {
+            vec![
+                Action::Commands(vec![Command::SetSessionSlotLength {
+                    track,
+                    scene: 1,
+                    length_beats: 12.0,
+                }]),
+                Action::Undo,
+                Action::Redo,
+            ]
+        }),
+        // LiveMix::manual: SetSend does not push onto undo history (TrackLifecycle.cpp).
+        ("send level", |track| {
+            vec![
+                Action::Commands(vec![Command::SetSend {
+                    track,
+                    bus: 0,
+                    value: 0.75,
+                }]),
+                Action::Commands(vec![Command::SetSend {
+                    track,
+                    bus: 0,
+                    value: 0.0,
+                }]),
+                Action::Commands(vec![Command::SetSend {
+                    track,
+                    bus: 0,
+                    value: 0.75,
+                }]),
+            ]
+        }),
+        ("send pre", |track| {
+            vec![
+                Action::Commands(vec![Command::SetSendPre {
+                    track,
+                    bus: 0,
+                    value: true,
+                }]),
+                Action::Undo,
+                Action::Redo,
+            ]
+        }),
+    ];
+    for (name, build) in edits {
+        let mut run = launched();
+        for action in build(run.track(1)) {
+            run.edit(action);
+            run.play(AFTER);
+            assert_eq!(run.slots(), [(1, Some(1))], "{name}");
+        }
+        let differs = run.audio.iter().zip(&plain.audio).position(|(a, b)| a != b);
+        assert_eq!(differs.map(|sample| sample / 1024), None, "{name}");
+    }
 }
 
 #[test]

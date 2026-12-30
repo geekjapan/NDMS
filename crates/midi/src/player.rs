@@ -651,9 +651,19 @@ impl MidiPlayer {
                     gain,
                 } => match slot_after(index) {
                     Some(after) => {
-                        same_voices =
-                            continues(before.slots[index].voices, row.slots[after].voices);
-                        follow.resume(before.slots[index].rules, &row.slots[after], beat);
+                        let before_slot = &before.slots[index];
+                        let after_slot = &row.slots[after];
+                        let in_first_pass =
+                            beat - start < before_slot.length().min(after_slot.length());
+                        same_voices = if in_first_pass {
+                            same_switches =
+                                before_slot.voices.switches == after_slot.voices.switches;
+                            before_slot.voices.same_slot_notes(after_slot.voices)
+                                && edit.renumber(after_slot.voices, &old.edit, before_slot.voices)
+                        } else {
+                            continues(before_slot.voices, after_slot.voices)
+                        };
+                        follow.resume(before_slot.rules, after_slot, beat);
                         Source::Slot {
                             index: after,
                             start,

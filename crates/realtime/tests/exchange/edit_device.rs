@@ -59,21 +59,25 @@ fn with_rack(
     )
 }
 
-/// A device without a `testId` keeps its place in the edit, so the place is its ID.
+/// A device without a `testId` keeps its place on its track in the edit.
 fn map(old: &ProjectDocument, next: &ProjectDocument) -> GraphMap {
     let strips = |document: &ProjectDocument| -> Vec<StripIds> {
         let tracks = document.manifest()["tracks"].as_array().unwrap();
         let known = |row: &Value, place| row["testId"].as_u64().unwrap_or(place as u64);
-        let rows = |rows: &Value| {
+        let rows = |track: u64, rows: &Value| {
             let rows = rows.as_array().into_iter().flatten().enumerate();
-            rows.map(|(place, row)| known(row, place)).collect()
+            rows.map(|(place, row)| known(row, ((track as usize + 1) << 32) | place))
+                .collect()
         };
         (tracks.iter().enumerate())
-            .map(|(id, track)| StripIds {
-                id: known(track, id),
-                instrument: known(&track["instrument"], id),
-                midi: rows(&track["midiEffects"]),
-                effects: rows(&track["devices"]),
+            .map(|(place, track)| {
+                let id = known(track, place);
+                StripIds {
+                    id,
+                    instrument: known(&track["instrument"], place),
+                    midi: rows(id, &track["midiEffects"]),
+                    effects: rows(id, &track["devices"]),
+                }
             })
             .collect()
     };
@@ -590,6 +594,91 @@ fn every_built_in_device_plays_on_through_edits_of_another_track() {
         let expected = expected.concat();
         assert_same(&actual.concat()[..expected.len()], &expected, "device");
     });
+}
+
+/// A key that closes a loop hears the block before (render/RenderSessionAndMonitor.cpp 460-470),
+/// so the graph holds that block. Nota finds it by the source and the part.
+#[test]
+fn looped_keys_follow_their_chains_and_another_part_starts_from_silence() {
+    let compressor = json!([-35.0, 8.0, 0.1, 20.0, 0.0, 0.0, 100.0, 1.0]);
+    let quiet = Chain {
+        mute: true,
+        ..Chain::default()
+    };
+    let song = |shift: usize, part: Option<usize>| {
+        let mut parts = RackState::empty(RackKind::Instrument);
+        parts.chains = vec![quiet.clone(); shift];
+        parts.chains.extend([0, 9].map(|kind| Chain {
+            instrument: Child {
+                kind,
+                ..Child::default()
+            },
+            ..Chain::default()
+        }));
+        let mut inner = RackState::empty(RackKind::Audio);
+        inner.chains = vec![quiet.clone(); shift];
+        inner.chains.push(Chain {
+            effects: vec![Child {
+                kind: 1,
+                params: serde_json::from_value(compressor.clone()).unwrap(),
+                ..Child::default()
+            }],
+            ..Chain::default()
+        });
+        let document = ProjectDocument::new();
+        let (document, parts) = document
+            .with_plugin_state(&parts.encode().unwrap())
+            .unwrap();
+        let (document, inner) = document
+            .with_plugin_state(&inner.encode().unwrap())
+            .unwrap();
+        let part = part.map_or(-1, |part| (part + shift) as i64);
+        let mut keyed = held(json!({"kind":0}));
+        keyed["devices"] = json!([{"builtinKind":5,"state":inner}]);
+        keyed["nestedSidechains"] = json!([
+            {"host":0,"chain":shift,"slot":0,"source":1,"part":part,"tapPre":true}]);
+        let mut source = held(json!({"kind":3,"state":parts}));
+        source["devices"] = json!([{"builtinKind":1,"params":compressor,
+            "sidechainSource":0,"sidechainTapPre":true}]);
+        (document.with_manifest(json!({
+            "formatVersion":39,"transport":{"bpm":120},"tracks":[keyed, source]})))
+        .unwrap()
+    };
+    let prepare = |document: &ProjectDocument| Renderer::prepare(document, RATE).unwrap();
+    let play = |renderer: &mut Renderer| renderer.render(EDIT_AT, BLOCK).unwrap().frames;
+    // Play the first song, then the others in turn without a block between them.
+    let edited = |songs: &[&ProjectDocument]| {
+        let mut graph = prepare(songs[0]);
+        play(&mut graph);
+        for pair in songs.windows(2) {
+            let mut next = prepare(pair[1]);
+            assert!(next.continue_from(&mut graph, &map(pair[0], pair[1])));
+            graph = next;
+        }
+        play(&mut graph)
+    };
+    for part in [None, Some(0), Some(1)] {
+        let name = format!("part {part:?}");
+        let (old, moved) = (song(0, part), song(1, part));
+        let plain = &render_plain(&old)[EDIT_AT..];
+        assert_same(&edited(&[&old, &old]), plain, &name);
+        assert_same(&edited(&[&old, &moved]), plain, &name);
+    }
+    // Without the output of the source track, only the key of the first track is heard.
+    let keyed_alone = |part, keyed: bool| {
+        let song = song(0, Some(part));
+        let mut manifest = song.manifest().clone();
+        manifest["tracks"][1]["volume"] = json!(0.0);
+        if !keyed {
+            manifest["tracks"][0]["nestedSidechains"] = json!([]);
+        }
+        song.with_manifest(manifest).unwrap()
+    };
+    let (first, second) = (keyed_alone(0, true), keyed_alone(1, true));
+    let off = keyed_alone(0, false);
+    let fresh = edited(&[&first, &off, &second]);
+    assert_same(&edited(&[&first, &second]), &fresh, "another part");
+    assert_ne!(fresh, edited(&[&first, &first]));
 }
 
 #[test]
@@ -1114,4 +1203,132 @@ fn a_scene_signature_lasts_until_the_song_gets_another_one() {
         assert!(peak(&pcm) > 1e-3, "the slot plays on");
         control.reclaim();
     }
+}
+
+/// Deleting an effect's automation lane restores the authored control value while keeping the
+/// effect's running DSP state (and an unrelated edit does not disturb a still-active lane).
+#[test]
+fn removing_an_effect_automation_lane_restores_its_authored_value_without_resetting_state() {
+    // Delay (builtinKind 3): param 6 = Feedback, param 12 = Dry/Wet.
+    // While the lane holds Dry/Wet at 0.0 during the note, the delay line still records the
+    // dry signal. Removing the lane restores Dry/Wet to 1.0 so the recorded echo rings out.
+    let delay_params = [
+        1.0, 0.35, 0.35, 0.2857143, 0.2857143, 0.0, 0.85, 0.0, 0.0, 0.3, 0.15, 0.0, 1.0, 0.5,
+        0.70711,
+    ];
+    let delay = || json!({"builtinKind":3,"params":delay_params});
+    let short_note = || {
+        let mut track = held(json!({"kind":0}));
+        // Ends at 0.25 beats (6,000 frames) so the synth release finishes before EDIT_AT (51,200).
+        track["midiClips"][0]["notes"] = json!([{"pitch":60,"start":0.0,"length":0.25}]);
+        track
+    };
+
+    // 1. Top-level insert effect
+    let song_insert = |lane: Option<Value>, extra_track: bool| {
+        let mut track = short_note();
+        track["devices"] = json!([delay()]);
+        if let Some(lane) = lane {
+            track["automation"] = json!([lane]);
+        }
+        let mut tracks = vec![track];
+        if extra_track {
+            tracks.push(json!({"type":1,"instrument":{"kind":0}}));
+        }
+        ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"transport":{"bpm":120},"tracks":tracks}))
+            .unwrap()
+    };
+    let lane =
+        json!({"target":2,"deviceIndex":0,"paramIndex":12,"points":[{"beat":0.0,"value":0.0}]});
+    let automated = song_insert(Some(lane.clone()), false);
+    let restored = song_insert(None, false);
+    let unrelated = song_insert(Some(lane), true);
+
+    // An unedited song with Dry/Wet=0 is silent once the note and its synth release end.
+    let mut still_muted = Renderer::prepare(&automated, RATE).unwrap();
+    let muted_all = still_muted.render(EDIT_AT + AFTER, BLOCK).unwrap().frames;
+    assert!(peak(&muted_all[..30_000]) > 1e-3, "dry signal during note");
+    assert!(
+        peak(&muted_all[EDIT_AT..]) < 1e-4,
+        "dry note should already have ended before EDIT_AT"
+    );
+
+    // After removing the lane, the wet echo from the note played before the edit must be heard
+    // (proving both that Dry/Wet returned to 1.0 AND that the delay line was not reset).
+    let (mut control, mut audio) = connect(Renderer::prepare(&automated, RATE).unwrap(), FIRST);
+    control.play();
+    render(&mut audio, EDIT_AT);
+    control
+        .publish_edit(
+            revision(1),
+            Renderer::prepare(&restored, RATE).unwrap(),
+            map(&automated, &restored),
+        )
+        .unwrap();
+    let after = render(&mut audio, AFTER);
+    assert!(
+        peak(&after) > 1e-3,
+        "delay echo must ring out after removing the Dry/Wet=0 automation lane"
+    );
+
+    // Editing an unrelated track while the lane is STILL present must be bit-identical.
+    let (mut control, mut audio) = connect(Renderer::prepare(&automated, RATE).unwrap(), FIRST);
+    control.play();
+    let mut actual = render(&mut audio, EDIT_AT);
+    control
+        .publish_edit(
+            revision(1),
+            Renderer::prepare(&unrelated, RATE).unwrap(),
+            map(&automated, &unrelated),
+        )
+        .unwrap();
+    actual.extend(render(&mut audio, AFTER));
+    assert_same(
+        &actual,
+        &muted_all,
+        "unrelated edit with active effect lane",
+    );
+
+    // 2. AudioRack child effect
+    let song_rack = |with_lane: bool| {
+        let mut rack = RackState::empty(RackKind::Audio);
+        rack.chains.push(Chain {
+            effects: vec![Child {
+                kind: 3,
+                params: delay_params.iter().map(|&v| v as f32).collect(),
+                ..Child::default()
+            }],
+            ..Chain::default()
+        });
+        let doc = ProjectDocument::new();
+        let (doc, state) = doc.with_plugin_state(&rack.encode().unwrap()).unwrap();
+        let mut track = short_note();
+        track["devices"] = json!([{"builtinKind":5,"state":state}]);
+        if with_lane {
+            track["automation"] = json!([{
+                "target":2,"deviceIndex":0,"chain":0,"slot":0,"paramIndex":12,
+                "points":[{"beat":0.0,"value":0.0}]
+            }]);
+        }
+        doc.with_manifest(json!({"formatVersion":39,"transport":{"bpm":120},"tracks":[track]}))
+            .unwrap()
+    };
+    let rack_auto = song_rack(true);
+    let rack_restored = song_rack(false);
+    let (mut control, mut audio) = connect(Renderer::prepare(&rack_auto, RATE).unwrap(), FIRST);
+    control.play();
+    render(&mut audio, EDIT_AT);
+    control
+        .publish_edit(
+            revision(1),
+            Renderer::prepare(&rack_restored, RATE).unwrap(),
+            map(&rack_auto, &rack_restored),
+        )
+        .unwrap();
+    let rack_after = render(&mut audio, AFTER);
+    assert!(
+        peak(&rack_after) > 1e-3,
+        "rack child delay echo must ring out after removing its automation lane"
+    );
 }

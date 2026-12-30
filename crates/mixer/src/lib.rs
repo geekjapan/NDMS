@@ -837,6 +837,27 @@ impl Mixer {
             })
     }
 
+    /// Whether an active automation lane drives a parameter of `effect` (or its `child` in a rack).
+    pub fn automates_effect(
+        &self,
+        effect: EffectId,
+        child: Option<(usize, usize)>,
+        matches: impl Fn(Parameter<'_>) -> bool,
+    ) -> bool {
+        if !self.graph.automated {
+            return false;
+        }
+        self.graph
+            .stages
+            .iter()
+            .any(|stage| match &stage.operation {
+                graph::Operation::Effect { id, lanes } if *id == effect => lanes
+                    .iter()
+                    .any(|lane| lane.child == child && matches(lane.parameter())),
+                _ => false,
+            })
+    }
+
     pub fn pan_law(&self) -> PanLaw {
         self.graph.law
     }
@@ -882,16 +903,9 @@ impl Mixer {
         self.graph.set_capture_active(false);
     }
 
-    /// Take over the audio in flight from the graph this one replaces. The closures find
-    /// this graph's strips and inserts in the previous one.
-    pub fn continue_from(
-        &mut self,
-        previous: &mut Self,
-        node_before: impl Fn(NodeId) -> Option<NodeId>,
-        insert_before: impl Fn(EffectId) -> Option<EffectId>,
-    ) {
-        self.graph
-            .continue_from(&mut previous.graph, node_before, insert_before);
+    /// Take over the audio in flight from the graph this one replaces.
+    pub fn continue_from(&mut self, previous: &mut Self, before: &impl PlacesBefore) {
+        self.graph.continue_from(&mut previous.graph, before);
         self.last_beat = previous.last_beat;
         self.has_processed = previous.has_processed;
     }
@@ -1027,6 +1041,34 @@ pub enum Parameter<'a> {
 
 /// Chain insert address, including an optional nested Drum Rack chain.
 pub type RackKeyPath = (Option<usize>, usize, usize);
+
+/// Finds the places of a graph in the graph that it replaces.
+pub trait PlacesBefore {
+    fn node(&self, node: NodeId) -> Option<NodeId>;
+    fn insert(&self, id: EffectId) -> Option<EffectId>;
+    /// An effect in a rack. The instrument of a track has no slot.
+    fn rack_key(&self, rack: EffectId, path: RackKeyPath) -> Option<RackKeyPath>;
+    /// A chain of the instrument rack on a track.
+    fn part(&self, track: usize, chain: usize) -> Option<usize>;
+}
+
+/// A graph with the same tracks and devices.
+pub struct SamePlaces;
+
+impl PlacesBefore for SamePlaces {
+    fn node(&self, node: NodeId) -> Option<NodeId> {
+        Some(node)
+    }
+    fn insert(&self, id: EffectId) -> Option<EffectId> {
+        Some(id)
+    }
+    fn rack_key(&self, _: EffectId, path: RackKeyPath) -> Option<RackKeyPath> {
+        Some(path)
+    }
+    fn part(&self, _: usize, chain: usize) -> Option<usize> {
+        Some(chain)
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct RackKeyBlock<'a> {

@@ -584,6 +584,25 @@ impl CustomDevice {
                 if next.has_same_approval(old))
     }
 
+    pub(crate) fn restore_parameters_from(
+        &mut self,
+        authored: &Self,
+        driven: impl Fn(u32) -> bool,
+    ) -> bool {
+        let (Some(runtime), Some(next)) = (&mut self.runtime, &authored.runtime) else {
+            return false;
+        };
+        let changed = runtime.restore_parameters_from(next, driven);
+        if changed {
+            for parameter in runtime.parameters() {
+                let slot = usize::from(parameter.slot);
+                let value = next.parameter_value(parameter.slot);
+                self.telemetry.automated[slot].store(value.to_bits(), Ordering::Relaxed);
+            }
+        }
+        changed
+    }
+
     pub(crate) fn is_approved(&self) -> bool {
         self.runtime.as_deref().is_some_and(Instance::is_approved)
     }
@@ -925,6 +944,16 @@ impl ndms_racks::CustomEffect for CustomDevice {
 
     fn faulted(&self) -> bool {
         self.faulted()
+    }
+
+    fn restore_parameters_from(
+        &mut self,
+        authored: &dyn ndms_racks::CustomEffect,
+        driven: &dyn Fn(u32) -> bool,
+    ) -> bool {
+        (authored as &dyn std::any::Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|next| Self::restore_parameters_from(self, next, driven))
     }
 }
 

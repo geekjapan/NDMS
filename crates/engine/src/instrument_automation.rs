@@ -57,6 +57,22 @@ pub(crate) struct InstrumentAutomation {
 }
 
 impl InstrumentAutomation {
+    pub(crate) fn drives_macro(&self, index: usize) -> bool {
+        self.lanes
+            .iter()
+            .any(|lane| lane.address == Address::Macro(index))
+    }
+
+    pub(crate) fn drives_chain_effect(
+        &self,
+        address: ndms_racks::HostedEffectAddress,
+        parameter: u32,
+    ) -> bool {
+        self.lanes
+            .iter()
+            .any(|lane| lane.address == Address::ChainEffect(address, parameter))
+    }
+
     pub(crate) fn swap_curve(&mut self, address: Address, curve: &mut Automation) -> bool {
         let Some(lane) = self
             .lanes

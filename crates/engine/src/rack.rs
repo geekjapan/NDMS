@@ -213,6 +213,8 @@ impl TrackInstrument {
         &mut self,
         previous: &mut Self,
         edit: &crate::continuity::InstrumentEdit,
+        macro_driven: impl Fn(usize) -> bool,
+        effect_driven: impl Fn(ndms_racks::HostedEffectAddress, u32) -> bool,
     ) -> bool {
         use crate::continuity::InstrumentEdit;
 
@@ -225,7 +227,7 @@ impl TrackInstrument {
                 next.continue_program_from(old)
             }
             (Self::Rack(next, _), Self::Rack(old, _), InstrumentEdit::Rack(map)) => {
-                next.continue_from(old, map);
+                next.continue_from_with(old, map, macro_driven, effect_driven);
                 true
             }
             (Self::Rack(next, _), Self::Leaf(old), InstrumentEdit::Grouped { .. }) => next

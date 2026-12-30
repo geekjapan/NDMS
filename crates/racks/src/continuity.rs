@@ -237,6 +237,11 @@ impl RackMap {
         }
     }
 
+    /// The old place of a chain that plays on.
+    pub fn chain_before(&self, chain: usize) -> Option<usize> {
+        Some(self.chain(chain)?.chain)
+    }
+
     /// The place in the old rack of an effect that plays on.
     pub fn effect_before(&self, chain: usize, slot: usize) -> Option<(usize, usize)> {
         let link = self.chain(chain)?;
@@ -321,66 +326,145 @@ fn lowest_pad(site: Site<'_>, index: usize) -> Option<(i32, i32)> {
 }
 
 impl AudioChild {
-    /// Move a linked device. Returns false when it starts again.
-    fn continue_from(&mut self, previous: &mut Self, edit: &EffectEdit) -> bool {
+    /// Move a linked device. Returns `Some(changed)` when it continues, `None` when it starts again.
+    fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        edit: &EffectEdit,
+        driven: impl Fn(u32) -> bool,
+    ) -> Option<bool> {
         match (self, previous) {
-            (Self::Effect(next), Self::Effect(old)) => next.continue_edit_from(old, edit),
+            (Self::Effect(next), Self::Effect(old)) => {
+                next.continue_edit_with_change(old, edit, driven)
+            }
             (Self::Custom(next), Self::Custom(old)) if next.same_grant(old.as_ref()) => {
+                let mut changed = old.restore_parameters_from(next.as_ref(), &driven);
                 swap(next, old);
                 for &(index, value) in edit.controls() {
-                    next.set_parameter(index, value);
+                    if !driven(index) {
+                        next.set_parameter(index, value);
+                        changed = true;
+                    }
                 }
-                true
+                Some(changed)
             }
             (Self::Hosted(next), Self::Hosted(old)) if next.can_continue_from(old.as_ref()) => {
                 next.continue_from(old.as_mut());
-                true
+                Some(false)
             }
-            _ => false,
+            _ => None,
         }
     }
 }
 
-fn continue_effects(next: &mut [AudioChild], old: &mut [AudioChild], link: &ChainSource<'_>) {
+fn continue_effects(
+    next: &mut [AudioChild],
+    old: &mut [AudioChild],
+    link: &ChainSource<'_>,
+    driven: impl Fn(usize, u32) -> bool,
+) -> bool {
+    let mut changed = false;
     match link.effects {
         Some(links) => {
-            for (next, link) in next.iter_mut().zip(links) {
-                if let Some((from, edit)) = link {
-                    next.continue_from(&mut old[*from], edit);
+            for (slot, (next, link)) in next.iter_mut().zip(links).enumerate() {
+                if let Some((from, edit)) = link
+                    && next.continue_from(&mut old[*from], edit, |param| driven(slot, param))
+                        == Some(true)
+                {
+                    changed = true;
                 }
             }
         }
         None => {
             // An empty edit does not allocate.
             let edit = EffectEdit::default();
-            for (next, old) in next.iter_mut().zip(old) {
-                next.continue_from(old, &edit);
+            for (slot, (next, old)) in next.iter_mut().zip(old).enumerate() {
+                if next.continue_from(old, &edit, |param| driven(slot, param)) == Some(true) {
+                    changed = true;
+                }
             }
         }
     }
+    changed
 }
 
 impl AudioRack {
     /// Take over the devices that the edit leaves alone. Call it on the audio thread.
     pub fn continue_from(&mut self, previous: &mut Self, map: &RackMap) {
+        self.continue_from_with(previous, map, |_, _| false);
+    }
+
+    /// Like [`Self::continue_from`], skipping base restoration for parameters that `driven` will
+    /// write before processing (`None` targets rack macros, `Some((chain, slot))` a chain effect).
+    /// Returns whether any child effect restored or changed a parameter.
+    pub fn continue_from_with(
+        &mut self,
+        previous: &mut Self,
+        map: &RackMap,
+        driven: impl Fn(Option<(usize, usize)>, u32) -> bool,
+    ) -> bool {
         if self.sample_rate != previous.sample_rate {
-            return;
+            return false;
         }
         self.dry_delay.continue_from(&mut previous.dry_delay);
+        let mut changed = false;
+        let mappings = &self.mappings;
         for (index, next) in self.chains.iter_mut().enumerate() {
             if let Some(link) = map.chain(index)
                 && let Some(old) = previous.chains.get_mut(link.chain)
             {
                 next.delay.continue_from(&mut old.delay);
-                continue_effects(&mut next.devices, &mut old.devices, &link);
+                let child_driven = |slot: usize, param: u32| {
+                    driven(Some((index, slot)), param)
+                        || mappings.iter().enumerate().any(|(m, bindings)| {
+                            driven(None, m as u32)
+                                && bindings.iter().any(|binding| {
+                                    matches!(
+                                        binding.target,
+                                        crate::audio::Target::Parameter {
+                                            chain: c,
+                                            slot: s,
+                                            parameter: p,
+                                        } if (c, s, p) == (index, slot, param)
+                                    )
+                                })
+                        })
+                };
+                if continue_effects(&mut next.devices, &mut old.devices, &link, child_driven) {
+                    changed = true;
+                }
             }
         }
+        changed
     }
 }
 
 impl InstrumentRack {
     /// Take over the voices and devices that the edit leaves alone. Call it on the audio thread.
     pub fn continue_from(&mut self, previous: &mut Self, map: &RackMap) {
+        self.continue_from_with(previous, map, |_| false, |_, _| false);
+    }
+
+    /// Like [`Self::continue_from`], skipping base restoration for parameters driven by active
+    /// automation, CV, Step CC or macros.
+    pub fn continue_from_with(
+        &mut self,
+        previous: &mut Self,
+        map: &RackMap,
+        macro_driven: impl Fn(usize) -> bool,
+        effect_driven: impl Fn(crate::HostedEffectAddress, u32) -> bool,
+    ) {
+        self.continue_nested_with(previous, map, None, &macro_driven, &effect_driven);
+    }
+
+    fn continue_nested_with(
+        &mut self,
+        previous: &mut Self,
+        map: &RackMap,
+        drum: Option<usize>,
+        macro_driven: &dyn Fn(usize) -> bool,
+        effect_driven: &dyn Fn(crate::HostedEffectAddress, u32) -> bool,
+    ) {
         if self.rate != previous.rate {
             return;
         }
@@ -393,6 +477,7 @@ impl InstrumentRack {
             next.remaining = old.remaining;
             next.bend = old.bend;
         }
+        let macros = &self.macros;
         for (index, next) in self.branches.iter_mut().enumerate() {
             let Some(link) = map.chain(index) else {
                 continue;
@@ -428,7 +513,21 @@ impl InstrumentRack {
                         Some(_) => None,
                     };
                     if let Some(map) = map {
-                        next.continue_from(old, map);
+                        let nested_macro = |param: usize| {
+                            macros.iter().enumerate().any(|(m, bindings)| {
+                                macro_driven(m)
+                                    && bindings.iter().flatten().any(|&(_, target)| {
+                                        matches!(target, crate::instrument::MacroTarget::Drum(c, p) if (c, p) == (index, param))
+                                    })
+                            })
+                        };
+                        next.continue_nested_with(
+                            old,
+                            map,
+                            Some(index),
+                            &nested_macro,
+                            effect_driven,
+                        );
                     }
                     map.is_some()
                 }
@@ -447,7 +546,21 @@ impl InstrumentRack {
                 // (racks/RackInstrument.cpp, `syncChains` 71-122).
                 next.release_source();
             }
-            continue_effects(&mut next.effects, &mut old.effects, &link);
+            let child_driven = |slot: usize, param: u32| {
+                let address = crate::HostedEffectAddress {
+                    drum,
+                    chain: index,
+                    slot,
+                };
+                effect_driven(address, param)
+                    || macros.iter().enumerate().any(|(m, bindings)| {
+                        macro_driven(m)
+                            && bindings.iter().flatten().any(|&(_, target)| {
+                                matches!(target, crate::instrument::MacroTarget::Audio(c, s, p) if (c, s, p) == (index, slot, param))
+                            })
+                    })
+            };
+            continue_effects(&mut next.effects, &mut old.effects, &link, child_driven);
         }
     }
 }

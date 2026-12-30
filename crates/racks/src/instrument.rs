@@ -67,7 +67,7 @@ pub(crate) struct Branch {
 }
 
 #[derive(Clone, Copy)]
-enum MacroTarget {
+pub(crate) enum MacroTarget {
     Gain(usize),
     Pan(usize),
     Tune(usize),
@@ -214,7 +214,7 @@ pub struct InstrumentRack {
     pad_groups: [u128; 128],
     loading_pad_groups: [u128; 128],
     volume: Level,
-    macros: [Option<Vec<(MacroMapping, MacroTarget)>>; 8],
+    pub(crate) macros: [Option<Vec<(MacroMapping, MacroTarget)>>; 8],
     knobs: [Level; 8],
     pub(crate) rate: f64,
     track: usize,
