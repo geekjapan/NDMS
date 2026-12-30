@@ -2716,7 +2716,8 @@ mod tests {
         assert_eq!(control(&menu, "Morph").1.description(), Some("Automated"));
         dock.frame(vec![click(&menu, "Show automation")]);
         let frame = dock.frame(vec![]);
-        control(&frame, "Twin automation · lo.morph");
+        // TwinParams.cpp:267 pluginParamName.
+        control(&frame, "Twin automation · Lower · Morph");
         assert_eq!(dock.session().stamp(), stamp);
 
         let pan = control(&frame, "Twin pan, left to right value").0;
@@ -2725,7 +2726,7 @@ mod tests {
         control(&frame, "Twin automation · Pan");
         let morph = control(&frame, "Morph").0;
         dock.frame(vec![action(morph, Action::Focus, None)]);
-        control(&dock.frame(vec![]), "Twin automation · lo.morph");
+        control(&dock.frame(vec![]), "Twin automation · Lower · Morph");
         assert_eq!(dock.session().stamp(), stamp);
 
         let frame = dock.frame(vec![]);

@@ -24,6 +24,7 @@ mod recorded;
 mod sampler;
 mod space;
 mod strata;
+mod twin_chain;
 mod utility;
 
 const POP_OUT: &str = "Audio Effect Rack: このデバイスを別ウィンドウで開く";

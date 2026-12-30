@@ -1197,6 +1197,11 @@ impl Renderer {
                 session_audio,
                 silent_monitor_inputs,
                 routing_activity,
+                #[cfg(any(
+                    unix,
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                ))]
+                hosted_clock,
                 ..
             } = self;
             let activity = routing_activity.as_ref().map(|activity| activity.block());
@@ -1232,6 +1237,13 @@ impl Renderer {
             };
             let session_meter = midi.as_ref().and_then(|midi| midi.player.scene_meter());
             effects.set_session_meter(start, session_meter, clocks);
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            if let Some(clock) = hosted_clock {
+                clock.set_scene_meter(session_meter);
+            }
             let click = (!preview)
                 .then_some(metronome.as_mut())
                 .flatten()

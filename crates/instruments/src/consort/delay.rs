@@ -99,6 +99,11 @@ impl Delay {
         self.ping = params.dlyping > 0.5;
     }
 
+    /// The longer line's length in frames of the delay's own rate.
+    pub(super) fn flight(&self) -> u64 {
+        self.time.into_iter().fold(0.0, f32::max) as u64
+    }
+
     pub(super) fn times_ms(&self) -> [f32; 2] {
         self.time.map(|frames| frames.max(0.0) / self.rate * 1000.0)
     }

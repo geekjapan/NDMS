@@ -36,10 +36,12 @@ pub use twin::authoring as twin_authoring;
 
 mod scope;
 pub mod soundfont;
+mod twin_input;
 mod volt;
 
 pub use scope::{InstrumentScope, MOSAIC_SCOPE_VALUES, TWIN_SCOPE_VALUES};
 use scope::{ScopeTiming, SynthScope};
+pub use twin_input::TwinInput;
 
 pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
@@ -56,7 +58,7 @@ pub use mosaic::{
 };
 pub use pendulum::{
     PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumBar, PendulumSnapshot,
-    PendulumWall,
+    PendulumSwing, PendulumWall,
 };
 
 use std::fs::File;
@@ -68,6 +70,7 @@ use ndms_effects::{ActionQueue, ActionSender, DeviceAction, EffectObserver};
 use ndms_media::{Audio, MediaError};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::{ProjectDocument, ProjectError};
+use ndms_transport::MeterMarker;
 use rayon_core::ThreadPool;
 use serde_json::Value;
 use thiserror::Error;
@@ -317,6 +320,9 @@ pub(crate) trait VoiceEngine: Send {
     fn part_output(&self, _: usize, _: bool) -> Option<&[[f32; 2]]> {
         None
     }
+    fn is_twin(&self) -> bool {
+        false
+    }
     /// LFOs with a live position, three to a part.
     fn lfo_count(&self) -> usize {
         0
@@ -346,6 +352,7 @@ pub(crate) trait VoiceEngine: Send {
     fn set_transport(&mut self, _: f64, samples_per_beat: f64, _: bool) {
         self.set_samples_per_beat(samples_per_beat);
     }
+    fn set_scene_meter(&mut self, _: Option<MeterMarker>) {}
 }
 
 pub const SAMPLE_PLAYHEADS: usize = 8;
@@ -985,6 +992,14 @@ impl Instrument {
         }
     }
 
+    /// The signature a launched scene set. It replaces the song's own until the song has
+    /// signature markers, and holds from the next `set_transport` on.
+    pub fn set_scene_meter(&mut self, meter: Option<MeterMarker>) {
+        if let Some(device) = &mut self.device {
+            device.set_scene_meter(meter);
+        }
+    }
+
     /// Bind a wheel to this instance before publishing the graph to audio.
     pub fn enable_pitch_wheel(&mut self) -> Option<PitchWheel> {
         self.device.as_deref_mut()?.pitch_preview()?;
@@ -1121,6 +1136,10 @@ impl Instrument {
 
     pub fn part_output(&self, part: usize, pre: bool) -> Option<&[[f32; 2]]> {
         self.device.as_ref()?.part_output(part, pre)
+    }
+
+    fn is_twin(&self) -> bool {
+        self.device.as_ref().is_some_and(|device| device.is_twin())
     }
 
     pub fn active_voices(&self) -> Option<usize> {
