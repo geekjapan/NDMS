@@ -191,10 +191,18 @@ fn show_loading(ui: &mut Ui, progress: MosaicProgress) {
     .on_hover_text("Decoded audio / estimated total in memory");
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Zones,
+    Pitch,
+    Groups,
+}
+
 #[derive(Clone, Default)]
 struct Selection {
     group: usize,
-    groups: bool,
+    tab: Tab,
     release: bool,
     zone: Option<usize>,
 }
@@ -272,9 +280,11 @@ impl Editor {
             if !mini {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.selectable_value(&mut selection.groups, false, loc("Zones"));
-                    ui.selectable_value(&mut selection.groups, true, "Groups");
-                    if !selection.groups {
+                    ui.spacing_mut().button_padding.x = 3.0;
+                    ui.selectable_value(&mut selection.tab, Tab::Zones, loc("Zones"));
+                    ui.selectable_value(&mut selection.tab, Tab::Pitch, loc("Pitch"));
+                    ui.selectable_value(&mut selection.tab, Tab::Groups, loc("Groups"));
+                    if selection.tab != Tab::Groups {
                         for (release, label) in [(false, "Attack"), (true, "Release")] {
                             ui.add_enabled_ui(zones.iter().any(|z| z.release == release), |ui| {
                                 ui.selectable_value(&mut selection.release, release, label);
@@ -282,7 +292,7 @@ impl Editor {
                         }
                     }
                 });
-                if selection.groups {
+                if selection.tab == Tab::Groups {
                     ui.push_id(stamp.revision, |ui| {
                         groups::show(ui, layout, &mut selection.group, target, commands);
                         groups::performance(ui, params, target, stamp, commands);
@@ -353,115 +363,162 @@ impl Editor {
                     let preview = gesture
                         .filter(|gesture| gesture.index == selected)
                         .map_or(zone, |gesture| gesture.preview);
-                    let open_sample = rail::summary(ui, layout, preview);
-                    ui.push_id((selected, stamp.revision), |ui| {
-                        ui.add_enabled_ui(gesture.is_none(), |ui| {
-                            let mut number = |name, value, range, speed, decimals| {
-                                ui.horizontal(|ui| {
-                                    let changed =
-                                        mixer::number(ui, value, range, speed, decimals, name);
-                                    ui.add(egui::Label::new(name).truncate());
-                                    changed
-                                })
-                                .inner
-                            };
-                            let mut midi_number = |name, value: u8, lo: u8, hi: u8| {
-                                number(name, value.into(), lo.into()..=hi.into(), 0.25, 0)
-                                    .map(|value| value.round() as u8)
-                            };
-                            let mut changes = MosaicZoneEdit {
-                                key_lo: midi_number("Key low", preview.keys[0], 0, preview.keys[1]),
-                                key_hi: midi_number(
-                                    "Key high",
-                                    preview.keys[1],
-                                    preview.keys[0],
-                                    127,
-                                ),
-                                velocity_lo: midi_number(
-                                    "Velocity low",
-                                    preview.velocities[0],
-                                    0,
-                                    preview.velocities[1],
-                                ),
-                                velocity_hi: midi_number(
-                                    "Velocity high",
-                                    preview.velocities[1],
-                                    preview.velocities[0],
-                                    127,
-                                ),
-                                root: midi_number("Zone root", zone.root, 0, 127),
-                                tune_cents: number(
-                                    "Zone tune (cents)",
-                                    zone.tune_cents.into(),
-                                    -100.0..=100.0,
-                                    0.25,
-                                    0,
-                                ),
-                                gain_db: number(
-                                    "Zone gain (dB)",
-                                    zone.gain_db.into(),
-                                    -48.0..=24.0,
-                                    0.1,
-                                    1,
-                                ),
-                                pan: number("Zone pan", zone.pan.into(), -1.0..=1.0, 0.01, 2),
-                                ..Default::default()
-                            };
-                            groups::layer(ui, layout, selected, &mut changes);
-                            if let Some(release) = changes.release {
-                                selection.release = release;
-                            }
-                            if changes != MosaicZoneEdit::default() {
-                                commands.push(target.command(MosaicEdit::Zone {
-                                    index: selected,
-                                    changes: Some(changes),
-                                }));
-                            }
-                            // Pitch tools: MosaicInstrumentCard.cs 633-641.
-                            let playing = activity.and_then(MosaicActivity::note);
-                            if let Some(root) =
-                                super::sampler::keyboard::show(ui, zone.root, None, playing)
-                                && root != zone.root
-                            {
-                                commands.push(target.command(MosaicEdit::Zone {
-                                    index: selected,
-                                    changes: Some(MosaicZoneEdit {
-                                        root: Some(root),
-                                        ..Default::default()
-                                    }),
-                                }));
-                            }
-                            let detected = zone.named_root;
-                            let button = egui::Button::new(loc("Detect from file name"))
-                                .selected(detected == Some(zone.root));
-                            if ui
-                                .add_enabled(detected.is_some(), button)
-                                .on_hover_text(loc("Make the note in the zone's file name its root"))
-                                .clicked()
-                                && let Some(root) = detected
-                            {
-                                commands.push(target.command(MosaicEdit::Zone {
-                                    index: selected,
-                                    changes: Some(MosaicZoneEdit {
-                                        root: Some(root),
-                                        ..Default::default()
-                                    }),
-                                }));
-                            }
+                    if selection.tab == Tab::Pitch {
+                        // Pitch tab: MosaicInstrumentCard.cs 633-645.
+                        ui.push_id(("pitch-tab", selected, stamp.revision), |ui| {
+                            ui.add_enabled_ui(gesture.is_none(), |ui| {
+                                let playing = activity.and_then(MosaicActivity::note);
+                                if let Some(root) =
+                                    super::sampler::keyboard::show(ui, zone.root, None, playing)
+                                    && root != zone.root
+                                {
+                                    commands.push(target.command(MosaicEdit::Zone {
+                                        index: selected,
+                                        changes: Some(MosaicZoneEdit {
+                                            root: Some(root),
+                                            ..Default::default()
+                                        }),
+                                    }));
+                                }
+                                let detected = zone.named_root;
+                                let button = egui::Button::new(loc("Detect from file name"))
+                                    .selected(detected == Some(zone.root));
+                                if ui
+                                    .add_enabled(detected.is_some(), button)
+                                    .on_hover_text(loc(
+                                        "Make the note in the zone's file name its root",
+                                    ))
+                                    .clicked()
+                                    && let Some(root) = detected
+                                {
+                                    commands.push(target.command(MosaicEdit::Zone {
+                                        index: selected,
+                                        changes: Some(MosaicZoneEdit {
+                                            root: Some(root),
+                                            ..Default::default()
+                                        }),
+                                    }));
+                                }
+                                let mut number = |name, value, range, speed, decimals| {
+                                    ui.horizontal(|ui| {
+                                        let changed =
+                                            mixer::number(ui, value, range, speed, decimals, name);
+                                        ui.add(egui::Label::new(name).truncate());
+                                        changed
+                                    })
+                                    .inner
+                                };
+                                let changes = MosaicZoneEdit {
+                                    root: number(
+                                        "Zone root",
+                                        zone.root.into(),
+                                        0.0..=127.0,
+                                        0.25,
+                                        0,
+                                    )
+                                    .map(|value| value.round() as u8),
+                                    tune_cents: number(
+                                        "Zone tune (cents)",
+                                        zone.tune_cents.into(),
+                                        -100.0..=100.0,
+                                        0.25,
+                                        0,
+                                    ),
+                                    ..Default::default()
+                                };
+                                if changes != MosaicZoneEdit::default() {
+                                    commands.push(target.command(MosaicEdit::Zone {
+                                        index: selected,
+                                        changes: Some(changes),
+                                    }));
+                                }
+                            });
                         });
-                    });
-                    self.waveform.playhead = activity.and_then(|now| now.position(selected));
-                    let wave = ui.push_id(selected, |ui| {
-                        let selection = (stamp, target, selected);
-                        self.waveform
-                            .show(ui, session, selection, zone.loop_mode, commands);
-                    });
-                    ui.push_id(("sample-tools", selected, stamp.revision), |ui| {
-                        let key = (stamp, target, selected);
-                        self.waveform.tools(ui, key, zone.crossfade, commands);
-                    });
-                    if open_sample {
-                        wave.response.scroll_to_me(Some(egui::Align::Min));
+                    } else {
+                        let open_sample = rail::summary(ui, layout, preview);
+                        ui.push_id((selected, stamp.revision), |ui| {
+                            ui.add_enabled_ui(gesture.is_none(), |ui| {
+                                let mut number = |name, value, range, speed, decimals| {
+                                    ui.horizontal(|ui| {
+                                        let changed =
+                                            mixer::number(ui, value, range, speed, decimals, name);
+                                        ui.add(egui::Label::new(name).truncate());
+                                        changed
+                                    })
+                                    .inner
+                                };
+                                let mut midi_number = |name, value: u8, lo: u8, hi: u8| {
+                                    number(name, value.into(), lo.into()..=hi.into(), 0.25, 0)
+                                        .map(|value| value.round() as u8)
+                                };
+                                let mut changes = MosaicZoneEdit {
+                                    key_lo: midi_number(
+                                        "Key low",
+                                        preview.keys[0],
+                                        0,
+                                        preview.keys[1],
+                                    ),
+                                    key_hi: midi_number(
+                                        "Key high",
+                                        preview.keys[1],
+                                        preview.keys[0],
+                                        127,
+                                    ),
+                                    velocity_lo: midi_number(
+                                        "Velocity low",
+                                        preview.velocities[0],
+                                        0,
+                                        preview.velocities[1],
+                                    ),
+                                    velocity_hi: midi_number(
+                                        "Velocity high",
+                                        preview.velocities[1],
+                                        preview.velocities[0],
+                                        127,
+                                    ),
+                                    root: midi_number("Zone root", zone.root, 0, 127),
+                                    tune_cents: number(
+                                        "Zone tune (cents)",
+                                        zone.tune_cents.into(),
+                                        -100.0..=100.0,
+                                        0.25,
+                                        0,
+                                    ),
+                                    gain_db: number(
+                                        "Zone gain (dB)",
+                                        zone.gain_db.into(),
+                                        -48.0..=24.0,
+                                        0.1,
+                                        1,
+                                    ),
+                                    pan: number("Zone pan", zone.pan.into(), -1.0..=1.0, 0.01, 2),
+                                    ..Default::default()
+                                };
+                                groups::layer(ui, layout, selected, &mut changes);
+                                if let Some(release) = changes.release {
+                                    selection.release = release;
+                                }
+                                if changes != MosaicZoneEdit::default() {
+                                    commands.push(target.command(MosaicEdit::Zone {
+                                        index: selected,
+                                        changes: Some(changes),
+                                    }));
+                                }
+                            });
+                        });
+                        self.waveform.playhead = activity.and_then(|now| now.position(selected));
+                        let wave = ui.push_id(selected, |ui| {
+                            let selection = (stamp, target, selected);
+                            self.waveform
+                                .show(ui, session, selection, zone.loop_mode, commands);
+                        });
+                        ui.push_id(("sample-tools", selected, stamp.revision), |ui| {
+                            let key = (stamp, target, selected);
+                            self.waveform.tools(ui, key, zone.crossfade, commands);
+                        });
+                        if open_sample {
+                            wave.response.scroll_to_me(Some(egui::Align::Min));
+                        }
                     }
                 }
             };
@@ -548,12 +605,11 @@ pub(crate) fn take_audition(ctx: &egui::Context, session: &ProjectSession) -> Op
         return None;
     }
     match held.target {
-        Target::Track { track, device } => {
-            (session.device_id(track, DeviceKind::Instrument, 0) == Some(device))
-                .then(|| session.track_index(track))
-                .flatten()
-                .map(|index| (index, held.pitch))
-        }
+        Target::Track { track, device } => (session.device_id(track, DeviceKind::Instrument, 0)
+            == Some(device))
+        .then(|| session.track_index(track))
+        .flatten()
+        .map(|index| (index, held.pitch)),
         Target::Rack { rack, .. } => (0..)
             .map_while(|index| Some((index, session.track_id(index)?)))
             .find(|(_, track)| session.device_id(*track, DeviceKind::Instrument, 0) == Some(rack))
@@ -600,7 +656,11 @@ fn show_mini_footer(
             loc("Empty").to_owned()
         } else {
             let z = tr.count("{0} zones", "{0} zone", zones.len());
-            let l = tr.count("{0} layers", "{0} layer", layout.summary.velocity_layers.max(1));
+            let l = tr.count(
+                "{0} layers",
+                "{0} layer",
+                layout.summary.velocity_layers.max(1),
+            );
             tr.format("{0} · {1}", &[&z, &l])
         };
         let color = if all_missing {

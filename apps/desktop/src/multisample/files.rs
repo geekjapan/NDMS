@@ -15,7 +15,8 @@ use eframe::egui::Context;
 use ndms_instruments::mosaic_sfz;
 use ndms_mcp::{SfzSamples, multisample_pitch, multisample_pitches_wanted};
 use ndms_session::{
-    EditPreview, MosaicSample, PreparedFactoryMosaicPreset, PreparedMosaicPresetProgram, TrackId,
+    Command, CommandSnapshot, DeviceKind, EditPreview, PreparedFactoryMosaicPreset, TrackId,
+    TrackKind, TrackReservation,
 };
 
 use crate::devices_editor::open_sample;
@@ -299,6 +300,16 @@ pub(super) struct Load {
     pub(super) samples: Vec<PathBuf>,
 }
 
+pub(super) enum PreviewDestination {
+    Replace(TrackId),
+    NewTrack(TrackReservation),
+}
+
+pub(super) struct PreviewTarget {
+    pub(super) snapshot: CommandSnapshot,
+    pub(super) destination: PreviewDestination,
+}
+
 pub(super) struct Created {
     pub(super) count: usize,
     pub(super) name: String,
@@ -311,7 +322,7 @@ pub(super) fn create(
     folder: &Path,
     drafts: &[Draft],
     load: &Load,
-    target: Option<PreparedMosaicPresetProgram>,
+    target: Option<PreviewTarget>,
     progress: &Progress,
 ) -> Result<Created, String> {
     let failed = |error: std::io::Error| format!("Could not save the presets: {error}");
@@ -414,7 +425,7 @@ pub(super) fn reference(path: &Path, samples: Option<&Path>) -> String {
 fn prepare_with_preview(
     program: &str,
     paths: &[PathBuf],
-    target: Option<PreparedMosaicPresetProgram>,
+    target: Option<PreviewTarget>,
     progress: &Progress,
 ) -> Result<(PreparedFactoryMosaicPreset, Option<(EditPreview, TrackId)>), String> {
     let mut samples = SfzSamples::default();
@@ -439,10 +450,55 @@ fn prepare_with_preview(
     } else {
         program
     };
-    let files: Vec<MosaicSample> = samples.into_files().into_iter().map(Into::into).collect();
-    let preview = target.and_then(|target| target.prepare(Some(&program), files.clone(), &[]).ok());
-    let preset = PreparedFactoryMosaicPreset::from_import(program, files, Vec::new())
-        .map_err(|error| error.to_string())?;
+    let preset =
+        PreparedFactoryMosaicPreset::from_import(program, samples.into_files(), Vec::new())
+            .map_err(|error| error.to_string())?;
+    let preview = target.and_then(|target| {
+        let (track, commands) = match target.destination {
+            PreviewDestination::Replace(track) => (
+                track,
+                vec![Command::LoadFactoryMosaicPreset {
+                    track,
+                    chain: None,
+                    preset: preset.clone(),
+                }],
+            ),
+            PreviewDestination::NewTrack(reservation) => {
+                let track = reservation.id();
+                (
+                    track,
+                    vec![
+                        Command::CreateReservedTrack {
+                            reservation,
+                            kind: TrackKind::Instrument,
+                            name: TrackKind::DEFAULT_INSTRUMENT_NAME.to_owned(),
+                        },
+                        Command::InsertDevice {
+                            track,
+                            kind: DeviceKind::Instrument,
+                            builtin_kind: 17,
+                            index: 0,
+                        },
+                        Command::LoadFactoryMosaicPreset {
+                            track,
+                            chain: None,
+                            preset: preset.clone(),
+                        },
+                        Command::CreateMidiClip {
+                            track,
+                            start_beat: 0.0,
+                            length_beats: 4.0,
+                        },
+                    ],
+                )
+            }
+        };
+        target
+            .snapshot
+            .preview(&commands)
+            .ok()
+            .map(|preview| (preview, track))
+    });
     Ok((preset, preview))
 }
 

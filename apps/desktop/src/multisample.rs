@@ -32,7 +32,7 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use files::Gate;
-use files::{Created, Draft, Found, Job, Load, Samples};
+use files::{Created, Draft, Found, Job, Load, PreviewDestination, PreviewTarget, Samples};
 pub(crate) use files::{is_audio, prepare_single};
 
 const REQUEST: &str = "create-multisample";
@@ -285,14 +285,13 @@ impl Window {
             self.phase = Phase::Failed(loc("The preset folder is not available.").into());
             return;
         };
-        let track_name = drafts
-            .first()
-            .map(|draft| draft.name.as_str())
-            .unwrap_or("Mosaic");
-        let target = session
-            .prepare_mosaic_preset(session.stamp(), track, None, track_name)
-            .ok()
-            .flatten();
+        let target = Some(PreviewTarget {
+            snapshot: session.command_snapshot(),
+            destination: match track {
+                Some(track) => PreviewDestination::Replace(track),
+                None => PreviewDestination::NewTrack(session.reserve_track()),
+            },
+        });
         let folder = presets.join(PRESETS).join(files::file_name(&self.folder));
         let job = Job::start(ctx, move |progress| {
             files::create(&folder, &drafts, &load, target, progress)

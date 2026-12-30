@@ -542,3 +542,64 @@ fn file_backed_samples_play_save_and_leave_with_the_edit() {
     let reopened = ProjectDocument::open(&bundle).unwrap();
     assert_eq!(render(&reopened), pcm);
 }
+
+#[test]
+fn f1273_4096_zone_preview_commits_in_a_single_step() {
+    use std::fmt::Write;
+    use std::time::Instant;
+
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let audio = Arc::new(Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.2; 2]; 64],
+    });
+    let sample = PreparedAudio::stage(audio, 1).unwrap();
+    let samples = vec![sample; 4096];
+    let mut program = String::from("mosaic 1\ngroup\n");
+    for i in 0..4096usize {
+        writeln!(program, "file bundleSample:{i}").unwrap();
+        let note = 36 + (i / 64) as u8;
+        writeln!(
+            program,
+            "zone f={i} root={note} klo={note} khi={note} seq={}",
+            i % 64 + 1
+        )
+        .unwrap();
+    }
+    let preset =
+        ndms_session::PreparedFactoryMosaicPreset::from_import(program, samples, Vec::new())
+            .unwrap();
+    let reservation = session.reserve_track();
+    let track = reservation.id();
+    let commands = vec![
+        ndms_session::Command::CreateReservedTrack {
+            reservation,
+            kind: ndms_session::TrackKind::Instrument,
+            name: ndms_session::TrackKind::DEFAULT_INSTRUMENT_NAME.to_owned(),
+        },
+        ndms_session::Command::InsertDevice {
+            track,
+            kind: ndms_session::DeviceKind::Instrument,
+            builtin_kind: 17,
+            index: 0,
+        },
+        ndms_session::Command::LoadFactoryMosaicPreset {
+            track,
+            chain: None,
+            preset,
+        },
+        ndms_session::Command::CreateMidiClip {
+            track,
+            start_beat: 0.0,
+            length_beats: 4.0,
+        },
+    ];
+    let t0 = Instant::now();
+    let preview = session.command_snapshot().preview(&commands).unwrap();
+    let preview_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1 = Instant::now();
+    session.commit_preview(preview).unwrap();
+    let commit_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("4096-zone preview={preview_ms:.2}ms commit_preview={commit_ms:.2}ms");
+    assert_eq!(session.mosaic_zone_layout(track).unwrap().len(), 4096);
+}
