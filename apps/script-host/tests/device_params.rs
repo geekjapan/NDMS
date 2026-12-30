@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -208,14 +211,12 @@ fn caught_malformed_or_unauthorized_writes_reject_the_run() {
             "#
         );
         host.approve(Fingerprint::of(&source).unwrap());
-        let run = host.prepare(&session, &source, json!({})).unwrap();
-        assert!(
-            matches!(
-                host.execute(run, &Cancellation::default()),
-                Err(ScriptError::Rejected(message)) if message == reason
-            ),
-            "{access} {args}"
-        );
+        let refusal = refused(&source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host.prepare(&session, source, json!({})).unwrap();
+            host.execute(run, &Cancellation::default())
+        });
+        assert_eq!(refusal, reason, "{access} {args}");
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &original);
         assert!(!session.can_undo());
@@ -351,12 +352,13 @@ fn eq3_invalid_named_or_raw_arguments_reject_the_script_run() {
         "#
         );
         host.approve(Fingerprint::of(&source).unwrap());
-        let run = host.prepare(&session, &source, json!({})).unwrap();
-        assert!(
-            matches!(
-                host.execute(run, &Cancellation::default()),
-                Err(ScriptError::Rejected(message)) if message == "invalid built-in device parameter edit"
-            ),
+        let refusal = refused(&source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host.prepare(&session, source, json!({})).unwrap();
+            host.execute(run, &Cancellation::default())
+        });
+        assert_eq!(
+            refusal, "invalid built-in device parameter edit",
             "{invalid}"
         );
         assert_eq!(session.stamp(), stamp);

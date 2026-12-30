@@ -2,19 +2,15 @@
 // Adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::{Account, Error, JobContext, Token};
-use ndms_assistant::{ModelAddress, ModelProtocol, Network};
+use ndms_network::Network;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
-    sync::{
-        Mutex,
-        mpsc::{Receiver, RecvTimeoutError, TryRecvError},
-    },
+    sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError},
     time::{Duration, Instant},
 };
 use ureq::{
-    Agent, Body,
-    http::{HeaderValue, Method, Request, Response, Uri, header::AUTHORIZATION},
+    Body,
+    http::{HeaderValue, Method, Request, Response, header::AUTHORIZATION},
 };
 
 pub(super) const DEVICE_PAGE: &str = "https://github.com/login/device";
@@ -41,46 +37,14 @@ pub(super) trait Http: Send + Sync {
     }
 }
 
-/// The way to GitHub, through the system's proxy if there is one. Each host has its own agent,
-/// because `no_proxy` may name only one of them.
-#[derive(Default)]
-pub(super) struct Web {
-    network: Network,
-    agents: Mutex<HashMap<String, Agent>>,
-}
-
-impl Web {
-    #[cfg(test)]
-    pub(super) fn new(network: Network) -> Self {
-        Self {
-            network,
-            ..Self::default()
-        }
-    }
-
-    /// Reads the system's certificates the first time, so call it off the UI thread.
-    pub(super) fn agent(&self, uri: &Uri) -> Result<Agent, Error> {
-        let host = uri.host().ok_or(Error::Failed)?;
-        let mut agents = self.agents.lock().map_err(|_| Error::Failed)?;
-        if let Some(agent) = agents.get(host) {
-            return Ok(agent.clone());
-        }
-        let address = ModelAddress::parse(&format!("https://{host}"), ModelProtocol::OpenAi)
-            .map_err(|_| Error::Failed)?;
-        let config = self.network.config(&address);
-        let agent = config
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(25)))
-            .build()
-            .new_agent();
-        agents.insert(host.to_owned(), agent.clone());
-        Ok(agent)
-    }
-}
-
-impl Http for Web {
+impl Http for Network {
     fn send(&self, request: Request<Vec<u8>>) -> Result<Response<Body>, Error> {
-        let agent = self.agent(request.uri())?;
+        let config = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(25)));
+        let agent = self.agent(&request.uri().to_string(), config);
         let response = if request.method() == Method::GET {
             agent.run(request.map(|_| ()))
         } else {

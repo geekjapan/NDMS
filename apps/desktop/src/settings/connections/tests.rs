@@ -17,6 +17,16 @@ use ureq::{
     http::{Request, Response},
 };
 
+#[test]
+fn f2082_github_is_reached_through_the_proxy() {
+    let asked = crate::settings::updates::tests::asked_of_a_proxy(|network| {
+        let request = Request::post("https://github.com/login/device/code");
+        let answer = network.send(request.body(Vec::new()).unwrap());
+        assert!(matches!(answer, Err(Error::Failed)));
+    });
+    assert_eq!(asked, "CONNECT github.com:443 HTTP/1.1");
+}
+
 const DUMMY: &str = "dummy-only";
 fn challenge() -> Value {
     json!({"user_code":"MOCK-CODE", "device_code":"device-only", "interval":3, "expires_in":900,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::settings::loc;
+use crate::settings::{Translation, loc};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -63,6 +63,8 @@ enum CopyOrigin {
 
 pub(super) struct Draft {
     asset: ScriptAsset,
+    /// What the project, or an untouched new editor, holds. Any difference is unsaved work.
+    saved: ScriptAsset,
     reviewed: Option<ScriptAsset>,
     save_graph_edits: bool,
     check: Option<check::Check>,
@@ -133,18 +135,28 @@ impl Draft {
         self.patch_graph.tools_changed();
     }
 
+    pub(super) fn name(&self) -> &str {
+        &self.asset.name
+    }
+
+    pub(super) fn reviews_proposal(&self) -> bool {
+        self.mcp_review.is_some()
+    }
+
     fn new() -> Self {
+        let asset = ScriptAsset {
+            id: new_script_id(),
+            name: String::new(),
+            kind: ScriptAssetKind::Script,
+            source: String::new(),
+            version: 1,
+            enabled: true,
+            author: None,
+            description: None,
+        };
         Self {
-            asset: ScriptAsset {
-                id: new_script_id(),
-                name: String::new(),
-                kind: ScriptAssetKind::Script,
-                source: String::new(),
-                version: 1,
-                enabled: true,
-                author: None,
-                description: None,
-            },
+            saved: asset.clone(),
+            asset,
             reviewed: None,
             save_graph_edits: true,
             check: None,
@@ -171,20 +183,22 @@ impl Draft {
             Some("toolPatch") => ScriptAssetKind::ToolPatch,
             _ => ScriptAssetKind::Script,
         };
+        let asset = ScriptAsset {
+            id: entry["id"].as_str().expect("checked Nota ID").into(),
+            kind,
+            name: original.name().into(),
+            source: original.source().into(),
+            version: entry["version"]
+                .as_u64()
+                .and_then(|value| value.try_into().ok())
+                .unwrap_or(1),
+            enabled: original.enabled(),
+            author: entry["author"].as_str().map(str::to_owned),
+            description: entry["description"].as_str().map(str::to_owned),
+        };
         Ok(Self {
-            asset: ScriptAsset {
-                id: entry["id"].as_str().expect("checked Nota ID").into(),
-                kind,
-                name: original.name().into(),
-                source: original.source().into(),
-                version: entry["version"]
-                    .as_u64()
-                    .and_then(|value| value.try_into().ok())
-                    .unwrap_or(1),
-                enabled: original.enabled(),
-                author: entry["author"].as_str().map(str::to_owned),
-                description: entry["description"].as_str().map(str::to_owned),
-            },
+            saved: asset.clone(),
+            asset,
             reviewed: None,
             save_graph_edits: true,
             check: None,
@@ -242,6 +256,35 @@ impl Draft {
             asset.name = format!("{}{suffix}", base.trim_end());
         }
         draft
+    }
+
+    /// Typed text that the project does not hold yet. A proposal keeps its own record.
+    fn unsaved(&self) -> bool {
+        self.mcp_review.is_none() && self.asset != self.saved
+    }
+
+    /// Store the text as it is. A patch that does not compile yet is still the owner's work, and
+    /// Nota writes it too (PatchEditor.cs 220-228). It cannot run before it is valid.
+    fn typed(&self, session: &ProjectSession) -> Result<Command, String> {
+        let mut command = self.checked_command(session, false)?;
+        if let Command::PutScript { asset } = &mut command
+            && asset.name.trim().is_empty()
+        {
+            asset.name = "New script".into();
+        }
+        Ok(command)
+    }
+
+    /// The same editor after the open project was written.
+    fn after_save(mut self, session: &ProjectSession) -> Self {
+        if let Some(moved) = self
+            .original
+            .as_ref()
+            .and_then(|original| original.after_save(session).ok())
+        {
+            self.original = Some(moved);
+        }
+        self
     }
 
     fn is_new_source(&self) -> bool {
@@ -386,6 +429,18 @@ impl Draft {
                         self.patch_graph.source_changed();
                     }
                 });
+            if let Some(editor) = *source_editor {
+                let text = super::code_editor::status(ui.ctx(), editor, &asset.source);
+                let version = Translation::shared(ui.ctx())
+                    .format("Version {0}", &[&asset.version.to_string()]);
+                let draft = if mcp_review.is_some() {
+                    format!(" · {}", loc("Draft"))
+                } else {
+                    String::new()
+                };
+                let text = format!("{text} · {version}{draft}");
+                ui.label(theme::secondary(text));
+            }
         }
         ui.horizontal_wrapped(|ui| {
             if mcp_review.is_none()
@@ -567,6 +622,23 @@ impl Draft {
         remove: bool,
         tools: Option<&[Arc<CallableTool>]>,
     ) -> Result<Command, String> {
+        let command = self.checked_command(session, remove)?;
+        if !remove
+            && self.asset.kind == ScriptAssetKind::ToolPatch
+            && (self.patch_graph.edited || self.mcp_review.is_some())
+        {
+            match tools {
+                Some(tools) => {
+                    ndms_scripts::preview_tool_patch_with_tools(&self.asset.source, tools)
+                }
+                None => ndms_scripts::validate_reviewable_tool_patch(&self.asset.source),
+            }
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(command)
+    }
+
+    fn checked_command(&self, session: &ProjectSession, remove: bool) -> Result<Command, String> {
         if let Some(review) = &self.mcp_review {
             if remove {
                 return Err("A proposed draft cannot remove a script.".into());
@@ -611,17 +683,6 @@ impl Draft {
             self.original.as_ref(),
         ) {
             return Err("This script ID is already in use. Close and reopen this draft.".into());
-        }
-        if self.asset.kind == ScriptAssetKind::ToolPatch
-            && (self.patch_graph.edited || self.mcp_review.is_some())
-        {
-            match tools {
-                Some(tools) => {
-                    ndms_scripts::preview_tool_patch_with_tools(&self.asset.source, tools)
-                }
-                None => ndms_scripts::validate_reviewable_tool_patch(&self.asset.source),
-            }
-            .map_err(|error| error.to_string())?;
         }
         Ok(Command::PutScript {
             asset: self.asset.clone(),
@@ -707,7 +768,7 @@ impl ScriptPanel {
         {
             draft
                 .patch_graph
-                .history_shortcuts(ctx, &mut draft.asset.source);
+                .history_shortcuts(ctx, &mut draft.asset.source, &draft.asset.name);
         }
     }
 
@@ -979,7 +1040,7 @@ impl ScriptPanel {
     }
 
     /// Closing a review decides its proposal. Holding it is a separate choice.
-    fn close_editor(&mut self) {
+    pub(super) fn close_editor(&mut self) {
         if let Some(review) = self.draft.take().and_then(|draft| draft.mcp_review) {
             self.mcp_drafts.decide(review.draft);
         }
@@ -1103,6 +1164,66 @@ impl ScriptPanel {
         Ok(())
     }
 
+    fn recheck_library_twin(&self) -> Result<(), String> {
+        let (entry, _) = self
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.library_twin.as_ref())
+            .ok_or("There is no library version.")?;
+        self.library.recheck(entry).map(drop)
+    }
+
+    /// Apply the editor's command. Approval of any other text ends. Returns whether the project
+    /// already held exactly this script.
+    fn store_draft(
+        &mut self,
+        session: &mut ProjectSession,
+        command: Command,
+        remove: bool,
+    ) -> Result<bool, String> {
+        let draft = self.draft.as_ref().ok_or("Open a script editor first.")?;
+        let unchanged = !remove
+            && draft
+                .original
+                .as_ref()
+                .and_then(BundleScript::project_index)
+                .and_then(|index| Draft::open(session, index).ok())
+                .is_some_and(|saved| saved.asset == draft.asset);
+        if !unchanged {
+            session
+                .apply(session.stamp(), &[command])
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(original) = &draft.original
+            && original.verify_session(session).is_err()
+        {
+            Self::withdraw_kept(&mut self.kept, &mut self.script_calls, original);
+            self.project_trust.revoke(original);
+        }
+        if let Some(review) = &mut self.review
+            && review.verify(session).is_err()
+        {
+            review.revoke();
+        }
+        Ok(unchanged)
+    }
+
+    /// Go on editing the script that the project now holds.
+    fn adopt_stored_draft(&mut self, session: &ProjectSession) -> Result<usize, String> {
+        let draft = self.draft.as_mut().ok_or("Open a script editor first.")?;
+        let index = entries(session.document())
+            .iter()
+            .position(|entry| entry["id"] == draft.asset.id)
+            .ok_or("Cannot locate the saved script.")?;
+        let saved = Draft::open(session, index)?;
+        draft.saved = saved.asset.clone();
+        draft.asset = saved.asset;
+        draft.original = saved.original;
+        draft.updating_project_from_library = false;
+        draft.confirming_removal = false;
+        Ok(index)
+    }
+
     pub(super) fn author(
         &mut self,
         intent: Intent,
@@ -1122,6 +1243,7 @@ impl ScriptPanel {
                         let mut draft = Draft::new();
                         draft.asset.kind = ScriptAssetKind::ToolPatch;
                         draft.asset.name = "Untitled patch".into();
+                        draft.saved = draft.asset.clone();
                         draft
                     }
                     _ => Draft::new(),
@@ -1175,6 +1297,8 @@ impl ScriptPanel {
                 {
                     draft.asset.id = new_script_id();
                 }
+                // The library still holds an untouched copy.
+                draft.saved = draft.asset.clone();
                 if draft.asset.id.eq_ignore_ascii_case(tool.id()) {
                     draft.library_twin = Some((entry, tool));
                 }
@@ -1260,46 +1384,17 @@ impl ScriptPanel {
                 let remove = matches!(intent, Intent::RemoveDraft);
                 let draft = self.draft.as_ref().ok_or("Open a script editor first.")?;
                 if draft.updating_project_from_library {
-                    let (entry, _) = draft
-                        .library_twin
-                        .as_ref()
-                        .ok_or("There is no library version.")?;
-                    self.library.recheck(entry)?;
+                    self.recheck_library_twin()?;
                 }
                 if keep && draft.mcp_review.is_some() {
                     return Err("Finish reviewing the proposal before running it.".into());
                 }
                 let command = draft.command(session, remove, Some(&self.script_calls))?;
-                let unchanged = !remove
-                    && draft
-                        .original
-                        .as_ref()
-                        .and_then(BundleScript::project_index)
-                        .and_then(|index| Draft::open(session, index).ok())
-                        .is_some_and(|saved| saved.asset == draft.asset);
-                if !unchanged {
-                    session
-                        .apply(session.stamp(), &[command])
-                        .map_err(|error| error.to_string())?;
-                }
-                if let Some(original) = &draft.original
-                    && original.verify_session(session).is_err()
-                {
-                    Self::withdraw_kept(&mut self.kept, &mut self.script_calls, original);
-                    self.project_trust.revoke(original);
-                }
-                if let Some(review) = &mut self.review
-                    && review.verify(session).is_err()
-                {
-                    review.revoke();
-                }
+                let unchanged = self.store_draft(session, command, remove)?;
                 if keep {
-                    let index = entries(session.document())
-                        .iter()
-                        .position(|entry| entry["id"] == draft.asset.id)
-                        .ok_or("Cannot locate the saved script.")?;
-                    let saved = Draft::open(session, index)?;
-                    let bundle = saved.original.expect("opened project script");
+                    let index = self.adopt_stored_draft(session)?;
+                    let draft = self.draft.as_ref().expect("active editor");
+                    let bundle = draft.original.clone().expect("opened project script");
                     if !self.reviewing_editor() || !unchanged {
                         self.revoke_review();
                         self.project_trust.recheck(session, index);
@@ -1310,14 +1405,11 @@ impl ScriptPanel {
                         self.review = Some(review);
                     }
                     let draft = self.draft.as_mut().expect("active editor");
-                    draft.asset = saved.asset;
                     draft.reviewed = Some(draft.asset.clone());
-                    draft.original = Some(bundle);
-                    draft.updating_project_from_library = false;
-                    draft.confirming_removal = false;
                 } else {
                     if remove {
-                        self.mcp_drafts.forget_script(&draft.asset.id);
+                        let id = &self.draft.as_ref().expect("active editor").asset.id;
+                        self.mcp_drafts.forget_script(id);
                     }
                     self.close_editor();
                 }
@@ -1725,7 +1817,7 @@ mod tests {
         );
         approve_and_inspect(&mut panel, &mut session, 1);
         dispatch(&mut panel, &mut session, Intent::StartWatch);
-        assert!(panel.watch.is_some());
+        assert!(panel.listens());
         let ctx = Context::default();
         let frame = |panel: &mut ScriptPanel, session: &mut ProjectSession, beat| {
             panel.poll_with_transport(
@@ -1743,14 +1835,14 @@ mod tests {
         };
         let drain = |panel: &mut ScriptPanel, session: &mut ProjectSession, beat| {
             let limit = Instant::now() + Duration::from_secs(5);
-            while panel.pending.is_some() {
+            while panel.handlers_busy() {
                 assert!(Instant::now() < limit);
                 frame(panel, session, beat);
                 std::thread::sleep(Duration::from_millis(1));
             }
         };
         frame(&mut panel, &mut session, 0.);
-        assert!(panel.pending.is_some());
+        assert!(panel.handlers_busy());
         drain(&mut panel, &mut session, 0.);
         assert_eq!(session.document().manifest()["transport"]["bpm"], 144.);
         let stamp = session
@@ -1760,16 +1852,16 @@ mod tests {
             )
             .unwrap();
         frame(&mut panel, &mut session, 1.);
-        assert!(panel.pending.is_some());
+        assert!(panel.handlers_busy());
         let other_run = panel.script_calls[0].clone();
         dispatch(&mut panel, &mut session, Intent::SetCallable(tool, false));
         assert!(panel.script_calls.is_empty());
-        assert!(panel.watch.is_none());
+        assert!(!panel.listens());
         drain(&mut panel, &mut session, 1.);
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest()["transport"]["bpm"], 130.);
         dispatch(&mut panel, &mut session, Intent::StartWatch);
-        assert!(panel.watch.is_none());
+        assert!(!panel.listens());
         drop(other_run);
     }
 

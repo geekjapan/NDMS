@@ -12,7 +12,7 @@ use crate::settings::input_setup::{InputSetup, channels_enabled};
 use crate::settings::{Language, Preferences, Translation};
 use crate::theme::{quiet_button, secondary};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct InputLayout<'a> {
     pub(super) channels: u16,
     pub(super) active: Option<&'a [bool]>,
@@ -118,56 +118,28 @@ impl<'a> InputLayout<'a> {
     }
 }
 
-const SHARED: &str = "record-input-layout";
-
-/// The input device's channels for the pickers of every view.
-#[derive(PartialEq)]
-pub(crate) struct SharedInput {
+/// The chosen device's inputs, for menus and headers drawn away from the recording state.
+#[derive(Clone)]
+pub(crate) struct SharedInputs {
     channels: u16,
     active: Option<Vec<bool>>,
     names: Vec<String>,
     setup: Option<InputSetup>,
+    known: bool,
 }
 
-impl Default for SharedInput {
-    /// Without a device the pickers offer 1, 2 and 1/2 (InputPickList.cs:34).
-    fn default() -> Self {
+const SHARED: &str = "record-inputs";
+const SETUP: &str = "record-inputs-setup";
+
+impl SharedInputs {
+    fn of(layout: InputLayout<'_>, known: bool) -> Self {
         Self {
-            channels: 2,
-            active: None,
-            names: Vec::new(),
-            setup: None,
-        }
-    }
-}
-
-impl SharedInput {
-    pub(crate) fn of(ctx: &egui::Context) -> Arc<Self> {
-        ctx.data(|data| data.get_temp(egui::Id::new(SHARED)))
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn share(ctx: &egui::Context, layout: Option<InputLayout<'_>>) {
-        let shared = Self::of(ctx);
-        let unchanged = match layout {
-            Some(layout) => {
-                shared.channels == layout.channels
-                    && shared.active.as_deref() == layout.active
-                    && shared.names == layout.names
-                    && shared.setup.as_ref() == layout.setup
-            }
-            None => *shared == Self::default(),
-        };
-        if unchanged {
-            return;
-        }
-        let next = layout.map_or_else(Self::default, |layout| Self {
             channels: layout.channels,
-            active: layout.active.map(<[bool]>::to_vec),
-            names: layout.names.to_vec(),
+            active: layout.active.map(Into::into),
+            names: layout.names.into(),
             setup: layout.setup.cloned(),
-        });
-        ctx.data_mut(|data| data.insert_temp(egui::Id::new(SHARED), Arc::new(next)));
+            known,
+        }
     }
 
     pub(crate) fn layout(&self) -> InputLayout<'_> {
@@ -176,6 +148,44 @@ impl SharedInput {
             active: self.active.as_deref(),
             names: &self.names,
             setup: self.setup.as_ref(),
+        }
+    }
+
+    /// Keeps the device's inputs for this window's menus. True when a menu asked for the setup.
+    pub(crate) fn share(ctx: &egui::Context, layout: Option<InputLayout<'_>>) -> bool {
+        let known = layout.is_some();
+        // Nota offers inputs 1, 2 and 1/2 while it does not know the device.
+        let layout = layout.unwrap_or(InputLayout {
+            channels: 2,
+            active: None,
+            names: &[],
+            setup: None,
+        });
+        ctx.data_mut(|data| {
+            let id = egui::Id::new(SHARED);
+            let kept = data.get_temp::<Arc<Self>>(id);
+            if kept.is_none_or(|kept| kept.known != known || kept.layout() != layout) {
+                data.insert_temp(id, Arc::new(Self::of(layout, known)));
+            }
+            data.remove_temp::<bool>(egui::Id::new(SETUP)).is_some()
+        })
+    }
+
+    pub(crate) fn get(ctx: &egui::Context) -> Option<Arc<Self>> {
+        ctx.data(|data| data.get_temp(egui::Id::new(SHARED)))
+    }
+
+    pub(crate) fn open_setup(ctx: &egui::Context) {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new(SETUP), true));
+        ctx.request_repaint();
+    }
+
+    /// The track's own input, marked when this device cannot give it.
+    pub(crate) fn caption(&self, first: u16, width: u8, language: Language) -> String {
+        if self.known {
+            self.layout().track_caption(first, width, language)
+        } else {
+            self.layout().label(first, width)
         }
     }
 }

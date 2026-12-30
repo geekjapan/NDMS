@@ -463,6 +463,7 @@ fn device_preview_swaps_only_the_requested_curve_without_heap_work() {
         MidiPreview::prepare_device_automation(
             &doc.with_manifest(manifest).unwrap(),
             f64::from(RATE),
+            None,
             node,
             0,
             parameter,

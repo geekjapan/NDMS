@@ -159,7 +159,7 @@ impl Connections {
         // Another name, so that a developer's own ID does not end up in what they build.
         let build = option_env!("NDMS_BUILD_GITHUB_CLIENT_ID");
         let client = github::client_id(start.as_deref(), build).map(|id| Client {
-            http: Arc::new(github::Web::default()),
+            http: Arc::new(ndms_network::Network::default()),
             vault: vault::system(format!("github-themes-{id}"), "NDMS (GitHub themes)"),
             id,
         });

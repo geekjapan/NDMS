@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -210,13 +213,7 @@ fn invalid_role_edits_reject_the_whole_run_even_when_caught() {
             }}}});
         "#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{source}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
     }
     let source = r#"
         tool({can:'read', run() {
@@ -296,7 +293,7 @@ fn replacing_an_external_midi_instrument_releases_its_saved_role_in_the_same_run
 #[test]
 fn failure_in_a_later_command_rolls_back_creation_on_an_empty_project() {
     let host = host();
-    let mut session = ProjectSession::new(ProjectDocument::new());
+    let session = ProjectSession::new(ProjectDocument::new());
     let before = session.document().manifest().clone();
     let stamp = session.stamp();
     let cancel = Cancellation::default();
@@ -308,10 +305,10 @@ fn failure_in_a_later_command_rolls_back_creation_on_an_empty_project() {
             nota.set_loop({enabled:true, startBeat:5, endBeat:4});
         }});
     "#;
-    let staged = stage(&host, &session, source, &cancel).unwrap();
+    // The script can handle this error (CatalogBridge.cs 176-186).
     assert!(matches!(
-        host.commit(&mut session, staged, &cancel),
-        Err(ScriptError::Session(_))
+        stage(&host, &session, source, &cancel),
+        Err(ScriptError::Rejected(_))
     ));
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &before);
@@ -568,10 +565,7 @@ fn script_rejects_bound_roles_invalid_arguments_and_playing_transport() {
             }}}});
         "#
         );
-        assert!(matches!(
-            stage(&host, &session, &source, &cancel),
-            Err(ScriptError::Rejected(_))
-        ));
+        refused(&source, |source| stage(&host, &session, source, &cancel));
     }
     let source = r#"
         tool({can:'change',run() {
@@ -787,7 +781,7 @@ fn create_role_can_bind_only_the_selected_output_in_one_stopped_edit() {
     assert!(selected_output(&host, &session, source, &cancel, false, || true).is_err());
     let over_budget = source.replace(
         "const role =",
-        "for(let i=0;i<255;i++) nota.set_tempo({bpm:130}); const role =",
+        "for(let i=0;i<16*1024;i++) nota.set_tempo({bpm:130}); const role =",
     );
     assert!(selected_output(&host, &session, &over_budget, &cancel, true, || true).is_err());
     let bad = source.replace("nota.list_midi_outputs()[0].uid", "'other-output'");

@@ -101,7 +101,7 @@ impl ModelServer {
 
     /// The proxy every request to this server goes through.
     pub fn proxy(&self) -> Option<Proxy> {
-        self.network.proxy(&self.address)
+        self.address.proxy(&self.network)
     }
 
     /// Choose a model by name. This makes no request.
@@ -152,18 +152,19 @@ impl ModelServer {
         }
     }
 
+    /// No redirects: the request goes to the address the user saw, or nowhere.
     pub(super) fn agent(&self, limit: Option<Duration>) -> ureq::Agent {
         let local = self.address.on_this_computer();
-        let config = self
-            .network
-            .config(&self.address)
+        let config = ureq::Agent::config_builder()
+            .max_redirects(0)
             .http_status_as_error(false)
             .timeout_resolve(Some(Duration::from_secs(5)))
             .timeout_connect(Some(Duration::from_secs(if local { 1 } else { 5 })))
-            .timeout_global(limit)
-            .build();
+            .timeout_global(limit);
+        let address = &self.address;
+        let config = self.network.reach(address.secure(), address.host(), config);
         ureq::Agent::with_parts(
-            config,
+            config.build(),
             DefaultConnector::default(),
             Lookup {
                 system: DefaultResolver::default(),

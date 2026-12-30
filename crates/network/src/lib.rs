@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The way to a server on another computer: the proxy the environment names and the certificate
-//! authorities this system trusts. Nota gets both from .NET's `HttpClient`
-//! (ModelServerHttp.cs:33, GitHubThemeRegistry.cs:25).
+//! authorities this system trusts. Nota gets both from .NET's `HttpClient`, for model servers
+//! (ModelServerHttp.cs:33), its registries (RegistryClient.cs:31) and updates (AppUpdater.cs:63).
 
 use std::ffi::OsString;
+use std::net::IpAddr;
 use std::sync::Arc;
 
+use ureq::Agent;
 use ureq::config::ConfigBuilder;
+use ureq::http::Uri;
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::typestate::AgentScope;
-
-use super::ModelAddress;
 
 type Lookup = dyn Fn(&str) -> Option<OsString> + Send + Sync;
 
@@ -31,17 +32,53 @@ impl std::fmt::Debug for Network {
     }
 }
 
+/// Whether this host can only mean this computer. Other names count as remote without a lookup.
+pub fn on_this_computer(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 impl Network {
     pub fn new(variable: impl Fn(&str) -> Option<OsString> + Send + Sync + 'static) -> Self {
         Self(Arc::new(variable))
     }
 
+    /// An agent for requests to the host of `url`. A redirect to another host needs its own agent.
+    pub fn agent(&self, url: &str, config: ConfigBuilder<AgentScope>) -> Agent {
+        let url: Uri = url.parse().unwrap_or_default();
+        let host = url.host().unwrap_or_default().to_ascii_lowercase();
+        let secure = url.scheme_str() == Some("https");
+        self.reach(secure, &host, config).build().new_agent()
+    }
+
+    /// `config` for requests to this host, in lower case. The certificate check always covers the
+    /// server itself, also behind a proxy.
+    pub fn reach(
+        &self,
+        secure: bool,
+        host: &str,
+        config: ConfigBuilder<AgentScope>,
+    ) -> ConfigBuilder<AgentScope> {
+        let proxy = self.proxy(secure, host);
+        let mut tls = TlsConfig::builder();
+        if secure || proxy.is_some() {
+            tls = tls.root_certs(self.roots());
+        }
+        config
+            .proxy(proxy.map(|proxy| proxy.0))
+            .tls_config(tls.build())
+    }
+
     /// The proxy between here and this server. This computer is always reached directly.
-    pub fn proxy(&self, address: &ModelAddress) -> Option<Proxy> {
-        if address.on_this_computer() || self.excepted(address.host()) {
+    pub fn proxy(&self, secure: bool, host: &str) -> Option<Proxy> {
+        if on_this_computer(host) || self.excepted(host) {
             return None;
         }
-        let own: &[&str] = if address.secure() {
+        let own: &[&str] = if secure {
             &["https_proxy", "HTTPS_PROXY"]
         } else {
             &["http_proxy", "HTTP_PROXY"]
@@ -73,24 +110,15 @@ impl Network {
         (!text.trim().is_empty()).then(|| text.trim().to_owned())
     }
 
-    /// Settings for requests to this server. No redirects: a request goes to this address or
-    /// nowhere, and never without encryption where the address asks for it. A proxy only opens a
-    /// tunnel, so the certificate check always covers the server itself.
-    pub fn config(&self, address: &ModelAddress) -> ConfigBuilder<AgentScope> {
-        let proxy = self.proxy(address);
-        let mut tls = TlsConfig::builder();
-        if address.secure() || proxy.is_some() {
-            tls = tls.root_certs(self.roots());
-        }
-        ureq::Agent::config_builder()
-            .https_only(address.secure())
-            .proxy(proxy.map(|proxy| proxy.0))
-            .tls_config(tls.build())
-            .max_redirects(0)
+    /// The authorities this system trusts. macOS and Windows judge the certificate themselves.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn roots(&self) -> RootCerts {
+        RootCerts::PlatformVerifier
     }
 
     /// The authorities this system trusts. Where NDMS cannot read them, the ones it was built
     /// with: Mozilla's list.
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn roots(&self) -> RootCerts {
         #[cfg(target_os = "linux")]
         if let Some(certificates) = system::authorities(&*self.0) {
@@ -220,7 +248,6 @@ mod system {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ModelProtocol;
 
     fn network(variables: &'static [(&str, &str)]) -> Network {
         Network::new(move |name| {
@@ -232,9 +259,9 @@ mod tests {
     }
 
     fn proxy(variables: &'static [(&str, &str)], address: &str) -> Option<String> {
-        let address = ModelAddress::parse(address, ModelProtocol::OpenAi).unwrap();
-        let proxy = network(variables).proxy(&address);
-        proxy.map(|proxy| proxy.to_string())
+        let agent = network(variables).agent(address, Agent::config_builder());
+        let proxy = agent.config().proxy()?.clone();
+        Some(Proxy(proxy).to_string())
     }
 
     #[test]
@@ -290,23 +317,23 @@ mod tests {
             ),
         ];
         for direct in [
-            "localhost:1",
-            "models.localhost:1",
-            "127.0.0.1:1",
-            "[::1]:1",
-            "studio.lan:1",
-            "models.example:1",
+            "http://localhost:1",
+            "http://models.localhost:1",
+            "http://127.0.0.1:1",
+            "http://[::1]:1",
+            "http://studio.lan:1",
+            "http://Models.Example:1",
             "https://api.models.example",
-            "192.0.2.4:1",
-            "[2001:db8::1]:1",
+            "http://192.0.2.4:1",
+            "http://[2001:db8::1]:1",
         ] {
             assert_eq!(proxy(VARIABLES, direct), None, "{direct}");
         }
         for through in [
-            "other.studio.lan:1",
-            "notmodels.example:1",
-            "192.0.2.5:1",
-            "models.example.org:1",
+            "http://other.studio.lan:1",
+            "http://notmodels.example:1",
+            "http://192.0.2.5:1",
+            "http://models.example.org:1",
         ] {
             assert!(proxy(VARIABLES, through).is_some(), "{through}");
         }
@@ -317,8 +344,7 @@ mod tests {
     #[test]
     fn f2032_a_proxy_password_is_never_shown() {
         let network = network(&[("https_proxy", "http://user:secret@proxy.example:1")]);
-        let address = ModelAddress::parse("https://m.example", ModelProtocol::OpenAi).unwrap();
-        let proxy = network.proxy(&address).unwrap();
+        let proxy = network.proxy(true, "m.example").unwrap();
         for text in [format!("{proxy}"), format!("{proxy:?} {network:?}")] {
             assert!(!text.contains("secret") && !text.contains("user"), "{text}");
         }

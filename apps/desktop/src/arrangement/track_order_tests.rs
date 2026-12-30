@@ -1213,3 +1213,6 @@ fn f1933_header_colors_store_shades_for_a_selection_and_undo_together() {
 
 #[path = "freeze_tests.rs"]
 mod freeze_tests;
+
+#[path = "track_input_menu_tests.rs"]
+mod track_input_menu;

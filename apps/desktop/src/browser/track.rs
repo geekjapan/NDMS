@@ -12,7 +12,7 @@ use crate::{
     arrangement::Arrangement,
     editor::articulation,
     freeze,
-    record::input_setup::{InputLayout, SharedInput},
+    record::input_setup::{InputLayout, SharedInputs},
     settings::{Language, Translation},
     song::track_title,
     theme,
@@ -368,20 +368,23 @@ fn record_input_choices(
         .filter(|&source| source != index)
         .filter(|&source| source < tracks.len());
     let hardware = crate::record::hardware_channels(node).ok();
-    let shared = SharedInput::of(ui.ctx());
     let layout = match list {
         InputList::Inspector(layout) => layout,
-        InputList::Menu | InputList::Header(_) => Some(shared.layout()),
+        InputList::Menu | InputList::Header(_) => None,
     };
-    let short = !matches!(list, InputList::Inspector(_));
+    // Menus and headers have no layout of their own. They share the chosen device's.
+    let shared = SharedInputs::get(ui.ctx()).filter(|_| layout.is_none());
     let caption = match source {
         Some(0) => layout
             .zip(hardware)
-            .map(|(layout, (first, width))| {
-                if short {
-                    layout.short_label(first, width, tr)
+            .map(|(layout, (first, width))| layout.track_caption(first, width, language))
+            .or_else(|| {
+                let (first, width) = hardware?;
+                let shared = shared.as_ref()?;
+                if matches!(list, InputList::Header(_)) {
+                    Some(shared.layout().short_label(first, width, tr))
                 } else {
-                    layout.track_caption(first, width, language)
+                    Some(shared.caption(first, width, language))
                 }
             })
             .unwrap_or_else(|| tr.text("Hardware channels").into()),
@@ -395,17 +398,16 @@ fn record_input_choices(
 
     let choices = |ui: &mut Ui| {
         let mut pick = None;
-        if let Some(layout) = layout.filter(|_| short) {
+        if let (InputList::Header(_), Some(shared)) = (list, &shared) {
             // Every input alone, then the pairs (ArrangementView.cs:3038-3060, 2934-2949).
+            let layout = shared.layout();
             let own = hardware.filter(|_| source == Some(0));
             for (first, width) in layout.choices_with(own) {
-                let label = if matches!(list, InputList::Header(_)) {
-                    layout.short_label(first, width, tr)
-                } else {
-                    layout.track_caption(first, width, language)
-                };
                 if ui
-                    .selectable_label(own == Some((first, width)), label)
+                    .selectable_label(
+                        own == Some((first, width)),
+                        layout.short_label(first, width, tr),
+                    )
                     .clicked()
                 {
                     pick = Some(RecordInput::Hardware {
@@ -445,6 +447,14 @@ fn record_input_choices(
                         }
                     }
                 });
+        } else if let Some(shared) = &shared {
+            let current = hardware.filter(|_| source == Some(0));
+            if let Some((first, width)) = shared_inputs(ui, shared, current, language) {
+                pick = Some(RecordInput::Hardware {
+                    first: first + 1,
+                    width,
+                });
+            }
         } else if ui
             .selectable_label(source == Some(0), tr.text("Hardware channels"))
             .clicked()
@@ -477,11 +487,22 @@ fn record_input_choices(
         }
     };
     if menu {
+        let short = shared.as_ref().zip(hardware.filter(|_| source == Some(0)));
+        let caption = match short {
+            Some((shared, (first, width))) => shared.layout().short_label(first, width, tr),
+            None if source == Some(0) => language.text("Ext").into(),
+            None => caption,
+        };
         let heading = format!("{} · {caption}", language.text("Record input"));
         ui.menu_button(heading, |ui| {
             egui::ScrollArea::vertical()
                 .max_height(200.0)
                 .show(ui, choices);
+            ui.separator();
+            if ui.button(tr.text("Audio I/O setup…")).clicked() {
+                SharedInputs::open_setup(ui.ctx());
+                ui.close();
+            }
         });
     } else if let InputList::Header(name) = list {
         ui.scope(|ui| {
@@ -511,6 +532,51 @@ fn record_input_choices(
             .show_ui(ui, choices);
     }
     source == Some(0) || source_track.is_some()
+}
+
+/// Every input that is on, then the pairs. A large interface groups them
+/// (RecordInputPick.cs:46, InputPickList.cs:27).
+fn shared_inputs(
+    ui: &mut Ui,
+    shared: &SharedInputs,
+    current: Option<(u16, u8)>,
+    language: Language,
+) -> Option<(u16, u8)> {
+    const GROUPED_PAST: usize = 16;
+    let tr = Translation::shared(ui.ctx());
+    let layout = shared.layout();
+    if let Some((first, width)) = current
+        && !layout.is_standard_choice(first, width)
+    {
+        let label = shared.caption(first, width, language);
+        ui.add_enabled(false, Button::selectable(true, label));
+    }
+    let (mono, pairs): (Vec<_>, Vec<_>) = layout.choices().partition(|&(_, width)| width == 1);
+    let grouped = mono.len() > GROUPED_PAST;
+    let mut pick = None;
+    let mut list = |ui: &mut Ui, inputs: &[(u16, u8)]| {
+        for &(first, width) in inputs {
+            let chosen = current == Some((first, width));
+            if ui
+                .selectable_label(chosen, layout.label(first, width))
+                .clicked()
+            {
+                pick = Some((first, width));
+            }
+        }
+    };
+    for (name, inputs) in [("Mono inputs", &mono), ("Stereo pairs", &pairs)] {
+        if grouped && !inputs.is_empty() {
+            ui.menu_button(tr.text(name), |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| list(ui, inputs));
+            });
+        } else {
+            list(ui, inputs);
+        }
+    }
+    pick
 }
 
 fn midi_input(

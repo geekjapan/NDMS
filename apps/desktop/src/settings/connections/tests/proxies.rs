@@ -5,8 +5,7 @@
 //! cannot reach GitHub.
 
 use super::*;
-use github::Web;
-use ndms_assistant::Network;
+use ndms_network::Network;
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -17,13 +16,18 @@ const API: &str = "https://api.github.com/user";
 
 /// The proxy each address of GitHub is reached through. This sends nothing.
 fn ways(variables: &'static [(&str, &str)]) -> [Option<String>; 2] {
-    let web = Web::new(Network::new(move |name| {
+    let network = Network::new(move |name| {
         let mut variables = variables.iter();
         let (_, value) = variables.find(|(key, _)| *key == name)?;
         Some(value.into())
-    }));
+    });
     [LOGIN, API].map(|address| {
-        let agent = web.agent(&address.parse().unwrap()).unwrap();
+        let config = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(25)));
+        let agent = network.agent(address, config);
         let config = agent.config();
         assert!(config.https_only());
         assert_eq!(config.max_redirects(), 0);
@@ -75,9 +79,9 @@ fn f2082_the_proxy_sees_an_encrypted_tunnel_and_never_the_token() {
         sent.truncate(length);
         (String::from_utf8(asked).unwrap(), sent)
     });
-    let web = Web::new(Network::new(move |name| {
+    let web = Network::new(move |name| {
         (name == "https_proxy").then(|| format!("http://user:secret@{address}").into())
-    }));
+    });
     let request = Request::get("https://api.github.example/user")
         .header("authorization", format!("Bearer {DUMMY}"))
         .body(Vec::new())
