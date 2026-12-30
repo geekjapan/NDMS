@@ -60,7 +60,11 @@ pub(super) struct Plan {
 }
 
 impl Clip {
-    fn consolidation_input(&self, span: f64, budget: &mut usize) -> Result<Value, &'static str> {
+    pub(super) fn consolidation_input(
+        &self,
+        span: f64,
+        budget: &mut usize,
+    ) -> Result<Value, &'static str> {
         let notes = self.notes.as_ref().ok_or(LIMIT)?;
         let lanes = self.controllers.as_ref().ok_or(LIMIT)?;
         let timing = self.timing.as_ref().ok_or(LIMIT)?;

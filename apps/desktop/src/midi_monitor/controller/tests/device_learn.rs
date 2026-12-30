@@ -151,6 +151,291 @@ fn f1037_transport_opens_the_map_without_input_and_keeps_local_learning_private(
     }
 }
 
+/// Nota lays a pane over the window: each control that can be mapped has an outline, and a press
+/// picks it instead of moving it, MidiLearnOverlay.cs lines 85 to 133.
+#[test]
+fn f1037_learn_outlines_a_fader_and_a_click_picks_it_without_moving_it() {
+    use egui::accesskit::TreeUpdate;
+
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "tracks": [{"type": 1, "name": "Keys", "volume": 0.5}],
+        }))
+        .unwrap();
+    app.workspace = Some(crate::Workspace::new(doc, &ctx, false));
+    app.show_welcome = false;
+    app.show_mixer = true;
+    app.browser_visible = false;
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2500.0, 900.0));
+    let mut time = 0.0;
+    let mut frame = |app: &mut crate::Desktop, events: Vec<egui::Event>| {
+        time += 0.1;
+        let mut actions = Vec::new();
+        let output = ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                app.midi_monitor
+                    .prepare_hosted_card(ctx, Some(&app.workspace.as_ref().unwrap().session));
+                app.draw(ctx, &mut actions);
+            },
+        );
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+        app.poll_midi_controller(&ctx);
+        output
+    };
+    let fader = |tree: &TreeUpdate| {
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == egui::accesskit::Role::Slider
+                    && node.label().is_some_and(|name| name.contains("Keys"))
+                    && node.max_numeric_value() == Some(1.5)
+            })
+            .and_then(|(_, node)| node.bounds())
+            .expect("the fader of the track");
+        egui::Rect::from_min_max(
+            egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+            egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+        )
+    };
+    let outline = |output: &egui::FullOutput, around: egui::Rect| {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape) if shape.rect == around.expand(2.0) => {
+                    Some((shape.stroke.width, shape.stroke.color))
+                }
+                _ => None,
+            })
+    };
+    let press = |at: egui::Pos2, to: egui::Pos2| {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        [
+            vec![egui::Event::PointerMoved(at)],
+            vec![button(at, true)],
+            vec![egui::Event::PointerMoved(to)],
+            vec![button(to, false)],
+        ]
+    };
+
+    let toggle = |app: &mut crate::Desktop| {
+        app.midi_monitor
+            .prepare_hosted_card(&ctx, Some(&app.workspace.as_ref().unwrap().session));
+        crate::midi_monitor::card_learn::toggle(&ctx);
+    };
+
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    app.midi_monitor.controller.test = Some(TestPort::default());
+    app.midi_monitor.controller.preferences.source = Some(source());
+    frame(&mut app, vec![]);
+    let idle = frame(&mut app, vec![]);
+    let at = fader(idle.platform_output.accesskit_update.as_ref().unwrap());
+    assert_eq!(outline(&idle, at), None);
+
+    toggle(&mut app);
+    frame(&mut app, vec![]);
+    assert!(app.midi_monitor.controller.learn_armed.is_some());
+    // The list of mappings comes into view, and the panes settle.
+    let mut armed = frame(&mut app, vec![]);
+    for _ in 0..3 {
+        armed = frame(&mut app, vec![]);
+    }
+    assert!(app.browser_visible);
+    let at = fader(armed.platform_output.accesskit_update.as_ref().unwrap());
+    let accent = outline(&armed, at).expect("an outline around the fader");
+    assert_eq!(accent.0, 1.5);
+
+    let center = at.center();
+    for events in press(center, center) {
+        frame(&mut app, events);
+    }
+    let picked = frame(&mut app, vec![]);
+    assert!(
+        app.midi_monitor.controller.pending == Some(LearnTarget::Fixed(track, Parameter::Gain))
+    );
+    assert_eq!(outline(&picked, at), Some((2.5, accent.1)));
+    let volume = |app: &crate::Desktop| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["volume"]
+            .clone()
+    };
+    assert_eq!(volume(&app), 0.5);
+
+    // A press on nothing lets go of the control. A drag moves no fader either.
+    let empty = egui::pos2(at.right() + 400.0, at.top() - 4.0);
+    for events in press(empty, empty) {
+        frame(&mut app, events);
+    }
+    assert!(app.midi_monitor.controller.pending.is_none());
+    for events in press(center, center - egui::vec2(0.0, 20.0)) {
+        frame(&mut app, events);
+    }
+    assert!(app.midi_monitor.controller.pending.is_some());
+    assert_eq!(volume(&app), 0.5);
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+
+    for events in press(center, center) {
+        frame(&mut app, events);
+    }
+    let port = app.midi_monitor.controller.test.as_mut().unwrap();
+    port.queued.extend([[0xb0, 20, 64]]);
+    frame(&mut app, vec![]);
+    assert!(app.midi_monitor.controller.pending.is_none());
+    let mapped = frame(&mut app, vec![]);
+    let (width, color) = outline(&mapped, at).expect("an outline around the mapped fader");
+    assert_eq!(width, 1.5);
+    assert_ne!(color, accent.1);
+
+    // MixerView.cs 1190 and 1191, MainWindow.axaml.cs 219 to 221.
+    use crate::midi_monitor::cue_learn::Transport;
+    for (name, target) in [
+        ("Mute Keys", LearnTarget::Fixed(track, Parameter::Mute)),
+        ("Solo Keys", LearnTarget::Fixed(track, Parameter::Solo)),
+        ("Play", LearnTarget::Transport(Transport::Play)),
+        ("Stop", LearnTarget::Transport(Transport::Stop)),
+        ("Record", LearnTarget::Transport(Transport::Record)),
+    ] {
+        let shown = frame(&mut app, vec![]);
+        let tree = shown.platform_output.accesskit_update.as_ref().unwrap();
+        let bounds = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some(name))
+            .find_map(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("{name}"));
+        let at = egui::Rect::from_min_max(
+            egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+            egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+        );
+        assert_eq!(
+            outline(&shown, at).map(|(width, _)| width),
+            Some(1.5),
+            "{name}"
+        );
+        for events in press(at.center(), at.center()) {
+            frame(&mut app, events);
+        }
+        assert_eq!(app.midi_monitor.controller.pending, Some(target), "{name}");
+        let picked = frame(&mut app, vec![]);
+        assert_eq!(outline(&picked, at), Some((2.5, accent.1)), "{name}");
+    }
+    let manifest = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest();
+    assert_ne!(manifest["tracks"][0]["mute"], true);
+    assert_ne!(manifest["tracks"][0]["solo"], true);
+    assert!(!app.recording.capturing());
+
+    toggle(&mut app);
+    frame(&mut app, vec![]);
+    let done = frame(&mut app, vec![]);
+    assert_eq!(outline(&done, at), None);
+}
+
+/// MacroPanel.cs 168 maps each macro knob of a rack to a control of its own.
+#[test]
+fn f1037_a_rack_macro_learns_reopens_reports_and_undoes() {
+    use crate::midi_monitor::{card_learn::OnScreen, profiles};
+    let mut project = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "uid": UID,
+                "tracks":[{"type":1,"name":"Synthetic","instrument":{"kind":12}}]
+            }))
+            .unwrap(),
+    );
+    let track = project.track_id(0).unwrap();
+    let insert = Command::InsertDevice {
+        track,
+        kind: DeviceKind::Audio,
+        builtin_kind: 5,
+        index: 0,
+    };
+    project.apply_manual(project.stamp(), &[insert]).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("macros.nota");
+    ndms_storage::save_as(project.document(), &path).unwrap();
+    let mut project = reopen(&path);
+    let track = project.track_id(0).unwrap();
+    let rack = project.device_id(track, DeviceKind::Audio, 0).unwrap();
+    // The outlined knob and the list lead to the same mapping.
+    let knob = OnScreen::Known(profiles::Target::Macro { rack, index: 1 });
+    let picked = LearnTarget::from_control(knob, &project).unwrap();
+    assert_eq!(picked.control(&project), Some(knob));
+    let listed = device::choices(&project, track)
+        .into_iter()
+        .find(|(_, label)| label == "1 Rack · Macro 2")
+        .unwrap();
+    assert_eq!(picked, LearnTarget::Device(listed.0));
+
+    let mut controller = Controller::default();
+    learn(&mut controller, &project, "1 Rack · Macro 2", [0xB2, 75, 0]);
+    let mut storage = Storage::default();
+    controller.save(&mut storage);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    loaded.sync_project(Some(&project));
+    let values = |session: &ProjectSession| session.rack_state(rack).unwrap().macro_values;
+    let before = values(&project);
+    assert_ne!(before[1], 1.0);
+    let changes = poll(&mut loaded, &project, Some(track), &[[0xB2, 75, 127]], true);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    project.apply_manual(project.stamp(), &changes).unwrap();
+    let mut turned = before;
+    turned[1] = 1.0;
+    assert_eq!(values(&project), turned);
+    poll(&mut loaded, &project, Some(track), &[], true);
+    let reply = &loaded.test.as_ref().unwrap().reply;
+    assert!(reply.ends_with(&[0xB2, 75, 127]), "{reply:?}");
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(values(&project), before);
+    // The name is the musician's and does not carry the mapping.
+    let rename = Command::EditRack {
+        rack,
+        edit: ndms_session::RackEdit::SetMacro {
+            index: 1,
+            value: None,
+            name: Some("Air".into()),
+        },
+    };
+    project.apply_manual(project.stamp(), &[rename]).unwrap();
+    let changes = poll(
+        &mut loaded,
+        &project,
+        Some(track),
+        &[[0xB2, 75, 0], [0xB2, 75, 64]],
+        true,
+    );
+    assert_eq!(changes.len(), 1, "{changes:?}");
+}
+
 #[test]
 fn f1037_midi_card_learn_cancels_and_reopens_a_local_binding() {
     use crate::midi_monitor::{Monitor, card_learn};

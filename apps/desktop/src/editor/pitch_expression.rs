@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{Slider, Ui};
@@ -47,7 +48,7 @@ impl Controls {
         out: &mut Vec<Command>,
     ) {
         let menu =
-            ui.menu_button("Pitch expression", |ui| {
+            ui.menu_button(loc("Pitch expression"), |ui| {
                 let target = clips.active.target;
                 let mut groups = BTreeMap::new();
                 let selected = selected(clips, notes);
@@ -85,7 +86,7 @@ impl Controls {
                 ui.separator();
                 let mut editable = selected.iter().filter(|note| note.data()["muted"] != true);
                 if let Some(first) = editable.next() {
-                    let output = ui.menu_button("Bend output", |ui| {
+                    let output = ui.menu_button(loc("Bend output"), |ui| {
                         let controls = self.output.get_or_insert_with(|| {
                             BendOutput::from_route(target.session.note_bend_route(first.id))
                         });
@@ -136,7 +137,10 @@ impl Controls {
                     }
                 }
                 if ui
-                    .add_enabled(active || bypassed, eframe::egui::Button::new("Remove LILT"))
+                    .add_enabled(
+                        active || bypassed,
+                        eframe::egui::Button::new(loc("Remove LILT")),
+                    )
                     .clicked()
                 {
                     out.extend(groups.iter().map(|(&clip, notes)| Command::RemoveNoteLilt {
@@ -174,20 +178,20 @@ impl BendOutput {
     }
 
     fn show(&mut self, ui: &mut Ui) -> Option<BendRoute> {
-        if ui.checkbox(&mut self.mpe, "MPE members").changed() {
+        if ui.checkbox(&mut self.mpe, loc("MPE members")).changed() {
             self.range = if self.mpe { 48 } else { 2 };
         }
         if self.mpe {
-            ui.label("One channel per note (2–16)");
+            ui.label(loc("One channel per note (2–16)"));
         } else {
             ui.add(Slider::new(&mut self.channel, 1..=16).text("Channel"));
         }
         ui.add(Slider::new(&mut self.range, 1..=96).text("Bend range (±st)"));
-        ui.checkbox(&mut self.mapped, "Map bend to CC");
+        ui.checkbox(&mut self.mapped, loc("Map bend to CC"));
         if self.mapped {
             ui.add(Slider::new(&mut self.cc, 1..=119).text("Controller"));
             if self.cc == 74 {
-                ui.label("CC74 replaces slide.");
+                ui.label(loc("CC74 replaces slide."));
             }
         }
         let route = BendRoute::new(
@@ -196,11 +200,11 @@ impl BendOutput {
             self.mapped.then_some(self.cc),
         )?;
         if !route.selectable() {
-            ui.label("Choose a continuous controller.");
+            ui.label(loc("Choose a continuous controller."));
         }
         ui.add_enabled(
             route.selectable(),
-            eframe::egui::Button::new("Apply bend output"),
+            eframe::egui::Button::new(loc("Apply bend output")),
         )
         .clicked()
         .then_some(route)

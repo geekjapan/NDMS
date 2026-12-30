@@ -146,7 +146,10 @@ fn controls(
     let current = drag.filter(|(stamp, take, _)| *stamp == panel.stamp && *take == version);
     let mut value = current.map_or(layer.gain, |(_, _, value)| value);
     ui.horizontal_wrapped(|ui| {
-        if ui.selectable_label(layer.muted, "Mute").clicked() {
+        if ui
+            .selectable_label(layer.muted, crate::settings::loc("Mute"))
+            .clicked()
+        {
             panel.device_action(6, index as i32, f32::from(!layer.muted));
         }
         ui.spacing_mut().slider_width = ui.available_width().clamp(40.0, 114.0);
@@ -201,7 +204,7 @@ fn layers(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>, status: egui::Id
                     ui.weak("No recorded layers");
                     return;
                 }
-                if ui.button("Clear").clicked() {
+                if ui.button(crate::settings::loc("Clear")).clicked() {
                     panel.device_action(5, 0, 0.0);
                 }
                 if loop_.layers.len() > 1 || !loop_.layers[0].recording {
@@ -312,9 +315,9 @@ fn draw_layer(
                     .sense(Sense::click()),
             );
             let state = if layer.recording {
-                RichText::new("Recording").color(DANGER)
+                RichText::new(crate::settings::loc("Recording")).color(DANGER)
             } else if layer.muted {
-                RichText::new("Muted").color(AMBER)
+                RichText::new(crate::settings::loc("Muted")).color(AMBER)
             } else if matches!(view.source, Source::Live(_)) {
                 RichText::new(if view.phase.is_some() {
                     "Play"
@@ -323,7 +326,7 @@ fn draw_layer(
                 })
                 .color(MUTED)
             } else {
-                RichText::new("Saved").color(MUTED)
+                RichText::new(crate::settings::loc("Saved")).color(MUTED)
             };
             let status = ui.add(egui::Label::new(state).sense(Sense::click()));
             let gain = ui.add(

@@ -12,41 +12,51 @@ use eframe::egui::{
 
 const FALLBACK: &str = "system-japanese";
 const SAMPLE: &str = "日本語設定ひらがなカタカナ、。";
+/// Signs of the manual that neither the bundled nor the Japanese faces draw. Nota finds a face for
+/// them among the installed ones.
+const SYMBOL_FALLBACK: &str = "system-symbols";
+const SYMBOLS: &str = "⌥⌫⌦⋮";
 
 #[cfg(all(not(test), any(target_os = "linux", target_os = "windows")))]
 pub(super) fn add_installed(fonts: &mut FontDefinitions) {
-    static INSTALLED: std::sync::OnceLock<Option<Arc<FontData>>> = std::sync::OnceLock::new();
-    if let Some(data) = INSTALLED.get_or_init(|| select(installed_candidates())) {
-        // Borrow the cached file so egui does not copy its bytes for each context.
-        let mut fallback = FontData::from_static(data.font.as_ref());
-        fallback.index = data.index;
-        add_fallback(fonts, Arc::new(fallback));
+    static INSTALLED: std::sync::OnceLock<[Option<Arc<FontData>>; 2]> = std::sync::OnceLock::new();
+    let installed = INSTALLED.get_or_init(|| {
+        [
+            select(installed_candidates(&JAPANESE_FACES), SAMPLE),
+            select(installed_candidates(&SYMBOL_FACES), SYMBOLS),
+        ]
+    });
+    for (name, data) in [FALLBACK, SYMBOL_FALLBACK].into_iter().zip(installed) {
+        if let Some(data) = data {
+            // Borrow the cached file so egui does not copy its bytes for each context.
+            let mut fallback = FontData::from_static(data.font.as_ref());
+            fallback.index = data.index;
+            add_fallback(fonts, name, Arc::new(fallback));
+        }
     }
 }
 
-fn add_fallback(fonts: &mut FontDefinitions, data: Arc<FontData>) {
-    fonts.font_data.insert(FALLBACK.into(), data);
+fn add_fallback(fonts: &mut FontDefinitions, name: &str, data: Arc<FontData>) {
+    fonts.font_data.insert(name.into(), data);
     for family in [
         FontFamily::Proportional,
         super::display_family(),
         FontFamily::Monospace,
     ] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push(FALLBACK.into());
+        fonts.families.entry(family).or_default().push(name.into());
     }
 }
 
 #[cfg(all(windows, not(test)))]
-fn installed_candidates() -> Vec<PathBuf> {
+const JAPANESE_FACES: [&str; 4] = ["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc", "msmincho.ttc"];
+#[cfg(all(windows, not(test)))]
+const SYMBOL_FACES: [&str; 1] = ["seguisym.ttf"];
+
+#[cfg(all(windows, not(test)))]
+fn installed_candidates(names: &[&str]) -> Vec<PathBuf> {
     windows_font_directory()
         .into_iter()
-        .flat_map(|root| {
-            ["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc", "msmincho.ttc"]
-                .map(|name| root.join(name))
-        })
+        .flat_map(|root| names.iter().map(move |name| root.join(name)))
         .collect()
 }
 
@@ -74,27 +84,34 @@ pub(super) fn windows_font_directory() -> Option<PathBuf> {
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
-fn installed_candidates() -> Vec<PathBuf> {
-    linux_candidates(["/usr/share/fonts", "/usr/local/share/fonts"].map(PathBuf::from))
+fn installed_candidates(preferred: &[&str]) -> Vec<PathBuf> {
+    linux_candidates(
+        ["/usr/share/fonts", "/usr/local/share/fonts"].map(PathBuf::from),
+        preferred,
+    )
 }
 
+// Prefer Japanese families over aliases that may resolve to non-Japanese CJK faces.
 #[cfg(any(test, target_os = "linux"))]
-fn linux_candidates(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    // Prefer Japanese families over aliases that may resolve to non-Japanese CJK faces.
-    let preferred = [
-        "notosansjp",
-        "sourcehansansjp",
-        "notosanscjkjp",
-        "notosanscjk-regular",
-        "ipag",
-        "takao",
-        "vlgothic",
-        "notoserifjp",
-        "sourcehanserifjp",
-        "notoserifcjkjp",
-        "notoserifcjk-regular",
-        "ipam",
-    ];
+const JAPANESE_FACES: [&str; 12] = [
+    "notosansjp",
+    "sourcehansansjp",
+    "notosanscjkjp",
+    "notosanscjk-regular",
+    "ipag",
+    "takao",
+    "vlgothic",
+    "notoserifjp",
+    "sourcehanserifjp",
+    "notoserifcjkjp",
+    "notoserifcjk-regular",
+    "ipam",
+];
+#[cfg(any(test, target_os = "linux"))]
+const SYMBOL_FACES: [&str; 1] = ["dejavusans"];
+
+#[cfg(any(test, target_os = "linux"))]
+fn linux_candidates(roots: impl IntoIterator<Item = PathBuf>, preferred: &[&str]) -> Vec<PathBuf> {
     let mut directories: Vec<_> = roots
         .into_iter()
         .filter(|path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
@@ -127,11 +144,12 @@ fn linux_candidates(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     candidates.into_iter().map(|(_, _, path)| path).collect()
 }
 
-fn select(paths: impl IntoIterator<Item = PathBuf>) -> Option<Arc<FontData>> {
-    paths.into_iter().find_map(|path| load(&path))
+/// The first file with a face that draws all of `sample`.
+fn select(paths: impl IntoIterator<Item = PathBuf>, sample: &str) -> Option<Arc<FontData>> {
+    paths.into_iter().find_map(|path| load(&path, sample))
 }
 
-fn load(path: &Path) -> Option<Arc<FontData>> {
+fn load(path: &Path, sample: &str) -> Option<Arc<FontData>> {
     const MAX_BYTES: u64 = 128 * 1024 * 1024;
     if !fs::symlink_metadata(path).ok()?.is_file() {
         return None;
@@ -172,9 +190,9 @@ fn load(path: &Path) -> Option<Arc<FontData>> {
             let mut fonts = Fonts::new(1024, AlphaFromCoverage::default(), definitions);
             let font = FontId::proportional(16.0);
             let mut view = fonts.with_pixels_per_point(1.0);
-            view.has_glyphs(&font, SAMPLE)
+            view.has_glyphs(&font, sample)
                 && view
-                    .layout_no_wrap(SAMPLE.into(), font, Color32::WHITE)
+                    .layout_no_wrap(sample.into(), font, Color32::WHITE)
                     .rows
                     .iter()
                     .flat_map(|row| &row.glyphs)

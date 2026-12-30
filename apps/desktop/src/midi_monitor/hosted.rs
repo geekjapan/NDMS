@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::HashMap;
 
 use eframe::egui::{self, Context};
@@ -137,25 +138,31 @@ pub(super) fn take_intent(ctx: &Context) -> Option<Intent> {
     })
 }
 
+/// A click on the outlined knob of a parameter.
+pub(super) fn learn(ui: &egui::Ui, address: Address, name: &str) {
+    let id = egui::Id::new("hosted-midi-card-intent");
+    ui.data_mut(|data| data.insert_temp(id, Intent::Learn(address, name.to_owned())));
+}
+
 pub(crate) fn card_controls(ui: &mut egui::Ui, address: Address, name: &str, readable: bool) {
     let controls = ui.data(|data| {
         data.get_temp::<CardControls>(egui::Id::new("hosted-midi-card-controls"))
             .unwrap_or_default()
     });
     let intent = if controls.pending == Some(address) {
-        ui.label("Move a control or press a button.");
-        ui.small_button("Cancel learning")
+        ui.label(loc("Move a control or press a button."));
+        ui.small_button(loc("Cancel learning"))
             .clicked()
             .then_some(Intent::Cancel(address))
     } else {
         let response = ui
             .add_enabled(
                 controls.available && readable,
-                egui::Button::new("MIDI Learn").small(),
+                egui::Button::new(loc("MIDI Learn")).small(),
             )
-            .on_disabled_hover_text(
+            .on_disabled_hover_text(loc(
                 "Connect a MIDI controller or enable a gamepad, and wait for the parameter value.",
-            );
+            ));
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,

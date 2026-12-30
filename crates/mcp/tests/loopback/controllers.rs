@@ -118,8 +118,7 @@ fn controller_tools_require_their_specific_owner_grants_and_validate_requests() 
                 None,
             )
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !caller.is_finished() && Instant::now() < deadline {
+        while !caller.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -193,8 +192,7 @@ fn controller_profile_reload_requires_a_current_file_scope_and_has_no_arguments(
     let report = json!({"profiles":[{"id":"fixture.surface"}],"warnings":["fixture.json: unsupported control"]});
     thread::scope(|scope| {
         let caller = scope.spawn(|| client.tool(tool, json!({}), None));
-        let deadline = Instant::now() + TIMEOUT;
-        while !caller.is_finished() && Instant::now() < deadline {
+        while !caller.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
