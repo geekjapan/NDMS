@@ -159,6 +159,9 @@ fn custom_faceplate_drag_on_device_card_snaps_and_persists_with_undo() {
     card.click("Edit card");
     let start = card.bounds("Signal path").center();
     card.drag(start, vec2(39.0, 19.0));
+    // Card edits stay in a draft until Apply card (Nota CardDesigner.cs:342-346, DeviceEditorWindow.cs:313-329).
+    assert_eq!(source(&card.session), original);
+    card.click("Apply card");
     let mut moved = original.clone();
     moved["card"]["controls"][0]["x"] = 48.0.into();
     moved["card"]["controls"][0]["y"] = 24.0.into();
@@ -197,6 +200,9 @@ fn custom_faceplate_corner_resizes_without_rewriting_other_fields_and_reopens() 
     card.click("Edit card");
     card.click("Signal path");
     card.resize("Signal path", vec2(39.0, 19.0));
+    // Card edits stay in a draft until Apply card (Nota CardDesigner.cs:342-346, DeviceEditorWindow.cs:313-329).
+    assert_eq!(source(&card.session), original);
+    card.click("Apply card");
     let mut resized = original.clone();
     resized["card"]["controls"][0]["w"] = 152.0.into();
     resized["card"]["controls"][0]["h"] = 40.0.into();
@@ -231,6 +237,7 @@ fn custom_faceplate_corner_steps_knobs_and_respects_fixed_heights_and_limits() {
     card.click("armed");
     card.resize("armed", vec2(-150.0, 60.0));
     assert_eq!(card.bounds("armed").size(), vec2(16.0, 30.0));
+    card.click("Apply card");
     assert_eq!(source(&card.session)["card"]["controls"][1]["h"], 77);
     let scope = card.bounds("Scope").center();
     card.frame(vec![
@@ -239,6 +246,7 @@ fn custom_faceplate_corner_steps_knobs_and_respects_fixed_heights_and_limits() {
         button(scope, false),
     ]);
     card.resize("Scope", vec2(1000.0, 500.0));
+    card.click("Apply card");
     let scope = &source(&card.session)["card"]["controls"][2];
     assert_eq!(scope["w"], 680.0);
     assert_eq!(scope["h"], 104.0);
@@ -275,10 +283,13 @@ fn custom_faceplate_keyboard_nudges_delete_and_deselection_are_local_to_card() {
     card.key(Key::ArrowLeft, Modifiers::SHIFT);
     card.key(Key::ArrowUp, Modifiers::NONE);
     assert_eq!(card.bounds("Title"), start.translate(vec2(7.0, -5.0)));
+    card.click("Apply card");
     let before = source(&card.session);
     let mut after = before.clone();
     after["card"]["controls"].as_array_mut().unwrap().remove(0);
     card.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(source(&card.session), before);
+    card.click("Apply card");
     card.check_history(&before, &after);
     card.click("Subtitle");
     let empty = start.center();
@@ -350,6 +361,8 @@ fn custom_faceplate_inspector_edits_text_and_geometry_without_losing_other_keys(
     assert_eq!(source(&card.session), before);
     card.type_in("112", "147");
     card.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(source(&card.session), before);
+    card.click("Apply card");
     let mut wider = before.clone();
     wider["card"]["controls"][0]["w"] = 147.0.into();
     card.check_history(&before, &wider);
@@ -357,6 +370,7 @@ fn custom_faceplate_inspector_edits_text_and_geometry_without_losing_other_keys(
     card.key(Key::Escape, Modifiers::NONE);
     assert_eq!(source(&card.session), wider);
     card.type_in("Signal path", "入力");
+    card.click("Apply card");
     card.click("Done editing card");
     let mut changed = wider.clone();
     changed["card"]["controls"][0]["text"] = "入力".into();
@@ -374,10 +388,12 @@ fn custom_faceplate_inspector_rebinds_parameters_knobs_and_taps() {
     card.click("44");
     card.click("Show value");
     assert_eq!(card.bounds("Level").size(), vec2(60.0, 62.0));
+    card.click("Apply card");
     let before = source(&card.session);
     card.click("armed");
     card.frame(vec![]);
     card.click("gain");
+    card.click("Apply card");
     let mut rebound = before.clone();
     rebound["card"]["controls"][0]["param"] = "gain".into();
     card.check_history(&before, &rebound);
@@ -389,6 +405,7 @@ fn custom_faceplate_inspector_rebinds_parameters_knobs_and_taps() {
     ]);
     card.type_in("1", "16");
     card.key(egui::Key::Enter, egui::Modifiers::NONE);
+    card.click("Apply card");
     assert_eq!(source(&card.session)["card"]["controls"][1]["tap"], 3);
     card.click("Done editing card");
     let knob = card.bounds("Reset Level");
@@ -487,6 +504,8 @@ fn custom_faceplate_palette_places_controls_over_sections_and_filters_parameters
     let canvas = card.bounds("Background");
     card.click("Add control");
     card.click("Label");
+    assert_eq!(source(&card.session), before);
+    card.click("Apply card");
     let mut with_label = before.clone();
     with_label["card"]["controls"]
         .as_array_mut()
@@ -499,6 +518,7 @@ fn custom_faceplate_palette_places_controls_over_sections_and_filters_parameters
     assert!(crate::devices_editor::tests::find_text_position(&output.shapes, "Segments").is_none());
     let at = text_position(&output.shapes, "mix");
     card.drag(at, canvas.min + vec2(85.0, 90.0) - at);
+    card.click("Apply card");
     let after = source(&card.session);
     let control = &after["card"]["controls"][2];
     assert_eq!(control["type"], "knob");
@@ -508,6 +528,7 @@ fn custom_faceplate_palette_places_controls_over_sections_and_filters_parameters
     card.check_history(&with_label, &after);
     card.frame(vec![]);
     card.key(egui::Key::Delete, egui::Modifiers::NONE);
+    card.click("Apply card");
     assert_eq!(source(&card.session), with_label);
 }
 
@@ -517,6 +538,8 @@ fn custom_faceplate_auto_arrange_replaces_the_layout_as_one_undoable_edit() {
     let before = source(&card.session);
     card.click("Edit card");
     card.click("Arrange parameters");
+    assert_eq!(source(&card.session), before);
+    card.click("Apply card");
     let arranged = source(&card.session);
     let controls = arranged["card"]["controls"].as_array().unwrap();
     assert_eq!(controls.len(), 5);
@@ -542,6 +565,7 @@ fn custom_faceplate_preview_shows_widgets_without_changing_their_values() {
     assert_eq!(card.session.stamp(), stamp);
     let start = card.bounds("mix").center();
     card.drag(start, vec2(24.0, 24.0));
+    card.click("Apply card");
     let review = Review::read(&card.session, card.target).unwrap();
     let params = &review.validation.as_ref().unwrap().parameters;
     assert_eq!(review.normalized(&params[2]), 0.25);
@@ -821,4 +845,243 @@ fn f2372_card_shows_an_approved_touch_then_returns_to_the_saved_knob() {
         assert!(commands.is_empty());
         text_position(&output.shapes, label);
     }
+}
+
+#[test]
+fn f2356_card_shows_knobs_immediately_without_inspecting_source() {
+    let ctx = test_context();
+    ctx.enable_accesskit();
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 0, "devices": [{"builtinKind": 28}]}]
+            }))
+            .unwrap(),
+    );
+    let target = device(&session);
+    let source = r#"export default device({
+      kind: "audio",
+      name: "Gain",
+      params: {
+        gain: db(0, -24, 24),
+        cutoff: hz(1000, 20, 20000),
+      },
+      process(l, r) { return [l, r]; },
+    });"#;
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetCustomDeviceSource {
+                device: target.id,
+                source: source.into(),
+            }],
+        )
+        .unwrap();
+    let mut editor = DeviceEditor::default();
+    let (output, _) =
+        frame_with_events_at_height(&ctx, &mut editor, &session, target.track, vec![], 900.0);
+    let pos = text_position(&output.shapes, "Custom Audio Effect");
+    let _ = frame_with_events_at_height(
+        &ctx,
+        &mut editor,
+        &session,
+        target.track,
+        vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ],
+        900.0,
+    );
+    let (output, _) =
+        frame_with_events_at_height(&ctx, &mut editor, &session, target.track, vec![], 900.0);
+    // Parameters appear immediately on the card without clicking "Inspect saved source".
+    text_position(&output.shapes, "gain");
+    text_position(&output.shapes, "cutoff");
+}
+
+#[test]
+fn f2379_card_sections_render_as_headed_columns_on_live_card() {
+    let ctx = test_context();
+    ctx.enable_accesskit();
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 0, "devices": [{"builtinKind": 28}]}]
+            }))
+            .unwrap(),
+    );
+    let target = device(&session);
+    let patch = json!({
+        "format": "nota.patch",
+        "formatVersion": 1,
+        "kind": "audioEffect",
+        "blocks": [{"id": "in", "type": "audio.in"}, {"id": "out", "type": "audio.out"}],
+        "wires": [{"from": "in.out", "to": "out.in"}],
+        "params": [
+            {"id": "drive", "min": 0, "max": 1},
+            {"id": "tone", "min": 0, "max": 1},
+            {"id": "output", "min": 0, "max": 1}
+        ],
+        "card": {
+            "sections": [
+                {"title": "Input Stage", "params": ["drive"]},
+                {"title": "Filter", "params": ["tone"]}
+            ]
+        }
+    });
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetCustomDeviceSource {
+                device: target.id,
+                source: patch.to_string(),
+            }],
+        )
+        .unwrap();
+    let mut editor = Editor::default();
+    let mut commands = Vec::new();
+    let output = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let (shown, apply_live) = editor.show(ui, &session, target, None, &mut commands);
+            assert!(shown);
+            assert!(apply_live.is_none());
+        });
+    });
+    let input_heading = text_position(&output.shapes, "Input Stage");
+    let filter_heading = text_position(&output.shapes, "Filter");
+    let drive = text_position(&output.shapes, "drive");
+    let tone = text_position(&output.shapes, "tone");
+    let output_param = text_position(&output.shapes, "output");
+    // Sections sit side by side with their parameters underneath, and unlisted params follow.
+    assert!(input_heading.x < filter_heading.x);
+    assert!(drive.y > input_heading.y);
+    assert!(tone.y > filter_heading.y);
+    assert!(output_param.x > filter_heading.x);
+}
+
+#[test]
+fn f2379_editing_card_stays_in_draft_and_keeps_approved_device_running() {
+    use crate::custom_devices::{Action, Notice};
+    use crate::{Desktop, Workspace};
+
+    let card = Card::new(json!([
+        {"type": "label", "text": "Title", "x": 8, "y": 8, "w": 80, "h": 24},
+        {"type": "knob", "param": "gain", "x": 8, "y": 48}
+    ]));
+    let ctx = card.ctx.clone();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(card.session.document().clone(), &ctx, false));
+    let target = {
+        let session = &app.workspace.as_ref().unwrap().session;
+        device(session)
+    };
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    let review = Review::read(&app.workspace.as_ref().unwrap().session, target).unwrap();
+    let Some(Notice::Approved { telemetry, .. }) = app
+        .playback
+        .apply_custom_action(
+            &app.workspace.as_ref().unwrap().session,
+            Action::Approve { stamp, review },
+        )
+        .unwrap()
+    else {
+        panic!("approval failed");
+    };
+    let mut editor = Editor::default();
+    let mut run = |app: &mut Desktop, events: Vec<Event>| {
+        let mut commands = Vec::new();
+        let mut apply_live = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let session = &app.workspace.as_ref().unwrap().session;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (_, live_source) =
+                        editor.show(ui, session, target, Some(&telemetry), &mut commands);
+                    apply_live = live_source;
+                });
+            },
+        );
+        assert!(commands.is_empty());
+        (output, apply_live)
+    };
+    let (output, _) = run(&mut app, vec![]);
+    let edit_pos = text_position(&output.shapes, "Edit card");
+    run(
+        &mut app,
+        vec![
+            Event::PointerMoved(edit_pos),
+            button(edit_pos, true),
+            button(edit_pos, false),
+        ],
+    );
+    let (output, _) = run(&mut app, vec![]);
+    let title = text_position(&output.shapes, "Title");
+    let end = title + vec2(32.0, 16.0);
+    run(
+        &mut app,
+        vec![Event::PointerMoved(title), button(title, true)],
+    );
+    run(&mut app, vec![Event::PointerMoved(end)]);
+    let (_, apply_live) = run(&mut app, vec![button(end, false)]);
+    assert!(apply_live.is_none());
+    // Moving a control stays in draft: session stamp and approval stay untouched.
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+    let current = Review::read(session, target).unwrap();
+    assert!(
+        app.playback
+            .custom_approvals()
+            .telemetry(&current, session.stamp())
+            .is_some()
+    );
+
+    // Applying the card saves the new layout while preserving approval via OwnEdit::Card.
+    let (output, _) = run(&mut app, vec![]);
+    let apply_pos = text_position(&output.shapes, "Apply card");
+    let (_, apply_live) = run(
+        &mut app,
+        vec![
+            Event::PointerMoved(apply_pos),
+            button(apply_pos, true),
+            button(apply_pos, false),
+        ],
+    );
+    let new_source = apply_live.expect("Apply card should request Action::ApplyCard");
+    let edit = Command::SetCustomDeviceSource {
+        device: target.id,
+        source: new_source,
+    };
+    let session = &app.workspace.as_ref().unwrap().session;
+    let preview = session
+        .preview(session.stamp(), std::slice::from_ref(&edit))
+        .unwrap();
+    assert!(
+        app.playback
+            .custom_approvals()
+            .cover_own_edit(
+                session,
+                target.id,
+                preview.document(),
+                crate::custom_devices::OwnEdit::Card,
+            )
+            .is_some()
+    );
+    app.dispatch(crate::Action::Commands(vec![edit]), &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_ne!(session.stamp(), stamp);
+    let current = Review::read(session, target).unwrap();
+    assert!(
+        app.playback
+            .custom_approvals()
+            .telemetry(&current, session.stamp())
+            .is_some()
+    );
 }

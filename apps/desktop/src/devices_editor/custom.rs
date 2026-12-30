@@ -743,14 +743,23 @@ impl Inspector {
             }
             return;
         }
-        let has_faceplate = saved
-            && self.faceplate.show(
+        let has_faceplate = saved && {
+            let (shown, apply_live) = self.faceplate.show(
                 ui,
                 session,
                 device,
                 selection.telemetry.as_deref(),
                 commands,
             );
+            if let Some(source) = apply_live {
+                self.request = Some(Action::ApplyCard {
+                    stamp,
+                    device,
+                    source,
+                });
+            }
+            shown
+        };
         let Some(review) = &selection.review else {
             return;
         };
