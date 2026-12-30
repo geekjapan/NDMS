@@ -2600,9 +2600,6 @@ impl Language {
             "Show I/O" => "I/O を表示",
             "Show sends" => "センドを表示",
             "Show mixer section" => "ミキサー欄を表示",
-            "There is no room for this section. Make the view larger." => {
-                "この欄を表示する余地がありません。表示を広げてください。"
-            }
             "Sends" => "センド",
             "Input" => "入力",
             "In {0}" => "入力 {0}",
