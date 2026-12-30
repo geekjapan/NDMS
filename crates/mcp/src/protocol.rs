@@ -25,7 +25,13 @@ pub(crate) enum Dispatch {
         name: &'static str,
         arguments: Value,
     },
-    Project(Call),
+    Project(Box<Call>),
+}
+
+impl Dispatch {
+    fn project(call: Call) -> Self {
+        Self::Project(Box::new(call))
+    }
 }
 
 pub(crate) enum Reference {
@@ -250,7 +256,7 @@ pub(crate) fn dispatch(
                         None,
                     ));
                 }
-                return Dispatch::Project(Call {
+                return Dispatch::project(Call {
                     id,
                     target: Target::User {
                         name: name.into(),
@@ -281,7 +287,7 @@ pub(crate) fn dispatch(
             }
             if tool.name == "preview_theme" {
                 return match crate::ThemePreview::parse(&arguments) {
-                    Ok(Ok(preview)) => Dispatch::Project(Call {
+                    Ok(Ok(preview)) => Dispatch::project(Call {
                         id,
                         target: Target::Host {
                             tool,
@@ -352,7 +358,7 @@ pub(crate) fn dispatch(
                     return Dispatch::Reply(tool_response(id, Ok(library.query()), None));
                 }
                 return match crate::mosaic_packs::parse(tool.name, &arguments, library) {
-                    Ok(Some(action)) => Dispatch::Project(Call {
+                    Ok(Some(action)) => Dispatch::project(Call {
                         id,
                         target: Target::Host {
                             tool,
@@ -379,7 +385,7 @@ pub(crate) fn dispatch(
             }
             if matches!(tool.name, "try_on_theme" | "revert_try_on" | "save_theme") {
                 return match crate::ThemeAction::from_call(tool.name, &arguments) {
-                    Ok(action) => Dispatch::Project(Call {
+                    Ok(action) => Dispatch::project(Call {
                         id,
                         target: Target::Host {
                             tool,
@@ -400,7 +406,7 @@ pub(crate) fn dispatch(
             ) || (tool.name == "set_mosaic_zone" && arguments["sampleFile"].is_string())
             {
                 return match host_request::parse(tool.name, &arguments, toolsets, &catalogs.host) {
-                    Ok(action) => Dispatch::Project(Call {
+                    Ok(action) => Dispatch::project(Call {
                         id,
                         target: Target::Host {
                             tool,
@@ -440,7 +446,7 @@ pub(crate) fn dispatch(
             } else {
                 target
             };
-            return Dispatch::Project(Call {
+            return Dispatch::project(Call {
                 id,
                 target,
                 arguments,

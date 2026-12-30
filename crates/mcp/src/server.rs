@@ -2077,7 +2077,7 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
             )
         }
         protocol::Dispatch::Project(call) => {
-            queue_call(state, call, observed, catalogs.host.version).await
+            queue_call(state, *call, observed, catalogs.host.version).await
         }
     };
     let payload = outcome.to_string();

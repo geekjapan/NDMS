@@ -146,7 +146,7 @@ enum Outcome {
     Close,
     Create,
     Sfz(PathBuf),
-    Created(Created),
+    Created(Box<Created>),
 }
 
 struct Window {
@@ -203,7 +203,7 @@ impl Window {
             },
             Phase::Creating(job) => match job.poll() {
                 None => {}
-                Some(Ok(created)) => return Outcome::Created(created),
+                Some(Ok(created)) => return Outcome::Created(Box::new(created)),
                 Some(Err(error)) => self.phase = Phase::Failed(error),
             },
             Phase::Mapped | Phase::Failed(_) => {}
@@ -927,7 +927,7 @@ impl Desktop {
             Outcome::Created(created) => {
                 self.multisample.0 = None;
                 self.browser.rescan_packs();
-                self.place_multisample(ctx, created, track);
+                self.place_multisample(ctx, *created, track);
             }
         }
         self.multisample.0.is_some()
