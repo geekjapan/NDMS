@@ -8,6 +8,7 @@ license = "AGPL-3.0-only"
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
+ndms-network = { path = "../network" }
 ruzstd = "0.9"
 semver = "1"
 serde = { version = "1", features = ["derive"] }

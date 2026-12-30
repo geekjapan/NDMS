@@ -953,7 +953,7 @@ pub(super) mod tests {
         assert_eq!(takes[0].target_clip, Some(0));
 
         // 1. Live/held note is overlaid on top of the editable piano roll and grows with the clock.
-        let mut paint_roll = |desktop: &mut Desktop, takes: &[MidiTake]| -> Vec<Rect> {
+        let paint_roll = |desktop: &mut Desktop, takes: &[MidiTake]| -> Vec<Rect> {
             let workspace = desktop.workspace.as_mut().unwrap();
             let mut rects = Vec::new();
             let drawn = ctx.run(

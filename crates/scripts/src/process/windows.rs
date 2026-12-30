@@ -49,7 +49,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{ScriptError, wire::MAX_RESPONSE};
+use crate::{ScriptError, wire::MAX_OUTPUT};
 
 const JOB_LIMITS: u32 = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 const POLL_MS: u32 = 5;
@@ -64,17 +64,18 @@ pub(super) fn run_worker(
     check()?;
     native_windows()?;
 
-    let (input, stdin) = pipe::Pipe::pair(false)?;
-    let (output, stdout) = pipe::Pipe::pair(true)?;
-    let (_diagnostic, stderr) = pipe::Pipe::pair(true)?;
-    let worker = Worker::launch(executable, [stdin, stdout, stderr])
-        .map_err(|error| unavailable(format!("isolated worker launch failed: {error}")))?;
+    let Connected {
+        worker,
+        input,
+        output,
+        _diagnostic,
+    } = Connected::launch(executable, false)?;
 
     let terminate = || worker.terminate();
     // Leave the pipe open until the response. Closing the server can discard unread bytes.
     input.write_all(&(request.len() as u32).to_le_bytes(), &check, &terminate)?;
     input.write_all(request, &check, &terminate)?;
-    let response = output.read_bounded(MAX_RESPONSE, &check, &terminate)?;
+    let response = output.read_bounded(MAX_OUTPUT, &check, &terminate)?;
 
     let process = worker.process.as_raw_handle();
     loop {
@@ -95,6 +96,59 @@ pub(super) fn run_worker(
     Ok(response)
 }
 
+struct Connected {
+    worker: Worker,
+    input: pipe::Pipe,
+    output: pipe::Pipe,
+    _diagnostic: pipe::Pipe,
+}
+
+impl Connected {
+    fn launch(executable: &Path, listener: bool) -> Result<Self, ScriptError> {
+        let (input, stdin) = pipe::Pipe::pair(false)?;
+        let (output, stdout) = pipe::Pipe::pair(true)?;
+        let (diagnostic, stderr) = pipe::Pipe::pair(true)?;
+        let worker = Worker::launch(executable, [stdin, stdout, stderr], listener)
+            .map_err(|error| unavailable(format!("isolated worker launch failed: {error}")))?;
+        Ok(Self {
+            worker,
+            input,
+            output,
+            _diagnostic: diagnostic,
+        })
+    }
+}
+
+/// A worker that stays connected between a listening script's events.
+pub(super) struct Listening(Connected);
+
+impl Listening {
+    pub(super) fn launch(executable: &Path) -> Result<Self, ScriptError> {
+        native_windows()?;
+        Connected::launch(executable, true).map(Self)
+    }
+
+    /// Any error leaves a partial message in a pipe. The caller drops the worker.
+    pub(super) fn exchange(
+        &mut self,
+        request: &[u8],
+        timeout: Duration,
+        check: &impl Fn() -> Result<(), ScriptError>,
+    ) -> Result<Vec<u8>, ScriptError> {
+        let check = deadline_check(Instant::now() + timeout, check);
+        let Connected {
+            worker,
+            input,
+            output,
+            ..
+        } = &self.0;
+        let terminate = || worker.terminate();
+        input.write_all(&(request.len() as u32).to_le_bytes(), &check, &terminate)?;
+        input.write_all(request, &check, &terminate)?;
+        output.read_frame(MAX_OUTPUT, &check, &terminate)
+    }
+}
+
 fn deadline_check(
     deadline: Instant,
     check: &impl Fn() -> Result<(), ScriptError>,
@@ -108,11 +162,15 @@ fn deadline_check(
     }
 }
 
-/// Serve one request after independently verifying the worker's isolation.
+/// Serve one request, or one listening script, after independently verifying the isolation.
 #[cfg(feature = "worker")]
 pub fn serve_windows_worker() -> io::Result<()> {
     verify_windows_worker()?;
-    let request = super::read_windows_frame(io::stdin().lock())?;
+    if std::env::var_os(super::LISTENER_WORKER).is_some() {
+        return crate::worker::serve_listener(io::stdin().lock(), io::stdout().lock(), |_| Ok(()));
+    }
+    let request = super::read_frame(io::stdin().lock(), crate::wire::MAX_REQUEST)?
+        .ok_or(io::ErrorKind::UnexpectedEof)?;
     crate::worker::serve(request.as_slice(), io::stdout().lock())
 }
 
@@ -163,7 +221,11 @@ struct Worker {
 }
 
 impl Worker {
-    fn launch(executable: &Path, child_pipes: [OwnedHandle; 3]) -> io::Result<Self> {
+    fn launch(
+        executable: &Path,
+        child_pipes: [OwnedHandle; 3],
+        listener: bool,
+    ) -> io::Result<Self> {
         let handles = child_pipes.each_ref().map(AsRawHandle::as_raw_handle);
         // SAFETY: the unnamed, non-inheritable job belongs to this launch only.
         let job = unsafe { owned(CreateJobObjectW(null(), null())) }?;
@@ -215,7 +277,13 @@ impl Worker {
         let parent = executable.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let parent = wide(parent.as_os_str());
         let executable = wide(executable.as_os_str());
-        let environment = [0u16; 2];
+        // Each entry and the whole block end with a NUL.
+        let mut environment = if listener {
+            wide(OsStr::new(&format!("{}=1", super::LISTENER_WORKER)))
+        } else {
+            vec![0]
+        };
+        environment.push(0);
         let mut info = PROCESS_INFORMATION::default();
         for handle in handles {
             // SAFETY: the owned pipe endpoints are on the startup handle allowlist.
@@ -427,7 +495,7 @@ mod tests {
         let (input, stdin) = pipe::Pipe::pair(false).unwrap();
         let (output, stdout) = pipe::Pipe::pair(true).unwrap();
         let (_diagnostic, stderr) = pipe::Pipe::pair(true).unwrap();
-        let worker = Worker::launch(&executable, [stdin, stdout, stderr]).unwrap();
+        let worker = Worker::launch(&executable, [stdin, stdout, stderr], false).unwrap();
         let process = worker.process.try_clone().unwrap();
         let terminate = || worker.terminate();
         // An open pipe with only the frame header keeps the child waiting for its request.
@@ -437,7 +505,7 @@ mod tests {
         let polling = Cell::new(false);
         let cancelled_at = Cell::new(None);
         let result = output.read_bounded(
-            MAX_RESPONSE,
+            MAX_OUTPUT,
             &|| {
                 if polling.replace(true) {
                     cancelled_at.set(Some(Instant::now()));

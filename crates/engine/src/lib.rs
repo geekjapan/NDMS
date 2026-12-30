@@ -114,6 +114,11 @@ pub fn prepare_mixer_automation(
     Ok(Mixer::prepare_track_automation(manifest, target)?)
 }
 
+/// Value of one saved lane at a beat, as playback reads it. None without points.
+pub fn automation_value_at(lane: &serde_json::Value, beat: f64) -> Option<f32> {
+    midi_preview::lane_curve(lane).map(|curve| curve.value_at(beat))
+}
+
 /// Upper bound for authored Master volume and transient Master fader touches.
 pub const MAX_MASTER_VOLUME: f64 = 4.0;
 #[cfg(any(
@@ -971,7 +976,7 @@ impl Renderer {
         self.callback_left = callback - output.len();
         let preview = preview_position.is_some();
         if let Some(midi) = &mut self.midi {
-            midi.begin_live_block(self.position, preview, &self.tracks);
+            midi.begin_live_block(self.position, preview_position, &self.tracks);
         }
         if !preview {
             self.preview_frame = None;
@@ -1296,7 +1301,6 @@ impl Renderer {
                         }
                         let (track, mut keys) =
                             keyed_source(tracks, index, instrument_key, rack_keys, start);
-                        keys.stopped = preview;
                         keys.offline = offline;
                         if keys.direct.is_none()
                             && rack_keys.is_empty()
@@ -2559,6 +2563,8 @@ pub(crate) struct InstrumentKeys<'a> {
     pub notes: ndms_racks::NoteTimelines<'a>,
     pub pool: Option<&'a rayon_core::ThreadPool>,
     pub prepared: Option<(&'a [Frame], &'a [ndms_midi::MidiEvent])>,
+    /// The beat automation reads while the transport is stopped.
+    pub parked: Option<f64>,
     pub stopped: bool,
     pub offline: bool,
     pub rack_replays: &'a [LiveMidiEvent],
@@ -2674,6 +2680,7 @@ fn keyed_source<'a>(
             notes: ndms_racks::NoteTimelines::default(),
             pool: None,
             prepared: None,
+            parked: None,
             stopped: false,
             offline: false,
             rack_replays: &[],

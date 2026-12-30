@@ -51,14 +51,11 @@ enum AutomationSource {
 }
 
 impl Edit {
-    fn is_device(self) -> bool {
-        matches!(
-            self,
-            Self::Automation {
-                source: AutomationSource::Device { .. },
-                ..
-            }
-        )
+    fn automation(self) -> Option<AutomationSource> {
+        match self {
+            Self::Automation { source, .. } => Some(source),
+            _ => None,
+        }
     }
 }
 
@@ -174,8 +171,12 @@ impl<'a> Request<'a> {
             }
             AutomationTarget::MidiController { .. } => AutomationSource::Controller,
             AutomationTarget::Device { param, .. }
-            | AutomationTarget::MasterDevice { param, .. } => device(param)?,
+            | AutomationTarget::MasterDevice { param, .. }
+            | AutomationTarget::RackMidi { param, .. } => device(param)?,
             AutomationTarget::RackCustom { control, .. } => device(usize::from(control.parameter))?,
+            AutomationTarget::HostedDevice { parameter, .. } => {
+                device(usize::try_from(parameter).ok()?)?
+            }
             _ => return None,
         };
         Some(Self {
@@ -212,8 +213,14 @@ impl PianoPreview {
         };
         let audio = control.snapshot();
         let request = request.filter(|request| {
-            if request.edit.is_device() && !audio.playing {
+            if audio.stamp != stamp(request.session) || control.count_in_pending() {
                 return false;
+            }
+            match request.edit.automation() {
+                // Nota sends lane controllers only while the transport rolls.
+                Some(AutomationSource::Controller) => return audio.playing,
+                Some(_) => return true,
+                None => {}
             }
             let session_clip = matches!(
                 request.edit,
@@ -222,15 +229,13 @@ impl PianoPreview {
                     ..
                 } | Edit::SlotNotes { .. }
             );
-            audio.stamp == stamp(request.session)
-                && !control.count_in_pending()
-                && if session_clip {
-                    audio.session_slots_active || audio.active_scene.is_some()
-                } else {
-                    !audio.session_slots_active
-                        && audio.pending_scene.is_none()
-                        && audio.active_scene.is_none()
-                }
+            if session_clip {
+                audio.session_slots_active || audio.active_scene.is_some()
+            } else {
+                !audio.session_slots_active
+                    && audio.pending_scene.is_none()
+                    && audio.active_scene.is_none()
+            }
         });
         let wanted = request.as_ref().map(|request| Key {
             graph: stamp(request.session),
@@ -272,12 +277,18 @@ impl PianoPreview {
                 }
             }
         }
+        if !control.midi_preview_wanted() {
+            self.submitted = None;
+        }
         if let Some(submitted) = self.submitted
             && control.midi_preview_rejected()
         {
             control.cancel_midi_preview();
             // CV or a missing approval can leave a valid device lane with no curve to audition.
-            if submitted.edit.is_device() {
+            if matches!(
+                submitted.edit.automation(),
+                Some(AutomationSource::Device { .. })
+            ) {
                 return Ok(());
             }
             return Err(
@@ -352,6 +363,7 @@ impl PianoPreview {
                                 } => MidiPreview::prepare_device_automation(
                                     candidate.document(),
                                     key.rate,
+                                    manual_tempo,
                                     node,
                                     lane,
                                     parameter,

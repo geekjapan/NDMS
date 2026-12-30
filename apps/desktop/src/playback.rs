@@ -2438,6 +2438,26 @@ impl Playback {
         )
     }
 
+    /// The renderer plays only while the returned workers live.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn prepare_test_renderer(
+        &self,
+        session: &ProjectSession,
+    ) -> (Renderer, impl Sized + use<>) {
+        let graph = self
+            .hosted_plan(session)
+            .unwrap()
+            .prepare_live(
+                session.document(),
+                48_000,
+                Some(64),
+                Vec::new(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        (graph.renderer, graph.workers)
+    }
+
     #[cfg(all(
         test,
         any(

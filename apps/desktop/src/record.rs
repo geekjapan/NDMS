@@ -1007,7 +1007,10 @@ impl Desktop {
         if listener_faders {
             self.playback.clear_mix_previews();
         }
-        self.scripts.stop_event_watch();
+        // The take keeps the saved clock and revision, so the listeners wait for its end.
+        if let Some(workspace) = &self.workspace {
+            self.scripts.pause_listeners(&workspace.session);
+        }
         // `Capture::start` says why the input is missing, and records the armed MIDI tracks.
         let without_input = hardware
             && self.midi_goes_on(intent)

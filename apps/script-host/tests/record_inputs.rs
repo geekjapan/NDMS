@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -145,13 +148,7 @@ fn invalid_recording_sources_reject_the_whole_run() {
             }}}});
         "#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &script, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{edit}"
-        );
+        refused(&script, |source| stage(&host, &session, source, &cancel));
     }
     assert_eq!(session.document().manifest()["tracks"][0]["name"], "Audio");
     assert!(!session.can_undo());
