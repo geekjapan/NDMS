@@ -81,6 +81,7 @@ impl SessionView {
                             ..TRACK_MENU
                         },
                         SessionLayout {
+                            clipboard: None,
                             orientation: self.preferences.session_grid,
                             inspector: self.preferences.session_inspector,
                             track_headers: self.preferences.dock_placement.track_headers,

@@ -905,7 +905,6 @@ raw	A Script box runs alone. Select it to edit its code.
 raw	A cable into a normalled input breaks its normal
 raw	A clip on this track would play every chain of the rack
 raw	A new “{}” folder will be created.
-raw	A preset with this name exists. It moves to Preset Trash, and you can restore it from there.
 raw	A take uses the inputs chosen in Recording, which can include a microphone.
 raw	A {a} · B {b} · now {now}
 raw	AI models
@@ -933,7 +932,6 @@ raw	Add pad
 raw	Add parameter
 raw	Add role
 raw	Add samples or includes…
-raw	Add section here
 raw	Add voice effect
 raw	Add warp marker
 raw	Add {title}
@@ -1125,7 +1123,6 @@ raw	Click to audition on a Sampler track. Double-click to add or remove a cut. D
 raw	Click to clear peak hold
 raw	Clients need the new address. Optional access is granted again.
 raw	Clients reconnect without a code until you revoke access or they stay away for {} days.
-raw	Clip edit
 raw	Close XL
 raw	Close the native editor for {plugin} without saving?
 raw	Close without saving
@@ -1191,17 +1188,13 @@ raw	Delay L {l:.0} · R {r:.0} ms
 raw	Delay compensation
 raw	Delay · digital
 raw	Delete
-raw	Delete all sections
 raw	Delete point at beat {beat:.3}
-raw	Delete with content
 raw	Deletes the source track “{}”.
 raw	Delta · input minus output
 raw	Depth {:.0}% · Floor {floor} dB
 raw	Depth ×  ·  {} {:.2}…{:.2}
 raw	Description
 raw	Destructive operations in this run: {}
-raw	Detected
-raw	Detecting…
 raw	Detector idle
 raw	Detune
 raw	Detune works in Unison
@@ -1230,7 +1223,6 @@ raw	Download {}…
 raw	Draft validated. Review and apply it now, or save without approval.
 raw	Drag X/Y, hold for Z. Double-click or Home to center.
 raw	Drag a handle to move it. Double-click to reset a handle or add or remove a marker. Middle-drag to zoom and pan. Scroll to zoom, Shift-scroll to pan.
-raw	Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.
 raw	Drag across for decay, up for tune · Shift for fine · Alt-click to type
 raw	Drag across steps to paint · Alt erases
 raw	Drag an operator onto another operator or out
@@ -1258,11 +1250,9 @@ raw	Dry/wet · wet only
 raw	Dual ladder · 24 dB/oct
 raw	Ducking −{ducking:.1} dB
 raw	Duo {count}/2
-raw	Duplicate
 raw	Duplicate box
 raw	Duplicate device
 raw	Duplicate linked
-raw	Duplicate with content
 raw	EQ
 raw	EQ Match
 raw	EQ at {} · Click to move
@@ -1529,7 +1519,6 @@ raw	Lock clip
 raw	Lookahead · {} buffered / {} live tracks · {} hits / {} misses · {} invalidations · {} drops
 raw	Loop
 raw	Loop recording needs Strata on a track or in a rack
-raw	Loop section
 raw	Loop · {}
 raw	Low
 raw	Low / high
@@ -1554,7 +1543,6 @@ raw	MIDI note {}
 raw	MIDI output
 raw	MIDI output roles
 raw	MIDI passes through.
-raw	MIDI retrigger needs a whole-track sidechain source
 raw	MIDI source
 raw	MIDI {}
 raw	MIDI {} · {:+.2} {unit}
@@ -1569,7 +1557,6 @@ raw	Macros
 raw	Macros are sources in the matrix
 raw	Mallet
 raw	Map
-raw	Map selector to macro
 raw	Map the samples of this folder by their names
 raw	Mapping Macro {}
 raw	Mapping range
@@ -1622,8 +1609,6 @@ raw	Motion recorder unavailable
 raw	Move a Remote knob, XY or tilt axis, or a MIDI control.
 raw	Move a control or press a button.
 raw	Move a controller or press a button.
-raw	Move earlier
-raw	Move later
 raw	Move one fader or knob. Turn an encoder right, then left.
 raw	Move {item} down
 raw	Move {item} up
@@ -1753,10 +1738,8 @@ raw	Pass input through
 raw	Patch JSON
 raw	Patch bay
 raw	Patch board
-raw	Patch from
 raw	Patch overview
 raw	Patch overview · click or drag to pan
-raw	Patch to
 raw	Patch wires
 raw	Pattern shape
 raw	Pattern · played notes
@@ -1876,7 +1859,6 @@ raw	Record Session launches
 raw	Record a rest and advance
 raw	Record arms the selected track or the last recordable track.
 raw	Record opens the selected inputs.
-raw	Recorded tempo. Drag to adjust or click to enter BPM.
 raw	Recorder request completed.
 raw	Recorder request completed. {}
 raw	Recording
@@ -1924,11 +1906,9 @@ raw	Remove {endpoint} {title}
 raw	Remove {label}
 raw	Remove {name}
 raw	Remove {title} and its wires
-raw	Remove {} · {}
 raw	Remove {} → {}
 raw	Remove {}…
 raw	Rename
-raw	Rename pad
 raw	Render workers · {} / {} selected · {} inserts · {} dry fallbacks · {} failures
 raw	Repeats to −48 dB · {count}
 raw	Repeats {low} — {high}
@@ -1941,7 +1921,6 @@ raw	Replace the Mosaic program on {name}.
 raw	Replace the existing file at {}?
 raw	Replace the graph with its DSP script. Use Back to the patch to restore the graph before saving.
 raw	Replace the layout with parameter columns. Undo restores the original layout.
-raw	Replace the saved preset?
 raw	Replace this draft with a starter graph. Undo restores the script.
 raw	Replaces {instrument} on the destination track.
 raw	Request Mosaic presets for installed packs
@@ -1965,8 +1944,6 @@ raw	Reset peaks
 raw	Reset phase
 raw	Reset queue is busy
 raw	Reset spread and scale
-raw	Reset to default
-raw	Reset to default name
 raw	Reset vector
 raw	Reset wear
 raw	Reset {label}
@@ -2053,7 +2030,6 @@ raw	Script completed without edits.
 raw	Section
 raw	Section {}
 raw	Sections
-raw	Segment BPM. Drag up or down to adjust, or click to enter BPM.
 raw	Segment shape toward the next point. Zero is linear.
 raw	Select
 raw	Select a launch button in the Session grid.
@@ -2062,7 +2038,6 @@ raw	Select a track to edit its devices.
 raw	Select a zone and change its layer to add it here.
 raw	Select an ASIO driver
 raw	Select an active band and leave one band off to split
-raw	Select section
 raw	Select {}
 raw	Selected driver unavailable
 raw	Selected folder
@@ -2177,7 +2152,6 @@ raw	Tap tempo
 raw	Target {target:.1} {unit}
 raw	Target {}
 raw	Targets: {count}
-raw	Tempo
 raw	Test controller · {name}
 raw	TextHeading
 raw	TextStrong
@@ -2285,8 +2259,6 @@ raw	Waiting for the recorder…
 raw	Waiting for the selected binary…
 raw	Waiting for {} · {waited} s
 raw	Warp markers
-raw	Warp mode
-raw	Warp waveform
 raw	Waveform unavailable
 raw	Wavetable
 raw	Wear {:.0}% · {loudest}

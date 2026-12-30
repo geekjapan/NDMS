@@ -756,7 +756,7 @@ fn mode_picker(
     });
 }
 
-fn chain_limit(kind: RackKind) -> usize {
+pub(super) fn chain_limit(kind: RackKind) -> usize {
     match kind {
         RackKind::Midi => MIDI_CHAIN_LIMIT,
         RackKind::Drum => drum::PAD_LIMIT,
@@ -809,6 +809,11 @@ impl ChainControls {
             audio_count: chain.effects.len(),
             midi_count: chain.midi.len(),
         }
+    }
+
+    /// The name the chain was given: empty while it goes by its number.
+    pub(super) fn name(&self) -> &str {
+        &self.name
     }
 
     pub(super) fn show(
@@ -1262,7 +1267,7 @@ fn takes_rename(ui: &Ui, row: egui::Id) -> bool {
 }
 
 /// `start` opens the field for typing, with the whole name selected.
-fn edit_name(
+pub(super) fn edit_name(
     ui: &mut Ui,
     label: &str,
     original: &str,

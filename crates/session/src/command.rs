@@ -859,6 +859,28 @@ pub enum Command {
         start_beat: f64,
         clip: ClipSnapshot,
     },
+    /// Fill each track's slots from `scene` down with its copied clips in time order. `bpm`
+    /// is the playing tempo, which gives an unwarped clip its length in beats.
+    #[serde(skip)]
+    PasteClipsToSession {
+        clips: Vec<(TrackId, ClipSnapshot)>,
+        scene: usize,
+        bpm: f64,
+    },
+    /// Land the clips at their beats, or all of them later by the same amount when one
+    /// would cover a clip.
+    #[serde(skip)]
+    PasteClipBlock {
+        clips: Vec<(TrackId, f64, ClipSnapshot)>,
+    },
+    /// Land one pass of each slot (its track and scene) on the track that follows it. They
+    /// start together, after any clips one of them would cover.
+    #[serde(skip)]
+    PasteSessionSlots {
+        slots: Vec<(TrackId, usize, TrackId)>,
+        start_beat: f64,
+        move_slots: bool,
+    },
     #[serde(skip)]
     PasteClipRange {
         clips: Vec<(TrackId, f64, ClipSnapshot)>,

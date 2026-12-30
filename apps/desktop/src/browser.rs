@@ -448,7 +448,6 @@ pub(crate) struct BrowserState {
     ephemeral: Option<tempfile::TempDir>,
     preferences: Preferences,
     library_locations: OnceCell<user_dirs::Locations>,
-    default_folders_due: bool,
     last_import_folder: Option<PathBuf>,
     folders: folders::Folders,
     system_trash: system_trash::SystemTrash,
@@ -558,7 +557,6 @@ impl BrowserState {
                     if !self.preferences.roots.is_empty() {
                         self.requests.push(Request::Refresh);
                     }
-                    self.default_folders_due = true;
                 }
                 Err(error) => self.settings_error = Some(error),
             }
@@ -3287,9 +3285,6 @@ impl BrowserState {
         selected_track: Option<TrackId>,
         start_beat: f64,
     ) -> Result<bool, String> {
-        if std::mem::take(&mut self.default_folders_due) {
-            self.adopt_default_folders(ctx);
-        }
         if let Some((result, refresh_projects)) = self.system_trash.poll(ctx) {
             self.notice = Some(result);
             if refresh_projects {
@@ -5076,7 +5071,8 @@ mod tests {
             ]);
         }
         let menu = frame(vec![]);
-        assert!(label_position(&menu, "Drum - (take).wav · Sample").is_some());
+        // The kind stands apart at the right edge (BrowserView.cs 1677, 1687).
+        assert!(label_position(&menu, "Sample").is_some());
         let label = format!("Show in {}", crate::file_reveal::manager_name());
         let reveal = label_position(&menu, &label).expect("show file menu action");
         frame(vec![

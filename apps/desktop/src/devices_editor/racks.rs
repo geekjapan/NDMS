@@ -496,7 +496,7 @@ impl RackDetails {
                 self.show_children(ui, index, edit, outer_chain, dock, open);
             });
             let title = row.inner.union(toggle).with_new_rect(row.response.rect);
-            child_interaction::chain_row(ui, &title, self.controls.kind, chain, index, edit);
+            child_interaction::chain_row(ui, &title, self.controls.kind, &self.chains, index, edit);
             if rename {
                 // The row takes the keyboard focus above, so the name asks for it afterwards.
                 authoring::ask_rename(ui.ctx(), authoring::chain_row_id(edit.device(), index));
