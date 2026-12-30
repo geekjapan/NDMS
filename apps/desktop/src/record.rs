@@ -993,7 +993,14 @@ impl Desktop {
                 }
             }
             Intent::Slot { track, scene } => {
-                self.plan_slot(track, scene)?.0.kind == ndms_session::SessionTakeKind::Audio
+                let plan = self.plan_slot(track, scene)?.0;
+                let session = &self
+                    .workspace
+                    .as_ref()
+                    .ok_or("Open or create a project first.")?
+                    .session;
+                plan.kind == ndms_session::SessionTakeKind::Audio
+                    && capture::slot_bus(session, plan.track_index)?.is_none()
             }
         };
         self.midi_monitor.cancel_profile_setup();

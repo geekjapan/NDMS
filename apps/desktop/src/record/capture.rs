@@ -287,6 +287,27 @@ pub(super) fn arrangement_bus(
     Ok(bus)
 }
 
+/// The internal bus that a Session audio slot records, if its track routes from a bus
+/// (Nota ea4778c2 recording/EngineRecording.cpp 467).
+pub(super) fn slot_bus(
+    session: &ProjectSession,
+    track_index: usize,
+) -> Result<Option<NodeId>, &'static str> {
+    let tracks = session.document().manifest()["tracks"]
+        .as_array()
+        .ok_or("The project does not contain a track list.")?;
+    let Some(track) = tracks.get(track_index) else {
+        return Err("The recording target track is unavailable.");
+    };
+    if track["type"].as_i64().unwrap_or_default() != 0 {
+        return Ok(None);
+    }
+    match audio_source(track, track_index, tracks.len())? {
+        AudioSource::Bus(node) => Ok(Some(node)),
+        AudioSource::Physical(..) => Ok(None),
+    }
+}
+
 pub(crate) fn hardware_channels(track: &Value) -> Result<(u16, u8), &'static str> {
     if track["recordInput"].as_i64().unwrap_or_default() != 0 {
         return Err("Session slot audio recording requires a physical input.");
@@ -684,10 +705,33 @@ struct BusInput {
     capture: BusCapture,
     routes: Vec<ndms_recording::AudioInput>,
     next_frame: u64,
+    /// Rolling Session slot bus takes anchor `next_frame` on the callback block that writes sample 0.
+    anchor: Option<(ndms_io::RecordingClock, u64, u64)>,
 }
 
 impl BusInput {
+    fn resolve_anchor(&mut self, current_looped_frames: Option<u64>) -> bool {
+        let Some((clock, base_looped, capture_frame)) = &self.anchor else {
+            return true;
+        };
+        let Some(anchor) = clock.rolling_anchor() else {
+            return false;
+        };
+        let mut frame = anchor.frame.saturating_add(*base_looped);
+        if frame < *capture_frame
+            && let Some(looped) = current_looped_frames
+        {
+            frame = anchor.frame.saturating_add(looped);
+        }
+        self.next_frame = frame;
+        self.anchor = None;
+        true
+    }
+
     fn end_frame(&self) -> u64 {
+        if self.anchor.is_some() {
+            return self.next_frame;
+        }
         self.next_frame + self.capture.available_frames() as u64
     }
 
@@ -697,8 +741,24 @@ impl BusInput {
         (silent != 0).then(|| self.end_frame() - silent)
     }
 
-    fn pump(&mut self, generation: u64) {
+    fn pump(&mut self, generation: u64, min_frame: Option<u64>, placed: bool) {
+        if !self.resolve_anchor(None) {
+            return;
+        }
         let mut samples = [[0.0; 2]; 1024];
+        if let Some(punch_in) = min_frame {
+            while self.next_frame < punch_in && self.capture.available_frames() != 0 {
+                let skip = (punch_in - self.next_frame).min(samples.len() as u64) as usize;
+                let (dropped, count) = self.capture.read_run(&mut samples[..skip]);
+                self.next_frame += (dropped + count) as u64;
+                if dropped == 0 && count == 0 {
+                    break;
+                }
+            }
+        }
+        if !placed {
+            return;
+        }
         while self.capture.available_frames() != 0 {
             let writable = self
                 .routes
@@ -722,6 +782,12 @@ impl BusInput {
     }
 }
 
+pub(super) struct SlotBus {
+    pub(super) rate: u32,
+    pub(super) capture: BusCapture,
+    pub(super) rolling: Option<ndms_io::RecordingClock>,
+}
+
 pub(super) enum Target {
     Arrangement {
         beat: f64,
@@ -733,7 +799,11 @@ pub(super) enum Target {
         bus: bool,
     },
     Performance(ArrangementRolling),
-    Slot(SessionTakePlan, Option<ndms_io::RecordingClock>),
+    Slot(
+        SessionTakePlan,
+        Option<ndms_io::RecordingClock>,
+        Option<SlotBus>,
+    ),
 }
 
 struct Session {
@@ -842,21 +912,37 @@ impl Capture {
         target: Target,
     ) -> Result<(Self, Option<Vec<OutputMonitor>>), String> {
         let performance = matches!(target, Target::Performance(_));
-        let (beat, slot, bus, count_in, clock, rolling, rolling_bus) = match target {
-            Target::Arrangement {
-                beat,
-                bus,
-                count_in,
-            } => (beat, None, bus, count_in, None, None, false),
-            Target::Rolling { plan, bus } => {
-                let clock = Some(plan.clock.clone());
-                (0.0, None, None, None, clock, Some(plan), bus)
-            }
-            Target::Performance(plan) => (0.0, None, None, None, None, Some(plan), false),
-            Target::Slot(plan, clock) => {
-                (plan.start_beat, Some(plan), None, None, clock, None, false)
-            }
-        };
+        let (beat, slot, bus, slot_bus_rolling, count_in, clock, rolling, rolling_bus) =
+            match target {
+                Target::Arrangement {
+                    beat,
+                    bus,
+                    count_in,
+                } => (beat, None, bus, None, count_in, None, None, false),
+                Target::Rolling { plan, bus } => {
+                    let clock = Some(plan.clock.clone());
+                    (0.0, None, None, None, None, clock, Some(plan), bus)
+                }
+                Target::Performance(plan) => (0.0, None, None, None, None, None, Some(plan), false),
+                Target::Slot(plan, clock, slot_bus) => {
+                    let (bus, rolling_clock) = match slot_bus {
+                        Some(slot_bus) => {
+                            (Some((slot_bus.rate, slot_bus.capture)), slot_bus.rolling)
+                        }
+                        None => (None, None),
+                    };
+                    (
+                        plan.start_beat,
+                        Some(plan),
+                        bus,
+                        rolling_clock,
+                        None,
+                        clock,
+                        None,
+                        false,
+                    )
+                }
+            };
         let tracks = session.document().manifest()["tracks"]
             .as_array()
             .ok_or("The project does not contain a track list.")?;
@@ -884,8 +970,7 @@ impl Capture {
             match track["type"].as_i64().unwrap_or_default() {
                 0 => {
                     let source = if slot.is_some() {
-                        let (first, width) = hardware_channels(track)?;
-                        AudioSource::Physical(first, width)
+                        audio_source(track, index, tracks.len())?
                     } else if selection.includes(index, track) {
                         audio_source(track, index, tracks.len())?
                     } else {
@@ -1162,10 +1247,21 @@ impl Capture {
             rolling.bus_routes = bus_routes;
             None
         } else {
-            bus.map(|(_, capture)| BusInput {
-                capture,
-                routes: bus_routes,
-                next_frame: span.start,
+            bus.map(|(_, capture)| {
+                let (next_frame, anchor) = match (&slot, slot_bus_rolling) {
+                    (Some(plan), Some(clock)) => (
+                        span.start,
+                        Some((clock, plan.looped_frames, plan.capture_frame)),
+                    ),
+                    (Some(_), None) => (span.punch_in.unwrap_or(span.start), None),
+                    (None, _) => (span.start, None),
+                };
+                BusInput {
+                    capture,
+                    routes: bus_routes,
+                    next_frame,
+                    anchor,
+                }
             })
         };
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -1470,7 +1566,7 @@ impl Capture {
         settings: &Settings,
         target: Target,
     ) -> Result<(Self, ndms_recording::CaptureStream), String> {
-        let Target::Slot(plan, _) = target else {
+        let Target::Slot(plan, _, _) = target else {
             unreachable!("synthetic Session slot");
         };
         let span = slot_span(&plan);
@@ -1547,7 +1643,7 @@ impl Capture {
         _: Option<u32>,
         target: Target,
     ) -> Result<(Self, Option<Vec<OutputMonitor>>), String> {
-        let Target::Slot(plan, _) = target else {
+        let Target::Slot(plan, _, _) = target else {
             unreachable!("synthetic Session slot");
         };
         let span = slot_span(&plan);
@@ -2488,6 +2584,7 @@ impl Capture {
             capture,
             routes: std::mem::take(&mut rolling.bus_routes),
             next_frame: 0,
+            anchor: None,
         });
         if let Some(pass) = take.session {
             self.expect_session_snapshot(pass);
@@ -2541,7 +2638,7 @@ impl Capture {
     }
 
     pub(super) fn arrangement_output_stopped(&mut self, error: Option<&str>) {
-        if self.bus.is_none() && self.count_in.is_none() && self.rolling.is_none() {
+        if self.arrangement_beat.is_none() && self.count_in.is_none() && self.rolling.is_none() {
             return;
         }
         if let Some(error) = error {
@@ -2601,6 +2698,12 @@ impl Capture {
         });
     }
 
+    pub(super) fn sync_slot_bus_loops(&mut self, looped_frames: u64) {
+        if let Some(bus) = &mut self.bus {
+            bus.resolve_anchor(Some(looped_frames));
+        }
+    }
+
     pub(super) fn tick(&mut self) -> bool {
         if self.rolling_waiting() {
             if self.stop.is_some() {
@@ -2623,7 +2726,7 @@ impl Capture {
         let unplaced = self.unplaced();
 
         if let Some(bus) = &mut self.bus {
-            bus.pump(self.origin.stamp.generation);
+            bus.pump(self.origin.stamp.generation, self.span.punch_in, !unplaced);
             self.now = bus.end_frame();
         }
         self.observe_bus();
@@ -2728,7 +2831,12 @@ impl Capture {
         }
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         drop(self.midi.take());
-        if let Some(bus) = &self.bus {
+        let placed = !self.unplaced();
+        if let Some(bus) = &mut self.bus {
+            bus.capture.seal();
+            if placed {
+                bus.pump(self.origin.stamp.generation, self.span.punch_in, true);
+            }
             self.now = bus.end_frame();
         }
         let end = self.stop.map_or(self.now, |(end, _)| end.min(self.now));
@@ -4176,6 +4284,7 @@ mod tests {
             capture: control.start_bus_capture(stamp, node, 128).unwrap(),
             routes: inputs.audio,
             next_frame: start,
+            anchor: None,
         };
         let tempo = session.playback_tempo().unwrap();
         let track = session.track_id(1).unwrap();

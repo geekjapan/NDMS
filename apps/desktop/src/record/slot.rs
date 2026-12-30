@@ -14,7 +14,7 @@ use ndms_session::{SessionTakeFollow, SessionTakeKind, SessionTakePlan, Stamp, T
 
 use super::{
     Capture, Finished, Intent, Origin, Phase, RecordingState,
-    capture::{Settings, Target},
+    capture::{AudioSource, Settings, SlotBus, Target},
 };
 
 pub(super) type OpenSlotCapture =
@@ -624,11 +624,33 @@ impl Desktop {
             );
         }
         let plan = self.plan_slot_join(track, scene)?;
-        let audio_already_authorized = self
+        let session = &self
+            .workspace
+            .as_ref()
+            .ok_or("Open a project first.")?
+            .session;
+        let bus_source = super::capture::slot_bus(session, plan.track_index)?;
+        let audio_already_running = self
             .recording
             .live_slot_takes()
             .any(|take| take.plan.kind == ndms_session::SessionTakeKind::Audio);
-        if plan.kind == ndms_session::SessionTakeKind::Audio && !audio_already_authorized {
+        let bus_already_running = self
+            .recording
+            .live_slot_takes()
+            .any(|take| take.capture.records_playback());
+        // Nota ea4778c2 records one internal-bus Session slot at a time and does not mix it
+        // with hardware audio lanes (recording/EngineRecordingAudio.cpp 176).
+        if plan.kind == ndms_session::SessionTakeKind::Audio
+            && (bus_already_running || bus_source.is_some() && audio_already_running)
+        {
+            return Err(
+                "An internal bus Session slot cannot share a take with another audio slot.".into(),
+            );
+        }
+        if plan.kind == ndms_session::SessionTakeKind::Audio
+            && bus_source.is_none()
+            && !audio_already_running
+        {
             self.recording.sync_asio_input(self.playback.asio_input());
             self.recording.joining_slot = Some(Authorization {
                 receiver: self.request_recording_permission(ctx)?,
@@ -699,6 +721,25 @@ impl Desktop {
             .as_ref()
             .ok_or("Open a project first.")?
             .session;
+        let bus_source = super::capture::slot_bus(session, plan.track_index)?;
+        let slot_bus = if let Some(node) = bus_source {
+            let bus_clock = ndms_io::RecordingClock::default();
+            let (rate, capture) =
+                self.playback
+                    .prepare_slot_bus(session, node, Some(bus_clock.clone()))?;
+            Some(SlotBus {
+                rate,
+                capture,
+                rolling: Some(bus_clock),
+            })
+        } else {
+            None
+        };
+        let session = &self
+            .workspace
+            .as_ref()
+            .ok_or("Open a project first.")?
+            .session;
         let root = self
             .recording
             .recovery_root
@@ -722,7 +763,7 @@ impl Desktop {
             (!monitor_busy)
                 .then(|| self.playback.record_monitor_rate())
                 .flatten(),
-            Target::Slot(plan, Some(clock)),
+            Target::Slot(plan, Some(clock), slot_bus),
         )?;
         let quantized = plan.kind == SessionTakeKind::Midi;
         let active = launch_slot(&mut self.playback, session, plan, &mut capture, quantized)
@@ -856,13 +897,18 @@ impl Desktop {
         .after_loops(clock.looped_frames);
         if plan.kind == SessionTakeKind::Audio {
             let settings = self.recording.input_settings(&self.settings.current);
-            let track = &session.document().manifest()["tracks"][plan.track_index];
-            let (first, width) = super::capture::hardware_channels(track)?;
-            if !crate::settings::input_setup::channels_enabled(
-                &settings.disabled_inputs,
-                first,
-                width,
-            ) {
+            let tracks = session.document().manifest()["tracks"]
+                .as_array()
+                .ok_or("The project does not contain a track list.")?;
+            let track = &tracks[plan.track_index];
+            if let AudioSource::Physical(first, width) =
+                super::capture::audio_source(track, plan.track_index, tracks.len())?
+                && !crate::settings::input_setup::channels_enabled(
+                    &settings.disabled_inputs,
+                    first,
+                    width,
+                )
+            {
                 return Err("The Session slot's audio input is switched off.".into());
             }
         }
@@ -933,6 +979,21 @@ impl Desktop {
             return Err("The recording target changed. Choose the slot again.".into());
         }
         let session = &self.workspace.as_ref().expect("validated session").session;
+        let bus_source = super::capture::slot_bus(session, plan.track_index)?;
+        let slot_bus = if let Some(node) = bus_source {
+            let rolling_clock = count_in.is_none().then(ndms_io::RecordingClock::default);
+            let (rate, capture) =
+                self.playback
+                    .prepare_slot_bus(session, node, rolling_clock.clone())?;
+            Some(SlotBus {
+                rate,
+                capture,
+                rolling: rolling_clock,
+            })
+        } else {
+            None
+        };
+        let session = &self.workspace.as_ref().expect("validated session").session;
         let origin = Origin::from_session(session);
         let root = self
             .recording
@@ -959,7 +1020,7 @@ impl Desktop {
             session,
             &settings,
             self.playback.record_monitor_rate(),
-            Target::Slot(plan, input_clock.clone()),
+            Target::Slot(plan, input_clock.clone(), slot_bus),
         )?;
         let mut joined = Vec::new();
         let mut monitor_lane = None;
@@ -984,7 +1045,7 @@ impl Desktop {
                         } else {
                             None
                         },
-                        Target::Slot(lane, input_clock.clone()),
+                        Target::Slot(lane, input_clock.clone(), None),
                     )?;
                     if output.is_some() {
                         monitor = output;
@@ -1142,6 +1203,7 @@ impl Desktop {
                     .as_ref()
                     .is_none_or(|origin| origin.host_time().is_some())
             {
+                capture.sync_slot_bus_loops(clock.looped_frames);
                 active.count_in_clock = None;
                 active.frame = frame;
                 if let Some(boundary) = &active.retry_boundary
@@ -2657,6 +2719,117 @@ mod tests {
             } else {
                 assert_eq!(slots[0]["notes"].as_array().unwrap().len(), 1);
             }
+        }
+    }
+
+    #[test]
+    fn f0901_internal_bus_records_into_a_session_slot_from_stop_and_while_playing() {
+        // Nota ea4778c2 records an internal bus into a Session slot through the same
+        // capture path (recording/EngineRecording.cpp 467).
+        for (rolling, record_input) in [(false, -1), (true, 2)] {
+            let ctx = Context::default();
+            let root = tempfile::tempdir().unwrap();
+            let source_frames: Vec<[f32; 2]> = (0..96_000)
+                .map(|i| {
+                    let s = ((i as f32) * 0.017).sin() * 0.4;
+                    [s, -s * 0.5]
+                })
+                .collect();
+            ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: source_frames.clone(),
+            }
+            .write_wav(&root.path().join("src.wav"))
+            .unwrap();
+            let document = ProjectDocument::new()
+                .with_asset_roots(&[root.path().to_owned()])
+                .unwrap()
+                .with_manifest(json!({
+                    "formatVersion": 39,
+                    "sceneCount": 1,
+                    "transport": {"bpm": 120.0},
+                    "session": {"launchQuant": 0.0},
+                    "tracks": [
+                        {"type": 0, "audioClips": [{"sample": "src.wav", "lengthFrames": 96_000}]},
+                        {"type": 0, "armed": true, "recordInput": record_input},
+                        {"type": 0, "armed": true, "inputFirst": 1, "inputWidth": 1}
+                    ]
+                }))
+                .unwrap();
+            let mut app = Desktop::empty(None, Vec::new());
+            app.workspace = Some(Workspace::new(document, &ctx, false));
+            app.recording.recovery_root = Some(root.path().to_owned());
+            let mut clock = super::super::stepped::SteppedClock::connect(&mut app);
+            let session = &app.workspace.as_ref().unwrap().session;
+            let original = session.document().manifest().clone();
+            let target = session.track_id(1).unwrap();
+            let physical = session.track_id(2).unwrap();
+            if rolling {
+                app.playback.play_recording_test_clock();
+                for _ in 0..4 {
+                    clock.step();
+                }
+            }
+            // No microphone permission is needed for an internal bus Session slot.
+            app.recording_action(
+                RecordingAction::RecordSlot {
+                    track: target,
+                    scene: 0,
+                },
+                &ctx,
+            );
+            clock.run_until(&mut app, "bus slot capture", |app| {
+                app.recording_tick(&ctx);
+                app.recording.capturing()
+            });
+            assert_eq!(app.recording.message, None);
+            // A hardware audio slot cannot join an internal-bus Session take (EngineRecordingAudio.cpp 176).
+            assert!(app.authorize_slot(&ctx, physical, 0).is_err());
+
+            for _ in 0..16 {
+                clock.step();
+                app.recording_tick(&ctx);
+            }
+            app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+            clock.run_until(&mut app, "bus slot landing", |app| {
+                app.recording_tick(&ctx);
+                !app.recording.busy()
+            });
+            let session = &app.workspace.as_ref().unwrap().session;
+            let slots = &session.document().manifest()["tracks"][1]["sessionSlots"];
+            assert_eq!(slots.as_array().map(Vec::len), Some(1), "{slots}");
+            let sample = Path::new(slots[0]["audio"]["sample"].as_str().unwrap());
+            let (wav, channels) = ndms_media::Audio::read_with_channels(sample).unwrap();
+            assert_eq!((wav.sample_rate, channels), (48_000, 2));
+            assert!(wav.frames.len() >= 4_096, "len={}", wav.frames.len());
+            assert!(
+                wav.frames
+                    .iter()
+                    .any(|f| f[0].abs() > 0.05 && f[1].abs() > 0.02),
+                "expected non-silent bus audio"
+            );
+            app.dispatch(Action::Undo, &ctx);
+            assert_eq!(
+                app.workspace
+                    .as_ref()
+                    .unwrap()
+                    .session
+                    .document()
+                    .manifest(),
+                &original
+            );
+            app.dispatch(Action::Redo, &ctx);
+            assert_eq!(
+                app.workspace
+                    .as_ref()
+                    .unwrap()
+                    .session
+                    .document()
+                    .manifest()["tracks"][1]["sessionSlots"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(1)
+            );
         }
     }
 }

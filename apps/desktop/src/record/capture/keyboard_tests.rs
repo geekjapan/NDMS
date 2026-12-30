@@ -464,7 +464,7 @@ fn f0691_session_slot_receives_a_held_key_through_count_in_on_its_own_track() {
         session,
         &app.recording.input_settings(&app.settings.current),
         None,
-        Target::Slot(plan, Some(clock.clone())),
+        Target::Slot(plan, Some(clock.clone()), None),
     )
     .unwrap();
     capture.place_slot(&plan);

@@ -264,6 +264,48 @@ impl Playback {
         Ok((output.sample_rate(), capture))
     }
 
+    /// Bind an internal bus tap for a Session slot take, either from stop or while playing
+    /// (Nota ea4778c2 recording/EngineRecording.cpp 467).
+    pub(crate) fn prepare_slot_bus(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        node: ndms_engine::NodeId,
+        rolling: Option<ndms_io::RecordingClock>,
+    ) -> Result<(u32, ndms_realtime::BusCapture), String> {
+        let stamp = super::stamp(session);
+        if self.preparing || self.graph_target != Some(stamp) {
+            return Err(
+                "Connect the audio output and wait for the current project to load.".into(),
+            );
+        }
+        let output = self
+            .output
+            .as_mut()
+            .filter(|output| !output.status().needs_reconnect)
+            .ok_or("Connect the audio output before recording an internal bus.")?;
+        let rate = output.sample_rate();
+        let current = output.control().snapshot();
+        if current.stamp != stamp || current.closed || current.faulted || current.render_faulted {
+            return Err("The current project is not ready on the audio output.".into());
+        }
+        let capture = if let Some(clock) = rolling {
+            output
+                .arm_rolling_take(stamp, Some((node, BUS_QUEUE_FRAMES)), clock, None, false)
+                .map_err(|error| error.to_string())?
+                .bus
+                .expect("requested a slot bus")
+        } else {
+            if current.playing {
+                return Err("Wait for playback to stop before recording an internal bus.".into());
+            }
+            output
+                .control()
+                .start_bus_capture(stamp, node, BUS_QUEUE_FRAMES)
+                .map_err(|error| error.to_string())?
+        };
+        Ok((rate, capture))
+    }
+
     pub(crate) fn plan_arrangement_rolling(
         &mut self,
         session: &ndms_session::ProjectSession,
