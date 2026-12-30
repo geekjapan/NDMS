@@ -26,7 +26,13 @@ fn orbit_pcm_and_observer_use_the_fractional_clock() {
         let mut orbit = Effect::prepare(&config, 48_000.5, 1).unwrap();
         let observer = orbit.enable_observation().unwrap();
         let mut audio = [[0.5, -0.25]];
-        orbit.process(&mut audio, context(start));
+        // The LFO follows the song's beat (AutoPan.cpp:43, 77).
+        let beat = start as f64 / (48_000.5 * 0.5);
+        let context = ProcessContext {
+            beat,
+            ..context(start)
+        };
+        orbit.process(&mut audio, context);
         assert_eq!(audio[0], [0.5 * gain, -0.25 * gain]);
         let phase = observer.lfo_readback().unwrap().phase;
         let expected = ((start + 1) as f64 / (48_000.5 * 100.0)) as f32;

@@ -515,9 +515,7 @@ fn capture_rack_sidechains(
                 chain.effects.get(route.slot as usize).is_some_and(|child| {
                     DeviceKind::builtin_sidechain(child.kind)
                         && (route.part.is_none()
-                            || DeviceKind::builtin_sidechain_part(child.kind, |index| {
-                                child.params.get(index).copied()
-                            }))
+                            || DeviceKind::builtin_sidechain_part(child.kind, |_| None))
                 })
             };
             if !accepts || !addresses.insert((route.host, route.chain, route.slot)) {

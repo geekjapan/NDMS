@@ -621,9 +621,11 @@ fn persisted_parameter_prefixes_and_invalid_states() {
 
     let color = prepare(27, &[(22, 1.0), (28, 1.0), (31, 1.0)], 44_100, BLOCK);
     assert_eq!(color.latency_frames(), 6144);
-    for index in [22, 24, 28, 31] {
+    for index in [22, 28, 31] {
         assert!(!color.supports_parameter(index));
     }
+    // Color.h:55 does not name the retired control. ColorDsp.cpp:71 ignores what it receives.
+    assert!(color.supports_parameter(24));
     assert!(color.tail_frames() >= color.latency_frames() as u64);
 
     // A neutral custom note mask leaves only the delayed dry path, with no spectral preroll.

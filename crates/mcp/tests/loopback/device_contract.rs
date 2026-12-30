@@ -47,7 +47,12 @@ fn authored_audio_text_tracks_current_values_with_no_observer() {
         assert!(reply["summary"].as_str().unwrap().contains("gain -6.0 dB"));
         assert_eq!(reply["texts"].as_object().unwrap().len(), 5);
         assert_eq!(reply["texts"]["0"], reply["summary"]);
-        assert_eq!(reply["texts"]["1"], "");
+        // Nothing plays, so the meters rest (DeviceInterfaceTools.cs:98-107, Utility.cpp:646-652).
+        assert_eq!(reply["texts"]["1"], reply["reading"]);
+        assert_eq!(
+            reply["reading"],
+            "in -120.0 LUFS-S / -120.0 dBFS peak / -120.0 dBFS RMS - out -120.0 LUFS-S / -120.0 dBFS peak / -120.0 dBFS RMS - true peak -120.0 dBTP - LUFS-S delta +0.0 dB - correlation +1.00 - width 0 % - balance L=R - auto match +0.0 dB - limiter 0.0 dB"
+        );
         assert_eq!(reply["texts"]["400"], "");
         assert_eq!(reply["texts"]["-1"], "");
         assert!(
@@ -766,6 +771,10 @@ fn mcp_forge_meters_move_only_for_an_observed_insert() {
     });
 }
 
+/// An Auto Shift that has heard nothing (AutoShift.cpp:285-305).
+const REST: &str =
+    "unvoiced - ratio 1.000 - in -120.0 dB - 0 % in scale over 0.0 s - latency 768 smp";
+
 #[test]
 fn auto_shift_follow_displays_the_effective_scale_without_rewriting_imported_values() {
     let document = ProjectDocument::new()
@@ -798,8 +807,14 @@ fn auto_shift_follow_displays_the_effective_scale_without_rewriting_imported_val
                 read["summary"]
             );
             assert_eq!(read["summary"], read["texts"]["0"]);
-            assert_eq!(read["reading"], "");
-            assert_eq!(read["texts"]["1"], "");
+            // The second one listens to a track that holds no note.
+            let heard = if index == 1 {
+                "MIDI none held - 0 %"
+            } else {
+                "0 %"
+            };
+            assert_eq!(read["reading"], REST.replace("0 %", heard));
+            assert_eq!(read["texts"]["1"], read["reading"]);
             assert!(
                 read["texts"]["2"]
                     .as_str()
@@ -903,11 +918,11 @@ fn auto_shift_mcp_reads_the_playing_scale_and_rejects_past_graphs() {
             json!({"device":address,"raw":[{"index":2,"value":0.75}]}),
             None,
         ));
-        assert_eq!(edit["reading"], "");
+        assert_eq!(edit["reading"], REST);
         assert_eq!(read(), edit);
         result(&client.tool("undo", json!({}), None));
         let restored = read();
-        assert_eq!(restored["reading"], "");
+        assert_eq!(restored["reading"], REST);
         assert!(restored["summary"].as_str().unwrap().starts_with("F Minor"));
         result(&client.tool("redo", json!({}), None));
         assert_eq!(read(), edit);
@@ -1073,8 +1088,17 @@ fn mcp_eq_profiles_return_peaks_and_spectra_only_for_observed_inserts() {
             json!({"device":{"track":track,"chain":"audio"}}),
             None,
         ));
-        assert_eq!(state["reading"], "");
-        assert_eq!(state["readouts"]["inputPeakDb"], -120);
+        // The EQ still says where its bands are while its meters rest (Eq3.cpp).
+        assert!(
+            state["reading"]
+                .as_str()
+                .unwrap()
+                .starts_with("in -inf dBFS - out -inf dBFS | low -inf dBFS (gain now 0.0 dB)"),
+            "{}",
+            state["reading"]
+        );
+        assert_eq!(state["readouts"]["live"], state["reading"]);
+        assert_eq!(state["readouts"]["inputPeakDb"].as_f64(), Some(-120.));
         assert_eq!(state["readouts"]["spectrumValid"], false);
     });
 }

@@ -21,6 +21,8 @@ use super::{index, items, rack::Target, session_error, track_at, twin};
 
 mod actions;
 mod adapter;
+mod dynamic_eq;
+mod effects;
 mod eq3;
 mod eq8;
 mod eq_meters;
@@ -329,9 +331,14 @@ impl Resolved<'_> {
         } else if eq8::supports(self) {
             identity["profile"] = json!(eq8::SLUG);
             identity["profileVersion"] = json!(1);
+        } else if dynamic_eq::supports(self) {
+            identity["profile"] = json!(dynamic_eq::SLUG);
+            identity["profileVersion"] = json!(1);
         } else if forge::supports(self) {
             identity["profile"] = json!(forge::SLUG);
             identity["profileVersion"] = json!(1);
+        } else if let Some(profile) = effects::profile(self) {
+            profile.identify(&mut identity);
         } else if sampler::supports(self) {
             sampler::identify(&mut identity);
         } else if let Some(profile) = self.instrument_profile() {
@@ -399,36 +406,26 @@ impl Resolved<'_> {
         host: &HostPublications,
     ) -> Result<Value, String> {
         let document = preview.unwrap_or_else(|| session.document());
-        let profiled = self.has_eq3_profile()
-            || eq8::supports(self)
-            || forge::supports(self)
-            || sampler::supports(self)
-            || self.instrument_profile().is_some();
+        let profiled = sampler::supports(self) || self.instrument_profile().is_some();
         let parameters = (raw || profiled)
             .then(|| self.parameters(document))
             .transpose()?;
-        let mut view = state(self.identity(), None, transport.playing);
-        if let Some(profile) = midi::profile(self) {
-            view["readouts"] = profile.readouts(self, session, transport)?;
-        }
+        // Meters keep their last values after a stop, as the device cards show them.
         let observed = host
             .effect_readings
             .as_ref()
-            .filter(|readings| {
-                transport.playing && preview.is_none() && readings.stamp == session.stamp()
-            })
+            .filter(|readings| preview.is_none() && readings.stamp == session.stamp())
             .and_then(|readings| readings.effects.get(&self.id));
-        if self.address.chain == DeviceKind::Audio {
-            text::read(&mut view, self, document, session, text_ids, observed);
+        let mut view = if self.address.chain == DeviceKind::Audio {
+            self.read_audio(document, session, transport.playing, text_ids, observed)?
+        } else {
+            state(self.identity(), None, transport.playing)
+        };
+        if let Some(profile) = midi::profile(self) {
+            view["readouts"] = profile.readouts(self, session, transport)?;
         }
         if let Some(parameters) = &parameters {
-            if self.has_eq3_profile() {
-                eq3::state(&mut view, parameters);
-            } else if eq8::supports(self) {
-                eq8::state(&mut view, parameters, self.node, document, session)?;
-            } else if forge::supports(self) {
-                forge::state(&mut view, parameters, self.node, document, observed);
-            } else if sampler::supports(self) {
+            if sampler::supports(self) {
                 sampler::state(
                     &mut view,
                     self,
@@ -467,13 +464,49 @@ impl Resolved<'_> {
                     }
                 };
             }
-            if let Some((_, observer)) = observed {
-                eq_meters::read(&mut view["readouts"], self.kind, observer);
-            }
         }
         if raw {
             view["parameters"] = json!(parameters);
         }
+        Ok(view)
+    }
+
+    /// The identity, texts and readouts of an audio effect. Without `observed` its meters rest.
+    fn read_audio(
+        &self,
+        document: &ProjectDocument,
+        session: &ProjectSession,
+        live: bool,
+        text_ids: &[i32],
+        observed: Option<&(f64, ndms_effects::EffectObserver)>,
+    ) -> Result<Value, String> {
+        let mut view = state(self.identity(), None, live);
+        let reader = text::Reader::new(self, document, session, observed);
+        text::read(&mut view, &reader, text_ids);
+        if self.address.rack.is_some() {
+            return Ok(view);
+        }
+        let parameters = self.parameters(document)?;
+        if self.has_eq3_profile() {
+            eq3::state(&mut view, &parameters);
+        } else if eq8::supports(self) {
+            eq8::state(&mut view, &parameters, self.node, document, session)?;
+        } else if dynamic_eq::supports(self) {
+            dynamic_eq::state(
+                &mut view,
+                &parameters,
+                self.node,
+                document,
+                session,
+                &reader,
+            )?;
+        } else if forge::supports(self) {
+            forge::state(&mut view, &parameters, self.node, document, observed);
+        } else if effects::profile(self).is_some() {
+            view["readouts"] =
+                effects::readouts(self.kind, &parameters, self.node, session, &reader);
+        }
+        eq_meters::read(&mut view["readouts"], self.kind, &reader);
         Ok(view)
     }
 }
@@ -992,7 +1025,7 @@ pub(super) fn query(
                 return Err("Parameter groups are unavailable for built-in devices".into());
             }
             let resolved = resolve_arg(args, session)?;
-            let (mut identity, parameters, notes) = if let Some(address) = resolved.address.rack {
+            let (identity, parameters, notes) = if let Some(address) = resolved.address.rack {
                 let rack = session.rack_state(resolved.id).map_err(session_error)?;
                 let child = rack_child(&rack, address)?;
                 (
@@ -1024,8 +1057,12 @@ pub(super) fn query(
                     eq3::profile()
                 } else if eq8::supports(&resolved) {
                     eq8::profile()
+                } else if dynamic_eq::supports(&resolved) {
+                    dynamic_eq::profile()
                 } else if forge::supports(&resolved) {
                     forge::profile()
+                } else if let Some(profile) = effects::profile(&resolved) {
+                    profile.describe()
                 } else if sampler::supports(&resolved) {
                     sampler::profile()
                 } else if let Some(profile) = resolved.instrument_profile() {
@@ -1035,7 +1072,7 @@ pub(super) fn query(
                 } else if let Some(profile) = midi::profile(&resolved) {
                     profile.describe()
                 } else {
-                    actions::profile(&mut identity, resolved.address.chain, resolved.kind)
+                    Value::Null
                 };
                 if resolved.address.chain == DeviceKind::Audio {
                     numbered = actions::numbered(resolved.kind);
@@ -1237,6 +1274,7 @@ pub(crate) fn edit_parameters(
         .observe_midi(session, host.midi_effects.as_ref())
         .observe_instrument(session, transport, host);
     if !eq8::supports(&target)
+        && !dynamic_eq::supports(&target)
         && !forge::supports(&target)
         && midi::profile(&target).is_none()
         && (!args["part"].is_null() || !args["partIndex"].is_null())
@@ -1264,10 +1302,21 @@ pub(crate) fn edit_parameters(
     }
     let commands = if let Some(profile) = midi::profile(&target) {
         profile.changes(&target, &parameters, args, transport)?
-    } else if eq8::supports(&target) {
+    } else if eq8::supports(&target) || dynamic_eq::supports(&target) {
         eq8::changes(&target, &parameters, args)?
     } else if forge::supports(&target) {
         forge::changes(&target, &parameters, args)?
+    } else if let Some(profile) = effects::profile(&target)
+        .filter(|profile| profile.sets_units() && !args["values"].is_null())
+    {
+        // A Level takes over the gain that its playing insert applies.
+        let observed = host
+            .effect_readings
+            .as_ref()
+            .filter(|readings| readings.stamp == session.stamp())
+            .and_then(|readings| readings.effects.get(&target.id));
+        let reader = text::Reader::new(&target, session.document(), session, observed);
+        profile.changes(&target, &parameters, args, &reader)?
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
     } else if mosaic::supports(&target) {
@@ -1345,7 +1394,11 @@ pub(crate) fn edit_parameters(
     };
     let raw = !staged.has_eq3_profile()
         && (!mosaic::supports(&staged) || args["values"].is_null())
-        && (!(eq8::supports(&staged) || forge::supports(&staged)) || args["values"].is_null())
+        && (!(eq8::supports(&staged)
+            || dynamic_eq::supports(&staged)
+            || forge::supports(&staged)
+            || effects::profile(&staged).is_some())
+            || args["values"].is_null())
         && (midi::profile(&staged).is_none()
             || (args["values"].is_null() && args["part"].is_null()))
         && (!sampler::supports(&staged) || args["values"].is_null())

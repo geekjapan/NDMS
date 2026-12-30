@@ -492,7 +492,7 @@ fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
             ui.weak(loc("No note held"));
         }
     }
-    if let Some(track) = panel.owner() {
+    if let Some(track) = panel.key_owner() {
         let label = ui.label(loc("MIDI from"));
         if let Some(command) = super::super::sidechain::effect(
             ui,
@@ -1118,6 +1118,54 @@ pub(super) mod tests {
         assert!(commands.is_empty() && stop(same));
         song.undo(song.stamp()).unwrap();
         assert!(!song.can_undo());
+    }
+
+    /// AutoShift.cpp:745-770 writes the key that Auto follows into the saved controls.
+    #[test]
+    fn the_key_that_auto_follows_stays_when_the_source_turns_manual() {
+        let ctx = editor::test_context();
+        let mut song = session(10);
+        let device = song
+            .device_id(
+                song.track_id(0).unwrap(),
+                ndms_session::DeviceKind::Audio,
+                0,
+            )
+            .unwrap();
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: SOURCE,
+                value: 0.0,
+            }],
+        )
+        .unwrap();
+        let old = song.document().manifest().clone();
+        let source = |ui: &mut Ui, panel: &mut Panel<'_>| {
+            let view = pitches(panel);
+            scale_controls(ui, panel, view);
+        };
+        let press = |song: &ProjectSession, scope: &[f32]| {
+            let (edits, request) =
+                super::super::tests::click_scope(&ctx, song, scope, source, "Manual");
+            assert!(request.is_none());
+            edits
+        };
+        // D minor was heard.
+        let mut scope = [0.0; 28];
+        scope[26] = f32::from(rotate(0x5ad, 2));
+        scope[27] = 2.0;
+        let edits = press(&song, &scope);
+        song.apply(song.stamp(), &edits).unwrap();
+        let params = &song.document().manifest()["tracks"][0]["devices"][0]["params"];
+        assert!((params[KEY].as_f64().unwrap() - 2.0 / 11.0).abs() < 1e-6);
+        assert_eq!(params[SCALE], 0.5);
+        assert_eq!(params[SOURCE], 0.5);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), old);
+        // Without a live key only the source changes.
+        assert_eq!(press(&song, &[]).len(), 1);
     }
 
     #[test]

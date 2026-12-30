@@ -178,7 +178,7 @@ impl<'a> RackEditor<'a> {
                 bypassed,
             );
             if let Some(slot) = key_slot {
-                self.sidechain(ui, chain, slot, -1);
+                self.sidechain(ui, chain, slot, (-1, true));
             }
         }
         #[cfg(not(any(
@@ -414,19 +414,26 @@ impl<'a> RackEditor<'a> {
         }
     }
 
-    pub(super) fn sidechain(&mut self, ui: &mut Ui, chain: usize, slot: usize, kind: i32) {
+    pub(super) fn sidechain(
+        &mut self,
+        ui: &mut Ui,
+        chain: usize,
+        slot: usize,
+        (kind, parts): (i32, bool),
+    ) {
         let at = sidechain::Nested {
             host: self.host_index(),
             chain,
             slot,
             kind,
+            parts,
         };
         let (title, empty) = match kind {
             26 => ("Carrier track", "None"),
             10 | 30 => ("MIDI source", "None"),
             _ => ("Sidechain source", "Internal"),
         };
-        let label = ui.label(theme::secondary(title));
+        let label = ui.label(theme::secondary(loc(title)));
         let caption = (label.id, empty);
         if let Some(edit) = sidechain::nested(ui, self.session, self.track, at, caption) {
             let activate_vocoder_track = kind == 26

@@ -12,7 +12,7 @@ use ndms_transport::{MeterMarker, TempoMap};
 use rayon_core::ThreadPool;
 use serde_json::json;
 
-use crate::audio::{AudioChild, Compensation};
+use crate::audio::{AudioChild, Compensation, SkippedMacro};
 use crate::midi::prepare_chain;
 use crate::preview::{Level, Write};
 use crate::{
@@ -151,6 +151,15 @@ fn macro_target(
     }
 }
 
+/// The insert control of a link that `macro_target` refused.
+fn fixed_control(branches: &[Branch], mapping: &MacroMapping) -> Option<String> {
+    branches
+        .get(usize::try_from(mapping.chain).ok()?)?
+        .effects
+        .get(usize::try_from(mapping.device).ok()?)?
+        .control_name(u32::try_from(mapping.parameter).ok()?)
+}
+
 fn glide_frames(glide: f32, sample_rate: f64) -> f32 {
     (f64::from(glide.clamp(0.0, 1.0)) * 0.5 * sample_rate).round() as f32
 }
@@ -198,7 +207,8 @@ pub struct InstrumentRack {
     pad_groups: [u128; 128],
     loading_pad_groups: [u128; 128],
     volume: Level,
-    macros: [Option<Vec<(MacroMapping, MacroTarget)>>; 8],
+    macros: [Vec<(MacroMapping, MacroTarget)>; 8],
+    skipped: Vec<SkippedMacro>,
     /// Macros with a saved link, also while the linked plug-in still loads.
     linked: [bool; 8],
     knobs: [Level; 8],
@@ -847,17 +857,21 @@ impl InstrumentRack {
             } else {
                 0
             };
-        let macros = std::array::from_fn(|index| {
-            state
-                .mappings
-                .iter()
-                .filter(|mapping| mapping.macro_index == index as i32)
-                .map(|mapping| {
-                    macro_target(&mut branches, *mapping, state.macro_values[index])
-                        .map(|target| (*mapping, target))
-                })
-                .collect()
-        });
+        // Nota ignores a link whose device is gone or whose control does not move, and plays
+        // the macro's other links (RackState.cpp:405).
+        let mut macros: [Vec<_>; 8] = Default::default();
+        let mut skipped = Vec::new();
+        for mapping in &state.mappings {
+            let index = mapping.macro_index as usize;
+            let Some(targets) = macros.get_mut(index) else {
+                continue;
+            };
+            if let Some(target) = macro_target(&mut branches, *mapping, state.macro_values[index]) {
+                targets.push((*mapping, target));
+            } else if let Some(control) = fixed_control(&branches, mapping) {
+                skipped.push(SkippedMacro { index, control });
+            }
+        }
         Ok(Self {
             branches,
             scratch: vec![[0.0; 2]; max_block],
@@ -866,6 +880,7 @@ impl InstrumentRack {
             loading_pad_groups,
             volume: Level::new(state.volume.clamp(0.0, 4.0)),
             macros,
+            skipped,
             linked: std::array::from_fn(|index| {
                 (state.mappings.iter()).any(|mapping| mapping.macro_index == index as i32)
             }),
@@ -1170,6 +1185,15 @@ impl InstrumentRack {
             .is_some_and(|device| device.supports_parameter(parameter))
     }
 
+    /// Missing for a child that is gone or bypassed.
+    pub fn chain_control_name(&self, chain: usize, slot: usize, parameter: u32) -> Option<String> {
+        self.branches
+            .get(chain)?
+            .effects
+            .get(slot)?
+            .control_name(parameter)
+    }
+
     pub fn set_chain_parameter(&mut self, chain: usize, slot: usize, parameter: u32, value: f32) {
         if let Some(device) = self
             .branches
@@ -1230,7 +1254,11 @@ impl InstrumentRack {
     }
 
     pub fn supports_macro(&self, index: usize) -> bool {
-        self.macros.get(index).is_some_and(Option::is_some)
+        index < self.macros.len()
+    }
+
+    pub fn skipped_macros(&self) -> &[SkippedMacro] {
+        &self.skipped
     }
 
     pub fn set_macro(&mut self, index: usize, value: f32) {

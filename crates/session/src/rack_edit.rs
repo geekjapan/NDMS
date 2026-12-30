@@ -294,10 +294,8 @@ pub(super) fn apply_operation(
                 }
                 Ok::<_, SessionError>(changed)
             };
-            let (changed, trigger) = match operation {
-                RackEdit::SetDeviceParameter { index, value, .. } => {
-                    (apply(*index, *value)?, matches!(*index, 16 | 24))
-                }
+            let changed = match operation {
+                RackEdit::SetDeviceParameter { index, value, .. } => apply(*index, *value)?,
                 RackEdit::SetDeviceParameters { values, .. } => {
                     let mut seen = [false; 4096];
                     let mut changed = false;
@@ -312,30 +310,10 @@ pub(super) fn apply_operation(
                         }
                         changed |= apply(index, f64::from(value))?;
                     }
-                    (changed, seen[16] || seen[24])
+                    changed
                 }
                 _ => unreachable!(),
             };
-            if changed
-                && trigger
-                && *kind == DeviceKind::Audio
-                && child.kind == 19
-                && !DeviceKind::builtin_sidechain_part(child.kind, |index| {
-                    child.params.get(index).copied()
-                })
-                && links::nested_sidechains(device::bus_mut(manifest, owner))?
-                    .iter()
-                    .any(|route| {
-                        route.host == host
-                            && route.chain == *chain
-                            && usize::try_from(route.slot) == Ok(*slot)
-                            && route.part.is_some()
-                    })
-            {
-                return Err(SessionError::InvalidEdit(
-                    "MIDI sidechain keys require a whole track",
-                ));
-            }
             return Ok(changed);
         }
         _ => unreachable!(),
