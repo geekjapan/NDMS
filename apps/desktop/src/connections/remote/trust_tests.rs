@@ -783,6 +783,35 @@ fn loudest(fixture: &Fixture, app: &mut Desktop) -> f32 {
         .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
 }
 
+/// The peak of the last quarter of 8192 fresh frames stepped synchronously at the master.
+fn loudest_stepped(
+    fixture: &Fixture,
+    app: &mut Desktop,
+    clock: &mut crate::record::stepped::SteppedClock,
+) -> f32 {
+    let session = &app.workspace.as_ref().unwrap().session;
+    let mut capture = app.playback.capture_test_master(session);
+    let mut frames = [[0.0; 2]; 8192];
+    for _ in 0..256 {
+        if capture.available_frames() >= frames.len() {
+            break;
+        }
+        clock.step();
+        fixture.frame(app, None);
+        assert_eq!(capture.fault(), None);
+    }
+    assert!(
+        capture.available_frames() >= frames.len(),
+        "no audio arrived"
+    );
+    capture.seal();
+    assert_eq!(capture.read(&mut frames), frames.len());
+    frames[6144..]
+        .iter()
+        .flatten()
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+}
+
 /// Nota RemoteHub.Apply.cs 369: the XY pad moves the sound under the finger, and one release is
 /// one undo step.
 #[cfg(any(
@@ -801,20 +830,27 @@ fn f0772_a_held_xy_move_is_heard_before_its_release() {
                 {"pitch":72,"start":0,"length":400,"velocity":0.75}]}]}]
     }));
     let mut app = fixture.launch_with_state(None);
+    let before = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    let mut clock = crate::record::stepped::SteppedClock::connect(&mut app);
+    app.playback.play_recording_test_clock();
+    clock.step();
+    fixture.frame(&mut app, None);
+    assert!(app.playback.playing);
     app.remote.listen.port.clear();
     fixture.click(&mut app, REMOTE, "Start on this computer");
     let (mut phone, id, _) = pair(&mut app);
     app.remote
         .handle(Intent::Access(id, Access::Control))
         .unwrap();
-    let session = &app.workspace.as_ref().unwrap().session;
-    let before = session.document().manifest().clone();
-    app.playback
-        .prepare_test_output(&fixture.ctx, session, Some(4.0))
-        .unwrap();
-    fixture.until(&mut app, "the silent output", |app| app.playback.playing);
     phone.send(json!({"t":"sub","s":"XY"}));
-    let open = loudest(&fixture, &mut app);
+    let open = loudest_stepped(&fixture, &mut app, &mut clock);
     assert!(open > 1e-3, "{open}");
 
     let held = |app: &Desktop| {
@@ -824,7 +860,7 @@ fn f0772_a_held_xy_move_is_heard_before_its_release() {
     phone.send(json!({"t":"xy","v":1.0,"v2":0.1,"ph":1}));
     phone.send(json!({"t":"xy","v":0.0,"v2":0.1,"ph":0}));
     fixture.until(&mut app, "the held move", |app| held(app) == Some(0.0));
-    let closed = loudest(&fixture, &mut app);
+    let closed = loudest_stepped(&fixture, &mut app, &mut clock);
     assert!(closed < open * 0.2, "{open} -> {closed}");
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.document().manifest(), &before);
@@ -856,12 +892,6 @@ fn f0808_a_held_custom_device_knob_is_heard_before_its_release() {
                 {"pitch":72,"start":0,"length":400,"velocity":0.75}]}]}]
     }));
     let mut app = fixture.launch_with_state(None);
-    app.remote.listen.port.clear();
-    fixture.click(&mut app, REMOTE, "Start on this computer");
-    let (mut phone, id, _) = pair(&mut app);
-    app.remote
-        .handle(Intent::Access(id, Access::Control))
-        .unwrap();
     let session = &mut app.workspace.as_mut().unwrap().session;
     let source = "export default device({params:{gain:percent(100)},process(l,r){return [l*gain,r*gain];}});";
     let insert = Command::InsertCustomDevice {
@@ -896,7 +926,20 @@ fn f0808_a_held_custom_device_knob_is_heard_before_its_release() {
     app.playback
         .prepare_test_output(&fixture.ctx, session, Some(4.0))
         .unwrap();
-    fixture.until(&mut app, "the silent output", |app| app.playback.playing);
+    for _ in 0..600 {
+        if app.playback.playing {
+            break;
+        }
+        app.playback.wait_for_prepared_graph();
+        fixture.frame(&mut app, None);
+    }
+    assert!(app.playback.playing, "the silent output");
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (mut phone, id, _) = pair(&mut app);
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
     phone.send(json!({"t":"sub","s":"Macros"}));
     phone.send(json!({"t":"nav","s":"deviceAt","i":1}));
     let page = (0..200)
@@ -979,18 +1022,25 @@ fn f0808_a_held_rack_macro_is_heard_before_its_release() {
                     {"pitch":72,"start":0,"length":400,"velocity":0.75}]}]}]
         }));
         let mut app = fixture.launch_with_state(None);
+        let before = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()
+            .clone();
+        let mut clock = crate::record::stepped::SteppedClock::connect(&mut app);
+        app.playback.play_recording_test_clock();
+        clock.step();
+        fixture.frame(&mut app, None);
+        assert!(app.playback.playing);
         app.remote.listen.port.clear();
         fixture.click(&mut app, REMOTE, "Start on this computer");
         let (mut phone, id, _) = pair(&mut app);
         app.remote
             .handle(Intent::Access(id, Access::Control))
             .unwrap();
-        let session = &app.workspace.as_ref().unwrap().session;
-        let before = session.document().manifest().clone();
-        app.playback
-            .prepare_test_output(&fixture.ctx, session, Some(4.0))
-            .unwrap();
-        fixture.until(&mut app, "the silent output", |app| app.playback.playing);
         phone.send(json!({"t":"sub","s":"Macros"}));
         if kind == RackKind::Audio {
             phone.send(json!({"t":"nav","s":"deviceAt","i":2}));
@@ -1001,7 +1051,7 @@ fn f0808_a_held_rack_macro_is_heard_before_its_release() {
             packet["t"] == "mac" && packet["k"][0]["n"] == "Macro 1" && packet["k"][0]["v"] == 1.0
         });
         assert!(shown, "{kind:?}: Macros shows the rack");
-        let open = loudest(&fixture, &mut app);
+        let open = loudest_stepped(&fixture, &mut app, &mut clock);
         assert!(open > 1e-3, "{kind:?}: {open}");
 
         phone.send(json!({"t":"mac","i":0,"v":0.9,"ph":1}));
@@ -1011,7 +1061,7 @@ fn f0808_a_held_rack_macro_is_heard_before_its_release() {
             let held = app.remote.held_moves(stamp);
             held.first().is_some_and(|held| held.value == 0.0)
         });
-        let closed = loudest(&fixture, &mut app);
+        let closed = loudest_stepped(&fixture, &mut app, &mut clock);
         assert!(closed < open * 0.2, "{kind:?}: {open} -> {closed}");
         let session = &app.workspace.as_ref().unwrap().session;
         assert_eq!(session.document().manifest(), &before);

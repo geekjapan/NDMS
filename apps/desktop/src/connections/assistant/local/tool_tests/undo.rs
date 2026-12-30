@@ -405,7 +405,7 @@ fn f2331_plain_act_previews_only_visible_script_metadata_and_retires_a_stale_rep
     let message = preview(f.frame(vec![]));
     assert!(message.contains("pending proposal"));
     assert!(!message.contains("Private"));
-    reply(stream, json!({"content":r#"{"bpm":146}"#}));
+    reply_late(stream, json!({"content":r#"{"bpm":146}"#}));
     f.wait_for_model_idle();
     assert!(f.panel.proposal.is_none());
     assert_eq!(f.session.stamp(), stamp);

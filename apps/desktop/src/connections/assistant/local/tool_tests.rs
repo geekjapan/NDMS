@@ -410,16 +410,20 @@ pub(super) fn suggest(stream: TcpStream, id: &str, name: &str, args: Value) {
 }
 
 /// Answer a request that has ended. The panel can hang up before the model answers.
-pub(super) fn suggest_late(stream: TcpStream, bpm: u32) {
+pub(super) fn reply_late(stream: TcpStream, message: Value) {
     use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
 
-    let late = suggestion("late", "set_tempo", json!({"bpm":bpm}));
-    if let Err(error) = try_reply(stream, late) {
+    if let Err(error) = try_reply(stream, message) {
         assert!(
             matches!(error.kind(), BrokenPipe | ConnectionReset),
             "{error}"
         );
     }
+}
+
+/// Answer a tool-call request that has ended. The panel can hang up before the model answers.
+pub(super) fn suggest_late(stream: TcpStream, bpm: u32) {
+    reply_late(stream, suggestion("late", "set_tempo", json!({"bpm":bpm})));
 }
 
 impl Fixture {
