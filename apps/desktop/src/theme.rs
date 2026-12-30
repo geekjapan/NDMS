@@ -332,6 +332,14 @@ fn text_styles(style: &mut egui::Style) {
         FontId::new(12.0 + builtin::text_step(), typography::code_family()),
     );
     style.text_styles.insert(TextStyle::Small, readable(11.0));
+    number_fields(style, 13.0);
+}
+
+/// A number that can be typed wears the values typeface, like every readout (NotaFonts.cs:58).
+pub(crate) fn number_fields(style: &mut egui::Style, size: f32) {
+    let values = TextStyle::Name("values".into());
+    style.text_styles.insert(values.clone(), numeric(size));
+    style.drag_value_text_style = values;
 }
 
 fn appearance_style(

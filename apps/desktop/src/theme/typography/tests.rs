@@ -141,6 +141,29 @@ fn skin_fonts_apply_to_labels_headings_and_values_and_revert_live() {
 }
 
 #[test]
+fn f1916_number_fields_wear_the_values_typeface() {
+    let ctx = egui::Context::default();
+    theme::install_offscreen(&ctx, false);
+    for size in [13.0, 9.0] {
+        let output = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if size != 13.0 {
+                    theme::number_fields(ui.style_mut(), size);
+                }
+                ui.add(egui::DragValue::new(&mut 12.5));
+            });
+        });
+        let fonts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "12.5" => {
+                Some(text.galley.job.sections[0].format.font_id.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(fonts.collect::<Vec<_>>(), [theme::numeric(size)]);
+    }
+}
+
+#[test]
 fn f1916_font_swaps_preserve_the_shared_atlas_between_root_and_detached_frames() {
     use eframe::egui::{Align2, ColorImage, FullOutput, ImageData, Pos2, Shape, TextureId};
     use ndms_mcp::AppearanceAction;
