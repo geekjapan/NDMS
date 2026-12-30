@@ -4578,16 +4578,6 @@ fn clip_gain(ui: &mut Ui, current: f64) -> Option<f64> {
             }
         }
     };
-    let parse = |text: &str| {
-        let level = text.trim().trim_end_matches(['d', 'D', 'b', 'B']).trim();
-        match level.replace('−', "-").as_str() {
-            "-∞" | "-inf" => Some(0.0),
-            level => level
-                .parse()
-                .ok()
-                .map(|level: f64| 10_f64.powf(level / 20.0)),
-        }
-    };
     let id = ui.make_persistent_id("clip-gain");
     let draft: Option<(f64, f64)> = ui.data(|data| data.get_temp(id));
     let start = current.clamp(0.0, MAX);
@@ -4602,12 +4592,12 @@ fn clip_gain(ui: &mut Ui, current: f64) -> Option<f64> {
         .add(
             egui::Slider::new(&mut value, 0.0..=MAX)
                 .step_by(0.01)
-                .custom_formatter(|value, _| decibels(shown(value)))
-                .custom_parser(parse)
+                .show_value(false)
                 .update_while_editing(false),
         )
         .labelled_by(label.id)
         .on_hover_text(crate::settings::loc("Double-click for 0 dB"));
+    ui.label(decibels(shown(value)));
     if response.dragged() {
         ui.data_mut(|data| data.insert_temp(id, (current, value)));
         return None;
@@ -4616,9 +4606,7 @@ fn clip_gain(ui: &mut Ui, current: f64) -> Option<f64> {
     if response.double_clicked() {
         return (current != 1.0).then_some(1.0);
     }
-    let entered = ui.input(|input| input.key_pressed(Key::Enter) || input.key_pressed(Key::Tab));
-    let committed =
-        response.drag_stopped() || response.changed() && (!response.lost_focus() || entered);
+    let committed = response.drag_stopped() || response.changed();
     (committed && value != start).then_some(value)
 }
 
