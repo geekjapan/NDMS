@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -93,7 +94,7 @@ impl AudioTools {
         if panel.adsr_selected() {
             self.kind = Some(Kind::Adsr);
         }
-        let shown = ui.selectable_label(self.kind.is_none(), material);
+        let shown = ui.selectable_label(self.kind.is_none(), loc(material));
         if self.roll.is_some() {
             // The side panel has a section of the same name.
             shown.widget_info(|| {
@@ -108,7 +109,10 @@ impl AudioTools {
         if shown.clicked() {
             self.kind = None;
         }
-        if ui.selectable_label(self.kind.is_some(), envelope).clicked() {
+        if ui
+            .selectable_label(self.kind.is_some(), loc(envelope))
+            .clicked()
+        {
             self.kind = Some(self.last_kind.unwrap_or(kinds[0]));
         }
         if let Some(kind) = &mut self.kind {
@@ -130,7 +134,7 @@ impl AudioTools {
                     }
                 });
             self.last_kind = Some(*kind);
-            ui.menu_button("Reset", |ui| {
+            ui.menu_button(loc("Reset"), |ui| {
                 for &choice in kinds {
                     if ui
                         .add_enabled(
@@ -147,7 +151,7 @@ impl AudioTools {
                 if ui
                     .add_enabled(
                         kinds.iter().any(|k| k.active(target.data)),
-                        egui::Button::new("Reset all envelopes"),
+                        egui::Button::new(loc("Reset all envelopes")),
                     )
                     .clicked()
                 {

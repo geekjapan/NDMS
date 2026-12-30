@@ -657,7 +657,7 @@ fn direct_library_review_is_local_and_bound_to_exact_metadata_and_source() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn approved_library_tool_runs_locally_without_embedding_or_publishing() {
     let (root, _, mut session) = fixture(PROJECT.as_bytes());
     let root = root.path().canonicalize().unwrap();

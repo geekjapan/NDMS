@@ -1062,6 +1062,52 @@ pub(crate) fn play_window(clip: &Value, total: f64) -> [f64; 2] {
     [window.start, window.end]
 }
 
+/// Where each moment of a Session clip lies in its source file.
+pub(crate) struct SlotSource {
+    frames: Range<f64>,
+    reverse: bool,
+    warp: Option<(Vec<WarpMarker>, [f64; 2])>,
+}
+
+impl SlotSource {
+    /// `None` when the clip has no audible part of a source with this many frames.
+    pub(crate) fn read(slot: &Value, length: f64, frames: usize) -> Option<Self> {
+        let audio = &slot["audio"];
+        let start = number(&audio["sourceOffsetFrames"], 0.).max(0.);
+        let end = audio["lengthFrames"]
+            .as_u64()
+            .filter(|&count| count > 0)
+            .map_or(frames as f64, |count| {
+                (start + count as f64).min(frames as f64)
+            });
+        if end <= start {
+            return None;
+        }
+        let warp = (audio["warpEnabled"].as_i64().unwrap_or(0) != 0)
+            .then(|| read_mapping(audio, start..end, length, true))
+            .flatten()
+            .map(|mapping| {
+                let window = play_window(audio, mapping.beats);
+                (mapping.markers, window)
+            });
+        Some(Self {
+            frames: start..end,
+            reverse: audio["reversed"].as_bool().unwrap_or(false),
+            warp,
+        })
+    }
+
+    /// The source frame heard at `phase`, from 0 at the clip's start to 1 at its end.
+    pub(crate) fn at(&self, phase: f64) -> f64 {
+        let phase = phase.clamp(0., 1.);
+        let phase = if self.reverse { 1. - phase } else { phase };
+        match &self.warp {
+            Some((markers, [from, to])) => source_at(markers, from + phase * (to - from)),
+            None => self.frames.start + phase * (self.frames.end - self.frames.start),
+        }
+    }
+}
+
 pub(crate) fn source_at(markers: &[WarpMarker], beat: f64) -> f64 {
     let next = markers.partition_point(|marker| marker.beat <= beat);
     if next == 0 {

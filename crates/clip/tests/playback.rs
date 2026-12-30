@@ -202,14 +202,20 @@ fn implicit_warp_tail_keeps_a_playable_window_near_its_endpoint() {
 fn malformed_markers_unknown_modes_and_unbounded_caches_are_rejected() {
     let tempo = TempoMap::constant(60.0).unwrap();
     let audio = source(1000, vec![[0.0; 2]; 1000]);
-    for shape in [
-        json!({"warpEnabled": 1, "warpMode": 6, "warpBeats": 1.0}),
-        json!({"warpEnabled": 1, "warpMode": 0, "warpBeats": 100_000.0}),
+    // Only memory limits a stretch (ClipWarpOps.cpp:34).
+    let unbounded = json!({"warpEnabled": 1, "warpMode": 0, "warpBeats": 1e11});
+    for (shape, storage) in [
+        (
+            json!({"warpEnabled": 1, "warpMode": 6, "warpBeats": 1.0}),
+            false,
+        ),
+        (unbounded, true),
     ] {
-        assert!(matches!(
-            Clip::prepare(&shape, Arc::clone(&audio), 1000, &tempo, true),
-            Err(ClipError::Invalid(_))
-        ));
+        match Clip::prepare(&shape, Arc::clone(&audio), 1000, &tempo, true) {
+            Err(ClipError::Invalid(_)) => assert!(!storage),
+            Err(ClipError::Storage(_)) => assert!(storage),
+            other => panic!("{other:?}"),
+        }
         let inactive = Clip::prepare(&shape, Arc::clone(&audio), 1000, &tempo, false).unwrap();
         assert_eq!(inactive.end_frame(), 1000);
     }

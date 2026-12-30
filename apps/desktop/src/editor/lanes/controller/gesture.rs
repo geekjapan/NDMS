@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Controller gestures adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect, Response, Ui, pos2};
 use ndms_session::{AutomationPoint, ClipId, Command, Stamp};
 
@@ -220,7 +221,7 @@ impl Lanes {
                 if ui
                     .add_enabled(
                         !points.is_empty(),
-                        eframe::egui::Button::new("Clear controller"),
+                        eframe::egui::Button::new(loc("Clear controller")),
                     )
                     .clicked()
                 {

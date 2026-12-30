@@ -469,8 +469,8 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize, 
     });
     if any {
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(MUTED, "Input");
-            ui.colored_label(INK, "Output");
+            ui.colored_label(MUTED, crate::settings::loc("Input"));
+            ui.colored_label(INK, crate::settings::loc("Output"));
         });
     } else {
         ui.label("No live spectrum");
@@ -689,7 +689,7 @@ fn time(ui: &mut Ui, panel: &Panel<'_>, band: usize, height: f32) {
     if any {
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(SUBTLE, "Band input");
-            ui.colored_label(COLORS[band], "Detector");
+            ui.colored_label(COLORS[band], crate::settings::loc("Detector"));
         });
     } else {
         ui.label("No live detector envelope");

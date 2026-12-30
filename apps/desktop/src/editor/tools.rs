@@ -6,6 +6,7 @@ mod generate;
 pub(super) mod note_actions;
 mod options;
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{PointerButton, Response};
@@ -258,7 +259,7 @@ impl Tools {
                 self.options.secondary = tool;
             }
         }
-        ui.menu_button("Tool options", |ui| {
+        ui.menu_button(loc("Tool options"), |ui| {
             let tool = if using_secondary {
                 self.options.secondary
             } else {
@@ -266,22 +267,22 @@ impl Tools {
             };
             match tool {
                 Tool::Select => {
-                    ui.selectable_value(&mut self.options.lasso, false, "Marquee");
-                    ui.selectable_value(&mut self.options.lasso, true, "Lasso");
+                    ui.selectable_value(&mut self.options.lasso, false, loc("Marquee"));
+                    ui.selectable_value(&mut self.options.lasso, true, loc("Lasso"));
                 }
                 Tool::Draw => {
                     let length = &mut self.options.draw_step;
-                    ui.label("Draw length");
+                    ui.label(loc("Draw length"));
                     ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(length, None, "Last used")
-                            .on_hover_text("The length of the last note you touched");
+                        ui.selectable_value(length, None, loc("Last used"))
+                            .on_hover_text(loc("The length of the last note you touched"));
                         for (beats, name) in STEPS {
                             ui.selectable_value(length, Some(DrawLength::Beats(beats)), name);
                         }
-                        ui.selectable_value(length, Some(DrawLength::Bar), "1 bar");
+                        ui.selectable_value(length, Some(DrawLength::Bar), loc("1 bar"));
                     });
                     velocity(ui, &mut self.options.draw_velocity);
-                    ui.label("Chord");
+                    ui.label(loc("Chord"));
                     ui.horizontal_wrapped(|ui| {
                         for (index, (name, _)) in CHORDS.iter().enumerate() {
                             ui.selectable_value(&mut self.options.chord, index, *name);
@@ -304,18 +305,22 @@ impl Tools {
                     step_menu(ui, "Line step", &mut self.options.line_step);
                 }
                 Tool::Split => {
-                    ui.selectable_value(&mut self.options.split_pointer, false, "Cut at grid");
-                    ui.selectable_value(&mut self.options.split_pointer, true, "Cut at pointer");
-                    ui.checkbox(&mut self.options.split_all, "Every note under the cut");
+                    ui.selectable_value(&mut self.options.split_pointer, false, loc("Cut at grid"));
+                    ui.selectable_value(
+                        &mut self.options.split_pointer,
+                        true,
+                        loc("Cut at pointer"),
+                    );
+                    ui.checkbox(&mut self.options.split_all, loc("Every note under the cut"));
                 }
                 Tool::Erase | Tool::Mute => {
-                    ui.label("Click or drag across notes.");
+                    ui.label(loc("Click or drag across notes."));
                 }
             }
             if matches!(tool, Tool::Draw | Tool::Paint | Tool::Line) {
                 ui.checkbox(
                     &mut self.options.keep_scale,
-                    "Keep drawn notes in the scale",
+                    loc("Keep drawn notes in the scale"),
                 );
             }
         });
@@ -870,7 +875,7 @@ fn step_menu(ui: &mut Ui, label: &str, step: &mut f64) {
 }
 
 fn velocity(ui: &mut Ui, velocity: &mut u8) {
-    let label = ui.label("Velocity");
+    let label = ui.label(loc("Velocity"));
     ui.add(DragValue::new(velocity).range(1..=127))
         .labelled_by(label.id);
 }

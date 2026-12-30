@@ -6,9 +6,9 @@ use super::edits::{
     self, Bounds, CleanOptions, CopiedEnvelope, Item, Shape, ShapeOptions, TimeRange, Transform,
 };
 use super::{
-    ClipId, Frame, Key, Lane, Modifiers, Point, Pos2, Rect, Response, Scope, Stamp, Ui,
-    editor_keys, egui, minimum, pos2, side_panel, take_editor_key,
+    ClipId, Frame, Lane, Point, Pos2, Rect, Response, Stamp, Ui, egui, minimum, pos2, side_panel,
 };
+use crate::settings::loc;
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
@@ -322,7 +322,7 @@ impl Controls {
                 {
                     self.transform_options(ui, items, bounds, owner);
                 } else {
-                    ui.label("Select two points or a time range.");
+                    ui.label(loc("Select two points or a time range."));
                 }
             }
             Section::Shapes => {
@@ -338,7 +338,7 @@ impl Controls {
                     }
                     self.clean_options(ui, items, bounds);
                 } else {
-                    ui.label("At least three points are needed.");
+                    ui.label(loc("At least three points are needed."));
                 }
             }
             Section::Edit => {}
@@ -482,10 +482,10 @@ impl Controls {
 
     fn mirrors(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Reverse time").clicked() {
+            if ui.button(loc("Reverse time")).clicked() {
                 self.pending = Some(Action::Transform(Transform::Reverse));
             }
-            if ui.button("Flip values").clicked() {
+            if ui.button(loc("Flip values")).clicked() {
                 self.pending = Some(Action::Transform(Transform::Flip));
             }
         });
@@ -500,15 +500,15 @@ impl Controls {
                 ValueAnchor::Zero => "Zero",
             })
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.value, ValueAnchor::Low, "Low");
-                ui.selectable_value(&mut self.value, ValueAnchor::Middle, "Middle");
-                ui.selectable_value(&mut self.value, ValueAnchor::High, "High");
+                ui.selectable_value(&mut self.value, ValueAnchor::Low, loc("Low"));
+                ui.selectable_value(&mut self.value, ValueAnchor::Middle, loc("Middle"));
+                ui.selectable_value(&mut self.value, ValueAnchor::High, loc("High"));
                 if lane == Lane::Pan {
-                    ui.selectable_value(&mut self.value, ValueAnchor::Zero, "Zero");
+                    ui.selectable_value(&mut self.value, ValueAnchor::Zero, loc("Zero"));
                 }
             });
         if lane == Lane::Volume {
-            ui.checkbox(&mut self.db, "Scale in dB");
+            ui.checkbox(&mut self.db, loc("Scale in dB"));
         }
     }
 
@@ -600,7 +600,7 @@ impl Controls {
             ui.horizontal_wrapped(shapes);
         }
         ui.horizontal(|ui| {
-            ui.label("Repeats");
+            ui.label(loc("Repeats"));
             ui.add(egui::DragValue::new(&mut self.shape.repeats).range(1..=16));
         });
         let heights = |ui: &mut Ui, shape: &mut ShapeOptions| {
@@ -619,7 +619,7 @@ impl Controls {
             });
         };
         let mode = |ui: &mut Ui, shape: &mut ShapeOptions| {
-            ui.checkbox(&mut shape.combine, "Combine with envelope");
+            ui.checkbox(&mut shape.combine, loc("Combine with envelope"));
         };
         let wide = ui.available_width() >= 160.;
         let show_heights = menu || side_panel::fits(ui, if wide { 3. } else { 5. });
@@ -637,7 +637,7 @@ impl Controls {
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::Button,
                     insert.enabled(),
-                    "Insert shape",
+                    loc("Insert shape"),
                 )
             });
             if insert.clicked() {
@@ -659,7 +659,7 @@ impl Controls {
 
     fn clean_options(&mut self, ui: &mut Ui, items: &[Item], bounds: Bounds) {
         ui.horizontal(|ui| {
-            ui.label("Smooth");
+            ui.label(loc("Smooth"));
             ui.add(
                 egui::DragValue::new(&mut self.clean.smooth)
                     .range(0.0..=1.0)
@@ -667,7 +667,7 @@ impl Controls {
             );
         });
         ui.horizontal(|ui| {
-            ui.label("Simplify");
+            ui.label(loc("Simplify"));
             ui.add(
                 egui::DragValue::new(&mut self.clean.simplify)
                     .range(0.0..=1.0)
@@ -675,7 +675,7 @@ impl Controls {
             );
         });
         let leave = |ui: &mut Ui, options: &mut CleanOptions| {
-            ui.checkbox(&mut options.leave_selected, "Leave selected points");
+            ui.checkbox(&mut options.leave_selected, loc("Leave selected points"));
         };
         let menu = egui::containers::menu::is_in_menu(ui);
         let inline =
@@ -697,7 +697,7 @@ impl Controls {
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::Button,
                     apply.enabled(),
-                    "Apply clean up",
+                    loc("Apply clean up"),
                 )
             });
             if apply.clicked() {
@@ -715,58 +715,28 @@ impl Controls {
     /// The Edit keys act on the points while the envelope has the keyboard (EnvelopeKeys.cs),
     /// as the user set them for every editor.
     pub fn keyboard(&mut self, response: &Response) {
-        let ctx = &response.ctx;
-        let between = ctx.input_mut(|input| {
-            let between = input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
-            if between {
-                input
-                    .events
-                    .retain(|event| !matches!(event, egui::Event::Paste(_)));
-            }
-            between
-        });
-        let mut shortcut = between.then_some(Action::Paste {
-            between: true,
-            at: None,
-        });
-        let paste = Action::Paste {
-            between: false,
-            at: None,
+        use crate::settings::Shortcut::{
+            EditCopy, EditCut, EditDelete, EditDuplicate, EditPaste, EditSelectAll,
         };
-        // The system clipboard's events stand for their default keys.
-        let system = [
-            (egui::Event::Cut, Key::X, Action::Cut),
-            (egui::Event::Copy, Key::C, Action::Copy),
-            (egui::Event::Paste(String::new()), Key::V, paste),
-        ]
-        .map(|(event, key, action)| {
-            let default = egui::KeyboardShortcut::new(Modifiers::COMMAND, key);
-            let bound = editor_keys::bindings(ctx, Scope::Envelope, Modifiers::COMMAND, key)
-                .contains(&Some(default));
-            (std::mem::discriminant(&event), bound.then_some(action))
+        let keys = [
+            EditSelectAll,
+            EditDuplicate,
+            EditDelete,
+            EditCopy,
+            EditCut,
+            EditPaste,
+        ];
+        let shortcut = crate::settings::pressed(&response.ctx, &keys).map(|key| match key {
+            EditSelectAll => Action::All,
+            EditDuplicate => Action::Duplicate,
+            EditDelete => Action::Delete,
+            EditCopy => Action::Copy,
+            EditCut => Action::Cut,
+            _ => Action::Paste {
+                between: false,
+                at: None,
+            },
         });
-        ctx.input_mut(|input| {
-            input.events.retain(|event| {
-                let kind = std::mem::discriminant(event);
-                let Some((_, action)) = system.iter().find(|(event, _)| *event == kind) else {
-                    return true;
-                };
-                shortcut = shortcut.or(*action);
-                false
-            });
-        });
-        for (modifiers, key, action) in [
-            (Modifiers::COMMAND, Key::A, Action::All),
-            (Modifiers::COMMAND, Key::D, Action::Duplicate),
-            (Modifiers::NONE, Key::Backspace, Action::Delete),
-            (Modifiers::COMMAND, Key::X, Action::Cut),
-            (Modifiers::COMMAND, Key::C, Action::Copy),
-            (Modifiers::COMMAND, Key::V, paste),
-        ] {
-            if take_editor_key(ctx, Scope::Envelope, modifiers, key, true) {
-                shortcut = shortcut.or(Some(action));
-            }
-        }
         if self.pending.is_none() {
             self.pending = shortcut;
         }

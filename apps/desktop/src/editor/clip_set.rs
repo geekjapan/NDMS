@@ -2,6 +2,7 @@
 // Multi-clip editing follows ClipSet and PianoRollView at Nota ea4778c2,
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use std::ops::Range;
 
 use super::*;
@@ -937,7 +938,7 @@ impl Editor {
             ));
         }
         let button = picker.response.on_hover_text(&title);
-        button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Open clips"));
+        button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, loc("Open clips")));
         ui.ctx().accesskit_node_builder(button.id, |node| {
             node.set_value(title);
             node.set_has_popup(egui::accesskit::HasPopup::Menu);
@@ -1000,7 +1001,7 @@ impl Editor {
                         !active,
                         egui::Button::selectable(
                             self.multi_clip.locked.contains(&target.id),
-                            "Lock",
+                            loc("Lock"),
                         ),
                     )
                     .clicked()

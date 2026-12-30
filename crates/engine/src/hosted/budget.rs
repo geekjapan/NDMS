@@ -18,6 +18,8 @@ pub(super) struct WorkerBudget {
     spent_ns: AtomicU64,
     serial_ns: AtomicU64,
     remaining: AtomicUsize,
+    // Simulated callbacks have no device deadline. A renderer for a device leaves this at zero.
+    reply_ns: AtomicU64,
 }
 
 impl WorkerBudget {
@@ -29,6 +31,7 @@ impl WorkerBudget {
             spent_ns: 0.into(),
             serial_ns: 0.into(),
             remaining: 0.into(),
+            reply_ns: 0.into(),
         }
     }
 
@@ -82,6 +85,10 @@ impl HostedClock {
             .fetch_add(waited.as_nanos() as u64, Relaxed);
     }
 
+    pub(crate) fn wait_for_replies(&self, limit: Duration) {
+        self.budget.reply_ns.store(limit.as_nanos() as u64, Relaxed);
+    }
+
     pub(crate) fn begin_callback(&self, frames: usize) {
         let budget = &self.budget;
         let period = Duration::from_secs_f64(frames as f64 / self.rate);
@@ -110,7 +117,8 @@ impl HostedClock {
         // An oversized device callback cannot grant more than the negotiated period.
         let capacity = Duration::from_secs_f64(f64::from(effect.max_callback_frames()) / self.rate);
         let left = budget.left(budget.elapsed(now), capacity);
-        let wet = effect.take_previous_wet_until(now + left);
+        let reply = Duration::from_nanos(budget.reply_ns.load(Relaxed));
+        let wet = effect.take_previous_wet_until(now + left.max(reply));
         budget
             .spent_ns
             .fetch_add(now.elapsed().as_nanos() as u64, Relaxed);

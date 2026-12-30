@@ -100,6 +100,79 @@ fn f0909_reverse_keeps_the_take_and_retained_clock_through_history_and_reopen() 
 }
 
 #[test]
+fn f0909_pitch_steps_change_the_speed_of_plain_clips_and_only_the_pitch_of_warped_ones() {
+    for (warped, reversed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        // A 480 Hz tone for one second.
+        let frames: Vec<_> = (0..48_000)
+            .map(|i| [(i as f32 * std::f32::consts::TAU / 100.).sin() * 0.5; 2])
+            .collect();
+        let mut clip = json!({"sample":SAMPLE,"startBeat":0,"lengthFrames":48_000,
+            "pitchSemitones":11.4,"reversed":reversed});
+        if warped {
+            clip["warpEnabled"] = json!(1);
+            clip["warpMode"] = json!(3);
+            clip["warpBeats"] = json!(2);
+            clip["warpMarkers"] = json!([{"beat":0,"src":0},{"beat":2,"src":48_000}]);
+        }
+        let mut view = EnvelopeView::new();
+        view.editor.clip_panel.audio.pick(Section::Playback);
+        view.assets = assets(frames.clone());
+        let track = json!({"type":0,"audioClips":[clip]});
+        let mut session = project(&temp.path().join("tone.nota"), track, frames.clone());
+        let original = session.document().manifest().clone();
+        let (screen, _) = view.draw(&session, 0, 0., vec![]);
+        // The step starts at the rounded value.
+        let (_, edits) = view.click(&session, 0, 0., &screen, "+");
+        assert!(matches!(
+            edits[..],
+            [Command::SetClipPitch { semitones: 12., .. }]
+        ));
+        session.apply(session.stamp(), &edits).unwrap();
+        let audio = render(session.document());
+        let crossings = |range: std::ops::Range<usize>| {
+            (audio[range].windows(2))
+                .filter(|pair| pair[0][0] < 0. && pair[1][0] >= 0.)
+                .count()
+        };
+        // 960 Hz over a quarter second.
+        assert!(crossings(6_000..18_000).abs_diff(240) <= 1);
+        let tail = if warped { 239..=241 } else { 0..=0 };
+        assert!(tail.contains(&crossings(30_000..42_000)));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+
+        let clip = session
+            .clip_id(
+                session.track_id(0).unwrap(),
+                ndms_session::ClipKind::Audio,
+                0,
+            )
+            .unwrap();
+        for bad in [-48.5, 49., f64::NAN] {
+            let edit = [Command::SetClipPitch {
+                clip,
+                semitones: bad,
+            }];
+            assert!(session.apply(session.stamp(), &edit).is_err());
+        }
+        let edit = [Command::SetClipPitch {
+            clip,
+            semitones: 48.,
+        }];
+        session.apply(session.stamp(), &edit).unwrap();
+        let (screen, _) = view.draw(&session, 0, 0., vec![]);
+        let (screen, edits) = view.click(&session, 0, 0., &screen, "+");
+        assert!(edits.is_empty());
+        let (_, edits) = view.click(&session, 0, 0., &screen, "−");
+        assert!(matches!(
+            edits[..],
+            [Command::SetClipPitch { semitones: 47., .. }]
+        ));
+    }
+}
+
+#[test]
 fn f0915_volume_point_shapes_both_waveforms_during_drag_and_reverts_on_escape() {
     for (warped, retained) in [(false, false), (true, false), (false, true), (true, true)] {
         let temp = tempfile::tempdir().unwrap();
@@ -579,4 +652,106 @@ fn f0909_split_uses_song_time_at_the_visible_midpoint_of_retained_material() {
         session.undo(session.stamp()).unwrap();
         assert!(render(session.document()) == after);
     }
+}
+
+/// Places of the points at beats 1, 2 and 3 of a clip that is four beats long.
+fn three_points(output: &FullOutput) -> [Pos2; 3] {
+    let path = envelope_path(output);
+    let (left, right) = (path[0].x, path.last().unwrap().x);
+    [0.25, 0.5, 0.75].map(|part| pos2(egui::lerp(left..=right, part), path[1].y))
+}
+
+/// ClipEnvelopeEditor adds with Shift and toggles with Ctrl, then the points move together.
+#[test]
+fn f2154_shift_click_adds_an_envelope_point_and_control_click_toggles_one() {
+    let session = session(json!({
+        "sample": SAMPLE, "startBeat":0, "lengthFrames":96_000,
+        "volumeEnvelope":[
+            {"beat":1., "value":0.5}, {"beat":2., "value":0.5}, {"beat":3., "value":0.5}
+        ]
+    }));
+    let mut view = EnvelopeView::new();
+    let (out, _) = view.draw(&session, 0, 0., vec![]);
+    let (out, _) = view.click(&session, 0, 0., &out, "Envelope");
+    let marks = three_points(&out);
+    let mut press = |at: Pos2, modifiers: Modifiers| {
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        for events in [
+            vec![Event::PointerMoved(at), press(true)],
+            vec![press(false)],
+            vec![],
+        ] {
+            assert!(view.draw(&session, 0, 0., events).1.is_empty());
+        }
+        let (out, _) = view.draw(&session, 0, 0., vec![]);
+        out.shapes
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                Shape::Text(text) if text.galley.text().ends_with(" of 3 selected") => {
+                    Some(text.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .expect("the point count beside the waveform")
+    };
+    let control = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+    assert_eq!(press(marks[0], Modifiers::NONE), "1 of 3 selected");
+    assert_eq!(press(marks[1], Modifiers::SHIFT), "2 of 3 selected");
+    assert_eq!(press(marks[2], control), "3 of 3 selected");
+    assert_eq!(press(marks[0], control), "2 of 3 selected");
+    let from = marks[1];
+    let to = from + vec2(0., 20.);
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(from), button(from, true)],
+    );
+    let (_, edits) = view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(to), button(to, false)],
+    );
+    let [Command::SetClipEnvelope { points, .. }] = edits.as_slice() else {
+        panic!("{edits:?}")
+    };
+    assert_eq!(points[0].value, 0.5);
+    assert!(points[1].value < 0.5 && points[1].value == points[2].value);
+}
+
+#[test]
+fn f2154_dragging_empty_envelope_space_selects_the_points_in_the_frame() {
+    let session = session(json!({
+        "sample": SAMPLE, "startBeat":0, "lengthFrames":96_000,
+        "volumeEnvelope":[
+            {"beat":1., "value":0.5}, {"beat":2., "value":0.5}, {"beat":3., "value":0.5}
+        ]
+    }));
+    let mut view = EnvelopeView::new();
+    let (out, _) = view.draw(&session, 0, 0., vec![]);
+    let (out, _) = view.click(&session, 0, 0., &out, "Envelope");
+    let marks = three_points(&out);
+    let from = marks[0] + vec2(-20., -30.);
+    let to = marks[1] + vec2(20., 25.);
+    for events in [
+        vec![Event::PointerMoved(from), button(from, true)],
+        vec![Event::PointerMoved(to)],
+        vec![button(to, false)],
+    ] {
+        assert!(view.draw(&session, 0, 0., events).1.is_empty());
+    }
+    let (out, _) = view.draw(&session, 0, 0., vec![]);
+    assert!(out.shapes.iter().any(|entry| matches!(
+        &entry.shape, Shape::Text(text) if text.galley.text() == "2 of 3 selected"
+    )));
 }

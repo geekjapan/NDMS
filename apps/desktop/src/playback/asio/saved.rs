@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Limits that keep a broken driver from ending every launch or reopening without end.
+//! Keeps a broken driver from ending every launch.
 
 use std::{
     fs::{File, OpenOptions, TryLockError},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 
 use ndms_io::IoError;
@@ -97,30 +96,5 @@ impl StartGuard {
 impl Drop for StartGuard {
     fn drop(&mut self) {
         self.finish();
-    }
-}
-
-/// Bounds the reopenings of a driver that asks for a reset whenever it starts.
-#[derive(Default)]
-pub(in crate::playback) struct Resets {
-    last: Option<Instant>,
-    in_a_row: u8,
-}
-
-impl Resets {
-    const STEADY: Duration = Duration::from_secs(2);
-    const LIMIT: u8 = 8;
-
-    pub(super) fn allow(&mut self, now: Instant) -> bool {
-        let steady = self
-            .last
-            .is_none_or(|last| now.saturating_duration_since(last) >= Self::STEADY);
-        self.last = Some(now);
-        self.in_a_row = if steady {
-            1
-        } else {
-            self.in_a_row.saturating_add(1)
-        };
-        self.in_a_row <= Self::LIMIT
     }
 }

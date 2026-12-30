@@ -87,17 +87,6 @@ pub(crate) fn install(ctx: &Context, prefs: &Preferences) {
                 [EditDuplicate, EditSelectAll, EditDelete]
                     .map(|id| (id, Roll, id.clip_default().unwrap())),
             )
-            .chain(
-                [
-                    EditDuplicate,
-                    EditSelectAll,
-                    EditDelete,
-                    EditCut,
-                    EditCopy,
-                    EditPaste,
-                ]
-                .map(|id| (id, Envelope, id.clip_default().unwrap())),
-            )
         {
             let key = key(scope, default);
             let bindings = prefs.bindings(id);

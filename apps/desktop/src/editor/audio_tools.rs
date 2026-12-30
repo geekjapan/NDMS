@@ -2,6 +2,7 @@
 // Audio tool gestures adapt Nota's AudioClipEditorView.cs and ClipEnvelopeEditor.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{PointerButton, Response};
 use ndms_session::{ClipEnvelopeLane as Lane, ClipEnvelopePoint as Point};
 
@@ -326,9 +327,9 @@ impl AudioTools {
                     LineShape::Steps => "Steps",
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.line, LineShape::Line, "Straight");
-                    ui.selectable_value(&mut self.line, LineShape::Curve, "Curve");
-                    ui.selectable_value(&mut self.line, LineShape::Steps, "Steps");
+                    ui.selectable_value(&mut self.line, LineShape::Line, loc("Straight"));
+                    ui.selectable_value(&mut self.line, LineShape::Curve, loc("Curve"));
+                    ui.selectable_value(&mut self.line, LineShape::Steps, loc("Steps"));
                 });
             // The audio editor reads the Line tool's step for its staircase.
             let step = &mut self.line_step.0;
