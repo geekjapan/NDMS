@@ -418,6 +418,18 @@ impl TrackInstrument {
         }
     }
 
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub(crate) fn reported_latency(&self) -> usize {
+        match self {
+            Self::Hosted(hosted) => hosted.reported_latency(),
+            Self::Rack(rack, _) => rack.reported_latency(),
+            _ => self.latency_frames(),
+        }
+    }
+
     pub(crate) fn tail_frames(&self, max_note_beats: f64) -> Option<u64> {
         match self {
             Self::Leaf(leaf) => Some(leaf.tail_frames()),
