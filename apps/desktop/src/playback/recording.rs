@@ -435,6 +435,7 @@ impl Playback {
                     active: Some(scene),
                     pending: None,
                     position_millibeats: None,
+                    frame: 0,
                 },
             );
         }
@@ -904,6 +905,7 @@ mod tests {
                 active: Some(0),
                 pending: None,
                 position_millibeats: None,
+                frame: 0,
             },
         );
         let boundary = p

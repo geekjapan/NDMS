@@ -5292,6 +5292,7 @@ mod tests {
                                 recording: &[],
                                 session_recording: &previews,
                                 pending_audio_track: None,
+                                mixer: Default::default(),
                             },
                             crate::record::live_midi::tests::TRACK_MENU,
                             &crate::mixer::CueOutput::Disabled,

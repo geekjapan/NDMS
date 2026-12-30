@@ -113,6 +113,9 @@ struct ClipFields {
     original_length: String,
     mode: usize,
     quant: String,
+    legato: bool,
+    velocity: String,
+    original_velocity: String,
     looping: bool,
     follow_a: usize,
     follow_b: usize,
@@ -508,7 +511,11 @@ impl Fields {
 impl ClipFields {
     fn read(value: &Value, track: TrackId, next: Option<usize>) -> Self {
         let length = number(&value["lengthBeats"], 4.);
+        let velocity = percent(&value["velocityAmount"]);
         Self {
+            legato: value["legato"] == true,
+            original_velocity: velocity.clone(),
+            velocity,
             original_length: length.clone(),
             length,
             name: text(&value["name"]),
@@ -553,6 +560,8 @@ impl ClipFields {
             "Blank = use Session",
             false,
         );
+        ui.checkbox(&mut self.legato, loc("Legato"));
+        field(ui, "Velocity amount", &mut self.velocity, "0–100", false);
         ui.checkbox(&mut self.looping, loc("Loop clip"));
         ui.collapsing(loc("Follow actions"), |ui| {
             select(ui, "Follow A", &mut self.follow_a, FOLLOW_ACTIONS);
@@ -697,6 +706,11 @@ impl ClipFields {
                     MAX_BEATS,
                     -1.,
                 )?),
+                legato: Some(self.legato),
+                velocity_amount: (self.velocity != self.original_velocity)
+                    .then(|| bounded(&self.velocity, "Velocity amount", 0., 100.))
+                    .transpose()?
+                    .map(|percent| percent / 100.),
                 loop_enabled: Some(self.looping),
                 follow_a: Some(self.follow_a as u8),
                 follow_b: Some(self.follow_b as u8),
@@ -729,9 +743,9 @@ impl ClipFields {
     }
 }
 
-fn field(ui: &mut Ui, name: &str, value: &mut String, hint: &str, focus: bool) {
+fn field(ui: &mut Ui, name: &'static str, value: &mut String, hint: &str, focus: bool) {
     ui.horizontal_wrapped(|ui| {
-        let label = ui.label(name);
+        let label = ui.label(loc(name));
         let response = ui
             .add(
                 egui::TextEdit::singleline(value)
@@ -768,6 +782,11 @@ fn choice(value: &Value, names: &[&str]) -> usize {
 
 fn number(value: &Value, fallback: f64) -> String {
     value.as_f64().unwrap_or(fallback).to_string()
+}
+
+fn percent(value: &Value) -> String {
+    let shown = value.as_f64().unwrap_or(0.) * 100.;
+    ((shown * 100.).round() / 100.).to_string()
 }
 
 fn custom_number(value: &Value) -> String {
