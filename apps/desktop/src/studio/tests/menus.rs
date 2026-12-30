@@ -526,3 +526,114 @@ fn f1933_the_session_master_menu_names_it_and_adds_a_track() {
     grid.undo();
     assert_eq!(grid.session().document().manifest(), &before);
 }
+
+/// SessionView.Grid.cs 330-342 at ea4778c2.
+#[test]
+fn f2154_session_header_double_click_renames_the_track() {
+    let mut grid = Grid::new();
+    let at = grid.point("Bass");
+    let press = |grid: &mut Grid| {
+        for pressed in [true, false] {
+            grid.output(
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                Modifiers::NONE,
+            );
+        }
+        grid.output(vec![], Modifiers::NONE)
+            .platform_output
+            .accesskit_update
+            .unwrap()
+    };
+    let named = |tree: &accesskit::TreeUpdate, name: &str| {
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(name) || node.value() == Some(name))
+    };
+    let once = press(&mut grid);
+    assert!(!named(&once, "Rename track"));
+    let track = grid.session().track_id(1);
+    assert_eq!(grid.app.workspace.as_ref().unwrap().selected_track(), track);
+    let twice = press(&mut grid);
+    assert!(named(&twice, "Rename track"));
+    assert!(
+        twice
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("Bass"))
+    );
+}
+
+/// SessionView.Grid.cs 519-524 and 809-815 at ea4778c2.
+#[test]
+fn f2154_alt_click_cancels_a_queued_slot() {
+    let session = session();
+    let track = session.track_id(0).unwrap();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut panel = StudioState::default();
+    let mut slots = StudioLaunch {
+        slots: Some(Default::default()),
+        ..Default::default()
+    };
+    slots.slots.as_mut().unwrap().pending.push((track, 0));
+    let runtime = StudioRuntime {
+        launch: Ok(slots),
+        session_recording: false,
+        connectable: false,
+    };
+    let (_, tree) = frame(&ctx, vec![], |ui| {
+        panel.show_session(ui, &session, &runtime, TRACK_MENU)
+    });
+    let bounds = control(
+        &tree,
+        "Launch Held note on Bass in scene 1 (Queued · Alt-click to cancel)",
+    )
+    .1
+    .bounds()
+    .unwrap();
+    let pos = egui::pos2(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+    let mut playback = None;
+    for pressed in [true, false] {
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: Modifiers::ALT,
+                events: vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::ALT,
+                    },
+                ],
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(940.0, 620.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let input = panel.show_session(ui, &session, &runtime, TRACK_MENU);
+                    playback = input.playback.or(playback.take());
+                });
+            },
+        );
+    }
+    assert_eq!(
+        playback,
+        Some(StudioPlayback::CancelSlot { track, scene: 0 })
+    );
+}

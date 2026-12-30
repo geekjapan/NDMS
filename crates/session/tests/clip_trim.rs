@@ -121,7 +121,7 @@ fn splitting_or_resizing_with_warp_off_does_not_restore_the_old_source() {
                 track,
                 index: 0,
                 start_beat: 0.5,
-                length_beats: Some(1.),
+                length_beats: 1.,
             },
             Command::SplitAudioClipAtBeat {
                 clip,
@@ -177,7 +177,7 @@ fn a_window_trim_preserves_active_markers_and_source_trim_refuses_unknown_marker
                 track,
                 index: 0,
                 start_beat: 0.5,
-                length_beats: Some(2.),
+                length_beats: 2.,
             }],
         )
         .unwrap();
@@ -234,7 +234,7 @@ fn trimming_a_split_warp_keeps_its_source_grid_and_handles_boundary_roundoff() {
             track,
             index: 0,
             start_beat,
-            length_beats: Some(length),
+            length_beats: length,
         };
         let stamp = session.stamp();
         session.apply(stamp, &[trim(0.25, 1.25)]).unwrap();
@@ -551,7 +551,7 @@ fn a_split_warp_widened_past_the_cut_clip_plays_like_the_uncut_one() {
             track,
             index: 0,
             start_beat: 0.,
-            length_beats: Some(3.75),
+            length_beats: 3.75,
         };
         session
             .apply(session.stamp(), std::slice::from_ref(&widen))

@@ -243,12 +243,13 @@ fn set_loop(manifest: &mut Value, enabled: bool, start: f64, end: f64) -> Result
 fn set_sections(manifest: &mut Value, sections: &[Section]) -> Result<(), SessionError> {
     let mut ordered = Vec::with_capacity(sections.len());
     for section in sections {
-        validate_position(section.start_beat)?;
-        if section.length_beats == 0.0 {
+        // EngineHistory.cpp setSections drops an empty section and moves an early one to zero.
+        if section.length_beats.is_nan() || section.length_beats <= 0.0 {
             continue;
         }
-        validate_span(section.start_beat, section.length_beats)?;
-        if section.start_beat + section.length_beats <= section.start_beat {
+        let start_beat = section.start_beat.max(0.0);
+        validate_span(start_beat, section.length_beats)?;
+        if start_beat + section.length_beats <= start_beat {
             return Err(SessionError::InvalidEdit(
                 "section end must follow its start",
             ));
@@ -263,7 +264,7 @@ fn set_sections(manifest: &mut Value, sections: &[Section]) -> Result<(), Sessio
             }
             &section.name
         };
-        ordered.push((section.start_beat + 0.0, section.length_beats, name));
+        ordered.push((start_beat + 0.0, section.length_beats, name));
     }
     ordered.sort_by(|left, right| left.0.total_cmp(&right.0));
 

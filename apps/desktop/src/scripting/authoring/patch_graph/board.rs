@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Patch coordinates and gestures adapted from Nota DAW Team and contributors (2026).
 
+use crate::settings::loc;
 use eframe::egui::{
     self, Align2, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
@@ -124,16 +125,16 @@ impl Editor {
             self.board.reveal = false;
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Zoom out").clicked() {
+            if ui.button(loc("Zoom out")).clicked() {
                 view.zoom = (view.zoom / 1.15).max(0.3);
             }
-            if ui.button("Zoom in").clicked() {
+            if ui.button(loc("Zoom in")).clicked() {
                 view.zoom = (view.zoom * 1.15).min(2.);
             }
-            if ui.button("Fit all").clicked() {
+            if ui.button(loc("Fit all")).clicked() {
                 *view = fit();
             }
-            ui.toggle_value(&mut self.board.overview, "Overview");
+            ui.toggle_value(&mut self.board.overview, loc("Overview"));
             ui.label(format!("{:.0}%", view.zoom * 100.));
         });
         let (area, background) = ui.allocate_exact_size(size, Sense::click_and_drag());
@@ -396,7 +397,7 @@ impl View {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 response.enabled(),
-                "Patch overview",
+                loc("Patch overview"),
             )
         });
         let scale = (area.shrink(4.).size() / world.size()).min_elem();

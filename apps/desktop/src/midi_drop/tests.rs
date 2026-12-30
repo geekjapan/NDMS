@@ -128,7 +128,8 @@ fn native_file_drop_routes_to_arrangement_and_session_without_clicking_playback(
     midi(&path);
     let tree = frame(&mut app, &ctx, vec![], None, 0.0);
     let keys = center(&tree, "Keys").expect("visible arrangement track");
-    let position = pos2(260.0, keys.y);
+    // Past the first beat beside a header 252 wide (ArrangementView.Sizing.cs:41).
+    let position = pos2(308.0, keys.y);
     frame(
         &mut app,
         &ctx,

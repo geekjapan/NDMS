@@ -186,3 +186,51 @@ fn gamepad_recorded_hold_survives_a_graph_rebuild_but_not_a_new_take() {
     );
     assert_eq!(control.pressed_pitches(next, 1), 0);
 }
+
+/// GamepadInput.cs: the D-pad's left and right step the velocity by ten.
+#[test]
+fn f2154_gamepad_left_and_right_change_the_velocity_by_ten() {
+    let (mut typing, session, mut control, _audio) = setup();
+    let graph = stamp(&session);
+    let mut pad = Gamepad::default();
+    let mut octave = 0;
+    let mut now = 0;
+    let mut press = |typing: &mut super::Typing, button: Option<usize>| {
+        now += 1;
+        pad.sample(
+            &[sample(1, std::array::from_fn(|i| Some(i) == button))],
+            now,
+        );
+        let mut output = gamepad::Output {
+            control: Some(&mut control),
+            take: None,
+            notes: Vec::new(),
+            error: None,
+        };
+        let route = Some(gamepad::Route {
+            project: graph,
+            live: Some(graph),
+            tracks: vec![1],
+            take: None,
+        });
+        let poll = pad.poll();
+        let active = typing.gamepad_bind(&mut output, route, false, &poll, now);
+        typing.gamepad_events(
+            &mut output,
+            active,
+            &mut octave,
+            poll,
+            Default::default(),
+            now,
+        );
+        typing.velocity
+    };
+    assert_eq!(press(&mut typing, None), 100);
+    let right = 11;
+    let left = 10;
+    for (button, velocity) in [(left, 90), (left, 80), (right, 90)] {
+        assert_eq!(press(&mut typing, Some(button)), velocity);
+        assert_eq!(press(&mut typing, None), velocity);
+    }
+    assert_eq!(octave, 0);
+}

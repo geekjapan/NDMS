@@ -346,6 +346,19 @@ fn f0945_a_split_half_takes_a_new_recorded_tempo() {
 }
 
 #[test]
+fn f0945_detect_tempo_warps_plain_audio_without_changing_its_pitch() {
+    let mut panel = Panel::new(json!({}));
+    panel.click("Detect tempo");
+    let edits = panel.settle();
+    panel.apply(&edits);
+    let clip = panel.clip();
+    assert_eq!(
+        (&clip["warpEnabled"], &clip["warpMode"]),
+        (&json!(1), &json!(3))
+    );
+}
+
+#[test]
 fn f0945_audio_without_a_pulse_is_left_alone() {
     let mut panel = Panel::with_audio(json!({}), vec![[0.2; 2]; RATE * 2]);
     for label in ["Detect tempo", "To transients"] {
@@ -366,6 +379,7 @@ fn f0945_first_warp_follows_the_detected_tempo_and_a_later_one_restores_the_mark
         8.0,
         "100 BPM material at 120 BPM"
     );
+    assert_eq!(panel.clip()["warpMode"], 3, "Complex");
     assert_eq!(
         panel.detected(),
         "—",

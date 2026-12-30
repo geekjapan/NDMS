@@ -2,6 +2,7 @@
 // Automation menus and markers follow Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{self, Context, Id, Popup, Response, SetOpenCommand, Stroke, Ui, vec2};
 use ndms_session::{
     AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit, Command, ProjectSession, Stamp,
@@ -342,7 +343,7 @@ fn menu_inner(
     popup
         .show(|ui| {
             match entry {
-                Some(ValueEntry::Field(id)) if ui.button("Type value…").clicked() => {
+                Some(ValueEntry::Field(id)) if ui.button(loc("Type value…")).clicked() => {
                     ui.memory_mut(|memory| memory.request_focus(id));
                     ui.close();
                 }
@@ -366,16 +367,16 @@ fn items(
     resettable: bool,
 ) -> Option<Choice> {
     let mut selected = None;
-    if menu::item(ui, Glyph::Automation, "Show automation", true, "") {
+    if menu::item(ui, Glyph::Automation, loc("Show automation"), true, "") {
         selected = Some(Choice::Show);
     }
-    if overridden && menu::item(ui, Glyph::Cycle, "Re-enable automation", true, "") {
+    if overridden && menu::item(ui, Glyph::Cycle, loc("Re-enable automation"), true, "") {
         selected = Some(Choice::Resume);
     }
-    if resettable && ui.button("Reset to default").clicked() {
+    if resettable && ui.button(loc("Reset to default")).clicked() {
         selected = Some(Choice::Reset);
     }
-    if automated && menu::danger(ui, "Delete automation", true) {
+    if automated && menu::danger(ui, loc("Delete automation"), true) {
         selected = Some(Choice::Delete);
     }
     if let Some(control) = control {

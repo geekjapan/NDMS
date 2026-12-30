@@ -43,19 +43,21 @@ impl AutomationSlice {
         for lane in self.lanes_for(same_track) {
             let mut previous = None;
             for point in rows(&lane["points"], "automation points")? {
-                let beat = bounds[0] + point_beat(point)?;
+                let source = point_beat(point)?;
+                let beat = bounds[0] + source;
                 if !in_range(beat, [bounds[0], rounded_end]) {
                     return Err(SessionError::InvalidEdit(
                         "clipboard automation extends beyond the tempo-mapped landing",
                     ));
                 }
                 let beat = beat.clamp(bounds[0], bounds[1]);
-                if previous.is_some_and(|previous| previous >= beat) {
+                // Two points on one beat are a step and stay one.
+                if previous.is_some_and(|(from, landed)| landed >= beat && from != source) {
                     return Err(SessionError::InvalidEdit(
                         "clipboard automation points collide at the landing",
                     ));
                 }
-                previous = Some(beat);
+                previous = Some((source, beat));
             }
         }
         Ok(())
@@ -224,7 +226,7 @@ pub(crate) fn carve_range(
     for track in indices {
         let row = &mut edit.manifest["tracks"][track];
         let kind = track_kind(row)?;
-        carve_track(
+        let changed = carve_track(
             row,
             kind,
             edit.ids.0[track].clips_mut(kind),
@@ -233,6 +235,9 @@ pub(crate) fn carve_range(
             cut,
             &BTreeSet::new(),
         )?;
+        if changed {
+            ensure_unfrozen(row)?;
+        }
     }
     Ok(())
 }
@@ -314,11 +319,7 @@ impl ProjectSession {
             && let Some(source) = self.current.ids.clip_position(clip)
             && !source.session
             && let Some(dest) = self.track_index(track)
-            && self.current.ids.0[dest]
-                .clips(source.kind)
-                .iter()
-                .all(|c| c.id == clip)
-            && rows(&tracks[source.track]["automation"], "automation").is_ok_and(<[_]>::is_empty)
+            && moves_alone(tracks, &self.current.ids.0, source, dest)
             && ensure_unfrozen(&tracks[source.track]).is_ok()
             && ensure_unfrozen(&tracks[dest]).is_ok()
         {
@@ -335,13 +336,59 @@ impl ProjectSession {
     }
 }
 
+/// The clip has the destination row to itself and no lane follows it.
+fn moves_alone(
+    tracks: &Value,
+    ids: &[TrackIdentity],
+    source: ClipPosition,
+    destination: usize,
+) -> bool {
+    let id = ids[source.track].clips(source.kind)[source.index].id;
+    ids[destination]
+        .clips(source.kind)
+        .iter()
+        .all(|clip| clip.id == id)
+        && rows(&tracks[source.track]["automation"], "automation").is_ok_and(<[_]>::is_empty)
+}
+
+/// Move one clip along its track. Unlike a drag, this also edits a track that plays a frozen
+/// render, as Nota's ClipOps::moveClip does.
+pub(crate) fn move_on_track(
+    edit: &mut Candidate<'_>,
+    clip: ClipId,
+    track: TrackId,
+    start: f64,
+) -> Result<(), SessionError> {
+    let source = edit.clip_position(clip)?;
+    if moves_alone(&edit.manifest["tracks"], &edit.ids.0, source, source.track) {
+        return edit.move_clip(clip, track, start);
+    }
+    let clock = edit.audio_clock()?;
+    place_clips(edit, &[(clip, track, start)], BlockAction::Move, clock)
+}
+
 pub(crate) fn place_block(
     edit: &mut Candidate<'_>,
     clips: &[(ClipId, TrackId, f64)],
     action: BlockAction,
     manual_tempo: Option<f64>,
 ) -> Result<(), SessionError> {
+    for &(clip, track, _) in clips {
+        let source = edit.clip_position(clip)?.track;
+        for index in [source, edit.track_index(track)?] {
+            ensure_unfrozen(&edit.manifest["tracks"][index])?;
+        }
+    }
     let clock = tempo(&edit.manifest, manual_tempo)?;
+    place_clips(edit, clips, action, clock)
+}
+
+fn place_clips(
+    edit: &mut Candidate<'_>,
+    clips: &[(ClipId, TrackId, f64)],
+    action: BlockAction,
+    clock: TempoMap,
+) -> Result<(), SessionError> {
     let mut media = SessionMedia::new(&edit.document, clock.clone());
     let mut seen = BTreeSet::new();
     let mut sources = Vec::with_capacity(clips.len());
@@ -357,8 +404,6 @@ pub(crate) fn place_block(
         let destination = edit.track_index(track)?;
         let src = &edit.manifest["tracks"][pos.track];
         let dst = &edit.manifest["tracks"][destination];
-        ensure_unfrozen(src)?;
-        ensure_unfrozen(dst)?;
         let span = media
             .arrangement_clip(edit.clip(pos), pos.kind, f64::INFINITY)?
             .ok_or(SessionError::InvalidEdit("missing source clip span"))?;
@@ -496,7 +541,7 @@ fn carve_track(
     bounds: [f64; 2],
     cut: bool,
     ignored: &BTreeSet<ClipId>,
-) -> Result<(), SessionError> {
+) -> Result<bool, SessionError> {
     let mut replacements = Vec::new();
     for (index, clip) in rows(&track[kind.field()], kind.field())?.iter().enumerate() {
         let id = &ids[index];
@@ -506,7 +551,6 @@ fn carve_track(
         let Some((span, from, to)) = intersection(media, clip, kind, bounds)? else {
             continue;
         };
-        ensure_unfrozen(track)?;
         let mut pieces = Vec::new();
         for (a, b) in [(span.start, from), (to, span.end)] {
             if b <= a {
@@ -529,6 +573,7 @@ fn carve_track(
         }
         replacements.push((index, [from, to], pieces));
     }
+    let changed = !replacements.is_empty();
     for (index, bounds, pieces) in replacements.into_iter().rev() {
         let (pieces, identities): (Vec<_>, Vec<_>) = pieces.into_iter().unzip();
         list(track, kind.field())?.splice(index..=index, pieces);
@@ -541,7 +586,7 @@ fn carve_track(
             }
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn validate_bounds([start, end]: [f64; 2]) -> Result<(), SessionError> {
@@ -737,23 +782,25 @@ fn land_automation(
             lane["points"] = json!([]);
         }
         let points = list(lane, "points")?;
+        let landed = points.len();
         for point in rows(&source["points"], "automation points")? {
             let beat = bounds[0] + point_beat(point)?;
             let beat = beat.clamp(bounds[0], bounds[1]);
             let mut point = point.clone();
             set_number(&mut point, "beat", beat, 0.)?;
-            if let Some(existing) = points
-                .iter()
-                .find(|point| point["beat"].as_f64() == Some(beat))
-            {
-                if *existing != point {
-                    return Err(SessionError::InvalidEdit(
-                        "clipboard automation points collide at the landing",
-                    ));
-                }
-            } else {
-                points.push(point);
+            // Abutting clips both bring the points between them.
+            if points[..landed].contains(&point) {
+                continue;
             }
+            if points[..landed]
+                .iter()
+                .any(|point| point["beat"].as_f64() == Some(beat))
+            {
+                return Err(SessionError::InvalidEdit(
+                    "clipboard automation points collide at the landing",
+                ));
+            }
+            points.push(point);
         }
         points.sort_by(|a, b| {
             a["beat"]

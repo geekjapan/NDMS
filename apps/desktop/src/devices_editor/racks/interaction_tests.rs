@@ -2316,3 +2316,110 @@ fn f1621_browser_wav_drop_replaces_a_synth_pad_and_rejects_stale_or_invalid_inpu
         assert_eq!(session.rack_state(rack).unwrap(), after);
     }
 }
+
+/// NDMS keeps the name of the file out of the project, so the pad starts as "Sample 1".
+/// RackCardView.Drum.cs 324 and 351 to 372 let its user name it.
+#[test]
+fn f1621_a_dropped_pad_keeps_its_new_name_through_undo_and_reopening() {
+    use crate::{
+        Desktop, Workspace, browser::BrowserAudio, devices_editor::tests::frame_with_events,
+    };
+    let ctx = test_context();
+    let mut app = Desktop::empty(None, vec![]);
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":4}}]
+        }))
+        .unwrap();
+    app.workspace = Some(Workspace::new(doc, &ctx, false));
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let change = |edit| Command::EditRack { rack, edit };
+    apply(
+        session,
+        &[
+            change(RackEdit::AddChain {
+                instrument_kind: Some(6),
+            }),
+            change(RackEdit::SetChainTrigger { chain: 0, note: 36 }),
+        ],
+    );
+    app.device_editor.selected = Some(rack);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private-pulse.wav");
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25, -0.5]; 256],
+    }
+    .write_wav(&path)
+    .unwrap();
+
+    let session = &app.workspace.as_ref().unwrap().session;
+    let editor = &mut app.device_editor;
+    load(editor, session, track);
+    let to = text_position(&frame(&ctx, editor, session, track, None).0, "Pad 36");
+    let from = egui::pos2(20., 100.);
+    let press = vec![egui::Event::PointerMoved(from), pointer_button(from, true)];
+    frame_with_events(&ctx, editor, session, track, press);
+    egui::DragAndDrop::set_payload(&ctx, BrowserAudio(path));
+    let release = vec![egui::Event::PointerMoved(to), pointer_button(to, false)];
+    frame_with_events(&ctx, editor, session, track, release);
+    app.tick_card_job(&ctx);
+    while app.card_job.is_some() {
+        app.tick_card_job(&ctx);
+        std::thread::yield_now();
+    }
+
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let editor = &mut app.device_editor;
+    let name = |session: &ProjectSession| session.rack_state(rack).unwrap().chains[0].name.clone();
+    assert_eq!(name(session), "Sample 1");
+    let dropped = session.stamp();
+    load(editor, session, track);
+    let at = text_position(&frame(&ctx, editor, session, track, None).0, "Sample 1");
+    let secondary = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let menu = vec![
+        egui::Event::PointerMoved(at),
+        secondary(true),
+        secondary(false),
+    ];
+    frame_with_events(&ctx, editor, session, track, menu);
+    assert!(click(&ctx, editor, session, track, "Rename pad").is_empty());
+    // The field is ready for typing, with the old name selected.
+    frame(&ctx, editor, session, track, None);
+    let typed = vec![egui::Event::Text("Kick 重い".into())];
+    assert!(
+        frame_with_events(&ctx, editor, session, track, typed)
+            .1
+            .is_empty()
+    );
+    let enter = vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }];
+    let commands = frame_with_events(&ctx, editor, session, track, enter).1;
+    apply(session, &commands);
+    assert_eq!(name(session), "Kick 重い");
+    assert_eq!(session.stamp().revision, dropped.revision + 1);
+
+    load(editor, session, track);
+    let shapes = frame(&ctx, editor, session, track, None).0;
+    text_position(&shapes, "Kick 重い");
+    assert!(find_text_position(&shapes, "Apply name").is_none());
+    assert_saved_rack(session, track, DeviceKind::Instrument, rack);
+    let manifest = session.document().manifest().to_string();
+    assert!(!manifest.contains("private-pulse"));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(name(session), "Sample 1");
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(name(session), "Kick 重い");
+}

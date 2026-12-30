@@ -36,11 +36,14 @@ mod midi_profiles;
 mod mosaic_import;
 #[path = "loopback/mosaic_profile.rs"]
 mod mosaic_profile;
+#[path = "loopback/owner_edits.rs"]
+mod owner_edits;
 #[path = "loopback/prepared_samples.rs"]
 mod prepared_samples;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-/// The server ends an unanswered owner review after 90 seconds. Wait for that answer.
+/// The server answers every tool call: at once, after 3 seconds without an owner, or after 90
+/// seconds without a decision on a review. Wait for that answer.
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(100);
 
 #[derive(Clone, Copy)]
@@ -98,7 +101,7 @@ impl Client {
         if let Some(stamp) = stamp {
             params["_meta"] = json!({"ndms.dev/expectedStamp": stamp});
         }
-        self.request("tools/call", params)
+        self.request_within(REVIEW_TIMEOUT, "tools/call", params)
     }
 }
 
@@ -126,22 +129,18 @@ fn owner_at<R: Send>(
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
     let client = Client(server.local_addr());
-    let mut poll = || {
-        server.poll_with_transport(
-            session,
-            TransportView {
-                playing,
-                position_beats: 2.5,
-            },
-        );
-    };
-    // A request is refused if the last published revision is older than the session.
-    poll();
+    // An edit that arrives before the owner's first tick has no project to apply to.
+    server.poll(session);
     thread::scope(|scope| {
         let handle = scope.spawn(move || scenario(client));
-        let deadline = Instant::now() + TIMEOUT;
-        while !handle.is_finished() && Instant::now() < deadline {
-            poll();
+        while !handle.is_finished() {
+            server.poll_with_transport(
+                session,
+                TransportView {
+                    playing,
+                    position_beats: 2.5,
+                },
+            );
             thread::sleep(Duration::from_millis(1));
         }
         handle.join().unwrap()
@@ -862,8 +861,7 @@ fn user_tool_requires_explicit_publication_and_owner_dispatch() {
 
     thread::scope(|scope| {
         let handle = scope.spawn(move || client.tool("user_example", json!({}), None));
-        let deadline = Instant::now() + TIMEOUT;
-        while !handle.is_finished() && Instant::now() < deadline {
+        while !handle.is_finished() {
             server.poll_with_user_tools(
                 &mut session,
                 TransportView::default(),
@@ -912,11 +910,11 @@ fn user_tool_updates_keep_only_explicitly_retained_calls() {
         cancelled: bool,
     ) {
         let client = Client(server.local_addr());
+        server.poll(session);
         thread::scope(|scope| {
             let handle = scope.spawn(move || client.tool("user_a", json!({}), None));
-            let deadline = Instant::now() + TIMEOUT;
             let mut invocation = None;
-            while invocation.is_none() && !handle.is_finished() && Instant::now() < deadline {
+            while invocation.is_none() && !handle.is_finished() {
                 server.poll_with_user_tools(session, TransportView::default(), |_, request| {
                     invocation = Some(request)
                 });
@@ -1245,6 +1243,61 @@ fn clip_trim_is_one_revision_and_invalid_trim_changes_nothing() {
 }
 
 #[test]
+fn f2213_move_clip_replaces_what_it_covers_and_brings_its_automation() {
+    // Nota's move_clip runs ClipOps::moveClip (ClipArrangementOps.cpp:85-126).
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{
+        "type":1,
+        "midiClips":[
+            {"name":"A","startBeat":0,"lengthBeats":4,"active":true},
+            {"name":"B","startBeat":8,"lengthBeats":8,"active":true}
+        ],
+        "automation":[{"target":0,"points":[
+            {"beat":1,"value":0.25},{"beat":9,"value":0.5},{"beat":11,"value":0.75}
+        ]}]
+    }]);
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let to = |beat| json!({"trackId":track,"clipIndex":0,"newStartBeat":beat});
+        let clips = || {
+            let overview = result(&client.tool("get_overview", json!({}), None));
+            overview["tracks"][0]["clips"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|clip| json!([clip["name"], clip["startBeat"], clip["lengthBeats"]]))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            result(&client.tool("move_clip", to(10.), None)),
+            Value::Null
+        );
+        // The two sides of B stay, and the moved clip is the last one.
+        assert_eq!(
+            clips(),
+            [
+                json!(["B", 8.0, 2.0]),
+                json!(["B", 14.0, 2.0]),
+                json!(["A", 10.0, 4.0])
+            ]
+        );
+        // Out of range starts land on beat zero, as Math.Max(0, newStartBeat) does.
+        result(&client.tool("move_clip", to(-2.), None));
+        assert_eq!(clips()[2], json!(["B", 0.0, 2.0]));
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+    });
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"][0]["points"],
+        json!([{"beat":9,"value":0.5},{"beat":11.0,"value":0.25}])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
 fn audio_clip_trim_keeps_source_alignment_and_one_undo() {
     use ndms_project::PreparedAudio;
     use std::sync::Arc;
@@ -1376,8 +1429,7 @@ fn playback_controls_require_owner_opt_in_and_drive_transport() {
                 false
             );
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !calls.is_finished() && Instant::now() < deadline {
+        while !calls.is_finished() {
             let view = |transport: &Transport| TransportView {
                 position_beats: transport.position_beats(),
                 playing: transport.state() != ndms_transport::PlaybackState::Stopped,
@@ -1481,13 +1533,18 @@ fn controller_routes_and_recorder_configuration_are_bounded_project_edits() {
             result(&client.tool("get_track_monitor", json!({"trackId":recorded}), None)),
             false
         );
+        // EngineRecordingInputs.cpp:108-113 saves the pick whatever the track records.
         assert_eq!(
             client.tool(
                 "set_input_channels",
                 json!({"trackId":recorded,"channels":2}),
                 None
             )["result"]["isError"],
-            true
+            false
+        );
+        assert_eq!(
+            result(&client.tool("get_record_input", json!({"trackId":recorded}), None)),
+            json!(source)
         );
 
         result(&client.tool("add_device", json!({"trackId":recorded,"kind":1}), None));
@@ -1578,7 +1635,13 @@ fn project_setup_and_automation_use_the_session_history() {
             ]}),
             None,
         );
-        assert_eq!(invalid["result"]["isError"], true);
+        // EngineHistory.cpp:561-567 drops the section without a length.
+        assert_eq!(invalid["result"]["isError"], false);
+        assert_eq!(
+            result(&client.tool("list_sections", json!({}), None)),
+            json!([{"startBeat":0.0,"lengthBeats":16.0,"name":"Verse","automatic":false}])
+        );
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         assert_eq!(
             result(&client.tool("list_sections", json!({}), None)),
             sections
@@ -2169,9 +2232,10 @@ fn mixer_telemetry_requires_publication_and_monitor_has_its_own_gate() {
             result(&client.tool("get_track_monitor", json!({"trackId":track}), None)),
             true
         );
+        // MixerTools.cs:41-51 reads the running levels, before and after an edit.
         assert_eq!(
             client.tool("get_master_meter", json!({}), None)["result"]["isError"],
-            true
+            false
         );
         assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         assert_eq!(
@@ -2286,8 +2350,11 @@ fn grouping_and_scene_authoring_keep_track_and_slot_identity() {
                 json!({"trackIds":[instrument,999999]}),
                 None
             )["result"]["isError"],
-            true
+            false
         );
+        // TrackLifecycle.cpp:393-402 groups the tracks it knows.
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(call("get_overview", json!({})), project);
         assert_eq!(call("undo", json!({})), true);
         assert_eq!(call("get_overview", json!({}))["tracks"][0]["id"], audio);
         assert_eq!(call("insert_scene", json!({"at":0})), 0);
@@ -2774,6 +2841,7 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
     server.set_download_requests_enabled(true);
     let client = Client(server.local_addr());
     let mut actions = Vec::new();
+    server.poll(&mut session);
     thread::scope(|scope| {
         let request = scope.spawn(|| {
             let launch = json!({"trackId":track,"scene":0});
@@ -2851,8 +2919,7 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
             ));
             assert_eq!(installed, json!([{"id":"synthetic","status":"skipped"}]));
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !request.is_finished() && Instant::now() < deadline {
+        while !request.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -2996,6 +3063,7 @@ fn stop_operations_and_launch_velocity_have_explicit_session_permissions() {
     ]);
     let client = Client(server.local_addr());
     let mut actions = Vec::new();
+    server.poll(&mut session);
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let call = |name, args| result(&client.tool(name, args, None));
@@ -3006,8 +3074,7 @@ fn stop_operations_and_launch_velocity_have_explicit_session_permissions() {
             call("stop_scene", json!({"scene":0}));
             call("stop_all_session", json!({}));
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !worker.is_finished() && Instant::now() < deadline {
+        while !worker.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -4076,8 +4143,7 @@ fn sample_roots_persist_without_reopening_metadata_grants() {
             recent(&detected).clone()
         });
         let mut approvals = 0;
-        let limit = Instant::now() + TIMEOUT;
-        while !call.is_finished() && Instant::now() < limit {
+        while !call.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -4310,8 +4376,7 @@ fn sample_token_requests_refuse_unpublished_sources_and_revoked_commits() {
     let track = thread::scope(|scope| {
         let call = scope
             .spawn(|| result(&client.tool("add_sampler_track", json!({"path":reference}), None)));
-        let limit = Instant::now() + TIMEOUT;
-        while !call.is_finished() && Instant::now() < limit {
+        while !call.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -4514,6 +4579,8 @@ fn project_key_is_a_library_tool_with_stamped_edits_and_undo() {
 
 #[path = "loopback/take_controls.rs"]
 mod take_controls;
+#[path = "loopback/track_tools.rs"]
+mod track_tools;
 
 #[cfg(feature = "local-models")]
 #[path = "loopback/audio_analysis.rs"]
@@ -4610,8 +4677,7 @@ fn cancelling_session_launches_preserves_playing_slot_and_clock() {
                 true
             );
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !calls.is_finished() && Instant::now() < deadline {
+        while !calls.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView {

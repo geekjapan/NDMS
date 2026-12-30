@@ -2,6 +2,7 @@
 // Rack card drag and clipboard gestures follow Nota RackCard.Clipboard.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{self, Button, Response, Ui, collapsing_header::CollapsingState};
 use ndms_racks::RackKind;
 use ndms_session::{
@@ -199,14 +200,20 @@ pub(super) fn chain_row(
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| {
         menu::header(ui, &chain.name, None, &format!("Chain {}", index + 1));
-        menu::submenu(ui, Glyph::Edit, "Rename", |ui| {
-            if let Some(name) = edit_name(ui, "Chain name", chain.controls.name(), location.stamp) {
+        menu::submenu(ui, Glyph::Edit, loc("Rename"), |ui| {
+            if let Some(name) = edit_name(
+                ui,
+                "Chain name",
+                chain.controls.name(),
+                location.stamp,
+                false,
+            ) {
                 edit.apply(RackEdit::SetChainName { chain: index, name });
                 ui.close();
             }
         });
         let room = chains.len() < chain_limit(rack_kind);
-        if menu::item(ui, Glyph::Duplicate, "Duplicate", room, "") {
+        if menu::item(ui, Glyph::Duplicate, loc("Duplicate"), room, "") {
             edit.apply(RackEdit::DuplicateChain {
                 chain: index,
                 index: chains.len(),
@@ -216,10 +223,10 @@ pub(super) fn chain_row(
         let can_paste = snapshots(ui, location.stamp, rack_kind, chain, index)
             .next()
             .is_some();
-        paste |= menu::item(ui, Glyph::Paste, "Paste", can_paste, "");
+        paste |= menu::item(ui, Glyph::Paste, loc("Paste"), can_paste, "");
         if chains.len() > 1 {
             ui.separator();
-            if menu::danger(ui, "Delete chain", true) {
+            if menu::danger(ui, loc("Delete chain"), true) {
                 edit.remove(chain.name.clone(), RackEdit::RemoveChain { chain: index });
             }
         }

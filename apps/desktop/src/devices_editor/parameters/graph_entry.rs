@@ -3,8 +3,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::{Card, Chain, focus};
-use crate::control_automation::Control;
 use crate::theme::menu::{self, Glyph};
+use crate::{control_automation::Control, settings::loc};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Response, Ui};
 use ndms_session::{DeviceId, Stamp};
 
@@ -145,7 +145,7 @@ pub(in crate::devices_editor) fn show_with_menu(
         } else {
             menu::header(ui, field.label, None, "Parameter");
         }
-        if menu::item(ui, Glyph::Edit, "Type value…", true, "") {
+        if menu::item(ui, Glyph::Edit, loc("Type value…"), true, "") {
             open = Some(handle);
         }
         if resettable && menu::item(ui, Glyph::Cycle, "Reset to default", true, "") {
