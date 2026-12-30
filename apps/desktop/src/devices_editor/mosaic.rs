@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Zone map interaction follows MosaicViews.cs and MosaicInstrumentCard.cs at ea4778c2.
 
+use crate::settings::loc;
 use std::sync::Arc;
 
 use eframe::egui::{self, Align2, FontId, PointerButton, Rect, Sense, Ui, pos2, vec2};
@@ -119,7 +120,7 @@ pub(super) fn init_button(ui: &mut Ui, language: Language) -> bool {
         "Reset Mosaic parameters and clear its program",
         "Mosaic のパラメーターを初期化してプログラムを解除",
     );
-    ui.button("Init").on_hover_text(help).clicked()
+    ui.button(loc("Init")).on_hover_text(help).clicked()
 }
 
 type ZoneCache = ((Stamp, Target), Result<Arc<MosaicLayout>, String>);
@@ -271,7 +272,7 @@ impl Editor {
             if !mini {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.selectable_value(&mut selection.groups, false, "Zones");
+                    ui.selectable_value(&mut selection.groups, false, loc("Zones"));
                     ui.selectable_value(&mut selection.groups, true, "Groups");
                     if !selection.groups {
                         for (release, label) in [(false, "Attack"), (true, "Release")] {
@@ -402,8 +403,9 @@ impl Editor {
                     });
                     self.waveform.playhead = activity.and_then(|now| now.position(selected));
                     let wave = ui.push_id(selected, |ui| {
+                        let selection = (stamp, target, selected);
                         self.waveform
-                            .show(ui, session, (stamp, target, selected), commands);
+                            .show(ui, session, selection, zone.loop_mode, commands);
                     });
                     ui.push_id(("sample-tools", selected, stamp.revision), |ui| {
                         let key = (stamp, target, selected);
@@ -441,12 +443,12 @@ impl Editor {
                     );
                     ui.vertical(|ui| {
                         ui.set_width(RAIL_WIDTH);
-                        ui.label(theme::secondary("Voices"));
+                        ui.label(theme::secondary(loc("Voices")));
                         voices(ui, commands);
                     });
                 });
             } else {
-                ui.collapsing("Voices", |ui| voices(ui, commands));
+                ui.collapsing(loc("Voices"), |ui| voices(ui, commands));
                 zone_editor(ui, commands);
             }
             ui.data_mut(|data| data.insert_temp(id, selection));

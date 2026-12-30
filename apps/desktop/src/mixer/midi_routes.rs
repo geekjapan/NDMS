@@ -2,6 +2,7 @@
 // MIDI routes overview follows Nota's MidiRoutesPanel.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 
 use ndms_session::{DeviceKind, MidiInputRouting, external_midi_route};
@@ -106,7 +107,7 @@ pub(super) fn show(
     let id = Id::new(("mixer-route-filters", session.stamp().generation));
     let (mut source, mut destination) =
         ui.data(|data| data.get_temp::<(String, String)>(id).unwrap_or_default());
-    ui.label(strong("MIDI routes", 13.0));
+    ui.label(strong(loc("MIDI routes"), 13.0));
     ui.horizontal(|ui| {
         let width = (ui.available_width() - ui.spacing().item_spacing.x).max(0.0) / 2.0;
         filter(
@@ -179,7 +180,7 @@ pub(super) fn show(
                 });
             }
             if !shown {
-                ui.label(secondary("No matching MIDI routes"));
+                ui.label(secondary(loc("No matching MIDI routes")));
             }
         });
     ui.data_mut(|data| data.insert_temp(id, (source, destination)));

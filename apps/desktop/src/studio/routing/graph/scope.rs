@@ -2,6 +2,7 @@
 // Scope display follows Nota ModularView.Scope.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -409,10 +410,7 @@ impl Editor {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 if !detached {
-                    let label = match language {
-                        Language::English => "Open Scope window",
-                        Language::Japanese => "スコープを別ウィンドウで開く",
-                    };
+                    let label = language.text("Open Scope window");
                     if ui.button(label).clicked() {
                         if let std::collections::btree_map::Entry::Vacant(entry) =
                             self.detached.entry(node.id)
@@ -431,8 +429,8 @@ impl Editor {
                     }
                 }
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut state.config.sync, false, "ms");
-                    ui.selectable_value(&mut state.config.sync, true, "beats");
+                    ui.selectable_value(&mut state.config.sync, false, loc("ms"));
+                    ui.selectable_value(&mut state.config.sync, true, loc("beats"));
                 });
                 if state.config.sync {
                     ui.add(

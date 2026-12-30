@@ -1125,7 +1125,8 @@ fn child_window_applies_preset_to_rhythm_voice_effect_only() {
         ],
     )]);
     test.open_control("Rhythm");
-    test.open_control("FX");
+    // The tab counts the voice's effects. RhythmInstrumentCard.cs 364, Nota ea4778c2.
+    test.open_control("FX 1");
     test.open_control("Utility");
     test.open_control("Utility: Open this device in a separate window");
     let (tree, _) = test.until_visible("Dock device editor");

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
@@ -218,7 +219,10 @@ impl Selection {
                 "{} SFZ dependencies selected",
                 self.inputs.dependencies.len()
             ));
-            if ui.button("Add samples and include files…").clicked() {
+            if ui
+                .button(crate::settings::loc("Add samples and include files…"))
+                .clicked()
+            {
                 let mut picker = crate::chooser::FileDialog::new()
                     .set_title("Choose exact SFZ dependency files");
                 if let Some(root) = self.inputs.source.parent() {
@@ -236,7 +240,7 @@ impl Selection {
             });
             ui.add(egui::TextEdit::singleline(&mut self.options).char_limit(512));
             if matches!(self.purpose, Purpose::Import) {
-                ui.label("This adds a new Mosaic track.");
+                ui.label(loc("This adds a new Mosaic track."));
             }
         }
         if let Some(error) = self.error {
@@ -247,11 +251,11 @@ impl Selection {
     pub(crate) fn script_controls(ui: &mut Ui, stamp: Stamp, selected: &mut Option<Self>) {
         if let Some(input) = selected {
             input.fields(ui);
-            ui.label("The next Run can import this instrument once using ndms-mosaic:selection. Only numeric instrument settings and import counts are shared. Confirm the target before applying the run.");
-            if ui.button("Forget instrument").clicked() {
+            ui.label(loc("The next Run can import this instrument once using ndms-mosaic:selection. Only numeric instrument settings and import counts are shared. Confirm the target before applying the run."));
+            if ui.button(loc("Forget instrument")).clicked() {
                 *selected = None;
             }
-        } else if ui.button("Select SF2 or SFZ for next Run…").clicked() {
+        } else if ui.button(loc("Select SF2 or SFZ for next Run…")).clicked() {
             *selected = Self::choose(stamp, Purpose::Script);
         }
     }
@@ -426,7 +430,7 @@ impl Imports {
         let mut result = None;
         let response = egui::Modal::new("mosaic-file-picker".into()).show(ctx, |ui| {
             ui.set_width(340.);
-            ui.heading("Import a Mosaic instrument");
+            ui.heading(loc("Import a Mosaic instrument"));
             ui.label(selection.inputs.name());
             let close = draft.review(ui, session, &mut result);
             let manual = target.is_none()
@@ -462,7 +466,7 @@ impl Imports {
         let Some(stamp) = stamp.filter(|_| cfg!(unix)) else {
             return;
         };
-        if ui.button("Grant an SF2 or SFZ instrument…").clicked() {
+        if ui.button(loc("Grant an SF2 or SFZ instrument…")).clicked() {
             self.choose(stamp, Purpose::Grant);
         }
         let mut revoke = None;
@@ -478,7 +482,7 @@ impl Imports {
                 {
                     ui.ctx().copy_text(grant.publication.reference.clone());
                 }
-                if ui.button("Revoke").clicked() {
+                if ui.button(loc("Revoke")).clicked() {
                     revoke = Some(*format);
                 }
             });
@@ -487,9 +491,9 @@ impl Imports {
             self.grants.remove(&format);
         }
         if !self.grants.is_empty() {
-            ui.small(
+            ui.small(loc(
                 "Use the copied reference as the MCP path. Each import needs your confirmation.",
-            );
+            ));
         }
     }
 
@@ -697,7 +701,7 @@ impl Imports {
             }
         };
         let response = egui::Modal::new("mcp-mosaic-import-approval".into()).show(ctx, |ui| {
-            ui.heading("Import a Mosaic instrument for the local MCP client?");
+            ui.heading(loc("Import a Mosaic instrument for the local MCP client?"));
             ui.label(grant.inputs.name());
             if let Some(index) = target.and_then(|track| session.track_index(track)) {
                 let name = session.document().manifest()["tracks"][index]["name"]
@@ -705,7 +709,7 @@ impl Imports {
                     .unwrap_or("Mosaic track");
                 ui.label(format!("Replace the Mosaic program on {name}."));
             } else {
-                ui.label("Add a new Mosaic track.");
+                ui.label(loc("Add a new Mosaic track."));
             }
             match &action.options {
                 MosaicImportOptions::Sf2(preset) if !preset.is_empty() => {
@@ -792,7 +796,7 @@ fn buttons(ui: &mut Ui, approve: &str) -> Option<bool> {
     ui.horizontal(|ui| {
         if ui.button(approve).clicked() {
             Some(true)
-        } else if ui.button("Cancel").clicked() {
+        } else if ui.button(loc("Cancel")).clicked() {
             Some(false)
         } else {
             None

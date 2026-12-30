@@ -4,6 +4,7 @@
 
 //! Choosing a model server: address, permission, API key and model.
 
+use crate::settings::loc;
 use ndms_assistant::ApiKey;
 
 use super::*;
@@ -204,9 +205,9 @@ impl LocalPanel {
 
     pub(super) fn settings(&mut self, ui: &mut Ui, recording: bool) {
         if self.link.unreadable() {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "The saved model connection could not be read. Changes last until NDMS closes.",
-            ));
+            )));
         }
         let busy = self.model.as_ref().is_some_and(ChatModel::is_busy);
         ui.add_enabled_ui(!busy, |ui| {
@@ -229,7 +230,7 @@ impl LocalPanel {
                 ),
             };
             ui.label(theme::secondary(setup));
-            ui.label("Server address");
+            ui.label(loc("Server address"));
             let address = theme::text_edit(
                 ui,
                 egui::TextEdit::singleline(&mut self.address)
@@ -252,7 +253,7 @@ impl LocalPanel {
                 self.server_ui(ui, &address);
             }
             self.list_ui(ui, recording);
-            ui.label("Model name");
+            ui.label(loc("Model name"));
             if theme::text_edit(
                 ui,
                 egui::TextEdit::singleline(&mut self.name).char_limit(128),
@@ -266,29 +267,29 @@ impl LocalPanel {
             }
             if ui
                 .add_enabled(!recording && !self.link.working(), theme::primary_button("Connect"))
-                .on_hover_text("Use this model. Nothing is sent until you send a request.")
+                .on_hover_text(loc("Use this model. Nothing is sent until you send a request."))
                 .clicked()
             {
                 self.begin(Step::Connect);
             }
         });
         if busy {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "Waiting for the cancelled model request to end.",
-            ));
+            )));
         }
     }
 
     /// Where the server is, the permission it needs and its API key.
     fn server_ui(&mut self, ui: &mut Ui, address: &ModelAddress) {
         if address.on_this_computer() {
-            ui.label(theme::secondary("On this computer"));
+            ui.label(theme::secondary(loc("On this computer")));
         } else {
-            ui.label(theme::strong("On another computer", 13.0));
+            ui.label(theme::strong(loc("On another computer"), 13.0));
             if address.unencrypted_remote() {
                 ui.colored_label(
                     theme::color(theme::DANGER),
-                    "This address uses HTTP without encryption. Others on the network can read your messages and the API key.",
+                    loc("This address uses HTTP without encryption. Others on the network can read your messages and the API key."),
                 );
             }
             if let Some(proxy) = self.link.proxy(address) {
@@ -298,7 +299,7 @@ impl LocalPanel {
             }
             if self.link.allowed(address) {
                 if ui
-                    .add(theme::quiet_button("Stop allowing this server"))
+                    .add(theme::quiet_button(loc("Stop allowing this server")))
                     .clicked()
                 {
                     self.step = None;
@@ -322,7 +323,7 @@ impl LocalPanel {
                     None => "API key in the system's password store".into(),
                 });
                 if ui
-                    .add_enabled(!working, theme::quiet_button("Forget API key"))
+                    .add_enabled(!working, theme::quiet_button(loc("Forget API key")))
                     .clicked()
                 {
                     self.link.forget_key(address);
@@ -336,17 +337,17 @@ impl LocalPanel {
                 ui,
                 egui::TextEdit::singleline(&mut self.key_text)
                     .password(true)
-                    .hint_text("API key, if the server needs one")
+                    .hint_text(loc("API key, if the server needs one"))
                     .char_limit(1024),
             );
             if ui
                 .add_enabled(
                     !working && !self.key_text.trim().is_empty(),
-                    theme::quiet_button("Save API key"),
+                    theme::quiet_button(loc("Save API key")),
                 )
-                .on_hover_text(
+                .on_hover_text(loc(
                     "Keep the key in this system's password store. It goes only to this server.",
-                )
+                ))
                 .clicked()
             {
                 self.take_key(address);
@@ -384,7 +385,7 @@ impl LocalPanel {
                 if ui.add(theme::primary_button("Allow this server")).clicked() {
                     self.status = self.link.allow(address, true);
                     self.advance();
-                } else if ui.add(theme::quiet_button("Do not allow")).clicked() {
+                } else if ui.add(theme::quiet_button(loc("Do not allow"))).clicked() {
                     self.step = None;
                 }
             });
@@ -396,7 +397,7 @@ impl LocalPanel {
             && ui
                 .add_enabled(
                     !recording && !self.link.working(),
-                    theme::quiet_button("Get model details"),
+                    theme::quiet_button(loc("Get model details")),
                 )
                 .on_hover_text(match self.protocol {
                     ModelProtocol::OpenAi => "Request the LM Studio model list from this server.",
@@ -416,15 +417,15 @@ impl LocalPanel {
             ui.horizontal_wrapped(|ui| {
                 ui.spinner();
                 if cancelled {
-                    ui.label("Waiting for model discovery to finish.");
-                } else if ui.add(theme::quiet_button("Cancel model discovery")).clicked() {
+                    ui.label(loc("Waiting for model discovery to finish."));
+                } else if ui.add(theme::quiet_button(loc("Cancel model discovery"))).clicked() {
                     self.cancel_discovery();
                     self.status = Some("Model discovery cancelled.");
                 }
             });
         } else if ui
-            .add_enabled(!recording && !self.link.working(), theme::quiet_button("List models"))
-            .on_hover_text("Request model names and available details from this server. No chat or project data is sent.")
+            .add_enabled(!recording && !self.link.working(), theme::quiet_button(loc("List models")))
+            .on_hover_text(loc("Request model names and available details from this server. No chat or project data is sent."))
             .clicked()
         {
             self.begin(Step::List);
@@ -444,7 +445,7 @@ impl LocalPanel {
             theme::text_edit(
                 ui,
                 egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Filter models")
+                    .hint_text(loc("Filter models"))
                     .char_limit(64),
             );
         }
@@ -479,7 +480,7 @@ impl LocalPanel {
                 }
             });
         if !shown {
-            ui.label(theme::secondary("No model matches this filter."));
+            ui.label(theme::secondary(loc("No model matches this filter.")));
         }
         picked
     }
@@ -496,9 +497,9 @@ impl LocalPanel {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{} at {}", self.name, self.address));
             if remote {
-                ui.label(theme::strong("On another computer", 13.0));
+                ui.label(theme::strong(loc("On another computer"), 13.0));
             }
-            if ui.add(theme::quiet_button("Disconnect")).clicked() {
+            if ui.add(theme::quiet_button(loc("Disconnect"))).clicked() {
                 self.cancel();
                 self.enabled = false;
                 self.status = self.link.disconnect();
@@ -507,7 +508,7 @@ impl LocalPanel {
         if self.enabled && !self.models.is_empty() && !recording {
             let picked = ui
                 .add_enabled_ui(idle, |ui| {
-                    ui.collapsing("Change model", |ui| {
+                    ui.collapsing(loc("Change model"), |ui| {
                         let picked = self.pick_model(ui, true);
                         self.details_ui(ui, recording);
                         picked

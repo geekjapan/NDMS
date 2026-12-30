@@ -52,11 +52,8 @@ fn midi_slot_context_menu_changes_only_length_and_undo_restores_the_slot() {
 
     for (label, expected) in [("Halve length", 0.25), ("Double length", 0.5)] {
         let mut show = |ui: &mut egui::Ui| panel.show_session(ui, &session, &runtime, TRACK_MENU);
-        let tree = menu(
-            &ctx,
-            &mut show,
-            "Kept on Bass in scene 1 · Start playback and wait for the Session audio graph.",
-        );
+        // Launching works before playback starts (EngineSession.cpp:191-201).
+        let tree = menu(&ctx, &mut show, "Launch Kept on Bass in scene 1");
         let (id, control) = control(&tree, label);
         assert!(!control.is_disabled());
         let (input, _) = frame(&ctx, activate(id), &mut show);

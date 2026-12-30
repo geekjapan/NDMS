@@ -181,7 +181,9 @@ fn rejects_bad_riff_chunks_invalid_metadata_and_nonfinite_samples() {
     }
     for bytes in [
         fixture(1, 2, 16, &[0; 3]),
-        fixture(1, 3, 16, &[0; 6]),
+        // dr_wav takes 1 to 256 channels.
+        fixture(1, 0, 16, &[]),
+        fixture(1, 257, 8, &[0; 257]),
         fixture(3, 2, 24, &[0; 6]),
     ] {
         fs::write(&path, bytes).unwrap();
@@ -495,4 +497,14 @@ fn file_handle_reads_from_the_start_and_streaming_writer_matches_standalone_outp
             assert_eq!(*actual, expected);
         }
     }
+}
+
+#[test]
+fn f0903_speaker_positions_do_not_have_to_match_the_channels() {
+    // dr_wav reads the mask and never checks it (WavCodec.cpp:50 takes the channel count).
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mask.wav");
+    fs::write(&path, fixture(0xfffe, 3, 8, &[192, 64, 255])).unwrap();
+    let (audio, channels) = Audio::read_with_channels(&path).unwrap();
+    assert_eq!((audio.frames.as_slice(), channels), (&[[0.5, -0.5]][..], 2));
 }

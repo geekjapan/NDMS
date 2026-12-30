@@ -294,12 +294,7 @@ impl Load {
             track
         } else {
             let track = next_track().ok_or("track creation exceeds its limit")?;
-            project.add_track(
-                track,
-                TrackKind::Instrument,
-                TrackKind::DEFAULT_INSTRUMENT_NAME,
-                Some(17),
-            );
+            project.add_track(track, TrackKind::Instrument, "", Some(17));
             arrangement.add_track(track, TrackKind::Instrument);
             track
         };
