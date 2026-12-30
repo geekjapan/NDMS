@@ -338,6 +338,11 @@ pub(crate) enum Edit {
         track_id: u32,
         edit: ndms_session::MosaicEdit,
     },
+    AddMosaicZone {
+        track_id: u32,
+        path: String,
+        changes: ndms_session::MosaicZoneEdit,
+    },
     Rhythm {
         track_id: u32,
         edit: ndms_session::RhythmEdit,
@@ -1943,6 +1948,7 @@ impl Edit {
                 | Self::LoadDeviceFile { .. }
                 | Self::LoadChainSample { .. }
                 | Self::LoadRhythmVoiceSample { .. }
+                | Self::AddMosaicZone { .. }
                 | Self::AddDrumKitTrack { .. }
                 | Self::AddRhythmKitTrack { .. }
                 | Self::LoadDrumKit { .. }
@@ -2219,6 +2225,7 @@ impl Edit {
             | Self::LoadDeviceFile { .. }
             | Self::LoadChainSample { .. }
             | Self::LoadRhythmVoiceSample { .. }
+            | Self::AddMosaicZone { .. }
             | Self::AddSessionAudioFile { .. } => unreachable!("handled sample assignment"),
             Self::AddDrumKitTrack { .. }
             | Self::AddRhythmKitTrack { .. }

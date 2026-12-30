@@ -57,13 +57,42 @@ impl ProjectView {
                 ))?;
         edit.stage_script(snapshot)
     }
+
+    pub(crate) fn stage_mosaic_add_zone(
+        &mut self,
+        track_id: u32,
+        detected_root: u8,
+        changes: &ndms_session::MosaicZoneEdit,
+    ) -> Result<String, ndms_session::SessionError> {
+        if self.native_instrument_kind(track_id) != Some(17) {
+            return Err(ndms_session::SessionError::InvalidEdit(
+                "Mosaic edits require a top-level native Mosaic program",
+            ));
+        }
+        let snapshot =
+            self.mosaics
+                .get_mut(&track_id)
+                .ok_or(ndms_session::SessionError::InvalidEdit(
+                    "Mosaic edits require an available top-level native Mosaic program",
+                ))?;
+        MosaicEdit::stage_script_add_zone(snapshot, detected_root, changes)
+    }
+}
+
+#[cfg(feature = "worker")]
+pub(crate) enum ParsedEdit {
+    Edit(MosaicEdit),
+    AddZone {
+        path: String,
+        changes: ndms_session::MosaicZoneEdit,
+    },
 }
 
 #[cfg(feature = "worker")]
 pub(crate) fn parse(
     operation: &str,
     mut args: serde_json::Map<String, serde_json::Value>,
-) -> Result<(u32, MosaicEdit), &'static str> {
+) -> Result<(u32, ParsedEdit), &'static str> {
     use ndms_session::{MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicZoneEdit};
     use serde::Deserialize;
 
@@ -117,7 +146,7 @@ pub(crate) fn parse(
             .transpose()?;
         return Ok((
             args.track_id,
-            MosaicEdit::Group {
+            ParsedEdit::Edit(MosaicEdit::Group {
                 index: usize::try_from(args.group).ok(),
                 changes: MosaicGroupEdit {
                     name: args.name,
@@ -126,20 +155,13 @@ pub(crate) fn parse(
                     round_robin: args.round_robin.map(|count| count.clamp(1, 16) as u8),
                     mode,
                 },
-            },
+            }),
         ));
     }
 
-    if args
-        .remove("sampleFile")
-        .is_some_and(|value| !value.is_null())
-    {
-        return Err("sampleFile is unavailable in scripts");
-    }
+    let sample_file = args.remove("sampleFile").filter(|value| !value.is_null());
     let args: Zone =
         serde_json::from_value(serde_json::Value::Object(args)).map_err(|_| INVALID)?;
-    let index = usize::try_from(args.zone)
-        .map_err(|_| "adding a Mosaic zone needs a sampleFile, which is unavailable in scripts")?;
     let note = |value: Option<String>| {
         value
             .map(|note| {
@@ -177,12 +199,22 @@ pub(crate) fn parse(
         step: args.step.map(|value| value.max(1) as u32),
         release: args.release,
     };
+    if args.zone < 0 {
+        let Some(serde_json::Value::String(path)) = sample_file else {
+            return Err("adding a Mosaic zone needs a shared sampleFile");
+        };
+        return Ok((args.track_id, ParsedEdit::AddZone { path, changes }));
+    }
+    if sample_file.is_some() {
+        return Err("sampleFile is unavailable in scripts");
+    }
+    let index = usize::try_from(args.zone).expect("checked non-negative");
     Ok((
         args.track_id,
-        MosaicEdit::Zone {
+        ParsedEdit::Edit(MosaicEdit::Zone {
             index,
             changes: (!args.remove.unwrap_or(false)).then_some(changes),
-        },
+        }),
     ))
 }
 

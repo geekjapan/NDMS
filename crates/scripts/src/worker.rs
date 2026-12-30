@@ -1457,14 +1457,57 @@ fn stage_operation<'js>(
         if state.listener || state.accepting_declarations {
             return Err(state.deny(&ctx, "this edit requires a change tool run"));
         }
-        let (track_id, edit) = crate::mosaic::parse(&operation, fields)
+        let (track_id, parsed) = crate::mosaic::parse(&operation, fields)
             .map_err(|reason| state.reject(&ctx, reason))?;
-        let summary = state
-            .project
-            .stage_mosaic(track_id, &edit)
-            .map_err(|reason| state.refuse(&ctx, &reason.to_string(), "invalid Mosaic edit"))?;
-        state.edits.push(Edit::Mosaic { track_id, edit });
-        return summary.into_js(&ctx);
+        match parsed {
+            crate::mosaic::ParsedEdit::Edit(edit) => {
+                let summary = state
+                    .project
+                    .stage_mosaic(track_id, &edit)
+                    .map_err(|reason| {
+                        state.refuse(&ctx, &reason.to_string(), "invalid Mosaic edit")
+                    })?;
+                state.edits.push(Edit::Mosaic { track_id, edit });
+                return summary.into_js(&ctx);
+            }
+            crate::mosaic::ParsedEdit::AddZone { path, changes } => {
+                if !state.local_run
+                    || !matches!(
+                        state.access(),
+                        Some(ToolAccess::Change | ToolAccess::Destroy)
+                    )
+                {
+                    return Err(state.deny(&ctx, "sample import requires a local change tool run"));
+                }
+                if state
+                    .project
+                    .sample_import
+                    .as_ref()
+                    .and_then(|source| source.preview_id(&path))
+                    .is_none()
+                {
+                    return Err(state.deny(&ctx, "sample is not approved for this local run"));
+                }
+                let mut used = state.sample_frames;
+                let mut preview = state.project.clone();
+                let summary = crate::sample_info::import::stage_mosaic_zone(
+                    &mut preview,
+                    track_id,
+                    &path,
+                    &changes,
+                    &mut used,
+                )
+                .map_err(|reason| state.reject(&ctx, reason))?;
+                state.project = preview;
+                state.sample_frames = used;
+                state.edits.push(Edit::AddMosaicZone {
+                    track_id,
+                    path,
+                    changes,
+                });
+                return summary.into_js(&ctx);
+            }
+        }
     }
     if rhythm {
         let access = state.access();
@@ -1782,7 +1825,10 @@ fn install_bridge<'js>(
                             .borrow_mut()
                             .reject(&ctx, "expected plain edit arguments")
                     })?;
-                if !sample.is_null() && !sample.is_undefined() {
+                if !sample.is_null()
+                    && !sample.is_undefined()
+                    && (state.borrow().project.sample_import.is_none() || !sample.is_string())
+                {
                     return Err(state
                         .borrow_mut()
                         .deny(&ctx, "sampleFile is unavailable in scripts"));

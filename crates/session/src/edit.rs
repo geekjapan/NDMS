@@ -469,6 +469,17 @@ impl<'a> Candidate<'a> {
                     voice: *voice,
                 },
             )?,
+            AddMosaicZone {
+                track,
+                changes,
+                sample,
+            } => sample.install(
+                self,
+                PreparedSampleTarget::MosaicZone {
+                    track: *track,
+                    changes: *changes,
+                },
+            )?,
             AddPreparedSessionAudio {
                 track,
                 scene,
