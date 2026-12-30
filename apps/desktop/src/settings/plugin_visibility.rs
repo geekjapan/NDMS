@@ -215,7 +215,16 @@ impl Editor {
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         let font = ui.text_style_height(&egui::TextStyle::Button);
                         let height = ui.spacing().interact_size.y.max(font);
+                        let rest = crate::workspace_ui::rows_rest(ui);
                         for entry in entries {
+                            let size = egui::vec2(ui.available_width(), height);
+                            let row = egui::Rect::from_min_size(ui.cursor().min, size);
+                            let in_view = ui.is_rect_visible(row);
+                            if rest && !in_view {
+                                // It counts as one widget, so the ids of the other rows stay.
+                                ui.allocate_space(size);
+                                continue;
+                            }
                             let mut enabled = visibility.enabled(entry.id);
                             let source = previous.get(&entry.id);
                             let label = || {
@@ -235,9 +244,6 @@ impl Editor {
                                 }
                                 label
                             };
-                            let size = egui::vec2(ui.available_width(), height);
-                            let row = egui::Rect::from_min_size(ui.cursor().min, size);
-                            let in_view = ui.is_rect_visible(row);
                             let response = ui.push_id(entry.id, |ui| {
                                 if in_view {
                                     return ui.checkbox(&mut enabled, label());

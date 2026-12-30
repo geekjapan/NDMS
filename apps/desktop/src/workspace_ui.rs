@@ -4529,6 +4529,16 @@ fn tap_tempo_button(
 
 const PROJECT_FOCUS: &str = "project-file-control-focus";
 
+/// Whether nothing can reach a row outside the view of a list, so that it needs no widget. A
+/// screen reader reads every row, and the keys go on from the widget that has the focus.
+pub(super) fn rows_rest(ui: &Ui) -> bool {
+    ui.memory(|memory| memory.focused().is_none())
+        && ui
+            .ctx()
+            .accesskit_node_builder(ui.unique_id(), |_| ())
+            .is_none()
+}
+
 pub(super) fn project_focus(ui: &Ui, response: egui::Response) -> egui::Response {
     if response.enabled() && response.has_focus() {
         ui.data_mut(|data| data.insert_temp(egui::Id::new(PROJECT_FOCUS), response.id));

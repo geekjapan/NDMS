@@ -27,7 +27,7 @@ use crate::devices_editor::{available_devices, device_name, stage_values};
 use crate::settings::Translation;
 use crate::settings::plugin_visibility::{Format, Visibility, duplicate_key, known_vendor};
 use crate::theme;
-use crate::workspace_ui::project_focus;
+use crate::workspace_ui::{project_focus, rows_rest};
 
 const OTHER: &str = "Other";
 const UNKNOWN_VENDOR: &str = "Unknown vendor";
@@ -952,7 +952,16 @@ impl State {
                 }
                 let group_by_vendor = page.plugins.group_by_vendor;
                 let group_by_source = options.group_by_source;
+                let rest = rows_rest(ui);
                 let mut show_row = |ui: &mut Ui, row: &Row| {
+                    if rest && row.plugin() {
+                        let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
+                        if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
+                            // It counts as one widget, so the ids of the other rows stay.
+                            ui.allocate_space(size);
+                            return;
+                        }
+                    }
                     ui.push_id(&row.key, |ui| {
                         let device_terms = if row.matches_query(options, &terms) {
                             &[][..]
@@ -1405,6 +1414,8 @@ impl State {
     }
 }
 
+const ROW_HEIGHT: f32 = 20.0;
+
 fn device_row(
     ui: &mut Ui,
     stage: DeviceKind,
@@ -1427,7 +1438,7 @@ fn device_row(
     } else {
         detail
     };
-    let size = egui::vec2(width.max(0.0), 20.0);
+    let size = egui::vec2(width.max(0.0), ROW_HEIGHT);
     if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
         // Like the virtual list of Nota, a row outside the view costs no text layout. It still
         // takes the focus, so that the keys and a screen reader reach every row. It is placed as
