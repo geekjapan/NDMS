@@ -17,7 +17,7 @@ use ndms_session::{
 use super::{
     Card, Chain, DeviceEditor, card_name,
     clipboard::{self, Action},
-    is_plugin, kind, rack_kind, stage_values, track_name,
+    device_owner, is_plugin, kind, rack_kind, stage_values, track_name,
     transfer::{DeviceDrag, HeaderDrag, effect_transfer_commands},
 };
 use crate::theme::menu;
@@ -93,10 +93,9 @@ impl DeviceEditor {
         {
             return;
         }
-        let Some(index) = session.track_index(pending.track) else {
+        let Some((node, _)) = device_owner(session, pending.track) else {
             return;
         };
-        let node = &session.document().manifest()["tracks"][index];
         let cards = track_cards(session, pending.track, node);
         let added: Vec<_> = cards
             .iter()
@@ -235,98 +234,6 @@ impl DeviceEditor {
         self.select_one(Some(device));
     }
 
-    pub(crate) fn show_master_chain(
-        &mut self,
-        ui: &mut Ui,
-        session: &ProjectSession,
-        language: crate::settings::Language,
-        commands: &mut Vec<Command>,
-    ) {
-        if self.detached_target().is_some() {
-            self.show_dock(ui, session, None, language, commands);
-            return;
-        }
-        self.track_selection(Some((session.stamp().generation, TrackId::MASTER)));
-        self.cancel_instrument_transfer();
-        self.refresh(session, Some(TrackId::MASTER));
-        let manifest = session.document().manifest();
-        let node = &manifest["master"];
-        let chain = Chain {
-            session,
-            track: TrackId::MASTER,
-            tracks: crate::song::array(&manifest["tracks"]),
-            node,
-            len: stage_values(node, DeviceKind::Audio).len(),
-            language,
-        };
-        ui.label(crate::theme::strong("Master · Audio Effects", 15.0));
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .id_salt("master-device-chain")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let cards = chain_cards(chain);
-                if cards.is_empty() {
-                    ui.label(crate::theme::secondary("No audio effects"));
-                }
-                for &card in &cards {
-                    ui.push_id(card.id, |ui| {
-                        let name = card_name(card);
-                        let title = ui
-                            .add(
-                                Button::new(crate::theme::strong(&name, 13.0))
-                                    .selected(self.is_selected(card.id))
-                                    .sense(egui::Sense::click_and_drag())
-                                    .min_size(egui::vec2(ui.available_width(), 22.0))
-                                    .truncate(),
-                            )
-                            .on_hover_text(name);
-                        if title.clicked() {
-                            title.request_focus();
-                            self.select_card(card.id, chain, ui.input(|input| input.modifiers));
-                        } else if title.secondary_clicked() && !self.is_selected(card.id) {
-                            self.select_one(Some(card.id));
-                        }
-                        super::keep_palette_focus(ui, &title);
-                        self.header_drag(ui, &title, card, chain, commands);
-                        title.context_menu(|ui| {
-                            let selected: Vec<_> = cards
-                                .iter()
-                                .copied()
-                                .filter(|card| self.is_selected(card.id))
-                                .collect();
-                            move_to_track_menu(ui, chain, &selected, commands);
-                        });
-                        if self.is_selected(card.id) && kind(card) == Some(4) && !is_plugin(card) {
-                            let observer = self
-                                .device_meters
-                                .as_ref()
-                                .and_then(|m| m.effect(session, chain.track, card.slot))
-                                .map(|(_, observer)| observer);
-                            if let Some(gain) =
-                                super::effect_panel::master_gain_match(ui, card, observer)
-                            {
-                                self.effect_request = Some(super::EffectTarget {
-                                    stamp: session.stamp(),
-                                    track: chain.track,
-                                    device: card.id,
-                                    slot: card.slot,
-                                    request: super::EffectRequest::MasterUtilityGain(gain),
-                                });
-                            }
-                        }
-                        if self.selected == Some(card.id) {
-                            self.master_card(ui, card, chain, commands);
-                        }
-                    });
-                }
-            });
-        if ui.is_enabled() {
-            self.racks
-                .show_confirmation(ui.ctx(), session, TrackId::MASTER, commands);
-        }
-    }
-
     pub(super) fn header_drag(
         &self,
         ui: &Ui,
@@ -414,12 +321,7 @@ impl DeviceEditor {
                         .expect("reordered device");
                     let item = current.remove(old);
                     current.insert(index, item);
-                    let device = candidate.id;
-                    commands.push(if chain.track == TrackId::MASTER {
-                        Command::MoveMasterDeviceCard { device, index }
-                    } else {
-                        Command::MoveDevice { device, index }
-                    });
+                    commands.push(chain.move_card(candidate.id, index));
                 }
             }
         }
@@ -907,7 +809,7 @@ impl DeviceEditor {
 
         if card.stage != DeviceKind::Instrument {
             for (label, direction) in [("Move up", -1), ("Move down", 1)] {
-                let moves = move_selection(&cards, &selected, card.stage, direction);
+                let moves = move_selection(chain, &selected, card.stage, direction);
                 if ui
                     .add_enabled(!moves.is_empty(), Button::new(label))
                     .clicked()
@@ -957,12 +859,8 @@ impl DeviceEditor {
             let subject = if let [card] = selected {
                 card_name(*card)
             } else {
-                let index = chain.session.track_index(chain.track).expect("shown track");
-                format!(
-                    "{} devices from {}",
-                    selected.len(),
-                    track_name(chain.node, index)
-                )
+                let (_, name) = device_owner(chain.session, chain.track).expect("shown chain");
+                format!("{} devices from {name}", selected.len())
             };
             self.racks
                 .request_removal(chain.session.stamp(), chain.track, subject, removal);
@@ -1135,13 +1033,17 @@ fn group_selection(selected: &[Card<'_>], chain: Chain<'_>) -> Result<Command, &
     }) {
         return Err("A MIDI Effect Rack holds built-in MIDI effects only.");
     }
-    let index = chain.session.track_index(chain.track).ok_or(REFUSED)?;
+    let owner = if chain.track == TrackId::MASTER {
+        LinkOwner::Master
+    } else {
+        LinkOwner::Track(chain.session.track_index(chain.track).ok_or(REFUSED)?)
+    };
     if selected
         .iter()
         .any(|card| !DeviceSnapshot::supports_track_device(card.stage, card.value))
         || grouping::plan_group(
             chain.session.document().manifest(),
-            LinkOwner::Track(index),
+            owner,
             midi,
             instrument.is_some(),
             effects,
@@ -1159,12 +1061,12 @@ fn group_selection(selected: &[Card<'_>], chain: Chain<'_>) -> Result<Command, &
 }
 
 fn move_selection(
-    cards: &[Card<'_>],
+    chain: Chain<'_>,
     selected: &[Card<'_>],
     stage: DeviceKind,
     direction: isize,
 ) -> Vec<Command> {
-    let mut slots: Vec<_> = cards
+    let mut slots: Vec<_> = chain_cards(chain)
         .iter()
         .filter(|card| card.stage == stage)
         .map(|card| selected.iter().any(|member| member.id == card.id))
@@ -1176,10 +1078,7 @@ fn move_selection(
             && slots.get(index) == Some(&false)
         {
             slots.swap(index, card.slot);
-            moves.push(Command::MoveDevice {
-                device: card.id,
-                index,
-            });
+            moves.push(chain.move_card(card.id, index));
         }
     };
     if direction > 0 {

@@ -212,12 +212,28 @@ pub(crate) fn clipboard(
 pub(crate) fn delete(ui: &mut Ui, object: Object, label: &str, enabled: bool) -> bool {
     ui.separator();
     let key = object.key(ui.ctx(), Shortcut::EditDelete);
-    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, &key)
+    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, &key).clicked()
 }
 
 /// A command with its icon. Give a `key` only where pressing it performs the same command.
 pub(crate) fn item(ui: &mut Ui, icon: Glyph, label: &str, enabled: bool, key: &str) -> bool {
-    row(ui, icon, label, None, enabled, key)
+    row(ui, icon, label, None, enabled, key).clicked()
+}
+
+/// A command that is off while `blocked` holds the reason, which shows under the pointer.
+pub(crate) fn item_unless(
+    ui: &mut Ui,
+    icon: Glyph,
+    label: &str,
+    blocked: Option<&str>,
+    key: &str,
+) -> bool {
+    let row = row(ui, icon, label, None, blocked.is_none(), key);
+    let clicked = row.clicked();
+    if let Some(reason) = blocked {
+        row.on_disabled_hover_text(reason);
+    }
+    clicked
 }
 
 pub(crate) fn submenu<R>(
@@ -283,7 +299,7 @@ fn slot() -> Atom<'static> {
 
 /// A command at the end of a menu that removes something.
 pub(crate) fn danger(ui: &mut Ui, label: &str, enabled: bool) -> bool {
-    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, "")
+    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, "").clicked()
 }
 
 fn row(
@@ -293,12 +309,12 @@ fn row(
     ink: Option<Color32>,
     enabled: bool,
     key: &str,
-) -> bool {
-    let clicked = command(ui, icon, label, ink, enabled, key).clicked();
-    if clicked {
+) -> egui::Response {
+    let row = command(ui, icon, label, ink, enabled, key);
+    if row.clicked() {
         ui.close();
     }
-    clicked
+    row
 }
 
 /// The row of a command, for a menu that decides itself when to close.

@@ -28,6 +28,7 @@ mod rail_tests;
 mod result_tests;
 mod results;
 mod sample_index;
+pub(crate) use sample_index::SharedFile;
 mod sample_player;
 mod spectrum;
 pub(crate) mod system_trash;
@@ -4058,19 +4059,6 @@ fn file_location_menu(
     false
 }
 
-/// Bytes in NotaNum.cs:84-90, with a plain space.
-pub(crate) fn format_size(bytes: u64) -> String {
-    const K: f64 = 1024.0;
-    let size = bytes as f64;
-    if size < K * K {
-        format!("{} KB", (size / K).round_ties_even().max(1.0))
-    } else if size < K * K * K {
-        format!("{:.1} MB", size / (K * K))
-    } else {
-        format!("{:.2} GB", size / (K * K * K))
-    }
-}
-
 /// FileSize in BrowserView.cs:981-989.
 fn file_size(tr: &Translation, bytes: u64) -> String {
     const K: f64 = 1024.0;
@@ -6125,19 +6113,27 @@ mod tests {
             click_label(&ctx, &mut desktop, "Audition preset");
             let session = &mut desktop.workspace.as_mut().unwrap().session;
             let mut block = None;
-            let changed = desktop
-                .browser
-                .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
-                    audition.wait_until_prepared();
-                    block = audition.render_prepared()?;
-                    Ok(block.is_none())
-                })
-                .unwrap();
-            assert!(!changed);
-            assert_eq!(session.stamp(), stamp);
-            assert_eq!(*session.document().manifest(), expected);
-            assert!(!session.is_dirty());
-            assert!(session.can_undo() && session.can_redo());
+            // Look once while the worker still renders, then once more when it is done.
+            for wait in [false, true] {
+                if block.is_some() {
+                    break;
+                }
+                let changed = desktop
+                    .browser
+                    .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
+                        if wait {
+                            audition.wait_until_prepared();
+                        }
+                        block = audition.render_prepared()?;
+                        Ok(block.is_none())
+                    })
+                    .unwrap();
+                assert!(!changed);
+                assert_eq!(session.stamp(), stamp);
+                assert_eq!(*session.document().manifest(), expected);
+                assert!(!session.is_dirty());
+                assert!(session.can_undo() && session.can_redo());
+            }
             let pcm = block.unwrap_or_else(|| {
                 panic!("preset \"{label}\" did not reach the synthetic endpoint")
             });

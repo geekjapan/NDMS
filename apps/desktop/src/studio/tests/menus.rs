@@ -399,6 +399,13 @@ fn f1933_a_scene_pastes_only_clips_copied_in_the_arrangement() {
     grid.app.view = crate::View::Session;
     let copied = grid.session().document().manifest().clone();
 
+    let shown = grid.output(vec![], Modifiers::NONE);
+    let tree = shown.platform_output.accesskit_update.as_ref().unwrap();
+    grid.output(
+        wheel(tree, "Edit scene 1", egui::vec2(0., -200.)),
+        Modifiers::NONE,
+    );
+    grid.output(vec![], Modifiers::NONE);
     let menu = grid.menu_of("Edit scene 3");
     assert!(!disabled(&menu));
     assert_rows(

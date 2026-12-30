@@ -1561,6 +1561,9 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
                 editor.show(ui, &session, Some(track), &mut edits);
             });
         });
+        if let Some(request) = device_drop::Request::take(&ctx) {
+            edits.extend(request.plan(&session).unwrap().commands);
+        }
         (output, edits)
     };
     let (output, _) = draw(vec![]);
@@ -1865,6 +1868,109 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
         513
     );
     assert_eq!(session.stamp(), stamp);
+}
+
+/// MainWindow.Browser.cs:43-79 and DeviceInsertService.cs:437-478: a saved effect goes where
+/// a built-in one goes, also with no track selected.
+#[test]
+fn f2402_a_double_clicked_patch_effect_goes_to_the_master_or_finds_a_track() {
+    const AUDIO: &str = "export default device({name:'Saved',process(l,r){return [l,r];}});";
+    const MIDI: &str = "export default device({name:'Saved',kind:'midi',onNote(n){send(n);}});";
+    let primary = egui::PointerButton::Primary;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    for (index, (kind, source)) in [("audioEffect", AUDIO), ("midiEffect", MIDI)]
+        .into_iter()
+        .enumerate()
+    {
+        let audio = index == 0;
+        let root = root.join(kind);
+        let path = root.join("Fixture.notadevice");
+        std::fs::create_dir(&root).unwrap();
+        let package = json!({
+            "format":"nota.device", "formatVersion":1, "id":"cb188481-6179-457a-a53b-cd1c824961c0",
+            "kind":kind, "name":"Saved Fixture", "source":source,
+        });
+        std::fs::write(&path, package.to_string()).unwrap();
+        // The Master, the instrument track that was added last, and an empty project.
+        for case in 0..3 {
+            let ctx = context();
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let mut browser = BrowserState {
+                tab: if audio {
+                    Tab::AudioEffects
+                } else {
+                    Tab::MidiEffects
+                },
+                ..BrowserState::default()
+            };
+            browser.saved_devices.configure(Some(&root)).unwrap();
+            if browser.saved_devices.entries().is_empty() {
+                browser.saved_devices.import(&path).unwrap();
+            }
+            let tracks = if case == 1 {
+                json!([{"type":1,"instrument":{"kind":0}}])
+            } else {
+                json!([])
+            };
+            let document = ProjectDocument::new()
+                .with_manifest(json!({"formatVersion":39,"tracks":tracks}))
+                .unwrap();
+            let mut session = ProjectSession::new(document);
+            if let Some(track) = session.track_id(0) {
+                browser.remember_instrument_track(session.stamp(), track);
+            }
+            let mut draw = |events| {
+                ctx.run(input(events, 450.0), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let target = BrowserTarget {
+                            session: &session,
+                            selected_track: None,
+                            plugins: &[],
+                            plugin_visibility: &Default::default(),
+                            master_selected: case == 0,
+                            blocked: false,
+                        };
+                        assert!(browser.show_with_target(ui, target, 0.0).is_empty());
+                    });
+                })
+            };
+            let output = draw(Vec::new());
+            let search = text_position(&output, "Search devices").unwrap();
+            draw(pointer(search, primary, true));
+            draw(pointer(search, primary, false));
+            let output = draw(vec![Event::Text("Saved Fix".into())]);
+            let row = text_position(&output, "Saved Fixture").unwrap();
+            for _ in 0..2 {
+                draw(pointer(row, primary, true));
+                draw(pointer(row, primary, false));
+            }
+            let request = device_drop::Request::take(&ctx);
+            if !audio && case != 1 {
+                // MIDI effects need an instrument track.
+                assert!(request.is_none());
+                continue;
+            }
+            let plan = request.unwrap().plan(&session).unwrap();
+            assert!(plan.confirmation.is_none() && plan.added.is_none());
+            session.apply_manual(plan.stamp, &plan.commands).unwrap();
+            let after = session.document().manifest();
+            let (devices, field, custom) = match (case, audio) {
+                (0, _) => (&after["master"]["devices"], "builtinKind", 28),
+                (_, true) => (&after["tracks"][0]["devices"], "builtinKind", 28),
+                (_, false) => (&after["tracks"][0]["midiEffects"], "kind", 7),
+            };
+            assert_eq!(devices.as_array().unwrap().len(), 1);
+            assert_eq!(devices[0][field], custom);
+            assert!(devices[0]["state"].is_string());
+            assert_eq!(plan.created_track.is_some(), case == 2);
+            if case == 2 {
+                assert_eq!(after["tracks"][0]["type"], 0);
+            }
+            session.undo(session.stamp()).unwrap();
+            assert!(!session.can_undo());
+        }
+    }
 }
 
 #[test]

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 fn two_versions(directory: &Path) -> ProjectDocument {
     let a = initial(directory);
@@ -30,12 +29,14 @@ fn clearing_reviewed_history_preserves_project_files_and_a_complete_backup() {
         Err(HistoryError::Changed(_))
     ));
     assert_eq!(read_history(root).unwrap(), history);
-    let lock = io::lock_directory(root).unwrap();
-    assert!(matches!(
-        working.clear_history(&history),
-        Err(HistoryError::Busy(_))
-    ));
-    drop(lock);
+    #[cfg(unix)]
+    {
+        let _lock = io::lock_directory(root).unwrap();
+        assert!(matches!(
+            working.clear_history(&history),
+            Err(HistoryError::Busy(_))
+        ));
+    }
     let (clean, previous) = working.clear_history(&history).unwrap();
     assert_eq!(clean.manifest(), doc.manifest());
     assert_eq!(clean.root(), root);
@@ -100,8 +101,11 @@ fn stale_review_and_stale_disk_generation_are_rejected() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn read_only_and_non_private_bundles_are_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
     let temp = tempfile::tempdir().unwrap();
     let doc = two_versions(temp.path());
     let root = doc.root();
@@ -170,6 +174,7 @@ fn interrupted_switch_keeps_one_complete_visible_generation() {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        #[cfg(unix)]
         assert!(matches!(
             crate::commit_version(root, None),
             Err(HistoryError::Busy(_))

@@ -576,7 +576,10 @@ impl Desktop {
             .workspace
             .as_ref()
             .is_some_and(|ws| ws.session.stamp() == stamp)
-            && let Ok(action) = self.command_action(command, ctx, host)
+            && let Ok(action) = self.envelope_edit(command).map_or_else(
+                || self.command_action(command, ctx, host),
+                |(target, edit)| Ok(Action::AudioEnvelopeCommand(target, edit)),
+            )
         {
             self.palette_usage
                 .record(UsageKey::Command(PaletteCommand::Standard(command)), true);
@@ -862,7 +865,11 @@ impl Desktop {
         });
         let standard_item = |(command, name, category, _, aliases): commands::Item| {
             let disabled_reason = self
-                .command_action(command, ctx, self.palette_host)
+                .envelope_edit(command)
+                .map_or_else(
+                    || self.command_action(command, ctx, self.palette_host),
+                    |(target, edit)| Ok(Action::AudioEnvelopeCommand(target, edit)),
+                )
                 .err()
                 .map(tr);
             ResultItem::Command {
@@ -1020,11 +1027,16 @@ impl Desktop {
         let current = match self.view {
             crate::View::Arrangement => {
                 let selection = workspace.arrangement.selection?;
-                workspace.session.clip_id(
+                let audio = workspace.session.clip_id(
                     selection.track,
                     ndms_session::ClipKind::Audio,
                     selection.clip?,
-                )?
+                );
+                let midi = || {
+                    Editor::palette_target(&workspace.session, &workspace.song, Some(selection))
+                        .map(|clip| workspace.editor.roll_clip(clip))
+                };
+                audio.or_else(midi)?
             }
             crate::View::Session => {
                 let (track, scene) = self.studio.selected_clip_slot(&workspace.session)?;
@@ -1036,6 +1048,22 @@ impl Desktop {
             .editor
             .envelope_context(workspace.session.stamp())
             .filter(|context| context.target.clip == current)
+    }
+
+    /// The envelope command behind an Edit command of the window, when the envelope had the
+    /// keyboard before the palette took it (EnvelopeKeys.Run).
+    fn envelope_edit(&self, id: Shortcut) -> Option<(EnvelopeTarget, EnvelopeCommand)> {
+        let command = match id {
+            Shortcut::EditSelectAll => EnvelopeCommand::SelectAll,
+            Shortcut::EditCut => EnvelopeCommand::Cut,
+            Shortcut::EditCopy => EnvelopeCommand::Copy,
+            Shortcut::EditPaste => EnvelopeCommand::Paste,
+            Shortcut::EditDuplicate => EnvelopeCommand::Duplicate,
+            Shortcut::EditDelete => EnvelopeCommand::Delete,
+            _ => return None,
+        };
+        let context = self.envelope_context()?;
+        (self.palette_return_focus == Some(context.widget)).then_some((context.target, command))
     }
 
     pub(crate) fn open_envelope_command(

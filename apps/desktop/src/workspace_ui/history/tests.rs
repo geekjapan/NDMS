@@ -1318,3 +1318,33 @@ fn f0100_a_versions_menu_acts_on_the_row_under_the_pointer() {
     let _ = run(vec![note_key(Key::Enter, NONE)], NONE);
     assert!(has(&run(vec![], NONE), "Switch version"));
 }
+
+#[test]
+fn a_version_shows_the_space_it_added_as_nota_does() {
+    const K: u64 = 1024;
+    for (bytes, shown) in [
+        (1, "1\u{2009}KB"),
+        (K + K / 2, "2\u{2009}KB"),
+        (820 * K + 300, "820\u{2009}KB"),
+        (12 * K * K + 410 * K, "12.4\u{2009}MB"),
+        (2 * K * K * K + 256 * K * K, "2.25\u{2009}GB"),
+    ] {
+        assert_eq!(super::added_size(bytes), shown);
+    }
+}
+
+/// On Windows and on disks that cannot swap two folders, a save moves them one after the other.
+#[test]
+fn every_change_in_place_works_the_same_in_two_steps() {
+    for test in [
+        switching_a_saved_copy_requires_confirmation_and_branches_from_that_version as fn(),
+        f0100_switching_with_unsaved_edits_asks_and_can_save_discard_or_cancel,
+        f0100_versions_can_be_removed_while_the_song_has_unsaved_edits,
+        f0100_disabled_recording_requires_confirmation_to_clear_only_the_working_copy,
+        f0100_cleanup_after_disabling_checks_the_working_copy_again_at_confirmation,
+        f0100_recording_preference_controls_project_saves_and_keeps_existing_history,
+        f0100_note_shortcut_reuses_the_working_copy_and_appends_to_an_unchanged_head,
+    ] {
+        ndms_history::save_in_steps(test);
+    }
+}

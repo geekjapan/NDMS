@@ -786,8 +786,9 @@ fn f2085_the_folders_are_ready_while_the_start_screen_still_shows_its_first_dial
     theme::install_offscreen(&ctx, false);
     let mut app = crate::Desktop::empty(None, Vec::new());
     library.locate(&app.browser);
-    let prepared = crate::startup::Prepared::read(Vec::new(), None);
-    app.finish_startup(prepared, Some(library.root.join("state")), &ctx);
+    let state = library.root.join("state");
+    let prepared = crate::startup::Prepared::read(Vec::new(), None, Some(&state));
+    app.finish_startup(prepared, Some(state), &ctx);
     app.startup_notes_pending = true;
     let _ = ctx.run(RawInput::default(), |ctx| {
         eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest());

@@ -46,7 +46,7 @@ impl Rhythm {
         for (index, pad) in self.pads.iter().enumerate() {
             let seconds = decay_seconds(
                 index,
-                pad.sample.is_some(),
+                pad.sampled,
                 value(index * 7 + 1, 1),
                 value(index * 7 + 2, 0),
             );

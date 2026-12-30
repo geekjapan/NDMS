@@ -130,7 +130,9 @@ impl LiveMidiEvent {
             MidiEventKind::ProgramChange { program } => program <= 127,
             MidiEventKind::Expression { pitch, value, .. } => pitch <= 127 && value.is_finite(),
             MidiEventKind::Articulation { .. } | MidiEventKind::AllNotesOff => true,
-            MidiEventKind::ArticulationAction(_) | MidiEventKind::AddressedPedal { .. } => false,
+            MidiEventKind::ArticulationAction { .. } | MidiEventKind::AddressedPedal { .. } => {
+                false
+            }
         }
     }
 
@@ -190,6 +192,7 @@ struct TrackReadback {
     grain_scope: Option<Box<GrainScope>>,
     synth_scope: Option<ndms_instruments::InstrumentScope>,
     actions: Option<ndms_effects::ActionSender>,
+    pitch_wheel: Option<ndms_instruments::PitchWheel>,
     output: Option<OutputTap>,
     mosaic: Option<MosaicReadback>,
 }
@@ -202,10 +205,14 @@ impl TrackReadback {
         let actions = instrument
             .as_deref_mut()
             .and_then(TrackInstrument::instrument_actions);
+        let pitch_wheel = instrument
+            .as_deref_mut()
+            .and_then(TrackInstrument::pitch_wheel);
         let instrument = instrument.as_deref();
         Self {
             synth_scope,
             actions,
+            pitch_wheel,
             twin: Default::default(),
             sounding: Default::default(),
             playheads: std::array::from_fn(|_| AtomicU32::new((-1.0_f32).to_bits())),
@@ -249,6 +256,11 @@ impl InstrumentReadback {
 
     pub fn instrument_actions(&self, track: usize) -> Option<&ndms_effects::ActionSender> {
         self.tracks.get(track)?.actions.as_ref()
+    }
+
+    /// The pitch wheel on the card of a track's own instrument.
+    pub fn pitch_wheel(&self, track: usize) -> Option<&ndms_instruments::PitchWheel> {
+        self.tracks.get(track)?.pitch_wheel.as_ref()
     }
 
     pub fn instrument_scope(&self, track: usize) -> Option<&ndms_instruments::InstrumentScope> {
@@ -983,7 +995,11 @@ impl Renderer {
                 };
                 match &source.instrument {
                     TrackInstrument::Leaf(instrument) => instrument.audition_active(),
-                    TrackInstrument::Rack(rack, _) => rack.audition_active(),
+                    TrackInstrument::Rack(rack, _) => {
+                        rack.audition_active()
+                            || rack.sounds_without_input()
+                            || rack.has_ringing_effects()
+                    }
                     _ => false,
                 }
             })
@@ -1052,7 +1068,8 @@ impl Renderer {
             Some(transport_frame),
             (monitor, false),
         );
-        if !audible {
+        // A command taken in this span can start a loop.
+        if !audible && !self.has_audible_preview() {
             main.fill([0.0; 2]);
             if let Some(cue) = cue {
                 cue.fill([0.0; 2]);

@@ -6,15 +6,15 @@ use super::{Card, Chain, focus};
 use crate::theme::menu::{self, Glyph};
 use crate::{control_automation::Control, settings::loc};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Response, Ui};
-use ndms_session::{DeviceId, Stamp};
+use ndms_session::{ClipId, DeviceId, Stamp};
 
-pub(in crate::devices_editor) struct Field {
+pub(crate) struct Field {
     pub label: &'static str,
     pub center: Pos2,
     pub initial: String,
 }
 
-pub(in crate::devices_editor) enum Edit<'a> {
+pub(crate) enum Edit<'a> {
     Type(&'a str),
     Reset,
 }
@@ -25,7 +25,7 @@ struct Entry {
     draft: Option<(String, String)>,
 }
 
-pub(in crate::devices_editor) fn option_clicked(ui: &Ui, response: &Response) -> bool {
+pub(crate) fn option_clicked(ui: &Ui, response: &Response) -> bool {
     response.clicked_by(PointerButton::Primary)
         && ui.input(|input| {
             input.modifiers.alt
@@ -102,20 +102,42 @@ pub(in crate::devices_editor) enum Menu<'a> {
     Handle(Option<usize>),
     // Values that have no default to go back to.
     Typed(Option<usize>),
+    // `open` starts typing at once. `differs` says which values have left their default.
+    Values {
+        hit: Option<usize>,
+        open: bool,
+        differs: &'a [bool],
+    },
     Pad(Card<'a>, Chain<'a>, usize),
+}
+
+/// The same typing box and menu for the values of a clip.
+pub(crate) fn show_values(
+    ui: &mut Ui,
+    response: &Response,
+    owner: (ClipId, Stamp),
+    (rect, fields): (Rect, &[Field]),
+    (hit, open): (Option<usize>, bool),
+    differs: &[bool],
+    apply: impl FnMut(usize, Edit<'_>) -> bool,
+) -> Option<Stamp> {
+    let menu = Menu::Values { hit, open, differs };
+    show_with_menu(ui, response, owner, rect, fields, menu, apply)
 }
 
 pub(in crate::devices_editor) fn show_with_menu(
     ui: &mut Ui,
     response: &Response,
-    owner: (DeviceId, Stamp),
+    owner: (impl std::hash::Hash, Stamp),
     rect: Rect,
     fields: &[Field],
     menu: Menu<'_>,
     mut apply: impl FnMut(usize, Edit<'_>) -> bool,
 ) -> Option<Stamp> {
-    let (device, stamp) = owner;
+    let (owner, stamp) = owner;
     let mut actions = None;
+    let mut starts = false;
+    let mut changed_values = None;
     let resettable = !matches!(menu, Menu::Typed(_));
     let (hit, automation) = match menu {
         Menu::WithActions(hit, draw) => {
@@ -123,13 +145,18 @@ pub(in crate::devices_editor) fn show_with_menu(
             (hit, None)
         }
         Menu::Handle(hit) | Menu::Typed(hit) => (hit, None),
+        Menu::Values { hit, open, differs } => {
+            starts = open;
+            changed_values = Some(differs);
+            (hit, None)
+        }
         Menu::Pad(card, chain, index) => {
             (Some(0), super::instrument_automation(card, chain, index))
         }
     };
-    let scope = focus::Scope::new(ui, device, stamp);
+    let scope = focus::Scope::new(ui, owner, stamp);
     scope.register(ui, response.id, rect, fields.len());
-    let mut open = if option_clicked(ui, response) {
+    let mut open = if starts || option_clicked(ui, response) {
         hit
     } else {
         None
@@ -148,7 +175,8 @@ pub(in crate::devices_editor) fn show_with_menu(
         if menu::item(ui, Glyph::Edit, loc("Type value…"), true, "") {
             open = Some(handle);
         }
-        if resettable && menu::item(ui, Glyph::Cycle, "Reset to default", true, "") {
+        let resets = changed_values.is_none_or(|values| values[handle]);
+        if resettable && menu::item(ui, Glyph::Cycle, loc("Reset to default"), resets, "") {
             apply(handle, Edit::Reset);
         }
     };

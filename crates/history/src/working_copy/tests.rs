@@ -36,17 +36,6 @@ pub(crate) fn pause(step: &str, path: &Path) {
     panic!("save child was not terminated");
 }
 
-#[test]
-fn a_disk_that_cannot_swap_folders_sends_the_owner_to_save_as() {
-    let root = Path::new("/disk/Song.nota");
-    for error in [Errno::INVAL, Errno::NOTSUP] {
-        let message = exchange_error(root, error).to_string();
-        assert!(message.contains("Save to a new destination"), "{message}");
-    }
-    let full = exchange_error(root, Errno::NOSPC);
-    assert!(matches!(full, HistoryError::Io { .. }), "{full}");
-}
-
 fn change(doc: &ProjectDocument, bpm: u32) -> ProjectDocument {
     let mut manifest = doc.manifest().clone();
     manifest["transport"]["bpm"] = json!(bpm);
@@ -110,9 +99,11 @@ fn external_edits_replaced_directories_and_busy_copies_are_not_overwritten() {
     let doc = initial(temp.path());
     let target = WorkingCopy::from_saved(&doc).unwrap();
     let edit = change(&doc, 137);
-    let lock = io::lock_directory(doc.root()).unwrap();
-    assert!(matches!(target.save(&edit), Err(HistoryError::Busy(_))));
-    drop(lock);
+    #[cfg(unix)]
+    {
+        let _lock = io::lock_directory(doc.root()).unwrap();
+        assert!(matches!(target.save(&edit), Err(HistoryError::Busy(_))));
+    }
     let file = doc.root().join("layout.json");
     fs::write(&file, b"[]").unwrap();
     assert!(matches!(
@@ -173,26 +164,29 @@ fn interrupted_save_keeps_complete_history_and_sidecar() {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        let current = read_history(doc.root()).unwrap();
-        assert!(
-            matches!(
-                crate::annotate_version(
-                    doc.root(),
-                    &current,
-                    current.head.as_deref().unwrap(),
-                    &crate::VersionAnnotation::default(),
+        #[cfg(unix)]
+        {
+            let current = read_history(doc.root()).unwrap();
+            assert!(
+                matches!(
+                    crate::annotate_version(
+                        doc.root(),
+                        &current,
+                        current.head.as_deref().unwrap(),
+                        &crate::VersionAnnotation::default(),
+                    ),
+                    Err(HistoryError::Busy(_))
                 ),
-                Err(HistoryError::Busy(_))
-            ),
-            "{step}"
-        );
-        assert!(
-            matches!(
-                crate::commit_version(doc.root(), None),
-                Err(HistoryError::Busy(_))
-            ),
-            "{step}"
-        );
+                "{step}"
+            );
+            assert!(
+                matches!(
+                    crate::commit_version(doc.root(), None),
+                    Err(HistoryError::Busy(_))
+                ),
+                "{step}"
+            );
+        }
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
         let saved = ProjectDocument::open(doc.root()).unwrap();
@@ -286,6 +280,7 @@ fn a_sidecar_permission_denial_leaves_the_working_copy_openable() {
     assert_eq!(fs::read(sidecar).unwrap(), b"{}");
 }
 
+#[cfg(unix)]
 #[test]
 fn annotation_and_save_share_the_bundle_generation() {
     use crate::{VersionAnnotation, annotate_version, commit_version};
@@ -487,10 +482,9 @@ fn reviewed_save_rechecks_the_live_history_before_publication() {
     if let Some(dir) = std::env::var_os(TEMP) {
         let dir = PathBuf::from(dir);
         let doc = ProjectDocument::open(&dir.join("Work.nota")).unwrap();
-        let metadata = fs::metadata(doc.root()).unwrap();
         let reviewed = versions::ReviewedHistory {
             index: &read_history(doc.root()).unwrap(),
-            identity: (metadata.dev(), metadata.ino()),
+            identity: io::directory_identity(doc.root()).unwrap(),
         };
         let result = versions::save_version_pinned(
             &change(&doc, 137),

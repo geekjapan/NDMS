@@ -33,8 +33,8 @@ open	After approval, new Mosaic presets are written outside project undo. Existi
 open	All MIDI channels
 open	All messages and tools to send
 open	Allow MIDI Learn and controller changes
-open	Allow MIDI input edits while stopped
-open	Allow MIDI output role edits while stopped
+open	Allow MIDI input edits
+open	Allow MIDI output role edits
 open	Allow Session playback commands, including starting the clock
 open	Allow built-in device commands for this project
 open	Allow offscreen theme previews
@@ -166,6 +166,7 @@ open	Clip scope
 open	Close custom device review
 open	Close library
 open	Close pairing
+open	Close patch window
 open	Close the review and keep the draft with your edits.
 open	Closing the old Remote connections…
 open	Closing the panel ends access and temporary try-ons.
@@ -200,6 +201,7 @@ open	Copy reply
 open	Copy the client address without a pairing code
 open	Copy the original Markdown
 open	Copy the saved clip in this slot.
+open	Copy the saved map into the library.
 open	Copy to empty .nota folder…
 open	Copy tool call
 open	Could not read version history
@@ -235,6 +237,7 @@ open	Drag to adjust, or press Enter to confirm an entered value
 open	Drag to resize. Up and Down resize the focused divider.
 open	Drag to scroll the arrangement
 open	Drag vertically. Double-click or Alt-click to type. Enter confirms. Esc cancels.
+open	Draw length
 open	Drop one map file here to preview it.
 open	Duplicate map
 open	Duplicate notes
@@ -343,6 +346,7 @@ open	Kept on local MCP until withdrawn, edited, or MCP stops
 open	LILT
 open	LILT controls
 open	Label all notes
+open	Last used
 open	Latching sends the switch when the technique changes. Momentary holds the switch with each note.
 open	Layer
 open	Learn at least one control to save this profile.
@@ -476,7 +480,6 @@ open	One channel per note (2–16)
 open	Only checked ports share a name and ID with MCP. Reconnects require sharing again.
 open	Only shared presets, plug-ins, downloads, fonts and model status. No installation or state access.
 open	Only the result IDs and count are sent to the local MCP client.
-open	Open MPE & CC to edit this loop’s source controllers.
 open	Open a project to preview an edit.
 open	Open a script
 open	Open clip editor in a separate window
@@ -484,6 +487,7 @@ open	Open clips
 open	Open local index…
 open	Open or create a project first.
 open	Open or create a project to connect an output.
+open	Open patch window
 open	Open saved project…
 open	Open script library
 open	Open the project page in the browser.
@@ -629,6 +633,7 @@ open	Revoke model status
 open	Route to Cue
 open	Routes off the grid
 open	Routing unavailable for this endpoint.
+open	Run
 open	Run only. Paths, labels and notes stay private. No MCP access.
 open	Run with reviewed sources
 open	Run with selected plug-in state
@@ -709,7 +714,7 @@ open	Share and edit automation for approved running plug-in effects
 open	Share and restore saved plug-in state
 open	Share audio analysis with local MCP clients
 open	Share candidates
-open	Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Audio and full paths stay private.
+open	Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Full paths stay private, and audio is used only by the loads that you approve.
 open	Share installed font families
 open	Share live track and master levels
 open	Share metadata for approved instrument samples, including detected root notes
@@ -722,7 +727,7 @@ open	Share saved MIDI routes
 open	Share the approved plug-in catalog
 open	Share the approved plug-in catalog and enable catalog reads for local scripts.
 open	Share the channels here and allow live input monitoring in Recording.
-open	Share the current sample\'s duration, format and sound boundaries. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.
+open	Share the current sample\'s duration, format, sound boundaries and the root note in its name. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.
 open	Share the names of all MIDI controller ports, including ports connected later
 open	Share this controller input, loaded profile information, and the Session and device selections
 open	Share this output with approved local scripts
@@ -776,13 +781,13 @@ open	Temporary project preview
 open	The client only receives a receipt or a file count. It cannot choose a path.
 open	The first armed audio track chooses the input mode.
 open	The history index could not be read.
+open	The length of the last note you touched
 open	The next Run can import this instrument once using ndms-mosaic:selection. Only numeric instrument settings and import counts are shared. Confirm the target before applying the run.
 open	The next run can request a preview on the active output after confirmation, place this sample in a vacant Session audio slot or load it into Sampler, Grain, a rack Sampler, a Rhythm voice or Chamber. The script receives no audio bytes or file paths.
 open	The previous pack stays in a hidden .ndms-retired folder in Downloaded. Modified packs cannot be replaced or removed.
 open	The project already has these values.
 open	The project changed. Import the file again.
 open	The project changed. Open a new review.
-open	The project changed. Reload the map before saving.
 open	The report includes the file names shown below and the estimated notes.
 open	The request then goes out with that summary and the messages below. Without a summary, the newest messages that fit go along.
 open	The sample will play through the active audio output.
@@ -984,6 +989,7 @@ raw	Approval applies to this exact compiled program for this device in the open 
 raw	Approval remembered on this computer
 raw	Approval saves this draft and switches during playback with a 10 ms crossfade.
 raw	Approval saves this draft and switches during playback. Held voices fade out over 10 ms. New notes use the approved draft.
+raw	Approval saves this draft and switches during playback. Notes of the old version end. New notes use the approved draft.
 raw	Approve and apply
 raw	Approve and remember on this computer
 raw	Approve and scan
@@ -1083,7 +1089,7 @@ raw	Choose a preset to replace this sound.
 raw	Choose a target track, or offer tools to create one.
 raw	Choose an empty instrument track first.
 raw	Choose controller profile files
-raw	Choose or drop audio here. Uses the first 10 minutes as mono, up to 128 MiB per instrument.
+raw	Choose or drop audio here. Uses the first 10 minutes as mono.
 raw	Choose project clip
 raw	Choose project sample
 raw	Choose samples, an SF2, or an SFZ together with its samples.
@@ -1113,6 +1119,7 @@ raw	Click for next target, right-click for previous
 raw	Click or drag to edit start and end · Alt-click to type · Double-click to replace · Drop audio to load
 raw	Click the waveform or drop audio to replace the missing sample
 raw	Click to add a note. Drag either edge to resize.
+raw	Click to add a point. Drag to move it. Drag a line to bend it.
 raw	Click to add or drag onto the card
 raw	Click to audition on a Sampler track. Double-click to add or remove a cut. Drag a cut to move it.
 raw	Click to clear peak hold
@@ -1191,7 +1198,6 @@ raw	Delete point at beat {beat:.3}
 raw	Delete with content
 raw	Deletes the source track “{}”.
 raw	Delta · input minus output
-raw	Depth (cents)
 raw	Depth {:.0}% · Floor {floor} dB
 raw	Depth ×  ·  {} {:.2}…{:.2}
 raw	Description
@@ -1203,6 +1209,7 @@ raw	Detune
 raw	Device dropouts: {} frames
 raw	Device dropouts: {} frames    ·    Audio queue: {} lost frames    ·    MIDI queue: {} lost events
 raw	Dice
+raw	Dice range −{range} to +{range} semitones
 raw	Dim amber shows added content below Nyquist.
 raw	Discard draft
 raw	Discard selection
@@ -1214,13 +1221,14 @@ raw	Disconnect {}
 raw	Disconnected
 raw	Disk WAV · {} clips · {} KiB cache · {} underruns · {} read errors
 raw	Dismiss editor and discard its unsaved settings
+raw	Distribution {}
+raw	Distribution: Gauss, Even or Walk. Click for the next, Shift-click for the previous
 raw	Documentation
 raw	Done editing card
 raw	Double-click to add a note. Drag either edge to resize.
 raw	Download {name}{requirements} ({size:.2} MB)?
 raw	Download {}…
 raw	Draft validated. Review and apply it now, or save without approval.
-raw	Draft validated. Save it to the project, then review it for playback.
 raw	Drag X/Y, hold for Z. Double-click or Home to center.
 raw	Drag a handle to move it. Double-click to reset a handle or add or remove a marker. Middle-drag to zoom and pan. Scroll to zoom, Shift-scroll to pan.
 raw	Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.
@@ -1239,7 +1247,6 @@ raw	Drag to set gain. Double-click to reset.\n{readings}
 raw	Drag vertically by a beat (Shift: a sixteenth). Double-click or Alt-click to type bars.beats.sixteenths.
 raw	Drag vertically · Shift for fine steps · Alt-click or double-click to reset
 raw	Drag vertically · Shift for fine steps · Option-click to type · Double-click to reset
-raw	Draw length
 raw	Draw {} values across steps
 raw	Drive {:+.1} dB{folds} · {:.0} levels
 raw	Drive {:.0}%
@@ -1288,7 +1295,6 @@ raw	Enter a preset name, number or CC manually…
 raw	Enter the AppImage SHA-256 from an independent trusted source. The verified update applies when you quit.
 raw	Enter the Windows installer SHA-256 from an independent trusted source. The verified update applies when you quit.
 raw	Enter the artifact.json SHA-256 from an independent trusted source. The verified update applies when you quit.
-raw	Envelope
 raw	Envelope · Transients · Tilt · {per_bar}/bar
 raw	Erase step
 raw	Every {interval} → {} repeat{}
@@ -1510,7 +1516,7 @@ raw	Load files…
 raw	Load parameters to see the count and latency.
 raw	Load plug-in parameters
 raw	Load plug-in parameters first or wait for the current edit to finish.
-raw	Load plug-in parameters to use MIDI Learn mappings for this device.
+raw	Load plug-in parameters to learn MIDI controls. Learned controls also work while the plug-in plays without its editor.
 raw	Load preset
 raw	Load {name}
 raw	Loading plug-in…
@@ -1575,7 +1581,6 @@ raw	Master bias %
 raw	Master offsets
 raw	Master tone %
 raw	Master width %
-raw	Master · Audio Effects
 raw	Match
 raw	Match input · Target {target:.1} {unit}
 raw	Matrix
@@ -1644,7 +1649,6 @@ raw	New subfolder
 raw	Next page
 raw	Next {next}
 raw	No approved effect plug-ins available.
-raw	No audio effects
 raw	No available controls.
 raw	No built-in parameters
 raw	No cables · normalled connections are active
@@ -1963,6 +1967,7 @@ raw	Reset gain
 raw	Reset match
 raw	Reset meters
 raw	Reset peak
+raw	Reset peaks
 raw	Reset phase
 raw	Reset queue is busy
 raw	Reset spread and scale
@@ -2023,9 +2028,10 @@ raw	SHA-256
 raw	SHA-256  {}
 raw	SHA-256 {}
 raw	Sample PCM unavailable. Check the bound WAV files.
-raw	Sample PCM · {:.2} / {} MiB
+raw	Sample PCM · {:.2} MiB
 raw	Sample is too short for range editing
 raw	Sample region
+raw	Sample slot {} is silent. Its WAV is missing or damaged.
 raw	Sample slots
 raw	Sample {} will be cleared.
 raw	Sample {}: {}
@@ -2057,7 +2063,6 @@ raw	Sections
 raw	Segment BPM. Drag up or down to adjust, or click to enter BPM.
 raw	Segment shape toward the next point. Zero is linear.
 raw	Select
-raw	Select a device
 raw	Select a launch button in the Session grid.
 raw	Select a step. Drag vertically for velocity or drag the bottom bar for gate. Drag past the right edge to tie.
 raw	Select a track to edit its devices.
@@ -2095,6 +2100,7 @@ raw	Share folder · {label}
 raw	Share the current desktop appearance
 raw	Share version IDs and dates with this local script
 raw	Shift + wheel
+raw	Shift {} (off)
 raw	Shift {} ({interval})
 raw	Short-term · 3 s
 raw	Show XL editor above
@@ -2108,7 +2114,6 @@ raw	Side panel
 raw	Side {label} · {} / {SLOTS} routes
 raw	Sidechain
 raw	Sidechain collision
-raw	Sidechain source
 raw	Signal
 raw	Signal history window
 raw	Skip
@@ -2191,6 +2196,7 @@ raw	The picture may show private names or paths. Applies to this editor session.
 raw	The preset with this name would move to Preset Trash.
 raw	The primary input skipped {} armed audio tracks.
 raw	The project changed during editing. Copy the draft before reopening the source.
+raw	The shape of the roll: how often each step comes up
 raw	There are no audio files here. Use WAV, AIFF, FLAC or MP3 samples.
 raw	These samples could not be read, so their zones are silent.
 raw	This approval applies only to the open project.
@@ -2205,6 +2211,8 @@ raw	To clip
 raw	To save a card picture on X11, close the editor and enable capture before reopening it.
 raw	Toggle 90° stereo phase · Right-click to advance 45°
 raw	Toggle repeat
+raw	Tool patch
+raw	Total of all slots. Each occupied slot counts, even if it uses the same sample.
 raw	Track {} · device {}. This replaces its saved settings. You can undo the change.
 raw	Transcribe to MIDI
 raw	Transfer curve
@@ -2252,6 +2260,7 @@ raw	User presets
 raw	User profiles folder: {}
 raw	Validate draft
 raw	Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved.
+raw	Validate the draft, then review its source before approving it for this project.
 raw	Validated {:?} DSP · {} parameters
 raw	Vector pad
 raw	Vel → Volume
@@ -2284,7 +2293,6 @@ raw	Warp markers
 raw	Warp mode
 raw	Warp waveform
 raw	Waveform unavailable
-raw	Waveform unavailable · {error}
 raw	Wavetable
 raw	Wear {:.0}% · {loudest}
 raw	Wet only · Dry and Dry/wet bypassed
@@ -2437,6 +2445,7 @@ raw	{pair} unavailable
 raw	{pitch:+.1} → {:+.1} st by repeat {later}
 raw	{rate} Hz
 raw	{rate} kbps
+raw	{rate} · ms
 raw	{reduction:.1} dB GR
 raw	{routes} active routes per voice
 raw	{routing} · {:.1} s IR
@@ -2489,7 +2498,6 @@ raw	{} is writing
 raw	{} kHz · {source}
 raw	{} kbps
 raw	{} key · detector {}
-raw	{} mono frames available. Each occupied slot counts, even if it uses the same sample. Replacing a slot frees its current frames.
 raw	{} notes · Pitch {low}–{high} · Velocity {quiet}–{loud}
 raw	{} of {count} · {}
 raw	{} of {} steps complete · expires in {}:{:02}

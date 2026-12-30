@@ -992,11 +992,13 @@ impl Desktop {
             }
         };
         let mut failure = None;
+        let commands = self.fill_custom_starters(&commands).into_owned();
         self.edit(ctx, |session| {
             let result = session.apply(insert.stamp, &commands);
             failure = result.as_ref().err().map(ToString::to_string);
             result
         });
+        self.playback.custom_approvals().forget_expected();
         let palette = self.palette.as_mut().unwrap();
         palette.device_notice = failure;
         if palette.device_notice.is_some() {

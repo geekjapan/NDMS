@@ -175,6 +175,90 @@ fn dry_and_parallel_compensation_cross_blocks_and_reset() {
     assert!(rack.tail_frames() >= 16);
 }
 
+/// RackDevice.cpp:378-386. Nota runs plug-ins in its own process. With the switch off only the
+/// latency that a plug-in reports stays in the sound, and not the time that a worker adds.
+#[test]
+fn f1858_the_time_of_a_worker_stays_out_of_the_mix_with_compensation_off() {
+    use ndms_racks::{HostedEffect, HostedEffectAddress, RackHosts};
+    use std::collections::VecDeque;
+
+    const REPORTED: usize = 5;
+    const WORKER: usize = 8;
+
+    struct Late(VecDeque<Frame>);
+    impl HostedEffect for Late {
+        fn identifier(&self) -> &str {
+            "vst2:0000002a"
+        }
+        fn process(&mut self, frames: &mut [Frame], _: ProcessContext<'_>) {
+            for frame in frames {
+                self.0.push_back(*frame);
+                *frame = self.0.pop_front().unwrap();
+            }
+        }
+        fn latency_frames(&self) -> usize {
+            REPORTED + WORKER
+        }
+        fn pipeline_frames(&self) -> usize {
+            WORKER
+        }
+        fn reset(&mut self) {}
+    }
+
+    let child = Child {
+        plugin_id: "vst2:0000002a".into(),
+        ..Child::default()
+    };
+    // The frames at which one impulse sounds, and how loud, as Nota counts them.
+    let sounds = |plugins: &[usize], mode, pdc| {
+        let mut state = RackState::empty(RackKind::Audio);
+        state.mode = mode;
+        state.pdc = pdc;
+        state.dry_wet = 0.5;
+        let mut hosts = RackHosts {
+            align_workers: true,
+            ..Default::default()
+        };
+        for (chain, &count) in plugins.iter().enumerate() {
+            state.chains.push(Chain {
+                effects: vec![child.clone(); count],
+                ..Chain::default()
+            });
+            for slot in 0..count {
+                let address = HostedEffectAddress {
+                    drum: None,
+                    chain,
+                    slot,
+                };
+                let late = Late(vec![[0.; 2]; REPORTED + WORKER].into());
+                hosts.effects.insert(address, Box::new(late));
+            }
+        }
+        let mut rack = AudioRack::prepare_with_bindings(&state, SPEC, hosts).unwrap();
+        let workers = rack.latency_frames() - rack.reported_latency();
+        let mut frames = [[0.; 2]; 64];
+        frames[0] = [1.; 2];
+        rack.process(&mut frames, context(0));
+        let heard: Vec<_> = frames
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| **frame != [0.; 2])
+            .map(|(at, frame)| (at - workers, frame[0]))
+            .collect();
+        (rack.reported_latency(), heard)
+    };
+    // The dry signal and the empty chain sound at once, the plug-in where it reports.
+    assert_eq!(sounds(&[1, 0], 0, false), (0, vec![(0, 1.), (5, 0.5)]));
+    assert_eq!(sounds(&[1, 0], 0, true), (5, vec![(5, 1.5)]));
+    // Two plug-ins one after the other need two workers.
+    assert_eq!(
+        sounds(&[2, 1, 0], 0, false),
+        (0, vec![(0, 1.), (5, 0.5), (10, 0.5)])
+    );
+    assert_eq!(sounds(&[1, 1], 1, false), (0, vec![(0, 0.5), (10, 0.5)]));
+    assert_eq!(sounds(&[1, 1], 1, true), (10, vec![(10, 1.)]));
+}
+
 #[test]
 fn sidechain_resolver_selects_one_leaf_and_slices_prepared_chunks() {
     let params = vec![0.55, 0.1, 0., 0., 0., 1., 0.];

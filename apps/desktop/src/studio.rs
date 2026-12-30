@@ -703,7 +703,6 @@ impl StudioState {
         self.held.take()?.release(session.stamp())
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "linux"))]
     pub(crate) fn routing_layout_changed(&self) -> bool {
         self.routing.layout_changed()
     }
@@ -741,6 +740,11 @@ impl StudioState {
 
     pub(crate) fn focus_detached_modular(&mut self) {
         self.routing.focus_detached = true;
+    }
+
+    /// The Track diagram in the main window has the track headers beside it.
+    pub(crate) fn shows_track_headers(&self) -> bool {
+        self.routing.shows_track_headers()
     }
 
     pub(crate) fn show_modular(

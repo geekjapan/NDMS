@@ -107,6 +107,8 @@ struct Selection {
     review: Option<Arc<Review>>,
     inspected: bool,
     telemetry: Option<Arc<CustomTelemetry>>,
+    /// The inspected version differs from the one that `telemetry` follows: a WAV came back.
+    needs_approval: bool,
     remembered: bool,
     library: CardLibrary,
     save_name: Option<String>,
@@ -305,6 +307,7 @@ impl Inspector {
                 current.review = Some(review);
                 current.inspected = true;
                 current.library = library;
+                current.needs_approval = telemetry.is_none();
                 current.telemetry = telemetry;
                 current.remembered = remembered;
             }
@@ -327,6 +330,7 @@ impl Inspector {
                 current.stamp = stamp;
                 current.review = Some(review);
                 current.telemetry = Some(telemetry);
+                current.needs_approval = false;
                 current.draft = None;
                 current.replacement = None;
                 current.library = library;
@@ -347,6 +351,7 @@ impl Inspector {
                 remembered,
             })) if Target::Track(current.device) == device => {
                 current.telemetry = Some(telemetry);
+                current.needs_approval = false;
                 current.remembered = remembered;
                 current.feedback = Some(Ok(if remembered {
                     "Approved and remembered on this computer. Press Play to load this version."
@@ -420,6 +425,7 @@ impl Inspector {
                 review: None,
                 inspected: false,
                 telemetry: None,
+                needs_approval: false,
                 remembered: false,
                 library: CardLibrary::default(),
                 save_name: None,
@@ -453,6 +459,7 @@ impl Inspector {
             selection.save_name = None;
             selection.export = None;
             selection.telemetry = None;
+            selection.needs_approval = false;
             selection.remembered = false;
             selection.feedback = None;
             selection.knobs.clear();
@@ -495,6 +502,15 @@ impl Inspector {
                 "No program is loaded. Choose Write source to create one.",
             ));
         } else if let Some(telemetry) = &selection.telemetry {
+            for slot in telemetry.silent_samples() {
+                ui.label(
+                    RichText::new(format!(
+                        "Sample slot {} is silent. Its WAV is missing or damaged.",
+                        slot + 1
+                    ))
+                    .color(WARNING),
+                );
+            }
             if let Some(status) =
                 crate::custom_devices::fault_status(telemetry).filter(|status| !status.waiting)
             {
@@ -787,12 +803,8 @@ impl Inspector {
             ui.collapsing("Sample slots", |ui| {
                 if let Some(bytes) = review.sample_pcm_bytes {
                     const MIB: usize = 1024 * 1024;
-                    let limit = ndms_custom::MAX_SAMPLE_PCM_BYTES;
-                    ui.label(format!("Sample PCM · {:.2} / {} MiB", bytes as f64 / MIB as f64, limit / MIB))
-                        .on_hover_text(format!(
-                            "{} mono frames available. Each occupied slot counts, even if it uses the same sample. Replacing a slot frees its current frames.",
-                            limit.saturating_sub(bytes) / size_of::<f32>()
-                        ));
+                    ui.label(format!("Sample PCM · {:.2} MiB", bytes as f64 / MIB as f64))
+                        .on_hover_text("Total of all slots. Each occupied slot counts, even if it uses the same sample.");
                 } else {
                     ui.label(RichText::new("Sample PCM unavailable. Check the bound WAV files.").color(WARNING));
                 }
@@ -815,15 +827,12 @@ impl Inspector {
                             });
                             let slot = slot as u8;
                             if declared.is_some() && ui.button(loc("Load sample…"))
-                                .on_hover_text("Choose or drop audio here. Uses the first 10 minutes as mono, up to 128 MiB per instrument.").clicked() {
+                                .on_hover_text("Choose or drop audio here. Uses the first 10 minutes as mono.").clicked() {
                                 self.file_request = Some((stamp, device, Asset::Sample(slot)));
                             }
                             if !empty && ui.button(loc("Remove")).clicked() {
-                                commands.push(Command::SetCustomDeviceSample {
-                                    device: device.id,
-                                    slot,
-                                    wav: None,
-                                });
+                                self.request = Some(Action::ClearSample { stamp, device, slot });
+                                ui.ctx().request_repaint();
                             }
                         });
                         if declared.is_some()
@@ -849,7 +858,8 @@ impl Inspector {
             });
         if ui
             .add_enabled(
-                review.validation.is_ok() && selection.telemetry.is_none(),
+                review.validation.is_ok()
+                    && (selection.telemetry.is_none() || selection.needs_approval),
                 egui::Button::new("Approve this version"),
             )
             .clicked()
@@ -911,6 +921,8 @@ fn show_replacement_review(ui: &mut Ui, review: &ReplacementReview) {
         }
         ui.label(if !review.live() {
             "Approval applies the reviewed source and sample slots to this project in one edit."
+        } else if program.kind == Kind::Midi {
+            "Approval saves this draft and switches during playback. Notes of the old version end. New notes use the approved draft."
         } else if program.kind == Kind::Instrument {
             "Approval saves this draft and switches during playback. Held voices fade out over 10 ms. New notes use the approved draft."
         } else {
@@ -964,11 +976,9 @@ fn edit_source(
     }
     if let Some(result) = &draft.validation {
         match result {
-            Ok(()) => ui.label(theme::secondary(if kind == Kind::Midi {
-                "Draft validated. Save it to the project, then review it for playback."
-            } else {
-                "Draft validated. Review and apply it now, or save without approval."
-            })),
+            Ok(()) => ui.label(theme::secondary(
+                "Draft validated. Review and apply it now, or save without approval.",
+            )),
             Err(error) => ui.label(RichText::new(error).color(WARNING)),
         };
     }
@@ -992,13 +1002,14 @@ fn edit_source(
             }
             // The replacement preview validates the draft against the current
             // parameter slots and samples before offering approval.
-            let review = matches!(kind, Kind::Audio | Kind::Instrument)
-                && ui
-                    .add_enabled(!reverted, egui::Button::new("Review and apply…"))
-                    .on_hover_text(
-                        "Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved.",
-                    )
-                    .clicked();
+            let review = ui
+                .add_enabled(!reverted, egui::Button::new("Review and apply…"))
+                .on_hover_text(if kind == Kind::Midi {
+                    "Validate the draft, then review its source before approving it for this project."
+                } else {
+                    "Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved."
+                })
+                .clicked();
             (ui.button("Discard draft").clicked(), review)
         })
         .inner;
@@ -1053,12 +1064,7 @@ fn starter(kind: Kind) -> &'static str {
   onNoteOff(note) { send(note); },
 });"
         }
-        Kind::Instrument => {
-            "export default device({
-  kind: 'instrument',
-  voice: { process() { return [0, 0]; } },
-});"
-        }
+        Kind::Instrument => crate::custom_devices::starter::INSTRUMENT,
     }
 }
 

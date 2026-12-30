@@ -21,6 +21,8 @@ use super::super::{
 };
 use crate::settings::Language;
 
+mod cards;
+
 const MASTER: EffectTarget = EffectTarget::Insert(EffectId {
     node: NodeId::Master,
     slot: Some(0),
@@ -71,8 +73,13 @@ impl Surface {
 
     fn frame(&mut self, song: &ProjectSession, events: Vec<Event>) -> (FullOutput, Vec<Command>) {
         let mut commands = Vec::new();
+        let modifiers = events.iter().find_map(|event| match event {
+            Event::PointerButton { modifiers, .. } => Some(*modifiers),
+            _ => None,
+        });
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(700., 2400.))),
+            modifiers: modifiers.unwrap_or_default(),
             events,
             ..Default::default()
         };
@@ -88,6 +95,15 @@ impl Surface {
                         .show_dock(ui, song, track, Language::English, &mut commands);
                 }
             });
+            let shortcuts = |_: &egui::Context, _| {};
+            self.editor.show_window(
+                ctx,
+                song,
+                Language::English,
+                false,
+                &mut commands,
+                shortcuts,
+            );
         });
         (output, commands)
     }

@@ -19,7 +19,7 @@ fn start(ctx: &Context, root: &Path) -> Desktop {
     app.browser.configure(Some(state));
     app.replace(ndms_project::ProjectDocument::new(), ctx);
     app.mcp.port = 0;
-    app.mcp.toolsets = "library,instruments".into();
+    app.mcp.toolsets = "library,instruments,session".into();
     app.start_mcp(ctx);
     assert!(app.mcp.error.is_none(), "{:?}", app.mcp.error);
     app
@@ -528,4 +528,230 @@ fn f2267_pack_grants_stay_visible_when_their_parent_is_added_to_files() {
         call(&mut app, &ctx, "search_samples", json!({}))["error"]["code"],
         -32602
     );
+}
+
+const METADATA: &str =
+    "Share metadata for approved instrument samples, including detected root notes";
+const REQUESTS: &str = "Review approved sample loading requests";
+
+/// Call a tool whose request the owner answers with `button`, and count the reviews.
+fn review(
+    app: &mut Desktop,
+    ctx: &Context,
+    name: &str,
+    args: Value,
+    button: &str,
+) -> (Value, usize) {
+    use crate::mcp_host::{test_call, test_click_review};
+    let mut reviews = 0;
+    let reply = test_call(app, ctx, name, args, |app| {
+        let asked = {
+            let output = ctx.run(RawInput::default(), |ctx| app.mcp_reviews(ctx));
+            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            nodes.iter().any(|(_, node)| node.label() == Some(button))
+        };
+        if asked {
+            reviews += 1;
+            test_click_review(app, ctx, button);
+        }
+    });
+    (reply, reviews)
+}
+
+fn refused(reply: &Value) -> bool {
+    reply["error"].is_object() || reply["result"]["isError"] == true
+}
+
+#[test]
+fn f2267_search_results_load_only_after_the_owner_reviews_each_one() {
+    let ctx = Context::default();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let pack = root.join("Pack");
+    let private = root.join("Private");
+    fs::create_dir(&pack).unwrap();
+    fs::create_dir(&private).unwrap();
+    let (hit, other) = (pack.join("Hit_F#3.wav"), pack.join("Other.wav"));
+    write(&hit, 4_800, 0.08);
+    write(&other, 2_400, 0.03);
+    write(&private.join("Secret.wav"), 4_800, 0.05);
+    let mut app = start(&ctx, &root);
+    app.browser.approve_folder(&ctx, &private).unwrap();
+    app.browser.approve_folder(&ctx, &pack).unwrap();
+    finish(&mut app.browser, &ctx);
+    toggle(&mut app, &ctx, "Share folder · Pack");
+    let load = |app: &mut Desktop, path: &Value, button| {
+        let args = json!({"path":path,"detectRoot":true});
+        review(app, &ctx, "add_sampler_track", args, button)
+    };
+    let found = read(&mut app, &ctx, "search_samples", json!({}))["samples"].clone();
+    // Sharing the metadata of a folder gives no access to its audio.
+    let (reply, reviews) = load(&mut app, &found[0]["path"], "Load sample");
+    assert_eq!(
+        (reply["error"]["code"].as_i64(), reviews),
+        (Some(-32602), 0)
+    );
+
+    toggle(&mut app, &ctx, REQUESTS);
+    let before = app.workspace.as_ref().unwrap().session.stamp();
+    let (reply, reviews) = load(&mut app, &found[0]["path"], "Decline");
+    assert!(refused(&reply) && reviews == 1);
+    for unknown in [json!(private.join("Secret.wav")), json!("ndms-sample:0")] {
+        let (reply, reviews) = load(&mut app, &unknown, "Load sample");
+        assert!(refused(&reply) && reviews == 0, "{reply}");
+    }
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), before);
+
+    // A search result and the path of the same shared file name the same sample.
+    for path in [found[0]["path"].clone(), json!(hit)] {
+        let (reply, reviews) = load(&mut app, &path, "Load sample");
+        assert!(!refused(&reply) && reviews == 1, "{reply}");
+        assert!(!reply.to_string().contains(root.to_str().unwrap()));
+    }
+    let session = &app.workspace.as_ref().unwrap().session;
+    let tracks = session.document().manifest()["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 2);
+    for track in tracks {
+        assert_eq!(track["instrument"]["sampler"]["rootNote"], 54, "{track}");
+        assert!(!track.to_string().contains(root.to_str().unwrap()));
+        assert!(!track.to_string().contains("Hit_F"));
+    }
+    let track = session.track_id(0).unwrap();
+    // The name and the root need the owner's separate permission for sample metadata.
+    let device = json!({"device":{"track":track,"chain":"instrument","index":0}});
+    let state = read(&mut app, &ctx, "get_device_state", device.clone());
+    assert_eq!(state["readouts"]["sampleName"], "");
+    toggle(&mut app, &ctx, METADATA);
+    let info = read(&mut app, &ctx, "get_sampler_info", json!({"trackId":track}));
+    assert_eq!(info["name"], "Hit_F#3");
+    let state = read(&mut app, &ctx, "get_device_state", device);
+    assert_eq!(state["readouts"]["sampleName"], "Hit_F#3");
+    assert_eq!(state["readouts"]["detectedRoot"], "F#3");
+
+    // The same grant fills an audio slot of the Session view.
+    let workspace = app.workspace.as_mut().unwrap();
+    let stamp = workspace.session.stamp();
+    let add = ndms_session::Command::CreateTrack {
+        kind: ndms_session::TrackKind::Audio,
+        name: "Audio".into(),
+    };
+    workspace.session.apply(stamp, &[add]).unwrap();
+    let audio = workspace.session.track_id(2).unwrap();
+    let args = json!({"trackId":audio,"scene":0,"path":found[0]["path"]});
+    let (reply, reviews) = review(
+        &mut app,
+        &ctx,
+        "add_session_audio_file",
+        args,
+        "Load sample",
+    );
+    assert!(!refused(&reply) && reviews == 1, "{reply}");
+    let session = &app.workspace.as_ref().unwrap().session;
+    let slots = session.document().manifest()["tracks"][2]["sessionSlots"].to_string();
+    assert!(slots.contains("sample"), "{slots}");
+    assert!(!slots.contains("Hit_F") && !slots.contains(root.to_str().unwrap()));
+
+    // A changed file is refused even though the index still lists it.
+    let replacement = root.join("new.wav");
+    write(&replacement, 2_400, 0.2);
+    fs::rename(replacement, &other).unwrap();
+    let (reply, reviews) = load(&mut app, &found[1]["path"], "Load sample");
+    assert!(refused(&reply) && reviews == 0, "{reply}");
+
+    // The permission ends with the last shared folder, and sharing it again does not renew it.
+    toggle(&mut app, &ctx, "Share folder · Pack");
+    assert!(refused(&load(&mut app, &found[0]["path"], "Load sample").0));
+    toggle(&mut app, &ctx, "Share folder · Pack");
+    let again = read(&mut app, &ctx, "search_samples", json!({}))["samples"].clone();
+    let (reply, reviews) = load(&mut app, &again[0]["path"], "Load sample");
+    assert_eq!(
+        (reply["error"]["code"].as_i64(), reviews),
+        (Some(-32602), 0)
+    );
+}
+
+#[test]
+fn f2265_a_shared_folder_becomes_a_mosaic_instrument() {
+    let ctx = Context::default();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let pack = root.join("Pack");
+    let keys = pack.join("Keys");
+    fs::create_dir_all(keys.join("Releases")).unwrap();
+    for (name, note) in [
+        ("keys_c4_p.wav", 60),
+        ("keys_c4_f.wav", 60),
+        ("keys_g4_p.wav", 67),
+        ("Releases/keys_c4_rel.wav", 60),
+        // Without a note in its name, the pitch detector reads the file.
+        ("reed.wav", 69),
+    ] {
+        let hz = 440. * 2f32.powf((note - 69) as f32 / 12.);
+        write(
+            &keys.join(name),
+            24_000,
+            std::f32::consts::TAU * hz / 48_000.,
+        );
+    }
+    write(&pack.join("Kick.wav"), 2_400, 0.01);
+    let mut app = start(&ctx, &root);
+    app.browser.approve_folder(&ctx, &pack).unwrap();
+    finish(&mut app.browser, &ctx);
+    toggle(&mut app, &ctx, "Share folder · Pack");
+    toggle(&mut app, &ctx, REQUESTS);
+    let found = read(
+        &mut app,
+        &ctx,
+        "search_samples",
+        json!({"text":"keys_c4_p"}),
+    );
+    let sample = found["samples"][0]["path"].clone();
+    let map = |app: &mut Desktop, args| {
+        let (reply, reviews) = review(app, &ctx, "create_multisample", args, "Approve mapping");
+        assert!(!reply.to_string().contains(root.to_str().unwrap()));
+        (reply, reviews)
+    };
+    for folder in [json!(root), json!("published-samples"), json!("")] {
+        let (reply, reviews) = map(&mut app, json!({"folder":folder}));
+        assert!(refused(&reply) && reviews == 0, "{reply}");
+    }
+    let before = app.workspace.as_ref().unwrap().session.stamp();
+    // The folder is named by one of its samples or by its path, and includes its subfolders.
+    for folder in [sample.clone(), json!(keys)] {
+        let (reply, reviews) = map(&mut app, json!({"folder":folder}));
+        assert_eq!((refused(&reply), reviews), (false, 1), "{reply}");
+        let report = &reply["result"]["structuredContent"];
+        let report: Value = if report.is_null() {
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        } else {
+            report.clone()
+        };
+        let instruments = report["instruments"].as_array().unwrap();
+        assert_eq!(instruments.len(), 2, "{report}");
+        assert_eq!(instruments[0]["name"], "keys");
+        assert_eq!(instruments[0]["layers"], json!(["p", "f"]));
+        assert_eq!(instruments[0]["releaseSamples"], 1);
+        assert_eq!(instruments[1]["rows"][0]["note"], "A4");
+        assert_eq!(instruments[1]["rows"][0]["from"], "analysis");
+        assert_eq!(report["trackId"], -1);
+    }
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), before);
+    let (reply, _) = map(&mut app, json!({"folder":sample,"dryRun":false}));
+    assert!(!refused(&reply), "{reply}");
+    let session = &app.workspace.as_ref().unwrap().session;
+    let instrument = &session.document().manifest()["tracks"][0]["instrument"];
+    assert_eq!(instrument["mosaicSamples"].as_array().unwrap().len(), 4);
+    assert!(!instrument.to_string().contains(root.to_str().unwrap()));
+    // The song holds its own copies.
+    let copy = root.join("Song.nota");
+    ndms_storage::save_as(session.document(), &copy).unwrap();
+    fs::remove_dir_all(&pack).unwrap();
+    let reopened = ndms_project::ProjectDocument::open(&copy).unwrap();
+    let saved = &reopened.manifest()["tracks"][0]["instrument"]["mosaicSamples"];
+    let saved = saved.as_array().unwrap();
+    assert_eq!(saved.len(), 4);
+    for row in saved {
+        let sample = reopened.resolve_sample(row["sample"].as_str().unwrap());
+        assert!(sample.unwrap().starts_with(&copy));
+    }
 }

@@ -144,6 +144,7 @@ def exercise_x11(stage, cli, work):
            "XDG_RUNTIME_DIR": str(home), "NDMS_DESKTOP_STATE_DIR": str(home / "state"),
            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={home}/no-bus", "PULSE_SERVER": f"unix:{home}/no-pulse",
            "ALSA_CONFIG_PATH": os.devnull, "NDMS_NO_AUDIO_DEVICE": "1",
+           "NDMS_NO_MIDI_DEVICE": "1",
            "LIBGL_ALWAYS_SOFTWARE": "1", "GALLIUM_DRIVER": "llvmpipe"}
     subprocess.run(["bash", Path(__file__).resolve().with_name("check_x11.sh"), stage.resolve() / "AppRun"],
                    cwd=home, env=env, check=True, stdout=sys.stderr)

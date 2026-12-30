@@ -5,6 +5,7 @@ use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId};
 use serde_json::json;
 
 mod commands;
+mod envelope_edits;
 #[cfg(any(
     target_os = "macos",
     all(target_os = "linux", target_pointer_width = "64")
@@ -909,16 +910,32 @@ fn f1880_palette_commands_use_the_live_view_and_project_history() {
     dispatch(&mut app, stale);
     assert!(metronome(&app));
 
-    for (query, label, expected) in [
-        (">undo", &undo, false),
-        (">redo", &redo, true),
-        (">metronome", &metronome_row, false),
+    // The metronome is not an undo step (EngineTransport.cpp:203-208), so it keeps its state.
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::SetVolume {
+            track,
+            value: 0.25,
+        }]),
+        &ctx,
+    );
+    let volume = |app: &Desktop| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        session.document().manifest()["tracks"][0]["volume"].as_f64()
+    };
+    for (query, label, clicks, level, notice) in [
+        (">undo", &undo, true, None, Some("Undo")),
+        (">redo", &redo, true, Some(0.25), Some("Redo")),
+        (">metronome", &metronome_row, false, Some(0.25), None),
     ] {
         let nodes = search(&mut app, query);
         assert!(!node(&nodes, label).is_disabled());
         let actions = enter(&mut app);
         dispatch(&mut app, actions);
-        assert_eq!(metronome(&app), expected);
+        assert_eq!((metronome(&app), volume(&app)), (clicks, level));
+        // MainWindow.Menu.cs:61-72
+        let shown = app.notice.as_ref().map(|notice| notice.message.as_str());
+        assert_eq!(shown, notice);
         assert!(app.palette.is_none());
     }
     for (query, label, expected) in [
