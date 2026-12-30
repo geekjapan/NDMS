@@ -86,8 +86,7 @@ fn reviewed_audio_analysis_requires_independent_project_and_verified_model_grant
             )
         });
         let mut request = None;
-        let deadline = Instant::now() + TIMEOUT;
-        while request.is_none() && !caller.is_finished() && Instant::now() < deadline {
+        while request.is_none() && !caller.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),

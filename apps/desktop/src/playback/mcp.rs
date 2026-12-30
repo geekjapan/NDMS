@@ -850,6 +850,21 @@ mod tests {
                 was_pending: true
             }
         );
+        // Frames of the interface that pass while the callback is late leave room for requests.
+        let mut cursor = 0;
+        for _ in 0..100 {
+            let snapshot = control.snapshot();
+            super::super::request_slot_state(&mut control, &session, snapshot, &mut cursor);
+        }
+        let requested = enqueue(&mut control, &session, launch).unwrap();
+        audio.process(&mut []);
+        let receipts: Vec<_> = std::iter::from_fn(|| control.poll_session_receipt()).collect();
+        assert!(
+            receipts
+                .iter()
+                .any(|r| matches!(r.outcome, SessionOutcome::SlotState { track: 0, .. }))
+        );
+        assert_eq!(receipts.last().unwrap().id, requested);
         session
             .apply(session.stamp(), &[Command::SetVolume { track, value: 0.4 }])
             .unwrap();

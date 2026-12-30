@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{
     collections::BTreeMap,
     hash::{BuildHasher, RandomState},
@@ -103,33 +104,33 @@ impl AnalysisPanel {
             return;
         }
         ui.separator();
-        ui.strong("Share audio analysis with local MCP clients");
+        ui.strong(loc("Share audio analysis with local MCP clients"));
         if models {
-            ui.label("Models share the pinned names, features, installed status, and required download sizes.");
+            ui.label(loc("Models share the pinned names, features, installed status, and required download sizes."));
             ui.horizontal_wrapped(|ui| {
                 if self.sharing.models == Grant::Published {
-                    ui.label("Model status shared");
+                    ui.label(loc("Model status shared"));
                     ui.checkbox(
                         &mut self.sharing.analysis_requests,
-                        "Review requests to analyze project audio clips",
+                        loc("Review requests to analyze project audio clips"),
                     );
-                    if ui.button("Revoke model status").clicked() {
+                    if ui.button(loc("Revoke model status")).clicked() {
                         self.revoke_model_sharing();
                     }
                 } else if self.model_inventory().is_some() {
-                    if ui.button("Share model status").clicked() {
+                    if ui.button(loc("Share model status")).clicked() {
                         self.sharing.error =
                             self.share_models(server).err().map(|err| err.to_string());
                     }
                 } else {
-                    ui.label("Verify a local runtime and model in Audio analysis.");
+                    ui.label(loc("Verify a local runtime and model in Audio analysis."));
                 }
             });
         }
         if self.mcp_analysis_running() {
             ui.horizontal(|ui| {
-                ui.label("Running approved audio analysis");
-                if ui.button("Cancel analysis").clicked() {
+                ui.label(loc("Running approved audio analysis"));
+                if ui.button(loc("Cancel analysis")).clicked() {
                     self.cancel_mcp_analysis();
                 }
             });
@@ -138,12 +139,12 @@ impl AnalysisPanel {
             && self.sharing.samples == Grant::Off
             && browser.show_mcp_sample_folders(ui, server);
         if samples && !sharing_folders {
-            ui.label("Candidates share generated IDs, labels, and durations. Similarity uses their timbre profiles.");
+            ui.label(loc("Candidates share generated IDs, labels, and durations. Similarity uses their timbre profiles."));
             if self.sharing.samples != Grant::Published {
                 if ui
                     .add_enabled(
                         self.worker.is_none() && self.dialog.is_none(),
-                        egui::Button::new("Choose samples for MCP…"),
+                        egui::Button::new(loc("Choose samples for MCP…")),
                     )
                     .clicked()
                 {
@@ -195,11 +196,13 @@ impl AnalysisPanel {
             }
             ui.horizontal_wrapped(|ui| {
                 if self.sharing.samples == Grant::Published {
-                    ui.label("Candidates shared. Revoke them to share folders.");
-                    if ui.button("Revoke candidates").clicked() {
+                    ui.label(loc("Candidates shared. Revoke them to share folders."));
+                    if ui.button(loc("Revoke candidates")).clicked() {
                         self.revoke_sample_sharing();
                     }
-                } else if self.latest_samples.is_some() && ui.button("Share candidates").clicked() {
+                } else if self.latest_samples.is_some()
+                    && ui.button(loc("Share candidates")).clicked()
+                {
                     self.sharing.error =
                         self.share_samples(server).err().map(|err| err.to_string());
                 }
@@ -208,7 +211,9 @@ impl AnalysisPanel {
         if instruments {
             ui.checkbox(
                 &mut self.sharing.sample_metadata,
-                "Share metadata for approved instrument samples, including detected root notes",
+                loc(
+                    "Share metadata for approved instrument samples, including detected root notes",
+                ),
             );
         }
         if (instruments || server.has_toolset("session") || server.has_toolset("devices"))
@@ -217,7 +222,7 @@ impl AnalysisPanel {
         {
             ui.checkbox(
                 &mut self.sharing.sample_requests,
-                "Review approved sample loading requests",
+                loc("Review approved sample loading requests"),
             );
         }
         if let Err(error) = self.sync_mcp(server) {
@@ -418,5 +423,5 @@ fn shared_name(index: usize) -> String {
     format!("Sample {}", index + 1)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod script_tests;

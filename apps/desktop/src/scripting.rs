@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -661,13 +662,13 @@ impl Review {
                 self.page + 1,
             )));
             if ui
-                .add_enabled(self.page > 0, theme::quiet_button("Previous"))
+                .add_enabled(self.page > 0, theme::quiet_button(loc("Previous")))
                 .clicked()
             {
                 self.page -= 1;
             }
             if ui
-                .add_enabled(self.page + 1 < pages, theme::quiet_button("Next"))
+                .add_enabled(self.page + 1 < pages, theme::quiet_button(loc("Next")))
                 .clicked()
             {
                 self.page += 1;
@@ -1267,8 +1268,10 @@ impl ScriptPanel {
         if tools.is_empty() {
             return None;
         }
-        ui.collapsing("Project tools", |ui| {
-            ui.label("Review and run a tool locally. No tool data goes to the model.");
+        ui.collapsing(loc("Project tools"), |ui| {
+            ui.label(loc(
+                "Review and run a tool locally. No tool data goes to the model.",
+            ));
             let mut selected = None;
             for tool in tools {
                 if ui
@@ -1710,19 +1713,19 @@ impl ScriptPanel {
         let mut intent = None;
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!busy, theme::quiet_button("New script or tool"))
+                .add_enabled(!busy, theme::quiet_button(loc("New script or tool")))
                 .clicked()
             {
                 intent = Some(Intent::New);
             }
             if ui
-                .add_enabled(!busy, theme::quiet_button("New tool patch"))
+                .add_enabled(!busy, theme::quiet_button(loc("New tool patch")))
                 .clicked()
             {
                 intent = Some(Intent::NewPatch);
             }
             if ui
-                .add_enabled(!busy, theme::quiet_button("Import .notatool…"))
+                .add_enabled(!busy, theme::quiet_button(loc("Import .notatool…")))
                 .clicked()
                 && let Some(path) = crate::chooser::FileDialog::new()
                     .set_title("Import a Nota tool")
@@ -1738,10 +1741,10 @@ impl ScriptPanel {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Find scripts")
+                    .hint_text(loc("Find scripts"))
                     .desired_width(165.),
             );
-            if !self.search.is_empty() && ui.button("Clear search").clicked() {
+            if !self.search.is_empty() && ui.button(loc("Clear search")).clicked() {
                 self.search.clear();
             }
         });
@@ -1749,13 +1752,13 @@ impl ScriptPanel {
         self.library
             .show(ui, busy, &query, self.review.as_ref(), &mut intent);
         ui.label(theme::secondary(
-            "Approve only code you trust. Remembering saves the reviewed text on this PC and rechecks it when you open the project or library. MCP sharing stays separate.",
+            loc("Approve only code you trust. Remembering saves the reviewed text on this PC and rechecks it when you open the project or library. MCP sharing stays separate."),
         ));
         if scripts.is_empty() {
-            ui.label("This project has no embedded scripts.");
+            ui.label(loc("This project has no embedded scripts."));
         } else {
             if ui
-                .add_enabled(!busy, theme::quiet_button("Review project scripts"))
+                .add_enabled(!busy, theme::quiet_button(loc("Review project scripts")))
                 .clicked()
             {
                 intent = Some(Intent::ReviewProject);
@@ -1770,7 +1773,7 @@ impl ScriptPanel {
                 .collect();
             filtered.sort_unstable();
             if filtered.is_empty() {
-                ui.label("No matching project scripts.");
+                ui.label(loc("No matching project scripts."));
             }
             theme::panel(theme::WELL, 8, 4).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1812,7 +1815,7 @@ impl ScriptPanel {
                                         && ui
                                             .add_enabled(
                                                 !busy && supported.is_ok(),
-                                                theme::quiet_button("Edit"),
+                                                theme::quiet_button(loc("Edit")),
                                             )
                                             .on_hover_text(format!("Edit {}", entry.label()))
                                             .clicked()
@@ -1912,9 +1915,9 @@ impl ScriptPanel {
         }
         if !self.kept.is_empty() {
             let mut withdraw = None;
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "Kept on local MCP until withdrawn, edited, or MCP stops",
-            ));
+            )));
             for p in &self.kept {
                 let index = p.bundle.reference();
                 ui.push_id(("kept-tool", index), |ui| {
@@ -1928,12 +1931,12 @@ impl ScriptPanel {
                         let id = p.bundle.unambiguous_id(session);
                         let mut allowed = self.script_calls.iter().any(|call| Some(call.id()) == id);
                         if ui.add_enabled(allowed || (id.is_some() && !self.busy()), egui::Checkbox::new(&mut allowed, "Allow calls from approved project scripts"))
-                            .on_hover_text("Includes approved project tools invoked through local MCP. Withdraw to end access.")
+                            .on_hover_text(loc("Includes approved project tools invoked through local MCP. Withdraw to end access."))
                             .changed()
                         {
                             withdraw = Some(Intent::SetCallable(p.clone(), allowed));
                         }
-                        if ui.add(theme::quiet_button("Withdraw")).clicked() {
+                        if ui.add(theme::quiet_button(loc("Withdraw"))).clicked() {
                             withdraw = Some(Intent::WithdrawKept(p.clone()));
                         }
                     });
@@ -1985,14 +1988,14 @@ impl ScriptPanel {
             if self.draft.is_none() {
                 self.source_editor = Some(review.show_source(ui, previous));
             } else if review.approval.is_none() {
-                ui.label("Review the saved bytes before approval");
+                ui.label(loc("Review the saved bytes before approval"));
                 review.show_source(ui, previous);
             }
             if previous.is_some() {
                 if review.approval.is_some() && self.project_trust.remembered(&review.bundle) {
-                    ui.label("Remembered on this PC");
+                    ui.label(loc("Remembered on this PC"));
                 } else if ui
-                    .add_enabled(!busy, theme::quiet_button("Forget saved approval"))
+                    .add_enabled(!busy, theme::quiet_button(loc("Forget saved approval")))
                     .clicked()
                 {
                     intent = Some(Intent::Revoke);
@@ -2009,14 +2012,16 @@ impl ScriptPanel {
                         &mut share,
                         "Share version IDs and dates with this local script",
                     )
-                    .on_hover_text("Run only. Paths, labels and notes stay private. No MCP access.")
+                    .on_hover_text(loc(
+                        "Run only. Paths, labels and notes stay private. No MCP access.",
+                    ))
                     .changed()
                 {
                     review.share_versions = share.then(|| Arc::new(()));
                 }
                 if let Some(voice) = &review.audition
                     && (voice.position_seconds().is_none()
-                        || ui.button("Stop script preview").clicked())
+                        || ui.button(loc("Stop script preview")).clicked())
                 {
                     review.audition = None;
                 }
@@ -2054,7 +2059,7 @@ impl ScriptPanel {
                             enabled && (!busy || share),
                             egui::Checkbox::new(&mut share, "Share approved sample metadata with this local script"),
                         )
-                        .on_hover_text("Applies to local runs and event watches. Only shared labels, metadata and opaque references are returned.")
+                        .on_hover_text(loc("Applies to local runs and event watches. Only shared labels, metadata and opaque references are returned."))
                         .changed()
                     {
                         review.sample_import = None;
@@ -2075,18 +2080,18 @@ impl ScriptPanel {
             }
             ui.horizontal(|ui| {
                 if review.approval.is_some() {
-                    if ui.add(theme::quiet_button("Revoke approval")).clicked() {
+                    if ui.add(theme::quiet_button(loc("Revoke approval"))).clicked() {
                         intent = Some(Intent::Revoke);
                     }
                     if ui
-                        .add_enabled(enabled && !busy, theme::quiet_button("Inspect tool"))
+                        .add_enabled(enabled && !busy, theme::quiet_button(loc("Inspect tool")))
                         .clicked()
                     {
                         intent = Some(Intent::Inspect);
                     }
                     let run = ui
                         .add_enabled(enabled && !busy, theme::primary_button("Run script"))
-                        .on_hover_text("Ctrl+Enter or ⌘+Enter in the source");
+                        .on_hover_text(loc("Ctrl+Enter or ⌘+Enter in the source"));
                     crate::midi_monitor::tool_learn::menu(&run, session.stamp());
                     if run.clicked() {
                         intent = Some(Intent::Run);
@@ -2095,9 +2100,9 @@ impl ScriptPanel {
                         && ui
                             .add_enabled(
                                 enabled && !busy,
-                                theme::quiet_button("Run with version review"),
+                                theme::quiet_button(loc("Run with version review")),
                             )
-                            .on_hover_text("Share version labels and notes for this run. Review one annotation, save or switch. Copies always require a new project destination.")
+                            .on_hover_text(loc("Share version labels and notes for this run. Review one annotation, save or switch. Copies always require a new project destination."))
                             .clicked()
                     {
                         intent = Some(Intent::RunWithVersionReview);
@@ -2105,23 +2110,23 @@ impl ScriptPanel {
                     let plug_in = shared_device.filter(|&id|session.plugin_id(id).is_ok_and(|id|id.is_some()));
                     if let Some(device) = plug_in
                         && mcp_scripting_available
-                        && ui.add_enabled(enabled && !busy, theme::quiet_button("Run with selected plug-in state"))
-                            .on_hover_text("Share only the selected plug-in’s saved state with this run. With restore permission, retain this snapshot until Scripts closes or access ends. State can contain private settings.")
+                        && ui.add_enabled(enabled && !busy, theme::quiet_button(loc("Run with selected plug-in state")))
+                            .on_hover_text(loc("Share only the selected plug-in’s saved state with this run. With restore permission, retain this snapshot until Scripts closes or access ends. State can contain private settings."))
                             .clicked()
                     {
                         intent = Some(Intent::RunWithPluginState(device));
                     }
                     let shared_custom_device=shared_device.filter(|_|plug_in.is_none());
                     if (shared_custom_device.is_some() || source_reads::selected_id(session, review).is_some())
-                        && ui.add_enabled(enabled && !busy, theme::quiet_button("Run with reviewed sources"))
-                            .on_hover_text("This run can read the reviewed script and selected approved Custom audio effect. Draft text stays private.")
+                        && ui.add_enabled(enabled && !busy, theme::quiet_button(loc("Run with reviewed sources")))
+                            .on_hover_text(loc("This run can read the reviewed script and selected approved Custom audio effect. Draft text stays private."))
                             .clicked()
                     {
                         intent = Some(Intent::RunWithSources(shared_custom_device));
                     }
                 } else if let Some(approval) = &self.pending_approval {
                     if ui
-                        .add_enabled(!approval.cancelled, theme::quiet_button("Cancel approval"))
+                        .add_enabled(!approval.cancelled, theme::quiet_button(loc("Cancel approval")))
                         .clicked()
                     {
                         intent = Some(Intent::Revoke);
@@ -2147,7 +2152,7 @@ impl ScriptPanel {
                     && ui
                         .add_enabled(
                             enabled && !busy,
-                            theme::quiet_button("Approve and remember on this PC"),
+                            theme::quiet_button(loc("Approve and remember on this PC")),
                         )
                         .clicked()
                 {
@@ -2174,7 +2179,7 @@ impl ScriptPanel {
                     let completed = confirmation.staged.completed_host_requests();
                     if completed > 0 {
                         ui.strong(format!("Host request {}", completed + 1));
-                        ui.label("The script used earlier results. Cancelling stops here and keeps completed operations.");
+                        ui.label(loc("The script used earlier results. Cancelling stops here and keeps completed operations."));
                     }
                     host_tools::prompt(ui, name, args)
                 } else if let Some(action) = confirmation.staged.midi_controller_action() {
@@ -2290,9 +2295,9 @@ impl ScriptPanel {
                     };
                     if available {
                         ui.colored_label(theme::DANGER, format!("{verb} one project edit?"));
-                        ui.label(theme::secondary(
+                        ui.label(theme::secondary(loc(
                             "This can change an edit made outside this script.",
-                        ));
+                        )));
                     } else {
                         ui.label(format!(
                             "{verb} is unavailable. The project will stay unchanged."
@@ -2318,7 +2323,9 @@ impl ScriptPanel {
                                 ),
                             );
                         } else {
-                            ui.strong("Import the selected instrument into a new Mosaic track?");
+                            ui.strong(loc(
+                                "Import the selected instrument into a new Mosaic track?",
+                            ));
                         }
                     }
                     let saves_presets = confirmation.staged.saves_multisample_presets();
@@ -2329,10 +2336,10 @@ impl ScriptPanel {
                             .as_ref()
                             .and_then(|review| review.preset_paths.as_ref())
                     {
-                        ui.label("Save generated presets and copies of their samples.");
+                        ui.label(loc("Save generated presets and copies of their samples."));
                         ui.label(format!("Samples · {}", paths[0]));
                         ui.label(format!("Mosaic Packs · {}", paths[1]));
-                        ui.small("Project undo keeps the saved library files.");
+                        ui.small(loc("Project undo keeps the saved library files."));
                     }
                     if !operations.is_empty() {
                         ui.colored_label(
@@ -2347,9 +2354,9 @@ impl ScriptPanel {
                     for (operation, count) in counts {
                         ui.label(format!("{operation} × {count}"));
                     }
-                    ui.label(theme::secondary(
+                    ui.label(theme::secondary(loc(
                         "Confirm to apply the entire run in one undo step.",
-                    ));
+                    )));
                     if saves_presets {
                         ["Confirm edits and save presets", "Cancel"]
                     } else if operations.is_empty() {
@@ -2376,7 +2383,7 @@ impl ScriptPanel {
                 .as_ref()
                 .filter(|inspection| inspection.stamp == session.stamp())
             {
-                ui.collapsing("Tool declaration", |ui| {
+                ui.collapsing(loc("Tool declaration"), |ui| {
                     if let Some(tool) = &inspection.tool {
                         ui.label(theme::strong(display_source(&tool.name), 14.0));
                         if !tool.description.is_empty() {
@@ -2389,7 +2396,7 @@ impl ScriptPanel {
                             ));
                         }
                     } else {
-                        ui.label("This script declares no tool.");
+                        ui.label(loc("This script declares no tool."));
                     }
                 });
             }
@@ -2407,14 +2414,14 @@ impl ScriptPanel {
                             && !busy
                             && inspection.stamp == session.stamp()
                             && event_watch::has_supported_listener(inspection),
-                        theme::quiet_button("Start event watch"),
+                        theme::quiet_button(loc("Start event watch")),
                     )
                     .clicked()
                 {
                     intent = Some(Intent::StartWatch);
                 }
                 ui.label(theme::secondary(
-                    "Watches playback, meter, tempo, sections, MIDI, selection and Session launches while this panel is open. Restore previews appear here. Keep changes stay in the project without an Undo step.",
+                    loc("Watches playback, meter, tempo, sections, MIDI, selection and Session launches while this panel is open. Restore previews appear here. Keep changes stay in the project without an Undo step."),
                 ));
             }
             if review.shareable_declaration().is_some()
@@ -2431,7 +2438,9 @@ impl ScriptPanel {
                 };
                 if ui
                     .add_enabled(mcp_scripting_available, theme::quiet_button(source_action))
-                    .on_hover_text("Clients can read this source and the draft that waits for it.")
+                    .on_hover_text(loc(
+                        "Clients can read this source and the draft that waits for it.",
+                    ))
                     .clicked()
                 {
                     intent = Some(Intent::ToggleSourceShare);
@@ -2442,12 +2451,15 @@ impl ScriptPanel {
                     "Available on local MCP as {}",
                     publication.declaration.mcp_name(),
                 )));
-                if ui.add(theme::quiet_button("Withdraw from MCP")).clicked() {
+                if ui
+                    .add(theme::quiet_button(loc("Withdraw from MCP")))
+                    .clicked()
+                {
                     intent = Some(Intent::Unpublish);
                 }
                 if ui.add_enabled(!busy && mcp_scripting_available,
-                    theme::quiet_button("Keep published and close review")).on_hover_text(
-                        "Keep this tool callable until withdrawn, edited, or MCP stops. Stop sharing its source."
+                    theme::quiet_button(loc("Keep published and close review"))).on_hover_text(
+                        loc("Keep this tool callable until withdrawn, edited, or MCP stops. Stop sharing its source.")
                     ).clicked() {
                     intent = Some(Intent::KeepPublished);
                 }
@@ -2471,20 +2483,20 @@ impl ScriptPanel {
                 if ui
                     .add_enabled(
                         mcp_scripting_available,
-                        theme::quiet_button("Publish to MCP"),
+                        theme::quiet_button(loc("Publish to MCP")),
                     )
-                    .on_disabled_hover_text(
+                    .on_disabled_hover_text(loc(
                         "Start the local MCP server with the scripting toolset.",
-                    )
+                    ))
                     .clicked()
                 {
                     intent = Some(Intent::Publish);
                 }
             }
-            ui.collapsing("Script arguments", |ui| {
-                ui.label(theme::secondary(
+            ui.collapsing(loc("Script arguments"), |ui| {
+                ui.label(theme::secondary(loc(
                     "JSON object. Omitted values use the script’s defaults.",
-                ));
+                )));
                 ui.add_enabled_ui(!busy, |ui| {
                     crate::theme::text_edit(
                         ui,
@@ -2501,10 +2513,10 @@ impl ScriptPanel {
             ui.horizontal(|ui| {
                 ui.spinner();
                 let button = if job.reading_result() {
-                    ui.label("Host operation completed. Reading the script result…");
+                    ui.label(loc("Host operation completed. Reading the script result…"));
                     "Cancel result"
                 } else {
-                    ui.label("Waiting for the local host…");
+                    ui.label(loc("Waiting for the local host…"));
                     "Cancel request"
                 };
                 if ui.button(button).clicked() {
@@ -2540,7 +2552,7 @@ impl ScriptPanel {
                     });
                 } else if self.watch.is_none() {
                     ui.spinner();
-                    ui.label("Stopping event watch…");
+                    ui.label(loc("Stopping event watch…"));
                 }
             });
         }
@@ -2549,7 +2561,7 @@ impl ScriptPanel {
                 let end = error.floor_char_boundary(error.len().min(OUTPUT_LIMIT));
                 ui.colored_label(theme::DANGER, display_source(&error[..end]));
                 if end < error.len() {
-                    ui.label(theme::secondary("Error shortened to 8 KiB."));
+                    ui.label(theme::secondary(loc("Error shortened to 8 KiB.")));
                 }
             }
             Some(Ok(completion)) => {

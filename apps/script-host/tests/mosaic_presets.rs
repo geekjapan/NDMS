@@ -10,6 +10,8 @@
     )
 ))]
 
+mod common;
+
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -381,11 +383,14 @@ fn published_runs_and_listeners_get_the_catalog_without_the_loader() {
     assert_eq!(result.result, json!(true));
 
     let mut listener = host.start_listeners(&session, &review, &inspected).unwrap();
-    let event = listener
-        .prepare_event(&host, &session, "beat", json!({"beat":1}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(event, listener.cancellation()).unwrap();
+    let staged = common::in_time(|| {
+        let event = listener
+            .prepare_event(&host, &session, "beat", json!({"beat":1}))
+            .unwrap()
+            .unwrap();
+        host.execute(event, listener.cancellation())
+    })
+    .unwrap();
     let result = listener.apply_event(&host, &mut session, staged).unwrap();
     assert_eq!(result.log, ["true"]);
     assert_eq!(session.stamp(), stamp);

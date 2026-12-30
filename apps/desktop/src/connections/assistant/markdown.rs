@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Assistant replies and manual rendering from Nota ea4778c2. See AUTHORS.
 
+use crate::settings::loc;
 use std::borrow::Cow;
 
 use eframe::egui::{self, OpenUrl, RichText, ScrollArea, Ui};
@@ -10,19 +11,26 @@ use crate::{theme, workspace_ui::documentation::reference_url};
 mod inline;
 use inline::{cells, inline, split_unescaped};
 
-pub(super) fn reply(ui: &mut Ui, answer: &str) {
-    if let Some(target) = show(ui, answer)
-        && let Some(url) = reference_url(&target)
-    {
+/// Draws an answer with its copy button. Pages open in the browser; the link to a walkthrough
+/// is returned.
+pub(super) fn reply(ui: &mut Ui, answer: &str) -> Option<String> {
+    let mut target = show(ui, answer);
+    if let Some(url) = target.as_deref().and_then(reference_url) {
         ui.ctx().open_url(OpenUrl::same_tab(url));
+        target = None;
     }
     if ui
-        .add(theme::quiet_button("Copy reply"))
-        .on_hover_text("Copy the original Markdown")
+        .add(theme::quiet_button(loc("Copy reply")))
+        .on_hover_text(crate::settings::loc("Copy the original Markdown"))
         .clicked()
     {
         ui.ctx().copy_text(answer.to_owned());
     }
+    target
+}
+
+fn followable(target: &str) -> bool {
+    target.starts_with(super::manual::SHOW_ME) || reference_url(target).is_some()
 }
 
 pub(super) fn show(ui: &mut Ui, markdown: &str) -> Option<String> {
@@ -286,7 +294,8 @@ fn show_table<'a>(
                 .show(ui, |ui| {
                     for (row, line) in rows.enumerate() {
                         for cell in cells(line) {
-                            ui.allocate_ui(egui::vec2(cell_width, 0.0), |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(cell_width);
                                 target = inline(ui, cell, row == 0).or(target.take());
                             });
                         }

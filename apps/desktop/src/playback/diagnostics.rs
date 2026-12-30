@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::settings::loc;
 use crate::settings::{ConnectionPage, Language};
 
 const TICKS: u32 = 50;
@@ -164,7 +165,7 @@ impl Playback {
                     };
                     self.diagnostics.tone_failed = !playing && self.diagnostics.tone.is_none();
                 }
-                ui.label(secondary("Main · 440 Hz · −14 dBFS"));
+                ui.label(secondary(loc("Main · 440 Hz · −14 dBFS")));
                 if self.diagnostics.tone_failed {
                     ui.colored_label(DANGER, language.text("Could not start the test tone."));
                 }

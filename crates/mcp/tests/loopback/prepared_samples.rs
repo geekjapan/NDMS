@@ -289,11 +289,11 @@ pub(super) fn review_sample(
 ) -> Value {
     let before = session.stamp();
     let client = Client(server.local_addr());
+    server.poll(session);
     thread::scope(|scope| {
         let call = scope.spawn(move || client.tool(tool, args, None));
-        let deadline = Instant::now() + TIMEOUT;
         let mut reviews = 0;
-        while !call.is_finished() && Instant::now() < deadline {
+        while !call.is_finished() {
             server.poll_with_host_requests(
                 session,
                 TransportView::default(),

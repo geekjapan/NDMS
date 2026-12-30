@@ -90,11 +90,12 @@ fn arrangement_import_reuses_target_adds_default_rhythm_and_reopens_without_the_
     assert_eq!(lead["notes"][0]["start"], 1.0);
     assert_eq!(lead["notes"][0]["length"], 0.5);
     assert_eq!(lead["notes"][0]["pitch"], 60);
-    assert_eq!(lead["notes"][0]["channel"], 3);
+    // MidiFileReader.cs:103 drops the file's channel.
+    assert!(lead["notes"][0]["channel"].is_null());
     let rhythm = &imported["tracks"][2];
     assert_eq!(rhythm["instrument"]["kind"], 12);
     assert_eq!(rhythm["midiClips"][0]["name"], "Parts · Part 2");
-    assert_eq!(rhythm["midiClips"][0]["notes"][0]["channel"], 10);
+    assert!(rhythm["midiClips"][0]["notes"][0]["channel"].is_null());
     let id = session.clip_id(target, ClipKind::Midi, 0).unwrap();
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &before);

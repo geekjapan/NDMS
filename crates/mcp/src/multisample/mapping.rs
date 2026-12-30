@@ -11,42 +11,62 @@ use ndms_project::PreparedAudio;
 use serde_json::{Value, json};
 
 use super::MultisampleSource;
+use crate::mosaic_escape;
 use crate::tools::kit_tools::midi_note;
 
 const DYNAMICS: [&str; 10] = [
     "pppp", "ppp", "pp", "p", "mp", "mf", "f", "ff", "fff", "ffff",
 ];
 const INTENSITY: [&str; 6] = ["soft", "med", "medium", "mid", "hard", "loud"];
+const RANDOM_NO_REPEAT: u8 = 2;
 
 pub(crate) struct Proposal<'a> {
     pub instruments: Vec<Instrument<'a>>,
     pub octave_shift: i16,
     pub octave_verdict: String,
+    pub(super) octave_check: OctaveCheck,
+}
+
+/// What the pitch detector was asked about the octave numbers of the names.
+#[derive(Default)]
+pub(super) struct OctaveCheck {
+    /// The notes that the names of the probed files spell.
+    pub named: Vec<i16>,
+    /// Probed files in which a pitch was heard.
+    pub heard: usize,
 }
 
 pub(crate) struct Instrument<'a> {
     pub name: String,
-    files: Vec<Region<'a>>,
-    layers: Vec<String>,
-    gaps: BTreeSet<i16>,
+    pub(super) files: Vec<Region<'a>>,
+    pub(super) layers: Vec<String>,
+    pub(super) gaps: BTreeSet<i16>,
 }
 
-struct Region<'a> {
-    source: usize,
-    name: &'a str,
-    note: Option<i16>,
-    method: &'static str,
-    layer: String,
-    rr: u8,
-    release: bool,
-    confidence: u8,
-    duplicate: bool,
-    keys: [i16; 2],
-    velocity: [u8; 2],
+pub(super) struct Region<'a> {
+    pub source: usize,
+    pub name: &'a str,
+    pub note: Option<i16>,
+    /// The note as the name spells it, before the octave shift.
+    pub named: Option<i16>,
+    pub method: &'static str,
+    pub layer: String,
+    /// The name has no layer, and the file joined the softest one.
+    pub layer_guessed: bool,
+    pub rr: u8,
+    pub release: bool,
+    pub confidence: u8,
+    pub duplicate: bool,
+    pub keys: [i16; 2],
+    pub velocity: [u8; 2],
+    /// It covers a key more than two semitones away.
+    pub stretched: bool,
+    /// The next root of its set is more than five semitones away.
+    pub near_gap: bool,
 }
 
 impl Region<'_> {
-    fn used(&self) -> bool {
+    pub fn used(&self) -> bool {
         self.note.is_some() && !self.duplicate
     }
 }
@@ -74,13 +94,8 @@ fn parse_name(source: usize, name: &str) -> (String, Region<'_>) {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     let tokens: Vec<_> = stem
         .to_lowercase()
-        .split(|ch: char| ch.is_whitespace() || matches!(ch, '_' | '.' | '(' | ')' | '[' | ']'))
-        .flat_map(|part| {
-            if note_token(part).is_some() {
-                vec![part]
-            } else {
-                part.split('-').collect()
-            }
+        .split(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '_' | '-' | '.' | '(' | ')' | '[' | ']')
         })
         .filter(|token| !token.is_empty())
         .map(str::to_owned)
@@ -94,14 +109,18 @@ fn parse_name(source: usize, name: &str) -> (String, Region<'_>) {
         source,
         name,
         note: pitch.map(|(_, note)| note),
+        named: None,
         method: if pitch.is_some() { "name" } else { "" },
         layer: String::new(),
+        layer_guessed: false,
         rr: 0,
         release: false,
         confidence: if pitch.is_some() { 98 } else { 0 },
         duplicate: false,
         keys: [0, 127],
         velocity: [0, 127],
+        stretched: false,
+        near_gap: false,
     };
     let mut stem = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
@@ -158,6 +177,7 @@ fn parse_name(source: usize, name: &str) -> (String, Region<'_>) {
         region.confidence = 95;
         stem.remove(index);
     }
+    region.named = region.note;
     let name = if stem.is_empty() {
         if region.method == "name" && region.layer.is_empty() && region.rr == 0 && !region.release {
             region.confidence = 90;
@@ -193,26 +213,33 @@ fn octave_probes<'a, 'b>(parsed: &'a [(String, Region<'b>)]) -> Vec<&'a Region<'
     }
 }
 
+/// The files whose pitch the mapping needs: the octave probes, then those without a note.
+pub(super) fn pitch_wanted<'a>(names: impl Iterator<Item = &'a str>) -> Vec<usize> {
+    let parsed: Vec<_> = names
+        .enumerate()
+        .map(|(index, name)| parse_name(index, name))
+        .collect();
+    let unnamed = parsed
+        .iter()
+        .map(|(_, region)| region)
+        .filter(|region| region.note.is_none());
+    octave_probes(&parsed)
+        .into_iter()
+        .chain(unnamed)
+        .map(|region| region.source)
+        .collect()
+}
+
 pub(super) fn pitch_estimates(
     sources: &[MultisampleSource],
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<Option<f64>>, &'static str> {
-    let parsed: Vec<_> = sources
-        .iter()
-        .enumerate()
-        .map(|(index, source)| parse_name(index, &source.name))
-        .collect();
     let mut estimates = vec![None; sources.len()];
-    for region in octave_probes(&parsed).into_iter().chain(
-        parsed
-            .iter()
-            .map(|(_, region)| region)
-            .filter(|region| region.note.is_none()),
-    ) {
+    for source in pitch_wanted(sources.iter().map(|source| source.name.as_str())) {
         if cancelled() {
             return Err("The sample selection is no longer active");
         }
-        estimates[region.source] = detect_pitch(&sources[region.source].audio);
+        estimates[source] = detect_pitch(&sources[source].audio);
     }
     Ok(estimates)
 }
@@ -227,6 +254,7 @@ pub(super) fn map_estimates<'a>(
         .enumerate()
         .map(|(index, name)| parse_name(index, name))
         .collect();
+    let mut octave_check = OctaveCheck::default();
     let (octave_shift, octave_verdict) = if let Some(shift) = octave {
         (
             shift,
@@ -238,7 +266,8 @@ pub(super) fn map_estimates<'a>(
             .into(),
         )
     } else {
-        let offsets: Vec<_> = octave_probes(&parsed)
+        let probes = octave_probes(&parsed);
+        let offsets: Vec<_> = probes
             .iter()
             .filter_map(|region| {
                 let heard = pitch(region.source)?;
@@ -246,6 +275,10 @@ pub(super) fn map_estimates<'a>(
                 Some(((heard - named) / 12.).round_ties_even() as i16 * 12)
             })
             .collect();
+        octave_check = OctaveCheck {
+            named: probes.iter().filter_map(|region| region.note).collect(),
+            heard: offsets.len(),
+        };
         if let Some(&shift) = offsets
             .first()
             .filter(|shift| shift.abs() == 12 && offsets.iter().all(|value| value == *shift))
@@ -264,9 +297,8 @@ pub(super) fn map_estimates<'a>(
     let mut grouped = BTreeMap::<String, Vec<Region<'_>>>::new();
     for (name, mut region) in parsed.drain(..) {
         if let Some(note) = &mut region.note {
-            if region.method == "name" {
-                *note = (*note + octave_shift).clamp(0, 127);
-            }
+            // A MIDI number moves with the set too (MultisampleMapper.cs:226).
+            *note = (*note + octave_shift).clamp(0, 127);
         } else if let Some(heard) = pitch(region.source) {
             let note = heard.round_ties_even();
             region.note = Some((note as i16).clamp(0, 127));
@@ -275,20 +307,17 @@ pub(super) fn map_estimates<'a>(
         }
         grouped.entry(name).or_default().push(region);
     }
+    // A single file whose stem extends a real instrument's stem is a take of it. The longest
+    // such stem wins.
     let stragglers: Vec<_> = grouped
         .iter()
         .filter(|(_, files)| files.len() == 1)
         .filter_map(|(small, _)| {
-            grouped
-                .iter()
-                .filter(|(large, files)| {
-                    files.len() > 1
-                        && small
-                            .strip_prefix(large.as_str())
-                            .is_some_and(|suffix| suffix.starts_with('_'))
-                })
-                .max_by_key(|(large, _)| large.len())
-                .map(|(large, _)| (small.clone(), large.clone()))
+            let (large, _) = small
+                .rmatch_indices('_')
+                .filter_map(|(end, _)| grouped.get_key_value(&small[..end]))
+                .find(|(_, files)| files.len() > 1)?;
+            Some((small.clone(), large.clone()))
         })
         .collect();
     for (small, large) in stragglers {
@@ -307,6 +336,7 @@ pub(super) fn map_estimates<'a>(
         instruments,
         octave_shift,
         octave_verdict,
+        octave_check,
     }
 }
 
@@ -332,11 +362,6 @@ impl<'a> Instrument<'a> {
                 })
                 .unwrap_or(0)
         };
-        let softest = files
-            .iter()
-            .filter(|region| region.note.is_some() && !region.release && !region.layer.is_empty())
-            .min_by_key(|region| layer_order(&region.layer))
-            .map(|region| region.layer.clone());
         files.sort_by_key(|region| {
             (
                 region.name.to_ascii_lowercase().contains("copy"),
@@ -345,15 +370,24 @@ impl<'a> Instrument<'a> {
         });
         let mut seen = BTreeSet::new();
         for region in &mut files {
-            if !region.release
-                && region.layer.is_empty()
-                && let Some(softest) = &softest
-            {
-                region.layer.clone_from(softest);
-            }
             if let Some(note) = region.note {
                 region.duplicate =
                     !seen.insert((note, region.layer.clone(), region.rr, region.release));
+            }
+        }
+        // A file without a layer among layered ones joins the softest layer. It is no duplicate
+        // of a file there (MultisampleMapper.cs:285-295).
+        let softest = files
+            .iter()
+            .filter(|region| region.used() && !region.release && !region.layer.is_empty())
+            .min_by_key(|region| layer_order(&region.layer))
+            .map(|region| region.layer.clone());
+        if let Some(softest) = softest {
+            for region in &mut files {
+                if region.used() && !region.release && region.layer.is_empty() {
+                    region.layer.clone_from(&softest);
+                    region.layer_guessed = true;
+                }
             }
         }
         let mut layers: Vec<_> = files
@@ -407,6 +441,7 @@ impl<'a> Instrument<'a> {
             let ordered = roots.into_iter().collect::<Vec<_>>();
             for index in indexes {
                 let root = files[index].note.expect("mapped note");
+                let far = |other: Option<&i16>| other.is_some_and(|key| root.abs_diff(*key) > 5);
                 let position = ordered.binary_search(&root).expect("note in key set");
                 let lo = if position == 0 {
                     (root - edge).max(0)
@@ -416,9 +451,14 @@ impl<'a> Instrument<'a> {
                 let hi = ordered
                     .get(position + 1)
                     .map_or((root + edge).min(127), |next| (root + next) / 2);
+                let below = position.checked_sub(1).and_then(|index| ordered.get(index));
                 files[index].keys = [lo, hi];
-                if position > 0 && !release && root - ordered[position - 1] > 5 {
-                    gaps.insert(lo - 1);
+                files[index].stretched = root - lo > 2 || hi - root > 2;
+                if !release {
+                    files[index].near_gap = far(below) || far(ordered.get(position + 1));
+                    if far(below) {
+                        gaps.insert(lo - 1);
+                    }
                 }
             }
         }
@@ -430,8 +470,14 @@ impl<'a> Instrument<'a> {
         }
     }
 
-    fn used(&self) -> impl Iterator<Item = &Region<'a>> + Clone {
+    pub(super) fn used(&self) -> impl Iterator<Item = &Region<'a>> + Clone {
         self.files.iter().filter(|region| region.used())
+    }
+
+    pub(super) fn confidence(&self) -> u8 {
+        let count = self.used().count().max(1);
+        let sum: u32 = self.used().map(|region| u32::from(region.confidence)).sum();
+        (f64::from(sum) / count as f64).round_ties_even() as u8
     }
 
     pub(super) fn has_samples(&self) -> bool {
@@ -439,15 +485,13 @@ impl<'a> Instrument<'a> {
     }
 
     pub(super) fn report(&self) -> Value {
-        let count = self.used().count();
-        let confidence: u16 = self.used().map(|region| u16::from(region.confidence)).sum();
         json!({
             "name": self.name, "files": self.files.len(),
             "roots": self.used().filter(|region| !region.release).filter_map(|region| region.note).collect::<BTreeSet<_>>().len(),
             "layers": self.layers,
             "roundRobin": self.used().map(|region| region.rr).max().unwrap_or(0),
             "releaseSamples": self.used().filter(|region| region.release).count(),
-            "confidence": if count == 0 { 0 } else { (f64::from(confidence) / count as f64).round_ties_even() as u8 },
+            "confidence": self.confidence(),
             "gaps": self.gaps.iter().map(|note| note_name(*note)).collect::<Vec<_>>(),
             "rows": self.files.iter().map(|region| json!({
                 "file": region.name, "note": region.note.map_or("—".into(), note_name),
@@ -510,7 +554,13 @@ impl<'a> Instrument<'a> {
     }
 
     pub(super) fn program(&self, collection: &str) -> (String, Vec<usize>) {
-        let mut program = format!("mosaic 1\nsource folder {collection}\n");
+        self.program_with(&format!("source folder {collection}\n"), RANDOM_NO_REPEAT)
+    }
+
+    /// A group for each velocity layer and one for the release samples. The result names the
+    /// files by their place in the returned list.
+    pub(super) fn program_with(&self, header: &str, round_robin: u8) -> (String, Vec<usize>) {
+        let mut program = format!("mosaic 1\n{header}");
         let mut sources = Vec::new();
         for (group, layer) in self
             .layers
@@ -534,12 +584,15 @@ impl<'a> Instrument<'a> {
                 .max()
                 .unwrap_or(1)
                 .max(1);
-            let name = if layer.is_none() {
-                "Release"
-            } else {
-                "Sustain"
+            let name = match layer {
+                None => "Release".to_owned(),
+                Some(layer) if self.layers.len() > 1 => {
+                    let layer = if layer.is_empty() { "—" } else { layer };
+                    mosaic_escape(&format!("Sustain · {layer}"))
+                }
+                Some(_) => "Sustain".to_owned(),
             };
-            writeln!(program, "group rr=2 seq={steps} name={name}").unwrap();
+            writeln!(program, "group rr={round_robin} seq={steps} name={name}").unwrap();
             for region in regions {
                 let file = sources.len();
                 sources.push(region.source);

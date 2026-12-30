@@ -14,6 +14,12 @@ use serde_json::{Value, json};
 use crate::{HostAction, HostRequest, HostRequestError, SfzSamples, protocol, tools};
 
 pub(crate) mod mapping;
+mod sheet;
+
+pub use sheet::{
+    MultisampleOptions, MultisampleSheet, NoteOrigin, SheetFile, SheetInstrument,
+    multisample_note_name, multisample_pitch, multisample_pitches_wanted, multisample_title,
+};
 
 const MOSAIC: i32 = 17;
 

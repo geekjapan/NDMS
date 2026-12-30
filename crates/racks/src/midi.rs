@@ -117,6 +117,7 @@ struct Held {
 #[derive(Clone, Copy)]
 struct Tagged {
     event: MidiEvent,
+    priority: u8,
     sequence: usize,
     releases_replayed_voice: bool,
 }
@@ -785,13 +786,8 @@ impl MidiRack {
                 ..event
             });
         }
-        self.pool.sort_unstable_by_key(|tag| {
-            (
-                tag.event.frame_offset,
-                priority(tag.event.kind),
-                tag.sequence,
-            )
-        });
+        self.pool
+            .sort_unstable_by_key(|tag| (tag.event.frame_offset, tag.priority, tag.sequence));
         let mut other = input
             .filter(|event| note_parts(*event).is_none())
             .peekable();
@@ -981,8 +977,25 @@ fn push_event(
     overflow: &mut Option<MidiEvent>,
 ) {
     if pool.len() < POOL_EVENTS {
+        // Releases go first on a shared frame. A note that starts and ends there keeps both
+        // edges in order, since nothing would stop it otherwise.
+        let ends_own_onset = matches!(event.kind, MidiEventKind::NoteOff { .. })
+            && pool
+                .iter()
+                .rev()
+                .take_while(|tag| tag.event.frame_offset == event.frame_offset)
+                .any(|tag| {
+                    matches!(tag.event.kind, MidiEventKind::NoteOn { .. })
+                        && same_note(tag.event, event)
+                });
+        let priority = if ends_own_onset {
+            ONSET_PRIORITY
+        } else {
+            priority(event.kind)
+        };
         pool.push(Tagged {
             event,
+            priority,
             sequence: pool.len(),
             releases_replayed_voice,
         });
@@ -990,6 +1003,9 @@ fn push_event(
         overflow.get_or_insert(event);
     }
 }
+
+/// `MidiEventKind::order_priority` of a clip note's onset.
+const ONSET_PRIORITY: u8 = 6;
 
 fn event_key(event: MidiEvent) -> (u32, u8) {
     (event.frame_offset, priority(event.kind))

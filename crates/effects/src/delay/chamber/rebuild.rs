@@ -285,6 +285,13 @@ impl Convolution {
         self.queued.is_some() || key != self.current.key && key != self.shared.failed.load(Acquire)
     }
 
+    pub fn wait_for_build(&self) {
+        while self.pending() && self.queued.is_none() && self.shared.ready.empty() {
+            assert!(!self.worker.is_finished(), "the IR worker ended");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     pub fn prepare_offline_span(&mut self, rate: f64, span: &mut usize) {
         if !self.pending() {
             return;

@@ -60,11 +60,11 @@ impl SampleLoading {
             && (matches!(self.policy, Policy::Disk)
                 || matches!(self.policy, Policy::Auto) && self.threshold > 0)
             && let Ok(reader) =
-                WavReader::open_import(file.try_clone().map_err(|_| NotaResult::InvalidArg)?, false)
+                WavReader::open_import(file.try_clone().map_err(|_| NotaResult::InvalidArg)?)
         {
             let frames = reader.len();
             let channels = reader.channels();
-            if self.streams(frames, channels) {
+            if self.streams(frames, reader.source_channels()) {
                 let source = Arc::new(DiskAudio::new(reader));
                 let overview =
                     overview::Overview::read(&source).map_err(|_| NotaResult::InvalidArg)?;

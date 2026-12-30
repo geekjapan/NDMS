@@ -2,6 +2,8 @@
 
 use std::sync::{Arc, mpsc};
 
+use crate::settings::loc;
+
 use eframe::egui::{self, Context};
 use ndms_mcp::{HostAction, HostRequest, HostRequestError, PreparedSampleLoad, SampleDestination};
 use ndms_project::PreparedAudio;
@@ -176,7 +178,7 @@ impl super::Grants {
                 continue;
             };
             if first {
-                ui.small("Share the current sample's duration, format, sound boundaries and the root note in its name. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.");
+                ui.small(loc("Share the current sample's duration, format, sound boundaries and the root note in its name. This enables edits in seconds, trimming and zero snapping. File names and paths stay private."));
                 first = false;
             }
             let name = row["name"].as_str().unwrap_or("Untitled");
@@ -273,7 +275,7 @@ impl Reviews {
         let target = destination(session, action.destination);
         let response = egui::Modal::new("mcp-sample-approval".into()).show(ctx, |ui| {
             ui.set_width(390.);
-            ui.heading("Load a sample for the local MCP client?");
+            ui.heading(loc("Load a sample for the local MCP client?"));
             ui.label(candidate.name());
             if matches!(
                 action.destination,
@@ -285,17 +287,21 @@ impl Reviews {
                     candidate.seconds()
                 ));
                 ui.label(target);
-                ui.small("If the slot already contains audio, this replaces its source.");
+                ui.small(loc(
+                    "If the slot already contains audio, this replaces its source.",
+                ));
             } else if matches!(action.destination, SampleDestination::Chamber { .. }) {
                 ui.label(target);
-                ui.small("This selects the sample as the Chamber impulse response.");
+                ui.small(loc(
+                    "This selects the sample as the Chamber impulse response.",
+                ));
             } else {
                 ui.label(format!("{target} · MIDI root {root}"));
             }
             ui.horizontal(|ui| {
-                if ui.button("Load sample").clicked() {
+                if ui.button(loc("Load sample")).clicked() {
                     Some(true)
-                } else if ui.button("Decline").clicked() {
+                } else if ui.button(loc("Decline")).clicked() {
                     Some(false)
                 } else {
                     None
