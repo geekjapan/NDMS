@@ -566,9 +566,17 @@ impl Inspector {
             let editable = !saved
                 || review.is_some()
                 || selection.feedback.as_ref().is_some_and(Result::is_err);
+            let direct_source = (edit && saved && review.is_none() && selection.draft.is_none())
+                .then(|| Review::read(session, device).ok().map(|r| r.source.clone()))
+                .flatten();
             if edit && saved && review.is_none() && selection.draft.is_none() {
-                self.request = Some(Action::Inspect { stamp, device: device.into() });
-                self.edit_script=Some((stamp,device));
+                self.request = Some(Action::Inspect {
+                    stamp,
+                    device: device.into(),
+                });
+                if direct_source.is_none() {
+                    self.edit_script = Some((stamp, device));
+                }
                 ui.ctx().request_repaint();
             }
             let button = if saved { "Edit source" } else { "Write source" };
@@ -577,22 +585,26 @@ impl Inspector {
                 && (ui
                     .add_enabled(editable, egui::Button::new(button))
                     .on_disabled_hover_text("Inspect the saved source first.")
-                    .clicked() || edit && (!saved || review.is_some()))
+                    .clicked()
+                    || edit && (!saved || review.is_some() || direct_source.is_some()))
             {
                 let baseline_source = review
                     .map(|r| r.source.clone())
+                    .or(direct_source)
                     .or_else(|| {
                         saved
                             .then(|| Review::read(session, device).ok().map(|r| r.source.clone()))
                             .flatten()
                     });
+                let initial_source = baseline_source
+                    .clone()
+                    .unwrap_or_else(|| starter(kind).to_owned());
                 selection.draft = Some(Draft {
                     stamp,
                     baseline_source,
-                    source: review
-                        .map_or_else(|| starter(kind).to_owned(), |review| review.source.clone()),
+                    patch_editor: patch::Editor::new(saved.then_some(initial_source.as_str())),
+                    source: initial_source,
                     samples: None,
-                    patch_editor: patch::Editor::new(review.map(|r| r.source.as_str())),
                     validation: None,
                     live_validation: None,
                     submitted: false,
@@ -883,7 +895,7 @@ impl Inspector {
         }
         egui::ScrollArea::vertical()
             .id_salt("custom-source-text")
-            .max_height(160.0)
+            .max_height(100.0)
             .show(ui, |ui| {
                 crate::theme::text_edit(
                     ui,
@@ -1073,7 +1085,6 @@ fn edit_source(
         };
         ui.label(RichText::new(text).color(WARNING));
     }
-    let valid = !reverted && draft.validation.as_ref().is_some_and(Result::is_ok);
     let live_ok = !reverted
         && draft
             .live_validation
@@ -1088,6 +1099,7 @@ fn edit_source(
                 draft.validation = Some(result.clone());
                 draft.live_validation = Some((result, line));
             }
+            let valid = !reverted && draft.validation.as_ref().is_some_and(Result::is_ok);
             if ui
                 .add_enabled(valid, egui::Button::new("Save source"))
                 .clicked()
@@ -1207,7 +1219,8 @@ fn source_text(
     let mut editor_id = None;
     egui::ScrollArea::vertical()
         .id_salt("custom-draft-text")
-        .max_height(220.0)
+        .min_scrolled_height(150.0)
+        .max_height(150.0)
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
@@ -1225,11 +1238,12 @@ fn source_text(
                         ui.label(label);
                     }
                 });
+                let width = ui.available_width().max(80.0);
                 let response = crate::theme::text_edit(
                     ui,
                     egui::TextEdit::multiline(&mut text)
                         .code_editor()
-                        .desired_width(f32::INFINITY),
+                        .desired_width(width),
                 );
                 editor_id = Some(response.id);
                 if response.changed() {

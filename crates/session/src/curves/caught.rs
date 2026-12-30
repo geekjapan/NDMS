@@ -167,8 +167,18 @@ impl ProjectSession {
         if caught.is_empty() {
             return self.apply_manual(expected, commands);
         }
-        self.preview(expected, commands)?;
         let mut preview = self.preview(expected, caught)?;
+        let after_commands = preview.snapshot.build_preview(
+            expected,
+            |edit| edit.apply_all(commands),
+            commands.is_empty(),
+        )?;
+        if !std::sync::Arc::ptr_eq(
+            &preview.snapshot.document,
+            &after_commands.snapshot.document,
+        ) {
+            return self.apply_manual(expected, commands);
+        }
         preview.record_history = false;
         let before = self.current.clone();
         let targets: Vec<_> = caught
@@ -244,21 +254,22 @@ mod tests {
     }
 
     #[test]
-    fn f1028_dragged_catch_undoes_to_heard_value_even_when_saved_matches() {
+    fn f1028_moved_edit_undoes_to_saved_value_while_keeping_takeover() {
         let (mut session, track) = session_with_volume_lane();
         let caught = Command::SetVolume { track, value: 0.25 };
-        let edited = Command::SetVolume { track, value: 0.5 };
+        let edited = Command::SetVolume { track, value: 0.75 };
         session
             .apply_manual_from(session.stamp(), &[caught], &[edited])
             .unwrap();
+        assert!(session.has_automation_overrides());
         assert!(session.can_undo());
-        assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.5);
+        assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.75);
 
         session.undo(session.stamp()).unwrap();
         assert!(!session.can_undo());
-        assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.25);
+        assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.5);
 
         session.redo(session.stamp()).unwrap();
-        assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.5);
+        assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.75);
     }
 }
