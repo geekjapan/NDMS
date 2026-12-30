@@ -426,17 +426,7 @@ impl ProjectSession {
 
     /// The saved value of the parameter that `command` sets.
     pub fn saved_parameter(&self, command: &Command) -> Option<f64> {
-        let (target, _) = self.recordable_parameter(command)?;
-        let edit = Candidate::new(
-            &self.current.document,
-            &self.current.ids,
-            self.stamp().generation,
-        );
-        let address = (target != AutomationTarget::MasterVolume)
-            .then(|| LaneAddress::read(&edit, target))
-            .transpose()
-            .ok()?;
-        saved_value(&edit, target, address.as_ref()).ok()
+        self.current.saved_parameter(command)
     }
 
     pub fn check_parameter_recording_start(
@@ -529,6 +519,17 @@ impl CommandSnapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn saved_parameter(&self, command: &Command) -> Option<f64> {
+        let (target, _) = self.recordable_parameter(command)?;
+        // Reading makes no identity, so the generation does not matter.
+        let edit = Candidate::new(&self.document, &self.ids, 0);
+        let address = (target != AutomationTarget::MasterVolume)
+            .then(|| LaneAddress::read(&edit, target))
+            .transpose()
+            .ok()?;
+        saved_value(&edit, target, address.as_ref()).ok()
+    }
+
     fn recordable_parameter(&self, command: &Command) -> Option<(AutomationTarget, f64)> {
         if let Some((rack, control, value)) = command.custom_rack_parameter() {
             LaneAddress::rack_custom(

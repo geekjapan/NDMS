@@ -1449,7 +1449,11 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
         return previous
             .filter(|drag| drag.from != value || automated())
             .filter(|_| ui.input(|input| input.pointer.primary_released()))
-            .map(|_| value);
+            .map(|drag| {
+                let command = Command::SetMasterPan { pan: drag.from };
+                crate::record::parameters::caught(ui.ctx(), stamp, command);
+                value
+            });
     }
     (response.changed() && value != pan && value.is_finite()).then_some(value)
 }
@@ -2445,7 +2449,6 @@ mod tests {
             assert!(map_mix_previews(&dock.ctx, stamp).next().is_none());
             assert_eq!(dock.session().track_mix_overrides(track), [!cancel, false]);
             if !cancel {
-                let next = dock.session().stamp();
                 assert_eq!(
                     dock.session().document().manifest()["tracks"][0]["volume"],
                     0.25
@@ -2454,11 +2457,10 @@ mod tests {
                     dock.session().document().manifest()["tracks"][0]["automation"],
                     project.manifest()["tracks"][0]["automation"]
                 );
+                // Returning to the value heard at the press adds no undo step
+                // (Nota EngineHistory.cpp:424-439, EngineAutomation.cpp:108-152).
                 let session = &mut dock.app.workspace.as_mut().unwrap().session;
-                let undone = session.undo(next).unwrap();
                 assert!(!session.can_undo());
-                assert_eq!(session.document().manifest(), project.manifest());
-                session.redo(undone).unwrap();
                 assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.25);
                 dock.app
                     .dispatch(crate::Action::ReenableAutomation, &dock.ctx);

@@ -480,14 +480,6 @@ impl ProjectSession {
         Ok(self.stamp)
     }
 
-    /// The curve that still plays the control set by `command`.
-    pub fn playing_lane(&self, command: &Command) -> Option<&Value> {
-        let target = ManualTarget::from_command(command)?;
-        let (owner, lane) = target.locate(&self.current)?;
-        let owner = automation_owner(self.document().manifest(), owner);
-        (!self.manual_automation.contains(&target)).then(|| &owner["automation"][lane])
-    }
-
     pub fn overridden_automation(
         &self,
         track: Option<TrackId>,

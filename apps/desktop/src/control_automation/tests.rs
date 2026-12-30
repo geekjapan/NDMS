@@ -238,15 +238,13 @@ fn f1028_pressing_an_automated_card_control_keeps_the_value_it_caught() {
                 "{case}"
             );
 
-            // A second press has no curve left to catch.
+            // A second press has no curve left to catch, and an unmoved press adds no undo step
+            // (Nota EngineHistory.cpp:424-439, EngineAutomation.cpp:108-152).
             let stamp = cards.session().stamp();
+            assert!(!cards.session().can_undo(), "{case}");
             cards.press_and_leave(at, false);
             assert_eq!(cards.session().stamp(), stamp, "{case}");
-
-            let ctx = cards.ctx.clone();
-            cards.app.dispatch(Action::Undo, &ctx);
-            assert_eq!(cards.session().document().manifest(), &original, "{case}");
-            cards.app.dispatch(Action::Redo, &ctx);
+            assert!(!cards.session().can_undo(), "{case}");
             assert_eq!(cards.session().document().manifest(), &taken, "{case}");
         }
     }

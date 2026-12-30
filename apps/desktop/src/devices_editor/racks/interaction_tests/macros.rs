@@ -948,6 +948,6 @@ fn f1028_pressing_a_rack_macro_keeps_the_value_it_caught() {
     }
     let caught = session(&app).rack_state(rack).unwrap().macro_values[0];
     assert!((caught - 0.5).abs() < 1e-6, "{caught}");
-    app.dispatch(Action::Undo, &ctx);
-    assert_eq!(session(&app).document().manifest(), &original);
+    // An unmoved press keeps the caught value without creating an undo step.
+    assert!(!session(&app).can_undo());
 }

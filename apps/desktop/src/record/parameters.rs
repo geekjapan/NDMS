@@ -34,24 +34,30 @@ pub(crate) struct ParameterRecording {
 
 /// What a press on an automated control leaves in charge when it ends without an edit.
 enum Held {
-    Value(Box<Command>, Option<EffectTouch>),
+    Value {
+        command: Box<Command>,
+        touch: Option<EffectTouch>,
+        /// What the curve played when the press took over.
+        caught: Box<Command>,
+    },
     Hosted(crate::devices_editor::HostedFocus),
 }
 
 /// Set the value of a command that a press holds.
 fn set_value(command: &mut Command, to: f32) {
-    match command {
-        Command::SetDeviceParameter { value, .. }
-        | Command::EditRack {
-            edit:
-                ndms_session::RackEdit::SetMacro {
-                    value: Some(value), ..
-                },
-            ..
-        } => *value = to.into(),
-        Command::SetCustomDeviceParameter { normalized, .. } => *normalized = to,
-        _ => unreachable!("presses set one parameter"),
-    }
+    *command = command
+        .with_parameter_value(to.into())
+        .expect("presses set one parameter");
+}
+
+const CAUGHT: &str = "ndms-automation-caught";
+
+/// Remember what a mixer control played at its press, for the edit that this frame saves.
+pub(crate) fn caught(ctx: &Context, stamp: Stamp, command: Command) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Vec<(Stamp, Command)>>(Id::new(CAUGHT))
+            .push((stamp, command));
+    });
 }
 
 struct Pass {
@@ -626,7 +632,7 @@ impl Desktop {
             .iter()
             .filter(|(stamp, ..)| *stamp == session.stamp())
             .filter_map(|(.., held)| match held {
-                Held::Value(_, touch) => *touch,
+                Held::Value { touch, .. } => *touch,
                 Held::Hosted(_) => None,
             })
             .collect();
@@ -679,7 +685,11 @@ impl Desktop {
             Press::Value(mut command, target) => heard(&command).map(|heard| {
                 set_value(&mut command, heard);
                 let touch = target.map(|(target, index)| (target, index, heard));
-                Held::Value(command, touch)
+                Held::Value {
+                    caught: command.clone(),
+                    command,
+                    touch,
+                }
             }),
         };
         self.parameter_recording
@@ -699,16 +709,16 @@ impl Desktop {
             parameter.map(|(target, _)| target)
         };
         for (stamp, _, held) in &mut self.parameter_recording.held {
-            let Held::Value(command, caught) = held else {
+            let Held::Value { command, touch, .. } = held else {
                 continue;
             };
-            if let Some((owner, touch)) = moved
+            if let Some((owner, moved)) = moved
                 && owner == *stamp
-                && let Some(caught) = caught
-                && (touch.0, touch.1) == (caught.0, caught.1)
+                && let Some(touch) = touch
+                && (moved.0, moved.1) == (touch.0, touch.1)
             {
-                *caught = touch;
-                set_value(command, touch.2);
+                *touch = moved;
+                set_value(command, moved.2);
             }
             for (owner, touched, _) in &*touches {
                 if owner == stamp
@@ -716,8 +726,8 @@ impl Desktop {
                     && let Some((target, value)) = workspace.session.recordable_parameter(touched)
                     && held == target
                 {
-                    if let Some(caught) = caught {
-                        caught.2 = value as f32;
+                    if let Some(touch) = touch {
+                        touch.2 = value as f32;
                     }
                     **command = touched.clone();
                 }
@@ -759,7 +769,9 @@ impl Desktop {
             self.edit(ctx, |session| {
                 let stamp = session.stamp();
                 match held {
-                    Held::Value(command, _) => session.apply_manual(stamp, &[*command]),
+                    Held::Value {
+                        command, caught, ..
+                    } => session.apply_manual_from(stamp, &[*caught], &[*command]),
                     Held::Hosted(focus) => session.touch_hosted_parameter(
                         stamp,
                         focus.device,
@@ -769,6 +781,48 @@ impl Desktop {
                 }
             });
         }
+    }
+
+    /// What the curves of these controls played when the hand took over: at the press if there
+    /// was one, and otherwise now.
+    pub(crate) fn caught_curves(
+        &self,
+        ctx: &Context,
+        stamp: Stamp,
+        commands: &[Command],
+    ) -> Vec<Command> {
+        let mixer = ctx
+            .data_mut(|data| data.remove_temp::<Vec<(Stamp, Command)>>(Id::new(CAUGHT)))
+            .unwrap_or_default();
+        let Some(session) = self
+            .workspace
+            .as_ref()
+            .map(|workspace| &workspace.session)
+            .filter(|session| session.stamp() == stamp)
+        else {
+            return Vec::new();
+        };
+        let pressed: Vec<_> = self
+            .parameter_recording
+            .held
+            .iter()
+            .filter_map(|(owner, _, held)| match held {
+                Held::Value { caught, .. } => Some((*owner, &**caught)),
+                Held::Hosted(_) => None,
+            })
+            .chain(mixer.iter().map(|(owner, command)| (*owner, command)))
+            .filter(|(owner, _)| *owner == stamp)
+            .map(|(_, command)| command)
+            .collect();
+        session.catch_curves(commands, |command, lane| {
+            let pressed = pressed
+                .iter()
+                .find(|pressed| session.same_parameter(pressed, command));
+            match pressed {
+                Some(pressed) => session.recordable_parameter(pressed).map(|(_, v)| v),
+                None => ndms_engine::automation_value_at(lane, self.playback.beat).map(f64::from),
+            }
+        })
     }
 
     fn record_trigger(&mut self, ctx: &Context, stamp: Stamp, command: Command, beat: f64) {
