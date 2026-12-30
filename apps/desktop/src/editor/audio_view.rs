@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::adsr_panel::{curve_text, level_text, time_text};
 use crate::song::{Channels, Waveform};
-use crate::theme::{AMBER, WELL, WaveformStyle, color};
+use crate::theme::{AMBER, WaveformStyle, color, role};
 
 pub(crate) fn waveform(
     painter: &Painter,
@@ -647,12 +647,15 @@ impl AdsrFrame {
         if let Some(handle) = edit.held {
             let text = handle.readout(a, bpm);
             let clip = painter.clip_rect().intersect(self.rect);
-            let label = painter.layout_no_wrap(text, FontId::monospace(10.0), color(AMBER));
+            // WaveChip.cs:20,27
+            let hot = role("AccentBright");
+            let label = painter.layout_no_wrap(text, FontId::monospace(10.0), hot);
             let size = label.size() + vec2(8.0, 4.0);
             if size.x <= clip.width() && size.y <= clip.height() {
                 let origin = pos2(clip.left() + 2.0, clip.top() + 2.0).min(clip.max - size);
-                painter.rect_filled(Rect::from_min_size(origin, size), 3.0, color(WELL));
-                painter.galley(origin + vec2(4.0, 2.0), label, color(AMBER));
+                let chip = Rect::from_min_size(origin, size);
+                painter.rect_filled(chip, 3.0, role("AccentSubtle"));
+                painter.galley(origin + vec2(4.0, 2.0), label, hot);
             }
         }
     }

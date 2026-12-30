@@ -28,12 +28,13 @@ impl Step {
         f64::from(self as u8) / 3.0
     }
 
+    /// ConsortViews.cs:344-354
     fn appearance(self) -> (&'static str, Color32) {
         match self {
-            Self::Note => ("Note", theme::SOLO),
-            Self::Ratchet => ("Ratchet", theme::AMBER),
-            Self::Tie => ("Tie", theme::GREEN),
-            Self::Rest => ("Rest", theme::SUBTLE),
+            Self::Note => ("Note", theme::role("VizInk")),
+            Self::Ratchet => ("Ratchet", theme::role("TextSecondary")),
+            Self::Tie => ("Tie", theme::role("TextTertiary")),
+            Self::Rest => ("Rest", theme::role("BorderDefault")),
         }
     }
 }
@@ -100,11 +101,12 @@ pub(super) fn show(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for brush in Step::BRUSHES {
-            let (name, color) = brush.appearance();
+            let (name, _) = brush.appearance();
+            // ConsortInstrumentCard.cs:605
             ui.selectable_value(
                 &mut state.brush,
                 brush,
-                RichText::new(name).color(theme::color(color)),
+                RichText::new(name).color(theme::role("TextSecondary")),
             )
             .on_hover_text("Drag across steps to paint · Alt erases");
         }
@@ -161,21 +163,31 @@ pub(super) fn show(
                     Step::Tie => "~".to_owned(),
                     Step::Rest => "·".to_owned(),
                 };
-                let ink = if i < count {
-                    theme::color(tint)
+                let ink = if i < count && step != Step::Rest {
+                    theme::role("TextPrimary")
                 } else {
-                    theme::color(theme::SUBTLE)
+                    theme::role("TextDisabled")
+                };
+                let (fill, edge) = if step == Step::Rest {
+                    (theme::role("BgSunken"), tint)
+                } else {
+                    let (fill, edge) = if i < count {
+                        (0x40, 0xE0)
+                    } else {
+                        (0x14, 0x50)
+                    };
+                    (tint.gamma_multiply_u8(fill), tint.gamma_multiply_u8(edge))
                 };
                 let border = if play == Some(i as f32) {
-                    Stroke::new(2.0, theme::color(theme::AMBER))
+                    Stroke::new(2.0, theme::role("AccentBright"))
                 } else {
-                    Stroke::new(1.0, ink.gamma_multiply(if i < count { 0.75 } else { 0.35 }))
+                    Stroke::new(1.0, edge)
                 };
                 let response = ui
                     .add_sized(
                         [width, 22.0],
                         Button::new(RichText::new(label).small().color(ink))
-                            .fill(theme::color(theme::WELL))
+                            .fill(fill)
                             .stroke(border)
                             .sense(Sense::click_and_drag()),
                     )
@@ -272,7 +284,7 @@ impl Lane<'_> {
             painter.hline(
                 rect.x_range(),
                 y,
-                Stroke::new(1.0, theme::color(theme::LINE)),
+                Stroke::new(1.0, theme::role("SurfaceCard")),
             );
         }
         let width = (rect.width() + 2.0) / row.len() as f32;
@@ -353,14 +365,15 @@ impl Lane<'_> {
                 .and_then(|stroke| stroke[i])
                 .unwrap_or_else(|| Step::read(&self.steps[i]));
             if step != Step::Rest {
+                // ConsortViews.cs:419-425
                 let opacity = if self.arp {
-                    0.38
+                    0x60
                 } else if i < self.count {
-                    1.0
+                    0xFF
                 } else {
-                    0.28
+                    0x48
                 };
-                let color = |tint| theme::color(tint).gamma_multiply(opacity);
+                let color = |token| theme::role(token).gamma_multiply_u8(opacity);
                 let y = center - pitch as f32 * 2.0;
                 let bar = egui::Rect::from_center_size(
                     egui::pos2(cell.center().x, y),
@@ -370,9 +383,9 @@ impl Lane<'_> {
                     bar,
                     2.5,
                     color(if step == Step::Tie {
-                        theme::GREEN
+                        "TextTertiary"
                     } else {
-                        theme::SOLO
+                        "VizInk"
                     }),
                 );
                 if step == Step::Ratchet {
@@ -380,7 +393,7 @@ impl Lane<'_> {
                         bar.translate(egui::vec2(0.0, 7.0))
                             .shrink2(egui::vec2(0.0, 2.0)),
                         1.0,
-                        color(theme::AMBER),
+                        color("TextSecondary"),
                     );
                 }
             }
@@ -400,7 +413,7 @@ impl Lane<'_> {
                 egui::Align2::LEFT_TOP,
                 format!("{} · {:+} st", drag.step + 1, drag.semitones),
                 egui::FontId::monospace(11.0),
-                theme::color(theme::AMBER),
+                theme::role("AccentBright"),
             );
         }
     }

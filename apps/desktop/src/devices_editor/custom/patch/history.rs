@@ -77,7 +77,13 @@ impl Editor {
 }
 
 impl Editor {
-    pub(in super::super) fn show(&mut self, ui: &mut Ui, source: &mut String, kind: Kind) -> bool {
+    pub(in super::super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        source: &mut String,
+        kind: Kind,
+        error_line: Option<usize>,
+    ) -> bool {
         self.capture(ui.ctx());
         let scope = ui.scope_builder(
             egui::UiBuilder::new().sense(egui::Sense::focusable_noninteractive()),
@@ -91,7 +97,8 @@ impl Editor {
                         .show(ui, |ui| {
                             let mut changed = false;
                             ui.collapsing("Patch JSON", |ui| {
-                                changed |= super::super::source_text(ui, self, source);
+                                changed |=
+                                    super::super::source_text(ui, self, source, kind, error_line);
                             });
                             changed | self.edit(ui, source, kind)
                         })
@@ -99,7 +106,7 @@ impl Editor {
                 } else {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.collapsing("Show script box", |ui| self.script_box(ui, source, kind));
-                        changed |= super::super::source_text(ui, self, source);
+                        changed |= super::super::source_text(ui, self, source, kind, error_line);
                     });
                 }
                 changed

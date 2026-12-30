@@ -405,7 +405,7 @@ impl ScriptPanel {
             }
             Some(Err(error)) => {
                 let end = error.floor_char_boundary(error.len().min(OUTPUT_LIMIT));
-                ui.colored_label(theme::DANGER, display_source(&error[..end]));
+                ui.colored_label(theme::role("Danger"), display_source(&error[..end]));
             }
             _ => (),
         }

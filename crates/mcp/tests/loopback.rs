@@ -198,7 +198,8 @@ fn static_theme_catalogue_requires_only_the_settings_toolset() {
 
 #[test]
 fn test_theme_validation_reports_pinned_rules_and_display_metrics() {
-    let server = McpServer::start_with_toolsets(0, Toolsets::parse("settings").unwrap()).unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("settings").unwrap()).unwrap();
     let client = Client(server.local_addr());
     let call = |theme: &str| result(&client.tool("validate_theme", json!({"theme":theme}), None));
     let catalogue = result(&client.tool("get_theme_catalogue", json!({}), None));
@@ -235,6 +236,34 @@ fn test_theme_validation_reports_pinned_rules_and_display_metrics() {
         colors
             .iter()
             .any(|warning| warning["pairing"] == "T3.7" && warning["measured"] == 0.0)
+    );
+
+    // ThemeFile.cs:131-136, once the owner shares the installed fonts.
+    let missing = |reply: Value| -> Vec<Value> {
+        let warnings = reply["warnings"].as_array().unwrap();
+        let missing = warnings.iter().filter(|row| row["kind"] == "font-missing");
+        missing.cloned().collect()
+    };
+    assert_eq!(missing(reply), Vec::<Value>::new());
+    server
+        .set_system_fonts(Some(vec!["Other Sans".into()].into()))
+        .unwrap();
+    assert_eq!(
+        missing(call(&valid)),
+        [json!({
+            "kind":"font-missing","pairing":null,"tokens":["Fixture"],"measured":0.0,"minimum":0.0,
+            "message":"values font “Fixture” is not installed — the look’s own is used instead",
+        })]
+    );
+    let family = valid.replace(
+        r#""values":"Fixture""#,
+        r#""family":" Lost ","values":"OTHER sans""#,
+    );
+    let family = missing(call(&family));
+    assert_eq!(family.len(), 1);
+    assert_eq!(
+        family[0]["message"],
+        "font “Lost” is not installed — Geist is used instead"
     );
 
     let malformed = call("{\"formatVersion\":1,,}");

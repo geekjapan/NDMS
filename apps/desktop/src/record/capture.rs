@@ -45,7 +45,7 @@ mod live_tempo;
 mod midi;
 mod slot_tempo;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub(super) use midi::host_time;
+pub(crate) use midi::host_time;
 #[cfg(all(
     test,
     any(target_os = "macos", target_os = "windows", target_os = "linux")
@@ -330,6 +330,24 @@ fn input_channels(first: u16, width: u8, available: u16) -> Result<InputChannels
     })
 }
 
+/// The controllers that each track has an automation lane for.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn automated_controllers(tracks: &Value) -> std::collections::BTreeSet<(usize, u8)> {
+    crate::song::array(tracks)
+        .iter()
+        .enumerate()
+        .flat_map(|(index, track)| {
+            crate::song::array(&track["automation"])
+                .iter()
+                .filter(|lane| lane["target"].as_u64() == Some(7))
+                .filter_map(move |lane| {
+                    let controller = lane["paramIndex"].as_u64()?;
+                    Some((index, u8::try_from(controller).ok()?))
+                })
+        })
+        .collect()
+}
+
 fn range(
     tempo: &TempoMap,
     rate: u32,
@@ -494,22 +512,6 @@ impl CaptureReport {
                 .iter()
                 .flat_map(|pass| &pass.audio)
                 .all(|audio| audio.missing_frames == 0)
-    }
-}
-
-impl super::RecordingState {
-    pub(crate) fn seed_keyboard(
-        &mut self,
-        _held: impl Iterator<Item = (Option<u64>, ndms_midi::MidiEventKind)> + Clone,
-    ) {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        for capture in self.captures_mut() {
-            if let Some(midi) = &mut capture.midi
-                && let Err(error) = midi.seed_keyboard(_held.clone())
-            {
-                capture.report.problem.get_or_insert(error);
-            }
-        }
     }
 }
 
@@ -897,10 +899,16 @@ impl Capture {
                     }
                     let channels = input.channels_for(None);
                     if channels != 0 {
-                        virtual_masks.push((index, channels));
-                        if settings.gamepad && channels & 1 != 0 {
+                        // MidiInputFilter.h:33: All-Inputs accepts non-hardware inputs regardless
+                        // of channel mask.
+                        virtual_masks.push((index, u16::MAX));
+                        if settings.gamepad {
                             pad_masks.push((index, 1));
                         }
+                    } else if physical {
+                        // RenderLiveMidi.cpp:722-727: Remote still records on port-filtered tracks
+                        // while keyboard (mask 0) does not.
+                        virtual_masks.push((index, 0));
                     }
                     if physical || channels != 0 {
                         midi_routes.push(MidiRoute {
@@ -1058,10 +1066,12 @@ impl Capture {
             None
         } else {
             Some(midi::Plan {
+                rolling_since: rolling.as_ref().and_then(|plan| plan.playing_since),
                 ports: midi_masks.into_iter().collect(),
                 mpe: settings.midi_mpe,
                 gamepad_tracks: pad_masks,
                 virtual_tracks: virtual_masks,
+                automated: automated_controllers(&session.document().manifest()["tracks"]),
             })
         };
         let config = RecordingConfig {
@@ -2172,10 +2182,30 @@ impl Capture {
         false
     }
 
-    pub(super) fn virtual_midi(&mut self, _host_time: u64, _event: ndms_midi::MidiEvent) {
+    /// Begin this take with the keys that are already down.
+    pub(super) fn hold(&mut self, _presses: &[crate::held_input::Press]) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(midi) = &mut self.midi {
+            midi.hold(_presses);
+        }
+    }
+
+    pub(super) fn hold_keyboard(&mut self, _presses: &[crate::held_input::Press]) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(midi) = &mut self.midi {
+            midi.hold_keyboard(_presses);
+        }
+    }
+
+    pub(super) fn virtual_midi(
+        &mut self,
+        _host_time: u64,
+        _input: crate::held_input::Input,
+        _event: ndms_midi::MidiEvent,
+    ) {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(midi) = &mut self.midi
-            && let Err(error) = midi.virtual_midi(_host_time, _event)
+            && let Err(error) = midi.virtual_midi(_host_time, _input, _event)
         {
             self.report.problem.get_or_insert(error);
         }
@@ -2400,6 +2430,17 @@ impl Capture {
     #[cfg(test)]
     pub(super) fn test_take_host_time(&self) -> Option<u64> {
         self.count_in.as_ref()?.clock.host_time()
+    }
+
+    /// Whether the callback has rendered the first block of this take or of its count-in.
+    #[cfg(test)]
+    fn test_take_has_begun(&self) -> bool {
+        let clock = match (&self.rolling, &self.count_in) {
+            (Some(rolling), _) => &rolling.timing.plan.clock,
+            (None, Some(count_in)) => &count_in.clock,
+            (None, None) => return false,
+        };
+        clock.host_time().is_some()
     }
 
     pub(super) fn count_in_waiting(&self) -> bool {
@@ -6283,3 +6324,9 @@ mod gamepad_tests;
     any(target_os = "macos", target_os = "windows", target_os = "linux")
 ))]
 mod keyboard_tests;
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+mod monitor_tests;

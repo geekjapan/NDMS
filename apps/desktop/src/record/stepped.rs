@@ -10,8 +10,15 @@ use crate::Desktop;
 
 /// More transport than any of these tests needs. Reaching it means that the state never came.
 const MAX_BLOCKS: usize = 1_000;
+/// The frames of one block.
+pub(crate) const BLOCK: u64 = 512;
+const CHANNELS: usize = 2;
 
-pub(crate) struct SteppedClock(ndms_io::StepClock);
+pub(crate) struct SteppedClock {
+    output: ndms_io::StepClock,
+    channels: usize,
+    heard: Vec<f32>,
+}
 
 /// The time of keyboard and gamepad input that is played now.
 pub(crate) fn host_time() -> u64 {
@@ -22,7 +29,7 @@ impl SteppedClock {
     pub(crate) fn connect(app: &mut Desktop) -> Self {
         let session = &app.workspace.as_ref().expect("open project").session;
         let output = app.playback.connect_stepped_test_clock(session);
-        Self::start(output)
+        Self::start(output, CHANNELS)
     }
 
     /// Play into a synthetic device with this many outputs.
@@ -31,18 +38,22 @@ impl SteppedClock {
         let output = app
             .playback
             .connect_stepped_test_device(session, id, channels);
-        Self::start(output)
+        Self::start(output, usize::from(channels).max(1))
     }
 
-    fn start(output: ndms_io::StepClock) -> Self {
-        let mut clock = Self(output);
+    fn start(output: ndms_io::StepClock, channels: usize) -> Self {
+        let mut clock = Self {
+            output,
+            channels,
+            heard: Vec::new(),
+        };
         clock.step();
         clock
     }
 
     /// The interleaved samples that the last step sent to the device.
     pub(crate) fn heard(&self) -> &[f32] {
-        self.0.block()
+        self.output.block()
     }
 
     /// Render blocks while the UI thread is busy, before it can look at the transport again.
@@ -52,10 +63,17 @@ impl SteppedClock {
         }
     }
 
+    /// The left channel of every block since the clock was connected.
+    pub(crate) fn heard_left(&self) -> &[f32] {
+        &self.heard
+    }
+
     /// Render one block. Keyboard and gamepad input reaches the same time.
     pub(crate) fn step(&mut self) {
-        self.0.step();
-        capture::set_host_time(Some(self.0.host_time()));
+        self.output.step();
+        self.heard
+            .extend(self.output.block().iter().step_by(self.channels));
+        capture::set_host_time(Some(self.output.host_time()));
     }
 
     /// Step until `done` holds. Journals and graphs finish between blocks, however long they take.

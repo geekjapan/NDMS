@@ -177,7 +177,7 @@ fn carry<'a>(
         return;
     };
     for entry in entries {
-        let History::Snapshot(snapshot, mix) = entry else {
+        let History::Snapshot(snapshot, mix, _) = entry else {
             continue;
         };
         // Most steps edit something else, and then a rack need not be read again.

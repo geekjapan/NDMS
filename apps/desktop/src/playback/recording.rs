@@ -32,6 +32,8 @@ pub(crate) struct ArrangementCountIn {
 pub(crate) struct ArrangementRolling {
     pub(crate) rate: u32,
     retake_frame: Option<u64>,
+    /// When the transport started, unless this take starts it over.
+    pub(crate) playing_since: Option<u64>,
     pub(crate) clock: ndms_io::RecordingClock,
     stamp: ndms_realtime::GraphStamp,
 }
@@ -299,6 +301,7 @@ impl Playback {
         Ok(ArrangementRolling {
             rate,
             stamp,
+            playing_since: self.rolling_since.filter(|_| retake_frame.is_none()),
             retake_frame,
             clock: ndms_io::RecordingClock::default(),
         })
@@ -404,7 +407,10 @@ impl Playback {
         rate: u32,
     ) -> ndms_engine::Renderer {
         let doc = Self::live_recording_document(session).unwrap();
-        let mut renderer = ndms_engine::Renderer::prepare(&doc, rate).unwrap();
+        let custom = self.custom_permissions.plan(session).unwrap();
+        let doc = custom.prepare_document(&doc).unwrap();
+        let mut renderer =
+            ndms_engine::Renderer::prepare_with_custom(&doc, rate, custom.programs()).unwrap();
         renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
         renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
         self.mixer_reader = Some((
@@ -502,6 +508,11 @@ impl Playback {
                 },
             );
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seek_recording_test_clock(&mut self, beat: f64) {
+        self.output.as_mut().unwrap().control().seek_beat(beat);
     }
 
     #[cfg(test)]

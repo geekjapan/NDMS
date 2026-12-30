@@ -327,7 +327,7 @@ impl Page {
                 });
             }
             Err(error) => {
-                ui.label(egui::RichText::new(error).color(theme::WARNING));
+                ui.label(egui::RichText::new(error).color(theme::role("Warning")));
             }
         };
     }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, DeviceKind, ProjectSession, Stamp, TrackId};
 
 use super::{Strip, StudioInput};
 use crate::settings::{Language, loc};
@@ -444,7 +444,7 @@ impl Editor {
                 let (_, canvas) = ui.allocate_space(size);
                 let origin = canvas.min - min;
                 let painter = ui.painter();
-                painter.rect_filled(canvas, 0.0, theme::WELL);
+                painter.rect_filled(canvas, 0.0, theme::role("CanvasBg"));
 
                 let positioned: BTreeMap<_, _> = nodes
                     .iter()
@@ -495,11 +495,9 @@ impl Editor {
                 for cable in &drawn {
                     let wire = cable.wire;
                     let color = if wire.from.0.is_missing() {
-                        theme::DANGER
-                    } else if wire.editable || matches!(wire.from.1, Jack::Cv | Jack::Sidechain) {
-                        wire.from.1.color()
+                        theme::role("Danger")
                     } else {
-                        theme::LINE
+                        wire.from.1.color() // ModularView.cs:2572
                     };
                     let color = if scope.is_none()
                         && wire.from.1 != Jack::Cv
@@ -528,7 +526,14 @@ impl Editor {
                         ui.ctx().request_repaint_after(Duration::from_millis(33));
                     }
                     let stroke = if cables.hot(wire) {
-                        Stroke::new(width + 1.0, theme::color(theme::INK))
+                        Stroke::new(
+                            width + 1.0,
+                            theme::role(if wire.from.1 == Jack::Cv {
+                                "AccentBright"
+                            } else {
+                                "TextPrimary"
+                            }),
+                        )
                     } else {
                         Stroke::new(width, color)
                     };
@@ -571,6 +576,7 @@ impl Editor {
                 }
 
                 let mut cv_control = None;
+                let tracks = crate::song::array(&session.document().manifest()["tracks"]);
                 for (node, placement) in &nodes {
                     let rect = positioned[&node.id].1;
                     if !ui.is_rect_visible(rect.expand(JACK_RADIUS)) {
@@ -624,20 +630,38 @@ impl Editor {
                         || selected.is_some() && node.owner == selected,
                         |id| id == node.id,
                     );
-                    painter.rect_filled(rect, 6.0, theme::PANEL);
-                    painter.rect_filled(
-                        header,
-                        6.0,
-                        if active {
-                            theme::SELECTED
+                    // ModularView.cs:1456, 1588, 1621
+                    painter.rect_filled(rect, 6.0, theme::role("SurfaceRaised"));
+                    let grey = || theme::role("TextTertiary").gamma_multiply_u8(0x1A);
+                    // ModularView.cs:1468-1473, ModularView.Global.cs:195
+                    let head = if scope.is_none() {
+                        node.owner
+                            .and_then(|owner| session.track_index(owner))
+                            .map_or_else(grey, |track| {
+                                let index = crate::song::track_palette_index(tracks, track);
+                                theme::track_color(index).gamma_multiply_u8(0x25)
+                            })
+                    } else if let Some((_, _, controls)) = device {
+                        if controls.bypassed {
+                            theme::role("SurfaceCard")
                         } else {
-                            theme::CONTROL
-                        },
-                    );
+                            match controls.stage {
+                                DeviceKind::Instrument => theme::ink(0x6D8FB5),
+                                DeviceKind::Audio => theme::role("Sage"),
+                                DeviceKind::Midi => theme::ink(0x9B7FA6),
+                            }
+                            .gamma_multiply_u8(0x3D)
+                        }
+                    } else if matches!(node.id, NodeId::Modulator(..)) {
+                        theme::role("Accent").gamma_multiply_u8(0x28)
+                    } else {
+                        grey()
+                    };
+                    painter.rect_filled(header, 6.0, head);
                     painter.rect_stroke(
                         rect,
                         6.0,
-                        Stroke::new(1.0, if active { theme::SOLO } else { theme::LINE }),
+                        Stroke::new(1.0, theme::role(if active { "Accent" } else { "Seam" })),
                         egui::StrokeKind::Inside,
                     );
                     let mut title = header.shrink2(egui::vec2(8.0, 0.0));
@@ -650,7 +674,14 @@ impl Editor {
                         Align2::LEFT_CENTER,
                         title_text.as_ref(),
                         theme::readable(13.0),
-                        theme::INK,
+                        // ModularView.cs:1488, ModularView.Global.cs:173
+                        theme::role(if matches!(node.id, NodeId::MissingMidi(..)) {
+                            "TextDisabled"
+                        } else if device.is_some_and(|(_, _, controls)| controls.bypassed) {
+                            "TextTertiary"
+                        } else {
+                            "TextPrimary"
+                        }),
                     );
                     if let Some(detail) = graph.rack_details.get(&node.id) {
                         header_response
@@ -661,7 +692,7 @@ impl Editor {
                             Align2::LEFT_CENTER,
                             detail,
                             theme::readable(11.0),
-                            theme::MUTED,
+                            theme::role("TextTertiary"),
                         );
                     }
                     for step in [5.0, 9.0, 13.0] {
@@ -670,7 +701,7 @@ impl Editor {
                                 rect.right_bottom() - egui::vec2(step, 2.0),
                                 rect.right_bottom() - egui::vec2(2.0, step),
                             ],
-                            Stroke::new(1.0, theme::SUBTLE),
+                            Stroke::new(1.0, theme::role("TextTertiary")),
                         );
                     }
 
@@ -856,7 +887,7 @@ impl Editor {
                                 },
                                 loc(jack.name()),
                                 theme::readable(11.0),
-                                theme::MUTED,
+                                theme::role("TextTertiary"),
                             );
 
                             let cv_source = jack == Jack::Cv
@@ -1169,7 +1200,7 @@ impl Editor {
             ui.painter().rect_stroke(
                 viewport.inner_rect,
                 3.,
-                Stroke::new(2., theme::SOLO),
+                Stroke::new(2., theme::role("Accent")),
                 egui::StrokeKind::Inside,
             );
             if ui.input(|i| i.focused && i.pointer.primary_released()) {

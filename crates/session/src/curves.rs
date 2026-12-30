@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub(crate) mod builtin;
+pub(crate) mod caught;
 pub(crate) mod mapping;
 pub(crate) mod overrides;
 mod rack_lanes;

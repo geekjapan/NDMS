@@ -38,7 +38,7 @@ pub(crate) fn track_key(
     commands: &mut Vec<Command>,
 ) {
     let key = ui
-        .add_sized(size, state_button("", cued, GREEN))
+        .add_sized(size, accent_key("", cued))
         .on_hover_text(loc("Route to Cue"));
     key.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -48,7 +48,12 @@ pub(crate) fn track_key(
             format!("Cue {name}"),
         )
     });
-    let color = crate::theme::color(if cued { GREEN } else { MUTED });
+    // CueKey.cs:56-58.
+    let color = crate::theme::role(if cued {
+        "TextOnAccent"
+    } else {
+        "TextSecondary"
+    });
     let center = key.rect.center();
     let band = [
         (-4.0, 2.0),
@@ -100,13 +105,14 @@ pub(super) fn strip(
 
             let (text, hint) = match output {
                 Output::Disabled => (
-                    secondary(loc("No Cue output")).color(WARNING),
+                    secondary(loc("No Cue output")).color(crate::theme::role("Warning")),
                     "Set a separate Cue pair in audio output settings.".to_owned(),
                 ),
                 Output::Unavailable(pair) => {
                     let pair = crate::playback::channel_label(*pair);
                     (
-                        secondary(format!("{pair} unavailable")).color(WARNING),
+                        secondary(format!("{pair} unavailable"))
+                            .color(crate::theme::role("Warning")),
                         format!("Cue output {pair} is configured but unavailable."),
                     )
                 }

@@ -323,9 +323,9 @@ fn overview(ui: &mut Ui, language: Language, points: &VecDeque<Point>, range: u3
         ));
         ui.label(
             digits(format!("{} · {xruns}", tr("Audio dropouts")), 12.0).color(if xruns > 0 {
-                DANGER
+                role("Danger")
             } else {
-                INK
+                role("TextHeading") // DspMonitor.cs:183
             }),
         );
     });
@@ -405,7 +405,7 @@ fn chart<'a>(
     let plot = ui.painter_at(rect);
     for percent in [0.0, 0.5, 1.0] {
         let y = egui::lerp(rect.y_range(), 1.0 - percent);
-        plot.hline(rect.x_range(), y, Stroke::new(1.0, LINE));
+        plot.hline(rect.x_range(), y, Stroke::new(1.0, role("Rule")));
     }
     let points: Vec<_> = points.collect();
     let x = |time| egui::lerp(rect.x_range(), ((time - start) / f64::from(range)) as f32);
@@ -437,6 +437,8 @@ fn chart<'a>(
         ui.data_mut(|data| data.insert_temp(response.id, selected));
     }
     let inspected = hover.or_else(|| response.has_focus().then_some(selected));
+    // DspGraph.cs:80-97
+    let [load, dropout, cursor] = ["Warning", "Danger", "TextPrimary"].map(role);
     let mut previous = None;
     for (index, point) in points.iter().enumerate() {
         let left = x(point.time);
@@ -446,18 +448,25 @@ fn chart<'a>(
         if !point.starts_stream
             && let (Some(from), Some(to)) = (previous, current)
         {
-            plot.line_segment([from, to], Stroke::new(1.5, WARNING));
+            plot.line_segment([from, to], Stroke::new(1.5, load));
         }
         previous = current;
         if point.xruns > 0 {
-            plot.vline(left, rect.y_range(), Stroke::new(1.5, DANGER));
+            plot.vline(left, rect.y_range(), Stroke::new(1.5, dropout));
         } else if inspected == Some(index) {
-            plot.vline(left, rect.y_range(), Stroke::new(1.0, MUTED));
+            plot.vline(left, rect.y_range(), Stroke::new(1.0, cursor));
         }
         if let Some(at) = current
             && (inspected == Some(index) || index + 1 == points.len())
         {
-            plot.circle_filled(at, 2.5, WARNING);
+            let ink = if point.xruns > 0 {
+                dropout
+            } else if inspected == Some(index) {
+                cursor
+            } else {
+                load
+            };
+            plot.circle_filled(at, 2.5, ink);
         }
     }
     ui.horizontal(|ui| {

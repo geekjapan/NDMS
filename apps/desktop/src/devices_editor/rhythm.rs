@@ -628,7 +628,8 @@ fn sample_drop(ui: &Ui, response: &Response, chain: Machine<'_>, voice: u8) {
         ui.painter().rect_stroke(
             rect,
             2.,
-            Stroke::new(1.5, theme::color(theme::GREEN)),
+            // RhythmInstrumentCard.cs:287.
+            Stroke::new(1.5, theme::role("TextTertiary")),
             StrokeKind::Inside,
         );
     }
@@ -978,7 +979,8 @@ fn sound_graph(
 
     let painter = ui.painter();
     painter.rect_filled(rect, 3, theme::color(theme::WELL));
-    let ink = theme::color(theme::GREEN);
+    // RhythmViews.cs:159, 270 and 280-289.
+    let ink = theme::role("VizInk");
     if sample {
         painter.rect_filled(
             Rect::from_min_max(
@@ -996,7 +998,9 @@ fn sound_graph(
             let amplitude = rect.height() * 0.45;
             let columns = rect.width().ceil().max(1.) as usize;
             let line = Stroke::new(1., theme::color(theme::INK).gamma_multiply(0.72));
+            let outside = Stroke::new(1., theme::role("TextDisabled"));
             for i in 0..columns {
+                let at = (i as f32 + 0.5) / columns as f32;
                 let [lo, hi] = wave.peaks(
                     wave.frames() * i / columns,
                     wave.frames() * (i + 1) / columns,
@@ -1004,18 +1008,33 @@ fn sound_graph(
                 painter.vline(
                     rect.left() + i as f32,
                     mid - amplitude * hi.min(1.)..=mid - amplitude * lo.max(-1.),
-                    line,
+                    if (values[0]..=end(values)).contains(&at) {
+                        line
+                    } else {
+                        outside
+                    },
                 );
             }
         }
-        for fraction in [
+        let held = gesture
+            .filter(|_| input.down)
+            .map(|gesture| usize::from(!gesture.first));
+        for (line, fraction) in [
             Some(values[0]),
             Some(end(values)),
             position.filter(|p| (0.0..=1.0).contains(p)),
         ]
         .into_iter()
         .flatten()
+        .enumerate()
         {
+            let ink = if line == 2 {
+                theme::role("TextSecondary")
+            } else if held == Some(line) {
+                theme::role("Accent")
+            } else {
+                ink
+            };
             painter.vline(
                 rect.left() + rect.width() * fraction,
                 rect.y_range(),
@@ -1681,16 +1700,16 @@ fn update_gesture(gesture: &mut Gesture, cells: &[Cell; STEPS], at: Pos2) {
 }
 
 fn paint_cell(ui: &Ui, cell: &Cell, index: usize, step: RhythmStep, head: bool) {
-    let green = theme::color(theme::GREEN);
-    let active = if step.accent {
-        theme::color(theme::AMBER)
+    // RhythmViews.cs:411-433.
+    let active = theme::role(if step.accent {
+        "AccentBright"
     } else {
-        green
-    };
-    let dark = theme::color(if index.is_multiple_of(4) {
-        theme::GRID
+        "Accent"
+    });
+    let dark = theme::role(if index.is_multiple_of(4) {
+        "Groove"
     } else {
-        theme::WELL
+        "BgSunken"
     });
     let fill = match step {
         RhythmStep { on: false, .. } => dark,
@@ -1698,22 +1717,27 @@ fn paint_cell(ui: &Ui, cell: &Cell, index: usize, step: RhythmStep, head: bool) 
             accent: false,
             velocity,
             ..
-        } if velocity < QUIET_BELOW => theme::mix(dark, green, 0.4),
+        } if velocity < QUIET_BELOW => theme::role("AccentSoft"),
         _ => active,
     };
     let painter = ui.painter();
     painter.rect_filled(cell.step.rect, 2, fill);
     let velocity = cell.velocity.rect;
-    painter.rect_filled(velocity, 2, dark);
+    painter.rect_filled(velocity, 2, theme::role("Rule"));
     if step.on {
         let mut bar = velocity;
         bar.set_top(bar.bottom() - bar.height() * step.velocity);
-        painter.rect_filled(bar, 2, active);
+        let strength = if step.accent {
+            0xFF
+        } else {
+            (60.0 + step.velocity * 140.0).clamp(60.0, 200.0) as u8
+        };
+        painter.rect_filled(bar, 2, theme::role("VizInk").gamma_multiply_u8(strength));
     }
     for response in [&cell.step, &cell.velocity] {
         if head || response.has_focus() {
             let color = if head {
-                theme::color(theme::SOLO)
+                theme::role("TextSecondary")
             } else {
                 theme::color(theme::INK)
             };
@@ -1728,7 +1752,9 @@ fn paint_cell(ui: &Ui, cell: &Cell, index: usize, step: RhythmStep, head: bool) 
     let number = index + 1;
     if cell.step.rect.width() >= 16.0 {
         let ink = if step.on && (step.accent || step.velocity >= QUIET_BELOW) {
-            theme::color(theme::WELL)
+            theme::role("TextOnAccent")
+        } else if step.on {
+            theme::role("AccentBright")
         } else {
             theme::color(theme::INK)
         };

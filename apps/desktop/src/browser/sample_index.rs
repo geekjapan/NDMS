@@ -422,7 +422,7 @@ impl Index {
     pub(super) fn status(&self, ui: &mut Ui) {
         let tr = &Translation::shared(ui.ctx());
         if let Some(error) = self.error {
-            ui.label(theme::secondary(tr.text(error)).color(theme::WARNING));
+            ui.label(theme::secondary(tr.text(error)).color(theme::role("Warning")));
         }
         if let Some(pending) = &self.ranking {
             ui.label(theme::secondary(tr.format(

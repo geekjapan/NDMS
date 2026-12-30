@@ -4,15 +4,15 @@
 
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, MidiTimeline};
 
-use crate::{LiveMidiEvent, RenderError, TrackSource};
+use crate::{LiveMidiEvent, RenderError, TrackSource, track_cell::TrackCell};
 
 use super::{MAX_MIDI_SOURCES, allocated, push_bounded};
 
 pub(super) struct MidiRoutes {
     inputs: Vec<Vec<usize>>,
     own: Vec<Option<Vec<MidiEvent>>>,
-    merged: Vec<MidiEvent>,
-    notes: Vec<Option<NoteOwners>>,
+    merged_capacity: usize,
+    notes: Vec<Option<TrackCell<NoteOwners>>>,
 }
 
 impl MidiRoutes {
@@ -54,20 +54,23 @@ impl MidiRoutes {
             .iter()
             .map(|input| {
                 (!input.is_empty())
-                    .then(|| NoteOwners::new(wire_capacity, input.len()))
+                    .then(|| NoteOwners::new(wire_capacity, input.len()).map(TrackCell::new))
                     .transpose()
             })
             .collect::<Result<_, _>>()?;
         Ok(Some(Self {
             inputs,
             own,
-            merged: allocated(
-                capacity
-                    .checked_add(wire_capacity)
-                    .ok_or(RenderError::MidiCapacity)?,
-            )?,
+            merged_capacity: capacity
+                .checked_add(wire_capacity)
+                .ok_or(RenderError::MidiCapacity)?,
             notes,
         }))
+    }
+
+    /// Room gather needs for the events of one track.
+    pub(super) fn merged_capacity(&self) -> usize {
+        self.merged_capacity
     }
 
     pub(super) fn wires(&mut self) -> &mut [Option<Vec<MidiEvent>>] {
@@ -100,6 +103,7 @@ impl MidiRoutes {
         let (Some(next), Some(old)) = (&mut self.notes[track], &mut previous.notes[track]) else {
             return;
         };
+        let (next, old) = (next.get_mut(), old.get_mut());
         // Retain the larger allocation, even when the prepared wire has grown.
         if next.held.capacity() > old.held.capacity() {
             next.held.clear();
@@ -111,11 +115,11 @@ impl MidiRoutes {
 
     pub(super) fn continue_external_routes(
         &mut self,
-        previous: Option<&Self>,
+        mut previous: Option<&mut Self>,
         tracks: &[TrackSource],
     ) -> bool {
         for (receiver, inputs) in self.inputs.iter().enumerate() {
-            let Some(owners) = &mut self.notes[receiver] else {
+            let Some(owners) = self.notes[receiver].as_mut().map(TrackCell::get_mut) else {
                 continue;
             };
             let old_inputs = previous
@@ -135,8 +139,9 @@ impl MidiRoutes {
                 }
             }
             if let Some(old) = previous
-                .as_ref()
-                .and_then(|old| old.notes[receiver].as_ref())
+                .as_mut()
+                .and_then(|old| old.notes[receiver].as_mut())
+                .map(TrackCell::get_mut)
             {
                 owners.next = old.next;
                 for &event in old
@@ -191,8 +196,8 @@ impl MidiRoutes {
         true
     }
 
-    pub(super) fn restore_local_expression(&self, track: usize, wire: &mut SourceWire) {
-        let Some(owners) = &self.notes[track] else {
+    pub(super) fn restore_local_expression(&mut self, track: usize, wire: &mut SourceWire) {
+        let Some(owners) = self.notes[track].as_mut().map(TrackCell::get_mut) else {
             return;
         };
         for pitch in 0..128 {
@@ -213,7 +218,7 @@ impl MidiRoutes {
     }
 
     pub(super) fn reset(&mut self, preserve_live: bool) {
-        for owner in self.notes.iter_mut().flatten() {
+        for owner in self.notes.iter_mut().flatten().map(TrackCell::get_mut) {
             owner.pedals.clear();
             owner.opening.clear();
             owner.disconnected_pitches = 0;
@@ -225,42 +230,45 @@ impl MidiRoutes {
         }
     }
 
-    pub(super) fn gather(
-        &mut self,
+    /// # Safety
+    /// No other thread may gather this track at the same time.
+    pub(super) unsafe fn gather<'s>(
+        &self,
+        merged: &'s mut Vec<MidiEvent>,
         track: usize,
         live: &[LiveMidiEvent],
         suppress_note_replays: bool,
-        (external, wire_note_releases): (bool, bool),
-        custom_instrument: bool,
+        (external, wire_note_releases, custom_instrument): (bool, bool, bool),
         timeline: Option<&MidiTimeline>,
-    ) -> Option<&mut Vec<MidiEvent>> {
-        self.merged.clear();
+    ) -> Option<&'s mut Vec<MidiEvent>> {
+        merged.clear();
         let inputs = &self.inputs[track];
         if inputs.is_empty() {
-            self.merged.extend(
+            merged.extend(
                 self.own[track]
                     .as_ref()?
                     .iter()
                     .copied()
                     .filter(|&event| !suppress_note_replays || !is_replayed_note(event, live)),
             );
-            return Some(&mut self.merged);
+            return Some(merged);
         }
         // Read only each source's own post-FX wire. The audio mixer can traverse
         // a different order and reciprocal MIDI sends need no topological sort.
-        let owners = self.notes[track].as_mut()?;
+        // SAFETY: the caller gathers this track alone.
+        let owners = unsafe { self.notes[track].as_ref()?.write() };
         owners.external = external;
         owners.wire_note_releases = wire_note_releases;
         let mut opening = std::mem::take(&mut owners.opening);
         let mut valid = true;
         let mut emitted_dimensions = [0_u8; 128];
         for event in opening.drain(..) {
-            let heard = self.merged.len();
-            valid &= owners.apply(event.track, event, timeline, &mut self.merged);
+            let heard = merged.len();
+            valid &= owners.apply(event.track, event, timeline, merged);
             if event.track == track {
                 // The output already heard its own track before it gained a source.
-                self.merged.truncate(heard);
-            } else if self.merged.len() != heard
+                merged.truncate(heard);
+            } else if merged.len() != heard
                 && let MidiEventKind::Expression {
                     pitch, dimension, ..
                 } = event.kind
@@ -280,7 +288,7 @@ impl MidiRoutes {
                     index,
                     0,
                     (dimensions, emitted_dimensions[usize::from(pitch)]),
-                    &mut self.merged,
+                    merged,
                 );
             }
         }
@@ -299,7 +307,7 @@ impl MidiRoutes {
                 })
                 .min_by_key(|(_, event)| (event.frame_offset, priority(*event, live)));
             let Some((wire, event)) = next else {
-                return Some(&mut self.merged);
+                return Some(merged);
             };
             cursors[wire] += 1;
             if suppress_note_replays && is_replayed_note(event, live) {
@@ -315,10 +323,10 @@ impl MidiRoutes {
                 owners.held.clear();
                 owners.pedals.clear();
                 owners.published.fill([None; 3]);
-                if !push_bounded(&mut self.merged, event) {
+                if !push_bounded(merged, event) {
                     return None;
                 }
-            } else if !owners.apply(source, event, timeline, &mut self.merged) {
+            } else if !owners.apply(source, event, timeline, merged) {
                 return None;
             }
         }

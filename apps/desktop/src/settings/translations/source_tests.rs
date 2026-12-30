@@ -54,6 +54,7 @@ const CONSTRUCTORS: &[&str] = &[
 /// Calls whose strings are looked up, or are never shown.
 const LOOKUPS: &[&str] = &["count", "loc", "t", "text", "tr"];
 const SILENT: &[&str] = &[
+    "color",
     "contains",
     "ends_with",
     "expect",
@@ -61,6 +62,7 @@ const SILENT: &[&str] = &[
     "get",
     "id_salt",
     "push_id",
+    "role",
     "starts_with",
     "with",
 ];

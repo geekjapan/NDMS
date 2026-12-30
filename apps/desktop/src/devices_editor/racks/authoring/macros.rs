@@ -580,13 +580,14 @@ impl Macros {
                     let mut position = self.values[index];
                     if graphs {
                         let label = ui.label(theme::secondary("Macro level"));
+                        let ink = theme::color(theme::AMBER);
                         let level = bar(
                             ui,
                             edit.stamp,
                             "Macro level",
                             Bar::Point(position),
                             0.001,
-                            theme::AMBER,
+                            [ink, ink, theme::role("TextPrimary")],
                             Scale::PERCENT,
                         );
                         level.hold(edit.held(RackControl::Macro), index);
@@ -786,10 +787,8 @@ impl Macros {
         let mut done = false;
         ui.horizontal_wrapped(|ui| {
             done = ui.button(crate::settings::loc("Done")).clicked();
-            ui.colored_label(
-                theme::color(theme::SOLO),
-                format!("Mapping Macro {}", index + 1),
-            );
+            // RackCard.Chains.cs:486
+            ui.colored_label(theme::role("Teal"), format!("Mapping Macro {}", index + 1));
             if !self.names[index].is_empty() {
                 ui.add(egui::Label::new(&self.names[index]).truncate());
             }
@@ -882,11 +881,8 @@ impl Macros {
         }
         let id = ui.make_persistent_id((edit.rack, edit.stamp.revision, index, target.address));
         let response = ui.interact(row.rect, id, egui::Sense::click());
-        let color = if on_this.is_some() {
-            theme::AMBER
-        } else {
-            theme::SOLO
-        };
+        // RackCard.Chains.cs:859
+        let color = theme::role(if on_this.is_some() { "Accent" } else { "Teal" });
         let width = if response.hovered() || response.has_focus() {
             2.0
         } else {
@@ -895,7 +891,7 @@ impl Macros {
         ui.painter().rect_stroke(
             row.rect.expand(1.0),
             3,
-            Stroke::new(width, theme::color(color)),
+            Stroke::new(width, color),
             egui::StrokeKind::Inside,
         );
         let action = if on_this.is_some() {
@@ -1155,9 +1151,10 @@ fn curve_preview(ui: &mut Ui, curve: Option<MacroMapping>, position: f32) {
         )
     };
     let points = (0..=16).map(|i| point(i as f32 / 16.0)).collect();
+    // RackBars.cs:218
     ui.painter().add(egui::Shape::line(
         points,
-        Stroke::new(1.5, theme::color(theme::SOLO)),
+        Stroke::new(1.5, theme::role("VizInk")),
     ));
     ui.painter().circle_filled(
         point(position.clamp(0.0, 1.0)),

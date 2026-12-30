@@ -252,7 +252,7 @@ impl AnalysisPanel {
                 ui.label(text("Installed · Verified"));
             } else {
                 ui.colored_label(
-                    crate::theme::DANGER,
+                    crate::theme::role("Danger"),
                     format!("{} · {status}", text("Installed")),
                 );
             }

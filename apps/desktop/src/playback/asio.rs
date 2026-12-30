@@ -518,7 +518,7 @@ impl Devices {
                 )));
             }
             Some(Err(error)) => {
-                ui.label(RichText::new(error).color(DANGER));
+                ui.label(RichText::new(error).color(crate::theme::role("Danger")));
             }
             Some(Ok(drivers)) if drivers.is_empty() => {
                 ui.label(secondary(crate::settings::loc("No ASIO drivers found.")));
@@ -624,7 +624,7 @@ impl Devices {
                         "ASIO declined the sample rate. Using {}.",
                         sample_rate(info.sample_rate)
                     ))
-                    .color(WARNING),
+                    .color(crate::theme::role("Warning")),
                 );
             }
             ui.label(secondary(crate::settings::loc(
@@ -644,7 +644,7 @@ impl Devices {
             }
         }
         if let Some(fallback) = &playback.asio_fallback {
-            ui.label(RichText::new(&fallback.reason).color(WARNING));
+            ui.label(RichText::new(&fallback.reason).color(crate::theme::role("Warning")));
             if let Some(status) = playback.fallback_status() {
                 ui.label(secondary(status));
             }

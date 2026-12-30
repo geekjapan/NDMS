@@ -1293,7 +1293,7 @@ impl BrowserState {
                         (false, false)
                     };
                     if let Some(error) = &self.settings_error {
-                        ui.label(theme::secondary(error).color(theme::WARNING));
+                        ui.label(theme::secondary(error).color(theme::role("Warning")));
                     }
                     for notice in self
                         .notice
@@ -1306,12 +1306,12 @@ impl BrowserState {
                         )
                     {
                         match notice {
-                            Ok(status) => {
-                                ui.label(theme::secondary(tr.text(status)).color(theme::MUTED))
-                            }
-                            Err(error) => {
-                                ui.label(theme::secondary(tr.text(error)).color(theme::DANGER))
-                            }
+                            Ok(status) => ui.label(
+                                theme::secondary(tr.text(status)).color(theme::role("TextMuted")),
+                            ),
+                            Err(error) => ui.label(
+                                theme::secondary(tr.text(error)).color(theme::role("Danger")),
+                            ),
                         };
                     }
                     if let Some(pending) = self

@@ -138,13 +138,16 @@ pub(super) fn output_row(ui: &mut Ui, output: crate::playback::MainOutput) {
         MainOutput::FellBack(_) => secondary(&label).color(color(WARNING)),
         _ => secondary(&label),
     };
+    let translation = crate::settings::Translation::shared(ui.ctx());
+    let hint = match output {
+        MainOutput::FellBack(_) => translation.format(
+            "Output {0} on this device. Main plays on its first pair.",
+            &[&label],
+        ),
+        _ => translation.format("Sum bus {0}", &[&label]),
+    };
     ui.add(egui::Label::new(text).truncate())
-        .on_hover_text(match output {
-            MainOutput::FellBack(_) => {
-                format!("Output {label} on this device. Main plays on its first pair.")
-            }
-            _ => format!("Sum bus {label}"),
-        });
+        .on_hover_text(hint);
 }
 
 pub(super) fn send_bars(

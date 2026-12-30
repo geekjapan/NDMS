@@ -5,7 +5,7 @@
 use eframe::egui::{Align2, Color32, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 
 use super::{Chain, Controls};
-use crate::theme::{self, AMBER, GREEN, GRID, MUTED, PANEL, WELL};
+use crate::theme::{self, MUTED, WELL, role};
 
 pub(super) const SHAPES: [&str; 5] = ["Sine", "Tri", "Saw", "Sqr", "S&H"];
 pub(super) const DIVISIONS: [&str; 8] = ["2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"];
@@ -31,6 +31,7 @@ pub(super) fn show(
         let split = rect.left() + ((width - 6.) * 0.55).floor();
         (rect.with_max_x(split), rect.with_min_x(split + 6.))
     };
+    // SamplerModView.cs:59-132.
     let graph = |rect: Rect, title: &str, value: &str, color: Color32| {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 3., theme::color(WELL));
@@ -38,21 +39,21 @@ pub(super) fn show(
         painter.hline(
             plot.x_range(),
             plot.center().y,
-            Stroke::new(1., theme::color(GRID)),
+            Stroke::new(1., role("VizGrid")),
         );
         painter.text(
             rect.left_top() + vec2(6., 2.),
             Align2::LEFT_TOP,
             title,
             theme::readable(10.),
-            theme::color(MUTED),
+            role("TextTertiary"),
         );
         painter.text(
             rect.right_top() + vec2(-6., 2.),
             Align2::RIGHT_TOP,
             value,
             theme::numeric(10.),
-            theme::color(color),
+            color,
         );
         (painter, plot)
     };
@@ -62,11 +63,11 @@ pub(super) fn show(
     } else {
         format!("{:.2} Hz", 0.05 * 600_f64.powf(controls.value(30)))
     };
-    let (painter, plot) = graph(lfo, &format!("LFO · {shape}"), &rate, GREEN);
+    let (painter, plot) = graph(lfo, &format!("LFO · {shape}"), &rate, role("Teal"));
     painter.vline(
         plot.center().x,
         plot.y_range(),
-        Stroke::new(1., theme::color(GRID)),
+        Stroke::new(1., role("VizGrid")),
     );
     // Use effective controls for both rack and track previews without opening the state file on repaint.
     let params: Vec<_> = controls.params.iter().map(|param| param.value()).collect();
@@ -91,7 +92,7 @@ pub(super) fn show(
                 )
             })
             .collect();
-        painter.add(Shape::line(points, Stroke::new(1.5, theme::color(GREEN))));
+        painter.add(Shape::line(points, Stroke::new(1.5, role("Teal"))));
         if position.phase >= 0. {
             painter.circle(
                 pos2(
@@ -99,8 +100,8 @@ pub(super) fn show(
                     plot.center().y - position.value * plot.height() * 0.5,
                 ),
                 3.5,
-                theme::color(AMBER),
-                Stroke::new(1.5, theme::color(PANEL)),
+                role("AccentBright"),
+                Stroke::new(1.5, role("SurfaceCard")),
             );
             ui.ctx().request_repaint();
         }
@@ -112,7 +113,12 @@ pub(super) fn show(
     } else {
         format!("{amount:+.1} st").replace('-', "−")
     };
-    let color = if amount.abs() > 0.48 { AMBER } else { MUTED };
+    let active = amount.abs() > 0.48;
+    let color = role(if active {
+        "AccentBright"
+    } else {
+        "TextTertiary"
+    });
     let (painter, plot) = graph(pitch, "Pitch env", &label, color);
     // The time controls already store the logarithmic fractions used by the graph.
     let attack = controls.value(38).clamp(0.04, 0.9) as f32 * 0.45;
@@ -124,10 +130,10 @@ pub(super) fn show(
             -amount as f32 / 48. * plot.height() * 0.5,
         );
     let end = pos2(peak.x + plot.width() * decay, base.y);
-    let ink = theme::color(color);
+    let ink = if active { color } else { role("TextSecondary") };
     painter.add(Shape::convex_polygon(
         vec![base, peak, end],
-        ink.gamma_multiply(32. / 255.),
+        color.gamma_multiply_u8(0x20),
         Stroke::NONE,
     ));
     painter.add(Shape::line(

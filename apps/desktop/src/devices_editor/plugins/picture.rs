@@ -223,7 +223,7 @@ impl<'a> Backdrop<'a> {
         );
         let shape = Shape::Vec(vec![
             Shape::mesh(mesh),
-            Shape::rect_filled(bounds, 0.0, wash(theme::color(theme::PANEL))),
+            Shape::rect_filled(bounds, 0.0, wash(theme::role("DeviceSection"))), // NotaPalette.cs:468
         ]);
         ui.painter().set(self.layer, shape);
     }
@@ -472,7 +472,7 @@ mod tests {
         assert!(compact.contains(compact_button));
         assert!(full.bottom() < full_button.y);
         assert_eq!(compact_button, full_button);
-        assert_eq!(fill, wash(theme::color(theme::PANEL)));
+        assert_eq!(fill, wash(theme::role("DeviceSection"))); // NotaPalette.cs:468
         let brightest = Color32::WHITE.blend(fill);
         let luminance = |color: Color32| {
             let rgba = egui::Rgba::from(color);

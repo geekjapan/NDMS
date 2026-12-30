@@ -322,11 +322,10 @@ fn volt_filter_displays_only_available_rendered_audio() {
         track,
         click(text(&large, "Filter")),
     );
+    let ink = theme::role("TextAxis").gamma_multiply_u8(0x8C); // FilterGraphBase.cs:30
     let has_spectrum = |shapes: &Shapes| {
         shapes.iter().any(|shape| match &shape.shape {
-            Shape::Path(line) => {
-                line.stroke.color == egui::epaint::ColorMode::Solid(theme::SOLO.gamma_multiply(0.7))
-            }
+            Shape::Path(line) => line.stroke.color == egui::epaint::ColorMode::Solid(ink),
             _ => false,
         })
     };

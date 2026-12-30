@@ -126,10 +126,10 @@ impl Control<'_> {
 
     pub(crate) fn follow(&self, ui: &Ui, response: &Response) {
         let held = match self.reset {
-            Command::SetDeviceParameter { device, index, .. } => Some(
-                crate::devices_editor::insert_id(self.session, device)
-                    .map(|insert| (EffectTarget::Insert(insert), index as u32)),
-            ),
+            Command::SetDeviceParameter { .. } => Some(crate::devices_editor::lane_target(
+                self.session,
+                self.target,
+            )),
             Command::SetCustomDeviceParameter { .. } => Some(None),
             _ => None,
         };

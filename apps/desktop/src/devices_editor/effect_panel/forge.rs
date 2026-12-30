@@ -13,7 +13,7 @@ use super::compact::{
     Controls, LFO_DIVISIONS, PERCENT, Scale, WIDE, card_columns, cell, number_row, selector_row,
 };
 use crate::devices_editor::parameters::units::FORGE_FEEDBACK;
-use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
+use crate::theme;
 
 const AMOUNT: usize = 0;
 const ROUTING: usize = 6;
@@ -46,7 +46,7 @@ const SCOPE: usize = CURVES + 8 * POINTS;
 
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     let view = usize::from(choice(panel.value(ROUTING), 3) >= 2);
-    graph(ui, panel, view, 108.0);
+    graph(ui, panel, [view, 0], 108.0);
     output(ui, panel, controls);
 }
 
@@ -226,7 +226,7 @@ fn oversample(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
             .enumerate()
             .any(|(stage, on)| on && choice(panel.value(STAGE_TYPE + stage * STAGE_STRIDE), 5) >= 4)
     {
-        ui.label(RichText::new("Aliasing risk · Digital / Fold").color(AMBER));
+        ui.label(RichText::new("Aliasing risk · Digital / Fold").color(theme::role("Warning")));
     }
 }
 
@@ -265,7 +265,7 @@ fn curves(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, view: &View, 
             }
         ));
     }
-    graph(ui, panel, curve, height);
+    graph(ui, panel, [curve, view.stage], height);
     // Older projects carry these three (Forge.h:15-17). Nota's card has no control for them.
     ui.collapsing("Master offsets", |ui| {
         number_row(ui, |ui| {
@@ -314,7 +314,7 @@ fn stage_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage
     }
 }
 
-fn graph(ui: &mut Ui, panel: &mut Panel<'_>, view: usize, height: f32) {
+fn graph(ui: &mut Ui, panel: &mut Panel<'_>, [view, picked]: [usize; 2], height: f32) {
     let Some(plot) = panel.plot(ui, height, "Drag ↕ amount · double-click to reset") else {
         return;
     };
@@ -335,13 +335,20 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>, view: usize, height: f32) {
     };
     if let Some(scope) = preview.as_deref().or(live) {
         let bypassed = panel.card.value["bypassed"].as_bool() == Some(true);
+        // ForgeViews.cs:129
+        let main = if bypassed {
+            Some("TextDisabled")
+        } else {
+            plot.gesture.map(|_| "Accent")
+        };
         transfer(
             ui,
             plot.rect.shrink(5.0),
             scope,
-            view,
+            [view, picked],
             active_stages(panel),
             !bypassed && preview.is_none() && panel.value(LFO_DRIVE) > 0.005,
+            main,
         );
         ui.label(format!("Amount +{:.1} dB", amount * 30.0));
         if bypassed {
@@ -411,7 +418,15 @@ fn preview(ui: &Ui, panel: &Panel<'_>, amount: f64) -> Option<Arc<[f32]>> {
     Some(scope)
 }
 
-fn transfer(ui: &Ui, rect: Rect, scope: &[f32], view: usize, active: [bool; 3], modulation: bool) {
+fn transfer(
+    ui: &Ui,
+    rect: Rect,
+    scope: &[f32],
+    [view, picked]: [usize; 2],
+    active: [bool; 3],
+    modulation: bool,
+    main: Option<&'static str>,
+) {
     let p = ui.painter().with_clip_rect(rect);
     let point = |input, output: f32| {
         egui::pos2(
@@ -419,9 +434,11 @@ fn transfer(ui: &Ui, rect: Rect, scope: &[f32], view: usize, active: [bool; 3], 
             rect.center().y - (output / 2.8).clamp(-0.5, 0.5) * rect.height(),
         )
     };
-    p.vline(rect.center().x, rect.y_range(), Stroke::new(1.0, GRID));
-    p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
-    p.line_segment([point(-1.0, -1.0), point(1.0, 1.0)], Stroke::new(1.0, LINE));
+    // ForgeViews.cs:97-138
+    let axis = Stroke::new(1.0, theme::role("BorderDefault"));
+    p.vline(rect.center().x, rect.y_range(), axis);
+    p.hline(rect.x_range(), rect.center().y, axis);
+    p.line_segment([point(-1.0, -1.0), point(1.0, 1.0)], axis);
     let curve = |view: usize, modulated: bool| {
         let start = CURVES + (view * 2 + usize::from(modulated)) * POINTS;
         &scope[start..start + POINTS]
@@ -435,33 +452,40 @@ fn transfer(ui: &Ui, rect: Rect, scope: &[f32], view: usize, active: [bool; 3], 
     };
     for (stage, on) in active.into_iter().enumerate() {
         if stage + 1 != view {
+            let ink = if !on {
+                "TextDisabled"
+            } else if stage == picked {
+                "TextSecondary"
+            } else {
+                "TextTertiary"
+            };
             p.add(Shape::line(
                 path(curve(stage + 1, false)),
-                Stroke::new(1.0, MUTED.gamma_multiply(if on { 0.48 } else { 0.24 })),
+                Stroke::new(1.0, theme::role(ink)),
             ));
         }
     }
     if modulation {
         p.extend(Shape::dashed_line(
             &path(curve(view, true)),
-            Stroke::new(1.1, AMBER),
+            Stroke::new(1.1, theme::role("TextSecondary")),
             4.0,
             3.0,
         ));
     }
     let selected = curve(view, false);
-    let ink = if view == 0 || active[view - 1] {
-        SOLO
+    let ink = theme::role(main.unwrap_or(if view == 0 || active[view - 1] {
+        "VizInk"
     } else {
-        MUTED
-    };
+        "TextDisabled"
+    }));
     p.add(Shape::line(path(selected), Stroke::new(1.8, ink)));
     if scope[21] > 0.5 && scope[12].is_finite() {
         let input = scope[12].clamp(0.0, 1.0);
         let at = (input + 1.0) * 64.0;
         let before = (at as usize).min(POINTS - 2);
         let output = egui::lerp(selected[before]..=selected[before + 1], at - before as f32);
-        p.circle_filled(point(input, output), 3.0, AMBER);
+        p.circle_filled(point(input, output), 3.0, theme::role("VizInk"));
     }
 }
 
@@ -476,20 +500,28 @@ fn harmonics(ui: &mut Ui, scope: &[f32], view: usize) {
         return;
     }
     let p = ui.painter().with_clip_rect(rect);
-    p.rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    // ForgeViews.cs:176-194
+    p.rect(
+        rect,
+        3,
+        theme::role("BgSunken"),
+        Stroke::new(1.0, theme::role("GraphBorder")),
+        StrokeKind::Inside,
+    );
     let bars = rect.shrink(4.0);
     let floor = bars.bottom() - 13.0;
     let width = bars.width() / HARMONICS as f32;
     p.hline(
         bars.x_range(),
         bars.top() + (floor - bars.top()) * 0.5,
-        Stroke::new(1.0, GRID),
+        Stroke::new(1.0, theme::role("VizGrid")),
     );
     for (i, &db) in scope[HEADER + view * HARMONICS..HEADER + (view + 1) * HARMONICS]
         .iter()
         .enumerate()
     {
-        let height = (floor - bars.top()) * ((db + 72.0) / 72.0).clamp(0.0, 1.0);
+        let level = ((db + 72.0) / 72.0).clamp(0.0, 1.0);
+        let height = (floor - bars.top()) * level;
         let center = bars.left() + width * (i as f32 + 0.5);
         let thickness = 0.65 * width;
         p.rect_filled(
@@ -498,7 +530,13 @@ fn harmonics(ui: &mut Ui, scope: &[f32], view: usize) {
                 egui::pos2(center + thickness * 0.5, floor),
             ),
             1,
-            if i.is_multiple_of(2) { AMBER } else { SOLO },
+            if level <= 0.02 {
+                theme::role("SurfaceRaised")
+            } else if i.is_multiple_of(2) {
+                theme::role("TextTertiary")
+            } else {
+                theme::role("VizInk")
+            },
         );
         if width >= 11.0 {
             p.text(
@@ -506,7 +544,7 @@ fn harmonics(ui: &mut Ui, scope: &[f32], view: usize) {
                 Align2::CENTER_BOTTOM,
                 (i + 2).to_string(),
                 FontId::monospace(9.0),
-                MUTED,
+                theme::role("TextDisabled"),
             );
         }
     }

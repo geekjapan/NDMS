@@ -421,6 +421,13 @@ impl Voice {
         });
     }
 
+    /// Silence a voice that has faded out.
+    pub(super) fn end(&mut self) {
+        self.active = false;
+        self.release();
+        self.clear_envelopes();
+    }
+
     pub(super) fn begin_span(&mut self, cfg: &Circuit) {
         let velocity = if cfg.velocity {
             1.0 - 0.85 * (1.0 - self.velocity)

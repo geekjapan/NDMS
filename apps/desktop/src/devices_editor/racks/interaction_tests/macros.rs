@@ -1090,6 +1090,50 @@ fn f1659_the_knobs_of_a_custom_effect_can_be_mapped_before_approval() {
     assert!(editor.poll_custom_action().is_none());
 }
 
+/// RackCard.Macros.cs:95 binds MIDI Learn to the macro knob on the card itself.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[test]
+fn f1037_a_macro_is_learned_from_the_rack_card() {
+    for (stage, code) in [
+        (DeviceKind::Audio, 5),
+        (DeviceKind::Midi, 6),
+        (DeviceKind::Instrument, 3),
+    ] {
+        let ctx = test_context();
+        let (mut session, track, rack) = graph_rack(stage, code);
+        let mut editor = DeviceEditor {
+            selected: Some(rack),
+            ..DeviceEditor::default()
+        };
+        load(&mut editor, &session, track);
+        assert!(click(&ctx, &mut editor, &session, track, "Macros").is_empty());
+        let mut monitor = crate::midi_monitor::Monitor::default();
+        monitor.queue_controller_for_test(&session, &[]);
+        let poll = |monitor: &mut crate::midi_monitor::Monitor, session: &ProjectSession| {
+            let edits = monitor.poll(&ctx, Some(session), Some(track), true, |_, _, _, _| {});
+            monitor.prepare_hosted_card(&ctx, Some(session));
+            edits
+        };
+        poll(&mut monitor, &session);
+        crate::midi_monitor::card_learn::toggle(&ctx);
+        poll(&mut monitor, &session);
+        assert!(click(&ctx, &mut editor, &session, track, "Macro 2").is_empty());
+        poll(&mut monitor, &session);
+        monitor.queue_controller_for_test(&session, &[[0xb0, 21, 0]]);
+        assert!(poll(&mut monitor, &session).is_empty());
+        crate::midi_monitor::card_learn::toggle(&ctx);
+        poll(&mut monitor, &session);
+        monitor.queue_controller_for_test(&session, &[[0xb0, 21, 0], [0xb0, 21, 127]]);
+        let edits = poll(&mut monitor, &session);
+        apply(&mut session, &edits);
+        assert_eq!(
+            session.rack_state(rack).unwrap().macro_values[1],
+            1.0,
+            "{stage:?} {code}"
+        );
+    }
+}
+
 /// Nota opens the automation write when the macro knob is grabbed, moved or not
 /// (RackCard.Macros.cs:79-88, RackCardView.cs:684).
 #[test]
@@ -1163,6 +1207,56 @@ fn f1028_pressing_a_rack_macro_keeps_the_value_it_caught() {
     }
     let caught = session(&app).rack_state(rack).unwrap().macro_values[0];
     assert!((caught - 0.5).abs() < 1e-6, "{caught}");
-    app.dispatch(Action::Undo, &ctx);
-    assert_eq!(session(&app).document().manifest(), &original);
+    // An unmoved press keeps the caught value without creating an undo step.
+    assert!(!session(&app).can_undo());
+}
+
+#[test]
+fn f1028_escape_on_a_rack_bar_cancels_without_committing_on_release() {
+    use crate::devices_editor::tests::frame_with_events_at_height;
+    use egui::Event;
+
+    let ctx = test_context();
+    let (session, track, rack, ..) = graph_rack(DeviceKind::Audio, 5);
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let (output, _) = frame_with_events_at_height(&ctx, &mut editor, &session, track, vec![], 900.);
+    let at = axis_position(graph_axis(&output.shapes, "Macro level"), 0.75);
+    let (_, edits_press) = frame_with_events_at_height(
+        &ctx,
+        &mut editor,
+        &session,
+        track,
+        vec![Event::PointerMoved(at), pointer_button(at, true)],
+        900.,
+    );
+    assert!(edits_press.is_empty());
+    let escape = Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let (_, edits_escape) =
+        frame_with_events_at_height(&ctx, &mut editor, &session, track, vec![escape], 900.);
+    assert!(edits_escape.is_empty());
+    let (_, edits_release) = frame_with_events_at_height(
+        &ctx,
+        &mut editor,
+        &session,
+        track,
+        vec![pointer_button(at, false)],
+        900.,
+    );
+    assert!(
+        edits_release.is_empty(),
+        "releasing after Escape must not commit a click value: {edits_release:?}"
+    );
 }
