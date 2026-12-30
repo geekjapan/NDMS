@@ -1043,7 +1043,7 @@ fn playback_prompt(session: &ProjectSession, action: PlaybackAction) -> (String,
             "Play",
         ),
         Transport(T::Stop) => (
-            "Stop playback? A second stop returns to beat 0.".into(),
+            "Stop playback? The playhead returns to where playback started.".into(),
             "Stop",
         ),
         Transport(T::Seek { beat }) => (format!("Move the playhead to beat {beat}?"), "Seek"),

@@ -99,7 +99,7 @@ pub use audio_region::{
     AudioRegion, AudioSource, end_moved_timing, forget_marked_region, keep_marked_region,
     warp_markers_fit,
 };
-pub use clip_edit::audio_warp_editable;
+pub use clip_edit::{audio_warp_editable, sample_extent};
 pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;
 pub use command::{
@@ -955,6 +955,11 @@ impl ProjectSession {
 
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
         self.rack_state_with_budget(rack, &mut RackReadBudget::default())
+    }
+
+    /// The rack that `device` is, or `None` for any other device.
+    pub fn find_rack(&self, device: DeviceId) -> Result<Option<RackState>, SessionError> {
+        rack_edit::find(self.document(), &self.current.ids, device)
     }
 
     pub fn rack_state_with_budget(

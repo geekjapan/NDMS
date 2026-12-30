@@ -254,6 +254,7 @@ impl DeviceEditor {
             });
         }
         self.refresh(session, track);
+        let area = ui.max_rect();
         self.show_chain(
             ui,
             session,
@@ -266,6 +267,13 @@ impl DeviceEditor {
                 restore_mode,
             }),
         );
+        // A sample dropped beside the cards goes where the track takes one
+        // (DeviceChainView.Drop.cs:108).
+        if let Some(target) =
+            track.and_then(|track| crate::arrangement::clip_sample_target(session, track))
+        {
+            super::sampler::FileDrop::drop_on(ui, area, session.stamp(), target);
+        }
     }
 
     pub(crate) fn script_target(

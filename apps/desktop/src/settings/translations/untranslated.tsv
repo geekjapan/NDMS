@@ -230,6 +230,7 @@ open	Disconnect input
 open	Dismiss preview
 open	Do not allow
 open	Dock clip editor
+open	Double-click for 0 dB
 open	Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead.
 open	Download a model or install it from a local folder. NDMS checks file sizes and SHA-256 before installation. Analysis runs on this computer.
 open	Download and install
@@ -659,6 +660,7 @@ open	Save presets and copies of their samples in new library folders.
 open	Save scene
 open	Save slot
 open	Save the current edits as a version in a new project copy?
+open	Save the open project. Version recording is off.
 open	Save the selected text locally and recheck it when this project opens.
 open	Save this Browser preset?
 open	Save to the library and update all tracks that use this map in one undo step.

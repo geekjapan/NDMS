@@ -150,7 +150,7 @@ impl LiveMix {
 
     /// A control the original keeps on the transport or the live track, outside its undo
     /// history (EngineTransport.cpp:191-208, TrackLifecycle.cpp:48-53 and 96-115,
-    /// EngineSession.cpp:183-184, EngineRecordingInputs.cpp:95-124 and 231).
+    /// EngineSession.cpp:183-184, EngineRecordingInputs.cpp:36-41, 95-124 and 231).
     fn outside_history(command: &Command) -> Option<Self> {
         match *command {
             Command::SetMute { .. }
@@ -594,8 +594,8 @@ impl ProjectSession {
         Ok(Some(step))
     }
 
-    /// Apply one control that is not an undo step in the original: a send, mute, solo, the
-    /// loop, the metronome or a record input. Undo then takes back the edit before it, and
+    /// Apply one control that is not an undo step in the original: a send, mute, solo, arm,
+    /// the loop, the metronome or a record input. Undo then takes back the edit before it, and
     /// keeps this value. Any other command is an ordinary edit.
     pub fn apply_outside_history(
         &mut self,

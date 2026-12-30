@@ -43,23 +43,40 @@ pub(super) fn read_at(
     read_bounded(document, node, position.into(), &mut Default::default())
 }
 
+fn rack_kind(node: &Value, position: Location) -> Option<RackKind> {
+    match (
+        position.kind(),
+        node["kind"].as_i64(),
+        node["builtinKind"].as_i64(),
+    ) {
+        (DeviceKind::Audio, _, Some(5)) => Some(RackKind::Audio),
+        (DeviceKind::Midi, Some(6), _) => Some(RackKind::Midi),
+        (DeviceKind::Instrument, Some(3), _) => Some(RackKind::Instrument),
+        (DeviceKind::Instrument, Some(4), _) => Some(RackKind::Drum),
+        _ => None,
+    }
+}
+
+/// Like [`read`], but `None` for a device that is not a rack.
+pub(crate) fn find(
+    document: &ProjectDocument,
+    ids: &Identities,
+    device: DeviceId,
+) -> Result<Option<RackState>, SessionError> {
+    let position = Location::resolve(ids, device)?;
+    let node = position.node(document.manifest());
+    rack_kind(node, position)
+        .map(|_| read_bounded(document, node, position, &mut Default::default()))
+        .transpose()
+}
+
 pub(crate) fn read_bounded(
     document: &ProjectDocument,
     node: &Value,
     position: Location,
     budget: &mut ndms_racks::RackReadBudget,
 ) -> Result<RackState, SessionError> {
-    let kind = match (
-        position.kind(),
-        node["kind"].as_i64(),
-        node["builtinKind"].as_i64(),
-    ) {
-        (DeviceKind::Audio, _, Some(5)) => RackKind::Audio,
-        (DeviceKind::Midi, Some(6), _) => RackKind::Midi,
-        (DeviceKind::Instrument, Some(3), _) => RackKind::Instrument,
-        (DeviceKind::Instrument, Some(4), _) => RackKind::Drum,
-        _ => return Err(SessionError::InvalidEdit(NOT_A_RACK)),
-    };
+    let kind = rack_kind(node, position).ok_or(SessionError::InvalidEdit(NOT_A_RACK))?;
     let state = node
         .get("state")
         .filter(|state| !state.is_null())

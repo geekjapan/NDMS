@@ -1803,11 +1803,8 @@ impl GridControls<'_> {
                 .as_ref()
                 .map_or(slot_rect, |edit| slot_rect.union(edit.rect));
             if track.kind == TrackKind::Audio
-                && !track.slots.contains_key(&scene)
                 && !self.runtime.session_recording
-                && let Some(drop) = crate::browser::ClipSample::take(ui, launch.rect)
-                    .map(crate::browser::AudioDrop::Clip)
-                    .or_else(|| crate::browser::take_audio_drop(ui, rect).map(|(drop, _)| drop))
+                && let Some(drop) = crate::browser::take_slot_audio_drop(ui, rect)
             {
                 self.input.audio_drop = Some((drop, track.id, scene));
             }

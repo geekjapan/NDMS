@@ -2978,6 +2978,23 @@ impl Desktop {
             let owner = |session: &mut ProjectSession, transport: &mut TransportView, command| {
                 let command = match command {
                     ndms_mcp::ProjectOwnerCommand::Transport(command) => command,
+                    // Transport.cs:68
+                    ndms_mcp::ProjectOwnerCommand::Tempo(bpm) => {
+                        let stamp = session.stamp();
+                        let writing = tempo_recording.write_armed() && playback.playing;
+                        if writing
+                            && !(automation_clock_ready && playback.tempo_write_available(session))
+                        {
+                            return Err("The playback clock is unavailable for Auto Rec.".into());
+                        }
+                        let after = if writing {
+                            tempo_recording.write_at(session, playback.beat, bpm)
+                        } else {
+                            session.apply_with_manual_tempo(stamp, &[Command::SetTempo { bpm }])
+                        };
+                        after.map_err(|error| error.to_string())?;
+                        return Ok(());
+                    }
                     ndms_mcp::ProjectOwnerCommand::DeviceParameters(edit) => {
                         let writing = tempo_recording.write_armed() && playback.playing;
                         if writing
@@ -3698,7 +3715,7 @@ impl Desktop {
             if let (Action::PlayPause, Some(workspace)) = (&action, &self.workspace) {
                 self.playback.pause(&workspace.song.tempo);
             } else {
-                self.playback.stop_at_launch();
+                self.playback.stop();
             }
             return;
         }
@@ -4662,7 +4679,7 @@ impl Desktop {
                     if let (Action::PlayPause, Some(workspace)) = (&action, &self.workspace) {
                         self.playback.pause(&workspace.song.tempo);
                     } else {
-                        self.playback.stop_at_launch();
+                        self.playback.stop();
                     }
                 } else if self.play_ready()
                     && let Some(workspace) = &self.workspace
@@ -4692,7 +4709,12 @@ impl Desktop {
             }
             Action::Stop => {
                 self.finish_transport_automation(ctx);
-                self.playback.stop();
+                if self.playback.playing {
+                    self.playback.stop();
+                } else {
+                    // A second press rewinds (TransportViewModel.cs:327).
+                    self.playback.stop_at(0.0);
+                }
             }
             Action::Seek(beat) => {
                 if self.finish_parameter_recording(ctx) && self.workspace.is_some() {
@@ -7718,9 +7740,10 @@ mod tests {
         assert_eq!(first_stop["result"]["isError"], false);
         assert_eq!(app.playback.beat, 7.5);
         assert!(!app.playback.playing);
+        // The tool stops the engine, which stays at its anchor (Transport.h:41).
         let stop = call(&mut app, "stop", serde_json::json!({}));
         assert_eq!(stop["result"]["isError"], false);
-        assert_eq!(app.playback.beat, 0.0);
+        assert_eq!(app.playback.beat, 7.5);
         let play = call(&mut app, "play", serde_json::json!({}));
         assert_eq!(play["result"]["isError"], true);
         assert!(!app.playback.playing);

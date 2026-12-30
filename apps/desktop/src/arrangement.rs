@@ -1600,8 +1600,10 @@ impl Arrangement {
         let pending_audio_track = placeholder
             .as_ref()
             .filter(|pending| pending.track.is_none());
-        let pending_height =
-            (usize::from(pending_audio_track.is_some()) + queued.len()) as f32 * ROW;
+        let pending_audio_tracks = pending_audio_track
+            .into_iter()
+            .chain(queued.iter().filter(|pending| pending.track.is_none()));
+        let pending_height = pending_audio_tracks.clone().count() as f32 * ROW;
         let reveal_pending = pending_height > 0. && !self.revealing_pending_audio;
         self.revealing_pending_audio = pending_height > 0.;
         let ghost_height = if self.drag.is_some_and(ClipDrag::moving) {
@@ -1892,7 +1894,9 @@ impl Arrangement {
                 if let Some(take) = audio_take {
                     audio_take::paint(&painter, lane, canonical_scale, &song.tempo, take);
                 }
-                if let Some(pending) = placeholder.as_ref().filter(|p| p.track == Some(track.id)) {
+                if let Some(pending) =
+                    (placeholder.iter().chain(&queued)).find(|p| p.track == Some(track.id))
+                {
                     paint_pending_audio_clip(
                         ui,
                         lane,
@@ -1986,7 +1990,7 @@ impl Arrangement {
                     &mut result.commands,
                 );
             }
-            for (index, pending) in pending_audio_track.into_iter().chain(&queued).enumerate() {
+            for (index, pending) in pending_audio_tracks.clone().enumerate() {
                 let top = top + rows.bottom() + index as f32 * ROW;
                 let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + ROW);
                 if reveal_pending && index == 0 {
@@ -4315,7 +4319,11 @@ struct ClipDrag {
     device_track: Option<TrackId>,
 }
 
-fn clip_sample_target(session: &ProjectSession, track: TrackId) -> Option<PreparedSampleTarget> {
+/// Where an instrument track takes a sample (DeviceInsertService.cs:399-430).
+pub(crate) fn clip_sample_target(
+    session: &ProjectSession,
+    track: TrackId,
+) -> Option<PreparedSampleTarget> {
     let row = &session.document().manifest()["tracks"][session.track_index(track)?];
     let node = &row["instrument"];
     if row["type"] != 1 || node["pluginId"].as_str().is_some_and(|id| !id.is_empty()) {

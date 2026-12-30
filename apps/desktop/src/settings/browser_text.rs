@@ -542,7 +542,6 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Choose an audio track and a valid position." => {
             "オーディオトラックと正しい位置を選択してください。"
         }
-        "An audio file is already being prepared." => "別のオーディオファイルを準備中です。",
         "Cannot open {0}. Choose an existing local folder or a supported file." => {
             "存在するフォルダーか、対応するファイルを指定してください。"
         }

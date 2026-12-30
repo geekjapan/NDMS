@@ -403,28 +403,28 @@ fn nested_drum_effect_address_edits_only_the_selected_rack() {
             result(&client.tool(name, args, None))
         };
         let read = || call("get_effect_rack", json!({}));
-        let bad = |host| json!({"trackId":track,"deviceIndex":host,"value":0.125});
-        let top = result(&client.tool(
-            "get_effect_rack",
-            json!({"trackId":track,"deviceIndex":-1}),
-            None,
-        ));
-        assert_eq!(top["chains"].as_array().unwrap().len(), 3);
-        for host in [-2, -1000, -99999, -100000, -100003, i32::MIN] {
-            // No rack is there, so nothing happens (EffectRackTools.cs:54-56).
-            let answer = client.tool("set_effect_rack_volume", bad(host), None);
-            assert_eq!(result(&answer), Value::Null, "{answer}");
-            let unchanged = client.tool(
-                "get_effect_rack",
-                json!({"trackId":track,"deviceIndex":-1}),
-                None,
-            );
-            assert_eq!(result(&unchanged), top, "{host}");
+        let set = |host| json!({"trackId":track,"deviceIndex":host,"value":0.125});
+        let top = || {
+            let args = json!({"trackId":track,"deviceIndex":-1});
+            client.tool("get_effect_rack", args, None)
+        };
+        let before = top();
+        assert_eq!(result(&before)["chains"].as_array().unwrap().len(), 3);
+        // A host without a rack takes no edit (EffectRackTools.cs:57, EngineRack.cpp:141).
+        for host in [-1000, -99999, -100000, -100003, i32::MIN] {
+            let ignored = client.tool("set_effect_rack_volume", set(host), None);
+            assert_eq!(result(&ignored), Value::Null, "{host}");
+            let unchanged = top();
+            assert_eq!(result(&unchanged), result(&before), "{host}");
             assert_eq!(
-                answer["result"]["_meta"]["ndms.dev/projectStamp"],
+                ignored["result"]["_meta"]["ndms.dev/projectStamp"],
                 unchanged["result"]["_meta"]["ndms.dev/projectStamp"]
             );
         }
+        assert_eq!(top(), before);
+        // Any other negative index is the track's instrument.
+        result(&client.tool("set_effect_rack_volume", set(-2), None));
+        assert_eq!(result(&top())["volume"], 0.125);
         assert_eq!(
             call("add_effect_rack_chain", json!({"instrumentKind":6})),
             0
