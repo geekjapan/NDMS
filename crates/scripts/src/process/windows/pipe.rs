@@ -127,6 +127,45 @@ impl Pipe {
         }
     }
 
+    /// One message with its length in front. The pipe stays open for the next.
+    pub(super) fn read_frame(
+        &self,
+        max: usize,
+        check: &impl Fn() -> Result<(), ScriptError>,
+        terminate: &dyn Fn(),
+    ) -> Result<Vec<u8>, ScriptError> {
+        let mut length = [0u8; 4];
+        self.read_exact(&mut length, check, terminate)?;
+        let length = u32::from_le_bytes(length) as usize;
+        if length > max {
+            return Err(io::Error::other("message exceeded its size limit").into());
+        }
+        let mut bytes = vec![0; length];
+        self.read_exact(&mut bytes, check, terminate)?;
+        Ok(bytes)
+    }
+
+    fn read_exact(
+        &self,
+        mut buffer: &mut [u8],
+        check: &impl Fn() -> Result<(), ScriptError>,
+        terminate: &dyn Fn(),
+    ) -> Result<(), ScriptError> {
+        while !buffer.is_empty() {
+            let data = buffer.as_mut_ptr();
+            let capacity = buffer.len() as u32;
+            // SAFETY: the buffer remains exclusive until the transfer guard is disarmed or dropped.
+            let received = self.transfer(check, terminate, |pipe, op| unsafe {
+                ReadFile(pipe, data, capacity, null_mut(), op)
+            })?;
+            if received == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            buffer = &mut buffer[received..];
+        }
+        Ok(())
+    }
+
     fn transfer(
         &self,
         check: &impl Fn() -> Result<(), ScriptError>,
@@ -227,6 +266,33 @@ mod tests {
             "timeout did not shut down the pipe peer"
         );
         assert!(matches!(result, Err(ScriptError::Timeout)));
+    }
+
+    #[test]
+    fn frames_are_read_one_at_a_time_from_an_open_pipe() {
+        let (server, peer) = Pipe::pair(true).unwrap();
+        let mut bytes = Vec::new();
+        for message in [&b"first"[..], b"", b"third"] {
+            crate::process::write_frame(&mut bytes, message).unwrap();
+        }
+        let mut written = 0;
+        // SAFETY: the peer is a synchronous writer and its buffer is live.
+        checked(unsafe {
+            WriteFile(
+                peer.as_raw_handle(),
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut written,
+                null_mut(),
+            )
+        })
+        .unwrap();
+        for message in [&b"first"[..], b"", b"third"] {
+            let frame = server.read_frame(8, &|| Ok(()), &|| panic!("read frame"));
+            assert_eq!(frame.unwrap(), message);
+        }
+        drop(peer);
+        assert!(server.read_frame(8, &|| Ok(()), &|| {}).is_err());
     }
 
     #[test]

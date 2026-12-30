@@ -250,7 +250,6 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
                 continue;
             }
             let label = match (kind, id) {
-                (0 | 13, 0) => "Reset peaks",
                 (2, 0) => "Kill tail",
                 (3, 0) => "Clear loop",
                 (7, 1) => "Reset env",
@@ -448,10 +447,14 @@ impl Panel<'_> {
                 return value;
             }
         }
+        if value as f32 != self.value(index) as f32 || gesture.start != gesture.at {
+            self.audition.moved(&self.ctx, index, value);
+            if !gesture.commit {
+                self.preview(index, value);
+            }
+        }
         if gesture.commit {
             self.set(index, value);
-        } else {
-            self.preview(index, value);
         }
         value
     }

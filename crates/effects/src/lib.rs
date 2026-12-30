@@ -48,7 +48,7 @@ pub use metadata::{
 };
 pub use observation::{
     CpuReadback, CpuTimer, DeviceTelemetryMode, DeviceTelemetryPolicy, EFFECT_SCOPE_CAPACITY,
-    EffectObserver, LayerWaves, LfoReadback, ScopeLayout, StrataStatus,
+    EffectObserver, HeldMeterClock, LayerWaves, LfoReadback, ScopeLayout, StrataStatus,
 };
 
 // MinGW can round the product separately, changing feedback and quantization.
@@ -247,9 +247,16 @@ pub trait Processor: Send + std::any::Any {
     /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
     fn reset(&mut self);
-    fn capture_active(&self) -> bool {
+    /// A looper keeps its own clock, so transport jumps leave its takes and playback running.
+    fn free_running(&self) -> bool {
         false
     }
+
+    /// Whether the processor makes sound while its input is silent.
+    fn sounds_without_input(&self) -> bool {
+        false
+    }
+
     fn parameter_count(&self) -> u32;
     fn set_parameter(&mut self, index: u32, value: f32);
 
@@ -313,6 +320,11 @@ pub trait Processor: Send + std::any::Any {
 
     /// Carry live audio into a newly prepared edit of this insert.
     fn continue_morph_from(&mut self, _previous: &mut dyn Processor) -> bool {
+        false
+    }
+
+    /// Move a running loop into a newly prepared device that opened the same saved loop.
+    fn continue_loop_from(&mut self, _previous: &mut dyn Processor) -> bool {
         false
     }
 
@@ -723,8 +735,7 @@ impl Effect {
     }
 
     pub fn is_idle(&self) -> bool {
-        !self.actions.as_ref().is_some_and(ActionQueue::is_pending)
-            && self.processor.as_deref().is_none_or(Processor::is_idle)
+        !self.has_pending_action() && self.processor.as_deref().is_none_or(Processor::is_idle)
     }
 
     pub fn tail_frames(&self) -> u64 {
@@ -733,6 +744,7 @@ impl Effect {
 
     pub fn needs_stopped_idle_render(&self) -> bool {
         self.meters_fall > 0
+            || self.has_pending_action()
             || self
                 .processor
                 .as_deref()
@@ -741,6 +753,7 @@ impl Effect {
 
     pub fn has_pending_update(&self) -> bool {
         self.meters_fall > 0
+            || self.has_pending_action()
             || self
                 .processor
                 .as_deref()
@@ -765,6 +778,16 @@ impl Effect {
         } else {
             (self.sample_rate * 5.0) as usize
         };
+    }
+
+    fn has_pending_action(&self) -> bool {
+        self.actions.as_ref().is_some_and(ActionQueue::is_pending)
+    }
+
+    pub fn sounds_without_input(&self) -> bool {
+        self.processor
+            .as_deref()
+            .is_some_and(Processor::sounds_without_input)
     }
 
     /// Let a test wait for a background worker instead of a clock. May block.
@@ -988,6 +1011,26 @@ impl Effect {
         }
     }
 
+    /// Keep a loop playing across an edit that left its saved layers alone.
+    /// Observers of this effect read the running loop from now on.
+    pub fn continue_loop_from(&mut self, previous: &mut Self) -> bool {
+        if self.id != previous.id {
+            return false;
+        }
+        let (Some(next), Some(old)) = (&mut self.processor, &mut previous.processor) else {
+            return false;
+        };
+        if !next.continue_loop_from(old.as_mut()) {
+            return false;
+        }
+        if let Some(actions) = &mut previous.actions {
+            actions.drain(|action| {
+                next.device_action(action.id, action.index, action.value);
+            });
+        }
+        true
+    }
+
     /// Preserve DSP state for an unchanged effect when its observations can stay attached.
     pub fn continue_observed_runtime_from(&mut self, previous: &mut Self) {
         if self.id != previous.id
@@ -1111,12 +1154,12 @@ impl Effect {
         self.processor.as_deref()?.save_state()
     }
 
-    /// Close only active takes. Already playing loops and other insert tails keep running.
-    pub fn finish_capture(&mut self) {
-        if self
+    /// Clear signal history for a transport jump.
+    pub fn reset_for_seek(&mut self) {
+        if !self
             .processor
             .as_deref()
-            .is_some_and(Processor::capture_active)
+            .is_some_and(Processor::free_running)
         {
             self.reset();
         }

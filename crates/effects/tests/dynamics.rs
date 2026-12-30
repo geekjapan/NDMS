@@ -496,3 +496,165 @@ fn ceiling_true_peak_catches_a_burst_under_the_sample_ceiling() {
         );
     }
 }
+
+#[test]
+fn ceiling_follows_the_pinned_limiter_across_keys_high_pass_and_link() {
+    // RMS of Nota ea4778c2 Ceiling.cpp over blocks 94..188, for Character, SC HP and StereoLink:
+    // [no key, loud key, quiet key, loud key with True Peak], left and right.
+    #[rustfmt::skip]
+    let expected: [(f32, f32, f32, [[f32; 2]; 4]); 27] = [
+        (0., 20., 0., [[0.357084, 0.238461], [0.184558, 0.122974], [0.357073, 0.238449], [0.184505, 0.122940]]),
+        (0., 20., 40., [[0.357120, 0.238461], [0.184558, 0.122974], [0.357108, 0.238449], [0.184505, 0.122940]]),
+        (0., 20., 100., [[0.357173, 0.238461], [0.184558, 0.122974], [0.357161, 0.238449], [0.184505, 0.122940]]),
+        (0., 120., 0., [[0.368389, 0.248605], [0.368071, 0.248293], [0.368389, 0.248605], [0.354624, 0.236283]]),
+        (0., 120., 40., [[0.368400, 0.248605], [0.368079, 0.248293], [0.368400, 0.248605], [0.354624, 0.236283]]),
+        (0., 120., 100., [[0.368416, 0.248605], [0.368091, 0.248293], [0.368416, 0.248605], [0.354624, 0.236283]]),
+        (0., 500., 0., [[0.435799, 0.392146], [0.404250, 0.307801], [0.435799, 0.392146], [0.354624, 0.236283]]),
+        (0., 500., 40., [[0.435799, 0.392146], [0.404250, 0.307801], [0.435799, 0.392146], [0.354624, 0.236283]]),
+        (0., 500., 100., [[0.435799, 0.392146], [0.404250, 0.307801], [0.435799, 0.392146], [0.354624, 0.236283]]),
+        (1., 20., 0., [[0.366720, 0.248756], [0.203427, 0.135550], [0.366666, 0.248683], [0.203203, 0.135403]]),
+        (1., 20., 40., [[0.367279, 0.248756], [0.203427, 0.135550], [0.367221, 0.248683], [0.203203, 0.135403]]),
+        (1., 20., 100., [[0.368134, 0.248756], [0.203427, 0.135550], [0.368068, 0.248683], [0.203203, 0.135403]]),
+        (1., 120., 0., [[0.376351, 0.258539], [0.374923, 0.256601], [0.376351, 0.258539], [0.354624, 0.236283]]),
+        (1., 120., 40., [[0.376525, 0.258539], [0.375052, 0.256601], [0.376525, 0.258539], [0.354624, 0.236283]]),
+        (1., 120., 100., [[0.376790, 0.258539], [0.375248, 0.256601], [0.376790, 0.258539], [0.354624, 0.236283]]),
+        (1., 500., 0., [[0.435799, 0.392146], [0.409594, 0.321440], [0.435799, 0.392146], [0.354624, 0.236283]]),
+        (1., 500., 40., [[0.435799, 0.392146], [0.409594, 0.321440], [0.435799, 0.392146], [0.354624, 0.236283]]),
+        (1., 500., 100., [[0.435799, 0.392146], [0.409594, 0.321440], [0.435799, 0.392146], [0.354624, 0.236283]]),
+        (2., 20., 0., [[0.317034, 0.224534], [0.177905, 0.120991], [0.317023, 0.224524], [0.177858, 0.120958]]),
+        (2., 20., 40., [[0.317075, 0.224534], [0.177905, 0.120991], [0.317063, 0.224524], [0.177858, 0.120958]]),
+        (2., 20., 100., [[0.317136, 0.224534], [0.177905, 0.120991], [0.317124, 0.224524], [0.177858, 0.120958]]),
+        (2., 120., 0., [[0.328074, 0.233005], [0.327710, 0.232727], [0.328074, 0.233005], [0.314754, 0.222588]]),
+        (2., 120., 40., [[0.328086, 0.233005], [0.327720, 0.232727], [0.328086, 0.233005], [0.314754, 0.222588]]),
+        (2., 120., 100., [[0.328105, 0.233005], [0.327734, 0.232727], [0.328105, 0.233005], [0.314754, 0.222588]]),
+        (2., 500., 0., [[0.424823, 0.362498], [0.383270, 0.280244], [0.424823, 0.362498], [0.314754, 0.222588]]),
+        (2., 500., 40., [[0.424823, 0.362498], [0.383270, 0.280244], [0.424823, 0.362498], [0.314754, 0.222588]]),
+        (2., 500., 100., [[0.424823, 0.362498], [0.383270, 0.280244], [0.424823, 0.362498], [0.314754, 0.222588]]),
+    ];
+    const BLOCK: usize = 256;
+    let tone = |n: usize, hz: usize, level: f64| {
+        (level * (std::f64::consts::TAU * (n * hz % 48_000) as f64 / 48_000.0).sin()) as f32
+    };
+    for (character, high_pass, link, levels) in expected {
+        for (mode, expected) in levels.into_iter().enumerate() {
+            let true_peak = u8::from(mode == 3);
+            let config = json!({"builtinKind":14,"params":[
+                -6, 0, 120, 0, character, 3, link, true_peak, 0, high_pass]});
+            let mut effect = Effect::prepare(&config, 48_000, BLOCK).unwrap();
+            let mut energy = [0.0_f64; 2];
+            for block in 0..188 {
+                let at = |i| block * BLOCK + i;
+                let mut audio: [Frame; BLOCK] =
+                    std::array::from_fn(|i| [tone(at(i), 220, 0.9), tone(at(i), 330, 0.6)]);
+                let level = if mode == 2 { 0.1 } else { 1.0 };
+                let key: [Frame; BLOCK] = std::array::from_fn(|i| {
+                    [
+                        tone(at(i), 60, 1.5 * level) + tone(at(i), 1000, 0.3 * level),
+                        tone(at(i), 2000, 0.7 * level),
+                    ]
+                });
+                let sidechain = (mode != 0).then_some(Sidechain {
+                    frames: &key,
+                    gain_db: 0.0,
+                    mix: 1.0,
+                });
+                effect.process(
+                    &mut audio,
+                    ProcessContext {
+                        sidechain,
+                        ..context(at(0), None)
+                    },
+                );
+                if block >= 94 {
+                    for frame in audio {
+                        for (energy, sample) in energy.iter_mut().zip(frame) {
+                            *energy += f64::from(sample).powi(2);
+                        }
+                    }
+                }
+            }
+            let rms = energy.map(|energy| (energy / (94 * BLOCK) as f64).sqrt() as f32);
+            for (actual, expected) in rms.into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 2e-5,
+                    "character {character}, high-pass {high_pass}, link {link}, key {mode}: {rms:?} {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn level_holds_through_silence_and_a_decaying_tail_like_nota() {
+    // Nota ea4778c2 AutoGain.cpp on the same signal, for the key and Scale:
+    // [correction, measured loudness, silent] after each of BLOCKS.
+    const BLOCKS: [usize; 7] = [749, 1_000, 6_374, 7_124, 8_000, 9_374, 10_124];
+    #[rustfmt::skip]
+    let expected: [(bool, f32, [[f32; 3]; 7]); 6] = [
+        (false, 0.0, [[6.5360, -20.7272, 0.0], [7.2159, -24.7219, 0.0], [7.2159, -24.7219, 1.0], [-2.5192, -11.1848, 0.0], [9.4975, -36.4772, 1.0], [9.4975, -36.4772, 1.0], [6.8571, -20.7272, 0.0]]),
+        (false, 0.5, [[7.2748, -21.2272, 0.0], [7.4655, -21.7367, 0.0], [7.4655, -21.7367, 1.0], [-1.4891, -12.3783, 0.0], [1.8407, -16.2241, 1.0], [1.8407, -16.2241, 1.0], [4.8839, -19.0195, 0.0]]),
+        (false, 1.0, [[7.9985, -22.1328, 0.0], [8.0338, -22.1457, 0.0], [8.0338, -22.1457, 1.0], [3.3026, -16.1842, 0.0], [2.1045, -16.0941, 1.0], [2.1045, -16.0941, 1.0], [2.7694, -16.9958, 0.0]]),
+        (true, 0.0, [[-5.1565, -20.7272, 0.0], [1.0356, -35.2608, 0.0], [6.0754, -42.6632, 1.0], [-11.5912, -11.1848, 0.0], [-0.7810, -36.5867, 1.0], [-0.7810, -36.5867, 1.0], [-5.1475, -20.7272, 0.0]]),
+        (true, 0.5, [[-5.3430, -21.2272, 0.0], [-3.6214, -23.1650, 0.0], [-2.5633, -24.1520, 1.0], [-11.9940, -12.4350, 0.0], [-11.9940, -16.2878, 1.0], [-11.9940, -16.2878, 1.0], [-7.1681, -19.0520, 0.0]]),
+        (true, 1.0, [[-5.1317, -22.1328, 0.0], [-5.0963, -22.3323, 0.0], [-5.0020, -22.3323, 1.0], [-10.3565, -16.2175, 0.0], [-11.7206, -16.1256, 1.0], [-11.7206, -16.1256, 1.0], [-9.8437, -17.0292, 0.0]]),
+    ];
+    let sine =
+        |n: usize, hz: usize| (std::f64::consts::TAU * (n * hz % 48_000) as f64 / 48_000.0).sin();
+    // 4 s of tone, 30 s of silence, 4 s of louder tone, a 12 s tail and 4 s of tone.
+    let envelope = |block: usize, index: usize| match block {
+        0..750 | 9_375.. => 0.1,
+        750..6_375 => 0.0,
+        6_375..7_125 => 0.3,
+        _ => 0.3 * (-(((block - 7_125) * 256 + index) as f64) / 48_000.0 / 0.8).exp(),
+    };
+    for (keyed, scale, expected) in expected {
+        let response = if scale == 0.5 { 0.0 } else { 1.0 };
+        let config = json!({"builtinKind":18,"params":[
+            0.611, scale, 1.0, 0.5, response, 0.3, 0.5, 1.0, 0.833, 0.5, 0.0]});
+        let mut effect = Effect::prepare(&config, 48_000, 256).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let mut expected = BLOCKS.into_iter().zip(expected);
+        let mut next = expected.next();
+        for block in 0..=BLOCKS[6] {
+            let start = block * 256;
+            let mut audio: [Frame; 256] = std::array::from_fn(|index| {
+                [(sine(start + index, 440) * envelope(block, index)) as f32; 2]
+            });
+            let on = !(3_000..7_500).contains(&block);
+            let key: [Frame; 256] = std::array::from_fn(|index| {
+                [if on {
+                    (sine(start + index, 1_000) * 0.05) as f32
+                } else {
+                    0.0
+                }; 2]
+            });
+            let sidechain = keyed.then_some(Sidechain {
+                frames: &key,
+                gain_db: 0.0,
+                mix: 1.0,
+            });
+            effect.process(
+                &mut audio,
+                ProcessContext {
+                    sidechain,
+                    ..context(start, None)
+                },
+            );
+            if let Some((at, values)) = next
+                && at == block
+            {
+                let mut scope = [0.0; 21];
+                assert_eq!(observer.read_scope(&mut scope), 21);
+                for (slot, expected) in [12, 9, 15].into_iter().zip(values) {
+                    assert!(
+                        (scope[slot] - expected).abs() < 0.002,
+                        "key {keyed}, scale {scale}, block {block}, slot {slot}: {} {expected}",
+                        scope[slot]
+                    );
+                }
+                next = expected.next();
+            }
+        }
+        assert!(next.is_none());
+    }
+}

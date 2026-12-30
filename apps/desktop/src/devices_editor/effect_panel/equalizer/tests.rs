@@ -653,7 +653,7 @@ fn f1330_f1433_both_equalizers_reset_their_peaks() {
                 Some((48_000.0, &observer)),
             )
         };
-        let at = editor::text_position(&draw(vec![]).0.shapes, "Reset peaks");
+        let at = editor::text_position(&draw(vec![]).0.shapes, "Reset");
         let (_, edits, request) = draw(click(at));
         assert!(edits.is_empty());
         let Some(crate::devices_editor::effect_panel::Request::DeviceAction(action)) = request

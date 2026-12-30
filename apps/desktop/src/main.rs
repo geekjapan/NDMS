@@ -19,6 +19,8 @@ mod file_reveal;
 mod files;
 mod freeze;
 #[cfg(target_os = "macos")]
+mod mac_menu;
+#[cfg(target_os = "macos")]
 mod mac_quit;
 mod mcp_host;
 mod mcp_scripts;
@@ -64,6 +66,8 @@ use song::{Assets, Song};
 const APP_ID: &str = "ndms.desktop";
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const FINISH_RECORDING: &str = "Finish recording before changing the project or transport.";
+const FINISH_STRATA: &str = "Finish the Strata recording before changing the project.";
+const FINISH_DIALOG: &str = "Close the dialog on the computer first.";
 
 fn main() -> eframe::Result {
     #[cfg(windows)]
@@ -396,6 +400,29 @@ enum Modal {
     },
 }
 
+impl Modal {
+    /// Whether the dialog acts on the revision that was current when it opened.
+    fn holds_revision(&self) -> bool {
+        match self {
+            Self::BrowserDeviceDrop { .. }
+            | Self::FlattenTrack(..)
+            | Self::LegacyFreeze(_)
+            | Self::Changes(_)
+            | Self::ExportBeforeTransition(_)
+            | Self::VersionNote { .. }
+            | Self::Versions(_) => true,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::ReplaceProject { .. } => true,
+            Self::TrashBrowserProject(_)
+            | Self::Help(_)
+            | Self::Export(_)
+            | Self::ExportFailed { .. }
+            | Self::Recovery
+            | Self::Rename { .. } => false,
+        }
+    }
+}
+
 enum Action {
     BrowserDeviceDrop(browser::device_drop::Request, bool),
     Transition(Transition),
@@ -616,7 +643,7 @@ impl Default for McpSettings {
         Self {
             visible: false,
             port: 0,
-            toolsets: "core".into(),
+            toolsets: "all".into(),
             allow_transport: false,
             host: Default::default(),
             error: None,
@@ -732,6 +759,8 @@ struct Desktop {
     restart: Rc<RefCell<Option<AfterExit>>>,
     #[cfg(target_os = "macos")]
     mac_quit: Option<mac_quit::QuitMenu>,
+    #[cfg(target_os = "macos")]
+    mac_menu: Option<mac_menu::MenuBar>,
     maximized_before_fullscreen: Option<bool>,
     ime_active: bool,
     ime_input: bool,
@@ -786,6 +815,7 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         let app = Self {
             mac_quit: Some(quit),
+            mac_menu: mac_menu::MenuBar::install(ctx),
             ..app
         };
         Ok(app)
@@ -821,6 +851,7 @@ impl Desktop {
         app.remote.set_ports(preferences.remote_listener);
         app.show_mixer = !preferences.dock_sizes.mixer_hidden;
         app.detached = preferences.dock_sizes.mixer_floating;
+        app.scripts_visible = preferences.dock_sizes.scripts_shown;
         app.settings.current = preferences;
         app.settings.remember_startup_translation();
         app.settings.load_language_index(storage);
@@ -969,6 +1000,8 @@ impl Desktop {
             restart: Default::default(),
             #[cfg(target_os = "macos")]
             mac_quit: None,
+            #[cfg(target_os = "macos")]
+            mac_menu: None,
             maximized_before_fullscreen: None,
             ime_active: false,
             ime_input: false,
@@ -1395,7 +1428,10 @@ impl Desktop {
         next: Option<&Transition>,
         note: Option<&str>,
     ) -> bool {
-        self.keep_script_drafts(ctx);
+        let kept = self.keep_script_drafts(ctx);
+        if !self.can_leave_script_text(&kept, next) {
+            return false;
+        }
         let Some(workspace) = &mut self.workspace else {
             return false;
         };
@@ -1413,6 +1449,7 @@ impl Desktop {
             }
             self.midi_monitor.project_saved(&workspace.session);
             self.status("No unsaved changes");
+            self.report_script_text(kept);
             return true;
         }
         let document = workspace.session.document();
@@ -1429,7 +1466,9 @@ impl Desktop {
                 return false;
             }
         };
-        self.finish_saved_copy(ctx, saved, Some(&backup), next)
+        let saved = self.finish_saved_copy(ctx, saved, Some(&backup), next);
+        self.report_script_text(kept);
+        saved
     }
 
     fn finish_note_placement(&mut self, ctx: &Context) -> bool {
@@ -1775,7 +1814,10 @@ impl Desktop {
         next: Option<&Transition>,
         note: Option<&str>,
     ) -> bool {
-        self.keep_script_drafts(ctx);
+        let kept = self.keep_script_drafts(ctx);
+        if !self.can_leave_script_text(&kept, next) {
+            return false;
+        }
         let Some(workspace) = &self.workspace else {
             return false;
         };
@@ -1805,7 +1847,9 @@ impl Desktop {
                 return false;
             }
         };
-        self.finish_saved_copy(ctx, document, None, next)
+        let saved = self.finish_saved_copy(ctx, document, None, next);
+        self.report_script_text(kept);
+        saved
     }
 
     /// Save a copy in the place of another project, which stays complete beside it.
@@ -1828,7 +1872,10 @@ impl Desktop {
             );
             return false;
         }
-        self.keep_script_drafts(ctx);
+        let kept = self.keep_script_drafts(ctx);
+        if !self.can_leave_script_text(&kept, next) {
+            return false;
+        }
         let Some(workspace) = &self.workspace else {
             return false;
         };
@@ -1850,6 +1897,7 @@ impl Desktop {
                 .message
                 .push_str(&format!(" · {kept} {}", replaced.display()));
         }
+        self.report_script_text(kept);
         saved
     }
 
@@ -3375,6 +3423,64 @@ impl Desktop {
             && !self.exit_approved
     }
 
+    /// Whether the running take keeps `action` from changing the project or the transport.
+    fn take_refuses(&self, action: &Action) -> bool {
+        self.recording.capturing()
+            && !self.arrangement_parameter_action(action)
+            && matches!(
+                action,
+                Action::Commands(_)
+                    | Action::ControllerCommands(_)
+                    | Action::PanelCommands(..)
+                    | Action::CommitArticulation(_)
+                    | Action::MetronomePreset { .. }
+                    | Action::ReenableAutomation
+                    | Action::ControlAutomation(..)
+                    | Action::DeviceEditorEdit(_)
+                    | Action::ClipClipboard(_)
+                    | Action::PasteBounced(..)
+                    | Action::ClipEdit(..)
+                    | Action::SessionEdit(..)
+                    | Action::TrackEdit(..)
+                    | Action::ConsolidateClips
+                    | Action::AnalyzeAudioClip(..)
+                    | Action::Save
+                    | Action::SaveVersionWithNote
+                    | Action::SaveAs { .. }
+                    | Action::PlayStop
+                    | Action::PlayPause
+                    | Action::Stop
+                    | Action::Seek(_)
+                    | Action::Undo
+                    | Action::Redo
+                    | Action::AddTrack(..)
+                    | Action::ImportAudio
+                    | Action::ImportMosaic
+                    | Action::ImportAt { .. }
+                    | Action::ImportMidi(..)
+                    | Action::Export
+                    | Action::StartMcp
+            )
+    }
+
+    /// Run an action from a phone as the computer would, and tell the phone why nothing came of it.
+    fn dispatch_from_phone(&mut self, connection: u64, action: Action, ctx: &Context) {
+        let stamp = |app: &Self| app.workspace.as_ref().map(|open| open.session.stamp());
+        let before = stamp(self);
+        let earlier = self.notice.take();
+        let undo = matches!(action, Action::Undo);
+        self.dispatch(action, ctx);
+        let changed = stamp(self) != before;
+        match &self.notice {
+            Some(notice) if !changed => self.remote.toast(connection, &notice.message),
+            Some(_) => {}
+            None => self.notice = earlier,
+        }
+        if undo && changed {
+            self.remote.toast(connection, ndms_remote::UNDONE);
+        }
+    }
+
     fn dispatch(&mut self, action: Action, ctx: &Context) {
         if self.exit_approved || self.pending_project_save.is_some() {
             return;
@@ -3425,7 +3531,7 @@ impl Desktop {
             if let Action::PanelCommands(_, commands) = &action {
                 self.reject_duplicate(commands);
             }
-            self.status("Finish the Strata recording before changing the project.");
+            self.status(FINISH_STRATA);
             return;
         }
         if self.mixer_history_during_take(&action, ctx) {
@@ -3436,44 +3542,7 @@ impl Desktop {
         {
             return;
         }
-        if !recording_stop
-            && self.recording.capturing()
-            && !self.arrangement_parameter_action(&action)
-            && matches!(
-                action,
-                Action::Commands(_)
-                    | Action::ControllerCommands(_)
-                    | Action::PanelCommands(..)
-                    | Action::CommitArticulation(_)
-                    | Action::MetronomePreset { .. }
-                    | Action::ReenableAutomation
-                    | Action::ControlAutomation(..)
-                    | Action::DeviceEditorEdit(_)
-                    | Action::ClipClipboard(_)
-                    | Action::PasteBounced(..)
-                    | Action::ClipEdit(..)
-                    | Action::SessionEdit(..)
-                    | Action::TrackEdit(..)
-                    | Action::ConsolidateClips
-                    | Action::AnalyzeAudioClip(..)
-                    | Action::Save
-                    | Action::SaveVersionWithNote
-                    | Action::SaveAs { .. }
-                    | Action::PlayStop
-                    | Action::PlayPause
-                    | Action::Stop
-                    | Action::Seek(_)
-                    | Action::Undo
-                    | Action::Redo
-                    | Action::AddTrack(..)
-                    | Action::ImportAudio
-                    | Action::ImportMosaic
-                    | Action::ImportAt { .. }
-                    | Action::ImportMidi(..)
-                    | Action::Export
-                    | Action::StartMcp
-            )
-        {
+        if !recording_stop && self.take_refuses(&action) {
             if let Action::PanelCommands(_, commands) = &action {
                 self.reject_duplicate(commands);
             }
@@ -4131,7 +4200,8 @@ impl Desktop {
                 self.open_envelope_command(target, command, ctx);
             }
             Action::RunPaletteTool(action) => {
-                if self.palette_available() && !self.waits_for_recording() {
+                let reads = self.reading_tool(&action);
+                if self.palette_available() && (reads.is_some() || !self.waits_for_recording()) {
                     self.scripts_visible = true;
                     let id = egui::Id::new("Scripts").with("collapsing");
                     let mut state =
@@ -4141,10 +4211,13 @@ impl Desktop {
                     state.set_open(true);
                     state.store(ctx);
                     self.dispatch(Action::Script(action), ctx);
+                    if let Some(title) = reads.filter(|_| self.recording.capturing()) {
+                        self.follow_tool_during_take(title);
+                    }
                 }
             }
             Action::Script(action) => {
-                if self.recording.capturing() {
+                if self.recording.capturing() && self.reading_tool(&action).is_none() {
                     if self.script_recorder_interaction_available() {
                         self.dispatch_active_recorder(&action, ctx);
                     }
@@ -5027,7 +5100,14 @@ impl Desktop {
             self.browser.stop_audition();
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        if !self.controller_launch_available() || self.recording.busy() {
+        // Settings and dialogs leave mapped tools alone. A take keeps its revision.
+        if self.workspace.is_none()
+            || self.show_welcome
+            || self.exit_approved
+            || self.strata_busy()
+            || self.operation_modal_active()
+            || self.recording.busy()
+        {
             self.scripts.cancel_midi_tools();
         }
         // A collapsed Assistant skips its egui body when recording starts.
@@ -5118,7 +5198,17 @@ impl Desktop {
         if self.recording.capturing() {
             return;
         }
-        let (Some((previous, import)), Some(workspace)) = (browser, &mut self.workspace) else {
+        // Dialogs leave the listeners alone, as in Nota. Saving and closing wait for the project.
+        if browser.is_none()
+            && (self.pending_project_save.is_some() || self.exit_approved || self.strata_busy())
+        {
+            return;
+        }
+        // An open dialog and a finished take act on the revision they started from.
+        self.scripts.hold_listener_edits(
+            self.recording.busy() || self.modal.as_ref().is_some_and(Modal::holds_revision),
+        );
+        let Some(workspace) = &mut self.workspace else {
             return;
         };
         self.scripts.selection_changed(ctx, workspace);
@@ -5128,16 +5218,26 @@ impl Desktop {
                 .playback
                 .cv_readback(&workspace.session, &workspace.song.tempo),
         };
+        let transport = ScriptTransport {
+            playing: self.playback.playing,
+            position_beats: self.playback.beat,
+            loop_record_replace: self.recording.loop_record_replace(),
+            session_selection: None,
+        };
         let before_script = workspace.session.stamp();
+        let Some((previous, import)) = browser else {
+            let change =
+                self.scripts
+                    .poll_listeners(&mut workspace.session, ctx, transport, Some(playback));
+            if workspace.session.stamp() != before_script {
+                self.revision_changed_for_graph(ctx, change);
+            }
+            return;
+        };
         let change = self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
-            ScriptTransport {
-                playing: self.playback.playing,
-                position_beats: self.playback.beat,
-                loop_record_replace: self.recording.loop_record_replace(),
-                session_selection: None,
-            },
+            transport,
             Some(playback),
             self.mcp.server.as_ref(),
             &mut self.device_editor,
@@ -5222,22 +5322,40 @@ impl Desktop {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(33));
+        self.remote.wake(ctx);
         self.remote.save_devices();
         let recording = self.recording.capturing();
         let record_on = recording || self.record_button_active();
         let live_take = self.recording.arrangement_captures_parameters()
             || self.recording.slot_indicator().is_some();
-        if !draining
-            && (self.modal.is_some()
-                || self.pending_project_save.is_some()
-                || self.after_export.is_some()
-                || self.strata_busy()
-                // A take that hears no phone can still be ended by one.
-                || (recording && !live_take && !self.recording.can_stop()))
-        {
+        // A take that hears no phone can still be ended by one.
+        if !draining && recording && !live_take && !self.recording.can_stop() {
             self.suspend_remote();
             return;
         }
+        // Nota keeps every phone playing under a dialog (RemoteHub.cs 125-200). Edits wait here,
+        // since the dialog, the save or the take was prepared from the project as it is.
+        let answering = !draining
+            && (self.modal.is_some()
+                || self.pending_project_save.is_some()
+                || self.after_export.is_some());
+        let refusal = if answering {
+            Some(FINISH_DIALOG)
+        } else if self.strata_busy() {
+            Some(FINISH_STRATA)
+        } else {
+            self.workspace
+                .as_ref()
+                .is_some_and(|open| {
+                    let volume = Command::SetMasterVolume { volume: 1.0 };
+                    self.take_refuses(&Action::PanelCommands(open.session.stamp(), vec![volume]))
+                })
+                .then_some(FINISH_RECORDING)
+        };
+        let language = self.settings.current.ui_language();
+        let busy = (answering || recording || self.strata_busy()).then(|| ndms_remote::Busy {
+            refusal: refusal.map(|reason| language.text(reason)),
+        });
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let writing = self.parameter_write_available();
         let Some(workspace) = &mut self.workspace else {
@@ -5248,11 +5366,11 @@ impl Desktop {
             &mut self.midi_monitor,
             &workspace.session,
             writing,
-            !recording && !draining,
+            busy.is_none() && !draining,
         );
         let mut capabilities = self.playback.remote_capabilities(&workspace.session);
+        capabilities.busy = busy;
         if recording {
-            capabilities.performance_only = true;
             capabilities.notes = live_take;
             capabilities.expression = live_take;
             capabilities.cc = live_take;
@@ -5310,6 +5428,7 @@ impl Desktop {
                     orientation: self.settings.current.session_grid,
                     take: self.recording.remote_slot_take(before.generation),
                     plugin: self.device_editor.remote_plugin(&workspace.session),
+                    pages: self.midi_monitor.edited_pages(),
                 },
             );
             let watched = self.remote.watched_plugin_parameters(&workspace.session);
@@ -5354,6 +5473,16 @@ impl Desktop {
                     self.playback
                         .remote_input(&workspace.session, &event, &mut self.recording);
                 }
+            } else if answering
+                && !matches!(
+                    event.action,
+                    HostAction::Stop | HostAction::Record { on: false }
+                )
+            {
+                if !matches!(event.action, HostAction::MasterVolume { .. }) {
+                    let reason = language.text(FINISH_DIALOG);
+                    self.remote.toast(event.connection, reason);
+                }
             } else if !draining {
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                 if let HostAction::PhoneControls { moves, learning } = event.action {
@@ -5384,7 +5513,8 @@ impl Desktop {
                         };
                         let before = workspace.session.stamp();
                         if !commands.is_empty() {
-                            self.dispatch(Action::ControllerCommands(commands), ctx);
+                            let action = Action::ControllerCommands(commands);
+                            self.dispatch_from_phone(event.connection, action, ctx);
                         }
                         if let Some((ndms_session::LaunchSource::Phone { number, .. }, name)) =
                             learned
@@ -5404,7 +5534,7 @@ impl Desktop {
                     }
                     continue;
                 }
-                self.remote_event(ctx, event.action);
+                self.remote_event(ctx, event.connection, event.action);
             }
         }
     }
@@ -5464,9 +5594,47 @@ impl Desktop {
         ctx.request_repaint();
     }
 
-    fn remote_event(&mut self, ctx: &Context, action: ndms_remote::HostAction) {
+    fn remote_event(&mut self, ctx: &Context, connection: u64, action: ndms_remote::HostAction) {
         use ndms_remote::HostAction;
         use studio::StudioPlayback;
+        let action = match action {
+            HostAction::Play if self.playback.playing => return,
+            HostAction::Play => Action::PlayStop,
+            HostAction::Stop => Action::Stop,
+            HostAction::Seek { beat } => Action::Seek(beat),
+            HostAction::Undo => Action::Undo,
+            HostAction::Edit { commands } => {
+                let Some(open) = &self.workspace else {
+                    return;
+                };
+                // A pass of the automation writer takes these as it takes a controller's.
+                let recorded = self.parameter_write_available()
+                    && (commands.iter())
+                        .all(|command| open.session.recordable_parameter(command).is_some());
+                if recorded {
+                    Action::ControllerCommands(commands)
+                } else {
+                    Action::PanelCommands(open.session.stamp(), commands)
+                }
+            }
+            HostAction::Scene { scene } => Action::Studio(StudioPlayback::LaunchScene(scene)),
+            HostAction::Launch { track, scene } => {
+                Action::Studio(StudioPlayback::LaunchSlot { track, scene })
+            }
+            HostAction::StopSlot { track } => Action::Studio(StudioPlayback::StopSlot(track)),
+            HostAction::Cancel { track, scene } => {
+                Action::Studio(StudioPlayback::CancelSlot { track, scene })
+            }
+            HostAction::CancelScene { scene } => Action::Studio(StudioPlayback::CancelScene(scene)),
+            HostAction::StopAll => Action::Studio(StudioPlayback::StopAll),
+            other => return self.remote_view_event(ctx, other),
+        };
+        self.dispatch_from_phone(connection, action, ctx);
+    }
+
+    /// What a phone changes without asking the project or the transport.
+    fn remote_view_event(&mut self, ctx: &Context, action: ndms_remote::HostAction) {
+        use ndms_remote::HostAction;
         match action {
             HostAction::SelectTrack { track } => self.remote_select_track(ctx, track),
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -5502,8 +5670,6 @@ impl Desktop {
                     ctx.request_repaint();
                 }
             }
-            HostAction::Play if !self.playback.playing => self.dispatch(Action::PlayStop, ctx),
-            HostAction::Stop => self.dispatch(Action::Stop, ctx),
             HostAction::Undone => {
                 // As the desktop's own Undo does.
                 self.assistant.cancel_turn();
@@ -5515,30 +5681,10 @@ impl Desktop {
                         .to_owned(),
                 );
             }
-            HostAction::Seek { beat } => self.dispatch(Action::Seek(beat), ctx),
             HostAction::Tempo { .. }
             | HostAction::Loop { .. }
             | HostAction::Metronome { .. }
             | HostAction::MasterVolume { .. } => {}
-            HostAction::Scene { scene } => {
-                self.dispatch(Action::Studio(StudioPlayback::LaunchScene(scene)), ctx)
-            }
-            HostAction::Launch { track, scene } => self.dispatch(
-                Action::Studio(StudioPlayback::LaunchSlot { track, scene }),
-                ctx,
-            ),
-            HostAction::StopSlot { track } => {
-                self.dispatch(Action::Studio(StudioPlayback::StopSlot(track)), ctx)
-            }
-            HostAction::Cancel { track, scene } => self.dispatch(
-                Action::Studio(StudioPlayback::CancelSlot { track, scene }),
-                ctx,
-            ),
-            HostAction::CancelScene { scene } => {
-                self.dispatch(Action::Studio(StudioPlayback::CancelScene(scene)), ctx)
-            }
-            HostAction::StopAll => self.dispatch(Action::Studio(StudioPlayback::StopAll), ctx),
-            HostAction::Play => {}
             _ => self.error(
                 "Remote request unavailable",
                 "The current desktop audio path does not support this action.",
@@ -5933,7 +6079,6 @@ impl Desktop {
         if !self.palette_available()
             || midi_monitor::ports::editing(ctx)
             || self.palette.is_some()
-            || self.recording.busy()
             || self.ime_active
             || self.ime_input
             || focused_text(ctx).is_some()
@@ -5968,7 +6113,12 @@ impl Desktop {
         }
     }
 
-    fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+    fn command_shortcuts(
+        &mut self,
+        ctx: &Context,
+        actions: &mut Vec<Action>,
+        cancel: &mut Option<bool>,
+    ) {
         if self.bounce_key_down {
             ctx.input_mut(|input| {
                 self.bounce_key_down = input.focused && !input.key_released(egui::Key::V);
@@ -6095,7 +6245,7 @@ impl Desktop {
                 && (detail_focus || self.arrangement_visible() || self.view == View::Session)
             {
                 self.retain_clip_focus_on_escape(ctx);
-                shortcuts.route_cancel(ctx);
+                *cancel = shortcuts.take_cancel(ctx);
             }
             if self.view == View::Session
                 && !self.clip_maximized
@@ -6160,7 +6310,7 @@ impl Desktop {
             && text_active.is_none()
             && !self.studio.editing_selection()
             && !ctx.input(|i| i.pointer.any_down())
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && cancel.unwrap_or_else(|| ctx.input(|i| i.key_pressed(egui::Key::Escape)))
             && let Some(ws) = &mut self.workspace
             && let Some(track) = ws.selected_track()
         {
@@ -6203,13 +6353,6 @@ impl Desktop {
         }
         // Only global commands surrender editor focus.
         let prior_actions = actions.len();
-        let split_focused = arrangement_visible
-            && !popup_open
-            && text_active.is_none()
-            && self.workspace.as_ref().is_some_and(|workspace| {
-                workspace.arrangement.clip_edit_focused(ctx)
-                    && workspace.arrangement.has_clip_or_range_selection()
-            });
         ctx.input_mut(|input| {
             for (id, action) in [
                 (New, Action::Transition(Transition::New)),
@@ -6220,12 +6363,6 @@ impl Desktop {
                 (Export, Action::Export),
                 (Quit, Action::Transition(Transition::Quit)),
             ] {
-                if id == Export && split_focused && input.events.iter().any(|event| {
-                    matches!(event, Event::Key { key: egui::Key::E, pressed: true, modifiers, .. }
-                        if modifiers.matches_exact(egui::Modifiers::COMMAND))
-                }) {
-                    continue;
-                }
                 if (!self.show_welcome || matches!(id, New | Open | Quit))
                     && shortcuts.consume_file_command(input, id, text_active.is_some())
                 {
@@ -6460,8 +6597,13 @@ const WINDOW_SHORTCUTS: [(settings::Shortcut, Action); 3] = [
     (settings::Shortcut::Home, Action::Seek(0.0)),
 ];
 
+/// Text input that ends without a composition is not input. X11 reports it with the next key.
+fn holds_ime_input(event: &Event) -> bool {
+    matches!(event, Event::Ime(input) if *input != ImeEvent::Disabled)
+}
+
 fn filter_ime_events(events: &mut Vec<Event>, focused: bool, composing: &mut bool) -> bool {
-    let blocked = *composing || events.iter().any(|event| matches!(event, Event::Ime(_)));
+    let blocked = *composing || events.iter().any(holds_ime_input);
     if !blocked {
         return false;
     }
@@ -6696,6 +6838,8 @@ impl WindowApp for Desktop {
         {
             self.dispatch(Action::OpenUpdates { check: true }, ctx);
         }
+        #[cfg(target_os = "macos")]
+        self.update_menu_bar(ctx);
         if let Some(storage) = storage {
             let changed_preferences = self.settings.take_language_change()
                 || self.settings.current.appearance.scale != interface_scale
@@ -6742,10 +6886,7 @@ impl WindowApp for Desktop {
             }
             let mut previews = Vec::new();
             previews.extend_from_slice(self.scripts.mix_previews(&workspace.session));
-            let mut effects = devices_editor::take_effect_previews(ctx, &workspace.session);
-            if self.device_editing_blocked() {
-                effects.clear();
-            }
+            let mut effects = self.effect_touches(ctx, &workspace.session);
             // A live gesture wins while the user is touching that fader.
             if self.remote.running() {
                 previews.extend(self.remote.mix_previews());
@@ -6790,6 +6931,7 @@ impl eframe::App for Desktop {
     }
 
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
+        settings::keys::name_shifted_keys(&mut input.events);
         if input.viewport_id != egui::ViewportId::ROOT {
             return;
         }
@@ -6809,6 +6951,7 @@ impl eframe::App for Desktop {
         }
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;
         self.settings.current.dock_sizes.mixer_floating = self.detached;
+        self.settings.current.dock_sizes.scripts_shown = self.scripts_visible;
         eframe::set_value(storage, "preferences", &self.settings.current);
         self.settings.save_language_index(storage);
         eframe::set_value(
@@ -7176,8 +7319,9 @@ mod tests {
         let mut app = reopen();
         assert!(app.settings.current.classic);
         assert!(app.mcp.server.is_none());
-        // Nota Settings.cs 192 starts with 3900.
-        assert_eq!((app.mcp.port, app.mcp.toolsets.as_str()), (3900, "core"));
+        // Nota Settings.cs 192 starts with 3900. Without a selection the pinned server offers its
+        // whole catalog (McpToolsets.cs:39-43).
+        assert_eq!((app.mcp.port, app.mcp.toolsets.as_str()), (3900, "all"));
 
         let fixed_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
             .local_addr()?

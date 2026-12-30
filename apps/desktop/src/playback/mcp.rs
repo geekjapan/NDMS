@@ -160,7 +160,11 @@ impl Playback {
             .map(ndms_io::Output::sample_rate)
     }
 
-    pub(crate) fn diagnostics(&self, session: &ProjectSession) -> Option<EngineDiagnosticsView> {
+    pub(crate) fn diagnostics(
+        &self,
+        session: &ProjectSession,
+        process_cpu: Option<f64>,
+    ) -> Option<EngineDiagnosticsView> {
         if !self.studio_ready(session) && self.continuing_meters(session).is_none() {
             return None;
         }
@@ -169,7 +173,7 @@ impl Playback {
             .ok()
             .map(|cpus| CpuLoad {
                 dsp_load: f64::from(output.cpu_load()),
-                process_cpu: None,
+                process_cpu,
                 logical_cpus: cpus.get() as u32,
             });
         Some(EngineDiagnosticsView {
@@ -468,7 +472,7 @@ mod tests {
     use ndms_session::Command;
 
     #[test]
-    fn stopping_before_strata_record_reaches_the_callback_cancels_only_that_request() {
+    fn stopping_before_strata_record_reaches_the_callback_still_starts_the_take() {
         use super::super::{StudioRequest, poll_studio};
         use ndms_engine::{BuiltinDeviceAction, DeviceAction, EffectId, NodeId};
 
@@ -517,7 +521,8 @@ mod tests {
             &mut BTreeMap::new(),
             &mut error,
         );
-        assert_eq!(superseded, Some(request));
+        // Strata.cpp:82 keeps the command pending and RenderBlockLoop.cpp runs inserts while stopped.
+        assert_eq!(superseded, None);
         assert_eq!(error, None);
         assert!(requests.is_empty());
     }

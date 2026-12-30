@@ -20,8 +20,10 @@ mod held;
 mod keys;
 mod live;
 mod rack_keys;
+mod rack_meters;
 mod sampler;
 mod space;
+mod strata;
 mod utility;
 
 const POP_OUT: &str = "Audio Effect Rack: このデバイスを別ウィンドウで開く";
@@ -118,7 +120,12 @@ impl DesktopTest {
         loop {
             let (tree, actions) = self.frame(vec![]);
             assert!(actions.is_empty());
-            if let Some(id) = control(&tree, label) {
+            // A page keeps its place with disabled controls while its sample loads.
+            let enabled = |id: &NodeId| {
+                let node = tree.nodes.iter().find(|(node, _)| node == id);
+                node.is_some_and(|(_, node)| !node.is_disabled())
+            };
+            if let Some(id) = control(&tree, label).filter(enabled) {
                 return (tree, id);
             }
             assert!(Instant::now() < deadline, "Missing control {label:?}");
