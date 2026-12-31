@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "nota/nota_engine.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -343,6 +344,14 @@ static int pcm_self_test(void) {
     return 1;
 }
 
+static int reason_equals_ignore_case(const char *a, const char *b) {
+    if (!a) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a++) != tolower((unsigned char)*b++)) return 0;
+    }
+    return *a == 0 && *b == 0;
+}
+
 static int missing_output(NotaEngine *engine) {
     CHECK(call_nota_engine_start(engine));
     REQUIRE(call_nota_engine_is_running(engine) == 1);
@@ -350,7 +359,7 @@ static int missing_output(NotaEngine *engine) {
     CHECK(call_nota_engine_start(engine));
     REQUIRE(call_nota_audio_silent_fallback(engine) == 1);
     const char *reason = call_nota_audio_fallback_reason(engine);
-    REQUIRE(reason && *reason);
+    REQUIRE(reason_equals_ignore_case(reason, "no default audio output device"));
     printf("Default silent fallback reason: %s\n", reason);
     REQUIRE(call_nota_audio_output_latency_frames(engine) == 0);
     REQUIRE(call_nota_audio_negotiated_sample_rate(engine) > 0);
@@ -368,17 +377,21 @@ static int missing_output(NotaEngine *engine) {
     CHECK(call_nota_engine_stop(engine));
     REQUIRE(call_nota_engine_is_running(engine) == 0);
     REQUIRE(!call_nota_audio_silent_fallback(engine));
+    reason = call_nota_audio_fallback_reason(engine);
+    REQUIRE(reason && !*reason);
     REQUIRE(call_nota_audio_negotiated_sample_rate(engine) == 0);
     CHECK(call_nota_audio_set_output_device(engine, "alsa:hw:NDMS_MISSING,0"));
     CHECK(call_nota_engine_start(engine));
     REQUIRE(call_nota_engine_is_running(engine) == 1);
     REQUIRE(call_nota_audio_silent_fallback(engine) == 1);
     reason = call_nota_audio_fallback_reason(engine);
-    REQUIRE(reason && *reason);
+    REQUIRE(reason && strstr(reason, "NDMS_MISSING"));
     printf("Missing output silent fallback reason: %s\n", reason);
     CHECK(call_nota_engine_stop(engine));
     REQUIRE(call_nota_engine_is_running(engine) == 0);
     REQUIRE(!call_nota_audio_silent_fallback(engine));
+    reason = call_nota_audio_fallback_reason(engine);
+    REQUIRE(reason && !*reason);
     REQUIRE(call_nota_audio_negotiated_sample_rate(engine) == 0);
     puts("PASS silent clock, advancing transport and missing output fallback");
     return 1;
