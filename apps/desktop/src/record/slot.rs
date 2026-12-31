@@ -2634,10 +2634,7 @@ mod tests {
             }
             if played {
                 // The journal's writer hands the note to the preview from its own thread.
-                clock.run_until(&mut app, "the live note", |app| {
-                    app.recording_tick(&ctx);
-                    let session = &app.workspace.as_ref().unwrap().session;
-                    let takes = app.recording.midi_takes(session);
+                crate::record::live_midi::tests::await_take(&app, |takes| {
                     takes.iter().any(|take| take.has_midi_notes())
                 });
             }

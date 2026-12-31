@@ -101,6 +101,13 @@ impl crate::Desktop {
 }
 
 impl LoopPreview {
+    #[cfg(test)]
+    pub(super) fn wait_for_prepared(&mut self) {
+        if let Some(pending) = &mut self.pending {
+            super::stepped::wait_for_result(pending);
+        }
+    }
+
     fn update(
         &mut self,
         ctx: &egui::Context,

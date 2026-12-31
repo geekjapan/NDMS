@@ -205,10 +205,14 @@ fn unedited(ctx: &Context, transport: &Value, until_beat: f64) -> (usize, Vec<[f
 
 /// `start_rolling` at beat 1 on a stepped clock, so that a busy machine cannot start the take late.
 fn start_stepped(app: &mut Desktop, ctx: &Context) -> SteppedClock {
+    start_stepped_at(app, ctx, 1.0)
+}
+
+fn start_stepped_at(app: &mut Desktop, ctx: &Context, beat: f64) -> SteppedClock {
     let mut clock = SteppedClock::connect(app);
-    app.playback.seek(1.0);
+    app.playback.seek(beat);
     app.playback.play_recording_test_clock();
-    step_to(&mut clock, app, ctx, 1.1);
+    step_to(&mut clock, app, ctx, beat + 0.1);
     app.recording_action(RecordingAction::Start, ctx);
     clock.run_until(app, "the take", |app| {
         tick(app, ctx);
@@ -1001,8 +1005,8 @@ fn a_take_records_the_same_samples_through_every_accepted_edit() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = open(bus_project(tmp.path(), transport.clone()), &ctx, tmp.path());
     app.view = crate::View::Arrangement;
-    start_rolling(&mut app, &ctx, 1.0);
-    play_to(&mut app, &ctx, 1.5);
+    let mut clock = start_stepped(&mut app, &ctx);
+    step_to(&mut clock, &mut app, &ctx, 1.5);
 
     let (keys, other) = (name(&app, "Keys"), name(&app, "Other"));
     let audio = clip_id(&app, other, ClipKind::Audio);
@@ -1144,12 +1148,9 @@ fn a_take_records_the_same_samples_through_every_accepted_edit() {
         let action = action(&app);
         accepted(&mut app, &ctx, action);
         let beat = app.playback.recording_test_snapshot().session_beat;
-        play_to(&mut app, &ctx, beat + 0.05);
+        step_to(&mut clock, &mut app, &ctx, beat + 0.05);
     }
-    let end = app.playback.recording_test_snapshot().session_beat + 0.5;
-    play_to(&mut app, &ctx, end);
-    land(&mut app, &ctx);
-    assert_same_samples(&recorded(&app), &unedited(&ctx, &transport, end));
+    assert_pcm_through_edits(&mut app, &ctx, &mut clock, &transport);
 }
 
 /// The same for the actions behind menus, keys and panel buttons.
@@ -1192,8 +1193,8 @@ fn a_take_records_the_same_samples_through_panel_actions() {
         }],
     );
     assert_eq!(session(&app).automation_override_count(), 1);
-    start_rolling(&mut app, &ctx, 1.0);
-    play_to(&mut app, &ctx, 1.5);
+    let mut clock = start_stepped(&mut app, &ctx);
+    step_to(&mut clock, &mut app, &ctx, 1.5);
 
     let command = |id| {
         let ctx = &ctx;
@@ -1243,12 +1244,52 @@ fn a_take_records_the_same_samples_through_panel_actions() {
         let action = step(&mut app);
         accepted(&mut app, &ctx, action);
         let beat = app.playback.recording_test_snapshot().session_beat;
-        play_to(&mut app, &ctx, beat + 0.05);
+        step_to(&mut clock, &mut app, &ctx, beat + 0.05);
     }
-    let end = app.playback.recording_test_snapshot().session_beat + 0.5;
-    play_to(&mut app, &ctx, end);
-    land(&mut app, &ctx);
-    assert_same_samples(&recorded(&app), &unedited(&ctx, &transport, end));
+    assert_pcm_through_edits(&mut app, &ctx, &mut clock, &transport);
+}
+
+/// Compare each frame of a PCM take, including the first and last sample.
+fn assert_pcm_through_edits(
+    app: &mut Desktop,
+    ctx: &Context,
+    clock: &mut SteppedClock,
+    transport: &Value,
+) {
+    // The 240 BPM fixtures need at least four beats of captured audio.
+    let end = (app.playback.recording_test_snapshot().session_beat + 0.5).max(6.0);
+    step_to(clock, app, ctx, end);
+    stop_take(app, ctx);
+    assert_landed(app);
+    let (start, actual) = recorded(app);
+    assert!(actual.len() > RATE as usize);
+    let landed = clip(app, "Take");
+    let tempo = session(app).playback_tempo().unwrap();
+    let landed_start = landed["startBeat"].as_f64().unwrap();
+    assert_eq!(tempo.beat_to_frame(landed_start, RATE), start as u64);
+    assert_eq!(landed["lengthFrames"], actual.len());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut reference = open(bus_project(tmp.path(), transport.clone()), ctx, tmp.path());
+    let mut reference_clock = start_stepped_at(&mut reference, ctx, 0.0);
+    step_to(&mut reference_clock, &mut reference, ctx, end + 0.5);
+    stop_take(&mut reference, ctx);
+    assert_landed(&reference);
+    let (reference_start, expected) = recorded(&reference);
+    assert!(reference_start < start);
+    let offset = start - reference_start;
+    let expected = expected
+        .get(offset..offset + actual.len())
+        .expect("the reference covers the whole edited take");
+    assert!(expected.iter().any(|frame| *frame != [0.0, 0.0]));
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(
+            actual.map(f32::to_bits),
+            expected.map(f32::to_bits),
+            "frame {}",
+            start + index
+        );
+    }
 }
 
 /// What the running take still refuses. The project and the take stay as they are.

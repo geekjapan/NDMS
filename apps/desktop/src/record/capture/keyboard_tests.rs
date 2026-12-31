@@ -209,10 +209,16 @@ fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() 
     assert!(!capture.monitoring());
     assert!(capture.input.is_none());
     assert!(app.recording.gamepad_take().is_none());
-    let host_time = ndms_io::midi_host_time();
+    let rate = capture.rate;
+    let clock = capture.midi.as_ref().unwrap().clock().unwrap();
+    let input_frame = |time| {
+        let offset = ndms_io::midi_host_delta_frames(clock.host_time, time, rate).unwrap();
+        clock.frame.checked_add_signed(offset).unwrap()
+    };
+    let down = ndms_io::midi_host_time();
     for (track, channel, pitch) in [(1, 1, 66), (1, 0, 67), (2, 0, 68), (3, 0, 69), (0, 16, 70)] {
         app.recording.record_virtual_midi(
-            host_time,
+            down,
             Input::KEYBOARD,
             MidiEvent {
                 track,
@@ -228,8 +234,9 @@ fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() 
         );
     }
     std::thread::sleep(Duration::from_millis(10));
+    let up = ndms_io::midi_host_time();
     app.recording.record_virtual_midi(
-        ndms_io::midi_host_time(),
+        up,
         Input::KEYBOARD,
         MidiEvent {
             track: 1,
@@ -243,6 +250,8 @@ fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() 
             },
         },
     );
+    // Keep the release inside the take's half-open recording span.
+    std::thread::sleep(Duration::from_millis(1));
     app.recording_tick(&ctx);
     let saved = finish(app, &ctx);
     let tracks = saved["tracks"].as_array().unwrap();
@@ -251,14 +260,29 @@ fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() 
             .into_iter()
             .all(|i| tracks[i]["midiClips"].is_null())
     );
-    let notes = tracks[1]["midiClips"][0]["notes"].as_array().unwrap();
+    let clips = tracks[1]["midiClips"].as_array().unwrap();
+    assert_eq!(clips.len(), 1);
+    let clip = &clips[0];
+    let notes = clip["notes"].as_array().unwrap();
     // MidiInputFilter.h:33: All-Inputs accepts non-hardware inputs regardless of channel mask,
     // so both channel 2 (pitch 66) and channel 1 (pitch 67) record on track 1.
     assert_eq!(notes.len(), 2);
-    assert_eq!(notes[0]["pitch"], 66);
-    assert_eq!(notes[0]["channel"], 2);
-    assert_eq!(notes[1]["pitch"], 67);
-    assert_eq!(notes[1]["channel"], 1);
+    let tempo = ndms_transport::TempoMap::constant(120.0).unwrap();
+    let start = clip["startBeat"].as_f64().unwrap();
+    let stop = tempo.beat_to_frame(start + clip["lengthBeats"].as_f64().unwrap(), rate);
+    assert!(stop > input_frame(up));
+    for (pitch, channel, end) in [(66, 2, input_frame(up)), (67, 1, stop)] {
+        let note = notes
+            .iter()
+            .find(|note| note["pitch"] == pitch && note["channel"] == channel)
+            .unwrap();
+        let on = start + note["start"].as_f64().unwrap();
+        let off = on + note["length"].as_f64().unwrap();
+        assert_eq!(tempo.beat_to_frame(on, rate), input_frame(down));
+        assert_eq!(tempo.beat_to_frame(off, rate), end);
+        assert_eq!(note["velocity"].as_f64(), Some(f64::from(0.8_f32)));
+        assert_eq!(note["releaseVelocity"].as_f64(), Some(0.0));
+    }
 }
 
 #[test]

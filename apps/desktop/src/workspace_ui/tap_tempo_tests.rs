@@ -259,14 +259,17 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
         .unwrap();
     let mut ui = TransportUi::new(document);
     ui.app.recording = crate::record::RecordingState::with_recovery_root(Some(tmp.path()));
-    let session = &ui.app.workspace.as_ref().unwrap().session;
-    let stamp = session.stamp();
-    ui.app.playback.connect_recording_test_clock(session);
+    let stamp = ui.app.workspace.as_ref().unwrap().session.stamp();
+    let mut clock = crate::record::stepped::SteppedClock::connect(&mut ui.app);
     ui.app.dispatch(
         Action::Recording(crate::record::RecordingAction::Start),
         &ui.ctx,
     );
     assert!(ui.app.recording.capturing());
+    clock.run_until(&mut ui.app, "a take that follows tempo", |app| {
+        app.recording_tick(&ui.ctx);
+        app.take_follows_tempo()
+    });
 
     let press = |ui: &mut TransportUi, time, pos| {
         ui.frame(time, vec![Event::PointerMoved(pos), pointer(pos, true)]);
@@ -322,12 +325,7 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
     assert_eq!(map.clock_bpm(beat), 138.0);
     assert_ne!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
     ui.app.dispatch(Action::Stop, &ui.ctx);
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while ui.app.recording.capturing() {
-        ui.app.recording_tick(&ui.ctx);
-        assert!(Instant::now() < deadline);
-        std::thread::yield_now();
-    }
+    ui.app.finish_take(&ui.ctx);
     let after = ui
         .app
         .workspace

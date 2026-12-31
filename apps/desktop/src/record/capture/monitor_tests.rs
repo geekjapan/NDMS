@@ -419,6 +419,27 @@ fn f0863_a_loop_take_sounds_each_pass_once() {
         difference(&studio.clock.heard_left()[from..], &expected),
         (0., 0)
     );
+    // A stepped callback can reach the next pass before the writer and preview worker run.
+    let Phase::Capturing(capture) = &studio.app.recording.phase else {
+        panic!("missing take: {:?}", studio.app.recording.message);
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !capture.take_preview().is_some_and(|(preview, _)| {
+        preview
+            .notes()
+            .iter()
+            .any(|note| note.pitch == 60 && note.end.is_some())
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no released note in the preview"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    studio.app.recording.loop_preview.wait_for_prepared();
+    studio.window(vec![]);
+    studio.app.recording.loop_preview.wait_for_prepared();
+    studio.window(vec![]);
     // The next pass plays the note that the first one recorded, and nothing else.
     studio.run(blocks(4.));
     let heard = studio.clock.heard_left();

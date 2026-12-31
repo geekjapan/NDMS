@@ -391,15 +391,13 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
             &[ndms_session::Command::SetArmed { track, value: true }],
         )
         .unwrap();
-    app.playback.connect_recording_test_clock(session);
     workspace.refresh();
+    let mut clock = crate::record::stepped::SteppedClock::connect(&mut app);
     app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !app.recording.can_retry_take() {
+    clock.run_until(&mut app, "a take that follows tempo", |app| {
         app.recording_tick(&ctx);
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::yield_now();
-    }
+        app.take_follows_tempo()
+    });
     let mut tapped_beat = 0.0;
     for (time, bpm) in [(10.0, 120.0), (10.6, 100.0)] {
         open(&mut app, &ctx);
@@ -426,11 +424,7 @@ fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
         assert!((tempo - bpm).abs() < 1e-9, "{tempo} BPM");
     }
     app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
-    while app.recording.capturing() {
-        app.recording_tick(&ctx);
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::yield_now();
-    }
+    app.finish_take(&ctx);
     let map = app
         .workspace
         .as_ref()
