@@ -126,6 +126,40 @@ fn lens_is_transparent_with_legacy_settings_and_key() {
     assert_eq!(effect.latency_frames(), 0);
 }
 
+// Momentary loudness from Nota ea4778c2 Lens.cpp built for x86-64 Linux. Its K-weighting
+// runs in double precision. A single-precision filter reads -11.737279 for the first
+// tone and -52.036552 for the low tone at 192 kHz.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn lens_momentary_loudness_matches_the_double_precision_native_filter() {
+    let loudness = |rate: u32, seconds_in_blocks: u64, tone: &dyn Fn(u64) -> f32| {
+        let mut lens = Effect::prepare(&json!({"builtinKind":22}), rate, 128).unwrap();
+        let observer = lens.enable_observation().unwrap();
+        for block in 0..seconds_in_blocks {
+            let mut audio: [[f32; 2]; 128] =
+                std::array::from_fn(|k| [tone(block * 128 + k as u64); 2]);
+            let start_frame = block * 128;
+            lens.process(
+                &mut audio,
+                ProcessContext {
+                    start_frame,
+                    ..context()
+                },
+            );
+        }
+        let mut scope = [0.; 22];
+        assert_eq!(observer.read_desktop_scope(&mut scope), 22);
+        scope[6]
+    };
+    let cycle = |k: u64| 0.5 * (std::f32::consts::TAU * (k % 128) as f32 / 128.).sin();
+    assert_eq!(loudness(48_000, 96, &cycle), -11.737_308);
+    let low = |k: u64| {
+        let time = k as f64 / 192_000.;
+        10_f64.powf(-2.) as f32 * (std::f64::consts::TAU * 30. * time).sin() as f32
+    };
+    assert_eq!(loudness(192_000, 1_500, &low), -52.048_374);
+}
+
 #[test]
 fn strata_opens_a_loop_saved_at_a_higher_rate_by_keeping_its_first_sixteen_seconds() {
     // At 2 Hz a layer holds 32 frames. Strata.cpp:391 clamps the saved length instead of failing.

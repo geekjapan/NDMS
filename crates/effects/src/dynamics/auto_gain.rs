@@ -661,9 +661,12 @@ impl Processor for AutoGain {
     }
 }
 
+/// Momentary (400 ms) K-weighted loudness as Nota's Lens measures it (Lens.cpp kFilter):
+/// both stages run in double precision and each filtered sample is rounded to f32.
 pub(crate) struct WindowLoudness {
-    weight: Weighting,
-    coeff: [Biquad; 2],
+    coeff: [[f64; 5]; 2],
+    /// Transposed direct form II state for each channel and stage.
+    state: [[[f64; 2]; 2]; 2],
     energies: [f64; 50],
     block: usize,
     count: usize,
@@ -675,8 +678,8 @@ pub(crate) struct WindowLoudness {
 impl WindowLoudness {
     pub(crate) fn new(rate: f64) -> Self {
         Self {
-            weight: Weighting::default(),
-            coeff: k_weighting(rate),
+            coeff: k_weighting_coefficients(rate),
+            state: Default::default(),
             energies: [0.0; 50],
             block: (rate * 0.008).round().max(64.0) as usize,
             count: 0,
@@ -687,12 +690,24 @@ impl WindowLoudness {
     }
 
     pub(crate) fn observe(&mut self, frame: Frame) {
-        self.energy += self.weight.energy(self.coeff, frame);
+        let mut energy = 0.0;
+        for (state, sample) in self.state.iter_mut().zip(frame) {
+            let mut value = f64::from(sample);
+            for (&[b0, b1, b2, a1, a2], [s1, s2]) in self.coeff.iter().zip(state) {
+                let output = b0 * value + *s1;
+                *s1 = b1 * value - a1 * output + *s2;
+                *s2 = b2 * value - a2 * output;
+                value = output;
+            }
+            let filtered = f64::from(value as f32);
+            energy += filtered * filtered;
+        }
+        self.energy += energy;
         self.count += 1;
         if self.count >= self.block {
-            let avg = self.energy / (2 * self.count) as f64;
-            self.sum = (self.sum + avg - self.energies[self.cursor]).max(0.0);
-            self.energies[self.cursor] = avg;
+            self.energies[self.cursor] = self.energy / (2 * self.count) as f64;
+            // Adding the window afresh leaves no residue from earlier, louder blocks.
+            self.sum = self.energies.iter().sum();
             self.cursor = (self.cursor + 1) % self.energies.len();
             self.count = 0;
             self.energy = 0.0;
@@ -718,26 +733,30 @@ fn lufs(energy: f64) -> f32 {
 }
 
 fn k_weighting(rate: f64) -> [Biquad; 2] {
+    k_weighting_coefficients(rate).map(|[b0, b1, b2, a1, a2]| Biquad {
+        b: [b0 as f32, b1 as f32, b2 as f32],
+        a: [a1 as f32, a2 as f32],
+    })
+}
+
+/// The shelf and high-pass stages as `[b0, b1, b2, a1, a2]`.
+fn k_weighting_coefficients(rate: f64) -> [[f64; 5]; 2] {
     let k = (PI * 1_681.974_450_955_533_f64.min(rate * 0.49) / rate).tan();
     let q = 0.707_175_236_955_419_6;
     let vh = 10.0_f64.powf(3.999_843_853_973_347 / 20.0);
     let vb = vh.powf(0.499_666_774_154_541_6);
     let a0 = 1.0 + k / q + k * k;
-    let shelf = Biquad {
-        b: [
-            vh + vb * k / q + k * k,
-            2.0 * (k * k - vh),
-            vh - vb * k / q + k * k,
-        ]
-        .map(|x| (x / a0) as f32),
-        a: [2.0 * (k * k - 1.0), 1.0 - k / q + k * k].map(|x| (x / a0) as f32),
-    };
+    let shelf = [
+        vh + vb * k / q + k * k,
+        2.0 * (k * k - vh),
+        vh - vb * k / q + k * k,
+        2.0 * (k * k - 1.0),
+        1.0 - k / q + k * k,
+    ]
+    .map(|x| x / a0);
     let k = (PI * 38.135_470_876_024_44_f64.min(rate * 0.49) / rate).tan();
     let q = 0.500_327_037_323_877_3;
     let a0 = 1.0 + k / q + k * k;
-    let highpass = Biquad {
-        b: [1.0, -2.0, 1.0].map(|x| (x / a0) as f32),
-        a: [2.0 * (k * k - 1.0), 1.0 - k / q + k * k].map(|x| (x / a0) as f32),
-    };
+    let highpass = [1.0, -2.0, 1.0, 2.0 * (k * k - 1.0), 1.0 - k / q + k * k].map(|x| x / a0);
     [shelf, highpass]
 }
