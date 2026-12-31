@@ -576,6 +576,7 @@ impl DeviceEditor {
         self.reveal = None;
         self.instrument_menu = None;
         self.grain = grain::Editor::default();
+        self.aurora = aurora::Editor::default();
         self.other_instrument = None;
         self.external = external_midi::Editor::default();
         self.close_windows();
@@ -1083,7 +1084,7 @@ impl DeviceEditor {
             Some((id, other)) if id == device => other,
             _ => Box::default(),
         };
-        std::mem::swap(&mut self.aurora, &mut other.aurora);
+        self.aurora.swap_view(&mut other.aurora);
         std::mem::swap(&mut self.sampler, &mut other.sampler);
         std::mem::swap(&mut self.rhythm_waveform, &mut other.rhythm_waveform);
         std::mem::swap(&mut self.mosaic, &mut other.mosaic);
@@ -1132,6 +1133,18 @@ impl DeviceEditor {
             self.cancel_instrument_transfer();
             self.dialog_in_window = None;
         }
+    }
+
+    pub(crate) fn retain_aurora_imports(&mut self, session: &ProjectSession) {
+        self.aurora.retain_track_imports(session);
+    }
+
+    pub(crate) fn poll_aurora_import(
+        &mut self,
+        ctx: &egui::Context,
+        session: &ProjectSession,
+    ) -> Option<Command> {
+        self.aurora.poll_import(ctx, Some(session))
     }
 
     pub(crate) fn show(
@@ -1262,22 +1275,6 @@ impl DeviceEditor {
         commands: &mut Vec<Command>,
         dock: Option<window::DockControls>,
     ) {
-        if ui.is_enabled() {
-            let mut available = |device| {
-                session
-                    .song_midi_device(device)
-                    .is_some_and(|(_, stage, kind)| {
-                        stage == DeviceKind::Instrument && kind == aurora::KIND
-                    })
-            };
-            self.aurora.finish_imports(&mut available, commands);
-            if let Some((_, other)) = &mut self.other_instrument {
-                other.aurora.finish_imports(&mut available, commands);
-            }
-            if !commands.is_empty() {
-                ui.ctx().request_repaint();
-            }
-        }
         let Some((track, (node, name))) =
             selected_track.and_then(|track| Some((track, device_owner(session, track)?)))
         else {
@@ -1375,7 +1372,7 @@ impl DeviceEditor {
         }
     }
 
-    /// Aurora drops its previews and imports when its instrument is no longer shown.
+    /// Resets the Aurora preview when the row changes its instrument.
     fn retain_aurora(&mut self, session: &ProjectSession, track: TrackId) {
         let instrument = session.device_id(track, DeviceKind::Instrument, 0);
         if let Some(device) = instrument {

@@ -137,7 +137,7 @@ pub(super) struct Surface {
 }
 
 impl Surface {
-    fn swap(&mut self, editor: &mut DeviceEditor) {
+    fn swap(&mut self, editor: &mut DeviceEditor, rack_child: bool) {
         use std::mem::swap;
         swap(&mut self.racks, &mut editor.racks);
         swap(&mut self.rack_owner, &mut editor.rack_owner);
@@ -145,7 +145,11 @@ impl Surface {
         swap(&mut self.transfer, &mut editor.instrument_transfer);
         swap(&mut self.instrument_values, &mut editor.instrument_values);
         swap(&mut self.instrument_owner, &mut editor.instrument_owner);
-        swap(&mut self.aurora, &mut editor.aurora);
+        if rack_child {
+            swap(&mut self.aurora, &mut editor.aurora);
+        } else {
+            editor.aurora.swap_view(&mut self.aurora);
+        }
         swap(&mut self.sampler, &mut editor.sampler);
         swap(&mut self.rhythm_waveform, &mut editor.rhythm_waveform);
         swap(&mut self.grain, &mut editor.grain);
@@ -156,7 +160,7 @@ impl Surface {
     /// Exchange what is remembered about one device of a track with the dock.
     fn hand_over(&mut self, editor: &mut DeviceEditor, stage: DeviceKind) {
         if stage == DeviceKind::Instrument {
-            self.swap(editor);
+            self.swap(editor, false);
         } else {
             // The instrument of the track stays in the dock.
             std::mem::swap(&mut self.racks, &mut editor.racks);
@@ -577,7 +581,8 @@ impl DeviceEditor {
                 ctx.request_repaint();
                 continue;
             }
-            window.surface.swap(self);
+            let rack_child = window.child.is_some();
+            window.surface.swap(self, rack_child);
             self.windows.drawing = true;
             let next = self.show_device_window(
                 ctx,
@@ -589,7 +594,7 @@ impl DeviceEditor {
                 &mut window,
             );
             self.windows.drawing = false;
-            window.surface.swap(self);
+            window.surface.swap(self, rack_child);
             match next {
                 After::Keep => self.windows.open.insert(index, window),
                 After::Close { restore } => {

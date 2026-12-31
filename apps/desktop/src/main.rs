@@ -2639,6 +2639,24 @@ impl Desktop {
         }
     }
 
+    fn dispatch_pending_aurora_import(&mut self, ctx: &Context) {
+        if !self.device_editing_blocked()
+            && !self.strata_busy()
+            && self.card_job.is_none()
+            && self.pending_project_save.is_none()
+            && let Some(workspace) = &self.workspace
+            && let Some(command) = self
+                .device_editor
+                .poll_aurora_import(ctx, &workspace.session)
+        {
+            // Each import uses the current stamp and gets its own undo step after the visible edits.
+            self.dispatch(
+                Action::PanelCommands(workspace.session.stamp(), vec![command]),
+                ctx,
+            );
+        }
+    }
+
     fn classify_edit(routing: Option<RoutingEdit>, session: &ProjectSession) -> GraphChange {
         if let Some(change) = routing.as_ref().and_then(|r| r.tempo_change(session)) {
             return change;
@@ -2658,6 +2676,7 @@ impl Desktop {
         let Some(workspace) = &mut self.workspace else {
             return;
         };
+        self.device_editor.retain_aurora_imports(&workspace.session);
         let removed_write = self.parameter_recording.follow_revision(&workspace.session);
         let generation = workspace.session.stamp().generation;
         arrangement::add_track::remember(
@@ -7406,6 +7425,7 @@ impl WindowApp for Desktop {
             )
         ))]
         self.tick_binary_selection(ctx);
+        self.dispatch_pending_aurora_import(ctx);
     }
 }
 

@@ -41,7 +41,10 @@ fn frame(
     dropped_files: Vec<DroppedFile>,
 ) -> (egui::FullOutput, Vec<Command>) {
     editor.refresh(session, Some(track));
-    let mut commands = Vec::new();
+    let mut commands: Vec<_> = editor
+        .poll_aurora_import(ctx, session)
+        .into_iter()
+        .collect();
     let output = ctx.run(
         RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 980.0))),
@@ -363,6 +366,31 @@ fn an_import_outlasts_edits_and_a_visit_to_another_track_but_not_its_instrument(
             "drop did not start an import"
         );
         session.apply(session.stamp(), &[edit]).unwrap();
+        if shown == other {
+            let (sender, result) = mpsc::channel();
+            devices.aurora.jobs[0].result = result;
+            let (_, commands) = frame(&ctx, &mut devices, &session, shown, 280.0, vec![], vec![]);
+            assert!(commands.is_empty());
+            let (node, _) = super::super::device_owner(&session, other).unwrap();
+            let other_device = session.device_id(other, DeviceKind::Instrument, 0).unwrap();
+            let card = super::super::find_card(&session, other, node, other_device).unwrap();
+            devices.show_device_window_again(
+                &ctx,
+                card,
+                Chain {
+                    session: &session,
+                    track: other,
+                    tracks: session.document().manifest()["tracks"].as_array().unwrap(),
+                    node,
+                    len: 1,
+                    language: Default::default(),
+                },
+            );
+            devices.close_windows();
+            sender.send(Ok(import_table(&file).unwrap())).expect(
+                "the pending import must survive switching tracks and closing another editor",
+            );
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         while !devices.aurora.jobs.is_empty() {
             let (_, commands) = frame(&ctx, &mut devices, &session, shown, 280.0, vec![], vec![]);
@@ -413,16 +441,22 @@ fn both_oscillators_import_at_once_and_a_drop_of_several_files_reads_the_first()
         (0, &["notes.txt", "one.wav", "three.wav"][..]),
         (1, &["two.wav"]),
     ];
+    let mut imports = Vec::new();
     for (osc, names) in drops {
         let files = names.iter().flat_map(|name| drop_file(&path(name)));
         let events = vec![Event::PointerMoved(plots[osc].center())];
         let files = files.collect();
-        // A job that is done already may be handed over here.
         let (_, edits) = frame(&ctx, &mut devices, &session, track, 940.0, events, files);
-        if !edits.is_empty() {
-            session.apply(session.stamp(), &edits).unwrap();
-        }
-        assert_eq!(devices.aurora.errors, [None, None]);
+        assert!(edits.is_empty());
+        let (sender, result) = mpsc::channel();
+        let job = devices.aurora.jobs.last_mut().unwrap();
+        assert_eq!(job.osc, osc);
+        imports.push((sender, std::mem::replace(&mut job.result, result)));
+    }
+    for (sender, result) in imports {
+        sender
+            .send(result.recv_timeout(Duration::from_secs(5)).unwrap())
+            .unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     while !devices.aurora.jobs.is_empty() {
@@ -434,7 +468,7 @@ fn both_oscillators_import_at_once_and_a_drop_of_several_files_reads_the_first()
         assert!(Instant::now() < deadline, "the imports never ended");
         thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(devices.aurora.errors, [None, None]);
+    assert!(devices.aurora.errors.is_empty());
     let names = |session: &ProjectSession| preview(session).map(|table| table.name);
     assert_eq!(names(&session), ["one.wav", "two.wav"]);
     session.undo(session.stamp()).unwrap();
@@ -459,11 +493,138 @@ fn both_oscillators_import_at_once_and_a_drop_of_several_files_reads_the_first()
     let (_, edits) = frame(&ctx, &mut devices, &session, track, 940.0, events, files);
     assert!(edits.is_empty());
     assert_eq!(devices.aurora.jobs.len(), 1);
+    let other = session.track_id(1).unwrap();
+    frame(&ctx, &mut devices, &session, other, 940.0, vec![], vec![]);
     sender.send(Err("Synthetic failure".into())).unwrap();
-    frame(&ctx, &mut devices, &session, track, 940.0, vec![], vec![]);
+    let (_, edits) = frame(&ctx, &mut devices, &session, other, 940.0, vec![], vec![]);
+    assert!(edits.is_empty());
     assert!(devices.aurora.jobs.is_empty());
-    let error = devices.aurora.errors[0].as_deref();
-    assert_eq!(error, Some("Synthetic failure"));
+    assert_eq!(devices.aurora.errors.len(), 1);
+    assert_eq!(devices.aurora.errors[&(device, 0)], "Synthetic failure");
+}
+
+#[test]
+fn track_imports_commit_after_drawn_edits_with_separate_undo_steps() {
+    use crate::{
+        Action, Desktop,
+        devices_editor::{EffectRequest, EffectTarget},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("late.wav");
+    wave(&file, 64);
+    let table = import_table(&file).unwrap();
+    let ctx = editor::test_context();
+    let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+    let mut manifest = session().document().manifest().clone();
+    manifest["tracks"][1]["devices"] = json!([{"builtinKind": 20}]);
+    app.replace(
+        ProjectDocument::new().with_manifest(manifest).unwrap(),
+        &ctx,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let stamp = session.stamp();
+    for osc in 0..2 {
+        let (sender, result) = mpsc::channel();
+        sender.send(Ok(table.clone())).unwrap();
+        app.device_editor.aurora.jobs.push(Import {
+            generation: stamp.generation,
+            device,
+            osc,
+            result,
+        });
+    }
+
+    let names = |app: &Desktop| preview(&app.workspace.as_ref().unwrap().session).map(|t| t.name);
+    let drawn_edit = Action::PanelCommands(
+        stamp,
+        vec![Command::RenameTrack {
+            track,
+            name: "Edited while importing".into(),
+        }],
+    );
+    app.dispatch_frame_actions(&ctx, vec![drawn_edit]);
+    assert_eq!(names(&app), ["", ""]);
+    app.dispatch_pending_aurora_import(&ctx);
+    assert_eq!(names(&app), ["late.wav", ""]);
+    let revision = app.workspace.as_ref().unwrap().session.stamp().revision;
+    assert_eq!(revision, stamp.revision + 2);
+
+    app.dispatch_pending_aurora_import(&ctx);
+    assert_eq!(names(&app), ["late.wav", "late.wav"]);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(names(&app), ["late.wav", ""]);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(names(&app), ["", ""]);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["name"],
+        "Edited while importing"
+    );
+
+    let stamp = session.stamp();
+    let (sender, result) = mpsc::channel();
+    app.device_editor.aurora.jobs.push(Import {
+        generation: stamp.generation,
+        device,
+        osc: 0,
+        result,
+    });
+    app.dispatch_frame_actions(
+        &ctx,
+        vec![
+            Action::PanelCommands(
+                stamp,
+                vec![Command::ReplaceBuiltinInstrument { track, kind: 0 }],
+            ),
+            Action::Undo,
+        ],
+    );
+    assert!(sender.send(Ok(table.clone())).is_err());
+    app.dispatch_pending_aurora_import(&ctx);
+    assert_eq!(names(&app), ["", ""]);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(session.can_redo());
+
+    let stamp = session.stamp();
+    let chamber_track = session.track_id(1).unwrap();
+    let chamber = session
+        .device_id(chamber_track, DeviceKind::Audio, 0)
+        .unwrap();
+    app.card_request(
+        &ctx,
+        EffectTarget {
+            stamp,
+            track: chamber_track,
+            device: chamber,
+            slot: 0,
+            request: EffectRequest::LoadIr(Some(file)),
+        },
+    )
+    .unwrap();
+    let (sender, result) = mpsc::channel();
+    sender.send(Ok(table)).unwrap();
+    app.device_editor.aurora.jobs.push(Import {
+        generation: stamp.generation,
+        device,
+        osc: 0,
+        result,
+    });
+    app.dispatch_pending_aurora_import(&ctx);
+    assert_eq!(names(&app), ["", ""]);
+    assert_eq!(app.device_editor.aurora.jobs.len(), 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.card_job.is_some() {
+        app.tick_card_job(&ctx);
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(session.document().manifest()["tracks"][1]["devices"][0]["state"].is_string());
+    app.dispatch_pending_aurora_import(&ctx);
+    assert_eq!(names(&app), ["late.wav", ""]);
 }
 
 #[test]

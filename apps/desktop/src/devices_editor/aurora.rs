@@ -4,6 +4,7 @@
 
 use crate::settings::loc;
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
 };
@@ -12,7 +13,7 @@ use eframe::egui::{self, ComboBox, Rect, Response, Sense, Stroke, Ui, Vec2, pos2
 use ndms_instruments::aurora_authoring::{
     BANK_NAMES, ImportedTable, TableEdit, WavetablePreview, read_embedded_previews, read_previews,
 };
-use ndms_session::{Command, DeviceId, Stamp, TrackId};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 
 use super::{
     Card, Chain, envelope,
@@ -75,12 +76,19 @@ pub(super) struct Editor {
     previews: [WavetablePreview; 2],
     preview_error: Option<String>,
     jobs: Vec<Import>,
-    errors: [Option<String>; 2],
+    errors: BTreeMap<(DeviceId, usize), String>,
     /// A file that this oscillator can load hangs over its column.
     dropping: [bool; 2],
 }
 
 impl Editor {
+    pub(super) fn swap_view(&mut self, other: &mut Self) {
+        // Pending imports stay with the active editor when an unused view is dropped.
+        std::mem::swap(self, other);
+        std::mem::swap(&mut self.jobs, &mut other.jobs);
+        std::mem::swap(&mut self.errors, &mut other.errors);
+    }
+
     pub(super) fn retain(
         &mut self,
         stamp: Stamp,
@@ -99,6 +107,7 @@ impl Editor {
         *self = Self {
             target,
             jobs: std::mem::take(&mut self.jobs),
+            errors: std::mem::take(&mut self.errors),
             ..Self::default()
         };
     }
@@ -134,8 +143,11 @@ impl Editor {
                 Err(error) => self.preview_error = Some(error.to_string()),
             }
         }
-        if ui.is_enabled() {
-            self.finish_imports(|_| true, commands);
+        if ui.is_enabled()
+            && matches!(source, Source::Rack(..))
+            && let Some(command) = self.poll_import(ui.ctx(), None)
+        {
+            commands.push(command);
         }
         let (scope, live, wheels, wheel) = match source {
             Source::Track(live, wheels, wheel) => (
@@ -236,7 +248,9 @@ impl Editor {
         } else if let Some(result) = drop_path(ui, &column) {
             match result {
                 Ok(path) => self.start_import(ui, osc, move || import_table(&path)),
-                Err(error) => self.errors[osc] = Some(error),
+                Err(error) => {
+                    self.errors.insert((controls.card.id, osc), error);
+                }
             }
         }
     }
@@ -297,7 +311,7 @@ impl Editor {
                 }
             });
         });
-        if let Some(error) = &self.errors[osc] {
+        if let Some(error) = self.errors.get(&(controls.card.id, osc)) {
             ui.colored_label(theme::color(theme::WARNING), error);
         }
     }
@@ -426,7 +440,7 @@ impl Editor {
         if self.importing(target.device, osc) {
             return;
         }
-        self.errors[osc] = None;
+        self.errors.remove(&(target.device, osc));
         let (sender, result) = mpsc::channel();
         let ctx = ui.ctx().clone();
         match std::thread::Builder::new()
@@ -442,32 +456,45 @@ impl Editor {
                 osc,
                 result,
             }),
-            Err(error) => self.errors[osc] = Some(error.to_string()),
+            Err(error) => {
+                self.errors.insert((target.device, osc), error.to_string());
+            }
         }
     }
 
-    /// Hand over a table that was read, for a device that can still take it. A second one waits
-    /// for the next frame, so that each has its own undo step.
-    pub(super) fn finish_imports(
+    pub(super) fn retain_track_imports(&mut self, session: &ProjectSession) {
+        let available = |device| {
+            session
+                .song_midi_device(device)
+                .is_some_and(|(_, stage, kind)| stage == DeviceKind::Instrument && kind == KIND)
+        };
+        self.jobs.retain(|job| available(job.device));
+        self.errors.retain(|(device, _), _| available(*device));
+    }
+
+    /// Return one completed edit. Keep failures with the device so its card can show them.
+    pub(super) fn poll_import(
         &mut self,
-        mut available: impl FnMut(DeviceId) -> bool,
-        commands: &mut Vec<Command>,
-    ) {
-        let shown = self.target.map(|target| target.device);
-        let mut installed = false;
+        ctx: &egui::Context,
+        session: Option<&ProjectSession>,
+    ) -> Option<Command> {
+        let before = self.jobs.len();
+        if let Some(session) = session {
+            self.retain_track_imports(session);
+        }
+        let mut command = None;
         self.jobs.retain(|job| {
-            if installed {
+            if command.is_some() {
                 return true;
-            }
-            if !available(job.device) {
-                return false;
             }
             let error = match job.result.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return true,
                 Ok(Ok(table)) => {
-                    let edit = TableEdit::Install(table);
-                    commands.push(table_command(job.device, job.osc, edit));
-                    installed = true;
+                    command = Some(table_command(
+                        job.device,
+                        job.osc,
+                        TableEdit::Install(table),
+                    ));
                     return false;
                 }
                 Ok(Err(error)) => error,
@@ -475,11 +502,13 @@ impl Editor {
                     "Wavetable import did not complete.".into()
                 }
             };
-            if shown == Some(job.device) {
-                self.errors[job.osc] = Some(error);
-            }
+            self.errors.insert((job.device, job.osc), error);
             false
         });
+        if self.jobs.len() != before {
+            ctx.request_repaint();
+        }
+        command
     }
 }
 
