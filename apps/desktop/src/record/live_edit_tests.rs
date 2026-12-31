@@ -508,8 +508,25 @@ fn a_take_lands_nothing_on_a_deleted_track_and_lands_as_usual_after_undo() {
 fn deleting_the_recorded_source_ends_its_audio_and_the_take_goes_on() {
     let ctx = Context::default();
     let transport = json!({"bpm":120});
-    // The reference has to cover the deletion and outlast the takes below.
-    let expected = unedited_stepped(&ctx, &transport, 10.0);
+    // Every take below starts at beat 1.1 or later. The reference starts well before that and
+    // outlasts them, so that each take is compared from its first frame.
+    let expected = {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = open(bus_project(tmp.path(), transport.clone()), &ctx, tmp.path());
+        let mut clock = SteppedClock::connect(&mut app);
+        app.playback.seek(0.0);
+        app.playback.play_recording_test_clock();
+        step_to(&mut clock, &mut app, &ctx, 0.1);
+        app.recording_action(RecordingAction::Start, &ctx);
+        clock.run_until(&mut app, "the reference take", |app| {
+            tick(app, &ctx);
+            !capture(app).rolling_waiting()
+        });
+        step_to(&mut clock, &mut app, &ctx, 10.0);
+        stop_take(&mut app, &ctx);
+        assert_landed(&app);
+        recorded(&app)
+    };
     for restored in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let project = slots_project(tmp.path(), transport.clone());
@@ -534,16 +551,16 @@ fn deleting_the_recorded_source_ends_its_audio_and_the_take_goes_on() {
         assert!(first >= 3.0 && last >= 6.0, "{first}..{last}");
 
         let (start, frames) = recorded(&app);
-        // Each take starts where the transport was when it was placed, so either may be first.
-        // `heard[i]` is the unedited frame for `frames[i + skip]`.
-        let skip = expected.0.saturating_sub(start);
-        let heard = &expected.1[start + skip - expected.0..];
-        let silent = skip
-            + frames[skip..]
-                .iter()
-                .zip(heard)
-                .position(|(a, b)| a != b)
-                .unwrap();
+        assert!(
+            expected.0 <= start && start + frames.len() <= expected.0 + expected.1.len(),
+            "the reference ({} frames from {}) does not cover the take ({} frames from {start})",
+            expected.1.len(),
+            expected.0,
+            frames.len()
+        );
+        // `heard[i]` is the unedited frame for `frames[i]`.
+        let heard = &expected.1[start - expected.0..][..frames.len()];
+        let silent = frames.iter().zip(heard).position(|(a, b)| a != b).unwrap();
         let beat = |frame: usize| (start + frame) as f64 / 24_000.0;
         assert!(
             deleted.contains(&beat(silent)),
@@ -559,7 +576,7 @@ fn deleting_the_recorded_source_ends_its_audio_and_the_take_goes_on() {
                     .position(|f| *f != [0.0; 2])
                     .unwrap();
             assert!(undone.contains(&beat(back)), "{undone:?} {}", beat(back));
-            assert_eq!(frames[back..], heard[back - skip..frames.len() - skip]);
+            assert_eq!(frames[back..], heard[back..]);
             assert_eq!(length, frames.len());
         } else {
             assert_eq!(length, silent);
