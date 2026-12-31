@@ -46,10 +46,15 @@ latency leaves the clip untrimmed at the transport origin. Measured hardware
 latency is outside this check.
 
 Run `probe /absolute/path/libnota_engine.so --no-output` on Linux with no
-hardware, audio server or working default PCM. It checks that the software
-clock advances, the ABI reports silence and its reason, and an explicit
-missing output falls back to silence when no default output exists. The reason
-is nonempty; its exact text is backend-dependent. On Wine use
+hardware, audio server or working default PCM. The fixed Nota compatibility
+contract covers fallback for specified input and output devices, including silent
+output when no usable output exists. This probe checks the software clock and
+the missing-output fallback. It also checks NDMS Linux regressions separately:
+the default-output reason matches `no default audio output device` ignoring
+case, the explicit missing-output reason contains `NDMS_MISSING`, and the
+reason becomes an empty string after stopping each path. These exact reason and
+state checks are NDMS regressions, not fixed Nota compatibility requirements.
+On Wine use
 `probe.exe <absolute-DLL> <virtual-output-UID> --wasapi-cycle` to request
 exclusive mode, force a missing endpoint, and reconnect in shared mode.
 Check the negotiated mode and fallback reason in the log. A shared fallback
