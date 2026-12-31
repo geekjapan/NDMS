@@ -421,6 +421,16 @@ mod capture {
                 .playback
                 .studio_ready(&app.workspace.as_ref().unwrap().session)
     }
+    // A read gives up while the audio thread is suspended in the middle of a write.
+    fn complete_scope(observer: &ndms_engine::EffectObserver) -> [f32; 35] {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut scope = [0.0; 35];
+        while observer.read_scope(&mut scope) != scope.len() {
+            assert!(Instant::now() < deadline, "no complete scope");
+            std::thread::yield_now();
+        }
+        scope
+    }
     fn running() -> (Desktop, Context) {
         running_with_tempo(false, false)
     }
@@ -580,10 +590,7 @@ mod capture {
             let scope = |app: &Desktop| {
                 let session = &app.workspace.as_ref().unwrap().session;
                 let meters = app.playback.device_meters(session).unwrap();
-                let observer = meters.effect(session, track, 0).unwrap().1;
-                let mut scope = [0.0; 35];
-                assert_eq!(observer.read_scope(&mut scope), scope.len());
-                scope
+                complete_scope(meters.effect(session, track, 0).unwrap().1)
             };
             let instance = scope(&app)[34];
             let lane = workspace.session.document().manifest()["master"]["automation"].clone();
@@ -681,16 +688,7 @@ mod capture {
         let read_scope = |app: &Desktop| {
             let session = &app.workspace.as_ref().unwrap().session;
             let meters = app.playback.device_meters(session).unwrap();
-            let mut scope = [0.0; 35];
-            assert_eq!(
-                meters
-                    .effect(session, track, 0)
-                    .unwrap()
-                    .1
-                    .read_scope(&mut scope),
-                scope.len()
-            );
-            scope
+            complete_scope(meters.effect(session, track, 0).unwrap().1)
         };
         let instance = read_scope(&app)[34];
 
@@ -845,8 +843,7 @@ mod capture {
             let session = &app.workspace.as_ref().unwrap().session;
             let mut scope = [0.0; 35];
             if let Some(meters) = app.playback.device_meters(session) {
-                let observer = meters.effect(session, track, 0).unwrap().1;
-                assert_eq!(observer.read_scope(&mut scope), scope.len());
+                scope = complete_scope(meters.effect(session, track, 0).unwrap().1);
             }
             scope
         };
@@ -1100,33 +1097,40 @@ mod capture {
             };
             let rack = session.device_id(track, stage, 0).unwrap();
             let send = |app: &mut Desktop, id, index, value| {
-                let request = EffectTarget {
-                    stamp: app.workspace.as_ref().unwrap().session.stamp(),
-                    track,
-                    device: rack,
-                    slot: 0,
-                    request: EffectRequest::RackStrata {
-                        target: ndms_session::StrataTarget::Rack {
-                            rack,
-                            outer_chain,
-                            chain: 1,
-                            slot: 0,
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let request = EffectTarget {
+                        stamp: app.workspace.as_ref().unwrap().session.stamp(),
+                        track,
+                        device: rack,
+                        slot: 0,
+                        request: EffectRequest::RackStrata {
+                            target: ndms_session::StrataTarget::Rack {
+                                rack,
+                                outer_chain,
+                                chain: 1,
+                                slot: 0,
+                            },
+                            rack: address,
+                            bypassed: false,
+                            action: ndms_effects::DeviceAction { id, index, value },
                         },
-                        rack: address,
-                        bypassed: false,
-                        action: ndms_effects::DeviceAction { id, index, value },
-                    },
-                };
-                app.card_request(&ctx, request).unwrap();
+                    };
+                    let Err(error) = app.card_request(&ctx, request) else {
+                        break;
+                    };
+                    // The status is unreadable while the audio thread writes it.
+                    assert_eq!(error, "Strata is updating.");
+                    assert!(Instant::now() < deadline, "{error}");
+                    std::thread::yield_now();
+                }
             };
             let scopes = |app: &Desktop| {
                 let session = &app.workspace.as_ref().unwrap().session;
                 let meters = app.playback.device_meters(session).unwrap();
                 [0, 1].map(|chain| {
                     let effect = meters.rack_effect(session, track, address, chain, 0);
-                    let mut scope = [0.0; 35];
-                    assert_eq!(effect.unwrap().observer.read_scope(&mut scope), scope.len());
-                    scope
+                    complete_scope(effect.unwrap().observer)
                 })
             };
             let level = |app: &Desktop| {

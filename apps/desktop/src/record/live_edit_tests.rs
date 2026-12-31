@@ -3,8 +3,9 @@
 // (EngineLifecycle.cpp:462, EngineHistory.cpp:96-130). The take keeps every sample and lands on
 // the edited project.
 
+use super::arrangement_tests::stop_take;
 use super::live_midi::tests::event;
-use super::live_tempo_tests::tap;
+use super::live_tempo_tests::{step_to, tap};
 use super::stepped::SteppedClock;
 use super::tapped_tempo_tests::{RATE, bpm, manifest, open, session, synthetic_midi};
 use super::*;
@@ -102,6 +103,10 @@ fn accepted(app: &mut Desktop, ctx: &Context, action: Action) {
 fn land(app: &mut Desktop, ctx: &Context) {
     app.recording_action(RecordingAction::Stop, ctx);
     until(app, ctx, "the take", |app| !app.recording.capturing());
+    assert_landed(app);
+}
+
+fn assert_landed(app: &Desktop) {
     let Phase::Review(review) = &app.recording.phase else {
         panic!("no take: {:?}", app.recording.message);
     };
@@ -195,6 +200,31 @@ fn unedited(ctx: &Context, transport: &Value, until_beat: f64) -> (usize, Vec<[f
     start_rolling(&mut app, ctx, 1.0);
     play_to(&mut app, ctx, until_beat);
     land(&mut app, ctx);
+    recorded(&app)
+}
+
+/// `start_rolling` at beat 1 on a stepped clock, so that a busy machine cannot start the take late.
+fn start_stepped(app: &mut Desktop, ctx: &Context) -> SteppedClock {
+    let mut clock = SteppedClock::connect(app);
+    app.playback.seek(1.0);
+    app.playback.play_recording_test_clock();
+    step_to(&mut clock, app, ctx, 1.1);
+    app.recording_action(RecordingAction::Start, ctx);
+    clock.run_until(app, "the take", |app| {
+        tick(app, ctx);
+        !capture(app).rolling_waiting()
+    });
+    clock
+}
+
+/// `unedited` on a stepped clock.
+fn unedited_stepped(ctx: &Context, transport: &Value, until_beat: f64) -> (usize, Vec<[f32; 2]>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = open(bus_project(tmp.path(), transport.clone()), ctx, tmp.path());
+    let mut clock = start_stepped(&mut app, ctx);
+    step_to(&mut clock, &mut app, ctx, until_beat);
+    stop_take(&mut app, ctx);
+    assert_landed(&app);
     recorded(&app)
 }
 
@@ -439,23 +469,23 @@ fn tracks_move_around_a_running_take_without_changing_a_sample_of_it() {
 fn a_take_lands_nothing_on_a_deleted_track_and_lands_as_usual_after_undo() {
     let ctx = Context::default();
     let transport = json!({"bpm":120});
-    let expected = unedited(&ctx, &transport, 4.0);
+    let expected = unedited_stepped(&ctx, &transport, 4.0);
     for restored in [true, false] {
         let tmp = tempfile::tempdir().unwrap();
         let project = bus_project(tmp.path(), transport.clone());
         let mut app = open(project, &ctx, tmp.path());
-        start_rolling(&mut app, &ctx, 1.0);
-        play_to(&mut app, &ctx, 1.5);
+        let mut clock = start_stepped(&mut app, &ctx);
+        step_to(&mut clock, &mut app, &ctx, 1.5);
         let target = name(&app, "Take");
         edit(&mut app, &ctx, vec![Command::DeleteTrack { track: target }]);
-        play_to(&mut app, &ctx, 2.5);
+        step_to(&mut clock, &mut app, &ctx, 2.5);
         let deleted = manifest(&app).clone();
         if restored {
             accepted(&mut app, &ctx, Action::Undo);
         }
-        play_to(&mut app, &ctx, 4.0);
-        app.recording_action(RecordingAction::Stop, &ctx);
-        until(&mut app, &ctx, "the take", |app| !app.recording.capturing());
+        step_to(&mut clock, &mut app, &ctx, 4.0);
+        assert!(!capture(&app).stopping(), "{:?}", app.recording.message);
+        stop_take(&mut app, &ctx);
         assert_same_samples(&recorded(&app), &expected);
         if restored {
             assert_eq!(clip(&app, "Take")["lengthFrames"], recorded(&app).1.len());
@@ -478,7 +508,8 @@ fn a_take_lands_nothing_on_a_deleted_track_and_lands_as_usual_after_undo() {
 fn deleting_the_recorded_source_ends_its_audio_and_the_take_goes_on() {
     let ctx = Context::default();
     let transport = json!({"bpm":120});
-    let expected = unedited(&ctx, &transport, 6.0);
+    // The reference has to cover the deletion and outlast the takes below.
+    let expected = unedited_stepped(&ctx, &transport, 10.0);
     for restored in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let project = slots_project(tmp.path(), transport.clone());
@@ -503,8 +534,16 @@ fn deleting_the_recorded_source_ends_its_audio_and_the_take_goes_on() {
         assert!(first >= 3.0 && last >= 6.0, "{first}..{last}");
 
         let (start, frames) = recorded(&app);
-        let heard = &expected.1[start - expected.0..];
-        let silent = frames.iter().zip(heard).position(|(a, b)| a != b).unwrap();
+        // Each take starts where the transport was when it was placed, so either may be first.
+        // `heard[i]` is the unedited frame for `frames[i + skip]`.
+        let skip = expected.0.saturating_sub(start);
+        let heard = &expected.1[start + skip - expected.0..];
+        let silent = skip
+            + frames[skip..]
+                .iter()
+                .zip(heard)
+                .position(|(a, b)| a != b)
+                .unwrap();
         let beat = |frame: usize| (start + frame) as f64 / 24_000.0;
         assert!(
             deleted.contains(&beat(silent)),
@@ -520,7 +559,7 @@ fn deleting_the_recorded_source_ends_its_audio_and_the_take_goes_on() {
                     .position(|f| *f != [0.0; 2])
                     .unwrap();
             assert!(undone.contains(&beat(back)), "{undone:?} {}", beat(back));
-            assert_eq!(frames[back..], heard[back..frames.len()]);
+            assert_eq!(frames[back..], heard[back - skip..frames.len() - skip]);
             assert_eq!(length, frames.len());
         } else {
             assert_eq!(length, silent);
@@ -1202,8 +1241,9 @@ fn a_take_refuses_edits_of_its_clock_rows_and_inputs() {
     let transport = json!({"bpm":240, "loopOn":false, "loopStart":0, "loopEnd":4});
     let tmp = tempfile::tempdir().unwrap();
     let mut app = open(bus_project(tmp.path(), transport.clone()), &ctx, tmp.path());
-    start_rolling(&mut app, &ctx, 1.0);
-    play_to(&mut app, &ctx, 1.5);
+    // Stepped: at 240 BPM a late start would leave less than the second of audio to compare.
+    let mut clock = start_stepped(&mut app, &ctx);
+    step_to(&mut clock, &mut app, &ctx, 1.5);
     let take = name(&app, "Take");
     let stamp = session(&app).stamp();
     let commands = |command| Action::Commands(vec![command]);
@@ -1239,9 +1279,11 @@ fn a_take_refuses_edits_of_its_clock_rows_and_inputs() {
         assert_eq!(session(&app).stamp(), stamp);
         assert!(!capture(&app).stopping());
     }
-    play_to(&mut app, &ctx, 6.0);
-    land(&mut app, &ctx);
-    assert_same_samples(&recorded(&app), &unedited(&ctx, &transport, 6.0));
+    step_to(&mut clock, &mut app, &ctx, 6.0);
+    assert!(!capture(&app).stopping(), "{:?}", app.recording.message);
+    stop_take(&mut app, &ctx);
+    assert_landed(&app);
+    assert_same_samples(&recorded(&app), &unedited_stepped(&ctx, &transport, 6.0));
 }
 
 /// A new graph starts hosted plug-ins again. A take of what they play would get a hole.

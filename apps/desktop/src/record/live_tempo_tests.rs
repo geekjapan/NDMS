@@ -2,6 +2,7 @@
 // Nota ea4778c2 applies setBpm while a take runs. The transport keeps its sample, audio keeps the
 // time it was recorded at (keepAudioTakeStart), and MIDI and Session clips keep their beats.
 
+use super::stepped::SteppedClock;
 use super::tapped_tempo_tests::{CENTRE, RATE, bpm, manifest, open, session, synthetic_midi};
 use super::*;
 use super::{
@@ -63,6 +64,19 @@ fn play_to(app: &mut Desktop, ctx: &Context, beat: f64) -> f64 {
     }
 }
 
+/// `play_to` on a stepped clock.
+pub(super) fn step_to(clock: &mut SteppedClock, app: &mut Desktop, ctx: &Context, beat: f64) {
+    clock.run_until(app, "the beat", |app| {
+        tick(app, ctx);
+        // Steps can outrun the writer, which would drop captured frames.
+        if let Phase::Capturing(capture) = &app.recording.phase {
+            capture.wait_for_audio();
+        }
+        let playing = app.playback.recording_test_snapshot();
+        playing.stamp.revision == session(app).stamp().revision && playing.session_beat >= beat
+    });
+}
+
 /// Play the current revision for half a beat from where its tempo put the playhead.
 fn play_on(app: &mut Desktop, ctx: &Context) -> f64 {
     play_to(app, ctx, 0.0);
@@ -87,9 +101,8 @@ fn start_rolling(app: &mut Desktop, ctx: &Context, beat: f64) {
     app.playback.play_recording_test_clock();
     play_to(app, ctx, beat + 0.1);
     app.recording_action(RecordingAction::Start, ctx);
-    while capture(app).rolling_waiting() {
-        tick(app, ctx);
-    }
+    // Until the writer has placed the take, a tempo change waits for the recording to end.
+    run(app, ctx);
 }
 
 /// The tempo edits in the journal: take frame, beat, and BPM.
@@ -444,9 +457,7 @@ fn f0140_a_tap_during_an_audio_take_changes_the_tempo_at_once_without_losing_a_f
             app.playback.play_recording_test_clock();
             play_to(&mut app, &ctx, 4.1);
             app.recording_action(RecordingAction::Start, &ctx);
-            while capture(&app).rolling_waiting() {
-                tick(&mut app, &ctx);
-            }
+            run(&mut app, &ctx);
         } else {
             start_rolling(&mut app, &ctx, 4.0);
         }
@@ -735,27 +746,30 @@ fn f0140_a_retry_right_after_a_tap_restarts_where_play_was_pressed_at_the_new_te
     let document = bus_project(tmp.path(), source.len(), 240.0, json!([]));
     let mut app = open(document, &ctx, tmp.path());
     let original = manifest(&app).clone();
-    start_rolling(&mut app, &ctx, 4.0);
+    // The test steps the transport, so the tap lands on the same block however busy the machine is.
+    let mut clock = SteppedClock::connect(&mut app);
+    app.playback.seek(4.0);
+    app.playback.play_recording_test_clock();
+    step_to(&mut clock, &mut app, &ctx, 4.1);
+    app.recording_action(RecordingAction::Start, &ctx);
+    clock.run_until(&mut app, "the take", |app| {
+        tick(app, &ctx);
+        capture(app).takes_tempo(session(app))
+    });
     let first = capture(&app).directory().to_owned();
-    play_to(&mut app, &ctx, 5.0);
+    step_to(&mut clock, &mut app, &ctx, 5.0);
     tap(&mut app, &ctx, 150.0);
     app.recording_action(RecordingAction::RetryTake, &ctx);
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let second = loop {
-        tick(&mut app, &ctx);
+    clock.run_until(&mut app, "the retried take", |app| {
+        tick(app, &ctx);
         match &app.recording.phase {
-            Phase::Capturing(capture)
-                if capture.directory() != first && !capture.rolling_waiting() =>
-            {
-                break capture.directory().to_owned();
-            }
+            Phase::Capturing(capture) => capture.directory() != first && !capture.rolling_waiting(),
             Phase::Idle | Phase::Review(_) => panic!("{:?}", app.recording.message),
-            _ => {}
+            _ => false,
         }
-        assert!(Instant::now() < deadline, "{:?}", app.recording.message);
-        std::thread::sleep(Duration::from_millis(1));
-    };
-    play_to(&mut app, &ctx, 6.0);
+    });
+    let second = capture(&app).directory().to_owned();
+    step_to(&mut clock, &mut app, &ctx, 6.0);
     stop_take(&mut app, &ctx);
     assert!(journal(&second).is_empty());
     let take = &review(&app).recording.takes()[0];
