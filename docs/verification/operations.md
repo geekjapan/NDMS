@@ -1,6 +1,6 @@
 # 300 件の操作試験
 
-[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 270 件、FAIL 1 件、BLOCKED 22 件、NOT RUN 7 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
+[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 269 件、FAIL 2 件、BLOCKED 22 件、NOT RUN 7 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
 
 個別に版を記した行を除き、試験コードは [NDMS 48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) に固定した。比較先は [Nota ea4778c](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない Rust の試験は Mac arm64 上で合成データを使って実行した。過去の画面確認や長時間計測の対象版と環境は[検証記録](README.md)を参照。
 
@@ -35,7 +35,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | [P23　ブラウザー、プリセット、設定と操作環境を移す](#p23) | 9 | 0 | 1 | 0 |
 | [P24　同じ編集操作を MCP から安全に使えるようにする](#p24) | 10 | 0 | 0 | 0 |
 | [P25　既存スクリプトとカスタムデバイスを隔離して実行する](#p25) | 10 | 0 | 0 | 0 |
-| [P26　スマートフォンからの操作を再現する](#p26) | 7 | 0 | 3 | 0 |
+| [P26　スマートフォンからの操作を再現する](#p26) | 6 | 1 | 3 | 0 |
 | [P27　支援機能と音声解析モデルを個別に検証する](#p27) | 10 | 0 | 0 | 0 |
 | [P28　Windows と Linux で機器と画面の互換性を確認する](#p28) | 2 | 0 | 8 | 0 |
 | [P29　既存クライアントと Rust の C ABI を照合する](#p29) | 10 | 0 | 0 | 0 |
@@ -530,7 +530,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P26.04 | 期限切れのコードを拒否して新しいコードに更新する | PASS | ペアリング処理に有効期限の時刻を渡すと、古いコードを拒否し、新しく発行したコードでペアリングを許可した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/src/pairing.rs#L269) |
 | P26.05 | 演奏専用端末の編集を拒否する | PASS | ループバックで演奏権限のノート入力を受理し、Mixer編集を拒否して履歴を保った。再生ボタンの操作には制御権限が必要。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L133)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L309) |
 | P26.06 | Mixerの遠隔操作をデスクトップで一度に戻す | PASS | 遠隔ミキサーでの連続操作が一度の編集として確定し、Undo 1 回で値とオートメーションが戻った。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L858) |
-| P26.07 | 切断した端末の保持音だけを止める | PASS | 実ソケット切断時に切断元の解放だけを通知した。音声レンダラーへの入力では片方を解放しても別接続の同音が残った。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L309)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/playback/remote.rs#L179) |
+| P26.07 | 切断した端末の保持音だけを止める | FAIL | 基点 b18a369a の Linux ループバックで内蔵 Synth を使用（48 kHz、128 フレーム×1300 ブロック）。2 接続で同一トラックの同音を保持し、片方を切断した。どちらの切断順でも、描画後に残る接続の押鍵を確認したが、最終ブロックの PCM ピークは 1e-6 未満だった。期待は、残る接続の一声が最後の解放まで持続し、その後に無音となること。旧版リンクは切断元の解放通知の根拠。通常解放は別の試験。内蔵 Synth・Sampler・Operator の切断専用候補は別検証。同一チャンネル・同音を接続別に識別できない外部 MIDI 出力は保証未達。他の未検証音源は未判定。実機は未検証で、P26.07 全体と #27 は未完。 | [旧版の通知試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L309) |
 | P26.08 | 二端末で編集が競合しても古い表示に戻さない | PASS | 独立した 2 つの Chromium セッションで同じパンをドラッグした。拒否された端末に 0.74 が残った問題を修正し、両方が −0.58 に収束、Undo で両方が 0 に戻った。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L238)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L189) |
 | P26.09 | 曲を開き直して旧世代の待機命令を捨てる | PASS | 同じ曲を開き直すと、待機中の移動命令と明示した旧世代の命令を捨て、新世代の移動命令だけで再生位置を更新した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L379) |
 | P26.10 | USBとWi-Fiの再接続後に表示を確認する | BLOCKED | ヘッドレスChromiumは模擬サーバーとの再接続時に選択を復元した。実際のUSBとWi-Fiで権限、テーマ、シーン、マクロの復元は未実施。 | — |
