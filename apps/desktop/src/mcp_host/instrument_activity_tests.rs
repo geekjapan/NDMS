@@ -173,6 +173,16 @@ fn keys_activity_stays_across_edits_and_stop_and_is_withheld_across_projects() {
     assert_eq!(activity(&edited), playing);
     let pending = state(&mut app, &ctx, keys);
     assert_eq!(activity(&pending), playing);
+    // The old graph reads as playing too, so wait until the edited one has taken over. A Stop
+    // before that would hand it no last key.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app
+        .playback
+        .studio_ready(&app.workspace.as_ref().unwrap().session)
+    {
+        assert!(Instant::now() < deadline, "{:?}", app.playback.error);
+        tick(&mut app, &ctx);
+    }
     let caught_up = wait_for(&mut app, &ctx, keys, playing);
     for state in [&edited, &pending, &caught_up] {
         let summary = state["readouts"]["summary"].as_str().unwrap();
