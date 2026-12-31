@@ -422,7 +422,7 @@ impl Assets<'_, '_> {
                         self.stage.write_sample(&target, &audio, channels)?
                     }
                     Some(SampleData::Staged(file)) => {
-                        self.stage.copy_asset(file.path(), &target)?
+                        self.stage.place_staged_sample(file, &target)?
                     }
                     None => self.stage.copy_asset(from, &target)?,
                 },

@@ -97,6 +97,58 @@ fn distinct_legacy_names_for_the_same_audio_share_one_content_name() {
     assert_eq!(fs::read(saved.root().join(SAMPLE_NAME)).unwrap(), wave());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_normalized_sample_with_an_extra_link_is_rejected_before_publication() {
+    let root = tempdir().unwrap();
+    let destination = Destination::open(&root.path().join("copy.nota"), Path::new("")).unwrap();
+    let stage = Stage::new(&destination, &|_| Ok(())).unwrap();
+    let mut file = tempfile::NamedTempFile::new_in(stage.path()).unwrap();
+    file.write_all(b"sample").unwrap();
+    let alias = root.path().join("alias");
+    fs::hard_link(file.path(), &alias).unwrap();
+    let target = stage.path().join("samples/copy.wav");
+
+    assert!(matches!(
+        stage.place_staged_sample(file, &target),
+        Err(SaveError::UnsafePath(_))
+    ));
+    assert!(!target.exists());
+    assert_eq!(fs::read(alias).unwrap(), b"sample");
+}
+
+#[test]
+fn a_large_legacy_sample_is_published_without_a_temporary_copy_in_the_bundle() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source.nota");
+    let reference = "samples/sample-42.wav";
+    fs::create_dir_all(source.join("samples")).unwrap();
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25, -0.125]; 1_048_576 + 1],
+    }
+    .write_wav(&source.join(reference))
+    .unwrap();
+    let document = project(
+        &source,
+        json!({"formatVersion":39, "tracks":[{"audioClips":[{"sample":reference}]}]}),
+    );
+    let original = fs::read(source.join(reference)).unwrap();
+    let saved = save_as(&document, &root.path().join("copy.nota")).unwrap();
+    let name = saved.manifest()["tracks"][0]["audioClips"][0]["sample"]
+        .as_str()
+        .unwrap();
+    assert_ne!(name, reference);
+    assert_eq!(fs::read(saved.root().join(name)).unwrap(), original);
+    assert_eq!(fs::read(source.join(reference)).unwrap(), original);
+    assert!(fs::read_dir(saved.root()).unwrap().all(|entry| {
+        matches!(
+            entry.unwrap().file_name().to_str(),
+            Some("project.json" | "samples")
+        )
+    }));
+}
+
 #[test]
 fn legacy_sidecar_and_audio_are_preserved_and_normalized_in_the_copy() {
     let root = tempdir().unwrap();

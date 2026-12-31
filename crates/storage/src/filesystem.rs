@@ -6,7 +6,7 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
-use tempfile::{Builder, TempDir};
+use tempfile::{Builder, NamedTempFile, TempDir};
 
 use crate::{SaveError, private};
 
@@ -246,6 +246,45 @@ impl<'a> Stage<'a> {
             from,
             to,
         )
+    }
+
+    pub(crate) fn place_staged_sample(
+        &self,
+        file: NamedTempFile,
+        to: &Path,
+    ) -> Result<(), SaveError> {
+        #[cfg(not(unix))]
+        return self.copy_asset(file.path(), to);
+
+        #[cfg(unix)]
+        {
+            create_asset_parent(to)?;
+            let temporary = file.path().to_owned();
+            let before = file
+                .as_file()
+                .metadata()
+                .map_err(|error| SaveError::io(&temporary, error))?;
+            validate_regular(file.as_file(), &before, &temporary)?;
+            private::verify(file.as_file()).map_err(|error| SaveError::io(&temporary, error))?;
+            (self.sync_file)(file.as_file()).map_err(|error| SaveError::io(&temporary, error))?;
+            match file.persist_noclobber(to) {
+                Ok(published) => {
+                    // The hard-link fallback can leave the original temporary name.
+                    self.remove_bundle_entry(&temporary)?;
+                    let after =
+                        fs::symlink_metadata(to).map_err(|error| SaveError::io(to, error))?;
+                    validate_regular(&published, &after, to)?;
+                    if !same_file(&before, &after)
+                        || before.len() != after.len()
+                        || before.modified().ok() != after.modified().ok()
+                    {
+                        return Err(SaveError::InputChanged(temporary));
+                    }
+                    Ok(())
+                }
+                Err(error) => self.copy_asset(error.file.path(), to),
+            }
+        }
     }
 
     pub(crate) fn replace_script_asset(&self, from: &Path, to: &Path) -> Result<(), SaveError> {
