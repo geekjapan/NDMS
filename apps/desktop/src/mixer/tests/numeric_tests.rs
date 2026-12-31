@@ -55,6 +55,55 @@ fn assert_focus(frame: &egui::FullOutput, name: &str) {
 }
 
 #[test]
+fn mixer_gain_field_explains_typed_units_and_keeps_numeric_multiplier_actions() {
+    let project = ProjectDocument::new();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"] = json!([{"type": 1, "name": "Keys", "volume": 0.5}]);
+    let mut dock = Dock::new(project.with_manifest(manifest).unwrap(), vec2(940.0, 650.0));
+    let name = "Keys gain, linear multiplier value";
+    let volume = |dock: &Dock| {
+        dock.session().document().manifest()["tracks"][0]["volume"]
+            .as_f64()
+            .unwrap()
+    };
+    let frame = dock.frame(vec![]);
+    let (id, gain) = control(&frame, name);
+    assert_eq!(gain.numeric_value(), Some(0.5));
+    assert_eq!(gain.value(), Some("−6.0 dB"));
+    assert_eq!(
+        gain.description(),
+        Some("Typed numbers are in dB by default. Add × to enter a multiplier.")
+    );
+
+    for (text, expected) in [("0.25", 10.0_f64.powf(0.25 / 20.0)), ("0.25 ×", 0.25)] {
+        click_primary(&mut dock, name, egui::Modifiers::NONE);
+        assert_focus(&dock.frame(vec![]), name);
+        type_text(&mut dock, text);
+        dock.frame(vec![key(egui::Key::Enter)]);
+        assert_eq!(volume(&dock), expected);
+        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+        assert_eq!(volume(&dock), 0.5);
+        assert!(!dock.session().can_undo());
+    }
+
+    dock.frame(vec![action(
+        id,
+        Action::SetValue,
+        Some(ActionData::NumericValue(0.25)),
+    )]);
+    assert_eq!(volume(&dock), 0.25);
+    let directory = tempfile::tempdir().unwrap();
+    let bundle = directory.path().join("Mixer.nota");
+    ndms_storage::save_as(dock.session().document(), &bundle).unwrap();
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    assert_eq!(reopened.manifest()["tracks"][0]["volume"], 0.25);
+
+    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    assert_eq!(volume(&dock), 0.5);
+    assert!(!dock.session().can_undo());
+}
+
+#[test]
 fn f2014_mixer_compact_option_typing_tab_reset_and_undo() {
     let project = ProjectDocument::new();
     let mut manifest = project.manifest().clone();

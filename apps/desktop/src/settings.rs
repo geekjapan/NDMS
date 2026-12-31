@@ -1596,6 +1596,9 @@ impl Language {
             "Bottom" => "下部",
             "Reset browser width" => "ブラウザー幅をリセット",
             "Reset mixer height" => "ミキサーの高さをリセット",
+            "Typed numbers are in dB by default. Add × to enter a multiplier." => {
+                "入力時に単位を省略すると dB になります。倍率を入力するには末尾に × を付けます。"
+            }
             "Reset clip editor height" => "クリップエディターの高さをリセット",
             "Look" => "外観スタイル",
             "Clips" => "クリップ",

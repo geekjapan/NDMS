@@ -476,7 +476,14 @@ pub(super) fn field(
         info.label = Some(name.into());
         info
     });
-    response
+    if matches!(scale, Scale::Gain) {
+        let units = loc("Typed numbers are in dB by default. Add × to enter a multiplier.");
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_description(units));
+        response.on_hover_text(units)
+    } else {
+        response
+    }
 }
 
 pub(super) fn rail_clicked(ui: &Ui, rail: &egui::Response) -> bool {

@@ -136,7 +136,13 @@ fn f1055_the_focused_card_numbers_the_knobs_and_names_the_page() {
     choose(&mut ui, "Show device");
     assert!(text_is_painted(&ui.root, "Controller · 1 / 2 · Main"));
     // The small Synth view shows four of the eight parameters on the page.
-    let numbers = described(&ui.root).into_iter().collect::<BTreeSet<_>>();
+    let mut numbers = described(&ui.root).into_iter().collect::<BTreeSet<_>>();
+    for label in ["Master gain", "Part 1 gain, linear multiplier value"] {
+        assert!(numbers.remove(&(
+            label.into(),
+            "Typed numbers are in dB by default. Add × to enter a multiplier.".into(),
+        )));
+    }
     let expected = [
         ("Cutoff", 1),
         ("Resonance", 2),

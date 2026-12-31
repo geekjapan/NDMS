@@ -2883,7 +2883,7 @@ mod tests {
         let menu = automation_menu(&mut dock, "Master gain");
         assert_eq!(
             control(&menu, "Master gain").1.description(),
-            Some("Automated")
+            Some("Typed numbers are in dB by default. Add × to enter a multiplier. · Automated")
         );
         let edited = dock.frame(vec![click(&menu, "Delete automation")]);
         assert_eq!(

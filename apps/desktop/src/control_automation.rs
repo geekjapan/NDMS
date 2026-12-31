@@ -416,16 +416,21 @@ fn marks(
     automated: bool,
 ) {
     let marker = response.rect.right_top() + vec2(-3.0, 3.0);
-    if overridden {
+    let status = if overridden {
         ui.painter()
             .circle_stroke(marker, 2.5, Stroke::new(1.0, themed(MUTED)));
-        ui.ctx().accesskit_node_builder(response.id, |node| {
-            node.set_description("Automation overridden")
-        });
+        Some("Automation overridden")
     } else if automated {
         ui.painter().circle_filled(marker, 2.5, themed(AMBER));
-        ui.ctx()
-            .accesskit_node_builder(response.id, |node| node.set_description("Automated"));
+        Some("Automated")
+    } else {
+        None
+    };
+    if let Some(status) = status {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            let description = node.description().map(|text| format!("{text} · {status}"));
+            node.set_description(description.as_deref().unwrap_or(status));
+        });
     }
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     if let Some(control) = control {
