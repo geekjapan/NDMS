@@ -336,6 +336,65 @@ fn rack_effect_actions_and_exports_come_from_the_open_slot() {
     );
 }
 
+/// Two chains split at middle C, each with a Scale. The clip holds middle C.
+fn scale_rack(kind: RackKind) -> ProjectSession {
+    let mut rack = RackState::empty(kind);
+    rack.chains = [[0, 59], [60, 127]]
+        .map(|key| Chain {
+            trigger: -1,
+            key,
+            midi: vec![Child {
+                kind: 2,
+                ..Default::default()
+            }],
+            // An instrument rack skips a chain without an instrument. A MIDI rack takes none.
+            instrument: Child {
+                kind: if kind == RackKind::Instrument { 0 } else { -1 },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into();
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut track = json!({"type":1,"midiClips":[{"startBeat":0,"lengthBeats":4,"active":true,
+        "notes":[{"pitch":60,"start":0,"length":4,"velocity":0.9}]}]});
+    if kind == RackKind::Midi {
+        track["instrument"] = json!({"kind":0});
+        track["midiEffects"] = json!([{"kind":6,"state":state}]);
+    } else {
+        track["instrument"] = json!({"kind":3,"state":state});
+    }
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([track]);
+    ProjectSession::new(doc.with_manifest(manifest).unwrap())
+}
+
+#[test]
+fn rack_midi_effect_windows_show_the_notes_of_their_own_chain() {
+    for (kind, stage) in [
+        (RackKind::Midi, DeviceKind::Midi),
+        (RackKind::Instrument, DeviceKind::Instrument),
+    ] {
+        for (chain, shown) in [(0, "In —  →  Out —"), (1, "In C4  →  Out C4")] {
+            let address = ChildAddress::Rack {
+                outer_chain: None,
+                chain,
+                stage: DeviceKind::Midi,
+                slot: 0,
+            };
+            let mut bench = Bench::open(scale_rack(kind), stage, address);
+            bench.play(9_600);
+            assert!(
+                find_text_position(&bench.shapes(), shown).is_some(),
+                "{kind:?} chain {chain}: {}",
+                bench.picture()
+            );
+        }
+    }
+}
+
 #[test]
 fn strata_window_sends_loop_commands_for_its_own_slot() {
     let mut bench = Bench::open(effect_rack(15, &[], [0.0, 0.0]), DeviceKind::Audio, FIRST);

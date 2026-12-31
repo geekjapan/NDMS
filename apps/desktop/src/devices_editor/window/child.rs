@@ -507,7 +507,12 @@ impl Page {
             }
             DeviceKind::Midi => {
                 if let Some(kind) = midi_kind(self.builtin) {
-                    midi_panel::show(ui, card, chain, kind, None, (true, None), &mut edits);
+                    let live = meters
+                        .filter(|_| {
+                            parent.value["bypassed"] != true && self.value["bypassed"] != true
+                        })
+                        .and_then(|m| address.midi_readback(parent, chain, m));
+                    midi_panel::show(ui, card, chain, kind, live, (true, None), &mut edits);
                 }
             }
             DeviceKind::Instrument => {
@@ -1486,6 +1491,34 @@ impl ChildAddress {
         }
         let (rack, chain, slot) = self.rack_audio(parent)?;
         meters.rack_effect(session, track, rack, chain, slot)
+    }
+
+    /// The processor of a MIDI effect in a rack, as `effect_readback` finds an audio insert.
+    fn midi_readback<'a>(
+        self,
+        parent: Card<'_>,
+        context: Chain<'_>,
+        meters: &'a crate::playback::DeviceMeters,
+    ) -> Option<&'a ndms_engine::MidiEffectObserver> {
+        use ndms_engine::RackAddress;
+        let Self::Rack {
+            outer_chain,
+            chain,
+            stage: DeviceKind::Midi,
+            slot,
+        } = self
+        else {
+            return None;
+        };
+        let rack = match parent.stage {
+            DeviceKind::Midi => RackAddress::Midi(parent.slot),
+            DeviceKind::Instrument => {
+                outer_chain.map_or(RackAddress::Instrument, RackAddress::Drum)
+            }
+            DeviceKind::Audio => return None,
+        };
+        let rack = meters.rack(context.session, context.track, rack)?;
+        rack.midi(chain, slot)
     }
 
     fn rack_instrument(self) -> Option<(ndms_engine::RackAddress, usize)> {
