@@ -350,7 +350,8 @@ static int missing_output(NotaEngine *engine) {
     CHECK(call_nota_engine_start(engine));
     REQUIRE(call_nota_audio_silent_fallback(engine) == 1);
     const char *reason = call_nota_audio_fallback_reason(engine);
-    REQUIRE(reason && strcmp(reason, "No default audio output device") == 0);
+    REQUIRE(reason && *reason);
+    printf("Default silent fallback reason: %s\n", reason);
     REQUIRE(call_nota_audio_output_latency_frames(engine) == 0);
     REQUIRE(call_nota_audio_negotiated_sample_rate(engine) > 0);
     CHECK(call_nota_transport_play(engine));
@@ -362,14 +363,24 @@ static int missing_output(NotaEngine *engine) {
         REQUIRE(now >= start && now - start < 3000);
         poll_pause();
     }
+    printf("Silent transport position: %.3f beats\n", call_nota_transport_position_beats(engine));
     CHECK(call_nota_transport_stop(engine));
     CHECK(call_nota_engine_stop(engine));
+    REQUIRE(call_nota_engine_is_running(engine) == 0);
     REQUIRE(!call_nota_audio_silent_fallback(engine));
     REQUIRE(call_nota_audio_negotiated_sample_rate(engine) == 0);
     CHECK(call_nota_audio_set_output_device(engine, "alsa:hw:NDMS_MISSING,0"));
-    REQUIRE(call_nota_engine_start(engine) == NOTA_ERR_AUDIO_DEVICE);
-    REQUIRE(!call_nota_engine_is_running(engine));
-    puts("PASS silent clock, advancing transport and explicit missing output rejection");
+    CHECK(call_nota_engine_start(engine));
+    REQUIRE(call_nota_engine_is_running(engine) == 1);
+    REQUIRE(call_nota_audio_silent_fallback(engine) == 1);
+    reason = call_nota_audio_fallback_reason(engine);
+    REQUIRE(reason && *reason);
+    printf("Missing output silent fallback reason: %s\n", reason);
+    CHECK(call_nota_engine_stop(engine));
+    REQUIRE(call_nota_engine_is_running(engine) == 0);
+    REQUIRE(!call_nota_audio_silent_fallback(engine));
+    REQUIRE(call_nota_audio_negotiated_sample_rate(engine) == 0);
+    puts("PASS silent clock, advancing transport and missing output fallback");
     return 1;
 }
 

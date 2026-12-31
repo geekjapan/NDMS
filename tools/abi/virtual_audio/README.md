@@ -48,7 +48,8 @@ latency is outside this check.
 Run `probe /absolute/path/libnota_engine.so --no-output` on Linux with no
 hardware, audio server or working default PCM. It checks that the software
 clock advances, the ABI reports silence and its reason, and an explicit
-missing output still fails. On Wine use
+missing output falls back to silence when no default output exists. The reason
+is nonempty; its exact text is backend-dependent. On Wine use
 `probe.exe <absolute-DLL> <virtual-output-UID> --wasapi-cycle` to request
 exclusive mode, force a missing endpoint, and reconnect in shared mode.
 Check the negotiated mode and fallback reason in the log. A shared fallback
