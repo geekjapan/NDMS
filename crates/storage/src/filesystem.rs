@@ -267,22 +267,29 @@ impl<'a> Stage<'a> {
             validate_regular(file.as_file(), &before, &temporary)?;
             private::verify(file.as_file()).map_err(|error| SaveError::io(&temporary, error))?;
             (self.sync_file)(file.as_file()).map_err(|error| SaveError::io(&temporary, error))?;
-            match file.persist_noclobber(to) {
-                Ok(published) => {
-                    // The hard-link fallback can leave the original temporary name.
-                    self.remove_bundle_entry(&temporary)?;
-                    let after =
-                        fs::symlink_metadata(to).map_err(|error| SaveError::io(to, error))?;
-                    validate_regular(&published, &after, to)?;
-                    if !same_file(&before, &after)
-                        || before.len() != after.len()
-                        || before.modified().ok() != after.modified().ok()
-                    {
-                        return Err(SaveError::InputChanged(temporary));
-                    }
-                    Ok(())
+            #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+            let renamed = rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &temporary,
+                rustix::fs::CWD,
+                to,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+            .is_ok();
+            #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+            let renamed = false;
+            if renamed {
+                let after = fs::symlink_metadata(to).map_err(|error| SaveError::io(to, error))?;
+                validate_regular(file.as_file(), &after, to)?;
+                if !same_file(&before, &after)
+                    || before.len() != after.len()
+                    || before.modified().ok() != after.modified().ok()
+                {
+                    return Err(SaveError::InputChanged(temporary));
                 }
-                Err(error) => self.copy_asset(error.file.path(), to),
+                Ok(())
+            } else {
+                self.copy_asset(file.path(), to)
             }
         }
     }

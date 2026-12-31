@@ -117,6 +117,21 @@ fn a_normalized_sample_with_an_extra_link_is_rejected_before_publication() {
     assert_eq!(fs::read(alias).unwrap(), b"sample");
 }
 
+#[cfg(unix)]
+#[test]
+fn staged_sample_never_overwrites_an_existing_file() {
+    let root = tempdir().unwrap();
+    let destination = Destination::open(&root.path().join("copy.nota"), Path::new("")).unwrap();
+    let stage = Stage::new(&destination, &|_| Ok(())).unwrap();
+    let mut file = tempfile::NamedTempFile::new_in(stage.path()).unwrap();
+    file.write_all(b"new audio").unwrap();
+    let target = stage.path().join("samples/copy.wav");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&target, b"original audio").unwrap();
+    assert!(stage.place_staged_sample(file, &target).is_err());
+    assert_eq!(fs::read(target).unwrap(), b"original audio");
+}
+
 #[test]
 fn a_large_legacy_sample_is_published_without_a_temporary_copy_in_the_bundle() {
     let root = tempdir().unwrap();
