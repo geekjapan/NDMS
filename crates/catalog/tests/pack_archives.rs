@@ -194,6 +194,83 @@ fn f2080_zip_packs_with_backslashes_keep_their_folders() {
     assert_eq!(fs::read(folder.join("Kick/deep.wav")).unwrap(), wav(7));
 }
 
+/// Files and folders below `root`, except the lock of the store.
+fn left_in(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(
+                left_in(&entry.path())
+                    .iter()
+                    .map(|item| format!("{name}/{item}")),
+            );
+            found.push(format!("{name}/"));
+        } else if name != ".lock" {
+            found.push(name);
+        }
+    }
+    found
+}
+
+#[test]
+fn f2080_cut_off_or_damaged_zip_packs_install_nothing() {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    // Stored, so that a changed byte of a file is a changed byte of the archive.
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in [
+        ("kit-1.0/Kick/deep.wav", wav(7)),
+        ("kit-1.0/LICENSE", b"CC0".to_vec()),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    let whole = zip.finish().unwrap().into_inner();
+    let find = |mark: &[u8]| whole.windows(mark.len()).position(|w| w == mark).unwrap();
+    let damaged = |at: usize| {
+        let mut copy = whole.clone();
+        copy[at] ^= 0xff;
+        copy
+    };
+    let directory = find(b"PK\x01\x02");
+    for (case, bytes) in [
+        ("not a ZIP archive", b"not an archive".repeat(8)),
+        ("cut in half", whole[..whole.len() / 2].to_vec()),
+        ("cut in the directory", whole[..directory + 8].to_vec()),
+        (
+            "cut before its last byte",
+            whole[..whole.len() - 1].to_vec(),
+        ),
+        ("damaged local header", damaged(0)),
+        ("damaged directory header", damaged(directory)),
+        ("damaged end record", damaged(find(b"PK\x05\x06"))),
+        // Past the audio header, so only the checksum can tell.
+        ("damaged file data", damaged(find(b"WAVEfmt ") + 16)),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let catalog = catalog(&base, "kit.zip", &bytes, Some("zip"));
+        let error = install(&base, &catalog).expect_err(case);
+        assert!(
+            matches!(error, Error::Zip(_) | Error::Io(_)),
+            "{case}: {error}"
+        );
+        // The empty download folder may stay. No file and no staging folder may.
+        let samples = left_in(&base.join("Samples"));
+        assert!(
+            samples.iter().all(|item| item == "Downloaded/"),
+            "{case}: {samples:?}"
+        );
+        assert_eq!(left_in(&base.join("catalog")), [""; 0], "{case}");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let folder = install(&base, &catalog(&base, "kit.zip", &whole, Some("zip"))).unwrap();
+    assert_eq!(fs::read(folder.join("Kick/deep.wav")).unwrap(), wav(7));
+}
+
 fn refused(tar: Tar) -> String {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();

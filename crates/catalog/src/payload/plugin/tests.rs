@@ -144,11 +144,26 @@ fn f1687_a_single_file_vst3_is_accepted_only_where_it_can_load() {
 
 #[test]
 fn f1687_a_zip_directory_is_read_within_a_fixed_budget() {
+    let budget = super::super::MAX_ZIP_DIRECTORY_BYTES;
     let file = tempfile::tempfile().unwrap();
-    file.set_len(super::super::MAX_ZIP_DIRECTORY_BYTES * 3)
+    file.set_len(budget * 3).unwrap();
+    assert!(
+        open_zip(file).is_err(),
+        "a file without a directory is not a ZIP archive"
+    );
+
+    // Each entry is well formed, but the directory that lists them is over the budget.
+    let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+    let name = "n".repeat(60_000);
+    for index in 0..=budget / name.len() as u64 {
+        zip.start_file(
+            format!("{index}{name}"),
+            zip::write::SimpleFileOptions::default(),
+        )
         .unwrap();
-    let Err(error) = open_zip(file) else {
-        panic!("a file without a directory is not a ZIP archive");
+    }
+    let Err(error) = open_zip(zip.finish().unwrap()) else {
+        panic!("the directory is over its budget");
     };
     assert!(error.to_string().contains("size limit"), "{error}");
 }

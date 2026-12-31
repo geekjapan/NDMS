@@ -709,7 +709,7 @@ fn check_zip(
     if zip.offset() != 0 {
         return Err(Error::Invalid("VST3 requires a standalone ZIP archive"));
     }
-    // zip 6 collapses exact central-directory duplicates before exposing entries.
+    // zip collapses exact central-directory duplicates before exposing entries.
     let inconsistent = Error::Invalid("VST3 ZIP has duplicate or inconsistent directory entries");
     let central_start = zip.central_directory_start();
     let mut next = central_start;
@@ -721,7 +721,10 @@ fn check_zip(
         if entry.central_header_start() != next {
             return Err(inconsistent);
         }
-        let Some(end) = entry.data_start().checked_add(entry.compressed_size()) else {
+        let Some(end) = entry
+            .data_start()
+            .and_then(|start| start.checked_add(entry.compressed_size()))
+        else {
             return Err(invalid_file);
         };
         if end > central_start {

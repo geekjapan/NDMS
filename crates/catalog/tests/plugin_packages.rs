@@ -360,6 +360,64 @@ fn unsafe_or_inconsistent_archives_leave_no_installed_bundle() {
 }
 
 #[test]
+fn f1687_cut_off_or_damaged_zip_packages_install_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let store_dir = root.path().join("store");
+    let store = Store::new(store_dir.clone());
+    let module_entry = format!("{BUNDLE}/{}", module());
+    let key = Key {
+        kind: Kind::Plugin,
+        id: "example".into(),
+    };
+    let selected = std::slice::from_ref(&key);
+    let cancel = Cancellation::default();
+    let install = |bytes: &[u8]| {
+        let catalog = catalog(root.path(), bytes, &index("1.0", bytes));
+        let plan = store.plan_desktop_install(&catalog, selected).unwrap();
+        store.apply(plan, "INSTALL", &cancel, |_| {})
+    };
+    let whole = zip(&[(&module_entry, &b"synthetic module ".repeat(16))], false);
+    let find = |mark: &[u8]| whole.windows(mark.len()).position(|w| w == mark).unwrap();
+    let damaged = |at: usize| {
+        let mut copy = whole.clone();
+        copy[at] ^= 0xff;
+        copy
+    };
+    // The compressed data follows the 30-byte header, the name and the extra field.
+    let length = |at: usize| usize::from(u16::from_le_bytes([whole[at], whole[at + 1]]));
+    let data = 30 + length(26) + length(28);
+    let directory = find(b"PK\x01\x02");
+    for (case, bytes) in [
+        ("cut in half", whole[..whole.len() / 2].to_vec()),
+        ("cut in the directory", whole[..directory + 8].to_vec()),
+        (
+            "cut before its last byte",
+            whole[..whole.len() - 1].to_vec(),
+        ),
+        ("damaged local header", damaged(0)),
+        ("damaged directory header", damaged(directory)),
+        ("damaged end record", damaged(find(b"PK\x05\x06"))),
+        ("damaged compressed data", damaged(data)),
+    ] {
+        let result = install(&bytes);
+        assert!(
+            matches!(result, Err(Error::Zip(_) | Error::Io(_))),
+            "{case}: {result:?}"
+        );
+        // Read the folder first, because listing the packages also cleans it.
+        assert!(
+            fs::read_dir(&store_dir)
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() == ".lock"),
+            "{case}"
+        );
+        assert!(store.installed().unwrap().is_empty(), "{case}");
+    }
+    // The store still takes the undamaged archive afterwards.
+    assert_eq!(install(&whole).unwrap().len(), 1);
+}
+
+#[test]
 fn unsupported_plugin_manifests_are_reference_only() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path().join("store"));
