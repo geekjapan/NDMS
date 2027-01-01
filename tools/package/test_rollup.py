@@ -135,7 +135,7 @@ class EvidenceRollupTest(unittest.TestCase):
         result = self.run_rollup([], 2)
         self.assertEqual(result["status"], "UNRESOLVED")
         self.assertEqual(result["operations"]["counts"],
-                         {"PASS": 269, "FAIL": 2, "BLOCKED": 22, "NOT RUN": 7, "SKIP": 0})
+                         {"PASS": 265, "FAIL": 5, "BLOCKED": 22, "NOT RUN": 8, "SKIP": 0})
         self.assertEqual(result["features"]["counts"],
                          {"PASS": 54, "FAIL": 63, "BLOCKED": 21, "NOT RUN": 155, "SKIP": 0})
         self.assertEqual(set(result["targets"]), {
@@ -406,8 +406,8 @@ class EvidenceRollupTest(unittest.TestCase):
         path = self.root / "operations.md"
         lines = (ROOT / "docs/verification/operations.md").read_text(encoding="utf-8").splitlines()
         for i, line in enumerate(lines):
-            if "PASS 269 件" in line:
-                lines[i] = line.replace("PASS 269 件", "PASS 268 件、SKIP 1 件")
+            if "PASS 265 件" in line:
+                lines[i] = line.replace("PASS 265 件", "PASS 264 件、SKIP 1 件")
             elif line.startswith("| 工程 "):
                 lines[i] = line + " SKIP |"
             elif line.startswith("| [P01"):
@@ -420,7 +420,7 @@ class EvidenceRollupTest(unittest.TestCase):
         result = ledger(path, False)
         self.assertEqual(result["items"]["P01.01"], "SKIP")
         self.assertEqual(result["counts"]["SKIP"], 1)
-        self.assertEqual(result["counts"]["PASS"], 268)
+        self.assertEqual(result["counts"]["PASS"], 264)
 
     def test_saved_artifact_cannot_claim_manifest_from_different_stage(self):
         target = "x86_64-pc-windows-msvc"

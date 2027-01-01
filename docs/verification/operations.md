@@ -1,6 +1,6 @@
 # 300 件の操作試験
 
-[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 269 件、FAIL 2 件、BLOCKED 22 件、NOT RUN 7 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
+[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 265 件、FAIL 5 件、BLOCKED 22 件、NOT RUN 8 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
 
 個別に版を記した行を除き、試験コードは [NDMS 48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) に固定した。比較先は [Nota ea4778c](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない Rust の試験は Mac arm64 上で合成データを使って実行した。過去の画面確認や長時間計測の対象版と環境は[検証記録](README.md)を参照。
 
@@ -24,15 +24,15 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | [P12　MIDI と Session のイベントを正しいフレームに送る](#p12) | 10 | 0 | 0 | 0 |
 | [P13　最初の楽器と MIDI エフェクトを登録する](#p13) | 10 | 0 | 0 | 0 |
 | [P14　複数入力とテイクを途切れず録音する](#p14) | 9 | 0 | 1 | 0 |
-| [P15　音源の取り込み、編集、ワープを再現する](#p15) | 10 | 0 | 0 | 0 |
-| [P16　再生と同じ経路でミックスとステムを書き出す](#p16) | 10 | 0 | 0 | 0 |
+| [P15　音源の取り込み、編集、ワープを再現する](#p15) | 9 | 1 | 0 | 0 |
+| [P16　再生と同じ経路でミックスとステムを書き出す](#p16) | 8 | 2 | 0 | 0 |
 | [P17　残りの内蔵楽器を識別子ごとに移植する](#p17) | 10 | 0 | 0 | 0 |
 | [P18　音声エフェクトの特性と状態をそろえる](#p18) | 10 | 0 | 0 | 0 |
 | [P19　ラックと入れ子の参照を復元する](#p19) | 10 | 0 | 0 | 0 |
 | [P20　プラグインのスキャン、処理、編集窓を接続する](#p20) | 10 | 0 | 0 | 0 |
 | [P21　Arrangement と各クリップエディターを仕上げる](#p21) | 10 | 0 | 0 | 0 |
 | [P22　Session、Modular、Mixer を同じ状態に接続する](#p22) | 10 | 0 | 0 | 0 |
-| [P23　ブラウザー、プリセット、設定と操作環境を移す](#p23) | 9 | 0 | 1 | 0 |
+| [P23　ブラウザー、プリセット、設定と操作環境を移す](#p23) | 8 | 0 | 1 | 1 |
 | [P24　同じ編集操作を MCP から安全に使えるようにする](#p24) | 10 | 0 | 0 | 0 |
 | [P25　既存スクリプトとカスタムデバイスを隔離して実行する](#p25) | 10 | 0 | 0 | 0 |
 | [P26　スマートフォンからの操作を再現する](#p26) | 6 | 1 | 3 | 0 |
@@ -324,7 +324,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P15.07 | キャッシュを消して素材を開き直す | PASS | 波形キャッシュを削除して同じ素材を再取り込みするとキャッシュが再生成され、次の読込で再利用された。原本のバイト列は一致した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/import/tests/import.rs#L88) |
 | P15.08 | 欠損した素材を別フォルダから再リンクする | PASS | 別の場所の素材から PCM の一致する二つの欠損参照だけを復元し、別の素材や対象外のフィールドは変化しなかった。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/session/tests/typed_edits.rs#L711) |
 | P15.09 | 同じ WAV を続けて取り込む | PASS | 同じ WAV を続けて取り込むと同じ波形キャッシュを使った。同一 PCM の別形式を使った試験でも保存済みの WAV を再利用した。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/import/tests/import.rs#L254)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/import/tests/import.rs#L88) |
-| P15.10 | 破損音声と複数トラック MIDI を開く | PASS | 破損した音声は取り込みと履歴作成を拒否した。別の試験で複数トラック MIDI の発音時刻とチャンネルを照合した。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/session/tests/typed_edits.rs#L690)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/smf/tests/import.rs#L49) |
+| P15.10 | 破損音声と複数トラック MIDI を開く | FAIL | 合成 SMF 3件を NDMS 8f045fbb（Linux x86_64）と固定 Nota（Mac arm64）で照合し、両版とも音高・開始・長さ・件数が入力と一致し、保存・再読込でも維持された。同時刻ノートの並びは一部異なるが多重集合は一致した。元チャンネルは両版の取り込みでノートに残らず、NDMS の CLI とアレンジ再生の Note On は ch 1 に集約された。元チャンネルの保持は未達。同じ 8f045fbb の Linux x86_64 ワークスペース試験では、末尾が破損した音声の取り込みと履歴作成を拒否した。 | [破損音声の拒否試験コード](https://github.com/geekjapan/NDMS/blob/8f045fbbcddf7341c8b500d134cb90a25e610c69/crates/session/tests/typed_edits.rs#L1058)・[固定 Nota の取り込み実装](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/src/managed/Nota.Application/Midi/MidiFileReader.cs#L88)・[実測記録](https://github.com/geekjapan/NDMS/issues/16#issuecomment-8271130235) |
 
 <a name="p16"></a>
 
@@ -340,10 +340,10 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P16.04 | 4トラックのステムを合計する | PASS | 四つのステムにミックスと同じ正規化ゲインが使われ、PCM を合算すると主出力と誤差1e-6未満で一致した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/export/tests/export.rs#L352) |
 | P16.05 | ピークを目標の −1 dBTP に正規化する | PASS | 末尾に置いたパルスを正規化し、固定版の4倍測定器の参照値を使って −1 dBTP との差が0.1 dB以内と確認した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/export/tests/export.rs#L395) |
 | P16.06 | 書き出しのディザー設定を切り替える | PASS | 設定を切り替えると16 bit WAV と FLAC の PCM が変化した。24 bit、float WAV、MP3 は一致した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/export/tests/export.rs#L157) |
-| P16.07 | 拍子変更後に1小節の余韻を付ける | PASS | 4分の4拍子から8分の6拍子に変えた位置で書き出し、余韻が最後の拍子に対応する72000フレームになった。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/export/tests/export.rs#L352) |
+| P16.07 | 拍子変更後に1小節の余韻を付ける | FAIL | 8f045fbb と固定 Nota の書き出しを同じ合成入力で照合した。余韻なしは 96,000 フレームで一致した。拍子マーカーなしでは基本拍子の分子に従い、4/4 で 96,000、6/8 で 144,000 フレームを追加し、両版で一致した。48 kHz・120 BPM の 4/4→6/8 では終端1小節の 72,000 フレームに対して 96,000、6/8→4/4 では 96,000 に対して 144,000 を加えた。固定 Nota は GUI と同じ余韻設定値をハーネスから渡して比較した。実 GUI は未操作で、終端拍子に合わせる条件は未達。 | [NDMS の余韻計算実装](https://github.com/geekjapan/NDMS/blob/8f045fbbcddf7341c8b500d134cb90a25e610c69/crates/export/src/lib.rs#L111-L117)・[固定 Nota の余韻指定実装](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/src/managed/Nota.App/ExportWindow.cs#L217)・[実測記録](https://github.com/geekjapan/NDMS/issues/17#issuecomment-8271130268) |
 | P16.08 | トラックのフリーズを解除する | PASS | フリーズ中の音が元の出力と一致した。解除するとプロジェクト設定と全フレームの出力が元に戻った。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/export/tests/export.rs#L564) |
 | P16.09 | 書き出し途中でキャンセルする | PASS | 書き出し途中のキャンセルで既存の出力先が保たれ、再生レンダラーを元の位置から正しい PCM で再開できた。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/export/tests/export.rs#L429)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/main.rs#L2778) |
-| P16.10 | 開始位置と処理ブロック長を変える | PASS | 状態を持つエフェクトで開始位置と処理ブロック長を変え、二つの区間をつないだ全サンプルが一括出力と一致した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/export/tests/export.rs#L113) |
+| P16.10 | 開始位置と処理ブロック長を変える | FAIL | 8f045fbb と固定 Nota を同じ合成入力で照合した。無加工は 2,501 フレームで区切っても 64・127・317・8192 フレームの各処理ブロック長で、一括と連結の PCM が一致した。コンプレッサー付きは区間ごとに開始した出力を連結すると、どのブロック長でも一括出力と一致せず、Mac の両版で最大絶対差は約 0.08521。同じ区間条件でのブロック長間の一致は確認した。固定 Nota の 64・127・317 フレームはエンジンの直接呼び出しで、公開書き出し経路は 8192 フレーム。固定 Nota の公開書き出しの PCM 比較は書き出しごとに新しいエンジンを用いた結果で、同一エンジンを再利用した反復書き出しは別条件。 | [NDMS の既定シーク試験コード](https://github.com/geekjapan/NDMS/blob/8f045fbbcddf7341c8b500d134cb90a25e610c69/crates/export/tests/export.rs#L183)・[固定 Nota の区間書き出し実装](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/src/managed/Nota.Infrastructure/Audio/AudioExporter.cs#L127)・[実測記録](https://github.com/geekjapan/NDMS/issues/17#issuecomment-8271130268) |
 
 <a name="p17"></a>
 
@@ -474,7 +474,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P23.05 | ショートカットの競合を設定する | PASS | 開く操作に保存と同じキーを入力すると競合エラーが設定され、元の割当が保たれた。修飾キーの異なる操作は一件だけ反応した。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/settings.rs#L1098)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/settings.rs#L1219) |
 | P23.06 | MIDI Learn と自動割当を併用する | PASS | 自動割当が有効な状態で同じ MIDI 入力を与えると、学習したパン変更が一件だけ生成され、音量変更は発生しなかった。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/midi_monitor/controller.rs#L694) |
 | P23.07 | 実機のノブと LED を同期する | BLOCKED | 送信失敗時の再送と LED 消灯の要求を確認した。物理コントローラーのノブと実際の LED を UI と照合した記録はない。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/midi_monitor/controller.rs#L878) |
-| P23.08 | テーマを試し Classic と現行を切り替える | PASS | 設定画面で Classic と現行の配色を試し、分離したミキサー、クリップ、機器の各画面にも反映された。取消後は元に戻った。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/theme/offscreen/appearance_tests.rs#L44) |
+| P23.08 | テーマを試し Classic と現行を切り替える | NOT RUN | 8f045fbb の Linux x86_64 ワークスペース試験で MCP テーマのプレビュー取消により配色が戻ることを確認した。New／Classic は選択時に即時確定し、設定画面を取り消しても選択が残る。固定 Nota も選択時に保存・適用する。Linux x86_64 で、分離したミキサー・クリップ・機器の合成入力によるオフスクリーン描画を確認した。実アプリの全窓を通した操作は未実施。 | [プレビュー取消の試験コード](https://github.com/geekjapan/NDMS/blob/8f045fbbcddf7341c8b500d134cb90a25e610c69/apps/desktop/src/settings.rs#L6419)・[分離画面の切替試験コード](https://github.com/geekjapan/NDMS/blob/8f045fbbcddf7341c8b500d134cb90a25e610c69/apps/desktop/src/theme/offscreen/appearance_tests.rs#L253)・[固定 Nota の選択保存実装](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/src/managed/Nota.App/PreferencesWindow.cs#L1153)・[検証記録](https://github.com/geekjapan/NDMS/issues/24#issuecomment-8270044041) |
 | P23.09 | 表示言語を変更して未訳項目を開く | PASS | 日英の表示と停止操作を egui で確認した。日本語設定の分離ラックでは未訳のチェーン追加が英語で表示され、操作できた。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/workspace_ui.rs#L2438)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/devices_editor/window/tests.rs#L138)・[試験3](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/settings.rs#L1098) |
 | P23.10 | 試験カタログで取得から削除と再起動まで行う | PASS | ローカルカタログで導入、取消、更新、削除を実行した。壊れた配布物を拒否し、再読込後も元の設定と組み込み資料が残った。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/catalog/tests/distribution.rs#L123) |
 
