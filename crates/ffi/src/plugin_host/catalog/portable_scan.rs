@@ -36,6 +36,14 @@ pub struct NdmsScanSelection {
     digest: [u8; 32],
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<NdmsScanSelection>() == 40 && align_of::<NdmsScanSelection>() == 8);
+    assert!(offset_of!(NdmsScanSelection, token) == 0);
+    assert!(offset_of!(NdmsScanSelection, digest) == 8);
+};
+
 struct Pending {
     receipt: NdmsScanSelection,
     reference: PathBuf,

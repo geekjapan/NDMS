@@ -37,6 +37,16 @@ pub struct RackInstrumentSelection {
     pub digest: [u8; 32],
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(
+        size_of::<RackInstrumentSelection>() == 40 && align_of::<RackInstrumentSelection>() == 8
+    );
+    assert!(offset_of!(RackInstrumentSelection, token) == 0);
+    assert!(offset_of!(RackInstrumentSelection, digest) == 8);
+};
+
 #[cfg(any(
     test,
     target_os = "linux",

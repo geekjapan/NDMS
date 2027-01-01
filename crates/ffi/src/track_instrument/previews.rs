@@ -15,6 +15,13 @@ pub struct NotaLfoPreviewPosition {
     value: f32,
 }
 
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<NotaLfoPreviewPosition>() == 8 && align_of::<NotaLfoPreviewPosition>() == 4);
+    assert!(offset_of!(NotaLfoPreviewPosition, phase) == 0);
+    assert!(offset_of!(NotaLfoPreviewPosition, value) == 4);
+};
+
 fn target<T>(
     engine: &Engine,
     track: i32,
