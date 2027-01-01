@@ -173,7 +173,7 @@ static void test_hosted(const char *root, const char *worker) {
 #if defined(__linux__) || defined(_WIN32)
     assert(nota_plugin_param_count(engine, track, slot) == 1);
     assert(strcmp(nota_plugin_param_name(engine, track, slot, 0), "Linear gain") == 0);
-    assert(nota_plugin_param_text(engine, track, slot, 0)[0] == '\0');
+    assert(strcmp(nota_plugin_param_text(engine, track, slot, 0), "50 %") == 0);
 #else
     assert(nota_plugin_param_count(engine, track, slot) == 2);
     assert(strstr(nota_plugin_param_name(engine, track, slot, 0), "Cutoff"));
