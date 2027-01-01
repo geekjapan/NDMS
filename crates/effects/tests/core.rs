@@ -226,6 +226,50 @@ fn utility_gain_smoothing_preserves_signed_zero_and_ramps_when_gain_changes() {
 }
 
 #[test]
+fn utility_mute_reaches_exact_zero_across_block_sizes() {
+    let rate = 48_000;
+    let input = [0.05; 2];
+    let tiny = [4.0 * f32::MIN_POSITIVE; 2];
+    let config = config(4, &[]);
+    let mut whole = Vec::new();
+    for block in [128, 17] {
+        let mut effect = Effect::prepare(&config, rate, block).unwrap();
+        let mut quiet = [tiny; 32];
+        process(&mut effect, &mut quiet, block, rate, 120.0);
+        assert_eq!(quiet, [tiny; 32]);
+
+        effect.set_parameter(6, 1.0);
+        let mut muted = vec![input; 25_000];
+        muted[..16].fill(tiny);
+        process(&mut effect, &mut muted, block, rate, 120.0);
+        let coefficient = (1.0 - (-1.0 / (0.005 * f64::from(rate))).exp()) as f32;
+        let mut gain = 1.0;
+        for (index, &frame) in muted.iter().enumerate() {
+            gain += -gain * coefficient;
+            if gain.is_subnormal() {
+                break;
+            }
+            let sample = if index < 16 { tiny[0] } else { input[0] };
+            assert_eq!(frame, [sample * gain; 2], "frame {index}");
+        }
+        assert_eq!(muted[24_999], [0.0; 2], "block size {block}");
+
+        effect.set_parameter(6, 0.0);
+        let mut restored = [input; 1024];
+        process(&mut effect, &mut restored, block, rate, 120.0);
+        assert_eq!(restored[0], [input[0] * coefficient; 2]);
+        assert!(restored[1023][0] > 0.98 * input[0]);
+
+        muted.extend(restored);
+        if whole.is_empty() {
+            whole = muted;
+        } else {
+            assert_eq!(whole, muted);
+        }
+    }
+}
+
+#[test]
 fn utility_gain_match_rejects_silence_and_clamps_both_directions() {
     use ndms_effects::UtilityGain;
     for db in [-70.0, -120.0, f32::NAN, f32::INFINITY] {

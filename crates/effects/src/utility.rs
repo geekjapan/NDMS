@@ -374,6 +374,10 @@ impl Processor for Utility {
                 for (gain, target) in gains.iter_mut().zip(target) {
                     *gain += (target - *gain) * self.smooth;
                 }
+                // Rounding can stall the mute fade once its gain is subnormal.
+                if muted && gains[0].is_subnormal() {
+                    gains[0] = 0.0;
+                }
             }
             let auto_gain = self.meter.smoothed_gain.get_or_insert(auto_target);
             if smooth_auto_gain {
