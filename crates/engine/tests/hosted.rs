@@ -1225,12 +1225,77 @@ fn nested_hosted_automation_applies_to_approved_offline_rack_gain() {
     for (field, value) in [
         ("pluginParamId", json!("vst2-p-1")),
         ("points", json!([{"beat":0,"value":1.25}])),
-        ("slot", json!(1)),
     ] {
         let mut invalid = manifest.clone();
         invalid["tracks"][0]["automation"][2][field] = value;
-        assert!(prepare(&doc.with_manifest(invalid).unwrap(), address).is_err());
+        assert!(
+            prepare(&doc.with_manifest(invalid).unwrap(), address).is_err(),
+            "{field} must be rejected for a lane addressing the hosted insert"
+        );
     }
+
+    // Gain is known, but slot 1 has no device. This lane must survive without
+    // changing the gain of slot 0.
+    let absent = json!({
+        "target":3,"deviceIndex":0,"chain":0,"slot":1,"pluginParamId":"vst2-p0",
+        "points":[{"beat":0,"value":1.0}]
+    });
+    manifest["tracks"][0]["automation"][2] = absent.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let write_bundle = |path: &std::path::Path, rows: &serde_json::Value| {
+        std::fs::create_dir(path).unwrap();
+        for state in doc.staged_plugin_states() {
+            let (reference, source) = state.unwrap();
+            let destination = path.join(reference);
+            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            std::fs::copy(source, destination).unwrap();
+        }
+        std::fs::write(path.join("project.json"), serde_json::to_vec(rows).unwrap()).unwrap();
+    };
+    let original = dir.path().join("original.nota");
+    write_bundle(&original, &manifest);
+    let original_json = std::fs::read(original.join("project.json")).unwrap();
+    let loaded = ProjectDocument::open(&original).unwrap();
+    let render = |doc: &ProjectDocument| {
+        let mut renderer = prepare(doc, address).unwrap();
+        let mut mix = [[0.0; 2]; 3 * BLOCK_FRAMES];
+        let mut tap = [[0.0; 2]; 3 * BLOCK_FRAMES];
+        renderer.process_track_tap(&mut mix, 0, &mut tap).unwrap();
+        (mix, tap)
+    };
+    let (loaded_mix, loaded_tap) = render(&loaded);
+    close_pcm(&loaded_mix, &wet);
+    close_pcm(&loaded_tap, &tap);
+    assert_eq!(loaded.manifest()["tracks"][0]["automation"][2], absent);
+
+    let saved = dir.path().join("saved.nota");
+    write_bundle(&saved, loaded.manifest());
+    let saved_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(saved.join("project.json")).unwrap()).unwrap();
+    assert_eq!(saved_json["tracks"][0]["automation"][2], absent);
+    assert_eq!(
+        std::fs::read(original.join("project.json")).unwrap(),
+        original_json
+    );
+    let reopened = ProjectDocument::open(&saved).unwrap();
+    let (saved_mix, saved_tap) = render(&reopened);
+    close_pcm(&saved_mix, &wet);
+    close_pcm(&saved_tap, &tap);
+
+    let mut no_valid_lane = reopened.manifest().clone();
+    no_valid_lane["tracks"][0]["automation"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let (default_mix, _) = render(&reopened.with_manifest(no_valid_lane).unwrap());
+    assert_eq!(default_mix[..BLOCK_FRAMES], [[0.0; 2]; BLOCK_FRAMES]);
+    close_pcm(
+        &default_mix[BLOCK_FRAMES..],
+        &dry[..2 * BLOCK_FRAMES]
+            .iter()
+            .map(|frame| frame.map(|sample| sample * 0.5))
+            .collect::<Vec<_>>(),
+    );
     assert!(prepare(&doc, HostedEffectAddress { slot: 1, ..address }).is_err());
     assert!(prepare(&rack_gain_document(true), address).is_err());
 }

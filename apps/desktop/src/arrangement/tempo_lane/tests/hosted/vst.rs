@@ -66,13 +66,25 @@ fn f0988_vst3_instrument_picker_saves_and_plays_the_selected_lane() {
             .unwrap();
     };
     approve(&mut ui);
+    assert!(ui.app.playback.hosted_automation(ui.session()).is_empty());
     connect_silent_output(&mut ui);
-    assert!(
-        ui.app
-            .playback
-            .mcp_hosted_automation(ui.session())
-            .is_empty()
-    );
+    let session = ui.session();
+    let track = session.track_id(0).unwrap();
+    let instrument = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let candidates = ui.app.playback.hosted_automation(session);
+    let [candidate @ crate::playback::HostedAutomation::Instrument { device, plugin, .. }] =
+        candidates.as_slice()
+    else {
+        panic!(
+            "expected exactly one instrument candidate, got {}",
+            candidates.len()
+        );
+    };
+    assert_eq!(*device, instrument);
+    assert_eq!(*plugin, plugin_id);
+    assert!(candidate.matches(session, Some(track), -1));
+    assert_eq!(candidate.name(), "NDMS VST3 Note");
+    assert_eq!(candidate.parameters(), [(0, "Linear gain".to_owned())]);
     ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
     click(&mut ui, "Keys automation destination");
     let menu = rect(
@@ -118,6 +130,10 @@ fn f0988_vst3_instrument_picker_saves_and_plays_the_selected_lane() {
     let saved = dir.path().join("Keys.nota");
     ndms_storage::save_as(ui.session().document(), &saved).unwrap();
     let mut reopened = Harness::new(ProjectDocument::open(&saved).unwrap());
+    assert_eq!(
+        &reopened.session().document().manifest()["tracks"][0]["automation"][0],
+        lane
+    );
     assert!(
         !reopened
             .app
