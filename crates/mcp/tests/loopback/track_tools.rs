@@ -293,6 +293,91 @@ fn f2203_groups_skip_what_cannot_join_and_returns_stop_at_four() {
 }
 
 #[test]
+fn p24_06_group_rejects_master_without_touching_either_history_direction() {
+    for master_first in [false, true] {
+        let mut session = project(json!([
+            {"type":0,"name":"Original"},
+            {"type":0,"name":"Second"}
+        ]));
+        let mut server = McpServer::start(0).unwrap();
+        let snapshot = |session: &ProjectSession| session.document().manifest().clone();
+        let original = snapshot(&session);
+        let read = |client: Client| result(&client.tool("get_overview", json!({}), None));
+        let initial = owner(&mut server, &mut session, read);
+        let first = &initial["tracks"][0]["id"];
+        let second = &initial["tracks"][1]["id"];
+        let master = &initial["masterTrackId"];
+        assert_eq!(master, 0);
+        let rename = |client: Client, name: &str| {
+            let args = json!({"trackId":first,"name":name});
+            assert_eq!(
+                result(&client.tool("rename_track", args, None)),
+                Value::Null
+            );
+            read(client)
+        };
+        let middle_view = owner(&mut server, &mut session, |client| rename(client, "Middle"));
+        let middle = snapshot(&session);
+        let later_view = owner(&mut server, &mut session, |client| rename(client, "Later"));
+        let later = snapshot(&session);
+        let step = |client: Client, tool: &str, expected: &Value| {
+            assert_eq!(result(&client.tool(tool, json!({}), None)), true);
+            assert_eq!(&read(client), expected);
+        };
+        owner(&mut server, &mut session, |client| {
+            step(client, "undo", &middle_view)
+        });
+        assert_eq!(snapshot(&session), middle);
+        let stamp = session.stamp();
+        owner(&mut server, &mut session, |client| {
+            let args = if master_first {
+                json!({"trackIds":[master, first]})
+            } else {
+                json!({"trackIds":[first, master]})
+            };
+            let before = client.tool("get_overview", json!({}), None);
+            let rejected = client.tool("group_tracks", args, Some(recent(&before)));
+            assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+            let after = client.tool("get_overview", json!({}), None);
+            assert_eq!(recent(&after), recent(&before));
+            assert_eq!(result(&after), middle_view);
+        });
+        assert_eq!(snapshot(&session), middle);
+        assert_eq!(session.stamp(), stamp);
+        for (tool, view, manifest) in [
+            ("undo", &initial, &original),
+            ("redo", &middle_view, &middle),
+            ("redo", &later_view, &later),
+        ] {
+            owner(&mut server, &mut session, |client| step(client, tool, view));
+            assert_eq!(&snapshot(&session), manifest);
+        }
+        let grouped_view = owner(&mut server, &mut session, |client| {
+            let group =
+                result(&client.tool("group_tracks", json!({"trackIds":[first, second]}), None));
+            let grouped = read(client);
+            let tracks = grouped["tracks"].as_array().unwrap();
+            assert_eq!(tracks.len(), 3);
+            for id in [first, second] {
+                let member = tracks.iter().find(|row| &row["id"] == id).unwrap();
+                assert_eq!(member["groupId"], group);
+            }
+            grouped
+        });
+        let grouped = snapshot(&session);
+        assert_ne!(grouped, later);
+        owner(&mut server, &mut session, |client| {
+            step(client, "undo", &later_view)
+        });
+        assert_eq!(snapshot(&session), later);
+        owner(&mut server, &mut session, |client| {
+            step(client, "redo", &grouped_view)
+        });
+        assert_eq!(snapshot(&session), grouped);
+    }
+}
+
+#[test]
 fn f2204_a_new_instrument_track_is_unnamed_and_an_unknown_kind_is_a_volt() {
     let mut session = ProjectSession::new(ProjectDocument::new());
     let mut server = McpServer::start(0).unwrap();

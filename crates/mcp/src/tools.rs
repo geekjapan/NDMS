@@ -1315,6 +1315,9 @@ pub(crate) fn edit(
         "group_tracks" => {
             let tracks: Vec<TrackId> = serde_json::from_value(args["trackIds"].clone())
                 .map_err(|_| "Invalid track ids")?;
+            if tracks.contains(&TrackId::MASTER) {
+                return Err("Invalid track ids".into());
+            }
             let Some(tracks) = track_edits::group_members(session, &tracks) else {
                 return Ok(json!(-1));
             };
@@ -1815,5 +1818,197 @@ mod binding_tests {
         tool.bind(&mut args).unwrap();
         assert_eq!(args, json!({"key":null}));
         assert!(tool.bind(&mut json!({})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod p24_06_handler {
+    use super::*;
+    use crate::local_catalog::LocalCatalogs;
+    use crate::protocol::{Dispatch, dispatch};
+    use crate::user_tool::Publications;
+    use ndms_project::ProjectDocument;
+
+    fn call(session: &mut ProjectSession, name: &str, args: Value) -> Value {
+        let request = json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":name,"arguments":args,
+                "_meta":{"ndms.dev/expectedStamp":session.stamp()}}
+        });
+        let catalogs = LocalCatalogs::default();
+        let Dispatch::Project(call) = dispatch(
+            request.to_string().as_bytes(),
+            &Toolsets::parse("all").unwrap(),
+            &Publications::default(),
+            false,
+            &catalogs,
+        ) else {
+            panic!("Expected project handler for {name}");
+        };
+        call.run(
+            session,
+            &mut TransportView::default(),
+            None,
+            &catalogs,
+            48_000,
+            |_, _, _| panic!("Unexpected owner command for {name}"),
+        )
+    }
+
+    fn value(reply: &Value) -> Value {
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn read(session: &mut ProjectSession, name: &str, args: Value) -> Value {
+        value(&call(session, name, args))
+    }
+
+    fn project() -> ProjectSession {
+        ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({"formatVersion":39,"tracks":[
+                    {"type":0,"name":"Original"},{"type":0,"name":"Other"},
+                    {"type":2,"name":"Return","returnIndex":0}
+                ]}))
+                .unwrap(),
+        )
+    }
+
+    fn overview(session: &mut ProjectSession) -> Value {
+        read(session, "get_overview", json!({}))
+    }
+
+    fn snapshot(session: &mut ProjectSession) -> (Value, Value) {
+        let view = overview(session);
+        (session.document().manifest().clone(), view)
+    }
+
+    fn history(session: &mut ProjectSession, tool: &str, target: &(Value, Value)) -> bool {
+        let moved = read(session, tool, json!({})) == true;
+        let actual = snapshot(session);
+        moved && &actual == target
+    }
+
+    #[test]
+    fn owner_handler_compares_group_rejection_and_controls() {
+        let mut accepted = [false; 3];
+        for (case, accepted) in accepted.iter_mut().enumerate() {
+            let mut session = project();
+            let original = snapshot(&mut session);
+            let track = &original.1["tracks"][0]["id"];
+            let master = &original.1["masterTrackId"];
+            assert_eq!(master, 0);
+            read(
+                &mut session,
+                "rename_track",
+                json!({"trackId":track,"name":"Middle"}),
+            );
+            let middle = snapshot(&mut session);
+            read(
+                &mut session,
+                "rename_track",
+                json!({"trackId":track,"name":"Later"}),
+            );
+            let later = snapshot(&mut session);
+            assert!(history(&mut session, "undo", &middle));
+            let stamp = session.stamp();
+            let ids = [
+                json!([track, master]),
+                json!([master, track]),
+                json!([master]),
+            ];
+            let reply = call(&mut session, "group_tracks", json!({"trackIds":ids[case]}));
+            let after = snapshot(&mut session);
+            let is_error = reply["result"]["isError"] == true;
+            let manifest = middle.0 == after.0;
+            let reread = middle.1 == after.1;
+            let stamp_equal = stamp == session.stamp();
+            let undo = history(&mut session, "undo", &original);
+            let redo_middle = history(&mut session, "redo", &middle);
+            let redo_later = history(&mut session, "redo", &later);
+            println!(
+                "group {} reply={} manifest_equal={manifest} reread_equal={reread} stamp_equal={stamp_equal} undo_original={undo} redo_middle={redo_middle} redo_later={redo_later}",
+                ids[case], reply["result"],
+            );
+            *accepted =
+                is_error && manifest && reread && stamp_equal && undo && redo_middle && redo_later;
+        }
+
+        let mut session = project();
+        let original = snapshot(&mut session);
+        let tracks = &original.1["tracks"];
+        let (first, second, ret) = (&tracks[0]["id"], &tracks[1]["id"], &tracks[2]["id"]);
+        let master = &original.1["masterTrackId"];
+        let missing = 9_999_999_999_999_u64;
+        let stamp = session.stamp();
+        for ids in [json!([]), json!([missing, ret])] {
+            assert_eq!(
+                read(&mut session, "group_tracks", json!({"trackIds":ids})),
+                -1
+            );
+            assert_eq!(snapshot(&mut session), original);
+            assert_eq!(session.stamp(), stamp);
+        }
+        let group = read(
+            &mut session,
+            "group_tracks",
+            json!({"trackIds":[missing,first,ret,second,first]}),
+        );
+        let grouped = snapshot(&mut session);
+        let rows = grouped.1["tracks"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        for member in [first, second, ret] {
+            let row = rows.iter().find(|row| &row["id"] == member).unwrap();
+            assert_eq!(
+                row["groupId"],
+                if member == ret {
+                    json!(-1)
+                } else {
+                    group.clone()
+                }
+            );
+        }
+        assert!(history(&mut session, "undo", &original));
+        assert!(history(&mut session, "redo", &grouped));
+        println!(
+            "group controls: empty/no eligible=-1, two members once, return excluded, one undo and redo"
+        );
+
+        let before = read(&mut session, "list_devices", json!({"trackId":master}));
+        let stamp = session.stamp();
+        for args in [
+            json!({"id":"eq/Init"}),
+            json!({"id":"eq/Init","targetTrackId":null}),
+        ] {
+            assert_eq!(
+                read(&mut session, "apply_factory_preset", args),
+                "Select a track first."
+            );
+            assert_eq!(snapshot(&mut session), grouped);
+            assert_eq!(session.stamp(), stamp);
+        }
+        let args = json!({"id":"eq/Init","targetTrackId":master});
+        assert_eq!(read(&mut session, "apply_factory_preset", args), "");
+        let preset = snapshot(&mut session);
+        let after = read(&mut session, "list_devices", json!({"trackId":master}));
+        assert_eq!(
+            before.as_array().unwrap().len() + 1,
+            after.as_array().unwrap().len()
+        );
+        assert!(history(&mut session, "undo", &grouped));
+        assert_eq!(
+            read(&mut session, "list_devices", json!({"trackId":master})),
+            before
+        );
+        assert!(history(&mut session, "redo", &preset));
+        assert_eq!(
+            read(&mut session, "list_devices", json!({"trackId":master})),
+            after
+        );
+        println!(
+            "master controls: overview 0, omitted/null no change, explicit appends one device with undo and redo"
+        );
+        assert_eq!(accepted, [true; 3]);
     }
 }
