@@ -58,6 +58,28 @@ fn verifier() -> Command {
     command
 }
 
+#[cfg(not(windows))]
+fn bundled_tools() -> io::Result<tempfile::TempDir> {
+    // Load only the tools that were built into this copy of NDMS. The
+    // downloaded payload and the user's working directory are never imports.
+    let tools = update_dir(None)?;
+    macro_rules! bundle {
+        ($($file:literal),+) => { $(
+            fs::write(tools.path().join($file), include_bytes!(concat!("../../../../../tools/package/", $file)))?;
+        )+ }
+    }
+    bundle!(
+        "native.py",
+        "inventory.py",
+        "source_crates.py",
+        "source_build.py",
+        "windows_setup.py",
+        "package.py",
+        "update.py"
+    );
+    Ok(tools)
+}
+
 fn update_dir(parent: Option<&Path>) -> io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".ndms-update-");
@@ -375,22 +397,7 @@ impl Installation {
     }
 
     fn run(&self, step: &str, version: &str, digest: &str, source: &Path) -> io::Result<String> {
-        // Load only the tools that were built into this copy of NDMS. The
-        // downloaded payload and the user's working directory are never imports.
-        let tools = update_dir(None)?;
-        macro_rules! bundle {
-            ($($file:literal),+) => { $(
-                fs::write(tools.path().join($file), include_bytes!(concat!("../../../../../tools/package/", $file)))?;
-            )+ }
-        }
-        bundle!(
-            "native.py",
-            "inventory.py",
-            "source_crates.py",
-            "source_build.py",
-            "package.py",
-            "update.py"
-        );
+        let tools = bundled_tools()?;
         let mut command = verifier();
         command
             .current_dir(tools.path())
@@ -682,6 +689,43 @@ pub(super) mod tests {
             "browser_download_url": format!("https://github.com/geekjapan/NDMS/releases/download/v2.1.0/{name}"),
             "digest": format!("sha256:{}",digit.repeat(64)), "size": 256,
         })
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    #[ignore = "requires the system Python verifier and its standard-library prerequisites; run explicitly"]
+    fn bundled_verifier_imports_only_the_embedded_tools() {
+        let scratch = update_dir(None).unwrap();
+        let check = verifier()
+            .current_dir(scratch.path())
+            .arg("import hashlib, sqlite3, tomllib; hashlib.file_digest")
+            .output()
+            .expect("bundled verifier imports not run: could not start system Python");
+        assert!(
+            check.status.success(),
+            "bundled verifier imports not run: Python prerequisites unavailable: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+
+        let tools = bundled_tools().unwrap();
+        let output = verifier()
+            .current_dir(tools.path())
+            .arg(concat!(
+                "import pathlib, sys\n",
+                "tools = pathlib.Path(sys.argv[1]).resolve()\n",
+                "sys.path.insert(0, str(tools))\n",
+                "import inventory, native, package, source_build, source_crates, update, windows_setup\n",
+                "for module in (inventory, native, package, source_build, source_crates, update, windows_setup):\n",
+                "    assert pathlib.Path(module.__file__).resolve() == tools / (module.__name__ + '.py'), module.__file__\n",
+            ))
+            .arg(tools.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
