@@ -1,6 +1,6 @@
 # 300 件の操作試験
 
-[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 259 件、FAIL 11 件、BLOCKED 22 件、NOT RUN 8 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
+[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 258 件、FAIL 12 件、BLOCKED 22 件、NOT RUN 8 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
 
 個別に版を記した行を除き、試験コードは [NDMS 48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) に固定した。比較先は [Nota ea4778c](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない Rust の試験は Mac arm64 上で合成データを使って実行した。過去の画面確認や長時間計測の対象版と環境は[検証記録](README.md)を参照。
 
@@ -29,7 +29,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | [P17　残りの内蔵楽器を識別子ごとに移植する](#p17) | 10 | 0 | 0 | 0 |
 | [P18　音声エフェクトの特性と状態をそろえる](#p18) | 10 | 0 | 0 | 0 |
 | [P19　ラックと入れ子の参照を復元する](#p19) | 10 | 0 | 0 | 0 |
-| [P20　プラグインのスキャン、処理、編集窓を接続する](#p20) | 10 | 0 | 0 | 0 |
+| [P20　プラグインのスキャン、処理、編集窓を接続する](#p20) | 9 | 1 | 0 | 0 |
 | [P21　Arrangement と各クリップエディターを仕上げる](#p21) | 10 | 0 | 0 | 0 |
 | [P22　Session、Modular、Mixer を同じ状態に接続する](#p22) | 10 | 0 | 0 | 0 |
 | [P23　ブラウザー、プリセット、設定と操作環境を移す](#p23) | 8 | 0 | 1 | 1 |
@@ -419,7 +419,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P20.07 | 編集窓で入力し親窓へフォーカスを戻す | PASS | Linux arm64 の Xvfb と Openbox で、自作 VST3 の子窓が A を受け取った。Alt+F4 で閉じると NDMS の親窓にフォーカスが戻り、B が親窓に届いた。別の窓から開始して 2 周確認した。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/devices_editor/plugins/native_focus_test.rs#L36) |
 | P20.08 | 装置バッファの64、128、512を切り替える | PASS | 64、128、512 フレームの合成コールバックで 64 サンプル単位の受信時刻を照合した。テンポ・拍子の変更とループ境界、補正後の位置を別ブロック幅の基準出力と比較した。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/engine/tests/hosted.rs#L932)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/plugin-host/tests/vst2_transport.rs#L20)・[試験3](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/plugin-host/tests/vst3_transport.rs#L32) |
 | P20.09 | プラグインの自動化とパラメータを保存する | PASS | 標準の Apple Low Pass で設定とオートメーションを保存し、新しい編集セッションとワーカーで開いて値、曲線とレンダリング結果を照合した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/playback/hosted_tests/stock_au.rs#L150) |
-| P20.10 | プラグイン付きで書き出しとフリーズを行う | PASS | Apple Low Pass AU の書き出しとフリーズでオフライン経路を使った。解除後には同じ効果を含む実時間の出力に戻った。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/playback/hosted_tests/stock_au.rs#L150)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/plugin_host/runtime/stock_freeze_test.rs#L87) |
+| P20.10 | プラグイン付きで書き出しとフリーズを行う | FAIL | Mac arm64 の NDMS 8f045fbb で Apple Low Pass AU の書き出しと凍結再生は先に一致した。凍結解除後の同じ実時間出力は、FFI 主出力の 比較のフレーム番号 128（0 始まり）で両回とも不一致だった。別の Desktop ループ試験では callback 64 の初回レンダー比較で両回とも不一致だった。各実行の終了値は 101 で、原因は未確定。旧版では解除後に実時間出力へ戻ることを確認していた。 | [実測記録](https://github.com/geekjapan/NDMS/issues/21#issuecomment-8273829287)・[旧版のフリーズ試験コード](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/plugin_host/runtime/stock_freeze_test.rs#L87) |
 
 <a name="p21"></a>
 
