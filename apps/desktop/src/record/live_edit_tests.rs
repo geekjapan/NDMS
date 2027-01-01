@@ -1456,3 +1456,6 @@ fn a_take_of_a_bus_keeps_every_frame_while_the_window_hangs() {
     assert!(hung.1.len() >= blocks * 512);
     assert_same_samples(&hung, &record(1));
 }
+
+#[path = "arrangement_numeric_landing_tests.rs"]
+mod arrangement_numeric_landing_tests;

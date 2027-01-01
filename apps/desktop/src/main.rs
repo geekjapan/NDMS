@@ -574,6 +574,7 @@ enum Action {
     TapTempo(f64),
     ToggleTempoRecording,
     TempoGesture(ndms_session::Stamp, Option<record::tempo::Gesture>),
+    TempoField(workspace_ui::transport_readouts::TempoFieldInput),
     ToggleMetronome,
     ToggleFollowPlayhead,
     ShowPlayhead,
@@ -2161,7 +2162,7 @@ impl Desktop {
         if self.strata_busy() {
             return;
         }
-        let follows_tempo = self.take_follows_tempo();
+        let follows_tempo = self.take_carries_tempo();
         let Some(workspace) = &mut self.workspace else {
             return;
         };
@@ -4919,6 +4920,11 @@ impl Desktop {
             }
             Action::TempoGesture(stamp, gesture) => {
                 self.tempo_gesture(stamp, gesture, ctx);
+            }
+            Action::TempoField(edit) => {
+                if let Some((stamp, gesture)) = edit.resolve(self, ctx) {
+                    self.tempo_gesture(stamp, Some(gesture), ctx);
+                }
             }
             Action::TapTempo(time) => {
                 if !self.can_tap_tempo() {

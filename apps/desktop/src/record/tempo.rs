@@ -34,6 +34,8 @@ pub(crate) struct TempoRecording {
     pub(crate) transport_armed: bool,
     independent_paused: bool,
     drag: DragPass,
+    field_epoch: u64,
+    queued_tap_revision: Option<(Stamp, Stamp)>,
 }
 
 #[derive(Default)]
@@ -355,7 +357,17 @@ impl TempoRecording {
         }
     }
 
+    pub(crate) fn field_epoch(&self) -> u64 {
+        self.field_epoch
+    }
+
+    pub(crate) fn field_revision_matches(&self, before: Stamp, current: Stamp) -> bool {
+        before == current || self.queued_tap_revision == Some((before, current))
+    }
+
     pub(crate) fn cancel(&mut self) {
+        self.field_epoch = self.field_epoch.wrapping_add(1);
+        self.queued_tap_revision = None;
         match self.drag {
             // The release of an unrecorded drag still sets its tempo.
             DragPass::Moving(_) => self.drag = DragPass::Idle,
@@ -369,6 +381,7 @@ impl TempoRecording {
 pub(super) struct TappedTempo {
     generation: u64,
     bpm: f64,
+    arrangement_start: bool,
 }
 
 impl super::RecordingState {
@@ -396,6 +409,11 @@ impl Desktop {
     /// Whether the running take continues through a tempo change. Every other recording keeps
     /// the revision it started from until it has landed.
     pub(crate) fn take_follows_tempo(&self) -> bool {
+        !self.arrangement_tempo_start_completing() && self.take_carries_tempo()
+    }
+
+    /// Carry edits admitted during the count-in across a concurrent callback start.
+    pub(crate) fn take_carries_tempo(&self) -> bool {
         let Some(workspace) = &self.workspace else {
             return false;
         };
@@ -454,15 +472,69 @@ impl Desktop {
         }
     }
 
+    fn arrangement_tempo_start_waiting(&self) -> bool {
+        !self.recording.slot_take_in_progress()
+            && matches!(&self.recording.phase, super::Phase::Capturing(capture)
+            if capture.owns_positive_count_in_transport() && capture.count_in_waiting() && !capture.stopping())
+    }
+
+    /// A tempo gesture can arrive after the callback starts the take and before the UI
+    /// imports that boundary. Finish the same transition the recording tick uses.
+    fn sync_arrangement_tempo_start(&mut self) -> bool {
+        if !self.arrangement_tempo_start_waiting() || self.playback.slot_count_pending() {
+            return false;
+        }
+        self.poll_session_capture();
+        let super::Phase::Capturing(capture) = &mut self.recording.phase else {
+            return false;
+        };
+        capture.poll_arrangement_count_in(&mut self.playback);
+        !capture.count_in_waiting() && !capture.stopping()
+    }
+
+    /// A new input after the callback follows any tap queued before it.
+    fn sync_arrangement_tempo_input(&mut self, ctx: &Context) -> Option<(Stamp, Stamp)> {
+        if !self.sync_arrangement_tempo_start() {
+            return None;
+        }
+        self.commit_tap_before_edit(ctx)
+    }
+
+    pub(crate) fn count_in_has_queued_tap(&self) -> bool {
+        self.recording.tapped_tempo.is_some()
+            && self.arrangement_tempo_start_waiting()
+            && self.take_follows_tempo()
+    }
+
+    fn commit_tap_before_edit(&mut self, ctx: &Context) -> Option<(Stamp, Stamp)> {
+        let before = self.workspace.as_ref()?.session.stamp();
+        self.commit_tapped_tempo(ctx);
+        let after = self.workspace.as_ref()?.session.stamp();
+        (before != after).then_some((before, after))
+    }
+
+    /// Playback publishes its first playing block before reporting count-in completion.
+    fn arrangement_tempo_start_completing(&self) -> bool {
+        self.arrangement_tempo_start_waiting() && self.playback.arrangement_callback_playing()
+    }
+
+    pub(crate) fn arrangement_tap_waits_for_completed_start(&self) -> bool {
+        self.recording.tapped_tempo.is_some() && self.arrangement_tempo_start_completing()
+    }
+
     pub(crate) fn set_tapped_tempo(&mut self, bpm: f64, ctx: &Context) {
+        self.sync_arrangement_tempo_input(ctx);
+        let completing = self.arrangement_tempo_start_completing();
         let Some(stamp) = self.workspace.as_ref().map(|w| w.session.stamp()) else {
             return;
         };
         let language = self.settings.preview().ui_language();
         let label = language.text("Tap tempo");
-        if self.take_follows_tempo() {
-            self.recording.tapped_tempo = None;
-            if self.apply_manual_tempo(stamp, bpm, ctx) {
+        if !completing && self.take_carries_tempo() {
+            if !self.arrangement_tempo_start_waiting() {
+                self.recording.tapped_tempo = None;
+            }
+            if self.apply_manual_tempo(stamp, bpm, true, ctx) {
                 self.status(format!("{label} · {bpm:.0} BPM"));
             }
             return;
@@ -471,11 +543,12 @@ impl Desktop {
             self.recording.tapped_tempo = Some(TappedTempo {
                 generation: stamp.generation,
                 bpm,
+                arrangement_start: self.arrangement_tempo_start_waiting(),
             });
             let starting = self.recording.active_slot.is_none()
                 && matches!(&self.recording.phase, super::Phase::Capturing(capture)
                     if capture.tempo_waits_for_start());
-            let when = language.text(if starting {
+            let when = language.text(if starting || completing {
                 "Applies when recording starts"
             } else {
                 "Applies after recording"
@@ -498,9 +571,10 @@ impl Desktop {
         let [Command::SetTempo { bpm }] = commands[..] else {
             return false;
         };
+        self.sync_arrangement_tempo_input(ctx);
         if self.take_follows_tempo() {
             if let Some(stamp) = self.workspace.as_ref().map(|w| w.session.stamp()) {
-                self.apply_manual_tempo(stamp, bpm, ctx);
+                self.apply_manual_tempo(stamp, bpm, true, ctx);
             }
             return true;
         }
@@ -513,13 +587,23 @@ impl Desktop {
     }
 
     pub(super) fn commit_tapped_tempo(&mut self, ctx: &Context) {
-        if self.recording.holds_tempo() && !self.take_follows_tempo()
+        if self.recording.tapped_tempo.is_none() {
+            return;
+        }
+        self.sync_arrangement_tempo_start();
+        let follows = self.take_follows_tempo();
+        if self.recording.holds_tempo() && !follows
             || self.strata_busy()
             || self.pending_project_save.is_some()
         {
             return;
         }
-        let Some(TappedTempo { generation, bpm }) = self.recording.tapped_tempo.take() else {
+        let Some(TappedTempo {
+            generation,
+            bpm,
+            arrangement_start,
+        }) = self.recording.tapped_tempo.take()
+        else {
             return;
         };
         let Some(stamp) = self
@@ -530,17 +614,45 @@ impl Desktop {
         else {
             return;
         };
-        self.apply_manual_tempo(stamp, bpm, ctx);
+        if self.apply_manual_tempo(stamp, bpm, follows, ctx)
+            && arrangement_start
+            && follows
+            && let Some(after) = self.workspace.as_ref().map(|w| w.session.stamp())
+            && after != stamp
+        {
+            self.tempo_recording.queued_tap_revision = Some((stamp, after));
+        }
     }
 
     /// The playhead keeps its time, or its beat while a manual tempo leads over the Tempo lane.
     /// Launched Session slots keep playing. During a running Arrangement take, Nota writes the
     /// change as a step on the master Tempo lane (`EngineRecordingMidi.cpp:402-407`).
-    fn apply_manual_tempo(&mut self, stamp: Stamp, bpm: f64, ctx: &Context) -> bool {
+    fn apply_manual_tempo(
+        &mut self,
+        mut stamp: Stamp,
+        bpm: f64,
+        follows: bool,
+        ctx: &Context,
+    ) -> bool {
         if self.strata_busy() {
             return false;
         }
-        let follows = self.take_follows_tempo();
+        // Preserve the same history and count-in tempo changes as a recording tick.
+        if follows
+            && self.count_in_has_queued_tap()
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                workspace
+                    .session
+                    .preview(stamp, &[Command::SetTempo { bpm }])
+                    .is_ok()
+            })
+            && let Some((_, after)) = self.commit_tap_before_edit(ctx)
+        {
+            stamp = after;
+            if !self.take_follows_tempo() {
+                return false;
+            }
+        }
         if follows && self.running_arrangement_take() {
             return self.write_take_tempo(stamp, bpm, ctx);
         }
@@ -663,10 +775,16 @@ impl Desktop {
     }
     pub(crate) fn tempo_gesture(
         &mut self,
-        stamp: Stamp,
+        mut stamp: Stamp,
         gesture: Option<Gesture>,
         ctx: &Context,
     ) -> bool {
+        if gesture.is_some()
+            && let Some((before, after)) = self.sync_arrangement_tempo_input(ctx)
+            && stamp == before
+        {
+            stamp = after;
+        }
         let follows = self.take_follows_tempo();
         let held = self.recording.busy() && !follows;
         if held || self.modal.is_some() || self.settings.is_open() {
@@ -722,7 +840,7 @@ impl Desktop {
                 (_, Gesture::Set(bpm) | Gesture::Release { bpm, changed: true }) => bpm,
                 (_, Gesture::Release { changed: false, .. }) => return false,
             };
-            return self.apply_manual_tempo(stamp, bpm, ctx);
+            return self.apply_manual_tempo(stamp, bpm, follows, ctx);
         }
 
         let beat = self.playback.beat;

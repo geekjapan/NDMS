@@ -2660,6 +2660,10 @@ impl Capture {
         self.count_in.is_some()
     }
 
+    pub(super) fn owns_positive_count_in_transport(&self) -> bool {
+        self.count_in.as_ref().is_some_and(|plan| plan.frames > 0)
+    }
+
     #[cfg(test)]
     pub(super) fn test_take_host_time(&self) -> Option<u64> {
         match &self.rolling {
@@ -2701,7 +2705,7 @@ impl Capture {
             return;
         }
         let Some(plan) = &self.count_in else { return };
-        match playback.arrangement_count_in_playing(plan, self.origin.stamp, self.tempo.followed) {
+        match playback.poll_arrangement_count_in(plan, self.origin.stamp, self.tempo.followed) {
             Some(false) => {}
             Some(true) => self.complete_arrangement_count_in(),
             None => {

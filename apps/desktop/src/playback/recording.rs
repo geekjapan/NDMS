@@ -677,9 +677,9 @@ impl Playback {
         Ok(pass)
     }
 
-    /// Whether the take runs, or `None` once its transport is gone. `take` and `followed` are
-    /// those of `arrangement_rolling_playing`.
-    pub(crate) fn arrangement_count_in_playing(
+    /// Import the playing beat when the Arrangement count-in completes. Return `None` once
+    /// the take's transport is gone. `take` and `followed` are those of `arrangement_rolling_playing`.
+    pub(crate) fn poll_arrangement_count_in(
         &mut self,
         plan: &ArrangementCountIn,
         take: ndms_session::Stamp,
@@ -690,12 +690,18 @@ impl Playback {
         if pending {
             return Some(false);
         }
-        (snapshot.playing && plan.clock.host_time().is_some()).then_some(true)
+        if !snapshot.playing || plan.clock.host_time().is_none() {
+            return None;
+        }
+        if plan.frames > 0 {
+            self.beat = snapshot.session_beat;
+        }
+        Some(true)
     }
 
-    pub(crate) fn arrangement_callback_playing(&mut self) -> bool {
-        self.output.as_mut().is_some_and(|output| {
-            let snapshot = output.control().snapshot();
+    pub(crate) fn arrangement_callback_playing(&self) -> bool {
+        self.output.as_ref().is_some_and(|output| {
+            let snapshot = output.snapshot();
             snapshot.playing
                 && !snapshot.closed
                 && !snapshot.faulted
