@@ -1,6 +1,6 @@
 # 300 件の操作試験
 
-[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 265 件、FAIL 5 件、BLOCKED 22 件、NOT RUN 8 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
+[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 259 件、FAIL 11 件、BLOCKED 22 件、NOT RUN 8 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
 
 個別に版を記した行を除き、試験コードは [NDMS 48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) に固定した。比較先は [Nota ea4778c](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない Rust の試験は Mac arm64 上で合成データを使って実行した。過去の画面確認や長時間計測の対象版と環境は[検証記録](README.md)を参照。
 
@@ -12,12 +12,12 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 |---|---:|---:|---:|---:|
 | [P01　比較用の元版と失敗を検出できる試験を固定する](#p01) | 10 | 0 | 0 | 0 |
 | [P02　既存の .nota を読み取り専用で開く](#p02) | 10 | 0 | 0 | 0 |
-| [P03　拍とフレームの対応を一つの時計に集約する](#p03) | 10 | 0 | 0 | 0 |
+| [P03　拍とフレームの対応を一つの時計に集約する](#p03) | 9 | 1 | 0 | 0 |
 | [P04　1 トラックを Rust だけでオフライン出力する](#p04) | 10 | 0 | 0 | 0 |
 | [P05　編集と取り消しを一つの操作として扱う](#p05) | 10 | 0 | 0 | 0 |
 | [P06　別名保存したバンドルを元の Nota で開く](#p06) | 10 | 0 | 0 | 0 |
 | [P07　版履歴とクラッシュ復旧を分けて復元する](#p07) | 10 | 0 | 0 | 0 |
-| [P08　Rust のデスクトップで曲を開いて編集する](#p08) | 10 | 0 | 0 | 0 |
+| [P08　Rust のデスクトップで曲を開いて編集する](#p08) | 9 | 1 | 0 | 0 |
 | [P09　音声スレッドへ安全に処理グラフを渡す](#p09) | 10 | 0 | 0 | 0 |
 | [P10　macOS の実機で再生と MIDI 入出力を通す](#p10) | 1 | 0 | 4 | 5 |
 | [P11　ミキサーの配線、補償、オートメーションを再現する](#p11) | 10 | 0 | 0 | 0 |
@@ -33,13 +33,13 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | [P21　Arrangement と各クリップエディターを仕上げる](#p21) | 10 | 0 | 0 | 0 |
 | [P22　Session、Modular、Mixer を同じ状態に接続する](#p22) | 10 | 0 | 0 | 0 |
 | [P23　ブラウザー、プリセット、設定と操作環境を移す](#p23) | 8 | 0 | 1 | 1 |
-| [P24　同じ編集操作を MCP から安全に使えるようにする](#p24) | 10 | 0 | 0 | 0 |
+| [P24　同じ編集操作を MCP から安全に使えるようにする](#p24) | 9 | 1 | 0 | 0 |
 | [P25　既存スクリプトとカスタムデバイスを隔離して実行する](#p25) | 10 | 0 | 0 | 0 |
-| [P26　スマートフォンからの操作を再現する](#p26) | 6 | 1 | 3 | 0 |
+| [P26　スマートフォンからの操作を再現する](#p26) | 5 | 2 | 3 | 0 |
 | [P27　支援機能と音声解析モデルを個別に検証する](#p27) | 10 | 0 | 0 | 0 |
 | [P28　Windows と Linux で機器と画面の互換性を確認する](#p28) | 2 | 0 | 8 | 0 |
-| [P29　既存クライアントと Rust の C ABI を照合する](#p29) | 10 | 0 | 0 | 0 |
-| [P30　6 配布対象で復元と切り戻しを確認する](#p30) | 2 | 1 | 5 | 2 |
+| [P29　既存クライアントと Rust の C ABI を照合する](#p29) | 9 | 1 | 0 | 0 |
+| [P30　6 配布対象で復元と切り戻しを確認する](#p30) | 1 | 2 | 5 | 2 |
 
 <a name="p01"></a>
 
@@ -90,7 +90,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P03.01 | 小節2で拍子を4拍子から7拍子に変える | PASS | 4分の4から8分の7に変わるマップで、小節2は拍8、小節4は拍15から始まった。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/transport/tests/p03.rs#L16) |
 | P03.02 | 拍7.999と8の拍子を照会する | PASS | 拍7.999では小節1の4拍子、拍8では小節2の7拍子を返した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/transport/tests/p03.rs#L16) |
 | P03.03 | 拍11を最寄りの小節頭に吸着する | PASS | 8分の7に切り替わった区間で拍11を照会し、次の小節頭である拍11.5を得た。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/transport/tests/p03.rs#L16) |
-| P03.04 | 停止中にテンポを変更して拍位置を見る | PASS | 停止中のテンポ変更後も再生位置の拍と画面のルーラー位置が対応した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/arrangement/timeline_input_tests.rs#L193) |
+| P03.04 | 停止中にテンポを変更して拍位置を見る | FAIL | 8f045fbb の Linux x86_64 試験で、テンポレーンのない停止状態のまま 120 BPM から 150 BPM に変更した。再生位置は 3.625 秒を保持し、計算上の拍位置は 7.25 から 9.0625、画面の拍欄の表示文字列は 8.25 から 10.06 になった。ルーラーも変更後の位置に対応した。旧版の停止時試験では拍とルーラー位置を保持したが、この版では拍維持の原条件は未達。 | [停止時テンポ変更の試験コード](https://github.com/geekjapan/NDMS/blob/8f045fbbcddf7341c8b500d134cb90a25e610c69/apps/desktop/src/arrangement/timeline_input_tests.rs#L219)・[旧版の停止時試験コード](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/arrangement/timeline_input_tests.rs#L193) |
 | P03.05 | v33の曲線付きテンポを200小節で照合する | PASS | v33の通常曲線を移行し、小節0から200までの開始時刻は旧曲線の計算値との差がすべて1 ms未満だった。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/transport/tests/v33.rs#L132) |
 | P03.06 | 同一拍にテンポの到着値と出発値を置く | PASS | 拍4の直前と到着値は100 BPMで、拍4と直後は140 BPMだった。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/transport/tests/p03.rs#L82) |
 | P03.07 | イベント付きの区間を100周ループする | PASS | 3種のサンプルレートで各周の開始と内部と最終フレームのイベントを各1回受け取り、範囲外の発火はなかった。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/transport/tests/p03.rs#L240) |
@@ -187,7 +187,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P08.03 | 未保存の終了要求をキャンセルする | PASS | 終了確認をキャンセルすると、未保存のゲインと編集位置がそのまま残った。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/tests/recovery.rs#L762) |
 | P08.04 | 日本語 IME でトラック名を変える | PASS | Linux の X11 で Mozc を使い、日本語のトラック名を確定した。変換中の文字がショートカットに渡らないことも確認した。 | [記録](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/docs/verification/linux.md) |
 | P08.05 | キーボードだけで曲を開いて保存する | PASS | キーだけで最近使った曲を開き、ファイルメニューから別名保存した。保存先の選択はテスト用のパスを渡した。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/workspace_ui/project_keyboard_tests.rs#L118)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/workspace_ui/project_keyboard_tests.rs#L226) |
-| P08.06 | スクリーンリーダーで音量を読む | PASS | Linux の X11 で Orca の出力を記録した。対象の音量欄と倍率を区別でき、変更後は 0.75 が読み上げられた。 | [記録](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/docs/verification/linux.md) |
+| P08.06 | スクリーンリーダーで音量を読む | FAIL | 8f045fbb の Linux X11 で、アレンジの音量スライダーの内部倍率 1.5 と 1.25 に対し、Orca の発話用文字列はそれぞれ 2 と 1 だった。元の倍率を正確に伝える条件は未達。旧版で 0.75 を読み上げたチャンネルのゲイン入力欄は別の操作欄。 | [音量スライダーの実装](https://github.com/geekjapan/NDMS/blob/8f045fbbcddf7341c8b500d134cb90a25e610c69/apps/desktop/src/arrangement/header_mix.rs#L93)・[旧版のゲイン入力欄の記録](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/docs/verification/linux.md) |
 | P08.07 | 二倍表示の別画面へ移して選択する | PASS | Linux arm64 の Wayland で 1,520 × 1,000 の出力から 3,040 × 2,000 の出力へ同じ窓を移した。選択色が保たれ、2 倍表示でトラックとクリップを順にクリックするとインスペクターと選択色が切り替わった。仮想出力での測定。 | [画面](linux.md#2-台の仮想出力で表示倍率を切り替える) |
 | P08.08 | 複数ウィンドウで履歴と再生位置を共有する | PASS | 独立した egui の画面 3 枚を使い、Mixer と Piano Roll の編集、別の画面からの Undo と Redo、シークと無音再生中の位置を照合した。OS のウィンドウ管理は含まない。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/workspace_ui/detached_window_tests.rs#L235)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/workspace_ui/detached_window_tests.rs#L375)・[試験3](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/workspace_ui/detached_window_tests.rs#L328) |
 | P08.09 | 異常終了した試験コピーを復旧または破棄する | PASS | 自動保存後に子プロセスを終了させ、再起動で復旧候補を確認した。破棄も次回起動に反映され、両方のバンドルが残った。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/tests/recovery.rs#L320)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/tests/recovery.rs#L877) |
@@ -491,7 +491,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P24.03 | MCP を有効化して待受アドレスを調べる | PASS | 固定ポートと自動割当の両方でサーバーを起動し、実際の待受アドレスが 127.0.0.1 だった。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/main.rs#L2602) |
 | P24.04 | core と all の公開ツールを比べる | PASS | 共有を許可した試験構成で core の 13 件と all の 339 件を照合し、NDMS 独自の 2 件を区別した。掲載は実行成功を保証しない。固定版の省略可能な引数との互換性は別に追跡する。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/reference/mcp/filtering.py)・[試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/mcp/tests/loopback.rs#L459) |
 | P24.05 | 無効な MCP ツールセットを指定する | PASS | 無効なツールセット文字列を指定して起動すると、エラーが設定されて MCP サーバーは生成されなかった。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/main.rs#L2548) |
-| P24.06 | MCP の複数値編集に不正値を混ぜる | PASS | 複数パラメータの一部に不正な傾斜や値を送信すると要求が拒否され、再取得した機器の全状態が変更前と一致した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/mcp/tests/loopback/device_contract.rs#L243) |
+| P24.06 | MCP の複数値編集に不正値を混ぜる | FAIL | 8f045fbb の Linux x86_64 で、従来の EQ3 試験は不正な傾斜などを含む要求を拒否し、再取得した状態は不変だった。別操作の Twin は未知の項目を報告しつつ有効な値を適用した。グループ化の入力 [5, 0] では、グループ対象外の Master（0）を除いて 5 をグループ化した。この操作では存在しない ID を試していない。混在入力の一括拒否は未達。 | [EQ3 の拒否対照試験コード](https://github.com/geekjapan/NDMS/blob/8f045fbbcddf7341c8b500d134cb90a25e610c69/crates/mcp/tests/loopback/device_contract.rs#L329) |
 | P24.07 | MCP でラック内の機器を指定して編集する | PASS | 入れ子のラックをアドレスで指定してチェーンと設定を変更した。指定外の隣のラックは空のままだった。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/mcp/tests/loopback/device_ops.rs#L318) |
 | P24.08 | 古い曲宛ての MCP 操作を遅延させる | PASS | HTTP 要求の本文を待たせてから別の曲に切り替えた。遅れて届いたテンポ編集は拒否され、新しい曲のテンポは保たれた。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/mcp/tests/loopback.rs#L599) |
 | P24.09 | MCP の二件の導入要求から一件を選ぶ | PASS | 試験用カタログから 2 件を要求した。所有者が選んだ 1 件だけを導入し、索引に反映した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/downloads/mcp/tests/desktop.rs#L235) |
@@ -531,7 +531,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P26.05 | 演奏専用端末の編集を拒否する | PASS | ループバックで演奏権限のノート入力を受理し、Mixer編集を拒否して履歴を保った。再生ボタンの操作には制御権限が必要。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L133)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L309) |
 | P26.06 | Mixerの遠隔操作をデスクトップで一度に戻す | PASS | 遠隔ミキサーでの連続操作が一度の編集として確定し、Undo 1 回で値とオートメーションが戻った。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L858) |
 | P26.07 | 切断した端末の保持音だけを止める | FAIL | 基点 b18a369a の Linux ループバックで内蔵 Synth を使用（48 kHz、128 フレーム×1300 ブロック）。2 接続で同一トラックの同音を保持し、片方を切断した。どちらの切断順でも、描画後に残る接続の押鍵を確認したが、最終ブロックの PCM ピークは 1e-6 未満だった。期待は、残る接続の一声が最後の解放まで持続し、その後に無音となること。旧版リンクは切断元の解放通知の根拠。通常解放は別の試験。内蔵 Synth・Sampler・Operator の切断専用候補は別検証。同一チャンネル・同音を接続別に識別できない外部 MIDI 出力は保証未達。他の未検証音源は未判定。実機は未検証で、P26.07 全体と #27 は未完。 | [旧版の通知試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L309) |
-| P26.08 | 二端末で編集が競合しても古い表示に戻さない | PASS | 独立した 2 つの Chromium セッションで同じパンをドラッグした。拒否された端末に 0.74 が残った問題を修正し、両方が −0.58 に収束、Undo で両方が 0 に戻った。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L238)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L189) |
+| P26.08 | 二端末で編集が競合しても古い表示に戻さない | FAIL | 旧 3e46e7f7 の比較手順では二端末の競合パン検査が 1 回成功した。fbf63022 の同梱 NDMS では同じ段階で終了値 1 となり、競合の収束と Undo は確認できず、後段は未到達。具体的な失敗位置と製品原因は未確定。apps、crates、Cargo.lock は 8f045fbb と一致するが、8f045fbb の直接実行ではない。 | — |
 | P26.09 | 曲を開き直して旧世代の待機命令を捨てる | PASS | 同じ曲を開き直すと、待機中の移動命令と明示した旧世代の命令を捨て、新世代の移動命令だけで再生位置を更新した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/remote/tests/loopback.rs#L379) |
 | P26.10 | USBとWi-Fiの再接続後に表示を確認する | BLOCKED | ヘッドレスChromiumは模擬サーバーとの再接続時に選択を復元した。実際のUSBとWi-Fiで権限、テーマ、シーン、マクロの復元は未実施。 | — |
 
@@ -588,7 +588,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P29.05 | 拒否対象の引数で既定の結果コードと状態を確認する | PASS | ヘッダーと固定版の挙動が一致する 13 API で拒否 26 件を比較した。結果コード、編集回数、読戻しと Undo・Redo の履歴が一致した。全関数の引数全域は対象外。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/groups/rejected_edits/probe.c)・[試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/audition.rs#L1716) |
 | P29.06 | 曲を切り替えてC ABIの古い対象を拒否する | PASS | C から曲を初期化して同じ番号のトラック、変調元、Master EQ を作り直した。古い識別子での変更を拒否し、現在の識別子での操作だけが反映された。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/groups/project_generation/probe.c)・[試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/state.rs#L3967) |
 | P29.07 | 稼働中のオフライン切替とレート契約を照合する | PASS | 稼働中の切替を拒否。小数レートを含む共通 31 ケースと再生位置の連続 15 段階が一致した。停止を要求する API を稼働中に呼んだ場合のレート変更は契約外の差として残る。 | [条件](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/tools/abi/offline_transition/README.md#L28)・[試験1](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/crates/ffi/src/offline_transition_tests.rs#L9)・[試験2](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/crates/ffi/src/offline_transition_tests.rs#L224)・[試験3](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/crates/ffi/src/offline_transition_tests.rs#L347) |
-| P29.08 | C#から保存と履歴とテンポと録音を試す | PASS | 固定版の C# テストを両ライブラリで実行し、保存、履歴、テンポ、録音を含む計 280 メソッド・4,618 項目が両側で合格した。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/upstream_managed/run.py) |
+| P29.08 | C#から保存と履歴とテンポと録音を試す | FAIL | 旧比較では両側とも 280 メソッド・4,618 項目が合格した。8f045fbb と固定 Nota ea4778c2 の今回の既定 C# 比較は 43 メソッドで、固定版は 1,073/1,073、NDMS は 1,070/1,073。NDMS の不合格はミックスとパラメータータッチの redo 各 1 件、およびテンポマップ付き録音の自己試験 1 件。 | [既定 C# 比較の実行手順](https://github.com/geekjapan/NDMS/blob/8f045fbbcddf7341c8b500d134cb90a25e610c69/tools/abi/upstream_managed/run.py) |
 | P29.09 | 同じ入力と処理モードで既存性能試験を通す | PASS | Mac arm64 で同じ WAV と直列出力を使い、20 組の中央値が絶対上限と相対差 15% の基準を満たした。元版の負荷試験 4 条件も各 5 組で基準内。取り込み時間の増加は別途計測した。 | [照合](https://github.com/geekjapan/NDMS/blob/a8bc9abe26d16d46befc30ce18a472d9b8946a50/tools/abi/perf/compare.py)・[記録](https://github.com/geekjapan/NDMS/issues/30#issuecomment-8147735593) |
 | P29.10 | 全C ABI関数の呼出し証拠を集計する | PASS | macOS arm64 で編集窓 6 件を含む元版の 1,264 関数すべてを C と .NET から呼び出した。NDMS 拡張 9 件は別に合格。公開名の完全一致や他環境の実行とは別の判定。 | [照合](https://github.com/geekjapan/NDMS/blob/4b405bffa2a327d06c688af1371cdc91a8ea41f0/tools/abi/groups.py)・[記録](https://github.com/geekjapan/NDMS/issues/30#issuecomment-8146888446) |
 
@@ -606,7 +606,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P30.04 | Windows arm64実機で共通手順とMIDIとVSTを試す | BLOCKED | Windows arm64実機でインストール、録音、再読込までの共通手順とネイティブ依存、MIDI、VSTの復元は未実施。 | — |
 | P30.05 | Linux x86_64でAppImageとNixを起動する | BLOCKED | x86_64 の AppImage と Nix をエミュレーションで起動し、履歴復元、書き出し、合成 VST2・VST3 の編集窓を確認した。実機の録音を含む共通手順は未実施。 | [記録](README.md#同じソースから作った-dmg-と-appimage) |
 | P30.06 | Linux aarch64で両配布物と実機入出力を試す | BLOCKED | aarch64 の AppImage と Nix をコンテナで起動し、履歴復元、書き出し、合成 VST2・VST3 の編集窓を確認した。実機の音声と MIDI の入出力は未確認。 | [記録](README.md#同じソースから作った-dmg-と-appimage) |
-| P30.07 | 更新失敗時に以前の実行ファイルとデータに戻す | PASS | Mac arm64 の作業用アプリ 2 版で、目録破損、起動時と切替後のバージョン照合失敗を再現した。旧版で再起動でき、設定、曲、履歴のバイト列も復元した。署名済み配布物や他 OS での更新は未確認。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/package/check_update.py) |
+| P30.07 | 更新失敗時に以前の実行ファイルとデータに戻す | FAIL | 8f045fbb の Linux 合成更新試験 5 件は配布物の展開前に各終了値 101 となり、切替・再起動・復元まで到達しなかった。データ消失の有無は不明。旧 Mac arm64 の作業用アプリでは旧版で再起動し、設定・曲・履歴のバイト列を復元した。署名済み配布物は未確認。 | [合成更新の復元試験コード](https://github.com/geekjapan/NDMS/blob/8f045fbbcddf7341c8b500d134cb90a25e610c69/apps/desktop/src/settings/updates/managed.rs#L858)・[起動拒否時の復元試験コード](https://github.com/geekjapan/NDMS/blob/8f045fbbcddf7341c8b500d134cb90a25e610c69/apps/desktop/src/workspace_ui/help/tests.rs#L769) |
 | P30.08 | NDMSで保存した複製を旧版で開く | PASS | NDMS の v39 保存コピーを旧版の ProjectStore で開き、ProjectHistory で初版と最新版を復元した。テンポ、パン則、Utility、設定を確認し、両版の 8,192 フレームが一致した。外部プラグインと画面操作は含まない。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/projectstore/rollback.py) |
 | P30.09 | 配布物の同梱物と告知と更新先を突き合わせる | FAIL | Mac と Linux の 4 構成で告知ファイルの欠落は 0 件。告知の内容、依存を含む対応ソースの提供、公開更新先が未確認。Windows インストーラー 2 構成も未検査。 | [記録](README.md#同じソースから作った-dmg-と-appimage) |
 | P30.10 | 移植台帳と成果物から全六対象の証拠を再集計する | BLOCKED | Mac arm64 と Linux 2 構成で 9 件の記録を照合し、試験曲の復元を確認した。同じ版の Intel Mac と Windows 2 構成、Nix の出力との対応、全構成の実機記録が不足している。 | [記録](README.md#配布対象ごとの検証状況) |
