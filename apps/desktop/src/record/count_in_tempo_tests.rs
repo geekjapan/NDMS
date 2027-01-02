@@ -356,3 +356,46 @@ fn f0148_a_tap_before_the_first_click_waits_for_it() {
     assert!(app.playback.error.is_none(), "{:?}", app.playback.error);
     app.recording_action(RecordingAction::Stop, &ctx);
 }
+
+#[test]
+fn tap_during_an_arrangement_count_in_keeps_the_flat_or_held_tempo_path() {
+    for held in [false, true] {
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut document = instrument();
+        if held {
+            let mut manifest = document.manifest().clone();
+            manifest["master"]["automation"] =
+                json!([{"target":6,"points":[{"beat":0,"value":120,"curve":0}]}]);
+            document = document.with_manifest(manifest).unwrap();
+        }
+        let mut app = open(document, &ctx, tmp.path());
+        let lane = manifest(&app)["master"]["automation"].clone();
+        let mut clock = connect(&mut app);
+        count_in(&mut app, &ctx);
+        clock.render(8);
+        assert!(app.playback.slot_count_pending());
+        assert!(!app.playback.recording_test_snapshot().playing);
+        tap(&mut app, &ctx, 100.0);
+        assert_eq!(bpm(&app), 100.0);
+        assert_eq!(session(&app).tempo_overridden(), held);
+        assert_eq!(manifest(&app)["master"]["automation"], lane);
+
+        app.playback.wait_for_prepared_graph();
+        tick(&mut app, &ctx);
+        clock.step();
+        tick(&mut app, &ctx);
+        assert!(app.playback.slot_count_pending());
+        app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+        clock.run_until(&mut app, "canceling the count-in", |app| {
+            tick(app, &ctx);
+            matches!(app.recording.phase, Phase::Idle)
+        });
+        assert_eq!(bpm(&app), 100.0);
+        assert_eq!(manifest(&app)["master"]["automation"], lane);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(bpm(&app), 120.0);
+        assert_eq!(manifest(&app)["master"]["automation"], lane);
+        assert_eq!(session(&app).tempo_overridden(), held);
+    }
+}

@@ -1021,6 +1021,20 @@ impl Desktop {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn draw_arrangement_numeric_test_transport(
+        &mut self,
+        ctx: &Context,
+        actions: &mut Vec<Action>,
+    ) {
+        self.transport(ctx, actions);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draw_test_transport(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        self.transport(ctx, actions);
+    }
+
     fn transport(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         self.metronome
             .poll_sounds(ctx, &mut self.settings.current, &mut self.playback);
@@ -1185,16 +1199,19 @@ impl Desktop {
         }
         well(ui, |ui| {
             ui.label(secondary(tr("Tempo")));
-            let field = ui.add_enabled_ui(!tempo_blocked, |ui| {
-                transport_readouts::tempo(ui, clock.bpm, stamp, language)
-            });
+            let field =
+                transport_readouts::tempo(ui, self, clock.bpm, stamp, language, tempo_blocked);
             crate::connections::assistant_manual::outline(
                 ui,
                 &field.response,
                 "ui:transport.tempo",
             );
-            if field.inner.is_some() || self.tempo_recording.in_progress() {
-                actions.push(Action::TempoGesture(stamp, field.inner));
+            match field.inner {
+                Some(action) => actions.push(action),
+                None if self.tempo_recording.in_progress() => {
+                    actions.push(Action::TempoGesture(stamp, None));
+                }
+                None => {}
             }
             ui.label(secondary(loc("BPM")));
         });

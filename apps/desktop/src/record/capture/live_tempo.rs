@@ -125,7 +125,10 @@ impl Capture {
         self.span.punch_in.is_none()
             && self.span.punch_out.is_none()
             && self.tempo.count_in_edits < CountInClock::CHANGES
-            && (self.count_in.as_ref()).is_some_and(|plan| plan.count_in().started())
+            && self
+                .count_in
+                .as_ref()
+                .is_some_and(|plan| plan.frames > 0 && plan.count_in().started())
     }
 
     /// Whether a tempo set now starts with the take instead of after it.

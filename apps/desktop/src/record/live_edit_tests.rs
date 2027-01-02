@@ -14,6 +14,9 @@ use ndms_session::{ClipId, ClipKind};
 use serde_json::{Value, json};
 use std::time::Instant;
 
+#[path = "arrangement_stop_tempo_tests.rs"]
+mod arrangement_stop_tempo_tests;
+
 fn track(app: &Desktop, index: usize) -> TrackId {
     session(app).track_id(index).unwrap()
 }
@@ -1456,3 +1459,606 @@ fn a_take_of_a_bus_keeps_every_frame_while_the_window_hangs() {
     assert!(hung.1.len() >= blocks * 512);
     assert_same_samples(&hung, &record(1));
 }
+
+#[path = "arrangement_numeric_landing_tests.rs"]
+mod arrangement_numeric_landing_tests;
+
+fn assert_tempo_step(session: &ProjectSession, at: f64) -> TempoMap {
+    let map = session.playback_tempo().unwrap();
+    assert!(map.has_tempo_lane());
+    let mut changes = map.change_beats().filter(|&beat| beat > 0.0);
+    let step = changes.next().expect("a tempo step after the take starts");
+    assert!((step - at).abs() < 1e-12, "{step} != {at}");
+    assert_eq!(map.bpm_before(step), 120.0);
+    assert_eq!(map.clock_bpm(step), 100.0);
+    assert_eq!(changes.count(), 0);
+    map
+}
+
+fn tap_at_arrangement_start(bars: u8, blocks: usize) {
+    let ctx = Context::default();
+    let run = |import_first: bool| {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = bus_project(tmp.path(), json!({"bpm":120}));
+        let notes = project.manifest()["tracks"][2]["midiClips"].clone();
+        let mut app = open(project, &ctx, tmp.path());
+        let mut clock = SteppedClock::connect(&mut app);
+        app.recording.settings.count_in_bars = bars;
+        app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+        if bars > 0 {
+            for _ in 0..200 {
+                if !app.playback.slot_count_pending() {
+                    break;
+                }
+                clock.step();
+            }
+        }
+        clock.render(blocks);
+        let callback = app.playback.recording_test_snapshot();
+        assert!(callback.playing && callback.position > 0);
+        assert!(!app.playback.slot_count_pending());
+        assert!(capture(&app).count_in_waiting());
+        if import_first {
+            tick(&mut app, &ctx);
+            assert!(!capture(&app).count_in_waiting());
+        }
+        let at = callback.session_beat;
+        let stamp = session(&app).stamp();
+        tap(&mut app, &ctx, 100.0);
+        let check_tempo = |app: &Desktop| {
+            assert_eq!(
+                bpm(app),
+                120.0,
+                "{bars} bars, {blocks} blocks, UI first={import_first}"
+            );
+            assert_tempo_step(session(app), at);
+        };
+        check_tempo(&app);
+        let after = session(&app).stamp();
+        assert_eq!(after.revision, stamp.revision + 1);
+        for _ in 0..120 {
+            app.playback.wait_for_prepared_graph();
+            tick(&mut app, &ctx);
+            capture(&app).wait_for_audio();
+            clock.step();
+        }
+        assert_eq!(session(&app).stamp(), after);
+        stop_take(&mut app, &ctx);
+        assert_landed(&app);
+        check_tempo(&app);
+        assert_eq!(manifest(&app)["tracks"][2]["midiClips"], notes);
+        let pcm = recorded(&app);
+        assert_eq!(pcm.0, 0);
+        assert!(pcm.1.iter().any(|frame| *frame != [0.0; 2]));
+        eprintln!(
+            "{bars} bars, {blocks} blocks, UI first={import_first}: beat {at}, {} PCM frames",
+            pcm.1.len()
+        );
+
+        accepted(&mut app, &ctx, Action::Undo);
+        check_tempo(&app);
+        assert!(manifest(&app)["tracks"][1]["audioClips"].is_null());
+        accepted(&mut app, &ctx, Action::Undo);
+        assert!(!session(&app).playback_tempo().unwrap().has_tempo_lane());
+        assert_eq!(bpm(&app), 120.0);
+        pcm
+    };
+    let before_import = run(false);
+    let after_import = run(true);
+    assert_eq!(before_import.1.len(), after_import.1.len());
+    assert_same_samples(&before_import, &after_import);
+}
+
+#[test]
+fn tap_after_the_callback_starts_a_zero_bar_arrangement_take() {
+    for blocks in [1, 2, 8] {
+        tap_at_arrangement_start(0, blocks);
+    }
+}
+
+#[test]
+fn tap_after_the_callback_finishes_the_arrangement_count_in() {
+    tap_at_arrangement_start(1, 1);
+}
+
+#[test]
+fn tap_after_the_callback_starts_an_arrangement_midi_take() {
+    const BLOCK: u64 = super::stepped::BLOCK;
+    for blocks in [1, 8] {
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "uid":"738cd52a-84bd-460f-843e-da8b16a66e41",
+                "transport":{"bpm":120}, "tracks":[{"type":1,"armed":true,"instrument":{"kind":0}}]
+            }))
+            .unwrap();
+        let mut app = open(document, &ctx, tmp.path());
+        let mut clock = SteppedClock::connect(&mut app);
+        app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+        clock.render(blocks);
+        let callback = app.playback.recording_test_snapshot();
+        assert!(callback.playing && !app.playback.slot_count_pending());
+        assert_eq!(callback.position, blocks as u64 * BLOCK);
+        assert!(capture(&app).count_in_waiting());
+        tap(&mut app, &ctx, 100.0);
+        let at = callback.session_beat;
+        let assert_tempo = |session: &ProjectSession| {
+            assert_eq!(
+                session.document().manifest()["transport"]["bpm"].as_f64(),
+                Some(120.0),
+                "{blocks} blocks"
+            );
+            assert_tempo_step(session, at)
+        };
+        assert_tempo(session(&app));
+
+        let advance = |app: &mut Desktop, clock: &mut SteppedClock, count: usize| {
+            for _ in 0..count {
+                app.recording.wait_for_writers();
+                app.playback.wait_for_prepared_graph();
+                tick(app, &ctx);
+                clock.step();
+            }
+        };
+        advance(&mut app, &mut clock, 20);
+        for released in [false, true] {
+            app.recording.record_virtual_midi(
+                super::stepped::host_time(),
+                crate::held_input::Input::KEYBOARD,
+                event(0, released),
+            );
+            advance(&mut app, &mut clock, 40);
+        }
+        stop_take(&mut app, &ctx);
+        assert_landed(&app);
+        let check = |session: &ProjectSession| {
+            let map = assert_tempo(session);
+            let clips = session.document().manifest()["tracks"][0]["midiClips"]
+                .as_array()
+                .unwrap();
+            let [clip] = clips.as_slice() else {
+                panic!("{clips:?}")
+            };
+            assert_eq!(clip["startBeat"], 0.0);
+            let [note] = clip["notes"].as_array().unwrap().as_slice() else {
+                panic!("{clip:?}")
+            };
+            assert_eq!(note["pitch"], 61);
+            let on = note["start"].as_f64().unwrap();
+            let off = on + note["length"].as_f64().unwrap();
+            let frames = (map.beat_to_frame(on, RATE), map.beat_to_frame(off, RATE));
+            assert_eq!(
+                frames,
+                (
+                    callback.position + 20 * BLOCK,
+                    callback.position + 60 * BLOCK
+                )
+            );
+            eprintln!("{blocks} blocks at tap: beat {at}, note frames {frames:?}");
+        };
+        check(session(&app));
+        let path = tmp.path().join("take.nota");
+        assert!(app.save_to(&ctx, &path, false));
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        check(&reopened);
+    }
+}
+
+fn at_arrangement_edit_boundary(
+    bars: u8,
+    redo: Option<bool>,
+    imported: bool,
+    edit: impl FnOnce(&mut Desktop, &Context, f64),
+) {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = open(
+        bus_project(tmp.path(), json!({"bpm":120})),
+        &ctx,
+        tmp.path(),
+    );
+    let mut clock = SteppedClock::connect(&mut app);
+    if let Some(redo) = redo {
+        accepted(
+            &mut app,
+            &ctx,
+            Action::Commands(vec![Command::SetTempo { bpm: 130.0 }]),
+        );
+        app.playback.wait_for_prepared_graph();
+        tick(&mut app, &ctx);
+        clock.step();
+        tick(&mut app, &ctx);
+        assert_eq!(bpm(&app), 130.0);
+        if redo {
+            accepted(&mut app, &ctx, Action::Undo);
+            app.playback.wait_for_prepared_graph();
+            tick(&mut app, &ctx);
+            clock.step();
+            tick(&mut app, &ctx);
+        }
+    }
+    app.recording.settings.count_in_bars = bars;
+    app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+    if bars > 0 {
+        for _ in 0..210 {
+            if !app.playback.slot_count_pending() {
+                break;
+            }
+            clock.step();
+        }
+    }
+    clock.step();
+    let snapshot = app.playback.recording_test_snapshot();
+    assert!(snapshot.playing && snapshot.position > 0);
+    assert!(!app.playback.slot_count_pending());
+    assert!(capture(&app).count_in_waiting());
+    if imported {
+        tick(&mut app, &ctx);
+        assert!(!capture(&app).count_in_waiting());
+    }
+    edit(&mut app, &ctx, snapshot.session_beat);
+    for _ in 0..8 {
+        app.playback.wait_for_prepared_graph();
+        tick(&mut app, &ctx);
+        capture(&app).wait_for_audio();
+        clock.step();
+    }
+    stop_take(&mut app, &ctx);
+    assert_landed(&app);
+}
+
+#[test]
+fn arrangement_start_accepts_project_tempo_commands() {
+    for bars in [0, 1] {
+        for panel in [false, true] {
+            for imported in [true, false] {
+                at_arrangement_edit_boundary(bars, None, imported, |app, ctx, _| {
+                    let edit = vec![Command::SetTempo { bpm: 100.0 }];
+                    let action = if panel {
+                        Action::PanelCommands(session(app).stamp(), edit)
+                    } else {
+                        Action::Commands(edit)
+                    };
+                    app.dispatch(action, ctx);
+                    eprintln!(
+                        "{bars} bars, panel={panel}, imported={imported}: {} BPM, {:?}",
+                        bpm(app),
+                        app.notice.as_ref().map(|n| &n.message)
+                    );
+                    assert_eq!(bpm(app), 100.0);
+                    assert!(!session(app).playback_tempo().unwrap().has_tempo_lane());
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn arrangement_start_accepts_tempo_undo() {
+    for bars in [0, 1] {
+        for imported in [true, false] {
+            at_arrangement_edit_boundary(bars, Some(false), imported, |app, ctx, _| {
+                app.dispatch(Action::Undo, ctx);
+                eprintln!(
+                    "{bars} bars, imported={imported}: {} BPM, {:?}",
+                    bpm(app),
+                    app.notice.as_ref().map(|n| &n.message)
+                );
+                assert_eq!(bpm(app), 120.0);
+            });
+        }
+    }
+}
+
+#[test]
+fn arrangement_start_writes_a_tempo_step_from_controller_and_gestures() {
+    use super::tempo::Gesture;
+    for bars in [0, 1] {
+        at_arrangement_edit_boundary(bars, None, false, |app, ctx, beat| {
+            app.dispatch(
+                Action::ControllerCommands(vec![Command::SetTempo { bpm: 100.0 }]),
+                ctx,
+            );
+            assert_eq!(bpm(app), 120.0);
+            assert_tempo_step(session(app), beat);
+        });
+        for drag in [false, true] {
+            at_arrangement_edit_boundary(bars, None, false, |app, ctx, beat| {
+                let stamp = session(app).stamp();
+                if drag {
+                    app.dispatch(
+                        Action::TempoGesture(
+                            stamp,
+                            Some(Gesture::Drag {
+                                bpm: 100.0,
+                                changed: true,
+                            }),
+                        ),
+                        ctx,
+                    );
+                    assert!(!capture(app).count_in_waiting());
+                }
+                let gesture = if drag {
+                    Gesture::Release {
+                        bpm: 100.0,
+                        changed: true,
+                    }
+                } else {
+                    Gesture::Set(100.0)
+                };
+                app.dispatch(Action::TempoGesture(stamp, Some(gesture)), ctx);
+                assert_eq!(bpm(app), 120.0);
+                assert_tempo_step(session(app), beat);
+            });
+        }
+    }
+}
+
+#[test]
+fn pending_arrangement_tap_precedes_the_next_tempo_input() {
+    use super::tempo::Gesture;
+    enum Input {
+        Tap,
+        Step,
+        Set,
+        Drag,
+        Commands,
+        Panel,
+        Undo,
+        Redo,
+    }
+    for input in [
+        Input::Tap,
+        Input::Step,
+        Input::Set,
+        Input::Drag,
+        Input::Commands,
+        Input::Panel,
+        Input::Undo,
+        Input::Redo,
+    ] {
+        for imported in [true, false] {
+            let ctx = Context::default();
+            let tmp = tempfile::tempdir().unwrap();
+            let mut app = open(
+                bus_project(tmp.path(), json!({"bpm":120})),
+                &ctx,
+                tmp.path(),
+            );
+            let mut clock = SteppedClock::connect(&mut app);
+            app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+            let before = session(&app).stamp();
+            tap(&mut app, &ctx, 100.0);
+            assert_eq!(session(&app).stamp(), before);
+            assert!(app.playback.slot_count_pending());
+            clock.step();
+            let snapshot = app.playback.recording_test_snapshot();
+            assert!(snapshot.playing && !app.playback.slot_count_pending());
+            assert!(capture(&app).count_in_waiting());
+            if imported {
+                tick(&mut app, &ctx);
+            }
+            app.notice = None;
+            let stamp = session(&app).stamp();
+            let edit = vec![Command::SetTempo { bpm: 140.0 }];
+            let action = match input {
+                Input::Tap => {
+                    tap(&mut app, &ctx, 140.0);
+                    None
+                }
+                Input::Step => Some(Action::ControllerCommands(edit)),
+                Input::Set => Some(Action::TempoGesture(stamp, Some(Gesture::Set(140.0)))),
+                Input::Drag => {
+                    app.dispatch(
+                        Action::TempoGesture(
+                            stamp,
+                            Some(Gesture::Drag {
+                                bpm: 140.0,
+                                changed: true,
+                            }),
+                        ),
+                        &ctx,
+                    );
+                    assert_eq!(session(&app).stamp().revision, before.revision + 1);
+                    Some(Action::TempoGesture(
+                        session(&app).stamp(),
+                        Some(Gesture::Release {
+                            bpm: 140.0,
+                            changed: true,
+                        }),
+                    ))
+                }
+                Input::Commands => Some(Action::Commands(edit)),
+                Input::Panel => Some(Action::PanelCommands(stamp, edit)),
+                Input::Undo => Some(Action::Undo),
+                Input::Redo => Some(Action::Redo),
+            };
+            if let Some(action) = action {
+                app.dispatch(action, &ctx);
+            }
+            let later_writes = matches!(input, Input::Tap | Input::Step | Input::Set | Input::Drag);
+            let notice = app.notice.as_ref().map(|n| n.message.as_str());
+            match input {
+                Input::Commands | Input::Panel | Input::Undo => {
+                    assert_eq!(notice, Some(crate::FINISH_RECORDING))
+                }
+                Input::Redo => assert_eq!(
+                    notice,
+                    Some("Finish recording before changing the project or transport.")
+                ),
+                _ => {}
+            }
+            let check = |app: &Desktop| {
+                assert_eq!(bpm(app), 120.0);
+                let map = session(app).playback_tempo().unwrap();
+                assert!(map.has_tempo_lane());
+                assert_eq!(
+                    map.clock_bpm(snapshot.session_beat),
+                    if later_writes { 140.0 } else { 100.0 }
+                );
+            };
+            check(&app);
+            assert_eq!(
+                session(&app).stamp().revision,
+                before.revision + 1 + u64::from(later_writes)
+            );
+            for _ in 0..8 {
+                app.playback.wait_for_prepared_graph();
+                tick(&mut app, &ctx);
+                capture(&app).wait_for_audio();
+                clock.step();
+            }
+            check(&app);
+            assert_eq!(
+                session(&app).stamp().revision,
+                before.revision + 1 + u64::from(later_writes)
+            );
+            stop_take(&mut app, &ctx);
+            assert_landed(&app);
+            check(&app);
+            if later_writes {
+                accepted(&mut app, &ctx, Action::Undo);
+                accepted(&mut app, &ctx, Action::Undo);
+                assert_tempo_step(session(&app), snapshot.session_beat);
+            }
+        }
+    }
+}
+
+#[test]
+fn arrangement_start_accepts_tempo_redo() {
+    for imported in [true, false] {
+        at_arrangement_edit_boundary(0, Some(true), imported, |app, ctx, _| {
+            assert_eq!(bpm(app), 120.0);
+            app.dispatch(Action::Redo, ctx);
+            assert_eq!(bpm(app), 130.0);
+            assert_eq!(app.notice.as_ref().unwrap().message, "Redo");
+        });
+    }
+}
+
+/// Exercise the UI with a playing snapshot while completion is still pending. The
+/// diagnostic copy also runs these assertions with the callback's report paused.
+fn while_arrangement_completion_pending(
+    app: &mut Desktop,
+    clock: &mut SteppedClock,
+    check: impl FnOnce(&mut Desktop),
+) {
+    clock.render(188);
+    let before = app.playback.recording_test_snapshot();
+    assert_eq!(before.position, 256);
+    assert!(before.playing && !app.playback.slot_count_pending());
+    app.playback
+        .recording_preview_control()
+        .unwrap()
+        .play_after_count_in(1, Box::new(|_, _| {}))
+        .unwrap();
+    check(app);
+    // No callback consumes the synthetic request. Leave the original playing
+    // snapshot in place when the UI imports the completion.
+    app.playback.recording_preview_control().unwrap().play();
+}
+
+fn a_tap_waits_for_arrangement_completion(tick_while_pending: bool) {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = open(
+        bus_project(tmp.path(), json!({"bpm":120})),
+        &ctx,
+        tmp.path(),
+    );
+    let mut clock = SteppedClock::connect(&mut app);
+    app.recording.settings.count_in_bars = 1;
+    app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+    let before = session(&app).stamp();
+    let mut beat = 0.0;
+    while_arrangement_completion_pending(&mut app, &mut clock, |app| {
+        let snapshot = app.playback.recording_test_snapshot();
+        assert_eq!(snapshot.position, 256);
+        assert!(snapshot.playing && app.playback.slot_count_pending());
+        assert!(capture(app).count_in_waiting());
+        beat = snapshot.session_beat;
+        tap(app, &ctx, 100.0);
+        if tick_while_pending {
+            tick(app, &ctx);
+        }
+        assert_eq!(bpm(app), 120.0);
+        assert_eq!(session(app).stamp(), before);
+        assert!(app.recording.tapped_tempo.is_some());
+    });
+    tick(&mut app, &ctx);
+    assert_eq!(bpm(&app), 120.0);
+    assert_tempo_step(session(&app), beat);
+    assert_eq!(session(&app).stamp().revision, before.revision + 1);
+    assert!(app.recording.tapped_tempo.is_none());
+    tick(&mut app, &ctx);
+    assert_eq!(session(&app).stamp().revision, before.revision + 1);
+    clock.step();
+    stop_take(&mut app, &ctx);
+    assert_landed(&app);
+    assert_tempo_step(session(&app), beat);
+}
+
+#[test]
+fn arrangement_end_of_count_in_queues_the_tap_until_report() {
+    a_tap_waits_for_arrangement_completion(false);
+}
+
+#[test]
+fn arrangement_end_of_count_in_keeps_the_tap_queued_across_ui_tick() {
+    a_tap_waits_for_arrangement_completion(true);
+}
+
+#[test]
+fn a_pending_arrangement_tap_does_not_refresh_stale_edit_stamps() {
+    for panel in [false, true] {
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = open(
+            bus_project(tmp.path(), json!({"bpm":120})),
+            &ctx,
+            tmp.path(),
+        );
+        let mut clock = SteppedClock::connect(&mut app);
+        let stale = session(&app).stamp();
+        let source = track(&app, 0);
+        accepted(
+            &mut app,
+            &ctx,
+            Action::Commands(vec![Command::SetVolume {
+                track: source,
+                value: 0.5,
+            }]),
+        );
+        app.playback.wait_for_prepared_graph();
+        tick(&mut app, &ctx);
+        clock.step();
+        tick(&mut app, &ctx);
+        let before = session(&app).stamp();
+        assert_ne!(before, stale);
+        app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+        tap(&mut app, &ctx, 100.0);
+        clock.step();
+        let snapshot = app.playback.recording_test_snapshot();
+        assert!(snapshot.playing && !app.playback.slot_count_pending());
+        assert!(capture(&app).count_in_waiting());
+        let action = if panel {
+            Action::PanelCommands(stale, vec![Command::SetTempo { bpm: 140.0 }])
+        } else {
+            Action::TempoGesture(stale, Some(super::tempo::Gesture::Set(140.0)))
+        };
+        app.dispatch(action, &ctx);
+        assert_eq!(session(&app).stamp().revision, before.revision + 1);
+        assert_eq!(bpm(&app), 120.0);
+        assert_tempo_step(session(&app), snapshot.session_beat);
+        tick(&mut app, &ctx);
+        assert_eq!(session(&app).stamp().revision, before.revision + 1);
+        assert!(app.recording.tapped_tempo.is_none());
+        stop_take(&mut app, &ctx);
+        assert_landed(&app);
+    }
+}
+
+#[path = "transport_tempo_field_tests.rs"]
+mod transport_tempo_field_tests;

@@ -939,6 +939,9 @@ impl Desktop {
                 if let Phase::Capturing(capture) = &mut self.recording.phase {
                     capture.poll_arrangement_count_in(&mut self.playback);
                     capture.cancel_arrangement_count_in(&mut self.playback);
+                }
+                self.commit_arrangement_stop_tempo(ctx);
+                if let Phase::Capturing(capture) = &mut self.recording.phase {
                     capture.request_stop();
                 }
             }

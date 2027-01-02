@@ -8,7 +8,8 @@ use ndms_transport::{MeterMap, MeterMarker};
 
 use super::project_focus;
 use crate::{
-    Workspace, playback::Playback, record::tempo::Gesture, settings::Language, song::Song, theme::*,
+    Action, Desktop, Workspace, playback::Playback, record::tempo::Gesture, settings::Language,
+    song::Song, theme::*,
 };
 
 pub(crate) struct Clock {
@@ -105,8 +106,126 @@ pub(super) fn position(
     }
 }
 
-pub(super) fn tempo(ui: &mut Ui, bpm: f64, stamp: Stamp, language: Language) -> Option<Gesture> {
-    Field::Tempo.show(ui, bpm, stamp, language)
+/// Input emitted by the enabled Tempo field. The original stamp stays on other tempo inputs.
+pub(crate) struct TempoFieldInput {
+    stamp: Stamp,
+    epoch: u64,
+    frame: u64,
+    capturing: bool,
+    gesture: Gesture,
+}
+
+impl TempoFieldInput {
+    pub(crate) fn resolve(self, app: &Desktop, ctx: &egui::Context) -> Option<(Stamp, Gesture)> {
+        let current = app.workspace.as_ref()?.session.stamp();
+        (self.epoch == app.tempo_recording.field_epoch()
+            && self.capturing == app.recording.capturing()
+            && ctx.cumulative_frame_nr().saturating_sub(self.frame) <= 1
+            && (self.stamp == current
+                || (self.capturing
+                    && app.take_carries_tempo()
+                    && app
+                        .tempo_recording
+                        .field_revision_matches(self.stamp, current))))
+        .then_some((current, self.gesture))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emitted(&self) -> (Stamp, Gesture) {
+        (self.stamp, self.gesture)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FieldEdit {
+    widget: Stamp,
+    revision: Stamp,
+    epoch: u64,
+    frame: u64,
+    capturing: bool,
+}
+
+pub(super) fn tempo(
+    ui: &mut Ui,
+    app: &Desktop,
+    bpm: f64,
+    stamp: Stamp,
+    language: Language,
+    blocked: bool,
+) -> egui::InnerResponse<Option<Action>> {
+    let recording = &app.tempo_recording;
+    let scope = ui.id().with("tempo field edit");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let epoch = recording.field_epoch();
+    let capturing = app.recording.capturing();
+    let interactive = ui.is_visible() && ui.is_enabled() && !ui.is_sizing_pass();
+    let previous = interactive
+        .then(|| {
+            ui.data_mut(|data| {
+                let edit = data.get_temp::<FieldEdit>(scope);
+                data.remove::<FieldEdit>(scope);
+                edit
+            })
+        })
+        .flatten()
+        .filter(|edit| {
+            edit.epoch == epoch
+                && edit.capturing == capturing
+                && frame.saturating_sub(edit.frame) <= 1
+                && recording.field_revision_matches(edit.revision, stamp)
+        });
+    // A completion frame can finish the active interaction without admitting a new press.
+    let can_continue = previous.is_some()
+        && !ui.input(|input| input.pointer.primary_pressed())
+        && app.arrangement_tap_waits_for_completed_start()
+        && !app.settings.is_open()
+        && app.modal.is_none()
+        && app.pending_project_save.is_none();
+    let enabled = !blocked || can_continue;
+    let widget = previous
+        .filter(|_| enabled)
+        .map_or(stamp, |edit| edit.widget);
+    let tap_interleaved = app.count_in_has_queued_tap()
+        || app.arrangement_tap_waits_for_completed_start()
+        || (widget != stamp && recording.field_revision_matches(widget, stamp));
+    let field = ui.add_enabled_ui(enabled, |ui| {
+        Field::Tempo.show(
+            ui,
+            bpm,
+            widget,
+            Some((epoch, capturing)),
+            language,
+            tap_interleaved,
+        )
+    });
+    let (gesture, active) = field.inner;
+    if interactive && active {
+        ui.data_mut(|data| {
+            data.insert_temp(
+                scope,
+                FieldEdit {
+                    widget,
+                    revision: stamp,
+                    epoch,
+                    frame,
+                    capturing,
+                },
+            );
+        });
+    }
+    let action = gesture.filter(|_| interactive).map(|gesture| {
+        Action::TempoField(TempoFieldInput {
+            stamp,
+            epoch,
+            frame,
+            capturing,
+            gesture,
+        })
+    });
+    egui::InnerResponse {
+        inner: action,
+        response: field.response,
+    }
 }
 
 pub(super) fn meter(
@@ -118,10 +237,20 @@ pub(super) fn meter(
 ) -> Option<Command> {
     let language_text = language.text("The time signature track controls this meter.");
     let response = ui.add_enabled_ui(!locked, |ui| {
-        let numerator = Field::Numerator.show(ui, f64::from(meter.numerator), stamp, language);
+        let numerator = Field::Numerator
+            .show(ui, f64::from(meter.numerator), stamp, None, language, false)
+            .0;
         ui.label(secondary("/"));
-        let denominator =
-            Field::Denominator.show(ui, f64::from(meter.denominator), stamp, language);
+        let denominator = Field::Denominator
+            .show(
+                ui,
+                f64::from(meter.denominator),
+                stamp,
+                None,
+                language,
+                false,
+            )
+            .0;
         let under_pointer = MeterMarker::new(
             0,
             dragged(&numerator).unwrap_or(meter.numerator),
@@ -232,31 +361,119 @@ struct Drag {
 }
 
 impl Field {
-    fn show(self, ui: &mut Ui, original: f64, stamp: Stamp, language: Language) -> Option<Gesture> {
+    fn show(
+        self,
+        ui: &mut Ui,
+        original: f64,
+        stamp: Stamp,
+        epoch: Option<(u64, bool)>,
+        language: Language,
+        tap_interleaved: bool,
+    ) -> (Option<Gesture>, bool) {
         let (name, range, decimals, width) = match self {
             Self::Tempo => ("Tempo in BPM", 20.0..=300.0, 2, 56.0),
             Self::Numerator => ("Time signature numerator", 1.0..=16.0, 0, 26.0),
             Self::Denominator => ("Time signature denominator", 1.0..=16.0, 0, 26.0),
         };
-        ui.push_id((self, stamp.generation, stamp.revision), |ui| {
+        ui.push_id((self, stamp.generation, stamp.revision, epoch), |ui| {
             let key = ui.id();
             let previous = ui.data_mut(|data| data.remove_temp::<Drag>(key));
             let mut value = previous.map_or(original, |drag| drag.preview);
+            let authored_input = key.with("authored tempo input");
+            let prior = if matches!(self, Self::Tempo) {
+                ui.data_mut(|data| data.remove_temp::<Option<(egui::Id, bool)>>(authored_input))
+                    .flatten()
+            } else {
+                None
+            };
+            let previous_text =
+                prior.and_then(|(id, _)| ui.data(|data| data.get_temp::<String>(id)));
+            let typed_this_input = tap_interleaved
+                && ui.input(|input| {
+                    input
+                        .events
+                        .iter()
+                        .take_while(|event| {
+                            !matches!(
+                                event,
+                                egui::Event::Key {
+                                    key: egui::Key::Enter,
+                                    pressed: true,
+                                    ..
+                                }
+                            )
+                        })
+                        .any(|event| match event {
+                            egui::Event::Text(text)
+                            | egui::Event::Paste(text)
+                            | egui::Event::Ime(egui::ImeEvent::Commit(text)) => !text.is_empty(),
+                            _ => false,
+                        })
+                });
+            let mut input = egui::DragValue::new(&mut value)
+                .range(range)
+                .clamp_existing_to_range(false)
+                .speed(0.5)
+                .fixed_decimals(decimals)
+                .update_while_editing(false);
+            let parsed = std::cell::Cell::new(false);
+            let text_changed_at_commit = std::cell::Cell::new(false);
+            if matches!(self, Self::Tempo) {
+                input = input.custom_parser(|text| {
+                    let value = parse_tempo_input(text);
+                    parsed.set(value.is_some());
+                    // A deletion or cut records intent only if it changed the buffer.
+                    text_changed_at_commit.set(
+                        previous_text
+                            .as_deref()
+                            .is_some_and(|before| before != text),
+                    );
+                    value
+                });
+            }
             let response = ui
-                .add_sized(
-                    [width, 26.0],
-                    egui::DragValue::new(&mut value)
-                        .range(range)
-                        .clamp_existing_to_range(false)
-                        .speed(0.5)
-                        .fixed_decimals(decimals)
-                        .update_while_editing(false),
-                )
+                .add_sized([width, 26.0], input)
                 .on_hover_text(language.text("Drag vertically or type a value"));
             let response = project_focus(ui, response);
-            let editing =
-                response.enabled() && ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
+            #[cfg(test)]
+            if matches!(self, Self::Tempo) {
+                let probe_id = egui::Id::new("tempo521-widget");
+                let probe = (
+                    response.id,
+                    response.rect,
+                    stamp,
+                    response.enabled(),
+                    response.dragged(),
+                    response.drag_stopped(),
+                    response.has_focus(),
+                );
+                ui.ctx().data_mut(|data| data.insert_temp(probe_id, probe));
+            }
+            let focused = ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
+            if matches!(self, Self::Tempo) && !focused {
+                response.surrender_focus();
+            }
+            let editing = response.enabled() && focused;
             let mut gesture = None;
+            let mut unedited_tap_text = false;
+            let repeat_tempo = if matches!(self, Self::Tempo) {
+                let typed = prior.is_some_and(|(_, authored)| {
+                    authored || typed_this_input || text_changed_at_commit.get()
+                });
+                if editing && response.has_focus() {
+                    let authored = typed || (response.changed() && value == original);
+                    ui.data_mut(|data| {
+                        data.insert_temp(authored_input, Some((response.id, authored)));
+                    });
+                }
+                // DragValue parses on focus loss. A queued TAP can change the numeric value
+                // during that commit even when the editor's displayed text was never edited.
+                let committed_during_tap = tap_interleaved && parsed.get() && response.lost_focus();
+                unedited_tap_text = committed_during_tap && !typed;
+                committed_during_tap && typed
+            } else {
+                false
+            };
             if editing {
                 if let Some(pointer) = response.interact_pointer_pos() {
                     let drag = previous.or_else(|| {
@@ -297,11 +514,12 @@ impl Field {
                 }
                 if !response.dragged()
                     && !response.drag_stopped()
-                    && response.changed()
+                    && !unedited_tap_text
+                    && (response.changed() || repeat_tempo)
                     && value.is_finite()
                 {
                     value = self.normalize(value, false);
-                    gesture = (value != original).then_some(Gesture::Set(value));
+                    gesture = (value != original || repeat_tempo).then_some(Gesture::Set(value));
                 } else {
                     value = ui
                         .data(|data| data.get_temp::<Drag>(key))
@@ -315,7 +533,22 @@ impl Field {
                 info.label = Some(language.text(name).into());
                 info
             });
-            gesture
+            let dragging = ui.data(|data| data.get_temp::<Drag>(key)).is_some();
+            let active = editing && (dragging || response.has_focus());
+            #[cfg(test)]
+            if matches!(self, Self::Tempo) {
+                let probe_id = egui::Id::new("arrangement-numeric-regression-field");
+                let probe = (
+                    response.id,
+                    response.rect,
+                    response.enabled(),
+                    response.has_focus(),
+                    stamp,
+                    gesture,
+                );
+                ui.ctx().data_mut(|data| data.insert_temp(probe_id, probe));
+            }
+            (gesture, active)
         })
         .inner
     }
@@ -331,6 +564,17 @@ impl Field {
                 .unwrap_or(4.0),
         }
     }
+}
+
+// Match DragValue's whitespace and minus handling. Reject non-finite text before its clamp.
+fn parse_tempo_input(text: &str) -> Option<f64> {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| if c == '−' { '-' } else { c })
+        .collect::<String>()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
 }
 
 #[cfg(test)]
